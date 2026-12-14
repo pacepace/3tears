@@ -26,6 +26,11 @@ a reason. The authoritative check is the hub-side test that runs the same
 accounting against the schema the hub's real migrations build; it lands with the
 hub's 0.61.0 re-pin.
 
+The three ``ROW_STAMPED`` tables are stamped as the hub's v190 stamps them, by the
+helper it calls (:func:`~threetears.datasources.stamp_tables.datasource_tables_carry_their_epoch`):
+their epoch, gone flag, stored restore bucket and its index are the helper's, never
+transcribed here. Their natural-name indexes, live rows only (hub v191), are built after.
+
 The DDL carries the hub's primary keys, unique indexes, defaults and CHECK
 constraints. Foreign keys to tables outside this module (``customers``) are left
 out; the self-reference on ``table_templates.origin_template_id`` is kept.
@@ -47,6 +52,7 @@ from threetears.core.collections import DeclaredTableCollection, init_connection
 from threetears.core.collections.base import BaseCollection
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
+from threetears.core.ddl.row_epoch import BUCKET_COLUMN, EPOCH_COLUMN, GONE_COLUMN
 from threetears.core.testing.tier_parity import live_tier_parity_findings
 
 from threetears.datasources.collections import (
@@ -57,6 +63,7 @@ from threetears.datasources.collections import (
     DataSourceTableCollection,
     TableTemplateCollection,
 )
+from threetears.datasources.stamp_tables import datasource_tables_carry_their_epoch
 
 pytestmark = pytest.mark.integration
 
@@ -89,6 +96,9 @@ CREATE TABLE datasources (
 )
 """
 
+# the hub's v001 name key, among live rows only since the hub made it so (datasources' LIVE_UNIQUE_INDEXES)
+_DATASOURCES_INDEXES = ("CREATE UNIQUE INDEX idx_datasources_name ON datasources (name) WHERE NOT gone",)
+
 # ``platform.datasource_tables`` after hub v001, v006, v010, v033.
 _DATASOURCE_TABLES_DDL = """
 CREATE TABLE datasource_tables (
@@ -106,11 +116,15 @@ CREATE TABLE datasource_tables (
     date_created timestamp with time zone NOT NULL,
     date_updated timestamp with time zone NOT NULL,
     column_hash text,
-    coverage_dimension text,
-    CONSTRAINT datasource_tables_datasource_id_schema_name_table_name_key
-        UNIQUE (datasource_id, schema_name, table_name)
+    coverage_dimension text
 )
 """
+
+# the hub's v001 natural key, among live rows only since the hub made it so (datasources' LIVE_UNIQUE_INDEXES)
+_DATASOURCE_TABLES_INDEXES = (
+    "CREATE UNIQUE INDEX datasource_tables_datasource_id_schema_name_table_name_key "
+    "ON datasource_tables (datasource_id, schema_name, table_name) WHERE NOT gone",
+)
 
 # ``platform.datasource_columns`` after hub v001, v006.
 _DATASOURCE_COLUMNS_DDL = """
@@ -181,7 +195,7 @@ CREATE TABLE table_templates (
 """
 
 _TABLE_TEMPLATES_INDEXES = (
-    "CREATE UNIQUE INDEX table_templates_customer_id_name_key ON table_templates (customer_id, name)",
+    "CREATE UNIQUE INDEX table_templates_customer_id_name_key ON table_templates (customer_id, name) WHERE NOT gone",
 )
 
 # ``platform.datasource_schema_digests`` after hub v029.
@@ -196,6 +210,7 @@ CREATE TABLE datasource_schema_digests (
 )
 """
 
+#: each table as the hub's migrations left it before its v190 stamped the ``ROW_STAMPED`` ones
 _ALL_DDL: tuple[str, ...] = (
     _DATASOURCES_DDL,
     _DATASOURCE_TABLES_DDL,
@@ -203,12 +218,23 @@ _ALL_DDL: tuple[str, ...] = (
     _DATASOURCE_RELATIONS_DDL,
     *_DATASOURCE_RELATIONS_INDEXES,
     _TABLE_TEMPLATES_DDL,
-    *_TABLE_TEMPLATES_INDEXES,
     _DATASOURCE_SCHEMA_DIGESTS_DDL,
+)
+
+#: the stamped tables' natural-name indexes, live rows only as the hub's v191 left them: built after the stamp, which
+#: gives the tables the ``gone`` flag they name
+_LIVE_NAME_INDEXES: tuple[str, ...] = (
+    *_DATASOURCES_INDEXES,
+    *_DATASOURCE_TABLES_INDEXES,
+    *_TABLE_TEMPLATES_INDEXES,
 )
 
 #: columns a save stamps itself, so a case cannot choose their value
 _STAMPED: frozenset[str] = frozenset({"date_created", "date_updated"})
+
+#: the stamp a ``ROW_STAMPED`` table's every write carries (its epoch rising, its gone flag), the collection's own,
+#: and the restore bucket the L3 table derives from the key (stored, generated: no write names it)
+_ROW_STAMP: frozenset[str] = frozenset({EPOCH_COLUMN, GONE_COLUMN, BUCKET_COLUMN})
 
 
 def _when(days: int) -> datetime:
@@ -544,6 +570,43 @@ def test_every_collection_in_the_package_has_a_case() -> None:
     assert {case.collection for case in _CASES} == exported
 
 
+class _MigrationStore:
+    """the pool as a hub migration's ``DataStore`` reaches it: ``query`` and ``execute``, bound to the schema."""
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        """hold the pool.
+
+        :param pool: the pool, its connections bound to the test's schema
+        :ptype pool: asyncpg.Pool
+        """
+        self._pool = pool
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        """run a statement.
+
+        :param sql: the statement
+        :ptype sql: str
+        :param params: its parameters
+        :ptype params: Any
+        :return: its status
+        :rtype: str
+        """
+        status: str = await self._pool.execute(sql, *params)
+        return status
+
+    async def query(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        """run a read.
+
+        :param sql: the statement
+        :ptype sql: str
+        :param params: its parameters
+        :ptype params: Any
+        :return: its rows
+        :rtype: list[dict[str, Any]]
+        """
+        return [dict(row) for row in await self._pool.fetch(sql, *params)]
+
+
 @dataclass
 class _Store:
     """the pool over a fresh schema holding every hub table, and replicas over it."""
@@ -604,6 +667,11 @@ async def store(db_container: str) -> AsyncIterator[_Store]:
     assert pool is not None
     try:
         for statement in _ALL_DDL:
+            await pool.execute(statement)
+        # the stamp the hub's v190 takes, by the helper it calls: the epoch, the gone flag, the stored bucket and its
+        # index, never a transcription of them that drifts from the helper
+        await datasource_tables_carry_their_epoch(_MigrationStore(pool))
+        for statement in _LIVE_NAME_INDEXES:
             await pool.execute(statement)
         yield _Store(pool)
     finally:
@@ -672,6 +740,8 @@ async def test_every_table_column_is_owned_by_the_collection_or_listed_as_hub_ow
     }
     assert table_columns, f"no columns found for {case.table}, so this check would pass vacuously"
     accounted = set(case.row()) | set(case.hub_owned) | _STAMPED
+    if getattr(case.collection, "schema").row_epoch is not None:  # noqa: B009 - a declared collection's schema
+        accounted |= _ROW_STAMP
     assert accounted == table_columns
 
 
@@ -710,6 +780,10 @@ async def test_the_declared_schema_is_the_table(store: _Store, case: _Case) -> N
     assert live, f"no columns found for {case.table}, so this check would pass vacuously"
     schema = case.collection.schema  # type: ignore[attr-defined]
     declared = {column.name: (column.nullable, column.server_default is not None) for column in schema.columns}
+    if schema.row_epoch is not None and not schema.row_epoch.versions:
+        # the restore bucket is the L3 table's alone, rendered from the declaration (no L1, entity or write names it):
+        # stored NOT NULL, generated from the key, so no default
+        declared[BUCKET_COLUMN] = (False, False)
     assert declared == live
     assert schema.pk_columns == (case.pk,)
 
@@ -790,10 +864,16 @@ async def test_a_save_of_a_partial_row_writes_only_the_columns_it_carries(
 
     after = await store.stored(case, key)
     assert after[column] == value
-    untouched = {name for name in before if name not in partial}
+    # a stamped row's epoch rises on every write: it is the write's, not a column the partial row leaves alone
+    untouched = {name for name in before if name not in partial and name != "epoch"}
     assert {name: after[name] for name in untouched} == {name: before[name] for name in untouched}
-    # the handle holds the row as L3 holds it, not the partial row it sent.
-    assert {name: entity.to_dict()[name] for name in after} == after
+    # the handle holds the row as L3 holds it, not the partial row it sent (a live row's gone flag is no field of it,
+    # nor is the restore bucket, the L3 table's alone)
+    assert after.get("gone") in (None, False)
+    l3_only = {GONE_COLUMN, BUCKET_COLUMN}
+    assert {name: entity.to_dict()[name] for name in after if name not in l3_only} == {
+        name: value for name, value in after.items() if name not in l3_only
+    }
 
 
 #: what each partial row of ``_PARTIAL_UPDATES`` lacks for an insert, in declared column order

@@ -349,6 +349,17 @@ def _ns() -> str:
     return get_default_namespace()
 
 
+def _ns_or(namespace: str | None) -> str:
+    """the namespace a builder was given, or the process's default when it was given none.
+
+    :param namespace: the caller's own namespace, or None
+    :ptype namespace: str | None
+    :return: namespace prefix
+    :rtype: str
+    """
+    return namespace if namespace is not None else get_default_namespace()
+
+
 class Subjects:
     """factory for every canonical 3tears / 3tears NATS subject family.
 
@@ -584,16 +595,19 @@ class Subjects:
     # ------------------------------------------------------------------
 
     @classmethod
-    def tools_register(cls) -> Subject:
+    def tools_register(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for tool-pod registration with registry.
 
+        :param namespace: the subject namespace; the process's default when omitted. explicit for a server that
+            knows its own (:class:`threetears.agent.tools.ToolServer`), so two in one process never share one
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.register``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.register", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.tools.register", kind="point")
 
     @classmethod
-    def tools_heartbeat(cls, pod_id: str | UUID) -> Subject:
+    def tools_heartbeat(cls, pod_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """publish subject for one tool-pod's heartbeat.
 
         ``pod_id`` is a single UUID token for a Tool Pod, or the
@@ -604,10 +618,13 @@ class Subjects:
 
         :param pod_id: tool routing pod identifier (single token or composite)
         :ptype pod_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted. explicit for a server that
+            knows its own (:class:`threetears.agent.tools.ToolServer`), so two in one process never share one
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.heartbeat.{pod_id}``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.heartbeat.{_routing_token(pod_id)}", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.tools.heartbeat.{_routing_token(pod_id)}", kind="point")
 
     @classmethod
     def tools_heartbeat_wildcard(cls) -> Subject:
@@ -644,13 +661,16 @@ class Subjects:
         return Subject(path=f"{_ns()}.tools.heartbeat.{sanitize_subject_segment(agent_id)}.>", kind="pattern")
 
     @classmethod
-    def tools_discover(cls) -> Subject:
+    def tools_discover(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for agent -> registry tool catalog discovery.
 
+        :param namespace: the subject namespace; the process's default when omitted. explicit for a server that
+            knows its own (:class:`threetears.agent.tools.ToolServer`), so two in one process never share one
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.discover``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.discover", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.tools.discover", kind="point")
 
     @classmethod
     def tools_call(cls) -> Subject:
@@ -662,7 +682,7 @@ class Subjects:
         return Subject(path=f"{_ns()}.tools.call", kind="point")
 
     @classmethod
-    def tools_internal(cls, pod_id: str | UUID) -> Subject:
+    def tools_internal(cls, pod_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """request/reply subject for registry -> tool-pod proxied call.
 
         ``pod_id`` is a single UUID token for a Tool Pod, or the
@@ -676,10 +696,13 @@ class Subjects:
 
         :param pod_id: target tool routing pod identifier (single token or composite)
         :ptype pod_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted. explicit for a server that
+            knows its own (:class:`threetears.agent.tools.ToolServer`), so two in one process never share one
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.internal.{pod_id}``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.internal.{_routing_token(pod_id)}", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.tools.internal.{_routing_token(pod_id)}", kind="point")
 
     @classmethod
     def tools_internal_wildcard(cls) -> Subject:
@@ -716,7 +739,7 @@ class Subjects:
         return Subject(path=f"{_ns()}.tools.internal.{sanitize_subject_segment(agent_id)}.>", kind="pattern")
 
     @classmethod
-    def tools_probe(cls, pod_id: str | UUID) -> Subject:
+    def tools_probe(cls, pod_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """request/reply subject for liveness probe against one tool pod.
 
         ``pod_id`` is a single UUID token for a Tool Pod, or the
@@ -725,10 +748,13 @@ class Subjects:
 
         :param pod_id: target tool routing pod identifier (single token or composite)
         :ptype pod_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted. explicit for a server that
+            knows its own (:class:`threetears.agent.tools.ToolServer`), so two in one process never share one
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.probe.{pod_id}``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.probe.{_routing_token(pod_id)}", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.tools.probe.{_routing_token(pod_id)}", kind="point")
 
     @classmethod
     def tools_probe_wildcard(cls) -> Subject:
@@ -913,7 +939,7 @@ class Subjects:
         )
 
     @classmethod
-    def tools_result_pod_wildcard(cls, pod_id: str | UUID) -> Subject:
+    def tools_result_pod_wildcard(cls, pod_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """standing publish-grant pattern for ONE tool pod's own results.
 
         minted from the pod's own id at every connect, so a reconnect re-mints
@@ -922,10 +948,13 @@ class Subjects:
 
         :param pod_id: the connecting pod's own routing identifier
         :ptype pod_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted. explicit for a server that
+            knows its own (:class:`threetears.agent.tools.ToolServer`), so two in one process never share one
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.result.{pod_id}.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.result.{_routing_token(pod_id)}.>", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.tools.result.{_routing_token(pod_id)}.>", kind="pattern")
 
     @classmethod
     def tools_result_agent_subtree(cls, agent_id: str | UUID) -> Subject:
@@ -1083,16 +1112,19 @@ class Subjects:
         return Subject(path=f"{_ns()}.hub.handshake", kind="point")
 
     @classmethod
-    def hub_jwks(cls) -> Subject:
+    def hub_jwks(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for the Hub identity-token JWKS fetched by verifiers.
 
         The registry proxy + tool pods request this to fetch the public keys identity tokens are
         signed under, then verify tokens against it before RBAC (platform-auth Option B).
 
+        :param namespace: the subject namespace; the process's default when omitted. explicit for a client that
+            knows its own (the resolvers and JWKS provider a :class:`threetears.agent.tools.ToolServer` provisions)
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.jwks``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.jwks", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.jwks", kind="point")
 
     @classmethod
     def hub_secrets_request(cls) -> Subject:
@@ -1126,7 +1158,7 @@ class Subjects:
         return Subject(path=f"{_ns()}.hub.object.commit", kind="point")
 
     @classmethod
-    def hub_object_resolve(cls) -> Subject:
+    def hub_object_resolve(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for resolving an object id to its stored key.
 
         The consuming agent asks the hub to resolve an ``object_id`` to its
@@ -1134,10 +1166,13 @@ class Subjects:
         derives the owning customer, and returns the key only when the row is
         owned by that tenant (fail-closed).
 
+        :param namespace: the subject namespace; the process's default when omitted. explicit for a client that
+            knows its own (the resolvers and JWKS provider a :class:`threetears.agent.tools.ToolServer` provisions)
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.object.resolve``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.object.resolve", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.object.resolve", kind="point")
 
     @classmethod
     def hub_memory_namespace_ensure(cls) -> Subject:
@@ -1158,7 +1193,7 @@ class Subjects:
         return Subject(path=f"{_ns()}.hub.memory.namespace.ensure", kind="point")
 
     @classmethod
-    def hub_engagement_scope(cls) -> Subject:
+    def hub_engagement_scope(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for resolving an engagement's authorized target scope.
 
         A consuming TOOL POD asks the hub for the in-scope targets of the
@@ -1169,10 +1204,13 @@ class Subjects:
         only when the engagement is owned by that tenant (fail-closed). The
         read-side twin of :meth:`hub_object_resolve`.
 
+        :param namespace: the subject namespace; the process's default when omitted. explicit for a client that
+            knows its own (the resolvers and JWKS provider a :class:`threetears.agent.tools.ToolServer` provisions)
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.engagement.scope``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.engagement.scope", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.engagement.scope", kind="point")
 
     @classmethod
     def hub_audit_anonymize(cls) -> Subject:
@@ -2098,6 +2136,22 @@ class Subjects:
         return Subject(path=f"{namespace or _ns()}.l3.truncate", kind="point")
 
     @classmethod
+    def l3_noted_keys(cls, *, namespace: str | None = None) -> Subject:
+        """request/reply subject for agent -> L3 broker read of a page of the keys a commit's change notes name.
+
+        For a copy follower holding a keys-unknown epoch record whose commit named too many rows to record: the
+        broker reads the notes of one of the caller's own tables in the record's bracket, of the caller's own
+        schema's tenant only, a page at a time.
+
+        :param namespace: the subject namespace, for a client built on an explicit one; the
+            process default when ``None``
+        :ptype namespace: str | None
+        :return: subject ``{ns}.l3.noted_keys``
+        :rtype: Subject
+        """
+        return Subject(path=f"{namespace or _ns()}.l3.noted_keys", kind="point")
+
+    @classmethod
     def l3_load_files(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for agent -> L3 broker bulk load of one of its own tables from files.
 
@@ -2115,23 +2169,45 @@ class Subjects:
         return Subject(path=f"{namespace or _ns()}.l3.load_files", kind="point")
 
     @classmethod
+    def l3_load_lane_files(cls, *, namespace: str | None = None) -> Subject:
+        """request/reply subject for a bulk load of one of the caller's own tables under a ``ScopeEpochs`` writer lane:
+        the :meth:`l3_load_files` request naming the lane and its write in progress, whose scope touch the broker
+        writes on the lane's marks.
+
+        WHY a subject of its own (the expand step): a hub built before lanes would take the lane field on
+        ``l3.load_files`` as unknown, ignore it and stamp the scopes' own rows, a load its lane's commit never moves. No
+        hub before it serves (or grants) this subject, so a lane load sent to one is refused at once (no responder,
+        or the subject not granted), never mis-stamped; a default-lane load stays on ``l3.load_files``, as ever.
+
+        :param namespace: the subject namespace, for a client built on an explicit one; the
+            process default when ``None``
+        :ptype namespace: str | None
+        :return: subject ``{ns}.l3.load_lane_files``
+        :rtype: Subject
+        """
+        return Subject(path=f"{namespace or _ns()}.l3.load_lane_files", kind="point")
+
+    @classmethod
     def l3_tx(
         cls,
-        op: Literal["begin", "execute", "fetchrow", "fetch", "copy", "commit", "rollback"],
+        op: Literal["begin", "execute", "fetchrow", "fetch", "copy", "delete_prefixes", "commit", "rollback"],
         *,
         namespace: str | None = None,
     ) -> Subject:
         """request/reply subject for L3 broker explicit-transaction operations.
 
-        the platform broker exposes seven per-op subjects (versus the
+        the platform broker exposes per-op subjects (versus the
         original four-method shape) so DML ``execute``, single-row
         ``fetchrow``, multi-row ``fetch`` and the bulk ``copy`` are
         addressable independently from a generic ``exec``. the asyncpg
         session on the broker side dispatches each op to the matching
         connection method without pre-classifying the SQL verb.
+        ``delete_prefixes`` carries no SQL: a table and its key prefixes,
+        whose rows the broker deletes in the session and whose commit it
+        records by those prefixes (3tears ``SqlL3Backend.delete_prefixes``).
 
         :param op: transaction operation phase
-        :ptype op: Literal["begin", "execute", "fetchrow", "fetch", "copy", "commit", "rollback"]
+        :ptype op: Literal["begin", "execute", "fetchrow", "fetch", "copy", "delete_prefixes", "commit", "rollback"]
         :param namespace: the subject namespace, for a client built on an explicit one; the
             process default when ``None``
         :ptype namespace: str | None

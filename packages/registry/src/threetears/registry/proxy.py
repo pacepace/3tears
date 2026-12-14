@@ -9,13 +9,15 @@ NATS request-reply.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import warnings
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid7
 
+from threetears.core.task_registry import KeyedTaskRegistry
 from threetears.core.wire import TolerantWireModel
 from pydantic import (
     BaseModel,
@@ -47,9 +49,11 @@ from threetears.nats import (
     NatsClientError,
     PublishError,
     RequestError,
+    RawMessageCallback,
     RequestTimeoutError,
     Subject,
     Subjects,
+    SubscriptionHandle,
     reply_subject_is_owned_by_agent,
     reply_subject_prefix_for_agent,
     requires_async_result,
@@ -80,9 +84,8 @@ _RESULT_DELIVERY_ATTEMPTS = 3
 _RESULT_DELIVERY_RETRY_SECONDS = 2.0
 
 if TYPE_CHECKING:
-    from threetears.core.coordination.replay_guard import ReplayGuard
+    from threetears.core.coordination.replay_guard import ReplayLedger
     from threetears.core.security import DelegatedTokenSigner, ProxyAssertionSigner
-    from threetears.nats import NatsClient, Subscription
 
 __all__ = [
     "CallProxy",
@@ -289,6 +292,60 @@ class _CallRoute:
         self.context: CallContext | None = None
 
 
+class ProxyResultWaiter(Protocol):
+    """what the proxy uses of a durable result waiter: one answer awaited, then closed.
+
+    :class:`~threetears.nats.JetStreamResultWaiter` is one.
+    """
+
+    async def wait(self, *, timeout: timedelta) -> bytes:
+        """the one answer, within ``timeout``."""
+        ...
+
+    async def close(self) -> None:
+        """give up the waiter's consumer."""
+        ...
+
+
+class CallProxyTransport(Protocol):
+    """what :class:`CallProxy` uses of its NATS client: the call subscription, the forward to a tool pod, the
+    replies, and the durable result path. :class:`~threetears.nats.NatsClient` satisfies it, and so does an
+    in-memory test double.
+    """
+
+    async def subscribe(
+        self,
+        *,
+        subject: Subject | str | None = None,
+        cb: RawMessageCallback | None = None,
+        queue: str | None = None,
+    ) -> SubscriptionHandle:
+        """subscribe ``cb`` to ``subject`` in ``queue``."""
+        ...
+
+    async def unsubscribe(self, sub: SubscriptionHandle) -> None:
+        """end a subscription."""
+        ...
+
+    async def request_raw(self, *, subject: Subject, payload: bytes, timeout: timedelta) -> bytes:
+        """send raw bytes and await the raw reply."""
+        ...
+
+    async def publish_reply(self, *, reply_subject: str, message: BaseModel) -> None:
+        """answer a request's reply subject with a model."""
+        ...
+
+    async def jetstream_publish(self, *, subject: Subject, payload: bytes) -> None:
+        """publish a durable result."""
+        ...
+
+    async def jetstream_result_waiter(
+        self, *, subject: Subject, stream: str, wait_budget: timedelta
+    ) -> ProxyResultWaiter:
+        """open a waiter for the one answer on ``subject``."""
+        ...
+
+
 class CallProxy:
     """proxies tool calls from callers -- agents, tool pods, the hub -- to tool pods.
 
@@ -302,7 +359,7 @@ class CallProxy:
         self,
         catalog: ToolCatalog,
         authorizer: AgentToolAuthorizer,
-        pop_replay_guard: "ReplayGuard",
+        pop_replay_guard: "ReplayLedger",
         limit_guard: LimitGuard,
         namespace: str = "3tears",
         timeout: float | None = None,
@@ -336,7 +393,7 @@ class CallProxy:
             sized for a verifier future tolerance of at least
             :data:`~threetears.core.security.ISSUE_TIME_FUTURE_TOLERANCE`, which is how far ahead
             of its clock the proxy accepts a pop ``iat``
-        :ptype pop_replay_guard: ReplayGuard
+        :ptype pop_replay_guard: ReplayLedger
         :param limit_guard: pre-call spend gate; REQUIRED. every tool dispatch is
             gated through the limit guard after the pop check and before catalog
             routing -- no silent-bypass path, same discipline as ``authorizer``. the
@@ -427,9 +484,10 @@ class CallProxy:
         pop_replay_guard.require_covers(ISSUE_TIME_FUTURE_TOLERANCE)
         self._pop_replay_guard = pop_replay_guard
         self._inflight_gauge = inflight_gauge or InflightRequestsGauge("threetears_registry_inflight_requests")
-        self._nc: "NatsClient | None" = None
-        self._sub: "Subscription | None" = None
-        self._active_tasks: set[asyncio.Task[None]] = set()
+        self._nc: CallProxyTransport | None = None
+        self._sub: SubscriptionHandle | None = None
+        # one strong reference per in-flight call (asyncio holds tasks weakly), keyed by a uuid per call
+        self._active_tasks = KeyedTaskRegistry()
 
     @property
     def subscription_active(self) -> bool:
@@ -447,7 +505,7 @@ class CallProxy:
         """
         return self._sub is not None
 
-    async def start(self, nc: "NatsClient") -> None:
+    async def start(self, nc: CallProxyTransport) -> None:
         """start listening for tool call requests.
 
         DQ-B7 queue-group note: ``queue="registry"`` makes
@@ -462,8 +520,8 @@ class CallProxy:
         call, that call creates it and is refused as a replay it is not. binding here puts the
         creation time before any proof this replica can receive.
 
-        :param nc: connected canonical NATS wrapper client
-        :ptype nc: NatsClient
+        :param nc: connected canonical NATS wrapper client, or anything with the surface the proxy uses
+        :ptype nc: CallProxyTransport
         :return: nothing
         :rtype: None
         :raises threetears.nats.KvError: when the pop nonce bucket cannot be opened
@@ -492,8 +550,7 @@ class CallProxy:
                 "draining in-flight tool call tasks",
                 extra={"extra_data": {"count": len(self._active_tasks)}},
             )
-            await asyncio.gather(*self._active_tasks, return_exceptions=True)
-            self._active_tasks.clear()
+            await self._active_tasks.drain()
         log.info("call proxy stopped")
 
     async def handle_call(self, msg: IncomingMessage) -> None:
@@ -511,11 +568,12 @@ class CallProxy:
         :param msg: incoming wrapper envelope containing call request
         :ptype msg: IncomingMessage
         """
+        key = uuid7()
         task = asyncio.create_task(self._process_call(msg))
-        self._active_tasks.add(task)
-        task.add_done_callback(self._call_finished)
+        self._active_tasks.register(key, task)
+        task.add_done_callback(functools.partial(self._call_finished, key))
 
-    def _call_finished(self, task: "asyncio.Task[None]") -> None:
+    def _call_finished(self, key: UUID, task: "asyncio.Task[None]") -> None:
         """forget a finished call task.
 
         a fault that ended it was recorded by :meth:`_process_call`, with the call's identity, before
@@ -523,10 +581,12 @@ class CallProxy:
         rather than reported a second time, without that identity, as asyncio's "exception was never
         retrieved".
 
+        :param key: the call's key in the in-flight registry
+        :ptype key: UUID
         :param task: the finished call task
         :ptype task: asyncio.Task[None]
         """
-        self._active_tasks.discard(task)
+        self._active_tasks.discard(key, task)
         if not task.cancelled():
             task.exception()
 
@@ -1462,11 +1522,13 @@ class CallProxy:
                         }
                     },
                 )
-                # TOOL_NOT_READY, not TOOL_UNAVAILABLE: the tool exists and has an endpoint, which
+                # TOOL_RESTARTING, not TOOL_UNAVAILABLE: the tool exists and has an endpoint, which
                 # did not take this call -- a pod restarting, or too busy to acknowledge inside the
                 # accept window. The call never started, so retrying it is safe, and the caller
                 # must be told to retry rather than that the tool does not exist (the hub answers
-                # TOOL_UNAVAILABLE with 404, and TOOL_NOT_READY with 503).
+                # TOOL_UNAVAILABLE with 404, and TOOL_RESTARTING with 503). A code of its own, not
+                # TOOL_NOT_READY (a tool still loading, for minutes): a timed caller retries this in
+                # seconds and waits out that (the hub's scheduled tool calls, RETRIED_CODES).
                 response = ProxyCallResponse(
                     success=False,
                     content="",
@@ -1474,7 +1536,7 @@ class CallProxy:
                         f"tool {full_name} did not take the call and no other endpoint can; "
                         f"the call did not run, retry shortly: {response.error}"
                     ),
-                    error_code="TOOL_NOT_READY",
+                    error_code="TOOL_RESTARTING",
                     context=request.context,
                 )
                 break

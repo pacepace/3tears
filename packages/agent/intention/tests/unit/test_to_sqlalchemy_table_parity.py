@@ -23,6 +23,7 @@ from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from threetears.agent.intention.collections import IntentionsCollection
 from threetears.core.testing.sqla_parity import assert_tables_equivalent
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 # Embedding dimension carried by the intentions reference fixture.
 # Mirrors ``threetears.agent.intention.collections._INTENTION_VECTOR_DIM``;
@@ -87,13 +88,14 @@ def _reference_intentions_table(metadata: sa.MetaData) -> sa.Table:
             sa_text("salience DESC"),
             postgresql_where=sa_text("status = 'open'"),
         ),
-        sa.Index("idx_intentions_last_surfaced", "agent_id", "last_surfaced_at"),
+        sa.Index("ix_intentions_agent_user", "agent_id", "user_id"),
         sa.Index(
             "ix_intentions_embedding_hnsw",
             "embedding",
             postgresql_using="hnsw",
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
 
 

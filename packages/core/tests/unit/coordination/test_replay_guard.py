@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
+from collections.abc import Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,10 +29,12 @@ import pytest
 
 from threetears.core.coordination import ReplayGuard
 from threetears.core.coordination import replay_guard as replay_guard_module
+from threetears.core.coordination.replay_anchor import ReplayAnchor
 from threetears.core.coordination.replay_guard import CLOCK_DRIFT_ALLOWANCE
 from threetears.core.security import ISSUE_TIME_FUTURE_TOLERANCE
 from threetears.core.testing import kv as fake_kv_module
 from threetears.nats import KvBucketNotFoundError, KvError
+from threetears.nats.kv import KvBucketLike, KvDeclaringClient
 
 from threetears.core.testing.kv import FakeNatsClient
 
@@ -49,11 +52,21 @@ def _later() -> datetime:
     return datetime.now(UTC) + 2 * _REACH
 
 
-def _guard(client: object, *, bucket_name: str = "pop_nonces", ttl_seconds: int = 120) -> ReplayGuard:
+def _unchecked(fn: Callable[..., object]) -> Callable[..., object]:
+    """call ``fn`` with what the checker refuses, on purpose: the call is the refusal under test."""
+    return fn
+
+
+async def _handed_out(bind: Callable[[], Awaitable[object]]) -> object:
+    """what ``bind`` hands its caller: the test is that it is nothing."""
+    return await bind()
+
+
+def _guard(client: KvDeclaringClient, *, bucket_name: str = "pop_nonces", ttl_seconds: int = 120) -> ReplayGuard:
     """build a guard sized for the test verifier's future tolerance.
 
-    :param client: the KV-capable client double
-    :ptype client: object
+    :param client: the KV-declaring client double
+    :ptype client: KvDeclaringClient
     :param bucket_name: bucket suffix
     :ptype bucket_name: str
     :param ttl_seconds: nonce TTL
@@ -61,7 +74,7 @@ def _guard(client: object, *, bucket_name: str = "pop_nonces", ttl_seconds: int 
     :return: the guard
     :rtype: ReplayGuard
     """
-    return ReplayGuard(client, bucket_name=bucket_name, ttl_seconds=ttl_seconds, verifier_future_tolerance=_SKEW)  # type: ignore[arg-type]
+    return ReplayGuard(client, bucket_name=bucket_name, ttl_seconds=ttl_seconds, verifier_future_tolerance=_SKEW)
 
 
 @pytest.fixture
@@ -425,7 +438,7 @@ class TestRefusingUntil:
             bucket_name="pop_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
-            anchor=_StubAnchor(created),  # type: ignore[arg-type]
+            anchor=_StubAnchor(created),
         )
         assert await guard.refusing_until() is None
         assert await guard.record_unique("first-run", issued_at=created) is True
@@ -440,7 +453,7 @@ class TestRefusingUntil:
             bucket_name="pop_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
-            anchor=_StubAnchor(created - timedelta(days=1)),  # type: ignore[arg-type]
+            anchor=_StubAnchor(created - timedelta(days=1)),
         )
         assert await guard.refusing_until() == created + _REACH
 
@@ -494,7 +507,7 @@ class TestReplayGuardWithAnAnchor:
         bucket.wipe(date_created=created)
         anchor = _StubAnchor()
         guard = ReplayGuard(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="pop_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
@@ -510,7 +523,7 @@ class TestReplayGuardWithAnAnchor:
         bucket.wipe(date_created=created)
         anchor = _StubAnchor(created - timedelta(hours=3))
         guard = ReplayGuard(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="pop_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
@@ -527,7 +540,7 @@ class TestReplayGuardWithAnAnchor:
         bucket.wipe(date_created=created)
         anchor = _StubAnchor(fails=KvError("anchor unreachable"))
         guard = ReplayGuard(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="pop_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
@@ -543,7 +556,7 @@ class TestReplayGuardWithAnAnchor:
         created = datetime.now(UTC)
         bucket.wipe(date_created=created)
         guard = ReplayGuard(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="pop_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
@@ -563,7 +576,7 @@ class TestReplayGuardWithAnAnchor:
         bucket.wipe(date_created=created)
         anchor = _StubAnchor()
         guard = ReplayGuard(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="pop_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
@@ -619,7 +632,7 @@ def _anchored_after_a_wipe(client: FakeNatsClient, service_started: datetime) ->
     :rtype: ReplayGuard
     """
     return ReplayGuard(
-        client,  # type: ignore[arg-type]
+        client,
         bucket_name="login_nonces",
         ttl_seconds=120,
         verifier_future_tolerance=_SKEW,
@@ -641,7 +654,7 @@ class TestBind:
     async def test_bind_hands_out_nothing(self, client: FakeNatsClient) -> None:
         # the bucket is the ledger's storage: a caller holding it could delete a nonce key around
         # the create-if-absent that makes a sighting single-use, and reopen a replay.
-        assert await _guard(client, bucket_name="pop_nonces").bind() is None
+        assert await _handed_out(_guard(client, bucket_name="pop_nonces").bind) is None
 
     @pytest.mark.asyncio
     async def test_bind_opens_the_bucket_once_however_often_it_is_called(self) -> None:
@@ -764,22 +777,22 @@ class _ClaimingAnchor:
         return self._claimed
 
 
-def _anchored(client: FakeNatsClient, anchor: object) -> ReplayGuard:
+def _anchored(client: FakeNatsClient, anchor: ReplayAnchor) -> ReplayGuard:
     """a guard over the shared ``login_nonces`` bucket with the given anchor.
 
     :param client: the fake broker
     :ptype client: FakeNatsClient
     :param anchor: the anchor double
-    :ptype anchor: object
+    :ptype anchor: ReplayAnchor
     :return: the guard
     :rtype: ReplayGuard
     """
     return ReplayGuard(
-        client,  # type: ignore[arg-type]
+        client,
         bucket_name="login_nonces",
         ttl_seconds=120,
         verifier_future_tolerance=_SKEW,
-        anchor=anchor,  # type: ignore[arg-type]
+        anchor=anchor,
     )
 
 
@@ -1063,7 +1076,7 @@ class TestOwnerScopedKeys:
         import hashlib
 
         guard = ReplayGuard(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="proxy_assertion_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
@@ -1078,7 +1091,7 @@ class TestOwnerScopedKeys:
     @pytest.mark.asyncio
     async def test_a_replay_is_still_refused_under_the_scope(self, client: FakeNatsClient) -> None:
         guard = ReplayGuard(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="proxy_assertion_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
@@ -1090,14 +1103,14 @@ class TestOwnerScopedKeys:
     @pytest.mark.asyncio
     async def test_two_owners_keep_two_ledgers_in_one_bucket(self, client: FakeNatsClient) -> None:
         mine = ReplayGuard(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="proxy_assertion_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
             key_scope=self._SCOPE,
         )
         theirs = ReplayGuard(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="proxy_assertion_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
@@ -1110,7 +1123,7 @@ class TestOwnerScopedKeys:
     def test_a_scope_that_is_not_one_literal_token_is_refused(self, scope: str) -> None:
         with pytest.raises(ValueError, match="key_scope"):
             ReplayGuard(
-                FakeNatsClient(),  # type: ignore[arg-type]
+                FakeNatsClient(),
                 bucket_name="proxy_assertion_nonces",
                 ttl_seconds=120,
                 verifier_future_tolerance=_SKEW,
@@ -1132,7 +1145,7 @@ class TestABindOnlyGuardLeavesTheReconnectPathAlone:
         client = FakeNatsClient(declared_buckets=("proxy_assertion_nonces",))
         recorded = _RecordingHooks(client, monkeypatch)
         guard = ReplayGuard(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="proxy_assertion_nonces",
             ttl_seconds=120,
             verifier_future_tolerance=_SKEW,
@@ -1192,16 +1205,98 @@ class TestTheGuardOwnsItsBucket:
 
     def test_a_declaring_guard_needs_a_client_that_can_declare(self) -> None:
         class _OpensOnly:
-            async def kv_bucket(self, **_: object) -> object:
-                return object()
+            async def kv_bucket(
+                self,
+                *,
+                name: str,
+                ttl: timedelta | None = None,
+                storage: str = "memory",
+                create_if_missing: bool = True,
+                history: int = 1,
+                direct: bool | None = None,
+            ) -> KvBucketLike:
+                raise AssertionError("building a guard opens no bucket")
 
         with pytest.raises(TypeError, match="ensure_kv_bucket"):
-            _guard(_OpensOnly())
+            _unchecked(_guard)(_OpensOnly())
         # a bind-only guard needs only the open
         ReplayGuard(
-            _OpensOnly(),  # type: ignore[arg-type]
+            _OpensOnly(),
             bucket_name="b",
             ttl_seconds=60,
             verifier_future_tolerance=_SKEW,
             create_if_missing=False,
         )
+
+
+class TestReplayGuardSizesItsBucket:
+    """a declaring guard bounds its bucket at the size its caller measured; a full one fails closed."""
+
+    @pytest.mark.asyncio
+    async def test_the_declaration_carries_the_bound(self) -> None:
+        bucket = AsyncMock()
+        bucket.create = AsyncMock(return_value=1)
+        bucket.date_created = AsyncMock(return_value=datetime.now(UTC))
+        spy_client = AsyncMock()
+        spy_client.ensure_kv_bucket = AsyncMock(return_value=bucket)
+        guard = ReplayGuard(
+            spy_client,
+            bucket_name="b",
+            ttl_seconds=70,
+            verifier_future_tolerance=_SKEW,
+            max_bytes=4 << 20,
+        )
+        await guard.bind()
+        kwargs = spy_client.ensure_kv_bucket.call_args.kwargs
+        # the owner reconciles max_bytes in place, so the bound reaches a bucket already live
+        assert (kwargs["max_bytes"], kwargs["owns_bucket"]) == (4 << 20, True)
+
+    @pytest.mark.asyncio
+    async def test_no_bound_declares_none(self) -> None:
+        bucket = AsyncMock()
+        bucket.date_created = AsyncMock(return_value=datetime.now(UTC))
+        spy_client = AsyncMock()
+        spy_client.ensure_kv_bucket = AsyncMock(return_value=bucket)
+        await _guard(spy_client, bucket_name="b").bind()
+        assert spy_client.ensure_kv_bucket.call_args.kwargs["max_bytes"] is None
+
+    @pytest.mark.parametrize("max_bytes", [0, -1])
+    def test_a_bound_that_holds_nothing_is_refused(self, max_bytes: int) -> None:
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            ReplayGuard(
+                FakeNatsClient(),
+                bucket_name="b",
+                ttl_seconds=70,
+                verifier_future_tolerance=_SKEW,
+                max_bytes=max_bytes,
+            )
+
+    def test_a_bind_only_guard_takes_no_bound(self) -> None:
+        # the declarer sizes the bucket; a binder's number would be silently ignored
+        with pytest.raises(ValueError, match="bind-only guard takes no max_bytes"):
+            ReplayGuard(  # type: ignore[call-overload]
+                FakeNatsClient(),
+                bucket_name="b",
+                ttl_seconds=70,
+                verifier_future_tolerance=_SKEW,
+                create_if_missing=False,
+                max_bytes=1 << 20,
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_full_bucket_refuses_the_next_nonce(self, client: FakeNatsClient) -> None:
+        # bound so small that one nonce fills it: the next fresh nonce is a write the bucket has no
+        # room for, and the guard raises rather than answering "fresh" -- the caller denies
+        guard = ReplayGuard(
+            client,
+            bucket_name="b",
+            ttl_seconds=70,
+            verifier_future_tolerance=_SKEW,
+            max_bytes=96,
+        )
+        await guard.bind()
+        assert await guard.record_unique("first", issued_at=_later()) is True
+        with pytest.raises(KvError):
+            await guard.record_unique("second", issued_at=_later())
+        # the nonce it holds is still a replay: a full bucket loses nothing it kept
+        assert await guard.record_unique("first", issued_at=_later()) is False

@@ -16,7 +16,6 @@ covers the framework half of Path-1 / 2a:
 from __future__ import annotations
 
 import dataclasses
-from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -26,6 +25,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 from langgraph.errors import GraphBubbleUp
+from langgraph.prebuilt import ToolRuntime
 from threetears.langgraph.middleware_offload import ToolResultOffloadMiddleware
 from threetears.langgraph.offload import (
     DEFAULT_OFFLOAD_THRESHOLD_CHARS,
@@ -191,6 +191,11 @@ def _make_handler(tool_map: dict[str, Any], config: RunnableConfig) -> Any:
     return _handler
 
 
+def _no_stream(chunk: Any) -> None:
+    """the stream writer of a run that streams nothing."""
+    _ = chunk
+
+
 async def _run_seam(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
     """drive :class:`ToolResultOffloadMiddleware` over the last AI message's tool calls.
 
@@ -209,7 +214,14 @@ async def _run_seam(state: dict[str, Any], config: RunnableConfig) -> dict[str, 
             tool_call=call,
             tool=tool_map.get(call["name"]),
             state=state,
-            runtime=SimpleNamespace(config=config),
+            runtime=ToolRuntime(
+                state=state,
+                context=None,
+                config=config,
+                stream_writer=_no_stream,
+                tool_call_id=call["id"],
+                store=None,
+            ),
         )
         result = await middleware.awrap_tool_call(request, _make_handler(tool_map, config))
         messages.append(result)
@@ -255,7 +267,7 @@ class TestOffloadMiddlewareSeam:
             user_id=user,
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         message = result["messages"][0]
         assert message.content == "scan stored\n\n[ctx:abc123]"
         # the offloader received the FULL content + verified identity.
@@ -283,7 +295,7 @@ class TestOffloadMiddlewareSeam:
         # content (offloaded), so the summary is preferred, not guard-dropped.
         config = _config(tool, offloader=offloader, threshold=50, conversation_id=conv, user_id=user)
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         message = result["messages"][0]
         assert offloader.calls[0]["tool_summary"] == "3 open ports"
         assert offloader.calls[0]["content"] == big
@@ -304,7 +316,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         message = result["messages"][0]
         assert message.content == "tiny"
         assert offloader.calls == []
@@ -328,7 +340,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         message = result["messages"][0]
         assert message.artifact is None
         assert offloader.calls[0]["tool_summary"] is None
@@ -347,7 +359,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        await _run_seam(state, config)  # type: ignore[arg-type]
+        await _run_seam(state, config)
         assert offloader.calls[0]["tool_summary"] is None
 
     @pytest.mark.asyncio
@@ -363,7 +375,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        await _run_seam(state, config)  # type: ignore[arg-type]
+        await _run_seam(state, config)
         assert offloader.calls[0]["tool_summary"] is None
 
     @pytest.mark.asyncio
@@ -386,7 +398,7 @@ class TestOffloadMiddlewareSeam:
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
         with pytest.raises(GraphBubbleUp):
-            await _run_seam(state, config)  # type: ignore[arg-type]
+            await _run_seam(state, config)
 
     @pytest.mark.asyncio
     async def test_no_offload_below_threshold(self) -> None:
@@ -402,7 +414,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         assert result["messages"][0].content == small
         assert offloader.calls == []
 
@@ -413,7 +425,7 @@ class TestOffloadMiddlewareSeam:
         tool = _StubTool("scan", big)
         config = _config(tool, conversation_id=uuid4(), user_id=uuid4())
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         assert result["messages"][0].content == big
 
     @pytest.mark.asyncio
@@ -430,7 +442,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         assert result["messages"][0].content == big
         assert len(offloader.calls) == 1
 
@@ -448,7 +460,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         assert result["messages"][0].content == big
 
     @pytest.mark.asyncio
@@ -470,7 +482,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         # error text rode inline; offloader was never consulted.
         assert "Tool error" in result["messages"][0].content
         assert offloader.calls == []
@@ -483,7 +495,7 @@ class TestOffloadMiddlewareSeam:
         offloader = _FakeOffloader()
         config = _config(tool, offloader=offloader, threshold=10, user_id=uuid4())
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         assert result["messages"][0].content == big
         assert offloader.calls == []
 
@@ -500,7 +512,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         # one char under the default -> stays inline.
         assert result["messages"][0].content == under
         assert offloader.calls == []
@@ -526,7 +538,7 @@ class TestOffloadMiddlewareSeam:
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
         with pytest.raises(GraphBubbleUp):
-            await _run_seam(state, config)  # type: ignore[arg-type]
+            await _run_seam(state, config)
 
     def test_protocol_is_importable(self) -> None:
         """the ToolResultOffloader Protocol is part of the public surface."""
@@ -555,7 +567,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("threetears.context_recall")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         assert result["messages"][0].content == recalled
         assert "[ctx:" not in result["messages"][0].content
         assert offloader.calls == []
@@ -574,7 +586,7 @@ class TestOffloadMiddlewareSeam:
             user_id=uuid4(),
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("threetears_context_recall")]}
-        result = await _run_seam(state, config)  # type: ignore[arg-type]
+        result = await _run_seam(state, config)
         assert result["messages"][0].content == recalled
         assert offloader.calls == []
 
@@ -595,7 +607,7 @@ class TestOffloadMiddlewareSeam:
         )
         state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
         with pytest.raises(GraphBubbleUp):
-            await _run_seam(state, config)  # type: ignore[arg-type]
+            await _run_seam(state, config)
 
 
 class TestOffloadHelpers:

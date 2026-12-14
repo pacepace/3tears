@@ -2,17 +2,40 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
+from contextlib import aclosing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import timedelta
-from typing import TYPE_CHECKING, Any, cast
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid7
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, SerializerFunctionWrapHandler, ValidationError, model_serializer
 from threetears.nats import KV_KEY_SCOPE_GRAMMAR, Subjects
 from threetears.nats.errors import PublishError
-from threetears.core.collections.epoch_change import EpochChange, EpochChangeReader, EpochWalk, walk_by_count
+from threetears.core.keyed import WholeReads
+from threetears.core.collections.delta_files import (
+    DeltaFileUnreadableError,
+    DeltaKeys,
+    delta_files_root,
+    read_delta_file_keys,
+    text_key_batch,
+)
+from threetears.core.frozen_state import frozen, with_entries, with_entry, without_entry
+from threetears.core.collections.invalidation_rows import InvalidatedRows, key_batch, row_ids
+from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
+from threetears.core.collections.epoch_change import (
+    RESET_REASON,
+    EpochChange,
+    EpochChangeReader,
+    EpochLogExtent,
+    EpochWalk,
+    complete_scopes,
+    key_text,
+    walk_by_count,
+)
 from threetears.core.collections.generation import (
     GenerationMarks,
     GenerationVerdict,
@@ -23,6 +46,7 @@ from threetears.core.collections.generation import (
 )
 from threetears.core.backends.protocol import DurableStore
 from threetears.core.backends.sql import SqlL3Backend
+from threetears.core.cache.l1_sizes import L1_SIZES
 from threetears.core.collections.scan_cache import ScanCache
 from threetears.core.exceptions import GenerationUnavailableError, InvalidL2ScopeError, L2ScopeNotConfiguredError
 from threetears.observe import contain, get_logger
@@ -30,20 +54,26 @@ from threetears.observe.metrics import counter, gauge
 
 if TYPE_CHECKING:
     from threetears.core.backends import L3Backend
+    from threetears.core.backends.protocol import L3PoolLike
     from threetears.core.collections.generation import GenerationSource
-    from threetears.core.collections.l2_first import EpochLogStore
 
     # annotation-only. `Subjects` above is a genuine runtime use, but it lives
     # in a nats-py-free submodule, so importing it eagerly costs nothing.
-    from threetears.nats import NatsClient, Subscription
+    from threetears.nats import Publisher, SubscriptionHandle, TypedSubscriber
 
 __all__ = [
     "CacheInvalidationMessage",
     "CollectionRegistry",
     "DerivedCacheRegistration",
+    "WantedFile",
 ]
 
 log = get_logger(__name__)
+
+#: the (registry, table) pairs whose key-batch caches were told the write in progress's keys as one Arrow batch
+#: (:meth:`CollectionRegistry.keys_told`): a row message of such a table reaches only the caches that take none. A
+#: context value, so it is the write's own and its tasks', never another coroutine's
+_KEYS_TOLD: Final[ContextVar[frozenset[tuple[str, str]]]] = ContextVar("threetears_keys_told", default=frozenset())
 
 # the epoch catch-up's instruments, fetched where they are moved, never held at import: a module that a
 # fresh import of the package runs again would register them twice
@@ -57,16 +87,101 @@ def _epochs_applied() -> Any:
     )
 
 
+def _unconfirmed_files_waited() -> Any:
+    return counter(
+        "collection_unconfirmed_delta_files_waited_total",
+        description="a failed load request's epochs, naming their file unconfirmed, that copies here wait for the writer "
+        "to confirm from L3 (ruling C of 2026-11-23); nothing is read from L3 by the copy",
+        label_names=("table",),
+    )
+
+
+#: how a copy is told to wait for a load's unconfirmed file (``WantedFile.why``): the wait whose file, though it reads,
+#: is read only once the writer has answered for it (``CopyFollower._await_files``), so the copy never applies the
+#: request's own file, only the one the writer wrote again from L3; or none at all, when a later record supersedes it
+UNCONFIRMED_FILE_WAIT: Final = "file_unconfirmed"
+
+
+#: every reason a followed table falls behind, and what ends it: the one list the metric's description and the
+#: ERROR are built from, so neither can leave a reason out
+BEHIND_REASONS: Final[dict[str, str]] = {
+    "record_missing": (
+        "the change log holds no record for an epoch after the mark; ends on its own once the record can be read "
+        "(after a NATS loss, when the change-note keeper's restore is labelled), otherwise at a restart"
+    ),
+    "record_unreadable": "a record could not be read; the next catch-up pass reads it again",
+    "keys_unknown": (
+        "an epoch's writer named no rows, and its record carries no notes bracket (a broker built before it, or a "
+        "lost write's recovery whose change notes could not name the rows) or this registry has no noted-keys reader; "
+        "ends at a restart (a first sight of the table)"
+    ),
+    "notes_not_covered": (
+        "an epoch's writer named too many rows to record, and the change notes no longer hold its bracket (or "
+        "the broker has no l3.noted_keys door, or did not answer); every catch-up pass asks again, and it ends "
+        "on its own when the door answers again or the change-note keeper's restore of a lost log is labelled "
+        "and the mark is at or past covered_from. A restart ends it only where the start takes the mark at the "
+        "head (a first sight); a copy follower restarted from a checkpoint older than the epoch adopts that "
+        "checkpoint's mark and meets the same hole, until a checkpoint past the epoch is loaded or an operator "
+        "forgets the table from the checkpoints (CopyCheckpoints.forget), whose next start reads it whole"
+    ),
+    "notes_unavailable": (
+        "an epoch's writer named too many rows to record, and no change-note ring is installed to name them; "
+        "every catch-up pass asks again, otherwise it ends at a restart"
+    ),
+    "replaced": (
+        "the log is under another incarnation that does not continue the mark's; ends on its own when the "
+        "change-note keeper labels its restore of the lost log and the mark is at or past covered_from, "
+        "otherwise at a restart"
+    ),
+    "record_lost": (
+        "the mark is older than the restored log's covered_from, so an epoch it missed may be one no change note "
+        "names; ends at a restart"
+    ),
+    "aged_out": (
+        "the log's retention passed the mark, so nobody can say whether the table was written since. A copy that "
+        "starts from the delta-files volume waits for the writer's full past the mark and reloads the table from it: "
+        "the writer recovers a table whose full's floor the log aged past (found by its quiet pass: after its start, "
+        "each burst of fold rounds and each quiet pass interval) and publishes it at a position the log vouches for; "
+        "the same pass keeps a quiet table's full at the log's head, so it ages out only past a writer away longer "
+        "than the retention. Any other follower: a restart ends it only where the start takes the mark at "
+        "the head (a first sight); one restarted from a checkpoint whose mark the log aged past meets it again"
+    ),
+    "notes_whole": (
+        "the change notes since the table was last current name a whole-table write (a reset, a file load, a large "
+        "copy) whose reach they cannot say; ends when the change-note keeper's restore of the log is labelled, "
+        "otherwise at a restart. Never a read of the table"
+    ),
+}
+
+
 def _epochs_behind() -> Any:
     return counter(
         "collection_epoch_behind_total",
         description=(
-            "times a followed table fell behind, by why: record_missing (L2 does not hold the epoch's change "
-            "record), keys_unknown (the record says its writer named no rows), record_unreadable, replaced (the "
-            "generation's store was replaced); the pod serves what it has"
+            "times a followed table fell behind, by why ("
+            + "; ".join(f"{reason}: {what}" for reason, what in BEHIND_REASONS.items())
+            + "); the pod serves what it holds"
         ),
         label_names=("table", "reason"),
     )
+
+
+#: why a process drops a table whole from its caches, counted by table and why (``collection_whole_table_drops_total``);
+#: a load or a clear names its key prefixes and drops nothing whole
+WHOLE_TABLE_DROPS: Final = WholeReads(
+    "collection_whole_table_drops_total",
+    subject="tables a process dropped whole from its caches",
+    whys={
+        "reset": "an operator's reset (SchemaBackedCollection.reset), here or in an epoch record naming reason='reset'",
+        # TODO(3tears 0.96.0 contract step, dated 2026-11-09): zero once no 0.94-or-older writer is left to record one
+        "whole_record": "an epoch record naming the whole table with no key prefix and no reason: an older writer's",
+        "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
+    },
+    expected={"reset", "local"},
+)
+
+# TODO(3tears 0.96.0 contract step, dated 2026-11-10): WHOLE_TABLE_DROPS.whys, kept one release for its importers
+WHOLE_TABLE_DROP_WHYS: Final[Mapping[str, str]] = WHOLE_TABLE_DROPS.whys
 
 
 def _tables_behind() -> Any:
@@ -76,7 +191,7 @@ def _tables_behind() -> Any:
     )
 
 
-def _as_l3_backend(l3_pool: Any) -> Any:
+def _as_l3_backend(l3_pool: L3PoolLike | None) -> L3Backend | DurableStore | None:
     """normalize a raw L3 transport to a :class:`DurableStore`-capable backend.
 
     The collection CRUD lifecycle routes through the structured
@@ -89,15 +204,44 @@ def _as_l3_backend(l3_pool: Any) -> Any:
     structured ops (which generate SQL). ``None`` passes through.
 
     :param l3_pool: a raw transport, a ``DurableStore`` backend, or ``None``.
-    :ptype l3_pool: Any
+    :ptype l3_pool: L3PoolLike | None
     :return: a ``DurableStore``-capable backend, or ``None``.
-    :rtype: Any
+    :rtype: L3Backend | DurableStore | None
     """
     if l3_pool is None:
         return None
     if isinstance(l3_pool, DurableStore):
         return l3_pool
     return SqlL3Backend(l3_pool)
+
+
+#: the rows of a page applied between yields to the event loop
+_NOTED_ROWS_PER_YIELD: Final = 500
+
+#: why the notes could not name an epoch's keys, as a reader answers it -> the reason this registry is behind
+#: how far a follower's clock may run ahead of the database's: a notes bracket from it starts this much earlier
+_NOTES_CLOCK_SKEW: Final = timedelta(seconds=60)
+
+_NOTES_BEHIND: Final[dict[str, str]] = {"not_covered": "notes_not_covered", "notes_unavailable": "notes_unavailable"}
+
+
+async def _noted_pages(
+    reader: NotedKeysReader, table: str, noted_between: tuple[datetime, datetime]
+) -> AsyncGenerator[NotedKeysPage | str]:
+    """a keys-unknown commit's noted keys, a page at a time, each read only once the one before is consumed.
+
+    :param reader: what reads the change notes
+    :ptype reader: NotedKeysReader
+    :param table: the table
+    :ptype table: str
+    :param noted_between: the commit's notes bracket
+    :ptype noted_between: tuple[datetime, datetime]
+    :return: each page; or, last, the :data:`BEHIND_REASONS` key of why the notes cannot name the keys
+    :rtype: AsyncGenerator[NotedKeysPage | str]
+    """
+    async with aclosing(noted_key_pages(reader, table, noted_between)) as pages:
+        async for page in pages:
+            yield page if isinstance(page, NotedKeysPage) else _NOTES_BEHIND.get(page, "notes_unavailable")
 
 
 class CacheInvalidationMessage(BaseModel):
@@ -154,9 +298,16 @@ class CacheInvalidationMessage(BaseModel):
         ``None`` when the collection declares none, or the write saw no row
         (an eviction that names only a key).
 
-    Every field after ``ids`` is optional and was added after the envelope first
-    shipped; a receiver that predates one ignores it, and a message without it is
-    handled as it was before the field existed.
+    :ivar rows: a write of many rows: every row it names, each handled exactly as a message of its own would be
+        (and each counted toward ``bump_rows``), its keys packed as Arrow lays out text (:class:`InvalidatedRows`), so
+        a receiver hands a copy one Arrow batch with no Python object a key. ``ids`` is then empty and ``columns``
+        ``None``; ``table``, ``origin``, ``l2_current_scope``, ``generation`` and ``bump_rows`` are every row's.
+        ``None`` for a message naming one row, which names it in ``ids``. Every write of many rows a
+        :class:`BaseCollection` makes goes so (decided 2026-11-25, one cutover: a receiver from before the field
+        evicted only a message's first row).
+
+    Every field after ``ids`` but ``rows`` is optional and was added after the envelope first shipped; a message
+    without it is handled as it was before the field existed.
     """
 
     table: str
@@ -166,6 +317,77 @@ class CacheInvalidationMessage(BaseModel):
     generation: str | None = None
     bump_rows: int | None = None
     columns: dict[str, str | None] | None = None
+    rows: InvalidatedRows | None = None
+
+    @model_serializer(mode="wrap")
+    def _leave_out_rows_when_none(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """the message as serialized, without ``rows`` when it names one row in ``ids``: a one-row message is the
+        message it always was, byte for byte.
+
+        :param handler: pydantic's serializer
+        :ptype handler: SerializerFunctionWrapHandler
+        :return: the fields
+        :rtype: dict[str, Any]
+        """
+        fields: dict[str, Any] = handler(self)
+        if fields.get("rows") is None:
+            fields.pop("rows", None)
+        return fields
+
+    @property
+    def row_count(self) -> int:
+        """how many rows this message names: one, or :attr:`rows`' count.
+
+        :return: the count
+        :rtype: int
+        """
+        return 1 if self.rows is None else self.rows.count
+
+    def each_row(self, start: int = 0, stop: int | None = None) -> list[CacheInvalidationMessage]:
+        """this message as one message a row, in order, from row ``start`` to ``stop``: itself when it names one row.
+        A Python object a row: built only where a row is applied one at a time (a collection's L1 and L2, a cache that
+        takes rows), a run at a time there (``CollectionRegistry._hear_broadcast``), never for a cache that takes key
+        batches (:func:`~threetears.core.collections.invalidation_rows.key_batch`).
+
+        :param start: the first row
+        :ptype start: int
+        :param stop: the row after the last; ``None`` is every row to the end
+        :ptype stop: int | None
+        :return: the messages, in order
+        :rtype: list[CacheInvalidationMessage]
+        """
+        rows = self.rows
+        if rows is None:
+            return [self] if start == 0 and (stop is None or stop > 0) else []
+        columns = rows.columns
+        return [
+            CacheInvalidationMessage(
+                table=self.table,
+                ids=ids,
+                origin=self.origin,
+                l2_current_scope=self.l2_current_scope,
+                generation=self.generation,
+                bump_rows=self.bump_rows,
+                columns=None if columns is None else columns[at],
+            )
+            for at, ids in enumerate(row_ids(rows, start, stop), start=start)
+        ]
+
+    @classmethod
+    def of_slice(cls, table: str, prefix: Mapping[str, str]) -> CacheInvalidationMessage:
+        """a slice a load or a clear reaches (a key prefix) as the row message its columns make: the prefix's columns
+        and values as :attr:`columns`, no key. A derived cache whose row handler evicts by declared columns hands it the
+        slice (``on_partition``) and drops the entries under it alone; a handler that needs the row's key drops as for
+        a row that does not say what it reaches, as it already does.
+
+        :param table: the table
+        :ptype table: str
+        :param prefix: the key prefix, column onto its value as text
+        :ptype prefix: Mapping[str, str]
+        :return: the message
+        :rtype: CacheInvalidationMessage
+        """
+        return cls(table=table, ids=[], columns=dict(prefix))
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,11 +435,75 @@ class DerivedCacheRegistration:
     :ivar on_caught_up: called when this registry's mark for the table moves after a catch-up: every
         epoch up to it is applied here, so a cache that stamps what it derives with the mark may take
         it; ``None`` for a cache that keeps no stamp
+    :ivar on_first_sight: called when this registry first sights the table's generation and takes it as
+        its mark: a cache that keeps its own marks starts them from it. Nothing is dropped: what the
+        cache holds was derived after following began. ``None`` falls back to :attr:`on_caught_up`
+    :ivar on_partition: called, in place of :attr:`on_table_dropped`, when a whole-table change is a load or a clear
+        whose reach the record names (:attr:`~threetears.core.collections.epoch_change.EpochChange.prefixes`, or an
+        older writer's :attr:`~threetears.core.collections.epoch_change.EpochChange.partition`): once per key prefix,
+        the columns its rows hold and their values. Every derived cache takes it (decision 33): it drops only what is
+        under the slice, never everything derived from the table. A cache that evicts by a row's declared columns can
+        hand the slice to its row handler as :meth:`CacheInvalidationMessage.of_slice` makes it
+    :ivar on_table_reset: called, in place of :attr:`on_table_dropped`, when the table is reset by an operator (a
+        record naming :data:`~threetears.core.collections.epoch_change.RESET_REASON`): a copy reads it again as on a
+        first start. It is given the reset's generation token when the record named it, else None (a reset made in
+        this process is told before its advance is written): a copy that loads the table from a full on the
+        delta-files volume takes only a full at or past that token. ``None`` drops the table
+    :ivar on_file_prefixes: called, in place of :attr:`on_partition`, when a load's or a clear's record names its
+        delta file (a table that opts in): the key prefixes the file clears (none for a load that replaced none) and
+        the epoch, before each key the file names is told as a row message stamped with the epoch. A copy clears its
+        own rows under them and applies the file's rows, reading no L3 (decision 23). ``None`` takes ``on_partition``
+    :ivar on_file_wanted: called, in place of everything above, when an epoch the registry applies from its delta file
+        (a load's or a clear's, :attr:`on_file_prefixes`; a commit too big to list its rows, decision 21) finds the
+        file missing or unreadable (:class:`WantedFile`). A copy then waits for the writer to recreate it and reads
+        nothing from L3 (decision 29). ``None`` keeps the paths before it: the record's prefixes for a load or a
+        clear, the change notes for a commit too big to list
+    :ivar on_keys: called, in place of :attr:`on_row` a key, with an epoch's keys as ONE Arrow batch: an epoch
+        record's rows, a delta file's keys (a commit too big to list, a load's or a clear's). The batch holds one
+        row a key, its key columns' values as text in key order, named ``k0``, ``k1``, ...; the epoch is the one each
+        row message would have carried. A copy keeps it as it is: never a Python object a key (decision 35). ``None``
+        is told each key by ``on_row``
     """
 
     on_row: Callable[[CacheInvalidationMessage], None]
     on_table_dropped: Callable[[], None]
+    on_partition: Callable[[Mapping[str, str]], None]
     on_caught_up: Callable[[], None] | None = None
+    on_first_sight: Callable[[], None] | None = None
+    on_table_reset: Callable[[str | None], None] | None = None
+    on_file_prefixes: Callable[[Sequence[Mapping[str, str]], str], None] | None = None
+    on_file_wanted: Callable[[WantedFile], None] | None = None
+    on_keys: Callable[[Any, str | None], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WantedFile:
+    """an epoch's delta file the registry could not apply, told to each derived cache that waits for files.
+
+    :ivar table: the table
+    :ivar epoch: the epoch whose record names the file
+    :ivar file: the file's name under the delta files' directory, as the record names it
+    :ivar why: ``file_missing`` (not on the volume, or no volume mounted), ``file_unreadable`` (there, and not a
+        delta file of the table: :class:`~threetears.core.collections.delta_files.DeltaFileUnreadableError`), or
+        :data:`UNCONFIRMED_FILE_WAIT` (a failed load request's file, which reads, and is applied only once the writer
+        has written it again from L3)
+    :ivar keys_unknown: the record lists no rows (a commit too big to list, decision 21): its keys are only in the file,
+        so the writer cannot recreate it by key and recovers the table instead (decision 28); otherwise the record
+        names its key prefixes (a load's or a clear's) and the file is recreated under its name
+    :ivar scopes: for a commit too big to list, the scopes (states, ``state:CA``) its record names it wrote, when the
+        record marks them complete (:func:`~threetears.core.collections.epoch_change.complete_scopes`, read off its
+        delta file's rows), sorted and each once: a copy whose file the current full covers loads only these states'
+        parts of it (decision 54 (c)). ``None`` when the record names none or does not mark them complete (too many
+        scopes, an older writer, a table declaring no state scope) or names its rows or prefixes instead (a keyed
+        record's keys are heard at the epoch; a load's or a clear's prefixes are told beside this)
+    """
+
+    table: str
+    epoch: str
+    file: str
+    why: str
+    keys_unknown: bool
+    scopes: tuple[str, ...] | None = None
 
 
 def _write_generation_kind(collection: Any) -> str:
@@ -252,7 +538,7 @@ class CollectionRegistry:
     def __init__(self) -> None:
         self._l1_backend: Any = None
         self._l2_client: Any = None
-        self._l3_pool: L3Backend | None = None
+        self._l3_pool: L3Backend | DurableStore | None = None
         # The leading segment of every L2 key this registry's collections write
         # (``{scope}.{table}.{body}``). One per registry, because a registry is
         # the unit a principal wires: the scope is the sharing boundary, so every
@@ -273,26 +559,28 @@ class CollectionRegistry:
         # It lives here rather than as a literal in ``base.py`` so one
         # deployment's bucket-ownership policy is not baked into the library.
         self._l2_create_if_missing: bool = True
-        self._collections: dict[str, Any] = {}  # table_name -> collection instance
-        self._overrides: dict[str, dict[str, Any]] = {}  # table_name -> {l1_backend, l2_client, l3_pool}
+        # table_name -> collection instance; every map below is an immutable value replaced whole on change
+        self._collections: Mapping[str, Any] = frozen()
+        self._overrides: Mapping[str, Mapping[str, Any]] = frozen()  # table_name -> {l1_backend, l2_client, l3_pool}
         # The write generation a negative-caching collection stamps its absences with. One per
         # registry: every collection on it answers to the same principal's view of the world.
         self._generation_source: GenerationSource | None = None
-        self._write_marks_schema: str | None = None
-        self._epoch_log: EpochLogStore | None = None
+        self._l3_schema: str | None = None
         # Per followed table, the last write generation whose writes this registry has accounted
         # for. Empty until a table is followed (:meth:`follow_generation`).
         self._generation_marks = GenerationMarks()
         # table -> every follower's answer to whether its generation watch is running now
-        self._watching: dict[str, list[Callable[[], bool]]] = {}
+        self._watching: Mapping[str, tuple[Callable[[], bool], ...]] = frozen()
         # table -> why this registry is behind on it: an epoch whose change it could not apply. It keeps
         # serving what it holds, its derived caches included, and says so (log, counter, gauge).
-        self._behind: dict[str, str] = {}
+        self._behind: Mapping[str, str] = frozen()
+        # names the keys of an epoch whose writer named too many rows to record, from the change notes: the bus's
+        # l3.noted_keys door, taken from an L3 transport that has one (:meth:`configure`), or set
+        self._noted_keys: NotedKeysReader | None = None
         # table_name -> the caches derived from it, in registration order.
-        self._derived_caches: dict[str, list[DerivedCacheRegistration]] = {}
+        self._derived_caches: Mapping[str, tuple[DerivedCacheRegistration, ...]] = frozen()
         #: when the last catch_up_l2_generations pass ran, by time.monotonic(); None while none has
         self._l2_caught_up_at: float | None = None
-        #: how long a followed L2-kept table may go unjudged before the registry warns
         # Per-registry (effectively per-pod) identity stamped on every
         # invalidation this registry publishes, so its own listener can
         # skip self-published messages and avoid evicting rows it just
@@ -307,14 +595,14 @@ class CollectionRegistry:
         # handle it describes. The client is retained solely so ``stop`` can
         # route the unsubscribe back through it, keeping the client's own
         # subscription bookkeeping correct.
-        self._nats_client: NatsClient | None = None
-        self._invalidation_subscription: Subscription | None = None
+        self._nats_client: TypedSubscriber | None = None
+        self._invalidation_subscription: SubscriptionHandle | None = None
 
     def configure(
         self,
         l1_backend: Any = None,
         l2_client: Any = None,
-        l3_pool: L3Backend | None = None,
+        l3_pool: L3PoolLike | None = None,
         kv_key_scope: str | None = None,
         l2_create_if_missing: bool | None = None,
     ) -> None:
@@ -339,8 +627,10 @@ class CollectionRegistry:
         :ptype l1_backend: Any
         :param l2_client: default NATS client backing L2, or ``None`` to leave it unchanged
         :ptype l2_client: Any
-        :param l3_pool: default durable L3 backend, or ``None`` to leave it unchanged
-        :ptype l3_pool: L3Backend | None
+        :param l3_pool: default durable L3, or ``None`` to leave it unchanged. a ``DurableStore``
+            (``SqlL3Backend``, a git store) is held as given; a raw asyncpg-shaped pool (asyncpg's
+            ``Pool``, ``NatsProxyL3Backend``) is wrapped in a ``SqlL3Backend`` (:func:`_as_l3_backend`)
+        :ptype l3_pool: L3PoolLike | None
         :param kv_key_scope: the leading segment of every L2 key this registry's collections
             write, from :func:`threetears.nats.kv_key_scope_for`; ``None`` leaves it unchanged
         :ptype kv_key_scope: str | None
@@ -367,6 +657,8 @@ class CollectionRegistry:
             self._kv_key_scope = kv_key_scope
         if l1_backend is not None:
             self._l1_backend = l1_backend
+            # its tables' rows and bytes measured every minute, off the loop (threetears.core.cache.l1_sizes)
+            L1_SIZES.watch(l1_backend)
             # a cache built over the previous backend would keep answering from
             # it; drop it so the next access rebuilds over the new one.
             self._scan_cache = None
@@ -374,6 +666,9 @@ class CollectionRegistry:
             self._l2_client = l2_client
         if l3_pool is not None:
             self._l3_pool = _as_l3_backend(l3_pool)
+            if isinstance(l3_pool, NotedKeysReader):
+                # the pod's broker transport names a keys-unknown epoch's keys from the notes, on its own tenant
+                self._noted_keys = l3_pool
         if self._l2_client is not None and self._kv_key_scope is None:
             raise L2ScopeNotConfiguredError(
                 "an L2 client is wired with no kv_key_scope: every collection on this registry "
@@ -425,7 +720,7 @@ class CollectionRegistry:
         *,
         l1_backend: Any = None,
         l2_client: Any = None,
-        l3_pool: L3Backend | None = None,
+        l3_pool: L3PoolLike | None = None,
     ) -> None:
         """Register a collection instance with optional per-collection overrides.
 
@@ -436,8 +731,8 @@ class CollectionRegistry:
         :ptype l1_backend: Any
         :param l2_client: L2 client override for this table
         :ptype l2_client: Any
-        :param l3_pool: L3 pool override for this table
-        :ptype l3_pool: L3Backend | None
+        :param l3_pool: L3 override for this table, held or wrapped as :meth:`configure` says
+        :ptype l3_pool: L3PoolLike | None
         :return: nothing
         :rtype: None
         :raises ValueError: when the registry already holds a collection for the table that
@@ -456,20 +751,21 @@ class CollectionRegistry:
                     f"a table has one write generation; give it one collection class, or declare "
                     f"the same write_generation on both"
                 )
-        self._collections[table] = collection
+        self._collections = with_entry(self._collections, table, collection)
         if getattr(collection, "keeps_write_generation_in_l2", False) is True:
             # its generation is in L2 beside its rows, watched (threetears.epoch.follow_l2_kept_tables) or
             # read on demand (catch_up_l2_generations): following it is what makes this registry count
             # the table's broadcasts and its own advances
             self.follow_generation(table)
         if l1_backend or l2_client or l3_pool:
-            self._overrides[table] = {}
+            given: dict[str, Any] = {}
             if l1_backend:
-                self._overrides[table]["l1_backend"] = l1_backend
+                given["l1_backend"] = l1_backend
             if l2_client:
-                self._overrides[table]["l2_client"] = l2_client
+                given["l2_client"] = l2_client
             if l3_pool:
-                self._overrides[table]["l3_pool"] = _as_l3_backend(l3_pool)
+                given["l3_pool"] = _as_l3_backend(l3_pool)
+            self._overrides = with_entry(self._overrides, table, frozen(given))
 
     def bind_table(
         self,
@@ -477,7 +773,7 @@ class CollectionRegistry:
         *,
         l1_backend: Any = None,
         l2_client: Any = None,
-        l3_pool: L3Backend | None = None,
+        l3_pool: L3PoolLike | None = None,
     ) -> None:
         """pin per-table backend overrides BEFORE the Collection is constructed.
 
@@ -507,8 +803,8 @@ class CollectionRegistry:
         :param l2_client: L2 client override for this table. requires the registry to
             already carry a ``kv_key_scope`` -- see the raise below
         :ptype l2_client: Any
-        :param l3_pool: L3 pool override for this table
-        :ptype l3_pool: Any
+        :param l3_pool: L3 override for this table, held or wrapped as :meth:`configure` says
+        :ptype l3_pool: L3PoolLike | None
         :return: nothing
         :rtype: None
         :raises L2ScopeNotConfiguredError: if ``l2_client`` is given while this registry
@@ -530,13 +826,16 @@ class CollectionRegistry:
                 f"under a key no per-principal grant can name. configure the registry first "
                 f"-- registry.configure(kv_key_scope=threetears.nats.kv_key_scope_for(...))"
             )
-        existing = self._overrides.setdefault(table_name, {})
+        given: dict[str, Any] = {}
         if l1_backend is not None:
-            existing["l1_backend"] = l1_backend
+            given["l1_backend"] = l1_backend
         if l2_client is not None:
-            existing["l2_client"] = l2_client
+            given["l2_client"] = l2_client
         if l3_pool is not None:
-            existing["l3_pool"] = _as_l3_backend(l3_pool)
+            given["l3_pool"] = _as_l3_backend(l3_pool)
+        self._overrides = with_entry(
+            self._overrides, table_name, with_entries(self._overrides.get(table_name, frozen()), given)
+        )
 
     def get_collection(self, table_name: str) -> Any | None:
         """Look up a registered collection by table name."""
@@ -549,29 +848,6 @@ class CollectionRegistry:
         :rtype: tuple[str, ...]
         """
         return tuple(self._collections)
-
-    def set_epoch_log(self, log: EpochLogStore | None) -> None:
-        """wire the L3 epoch log an L2-first collection's waiting writes save their epoch records to.
-
-        A waiting write (:class:`~threetears.core.collections.l2_first.L2First`) saves its row and its
-        epoch's record to L3 before it returns, so the refiller can put the epoch history back after NATS
-        loses it. A process that commits L2-first writes wires it; a pod that only reads does not.
-
-        :param log: the L3 epoch log, or ``None`` to unwire it
-        :ptype log: EpochLogStore | None
-        :return: nothing
-        :rtype: None
-        """
-        self._epoch_log = log
-
-    @property
-    def epoch_log(self) -> EpochLogStore | None:
-        """the L3 epoch log wired here, or ``None``.
-
-        :return: the log
-        :rtype: EpochLogStore | None
-        """
-        return self._epoch_log
 
     def get_l1_backend(self, table_name: str) -> Any:
         """Get L1 backend for a collection (override or default)."""
@@ -592,33 +868,54 @@ class CollectionRegistry:
         """
         self._generation_source = source
 
-    def set_write_marks_schema(self, schema: str | None) -> None:
-        """name the schema holding the database's write-mark queue, so a writer clears the marks its advance covers.
+    def set_noted_keys_reader(self, reader: NotedKeysReader | None) -> None:
+        """name the reader that resolves a keys-unknown epoch's keys from the change notes; ``None`` for none.
 
-        A switched-on table's trigger marks each write in the write's transaction, and the reconciler
-        advances the table's generation from each mark (:mod:`threetears.core.collections.write_marks`).
-        A writer that advances after its own commit, and broadcasts, was followed by a second advance from
-        its mark that no follower heard, so every follower dropped the table. With the queue named, the
-        writer reads the table's marks after its commit, advances, and deletes exactly the marks it read:
-        each committed before its advance, which covers it. A writer that dies before the delete leaves
-        them to the reconciler. Unset, as before: the reconciler drains every mark. Only a process whose
-        L3 holds the queue (the hub over its own database) sets it.
+        :meth:`configure` takes an L3 transport that is one (the pod's broker transport); this sets another, or
+        none, in which case such an epoch leaves this registry behind on its table (``keys_unknown``).
 
-        :param schema: the schema, or ``None`` to leave every mark to the reconciler
+        :param reader: the reader, or ``None``
+        :ptype reader: NotedKeysReader | None
+        :return: nothing
+        :rtype: None
+        """
+        self._noted_keys = reader
+
+    def behind_reason(self, table_name: str) -> str | None:
+        """why this registry is behind on ``table_name`` (a :data:`BEHIND_REASONS` key), ``None`` when it is not.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the reason, or ``None``
+        :rtype: str | None
+        """
+        return self._behind.get(table_name)
+
+    def set_l3_schema(self, schema: str | None) -> None:
+        """name the schema this registry's L3 writes land in, so an agent-schema table's records name their schema.
+
+        A process that writes L3 itself and records each write's change (an epoch source that keeps the change
+        log) keys a ``TENANT_BY_SCHEMA`` table's records by the schema the write ran in
+        (:func:`~threetears.core.collections.generation.advance_for_write`). Unset, such a collection refuses to
+        be built, and an advance of one is refused: its records would go on ``_all``, where none of that schema's
+        pods read the table. A process whose writes go through the broker (a pod) never needs it: the broker names
+        the schema.
+
+        :param schema: the schema, or ``None`` to leave it unnamed
         :ptype schema: str | None
         :return: nothing
         :rtype: None
         """
-        self._write_marks_schema = schema
+        self._l3_schema = schema
 
     @property
-    def write_marks_schema(self) -> str | None:
-        """the schema holding the write-mark queue a writer clears its own marks from, or ``None``.
+    def l3_schema(self) -> str | None:
+        """the schema this registry's L3 writes land in (:meth:`set_l3_schema`), or ``None``.
 
         :return: the schema, or ``None`` when unset
         :rtype: str | None
         """
-        return self._write_marks_schema
+        return self._l3_schema
 
     @property
     def generation_source(self) -> GenerationSource | None:
@@ -648,9 +945,9 @@ class CollectionRegistry:
 
         A followed table's row broadcasts are counted against the generation each names, and a
         catch-up pass (``threetears.epoch.generation_catchup_tick``, or the key watcher beside it)
-        judges the mark against the table's current generation and drops the table here when a
-        broadcast was missed. Following alone drops nothing: whoever follows a table also
-        schedules the pass. The table need not be registered as a collection -- an agent pod
+        judges the mark against the table's current generation and, when a broadcast was missed,
+        applies the missed epochs' rows (:meth:`catch_up_generation`); never a drop. Whoever follows a
+        table also schedules the pass. The table need not be registered as a collection -- an agent pod
         follows the access tables it holds only derived caches of.
 
         :param table_name: the table to follow
@@ -746,7 +1043,7 @@ class CollectionRegistry:
         :return: nothing
         :rtype: None
         """
-        self._watching.setdefault(table_name, []).append(watching)
+        self._watching = with_entry(self._watching, table_name, (*self._watching.get(table_name, ()), watching))
 
     def not_watched_by(self, table_name: str, watching: Callable[[], bool]) -> None:
         """withdraw one follower's watch on ``table_name``, as given to :meth:`watched_by`. Idempotent.
@@ -761,11 +1058,11 @@ class CollectionRegistry:
         followers = self._watching.get(table_name)
         if followers is None:
             return
-        remaining = [each for each in followers if each is not watching]
+        remaining = tuple(each for each in followers if each is not watching)
         if remaining:
-            self._watching[table_name] = remaining
+            self._watching = with_entry(self._watching, table_name, remaining)
         else:
-            del self._watching[table_name]
+            self._watching = without_entry(self._watching, table_name)
 
     def tables_trusted(self, table_names: Sequence[str]) -> bool:
         """whether every one of ``table_names`` is followed here and every watch on it is running.
@@ -850,17 +1147,44 @@ class CollectionRegistry:
         """
         marks = self._generation_marks
         verdict = marks.judge(table_name, token)
+        extent = changes if isinstance(changes, EpochLogExtent) else None
+        if verdict is GenerationVerdict.REPLACED and token is not None and extent is not None:
+            # a restored log holds what the change notes say changed after their floor: a mark at or past it
+            # is carried to the restored log's start and walks every record; an older one is behind
+            carried = await self._carry_over_restore(table_name, token, extent)
+            if carried is None:
+                return verdict
+            verdict = carried
         if verdict is GenerationVerdict.CURRENT:
+            recorded = marks.recorded(table_name)
+            if extent is not None and recorded is not None:
+                quiet = await extent.quiet_after(table_name, recorded)
+                if quiet.aged_out:
+                    # retention took the epochs after the mark: whether the table was written since, nobody
+                    # can say, so this registry is behind on it -- serving, said and counted, never current
+                    self._fall_behind(table_name, reason="aged_out", detail={"read": token, "recorded": recorded})
+                    return verdict
+                if quiet.through is not None:
+                    # the log holds nothing of the table after the mark: the mark moves with the log, so a
+                    # quiet table's follower stays inside its retention
+                    marks.advance_to(table_name, quiet.through)
+                    self._tell_caught_up(table_name)
             self._caught_up(table_name)
             return verdict
         if verdict is GenerationVerdict.FIRST_SIGHT:
             # the head is the mark: a process starts following before it serves, so it holds nothing
             # older to bring forward, and nothing is re-read from any tier
             marks.adopt_generation(table_name, token)
-            # a cache derived from the table keeps its own marks, and starts them from this one; it
-            # holds nothing derived from before the first sight it could vouch for
+            if extent is not None and token is not None:
+                quiet = await extent.quiet_after(table_name, token)
+                if quiet.through is not None:
+                    marks.advance_to(table_name, quiet.through)
+            # a cache derived from the table keeps its own marks, and starts them from this one; like the
+            # table's own rows, what it holds was derived after following began, so nothing is dropped
             for registration in tuple(self._derived_caches.get(table_name, ())):
-                registration.on_table_dropped()
+                first_sight = registration.on_first_sight or registration.on_caught_up
+                if first_sight is not None:
+                    first_sight()
             self._caught_up(table_name)
             return verdict
         if verdict is GenerationVerdict.REPLACED or token is None:
@@ -885,12 +1209,41 @@ class CollectionRegistry:
         # one hole holds the mark, never the epochs after it: they are applied, and the next walk skips
         # them as heard. A record whose writer named no rows is a hole no later read fills; it is told
         # apart in the log and the counter from a record the log does not hold.
-        hole: tuple[str, str] | None = None if walk.complete else (walk.first_missing or token, "record_missing")
+        hole: tuple[str, str] | None = None if walk.complete else (walk.first_missing or token, walk.reason)
         reached: str | None = None
         applied_any = False
-        for change in walk.changes:
-            if change.keys_unknown:
-                hole = hole or (change.token, "keys_unknown")
+        for index, change in enumerate(walk.changes):
+            if index:
+                # a walk of many records yields between them, so the loop answers everything else between: each
+                # record is bounded (256 KiB, about 4,000 keys), a walk of them is not (150 records of a 600,000-key
+                # commit held the loop seconds in one turn, the loop-stall guard, 2026-11-25)
+                await asyncio.sleep(0)
+            if change.cleanup_floor is not None and not marks.heard_in_full(table_name, change.token):
+                # quiet-time cleanup's own commit costs a copy nothing: every row it removed is stamped below its floor
+                # F, so no reader of this registry loses anything, and its notes are never walked (one l3.noted_keys
+                # read a batch on every pod, and a load overlapping the batch would name its keys in the bracket with
+                # no epoch, each re-read from L3). Safe only because a cleanup commit is ONLY cleanup: a transaction
+                # mixing a cleanup delete with any other write is refused on both sides (CallerTransaction, the hub's
+                # broker; broker_generation.cleanup_mix_refusal)
+                if hole is None:
+                    reached = change.token
+                marks.applied(table_name, change.token)
+                applied_any = True
+                _epochs_applied().labels(table=table_name).inc()
+                continue
+            if change.keys_unknown and not marks.heard_in_full(table_name, change.token):
+                # a commit too large to record names its keys in its delta file when its record names one, which
+                # never expires; else in the change notes, read a page at a time
+                if not await self._apply_file_keys(change):
+                    why = await self._apply_noted_keys(change)
+                    if why is not None:
+                        hole = hole or (change.token, why)
+                        continue
+                if hole is None:
+                    reached = change.token
+                marks.applied(table_name, change.token)
+                applied_any = True
+                _epochs_applied().labels(table=table_name).inc()
                 continue
             if hole is None:
                 reached = change.token
@@ -906,6 +1259,8 @@ class CollectionRegistry:
                 marks.applied(table_name, change.token)
             applied_any = True
             _epochs_applied().labels(table=table_name).inc()
+            # a turn a record: a walk of a large commit's records (150 of 4,000 keys each) was one turn of the loop
+            await asyncio.sleep(0)
         if hole is not None:
             if reached is not None:
                 marks.advance_to(table_name, reached)
@@ -933,9 +1288,54 @@ class CollectionRegistry:
         :rtype: None
         """
         if change.whole_table:
-            self.drop_table(change.table, reason=f"epoch {change.token} changed the whole table")
+            if change.reason == RESET_REASON:
+                self.drop_table(
+                    change.table, reason=f"epoch {change.token} reset the table", why="reset", token=change.token
+                )
+            elif change.prefixes and change.delta_file is not None and change.delta_file_unconfirmed:
+                if not await self._apply_unconfirmed_prefixes(change):
+                    # no copy here waits for files: this process's own caches drop the prefixes, as for a load naming
+                    # no file (a read-through of each key on demand, never a copy reading the prefixes)
+                    await self.drop_partitions(
+                        change.table,
+                        change.prefixes,
+                        reason=f"epoch {change.token} loaded key prefixes; its file is unconfirmed",
+                    )
+            elif change.prefixes and change.delta_file is not None and await self._apply_file_prefixes(change):
+                pass
+            elif change.prefixes:
+                await self.drop_partitions(
+                    change.table, change.prefixes, reason=f"epoch {change.token} loaded or cleared key prefixes"
+                )
+            elif change.partition:
+                await self.drop_partition(
+                    change.table, change.partition, reason=f"epoch {change.token} loaded a partition"
+                )
+            else:
+                self.drop_table(
+                    change.table, reason=f"epoch {change.token} changed the whole table", why="whole_record"
+                )
             return
-        for row in change.rows:
+        batched = self._key_batch_takers(change.table)
+        if batched:
+            # a cache that takes key batches (a copy) is told the record's keys once, as Arrow
+            keys = text_key_batch([row.ids for row in change.rows])
+            for registration in batched:
+                registration.on_keys(keys, change.token)  # type: ignore[misc]  # narrowed by _key_batch_takers
+        others = len(self._derived_caches.get(change.table, ())) > len(batched)
+        if change.rows and not others and change.table not in self._collections:
+            # no cache here needs a row message (the copy, told the batch, is the table's only one, or none is): the
+            # scans the table's rows feed drop, as a row's message would drop them, and none is built. Why: a row
+            # message a key on the loop held it 2.3 s for a commit of 150 records of 4,000 keys, and a pydantic message
+            # a row for nobody held it 1.38 s over a 600,000-key commit's records (test_copy_follower_loop_stall; the
+            # loop-stall guard, 2026-11-25), as :meth:`_tell_keys` and :meth:`_tell_noted_page` already avoid for a
+            # file's or the notes' keys
+            self.drop_local_scans(change.table)
+            return
+        for index, row in enumerate(change.rows):
+            if index and not index % _NOTED_ROWS_PER_YIELD:
+                # a record of many rows yields between runs of them, so the loop answers everything else between
+                await asyncio.sleep(0)
             # stamped with the epoch, as its broadcast was: a derived cache counts it toward the advance
             await self._apply_row_message(
                 CacheInvalidationMessage(
@@ -945,8 +1345,375 @@ class CollectionRegistry:
                     generation=change.token,
                     bump_rows=len(change.rows),
                     columns=dict(row.columns) if row.columns is not None else None,
-                )
+                ),
+                batched=bool(batched),
             )
+
+    async def _apply_unconfirmed_prefixes(self, change: EpochChange) -> bool:
+        """apply a failed load request's epoch, whose record names its file unconfirmed (ruling C of 2026-11-23): from
+        the file once the writer has written it again from L3 (marked confirmed), as any load's; until then never from
+        the file (it may hold rows L3 never took) and never from L3: each copy waits for the writer, as for a lost file
+        (decision 29), and asks it to confirm the file (:class:`~threetears.core.collections.delta_recreate.
+        DeltaRecreator`).
+
+        The wait is told as :data:`UNCONFIRMED_FILE_WAIT`: a file that reads is read again only once the writer has
+        answered for it, so the copy never applies the request's own file.
+
+        :param change: a whole-table record of key prefixes naming its file unconfirmed
+        :ptype change: EpochChange
+        :return: ``True`` once applied from the confirmed file, or once each copy waiting for files is told to wait;
+            ``False`` when no copy here waits for files, for this process's own caches to drop the prefixes
+        :rtype: bool
+        :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
+        """
+        assert change.delta_file is not None and change.prefixes  # noqa: S101 -- the caller's condition
+        reach = await self._file_reach(change)
+        if not isinstance(reach, str) and reach.confirmed:
+            return await self._apply_file_prefixes(change, known=reach)
+        why = reach if isinstance(reach, str) else UNCONFIRMED_FILE_WAIT
+        _unconfirmed_files_waited().labels(table=change.table).inc()
+        log.warning(
+            "a failed load request's epoch names its file unconfirmed: copies wait for the writer to write it again "
+            "from L3, reading nothing from L3 themselves",
+            extra={"extra_data": {"table": change.table, "epoch": change.token, "file": change.delta_file, "why": why}},
+        )
+        return await self._file_wanted(change, why, keys_unknown=False)
+
+    async def _apply_file_prefixes(self, change: EpochChange, *, known: DeltaKeys | None = None) -> bool:
+        """apply a load's or a clear's epoch from the delta file its record names: the table's own caches drop it as
+        for any load; a derived cache that takes files (``on_file_prefixes``) is told the prefixes the file clears and
+        the epoch, and every key the file names is applied as its row message would be, stamped with the epoch. A
+        derived cache that takes none is told the record's prefixes, or drops the table, as before.
+
+        Why: a copy of a table that opts in applies the change from the file, clearing its own rows under each prefix
+        the file names and applying the file's rows, so no pod reads the load's rows back from L3
+        (``docs/design-pod-delta-files.md``, decisions 17 and 23).
+
+        :param change: a whole-table record naming its key prefixes and its delta file
+        :ptype change: EpochChange
+        :param known: the file's reach, already read; None reads it
+        :ptype known: DeltaKeys | None
+        :return: ``True`` once applied, or once each copy waiting for files is told the file cannot be had
+            (:meth:`_file_wanted`); ``False`` when it cannot be had (missing or unreadable) and no copy waits for files,
+            for the prefixes to be read again as before
+        :rtype: bool
+        :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
+        """
+        assert change.delta_file is not None and change.prefixes  # noqa: S101 -- the caller's condition
+        reach = known if known is not None else await self._file_reach(change)
+        if isinstance(reach, str):
+            if await self._file_wanted(change, reach, keys_unknown=False):
+                return True
+            log.warning(
+                "a load's or a clear's delta file cannot be had: its key prefixes are read again",
+                extra={
+                    "extra_data": {
+                        "table": change.table,
+                        "epoch": change.token,
+                        "file": change.delta_file,
+                        "why": reach,
+                    }
+                },
+            )
+            return False
+        # the table's own caches drop the load's reach; a copy is told the prefixes the file clears, then its keys
+        await self._drop_reach(
+            change.table,
+            change.prefixes,
+            reason=f"epoch {change.token} loaded or cleared key prefixes, applied from its delta file",
+            cleared=([dict(prefix) for prefix in reach.prefixes], change.token),
+        )
+        await self._tell_keys(change.table, change.token, reach)
+        log.info(
+            "a load's or a clear's epoch applied from its delta file",
+            extra={
+                "extra_data": {
+                    "table": change.table,
+                    "epoch": change.token,
+                    "file": change.delta_file,
+                    "cleared": [dict(prefix) for prefix in reach.prefixes[:20]],
+                    "keys": reach.keys.num_rows,
+                }
+            },
+        )
+        return True
+
+    async def _apply_file_keys(self, change: EpochChange) -> bool:
+        """apply a keys-unknown epoch's rows as its delta file names them, each as its row message would be, stamped
+        with the epoch: a copy follower of the table applies the whole file from it, every row and delete marker.
+
+        Why the file and not the change notes: the notes are short-lived, so a follower restarted from a checkpoint
+        older than their coverage could never name the commit's keys and stayed behind; the file is kept as long as
+        any copy may need it, and names exactly the commit's keys (``docs/design-pod-delta-files.md``, decision 21).
+
+        :param change: a keys-unknown record
+        :ptype change: EpochChange
+        :return: ``True`` once every key the file names is applied, or once each copy waiting for files is told the
+            file cannot be had (:meth:`_file_wanted`: never the notes, never L3); ``False`` when the record names no
+            file, or the file cannot be had and no copy waits for files, for the notes to name the keys instead
+        :rtype: bool
+        :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
+        """
+        if change.delta_file is None:
+            return False
+        reach = await self._file_reach(change)
+        if isinstance(reach, str):
+            if await self._file_wanted(change, reach, keys_unknown=True):
+                return True
+            log.warning(
+                "a keys-unknown epoch's delta file cannot be had: its keys are named from the change notes",
+                extra={
+                    "extra_data": {
+                        "table": change.table,
+                        "epoch": change.token,
+                        "file": change.delta_file,
+                        "why": reach,
+                    }
+                },
+            )
+            return False
+        await self._tell_keys(change.table, change.token, reach)
+        return True
+
+    def _key_batch_takers(self, table_name: str) -> list[DerivedCacheRegistration]:
+        """the caches derived from ``table_name`` told an epoch's keys as one Arrow batch (``on_keys``).
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the registrations
+        :rtype: list[DerivedCacheRegistration]
+        """
+        return [registration for registration in self._derived_caches.get(table_name, ()) if registration.on_keys]
+
+    async def _tell_keys(self, table_name: str, token: str, reach: DeltaKeys) -> None:
+        """apply each key a delta file names, as its row message stamped with the epoch would be applied: a cache that
+        takes key batches (a copy, ``on_keys``) is told them once, as the file's Arrow; every other one, and this
+        process's own caches of the table, a row message a key, as before.
+
+        Why: a commit too big to list names hundreds of thousands of keys (337,000 in the 2026-11-23 audit); a row
+        message a key cost the loop a key at a time, and the copy a Python object a key (decision 35). A row message
+        is built only for a cache that needs one: none when the copy is the table's only cache here.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param token: the epoch
+        :ptype token: str
+        :param reach: what the file names
+        :ptype reach: DeltaKeys
+        :return: nothing
+        :rtype: None
+        """
+        batched = self._key_batch_takers(table_name)
+        keys = reach.keys
+        if batched:
+            positional = keys.rename_columns([f"k{at}" for at in range(keys.num_columns)])
+            for registration in batched:
+                registration.on_keys(positional, token)  # type: ignore[misc]  # narrowed by _key_batch_takers
+        others = len(self._derived_caches.get(table_name, ())) > len(batched)
+        if not others and table_name not in self._collections:
+            # no cache here needs a row message: the scans the table's rows feed still drop, as a row's would, through
+            # the one local scan drop every write path takes (a cached scan names no keys to drop it by)
+            self.drop_local_scans(table_name)
+            return
+        count = keys.num_rows
+        for start in range(0, count, _NOTED_ROWS_PER_YIELD):
+            if start:
+                # a large commit yields between runs of its keys, so the loop answers everything else between
+                await asyncio.sleep(0)
+            # a run of keys as Python, for the caches that take a row message a key: bounded by the run
+            run = keys.slice(start, _NOTED_ROWS_PER_YIELD)
+            for values in zip(*(run.column(at).to_pylist() for at in range(run.num_columns)), strict=True):
+                await self._apply_row_message(
+                    CacheInvalidationMessage(table=table_name, ids=list(values), generation=token, bump_rows=count),
+                    batched=bool(batched),
+                )
+
+    async def _file_reach(self, change: EpochChange) -> DeltaKeys | str:
+        """what the delta file an epoch's record names reaches, read off the volume (its key columns and metadata).
+
+        :param change: a record naming its delta file
+        :ptype change: EpochChange
+        :return: the reach; or why it cannot be had: ``file_missing`` (no volume mounted, or not on it) or
+            ``file_unreadable`` (on it, and not a delta file of the table: truncated, garbage, another format, another
+            table's or write's)
+        :rtype: DeltaKeys | str
+        :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
+        """
+        assert change.delta_file is not None  # noqa: S101 -- the callers' condition
+        root = delta_files_root()
+        if root is None:
+            return "file_missing"
+        try:
+            return await asyncio.to_thread(read_delta_file_keys, root / change.delta_file, table=change.table)
+        except FileNotFoundError:
+            return "file_missing"  # NOSILENT: returned as why; the caller counts and logs it, or waits for the file
+        except DeltaFileUnreadableError as exc:
+            log.warning(
+                "an epoch's delta file is on the volume and cannot be read",
+                extra={
+                    "extra_data": {
+                        "table": change.table,
+                        "epoch": change.token,
+                        "file": change.delta_file,
+                        "error": str(exc),
+                    }
+                },
+            )
+            return "file_unreadable"
+
+    async def _file_wanted(self, change: EpochChange, why: str, *, keys_unknown: bool) -> bool:
+        """an epoch's file cannot be had: when a derived cache waits for files (``on_file_wanted``, a copy), the epoch
+        is applied here by telling it so; nothing is read from L3 or the change notes (decision 29).
+
+        The table's own caches drop it as a load's reach drops them (:meth:`_drop_reach`): which rows the file held is
+        not known here. Each derived cache that waits is told the file; one that does not is told the record's prefixes
+        as :meth:`drop_partitions` tells them. A commit too big to list is applied so only when every derived cache
+        waits for files: one that does not needs its keys, which only the change notes can still name.
+
+        :param change: the record
+        :ptype change: EpochChange
+        :param why: ``file_missing`` or ``file_unreadable``
+        :ptype why: str
+        :param keys_unknown: the record lists no rows (a commit too big to list)
+        :ptype keys_unknown: bool
+        :return: whether it was told (False: no derived cache waits for files, or a commit too big to list has one that
+            does not; the caller takes the path before them)
+        :rtype: bool
+        """
+        derived = tuple(self._derived_caches.get(change.table, ()))
+        waiting = [registration for registration in derived if registration.on_file_wanted is not None]
+        if not waiting or (keys_unknown and len(waiting) != len(derived)):
+            # a copy then hears the commit's keys from the notes at the epoch, and waits for the file when it stages
+            # them (it reads nothing from L3 either way)
+            return False
+        assert change.delta_file is not None  # noqa: S101 -- the callers' condition
+        wanted = WantedFile(
+            table=change.table,
+            epoch=change.token,
+            file=change.delta_file,
+            why=why,
+            keys_unknown=keys_unknown,
+            # the states a commit too big to list wrote, only when its record says they are every one
+            # (complete_scopes): what a copy loads from the full covering the file, never the whole table (decision 54
+            # (c)); a record not marked complete may name a strict subset, so it names none here and the copy reloads
+            # the table whole. A tuple, so every copy told it holds it as is
+            scopes=complete_scopes(change.scopes),
+        )
+        log.warning(
+            "an epoch's delta file cannot be had: each copy of the table waits for the writer to recreate it, reading "
+            "nothing from L3",
+            extra={"extra_data": {"table": change.table, "epoch": change.token, "file": change.delta_file, "why": why}},
+        )
+        await self._drop_reach(
+            change.table,
+            change.prefixes or [],
+            reason=f"epoch {change.token}'s delta file cannot be had ({why})",
+            wanted=wanted,
+        )
+        return True
+
+    async def _apply_noted_keys(self, change: EpochChange) -> str | None:
+        """apply a keys-unknown epoch's rows as the change notes name them, each as its row message would be.
+
+        The record's bracket (:attr:`~threetears.core.collections.epoch_change.EpochChange.noted_between`) holds
+        every note its commit wrote; the reader names them a page at a time, each page applied before the next is
+        read, so memory holds one page. Keys another commit wrote in the bracket are evicted too, which costs a
+        read again and is never wrong. A whole-table note in the bracket is another commit's truncate or load,
+        recorded as its own whole-table epoch.
+
+        :param change: a keys-unknown record
+        :ptype change: EpochChange
+        :return: ``None`` once every page is applied; else the :data:`BEHIND_REASONS` key of why the keys cannot
+            be named (no bracket or no reader: ``keys_unknown``)
+        :rtype: str | None
+        """
+        reader = self._noted_keys
+        if change.noted_between is None or reader is None:
+            return "keys_unknown"
+        async with aclosing(_noted_pages(reader, change.table, change.noted_between)) as pages:
+            async for page in pages:
+                if isinstance(page, str):
+                    return page
+                await self._tell_noted_page(change.table, page)
+        return None
+
+    async def _tell_noted_page(self, table_name: str, page: NotedKeysPage) -> None:
+        """apply a page of keys the change notes name, each as its row message would be applied: a cache that takes key
+        batches (a copy, ``on_keys``) is told the page once, as Arrow (:meth:`NotedKeysPage.key_batch`); every other
+        one, and this process's own caches of the table, a row message a key. None is built when the copy is the
+        table's only cache here: the table's cached scans drop, as a row's message would drop them.
+
+        Why: a commit too big to list names hundreds of thousands of keys, a page of them at a time; a row message a key
+        cost the copy a Python object a key and the loop a key at a time (decision 35), as for a delta file's keys
+        (:meth:`_tell_keys`).
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param page: the page
+        :ptype page: NotedKeysPage
+        :return: nothing
+        :rtype: None
+        """
+        batched = self._key_batch_takers(table_name)
+        if batched and page.keys:
+            keys = page.key_batch()
+            for registration in batched:
+                # the notes name no epoch a key: the keys are heard as a row message names them, with none
+                registration.on_keys(keys, None)  # type: ignore[misc]  # narrowed by _key_batch_takers
+        others = len(self._derived_caches.get(table_name, ())) > len(batched)
+        if batched and not others and table_name not in self._collections:
+            self.drop_local_scans(table_name)
+            return
+        columns = page.columns or (None,) * len(page.keys)
+        for index, (ids, held) in enumerate(zip(page.keys, columns, strict=True)):
+            if index and not index % _NOTED_ROWS_PER_YIELD:
+                # a page of many rows yields between runs of them, so the loop answers everything else between
+                await asyncio.sleep(0)
+            await self._apply_row_message(
+                CacheInvalidationMessage(table=table_name, ids=list(ids), columns=None if held is None else dict(held)),
+                batched=bool(batched),
+            )
+
+    async def resolve_behind_from_notes(self, table_name: str, since: datetime, token: str) -> str | None:
+        """end being behind on ``table_name`` from its change notes, never by reading the table: every key its notes
+        name since ``since`` is applied as its row message would be, and ``token`` becomes its mark.
+
+        For a follower that knows when it last held the table current (``since``, on its own clock; the bracket
+        widens by :data:`_NOTES_CLOCK_SKEW` each way): every commit after its mark wrote notes in it, and every commit
+        up to ``token`` (read before the notes) is among them. Keys another commit wrote in the bracket are read again
+        harmlessly. A whole-table note in it (a reset, a file load, a large copy) names no reach: the table stays
+        behind (``notes_whole``) and is never read whole for it.
+
+        :param table_name: a table this registry is behind on
+        :ptype table_name: str
+        :param since: when the follower last held it current, timezone-aware
+        :ptype since: datetime
+        :param token: the table's generation, read before this call
+        :ptype token: str
+        :return: ``None`` once resolved; else the :data:`BEHIND_REASONS` key of why the notes cannot say
+        :rtype: str | None
+        """
+        reader = self._noted_keys
+        if reader is None:
+            return "notes_unavailable"
+        bracket = (since - _NOTES_CLOCK_SKEW, datetime.now(tz=since.tzinfo) + _NOTES_CLOCK_SKEW)
+        keys = 0
+        async with aclosing(_noted_pages(reader, table_name, bracket)) as pages:
+            async for page in pages:
+                if isinstance(page, str):
+                    return page
+                if page.whole_table:
+                    return "notes_whole"
+                await self._tell_noted_page(table_name, page)
+                keys += len(page.keys)
+        self._generation_marks.adopt_generation(table_name, token)
+        self._caught_up(table_name)
+        self._tell_caught_up(table_name)
+        log.info(
+            "caught up on a table from its change notes, without reading it",
+            extra={"extra_data": {"table": table_name, "since": since.isoformat(), "keys": keys, "token": token}},
+        )
+        return None
 
     def behind_on(self, table_name: str) -> bool:
         """whether this registry is behind on ``table_name``: an epoch it has not been able to apply.
@@ -957,6 +1724,43 @@ class CollectionRegistry:
         :rtype: bool
         """
         return table_name in self._behind
+
+    async def _carry_over_restore(
+        self, table_name: str, token: str, extent: EpochLogExtent
+    ) -> GenerationVerdict | None:
+        """carry the mark over to a restored log that continues the mark's own, or say this registry is behind.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param token: the generation read, under the restored log's incarnation
+        :ptype token: str
+        :param extent: what the log can say of its own reach
+        :ptype extent: EpochLogExtent
+        :return: the verdict against the carried mark; :attr:`~GenerationVerdict.REPLACED` when the log
+            continues another incarnation than the mark's; ``None`` when this registry fell behind
+        :rtype: GenerationVerdict | None
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        marks = self._generation_marks
+        restored = token.rpartition(":")[0]
+        lineage = await extent.continues(restored)
+        recorded = marks.recorded(table_name)
+        if lineage is None or recorded is None or recorded.rpartition(":")[0] != lineage[0]:
+            return GenerationVerdict.REPLACED
+        lost, covered = lineage
+        if marks.continue_under(table_name, lost, restored, covered):
+            return marks.judge(table_name, token)
+        # the mark is older than the notes reach: an epoch it missed may be one no note names
+        self._fall_behind(
+            table_name,
+            reason="record_lost",
+            detail={
+                "read": token,
+                "recorded": recorded,
+                "covered_from": None if covered is None else f"{lost}:{covered}",
+            },
+        )
+        return None
 
     def _fall_behind(self, table_name: str, *, reason: str, detail: Mapping[str, Any]) -> None:
         """record that the catch-up of ``table_name`` stopped short, and say so where an operator will see it.
@@ -973,14 +1777,12 @@ class CollectionRegistry:
         if self._behind.get(table_name) == reason:
             # said once when it began; the gauge says how long it lasts
             return
-        self._behind[table_name] = reason
+        self._behind = with_entry(self._behind, table_name, reason)
         _epochs_behind().labels(table=table_name, reason=reason).inc()
         _tables_behind().set(len(self._behind))
         log.error(
-            "behind on a table: an epoch's change could not be applied; serving what this process holds "
-            "until the record is in L2 again. A record never written or lost with the broker comes back "
-            "only through the L3 refill of the epoch log; until that is deployed, restarting this process "
-            "(a first sight of the table) is what ends it",
+            "behind on a table: an epoch's change could not be applied; serving what this process holds. "
+            f"{reason}: {BEHIND_REASONS.get(reason, 'see collection_epoch_behind_total')}",
             extra={"extra_data": {"table": table_name, "reason": reason, **detail}},
         )
 
@@ -1004,11 +1806,12 @@ class CollectionRegistry:
         :return: nothing
         :rtype: None
         """
-        if self._behind.pop(table_name, None) is not None:
+        if table_name in self._behind:
+            self._behind = without_entry(self._behind, table_name)
             _tables_behind().set(len(self._behind))
             log.info("caught up on a table after being behind", extra={"extra_data": {"table": table_name}})
 
-    def drop_table(self, table_name: str, *, reason: str) -> None:
+    def drop_table(self, table_name: str, *, reason: str, why: str = "local", token: str | None = None) -> None:
         """drop everything this process holds of ``table_name``, because a write changed the whole table.
 
         For a write whose reach is the table itself: a truncate, a file load, an announced migration,
@@ -1027,26 +1830,156 @@ class CollectionRegistry:
         :ptype table_name: str
         :param reason: why, for the log
         :ptype reason: str
+        :param why: a :data:`WHOLE_TABLE_DROP_WHYS` key, as ``collection_whole_table_drops_total`` counts it. A reset
+            tells each derived cache that takes one (``on_table_reset``) in place of dropping it
+        :ptype why: str
+        :param token: a reset's generation token, when the record that told it names one: what ``on_table_reset`` is
+            given, so a copy loading the table from the delta-files volume waits for a full at or past it
+        :ptype token: str | None
         :return: nothing
         :rtype: None
         """
+        WHOLE_TABLE_DROPS.count(why, table=table_name)
         self.drop_local_scans(table_name)
         collection = self._collections.get(table_name)
         rows = collection.drop_cached_table() if collection is not None else 0
         derived = tuple(self._derived_caches.get(table_name, ()))
         for registration in derived:
-            registration.on_table_dropped()
+            if why == "reset" and registration.on_table_reset is not None:
+                registration.on_table_reset(token)
+            else:
+                registration.on_table_dropped()
         log.warning(
             "dropped a table from this process's caches; the next read of it goes to the durable tier",
             extra={
                 "extra_data": {
                     "table": table_name,
                     "reason": reason,
+                    "why": why,
                     "l1_rows": rows,
                     "derived_caches": len(derived),
                 }
             },
         )
+
+    async def drop_partitions(self, table_name: str, prefixes: Sequence[Mapping[str, str]], *, reason: str) -> None:
+        """:meth:`drop_partition` for a load or a clear that reached several key prefixes: the table's own caches drop
+        it once, and each derived cache that takes a partition is told each prefix.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param prefixes: each key prefix, the leading key columns and their values as text
+        :ptype prefixes: Sequence[Mapping[str, str]]
+        :param reason: why, for the log
+        :ptype reason: str
+        :return: nothing
+        :rtype: None
+        """
+        await self._drop_reach(table_name, prefixes, reason=reason)
+
+    async def drop_partition(self, table_name: str, partition: Mapping[str, str], *, reason: str) -> None:
+        """what a load from files whose reach is known does here: the table's own caches drop it whole, and each
+        derived cache that takes a partition is told it in place of dropping everything.
+
+        A load's rows all hold its constants (:attr:`~threetears.core.collections.epoch_change.EpochChange.partition`),
+        so a cache that keeps the table whole (a copy follower) reads those rows again rather than the table. The
+        collection's own L1 and its cached scans drop as :meth:`drop_table` drops them; every derived cache is told the
+        partition (``on_partition``).
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param partition: the columns the load's rows hold, and their values as text
+        :ptype partition: Mapping[str, str]
+        :param reason: why, for the log
+        :ptype reason: str
+        :return: nothing
+        :rtype: None
+        """
+        await self._drop_reach(table_name, [partition], reason=reason)
+
+    async def _drop_reach(
+        self,
+        table_name: str,
+        prefixes: Sequence[Mapping[str, str]],
+        *,
+        reason: str,
+        wanted: WantedFile | None = None,
+        cleared: tuple[list[dict[str, str]], str] | None = None,
+    ) -> None:
+        """drop the table's own cached rows under each prefix and tell each derived cache each prefix (or drop it, when
+        it takes none).
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param prefixes: the reach
+        :ptype prefixes: Sequence[Mapping[str, str]]
+        :param reason: why, for the log
+        :ptype reason: str
+        :param wanted: the delta file the reach's epoch names and that cannot be had: each derived cache that waits for
+            files (``on_file_wanted``) is told it in place of the prefixes (:meth:`_file_wanted`)
+        :ptype wanted: WantedFile | None
+        :param cleared: the prefixes the reach's delta file clears and its epoch, when it was read: each derived cache
+            that takes files (``on_file_prefixes``) is told them in place of the record's prefixes (none when the file
+            clears none) (:meth:`_apply_file_prefixes`)
+        :ptype cleared: tuple[list[dict[str, str]], str] | None
+        :return: nothing
+        :rtype: None
+        """
+        self.drop_local_scans(table_name)
+        collection = self._collections.get(table_name)
+        # only the rows under the reach leave this process's L1, never the table's other slices
+        # the derived caches are told after the drop, as before: its L1 work runs on a thread meanwhile
+        rows = await collection.drop_cached_prefixes(prefixes) if collection is not None else 0
+        derived = tuple(self._derived_caches.get(table_name, ()))
+        for registration in derived:
+            if wanted is not None and registration.on_file_wanted is not None:
+                registration.on_file_wanted(wanted)
+            elif cleared is not None and registration.on_file_prefixes is not None:
+                if cleared[0]:
+                    registration.on_file_prefixes(cleared[0], cleared[1])
+            else:
+                # every derived cache takes a slice (decision 33): only what is under each prefix leaves it
+                for prefix in prefixes:
+                    registration.on_partition(dict(prefix))
+        log.info(
+            "a load's partition reached this process: its rows under the reach left L1, derived copies read it again",
+            extra={
+                "extra_data": {
+                    "table": table_name,
+                    "reason": reason,
+                    "prefixes": [dict(prefix) for prefix in prefixes[:20]],
+                    "prefix_count": len(prefixes),
+                    "l1_rows": rows,
+                    # how many prefixes the table's reads are now checked against (a table drop forgets them)
+                    "distrusted_prefixes": (
+                        sum(collection.distrusted_prefixes().values()) if collection is not None else 0
+                    ),
+                    "derived_caches": len(derived),
+                }
+            },
+        )
+
+    @staticmethod
+    def slice_as_row(
+        table_name: str, on_row: Callable[[CacheInvalidationMessage], None]
+    ) -> Callable[[Mapping[str, str]], None]:
+        """an ``on_partition`` for a derived cache whose row handler evicts by a row's declared columns: each slice is
+        handed to ``on_row`` as the row message its prefix makes (:meth:`CacheInvalidationMessage.of_slice`), so the
+        entries under it go and nothing else; a handler that cannot place it drops as for a row that does not say
+        what it reaches, as it already does.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param on_row: the cache's row handler
+        :ptype on_row: Callable[[CacheInvalidationMessage], None]
+        :return: the slice handler
+        :rtype: Callable[[Mapping[str, str]], None]
+        """
+
+        def on_slice(prefix: Mapping[str, str]) -> None:
+            on_row(CacheInvalidationMessage.of_slice(table_name, prefix))
+
+        return on_slice
 
     def register_derived_cache(
         self,
@@ -1054,7 +1987,13 @@ class CollectionRegistry:
         *,
         on_row: Callable[[CacheInvalidationMessage], None],
         on_table_dropped: Callable[[], None],
+        on_partition: Callable[[Mapping[str, str]], None],
         on_caught_up: Callable[[], None] | None = None,
+        on_first_sight: Callable[[], None] | None = None,
+        on_table_reset: Callable[[str | None], None] | None = None,
+        on_file_prefixes: Callable[[Sequence[Mapping[str, str]], str], None] | None = None,
+        on_file_wanted: Callable[[WantedFile], None] | None = None,
+        on_keys: Callable[[Any, str | None], None] | None = None,
     ) -> Callable[[], None]:
         """tell a cache derived from ``table_name`` about each row that changes, and when to drop it all.
 
@@ -1085,18 +2024,54 @@ class CollectionRegistry:
         :param on_caught_up: told when the registry's mark for the table moves after a catch-up, so a
             cache stamping what it derives with the mark takes the new one; ``None`` for none
         :ptype on_caught_up: Callable[[], None] | None
+        :param on_first_sight: told when the registry first sights the table and takes its mark, so a cache
+            keeping its own marks starts them there; ``None`` uses ``on_caught_up``. A first sight drops nothing
+        :ptype on_first_sight: Callable[[], None] | None
+        :param on_partition: told, in place of ``on_table_dropped``, each key prefix a load or a clear reaches (the
+            columns its rows hold and their values), so the cache drops only the rows under it (decision 33: every
+            derived cache takes slices; none is dropped whole for one)
+        :ptype on_partition: Callable[[Mapping[str, str]], None]
+        :param on_table_reset: told, in place of ``on_table_dropped``, an operator's reset of the table, so a copy
+            reads it again as on a first start, given the reset's generation token when known (else None); ``None``
+            drops it all
+        :ptype on_table_reset: Callable[[str | None], None] | None
+        :param on_file_prefixes: told, in place of ``on_partition``, the key prefixes a load's or a clear's delta file
+            clears and the epoch (:class:`DerivedCacheRegistration`); ``None`` takes ``on_partition``
+        :ptype on_file_prefixes: Callable[[Sequence[Mapping[str, str]], str], None] | None
+        :param on_file_wanted: told, in place of the rest, an epoch's delta file the registry could not apply (missing
+            or unreadable), so a copy waits for the writer to recreate it (:class:`DerivedCacheRegistration`); ``None``
+            keeps the paths before it
+        :ptype on_file_wanted: Callable[[WantedFile], None] | None
+        :param on_keys: told, in place of ``on_row`` a key, an epoch's keys as one Arrow batch (an epoch record's rows,
+            a delta file's keys) and the epoch (:class:`DerivedCacheRegistration`); ``None`` is told each by ``on_row``
+        :ptype on_keys: Callable[[pyarrow.Table, str | None], None] | None
         :return: a call that removes the registration
         :rtype: Callable[[], None]
         """
         registration = DerivedCacheRegistration(
-            on_row=on_row, on_table_dropped=on_table_dropped, on_caught_up=on_caught_up
+            on_row=on_row,
+            on_table_dropped=on_table_dropped,
+            on_caught_up=on_caught_up,
+            on_first_sight=on_first_sight,
+            on_partition=on_partition,
+            on_table_reset=on_table_reset,
+            on_file_prefixes=on_file_prefixes,
+            on_file_wanted=on_file_wanted,
+            on_keys=on_keys,
         )
-        registrations = self._derived_caches.setdefault(table_name, [])
-        registrations.append(registration)
+        self._derived_caches = with_entry(
+            self._derived_caches, table_name, (*self._derived_caches.get(table_name, ()), registration)
+        )
 
         def remove() -> None:
+            registrations = self._derived_caches.get(table_name, ())
             if registration in registrations:
-                registrations.remove(registration)
+                left = tuple(each for each in registrations if each is not registration)
+                self._derived_caches = (
+                    with_entry(self._derived_caches, table_name, left)
+                    if left
+                    else without_entry(self._derived_caches, table_name)
+                )
 
         return remove
 
@@ -1114,15 +2089,77 @@ class CollectionRegistry:
         return bool(self._derived_caches.get(table_name))
 
     def tell_derived_caches(self, message: CacheInvalidationMessage) -> None:
-        """hand one row message to every cache derived from its table.
+        """hand one row message to every cache derived from its table: within :meth:`keys_told` of its table, only to
+        those that take no key batches (the rest were told the write's keys as one batch).
 
         :param message: the row message
         :ptype message: CacheInvalidationMessage
         :return: nothing
         :rtype: None
         """
-        for registration in tuple(self._derived_caches.get(message.table, ())):
+        for registration in self._row_takers(message.table):
             registration.on_row(message)
+
+    def _row_takers(self, table_name: str) -> tuple[DerivedCacheRegistration, ...]:
+        """the caches derived from ``table_name`` a row message of it is handed to now: every one, less those that take
+        key batches within :meth:`keys_told` of the table.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the registrations
+        :rtype: tuple[DerivedCacheRegistration, ...]
+        """
+        registrations = tuple(self._derived_caches.get(table_name, ()))
+        if (self._origin_id, table_name) not in _KEYS_TOLD.get():
+            return registrations
+        return tuple(registration for registration in registrations if registration.on_keys is None)
+
+    def takes_key_batches(self, table_name: str) -> bool:
+        """whether a cache derived from ``table_name`` takes key batches (a copy, ``on_keys``): a writer then tells it
+        a write's keys once, as Arrow (:meth:`keys_told`).
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: whether one does
+        :rtype: bool
+        """
+        return bool(self._key_batch_takers(table_name))
+
+    def needs_row_messages(self, table_name: str) -> bool:
+        """whether a row message of ``table_name`` built now would reach a derived cache (:meth:`tell_derived_caches`):
+        a writer with no bus builds none when none would.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: whether one would
+        :rtype: bool
+        """
+        return bool(self._row_takers(table_name))
+
+    @contextmanager
+    def keys_told(self, table_name: str, keys: Any, generation: str | None) -> Iterator[None]:
+        """tell every cache derived from ``table_name`` that takes key batches (a copy, ``on_keys``) a local write's
+        keys once, as one Arrow batch at the write's epoch; within the block (and the tasks it starts), the write's row
+        messages reach only the caches that take none. Why: a row message a key handed to the copy built a Python list
+        a key on the event loop, part of ~10 s of loop stalls over a 40-minute local burst replay (2026-11-24); keys
+        are Arrow end to end. A row message is still built for the bus, whose envelope names one row.
+
+        :param table_name: the table written
+        :ptype table_name: str
+        :param keys: the write's keys (``delta_files.entity_key_batch``)
+        :ptype keys: pyarrow.Table
+        :param generation: the epoch the write's commit advanced the table to, or None
+        :ptype generation: str | None
+        :return: a block
+        :rtype: Iterator[None]
+        """
+        for registration in self._key_batch_takers(table_name):
+            registration.on_keys(keys, generation)  # type: ignore[misc]  # narrowed by _key_batch_takers
+        token = _KEYS_TOLD.set(_KEYS_TOLD.get() | {(self._origin_id, table_name)})
+        try:
+            yield
+        finally:
+            _KEYS_TOLD.reset(token)
 
     def row_message(
         self,
@@ -1155,7 +2192,7 @@ class CollectionRegistry:
         values = entity_id if isinstance(entity_id, tuple) else (entity_id,)
         return CacheInvalidationMessage(
             table=table_name,
-            ids=[str(v) for v in values],  # convert at border: invalidation wire-envelope pk values
+            ids=[key_text(v) for v in values],  # convert at border: invalidation wire-envelope pk values
             origin=self._origin_id,
             l2_current_scope=self._kv_key_scope if l2_key_current else None,
             generation=generation,
@@ -1193,7 +2230,7 @@ class CollectionRegistry:
     # Cache coherence -- cross-pod L1 invalidation via typed NATS pub/sub
     # ------------------------------------------------------------------
 
-    async def start_invalidation_listener(self, nats_client: NatsClient) -> None:
+    async def start_invalidation_listener(self, nats_client: TypedSubscriber) -> None:
         """subscribe to cache invalidation signals from other pods.
 
         wire envelope is :class:`CacheInvalidationMessage` -- typed
@@ -1216,8 +2253,8 @@ class CollectionRegistry:
         running. call :meth:`stop_invalidation_listener` first to
         rebind to a different client.
 
-        :param nats_client: connected typed NATS wrapper client
-        :ptype nats_client: NatsClient
+        :param nats_client: connected typed NATS wrapper client (a NatsClient, or anything that subscribes a model and unsubscribes)
+        :ptype nats_client: TypedSubscriber
         :return: nothing
         :rtype: None
         :raises SubscribeError: if the underlying subscribe fails to
@@ -1239,13 +2276,7 @@ class CollectionRegistry:
             # evict OTHER pods, which carry a different origin.
             if message.origin is not None and message.origin == self._origin_id:
                 return
-            await self._apply_row_message(message)
-            # Counted as heard only once everything above has run to the end: a row whose
-            # eviction raised part-way is one this registry cannot vouch for, and leaving it
-            # uncounted is what makes the next catch-up apply its epoch's change record. A message naming no
-            # generation -- a table not switched on, an older publisher -- counts nothing.
-            if message.generation is not None and message.bump_rows is not None:
-                self._generation_marks.hear(message.table, message.generation, message.bump_rows)
+            await self._hear_broadcast(message)
 
         # SubscribeError propagates deliberately: cache coherence is not
         # optional, so a process that cannot subscribe must fail its startup
@@ -1261,7 +2292,67 @@ class CollectionRegistry:
         self._nats_client = nats_client
         self._invalidation_subscription = subscription
 
-    async def _apply_row_message(self, message: CacheInvalidationMessage) -> None:
+    async def _hear_broadcast(self, message: CacheInvalidationMessage) -> None:
+        """apply a peer's broadcast: each row it names, in order, then count them toward their advance.
+
+        A message naming many rows (:attr:`CacheInvalidationMessage.rows`) is told to a cache that takes key batches
+        (a copy, ``on_keys``) once, as one Arrow batch made from the wire's buffers (decision 35: no Python object a
+        key in the copy); a row message a row is built only when something here applies rows one at a time (this
+        process holds the table as a collection, or a cache of it takes rows). A one-row message is the row message
+        the copy coalesces with its neighbours (``CopyFollower._flush_rows``).
+
+        :param message: the broadcast
+        :ptype message: CacheInvalidationMessage
+        :return: nothing
+        :rtype: None
+        """
+        table, generation, bump_rows, rows = message.table, message.generation, message.bump_rows, message.rows
+        # an advance this registry already applied from its epoch's record (the catch-up ran before the broadcast
+        # landed) was told to the caches that take key batches then: told again, the copy read its keys from L3
+        # twice for one change (the live refresh test, 2026-11-24). Every other cache still hears each row
+        told = generation is not None and self._generation_marks.heard_in_full(table, generation)
+        if rows is None:
+            await self._apply_row_message(message, batched=told)
+            # Counted as heard only once everything above has run to the end: a row whose
+            # eviction raised part-way is one this registry cannot vouch for, and leaving it
+            # uncounted is what makes the next catch-up apply its epoch's change record. A message naming no
+            # generation -- a table not switched on, an older publisher -- counts nothing.
+            if generation is not None and bump_rows is not None:
+                self._generation_marks.hear(table, generation, bump_rows)
+            return
+        batched = [] if told else self._key_batch_takers(table)
+        if batched:
+            keys = key_batch(rows)
+            for registration in batched:
+                registration.on_keys(keys, generation)  # type: ignore[misc]  # narrowed by _key_batch_takers
+        takes_rows = any(registration.on_keys is None for registration in self._derived_caches.get(table, ()))
+        if not takes_rows and table not in self._collections:
+            # nothing here applies a row one at a time (the copy, told the batch, is the table's only cache, or none
+            # is): the scans the table feeds drop, as each row's message would drop them, and no message a row is built
+            self.drop_local_scans(table)
+            if generation is not None and bump_rows is not None:
+                self._generation_marks.hear(table, generation, bump_rows, rows=rows.count)
+            return
+        # A run of rows a turn, each run's row messages built as it comes (``each_row(start, stop)``), and the rows
+        # applied to the end counted toward their advance once for the message, as the path above counts them; a row
+        # whose eviction raised part-way, and every row after it, stays uncounted, as a row message a row left it.
+        # Why: every row message built up front was one turn of the loop a row (0.10 s for a message of 25,000 keys),
+        # and a count a row rebuilt the table's mark a row, copying every advance it holds heard and waiting: 194 us a
+        # row with 4,000 waiting, 9.7 s of the loop over a message of 50,000 keys (3.5 us with none; 2026-11-25)
+        applied = 0
+        try:
+            for start in range(0, rows.count, _NOTED_ROWS_PER_YIELD):
+                if start:
+                    # a message of many rows yields between runs of them, so the loop answers everything else between
+                    await asyncio.sleep(0)
+                for row in message.each_row(start, start + _NOTED_ROWS_PER_YIELD):
+                    await self._apply_row_message(row, batched=bool(batched) or told)
+                    applied += 1
+        finally:
+            if applied and generation is not None and bump_rows is not None:
+                self._generation_marks.hear(table, generation, bump_rows, rows=applied)
+
+    async def _apply_row_message(self, message: CacheInvalidationMessage, *, batched: bool = False) -> None:
         """evict one changed row from everything this process holds of it: scans, derived caches, L2, L1.
 
         What hearing a peer's row broadcast does, and what applying an epoch's change record does for
@@ -1269,6 +2360,9 @@ class CollectionRegistry:
 
         :param message: the row message
         :ptype message: CacheInvalidationMessage
+        :param batched: the caches that take key batches (``on_keys``) were told this row with its epoch's batch, or
+            from its epoch's record already
+        :ptype batched: bool
         :return: nothing
         :rtype: None
         """
@@ -1284,7 +2378,13 @@ class CollectionRegistry:
         # One that raises must not cost the row its eviction, so the row is evicted either
         # way and the failure then surfaces, leaving the message uncounted.
         try:
-            self.tell_derived_caches(message)
+            if batched:
+                # the caches that take key batches were told this row with its epoch's batch
+                for registration in tuple(self._derived_caches.get(message.table, ())):
+                    if registration.on_keys is None:
+                        registration.on_row(message)
+            else:
+                self.tell_derived_caches(message)
         finally:
             await self._evict_collection_row(message)
 
@@ -1461,7 +2561,7 @@ class CollectionRegistry:
 
     async def publish_invalidation(
         self,
-        nats_client: NatsClient | None,
+        nats_client: Publisher | None,
         table_name: str,
         entity_id: Any,
         *,
@@ -1492,7 +2592,7 @@ class CollectionRegistry:
 
         :param nats_client: connected typed NATS wrapper client;
             ``None`` short-circuits (no-op)
-        :ptype nats_client: NatsClient | None
+        :ptype nats_client: Publisher | None
         :param table_name: target table name
         :ptype table_name: str
         :param entity_id: pk value (single-pk) or tuple of pk values
@@ -1534,7 +2634,7 @@ class CollectionRegistry:
         # is not a broadcast and must not be skipped when there is no bus (devx,
         # tests, a pod whose NATS is down).
         self.drop_local_scans(table_name)
-        if nats_client is None and not self.has_derived_caches(table_name):
+        if nats_client is None and not self.needs_row_messages(table_name):
             return
         message = self.row_message(
             table_name,
@@ -1588,6 +2688,58 @@ class CollectionRegistry:
                 },
             )
 
+    async def publish_invalidations(
+        self,
+        nats_client: Publisher,
+        table_name: str,
+        batches: Sequence[InvalidatedRows],
+        *,
+        l2_key_current: bool = False,
+        generation: str | None = None,
+        bump_rows: int | None = None,
+    ) -> None:
+        """broadcast a write of many rows: one message a batch (:attr:`CacheInvalidationMessage.rows`), every row of
+        it of one advance. The bus half only: the writer has already dropped this process's scans of the table and
+        told its derived caches (``BaseCollection._publish_rows``). A failed publish is logged, as
+        :meth:`publish_invalidation` logs one.
+
+        :param nats_client: connected typed NATS wrapper client
+        :ptype nats_client: Publisher
+        :param table_name: the table every row is of
+        :ptype table_name: str
+        :param batches: the rows (:func:`~threetears.core.collections.invalidation_rows.invalidation_batches`)
+        :ptype batches: Sequence[InvalidatedRows]
+        :param l2_key_current: whether the write left this registry's scoped L2 key of every row holding the newest
+            value
+        :ptype l2_key_current: bool
+        :param generation: the write generation the rows' commit advanced to, or ``None``
+        :ptype generation: str | None
+        :param bump_rows: how many row messages that advance covers, or ``None``
+        :ptype bump_rows: int | None
+        :return: nothing
+        :rtype: None
+        """
+        for rows in batches:
+            # a batch of one row goes as the one-row message it is: the copy coalesces those (_flush_rows)
+            single = rows.count == 1
+            envelope = CacheInvalidationMessage(
+                table=table_name,
+                ids=row_ids(rows)[0] if single else [],
+                origin=self._origin_id,
+                l2_current_scope=self._kv_key_scope if l2_key_current else None,
+                generation=generation,
+                bump_rows=bump_rows if generation is not None else None,
+                columns=rows.columns[0] if single and rows.columns is not None else None,
+                rows=None if single else rows,
+            )
+            try:
+                await nats_client.publish(subject=Subjects.cache_invalidate(), message=envelope)
+            except PublishError as exc:
+                log.warning(
+                    "Failed to publish invalidation signal",
+                    extra={"extra_data": {"table": table_name, "rows": rows.count, "error": str(exc)}},
+                )
+
     def drop_local_scans(self, table_name: str) -> None:
         """the local half of an invalidation: this process's cached scans of a table it just wrote.
 
@@ -1614,8 +2766,8 @@ class CollectionRegistry:
         idle one. Call :meth:`stop_invalidation_listener` alongside this in any
         teardown that started a listener.
         """
-        self._collections.clear()
-        self._overrides.clear()
-        self._derived_caches.clear()
+        self._collections = frozen()
+        self._overrides = frozen()
+        self._derived_caches = frozen()
         self._generation_marks = GenerationMarks()
-        self._watching = {}
+        self._watching = frozen()

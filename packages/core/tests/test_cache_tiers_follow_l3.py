@@ -30,6 +30,7 @@ from typing import Any, ClassVar, Literal
 import pytest
 from sqlalchemy import BigInteger, Column, DateTime, MetaData, String, Table, Text
 
+from threetears.core.collections.l2_shape import without_shape_header
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import CallerTransaction
 from threetears.core.collections.base import BaseCollection
@@ -38,6 +39,7 @@ from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_KEEP
 
 _SCOPE = "tier-order-principal"
 _TABLE = "tier_rows"
@@ -56,6 +58,7 @@ def _metadata() -> MetaData:
         Column("l2_revision", BigInteger),
         Column("date_created", DateTime(timezone=True)),
         Column("date_updated", DateTime(timezone=True)),
+        info={L1_EVICTION_INFO: TEST_L1_KEEP},
     )
     return metadata
 
@@ -208,7 +211,7 @@ async def _replica(nats: FakeNatsClient | None, store: _Store) -> _Tiered:
         registry.configure(l1_backend=l1, l2_client=nats, l3_pool=object(), kv_key_scope=_SCOPE)  # type: ignore[arg-type]
     collection = _Tiered(registry, DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables=""), store)
     if nats is not None:
-        await registry.start_invalidation_listener(nats)  # type: ignore[arg-type]
+        await registry.start_invalidation_listener(nats)
     return collection
 
 
@@ -222,7 +225,7 @@ async def _bucket(nats: FakeNatsClient) -> FakeKvBucket:
 
 async def _l2_members(nats: FakeNatsClient) -> str | None:
     raw = await (await _bucket(nats)).get(key=_KEY)
-    return None if raw is None else str(json.loads(raw)["members"])
+    return None if raw is None else str(json.loads(without_shape_header(raw))["members"])
 
 
 async def _served(coll: _Tiered) -> str:
@@ -406,7 +409,7 @@ class TestAReadInFlightDuringAWrite:
         coll.evict_from_cache_sync(_ID)
         bucket = await _bucket(nats)
         # the save's own broadcast made the peer drop the shared key; a read seeds it again
-        await bucket.put(key=_KEY, value=json.dumps(_row("base")).encode("utf-8"))
+        await bucket.put(key=_KEY, value=coll.encode_l2_entry(_row("base")))
         real_get_latest = bucket.get_latest
         release = asyncio.Event()
         reached = asyncio.Event()
@@ -445,7 +448,7 @@ async def _buffered_replica(nats: FakeNatsClient, store: _Store) -> _Buffered:
     registry = CollectionRegistry()
     registry.configure(l1_backend=l1, l2_client=nats, l3_pool=object(), kv_key_scope=_SCOPE)  # type: ignore[arg-type]
     collection = _Buffered(registry, DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables=""), store)
-    await registry.start_invalidation_listener(nats)  # type: ignore[arg-type]
+    await registry.start_invalidation_listener(nats)
     return collection
 
 

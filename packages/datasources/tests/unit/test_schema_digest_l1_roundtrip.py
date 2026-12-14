@@ -30,6 +30,7 @@ from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.datasources.collections import DataSourceSchemaDigestCollection
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 
 def _digest_metadata() -> MetaData:
@@ -49,6 +50,7 @@ def _digest_metadata() -> MetaData:
         Column("source_fingerprint", Text, nullable=True),
         Column("date_created", TIMESTAMP, nullable=False),
         Column("date_updated", TIMESTAMP, nullable=False),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
@@ -74,6 +76,8 @@ def registry(l1_backend: SQLiteBackend) -> CollectionRegistry:
     l3_pool = MagicMock()
     l3_pool.execute = AsyncMock(return_value="INSERT 0 1")
     l3_pool.fetchrow = AsyncMock(return_value=None)
+    # the by-pk store read is a keyed point read (threetears.core.keyed.read_row), sent through fetch: no row
+    l3_pool.fetch = AsyncMock(return_value=[])
     reg = CollectionRegistry()
     reg.configure(l1_backend=l1_backend, l3_pool=l3_pool)
     return reg

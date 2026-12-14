@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+from threetears.agent.workspace.entities import Workspace, WorkspaceFile, WorkspaceFileVersion
 from threetears.core.collections.flush import WriteBuffer
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import (
@@ -22,15 +23,20 @@ from threetears.core.collections.schema_backed import (
     STRING_TYPE,
     UUID_TYPE,
     Column,
-    ForeignKey as SchemaForeignKey,
-    Index as SchemaIndex,
     SchemaBackedCollection,
     TableSchema,
 )
+from threetears.core.collections.schema_backed import (
+    ForeignKey as SchemaForeignKey,
+)
+from threetears.core.collections.schema_backed import (
+    Index as SchemaIndex,
+)
 from threetears.core.config import CoreConfig
+from threetears.core.keyed import Sort, TableKey, keyset_page, read_by, read_row, register_table_keys
+from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import get_logger
-
-from threetears.agent.workspace.entities import Workspace, WorkspaceFile, WorkspaceFileVersion
+from threetears.core.eviction import Declared, Policy
 
 __all__ = [
     "WorkspaceCollection",
@@ -55,6 +61,8 @@ class WorkspaceCollection(SchemaBackedCollection[Workspace]):
     namespace via :meth:`NamespaceCollection.save_entity` after the
     workspace transaction commits.
     """
+
+    tenancy = TENANT_BY_SCHEMA
 
     primary_key_column: str = "workspace_id"
     # v0.8.0 hygiene enrichment: ``current_version`` carries
@@ -83,6 +91,7 @@ class WorkspaceCollection(SchemaBackedCollection[Workspace]):
             Column("date_updated", DATETIMETZ_TYPE),
             Column("date_deleted", DATETIMETZ_TYPE, nullable=True),
         ],
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     def __init__(
@@ -161,11 +170,23 @@ class WorkspaceCollection(SchemaBackedCollection[Workspace]):
         :return: list of workspace entities, newest update first
         :rtype: list[Workspace]
         """
-        if include_deleted:
-            sql = "SELECT * FROM workspaces WHERE agent_id = $1 ORDER BY date_updated DESC"
-        else:
-            sql = "SELECT * FROM workspaces WHERE agent_id = $1 AND date_deleted IS NULL ORDER BY date_updated DESC"
-        rows = await self.required_l3_pool.fetch(sql, agent_id)
+        rows = await (
+            read_by(
+                self.required_l3_pool,
+                "workspaces",
+                by={"agent_id": agent_id},
+                records=True,
+                order=[Sort("date_updated", descending=True)],
+            )
+            if include_deleted
+            else read_by(
+                self.required_l3_pool,
+                "workspaces",
+                by={"agent_id": agent_id, "date_deleted": None},
+                records=True,
+                order=[Sort("date_updated", descending=True)],
+            )
+        )
         entities: list[Workspace] = []
         for row in rows:
             data = dict(row)
@@ -201,10 +222,11 @@ class WorkspaceCollection(SchemaBackedCollection[Workspace]):
         :return: matching live workspace entity or None
         :rtype: Workspace | None
         """
-        row = await self.required_l3_pool.fetchrow(
-            "SELECT * FROM workspaces WHERE workspace_id = $1 AND agent_id = $2 AND date_deleted IS NULL",
-            workspace_id,
-            agent_id,
+        row = await read_row(
+            self.required_l3_pool,
+            "workspaces",
+            by={"workspace_id": workspace_id, "agent_id": agent_id, "date_deleted": None},
+            records=True,
         )
         result: Workspace | None = None
         if row is not None:
@@ -231,10 +253,8 @@ class WorkspaceCollection(SchemaBackedCollection[Workspace]):
         :return: matching workspace entity or None
         :rtype: Workspace | None
         """
-        row = await self.required_l3_pool.fetchrow(
-            "SELECT * FROM workspaces WHERE workspace_id = $1 AND agent_id = $2",
-            workspace_id,
-            agent_id,
+        row = await read_row(
+            self.required_l3_pool, "workspaces", by={"workspace_id": workspace_id, "agent_id": agent_id}, records=True
         )
         result: Workspace | None = None
         if row is not None:
@@ -262,11 +282,7 @@ class WorkspaceCollection(SchemaBackedCollection[Workspace]):
         :return: matching workspace entity or None
         :rtype: Workspace | None
         """
-        row = await self.required_l3_pool.fetchrow(
-            "SELECT * FROM workspaces WHERE agent_id = $1 AND name = $2",
-            agent_id,
-            name,
-        )
+        row = await read_row(self.required_l3_pool, "workspaces", by={"agent_id": agent_id, "name": name}, records=True)
         result: Workspace | None = None
         if row is not None:
             data = dict(row)
@@ -284,6 +300,8 @@ class WorkspaceFileCollection(SchemaBackedCollection[WorkspaceFile]):
     + direct conn.fetchrow). content is BYTES_TYPE so base64 round-trip
     through L2 preserves arbitrary bytes including NULs.
     """
+
+    tenancy = TENANT_BY_SCHEMA
 
     primary_key_column: str = "file_id"
     # v0.8.0 hygiene enrichment: FK
@@ -320,6 +338,7 @@ class WorkspaceFileCollection(SchemaBackedCollection[WorkspaceFile]):
                 "workspace_id",
             ),
         ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     def __init__(
@@ -384,10 +403,11 @@ class WorkspaceFileCollection(SchemaBackedCollection[WorkspaceFile]):
         :return: matching file entity or None
         :rtype: WorkspaceFile | None
         """
-        row = await self.required_l3_pool.fetchrow(
-            "SELECT * FROM workspace_files WHERE workspace_id = $1 AND relative_path = $2",
-            workspace_id,
-            relative_path,
+        row = await read_row(
+            self.required_l3_pool,
+            "workspace_files",
+            by={"workspace_id": workspace_id, "relative_path": relative_path},
+            records=True,
         )
         result: WorkspaceFile | None = None
         if row is not None:
@@ -411,10 +431,7 @@ class WorkspaceFileCollection(SchemaBackedCollection[WorkspaceFile]):
         :return: list of file entities for workspace
         :rtype: list[WorkspaceFile]
         """
-        rows = await self.required_l3_pool.fetch(
-            "SELECT * FROM workspace_files WHERE workspace_id = $1",
-            workspace_id,
-        )
+        rows = await read_by(self.required_l3_pool, "workspace_files", by={"workspace_id": workspace_id}, records=True)
         entities: list[WorkspaceFile] = []
         for row in rows:
             data = dict(row)
@@ -439,12 +456,14 @@ class WorkspaceFileVersionCollection(SchemaBackedCollection[WorkspaceFileVersion
     :class:`asyncpg.exceptions.UniqueViolationError` from asyncpg.
     """
 
+    tenancy = TENANT_BY_SCHEMA
+
     primary_key_column: str = "version_id"
     # v0.8.0 hygiene enrichment: FK
     # ``workspace_id → workspaces.workspace_id ON DELETE CASCADE``
     # matches the v001 migration (renamed in v005). The history-
-    # lookup index ``idx_workspace_file_versions_history`` is the
-    # v001 migration's ``CREATE INDEX``.
+    # lookup indexes are v006's ``idx_workspace_file_versions_history_key``
+    # and ``idx_workspace_file_versions_path_history``.
     # v0.8.0 shard 04.6: bare-``id`` PK renamed to ``version_id``
     # (migration v005); FK target column on ``workspaces`` was
     # likewise renamed from ``id`` to ``workspace_id``.
@@ -474,12 +493,43 @@ class WorkspaceFileVersionCollection(SchemaBackedCollection[WorkspaceFileVersion
             ),
         ),
         indexes=(
+            # v006: a workspace's history newest first, completed by the key in the same direction, so YugabyteDB
+            # (no incremental sort) walks one page off the index rather than reading and sorting the workspace's
+            # whole journal. It covers v001's (workspace_id, date_created), dropped in the same migration.
             SchemaIndex(
-                "idx_workspace_file_versions_history",
+                "idx_workspace_file_versions_history_key",
                 "workspace_id",
                 "date_created",
+                "version_id",
+                desc=("date_created", "version_id"),
+                purpose=(
+                    "packages/agent/workspace/src/threetears/agent/workspace/collections.py"
+                    "::WorkspaceFileVersionCollection.find_by_workspace"
+                ),
+                plan_test="tests/integration/test_index_plans_keys.py::test_workspace_file_versions_history_key",
+            ),
+            # v006: one path's history in the same order. Not the UNIQUE (workspace_id, relative_path, version) by
+            # version DESC: ``version`` is the path's journal max + 1 inside the write's transaction, but
+            # ``date_created`` is the pod's clock read before that transaction (materialize.py, tools/helpers.py),
+            # so two writers of one path can commit version n + 1 with an earlier date_created than n; the order
+            # stays the one the tool has always shown. The workspace-wide index above walks the whole workspace's
+            # journal filtering the path (unbounded for a rarely written path in a busy workspace); the UNIQUE one
+            # reads and sorts every version of the path, which grows with every write.
+            SchemaIndex(
+                "idx_workspace_file_versions_path_history",
+                "workspace_id",
+                "relative_path",
+                "date_created",
+                "version_id",
+                desc=("date_created", "version_id"),
+                purpose=(
+                    "packages/agent/workspace/src/threetears/agent/workspace/collections.py"
+                    "::WorkspaceFileVersionCollection.find_by_workspace_and_path"
+                ),
+                plan_test="tests/integration/test_index_plans_keys.py::test_workspace_file_versions_path_history",
             ),
         ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     def __init__(
@@ -530,8 +580,8 @@ class WorkspaceFileVersionCollection(SchemaBackedCollection[WorkspaceFileVersion
         fetches journal rows for workspace, newest-first, bounded by limit.
 
         backs ``threetears.workspace.history`` when no ``relative_path``
-        is supplied: one ``SELECT ... ORDER BY date_created DESC LIMIT N``
-        over the ``idx_workspace_file_versions_history`` index. hydrates
+        is supplied: one page ordered ``date_created DESC, version_id DESC``
+        off ``idx_workspace_file_versions_history_key`` (v006). hydrates
         into entities so the tool can surface metadata (action, label,
         actor, correlation, size) without re-loading content through a
         second query; callers filter the byte blob out of the response
@@ -544,11 +594,17 @@ class WorkspaceFileVersionCollection(SchemaBackedCollection[WorkspaceFileVersion
         :return: newest-first list of journal entities bounded by limit
         :rtype: list[WorkspaceFileVersion]
         """
-        rows = await self.required_l3_pool.fetch(
-            "SELECT * FROM workspace_file_versions WHERE workspace_id = $1 ORDER BY date_created DESC LIMIT $2",
-            workspace_id,
-            limit,
-        )
+        rows = (
+            await keyset_page(
+                self.required_l3_pool,
+                "workspace_file_versions",
+                columns=None,
+                by={"workspace_id": workspace_id},
+                order=[Sort("date_created", descending=True), Sort("version_id", descending=True)],
+                limit=limit,
+                records=True,
+            )
+        ).rows
         entities: list[WorkspaceFileVersion] = []
         for row in rows:
             data = dict(row)
@@ -575,17 +631,44 @@ class WorkspaceFileVersionCollection(SchemaBackedCollection[WorkspaceFileVersion
         :return: newest-first list of journal entities bounded by limit
         :rtype: list[WorkspaceFileVersion]
         """
-        rows = await self.required_l3_pool.fetch(
-            "SELECT * FROM workspace_file_versions "
-            "WHERE workspace_id = $1 AND relative_path = $2 "
-            "ORDER BY date_created DESC LIMIT $3",
-            workspace_id,
-            relative_path,
-            limit,
-        )
+        rows = (
+            await keyset_page(
+                self.required_l3_pool,
+                "workspace_file_versions",
+                columns=None,
+                by={"workspace_id": workspace_id, "relative_path": relative_path},
+                order=[Sort("date_created", descending=True), Sort("version_id", descending=True)],
+                limit=limit,
+                records=True,
+            )
+        ).rows
         entities: list[WorkspaceFileVersion] = []
         for row in rows:
             data = dict(row)
             entity = self.entity_class(data, is_new=False, collection=self)
             entities.append(entity)
         return entities
+
+
+#: the workspace migrations' UNIQUE (agent_id, name): the keys a keyset read of ``workspaces`` may end its order with (run-time refusal,
+#: :func:`threetears.interfaces.keyed.keys.refuse_non_unique_order`), as the database holds them
+register_table_keys(
+    "workspaces",
+    (TableKey(("agent_id", "name")),),
+)
+
+
+#: the workspace migrations' UNIQUE (workspace_id, relative_path): the keys a keyset read of ``workspace_files`` may end its order with (run-time refusal,
+#: :func:`threetears.interfaces.keyed.keys.refuse_non_unique_order`), as the database holds them
+register_table_keys(
+    "workspace_files",
+    (TableKey(("workspace_id", "relative_path")),),
+)
+
+
+#: the workspace migrations' UNIQUE (workspace_id, relative_path, version): the keys a keyset read of ``workspace_file_versions`` may end its order with (run-time refusal,
+#: :func:`threetears.interfaces.keyed.keys.refuse_non_unique_order`), as the database holds them
+register_table_keys(
+    "workspace_file_versions",
+    (TableKey(("workspace_id", "relative_path", "version")),),
+)

@@ -9,6 +9,8 @@ Does NOT require database connections -- uses in-memory backends only.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -29,6 +31,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import BYTEA, JSONB, UUID
 
 from threetears.core.cache.sqlite import SQLiteBackend
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 
 def _make_comprehensive_metadata() -> MetaData:
@@ -46,6 +49,7 @@ def _make_comprehensive_metadata() -> MetaData:
         Column("data", JSONB),
         Column("created_at", DateTime(timezone=True)),
         Column("raw_bytes", BYTEA),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
@@ -66,7 +70,7 @@ def _sample_row(entity_id: str | None = None) -> dict[str, Any]:
 
 
 @pytest.fixture()
-def sqlite_backend() -> SQLiteBackend:
+def sqlite_backend() -> Iterator[SQLiteBackend]:
     """Create and initialize a SQLiteBackend, reset after test."""
     b = SQLiteBackend(db_name=f"enforcement_roundtrip_{uuid.uuid4().hex[:8]}")
     b.initialize(_make_comprehensive_metadata())

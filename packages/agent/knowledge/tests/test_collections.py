@@ -19,26 +19,57 @@ from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.scan_cache import ScanCache
 from threetears.knowledge import Scope, build_table_ref
 
+from packages.agent.knowledge.tests.proxy_pool_support import ProxyPoolDouble
 from threetears.agent.knowledge.collections import (
     ConceptCollection,
     PlaybookEntryCollection,
 )
 
 
-class _StubPool:
-    """L3 pool stand-in that records the last query and returns fixed rows."""
+#: what the caller's grants read (:func:`threetears.agent.acl.visible_customers`, one ``fetch`` through
+#: ``role_assignments``) answers in these tests: no grant rows, so no customer and only platform rows are visible
+_NO_GRANTS: list[dict[str, Any]] = []
 
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
+
+def _is_grants_read(sql: str) -> bool:
+    """whether ``sql`` is the caller's grants read rather than the listing."""
+    return "role_assignments" in sql
+
+
+class _StubPool(ProxyPoolDouble):
+    """L3 pool stand-in that records the last query and returns fixed rows: the listing's, or, for a read of the
+    bound tables, ``tables``; the caller's grants answer :data:`_NO_GRANTS`."""
+
+    def __init__(self, rows: list[dict[str, Any]], tables: list[dict[str, Any]] | None = None) -> None:
         self._rows = rows
+        self._tables = tables or []
         self.sql: str | None = None
         self.params: tuple[Any, ...] | None = None
         self.customer_scope: Any = None
+        self.grants_read = 0
 
-    async def fetch(self, sql: str, *params: Any, customer_scope: Any) -> list[dict[str, Any]]:
+    async def fetch(self, sql: str, /, *params: Any, customer_scope: Any = None) -> list[dict[str, Any]]:
+        assert customer_scope is not None, "a knowledge listing reads under its caller's customer scope"
+        if _is_grants_read(sql):
+            self.grants_read += 1
+            return list(_NO_GRANTS)
         self.sql = sql
         self.params = params
         self.customer_scope = customer_scope
-        return list(self._rows)
+        return list(self._tables if 'FROM "datasource_tables"' in sql else self._rows)
+
+
+def _stub(coll: PlaybookEntryCollection | ConceptCollection) -> _StubPool:
+    """the stub pool ``coll`` reads through."""
+    assert isinstance(coll.l3_pool, _StubPool)
+    return coll.l3_pool
+
+
+def _sql(coll: PlaybookEntryCollection | ConceptCollection) -> str:
+    """the listing statement ``coll`` last sent its stub pool."""
+    sql = _stub(coll).sql
+    assert sql is not None, "the collection sent no listing"
+    return sql
 
 
 def _entries_over(rows: list[dict[str, Any]]) -> PlaybookEntryCollection:
@@ -139,6 +170,7 @@ class TestRowToSnapshot:
 
 class TestRowToConceptSnapshot:
     async def test_builds_with_table_ref(self) -> None:
+        table_id = uuid7()
         row = {
             "id": str(uuid7()),
             "customer_id": None,
@@ -148,15 +180,15 @@ class TestRowToConceptSnapshot:
             "aliases": ["actives"],
             "definition": "seen in last 30 days",
             "datasource_id": str(uuid7()),
-            "datasource_table_id": str(uuid7()),
+            "datasource_table_id": str(table_id),
             "sql_fragment": "last_seen > now() - interval '30 days'",
             "caveats": "excludes staff",
             "tags": ["metric"],
             "always_inject": False,
-            "bound_schema_name": "public",
-            "bound_table_name": "users",
         }
-        (snap,) = await _concepts_over([row]).list_visible_to_user(uuid7(), customer_scope=uuid7())
+        coll = ConceptCollection.__new__(ConceptCollection)
+        coll.l3_pool = _StubPool([row], tables=[{"id": str(table_id), "schema_name": "public", "table_name": "users"}])
+        (snap,) = await coll.list_visible_to_user(uuid7(), customer_scope=uuid7())
         assert snap.name == "active users"
         assert snap.aliases == ("actives",)
         assert snap.tags == ("metric",)
@@ -183,15 +215,15 @@ class TestFetchEmbeddings:
         )
         out = await coll.fetch_embeddings([a, b], customer_scope=uuid7())
         assert out == {a: [1.0, 2.0]}
-        assert coll.l3_pool.sql is not None
-        assert "ANY($1)" in coll.l3_pool.sql
-        assert f"FROM {table}" in coll.l3_pool.sql
+        assert _stub(coll).sql is not None
+        assert 't."id" = ANY($1' in _sql(coll)
+        assert f'FROM "{table}"' in _sql(coll)
 
     async def test_empty_ids_issues_no_query(self) -> None:
         coll = _concepts_over([])
         out = await coll.fetch_embeddings([], customer_scope=uuid7())
         assert out == {}
-        assert coll.l3_pool.sql is None
+        assert _stub(coll).sql is None
 
     async def test_none_pool_returns_empty(self) -> None:
         coll = ConceptCollection.__new__(ConceptCollection)
@@ -220,17 +252,18 @@ class TestPlaybookEntryCollectionSql:
         coll.l3_pool = _StubPool([_entry_row()])
         snaps = await coll.list_visible_to_user(uuid7(), customer_scope=uuid7())
         assert len(snaps) == 1
-        sql = coll.l3_pool.sql
+        sql = _stub(coll).sql
         assert sql is not None
-        assert "FROM playbook_entries" in sql
-        assert "status = 'active'" in sql
-        assert "datasource_id IN" not in sql  # no domain filter without datasource_id
+        assert 'FROM "playbook_entries"' in sql
+        assert "\"status\" = 'active'" in sql
+        assert '"datasource_id" IN' not in sql  # no domain filter without datasource_id
+        assert _stub(coll).grants_read == 1  # the caller's customers, read once
 
     async def test_list_visible_adds_datasource_gather(self) -> None:
         coll = PlaybookEntryCollection.__new__(PlaybookEntryCollection)
         coll.l3_pool = _StubPool([])
         await coll.list_visible_to_user(uuid7(), datasource_id=uuid7(), customer_scope=uuid7())
-        assert "datasource_id IN" in coll.l3_pool.sql
+        assert '"datasource_id" IN' in _sql(coll)
 
     async def test_list_visible_no_pool_returns_empty(self) -> None:
         coll = PlaybookEntryCollection.__new__(PlaybookEntryCollection)
@@ -255,7 +288,7 @@ class TestPlaybookEntryCollectionSql:
         assert len(drafts) == 1
         assert drafts[0].target == "entry"
         assert drafts[0].turn_count == 3
-        assert "status = 'draft'" in coll.l3_pool.sql
+        assert "\"status\" = 'draft'" in _sql(coll)
 
 
 class TestConceptCollectionSql:
@@ -268,11 +301,11 @@ class TestConceptCollectionSql:
             datasource_table_id=uuid7(),
             customer_scope=uuid7(),
         )
-        sql = coll.l3_pool.sql
+        sql = _stub(coll).sql
         assert sql is not None
-        assert "FROM concepts" in sql
-        assert "status = 'active'" in sql
-        assert "datasource_table_id =" in sql
+        assert 'FROM "concepts"' in sql
+        assert "\"status\" = 'active'" in sql
+        assert '"datasource_table_id" =' in sql
 
     async def test_list_own_drafts_target_concept(self) -> None:
         coll = ConceptCollection.__new__(ConceptCollection)
@@ -295,7 +328,7 @@ class TestConceptCollectionSql:
 class _WriteLandsDuringReadPool:
     """L3 pool whose first read is overtaken by a write that commits while it is in flight.
 
-    The first ``fetch`` returns the row set as it stood BEFORE the write, and -- while
+    The first listing ``fetch`` (the grants read aside) returns the row set as it stood BEFORE the write, and -- while
     that read is still in flight -- runs the write's post-commit eviction exactly as
     :meth:`CollectionRegistry.publish_invalidation` runs it: ``drop_for_table`` on the
     pod's scan cache. Every later ``fetch`` returns the row set AFTER the write.
@@ -318,7 +351,10 @@ class _WriteLandsDuringReadPool:
         self._after = after
         self.fetches = 0
 
-    async def fetch(self, sql: str, *params: Any, customer_scope: Any) -> list[dict[str, Any]]:
+    async def fetch(self, sql: str, /, *params: Any, customer_scope: Any = None) -> list[dict[str, Any]]:
+        assert customer_scope is not None, "a knowledge listing reads under its caller's customer scope"
+        if _is_grants_read(sql):
+            return list(_NO_GRANTS)
         self.fetches += 1
         if self.fetches == 1:
             self._scan_cache.drop_for_table(self._table)
@@ -422,8 +458,6 @@ def _concept_row() -> dict[str, Any]:
         "caveats": None,
         "tags": [],
         "always_inject": False,
-        "bound_schema_name": None,
-        "bound_table_name": None,
     }
 
 

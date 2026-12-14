@@ -8,7 +8,7 @@ the grant on the top one), asks the evaluator through the production
 :class:`CollectionMembershipLoader` and the SQL through :func:`caller_visible_customer_clause`,
 and prints one JSON object: the levels and depth this process resolved and, per chain length, both verdicts.
 
-usage: python depth_agreement_probe.py DSN
+usage: python depth_agreement_probe.py DSN SCHEMA
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from threetears.agent.acl.types import MAX_GROUP_NESTING_LEVELS
 from threetears.core.collections import init_connection
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
+from threetears.core.ddl.row_epoch import next_epoch
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.nats import set_default_namespace
 
@@ -47,22 +48,19 @@ READER = Role(id=uuid.uuid4(), name="Reader", permissions={"thing": frozenset({"
 class SeededGrants:
     """the evaluator's grant side over the fixture's ``role_assignments`` rows.
 
-    every assignment grants :data:`READER`; groups belong to the customer they are evaluated
-    against, which is the only shape this probe seeds.
+    every assignment grants :data:`READER`; groups are read from the fixture's ``groups`` rows, the
+    customer's own, the only shape this probe seeds.
     """
 
-    def __init__(self, pool: asyncpg.Pool, customer_id: uuid.UUID) -> None:
-        """capture the pool and the customer every seeded group belongs to.
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        """capture the pool the seeded grants and groups are read from.
 
         :param pool: pool over the fixture's tables
         :ptype pool: asyncpg.Pool
-        :param customer_id: the customer every seeded row belongs to
-        :ptype customer_id: uuid.UUID
         :return: nothing
         :rtype: None
         """
         self._pool = pool
-        self._customer_id = customer_id
 
     async def load_assignments_for_groups(
         self, group_ids: tuple[uuid.UUID, ...], namespace: Namespace
@@ -107,14 +105,21 @@ class SeededGrants:
         return {rid: READER for rid in role_ids if rid == READER.id}
 
     async def load_groups(self, group_ids: tuple[uuid.UUID, ...]) -> dict[uuid.UUID, object]:
-        """each group as the evaluated customer's.
+        """the seeded group rows of these ids, as the clause reads them: an id with no row resolves to none.
 
         :param group_ids: group ids to resolve
         :ptype group_ids: tuple[uuid.UUID, ...]
-        :return: one group row per id
+        :return: one group per id with a row
         :rtype: dict[uuid.UUID, object]
         """
-        return {gid: Group(id=gid, name=str(gid), customer_id=self._customer_id) for gid in group_ids}
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT group_id, customer_id FROM groups WHERE group_id = ANY($1::uuid[])", list(group_ids)
+            )
+        return {
+            row["group_id"]: Group(id=row["group_id"], name=str(row["group_id"]), customer_id=row["customer_id"])
+            for row in rows
+        }
 
 
 async def _seed_chain(conn: asyncpg.Connection, groups: int, user_id: uuid.UUID, customer_id: uuid.UUID) -> None:
@@ -136,26 +141,41 @@ async def _seed_chain(conn: asyncpg.Connection, groups: int, user_id: uuid.UUID,
     # the clause reads the granting role's permissions, so the row the evaluator is handed as
     # READER is the row the SQL reads.
     await conn.execute(
-        "INSERT INTO roles (role_id, permissions) VALUES ($1, $2::text::jsonb) ON CONFLICT (role_id) DO NOTHING",
+        "INSERT INTO roles (role_id, name, description, permissions, epoch) VALUES ($1, $2, '', $3::text::jsonb, $4)"
+        " ON CONFLICT (role_id) DO NOTHING",
         READER.id,
+        READER.name,
         json.dumps({bucket: sorted(actions) for bucket, actions in READER.permissions.items()}),
+        next_epoch(),
     )
+    # every group of the chain has its row, the customer's: the evaluator resolves the granting group, and the clause
+    # counts a grant only through its group's row (and the grant and each membership name their group's row)
+    for group_id in chain:
+        await conn.execute(
+            "INSERT INTO groups (row_scope, group_id, customer_id, name, epoch) VALUES ('customer', $1, $2, $3, $4)",
+            group_id,
+            customer_id,
+            f"g{group_id.hex}",
+            next_epoch(),
+        )
     await conn.execute(
-        "INSERT INTO role_assignments (assignment_id, role_id, group_id, scope_type, scope_customer_id,"
-        " scope_namespace_type) VALUES ($1, $2, $3, 'type_customer', $4, 'thing')",
+        "INSERT INTO role_assignments (row_scope, assignment_id, role_id, group_id, scope_type, scope_customer_id,"
+        " scope_namespace_type, epoch) VALUES ('customer', $1, $2, $3, 'type_customer', $4, 'thing', $5)",
         uuid.uuid4(),
         READER.id,
         chain[-1],
         customer_id,
+        next_epoch(),
     )
     edges = [(parent, "group", child) for child, parent in zip(chain, chain[1:], strict=False)]
     for group_id, member_type, member_id in [*edges, (chain[0], "user", user_id)]:
         await conn.execute(
-            "INSERT INTO group_members (id, group_id, member_type, member_id) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO group_members (id, group_id, member_type, member_id, epoch) VALUES ($1, $2, $3, $4, $5)",
             uuid.uuid4(),
             group_id,
             member_type,
             member_id,
+            next_epoch(),
         )
 
 
@@ -183,9 +203,7 @@ async def _verdicts(pool: asyncpg.Pool, groups: int) -> dict[str, bool]:
     registry = CollectionRegistry()
     registry.configure(l3_pool=pool, l2_client=bus, kv_key_scope="depthagree")
     members = GroupMemberCollection(registry, DefaultCoreConfig(), nats_client=bus)
-    cache = AclCache(
-        membership_loader=CollectionMembershipLoader(members), grant_loader=SeededGrants(pool, customer_id)
-    )
+    cache = AclCache(membership_loader=CollectionMembershipLoader(members), grant_loader=SeededGrants(pool))
     namespace = Namespace(id=uuid.uuid4(), customer_id=customer_id, namespace_type="thing", owner_agent_id=None)
     granted = await evaluate_decision(
         EvaluationContext(namespace=namespace, action="read", user_id=user_id), cache=cache
@@ -193,16 +211,20 @@ async def _verdicts(pool: asyncpg.Pool, groups: int) -> dict[str, bool]:
     return {"granted": granted, "visible": visible == 1}
 
 
-async def main(dsn: str) -> None:
+async def main(dsn: str, schema: str) -> None:
     """print the resolved depth and both verdicts for every chain length up to one past it.
 
     :param dsn: the fixture database
     :ptype dsn: str
+    :param schema: the schema holding the fixture's tables
+    :ptype schema: str
     :return: nothing
     :rtype: None
     """
     set_default_namespace("depthagree")
-    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2, init=init_connection)
+    pool = await asyncpg.create_pool(
+        dsn, min_size=1, max_size=2, init=init_connection, server_settings={"search_path": f'"{schema}"'}
+    )
     try:
         chains = {groups: await _verdicts(pool, groups) for groups in range(1, MAX_GROUP_MEMBERSHIP_DEPTH + 2)}
     finally:
@@ -211,4 +233,4 @@ async def main(dsn: str) -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1]))
+    asyncio.run(main(sys.argv[1], sys.argv[2]))

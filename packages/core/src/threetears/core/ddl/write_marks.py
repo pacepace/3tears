@@ -1,8 +1,18 @@
-"""the write-mark queue's SQL: its table, the trigger function and each table's trigger.
+"""what is left of the write-mark queue: its names, its table, and the release the table is dropped by.
 
-Below every package that runs it -- the migration runner gives switched-on tables their trigger, the
-reconciler (:mod:`threetears.core.collections.write_marks`) installs and drains them -- so neither imports
-the other for it. The reconciler re-exports every name.
+Until 0.95 every write to a switched-on table ran a per-row trigger that inserted a mark into
+``collection_write_marks`` in its own transaction, and a reconciler advanced the table from each mark. It cost each
+write on YugabyteDB about three times an upsert (a per-row trigger defeats the batched existence check) plus a row
+inserted and later deleted, and its reconciler raced writers into re-announcing their commits (2026-11-22). Its job --
+announcing an advance lost after a commit -- is now the writer's own, with no L3 write a commit
+(:mod:`threetears.core.collections.lost_writes`). Coordination migration v006 takes every mark trigger and the
+function down.
+
+**Rolling upgrade (expand/contract).** The table stays, empty, until :data:`WRITE_MARKS_CONTRACT_RELEASE`: an older
+replica mid-roll still reads it (its writers read and clear their own marks, its reconciler counts and drains it), and
+its install backstop may put triggers back, which the new backstop takes down again
+(:meth:`~threetears.core.collections.lost_writes.WriteBackstop.drop_leftover_write_mark_triggers`). The contract migration drops the
+table in that release; ``tests/unit/coordination/test_write_marks_contract.py`` fails the build there until it does.
 """
 
 from __future__ import annotations
@@ -13,99 +23,41 @@ from threetears.core.sql_fragments import quote_identifier
 
 __all__ = [
     "MARK_FUNCTION",
+    "WRITE_MARKS_CONTRACT_RELEASE",
     "WRITE_MARKS_TABLE",
     "WRITE_MARK_TRIGGER",
-    "write_mark_trigger_sql",
     "write_marks_ddl",
 ]
 
-#: the queue of committed writes not yet reconciled
+#: the release whose contract migration drops :data:`WRITE_MARKS_TABLE`, and by which the leftover-trigger sweep is gone
+WRITE_MARKS_CONTRACT_RELEASE: Final[str] = "0.96.0"
+
+#: the queue older replicas still read mid-roll, empty from 0.95 on
 WRITE_MARKS_TABLE: Final[str] = "collection_write_marks"
 
-#: the trigger function every switched-on table's trigger calls
+#: the queue's table, ``{schema}`` its schema (quoted): written out whole, so it declares the queue's key where it is read
+_MARKS_TABLE_DDL: Final[str] = (
+    'CREATE TABLE IF NOT EXISTS {schema}."collection_write_marks" ('
+    "id BIGSERIAL PRIMARY KEY, "
+    "table_name TEXT NOT NULL, "
+    "date_created TIMESTAMPTZ NOT NULL DEFAULT now())"
+)
+
+#: the trigger function the mark triggers called; dropped by coordination v006
 MARK_FUNCTION: Final[str] = "threetears_mark_collection_write"
 
-#: the trigger's name on every switched-on table: a row trigger that marks a transaction's first changed row.
-#: 0.78.0 and before gave a statement trigger this name, which marked a statement that changed no row too; a
-#: trigger of this name that is not per row is missing to the installers, which replace it
+#: the mark trigger's name on every switched-on table; dropped by coordination v006
 WRITE_MARK_TRIGGER: Final[str] = "threetears_collection_write_mark"
-
-#: the transaction-local setting a table's first marked row sets, so the rest of the transaction's rows of
-#: that table mark nothing; named by the table's oid, which is always a valid setting name
-_MARKED_SETTING: Final[str] = "'threetears.write_mark.t' || TG_RELID::text"
 
 
 def write_marks_ddl(schema: str) -> tuple[str, ...]:
-    """the statements that create the marks table and the trigger function in ``schema``, idempotently.
-
-    The function names the marks table by its schema, so a trigger on a table in any other schema
-    (an agent's) writes the one queue.
+    """the statement that creates the (now empty) marks table in ``schema``, idempotently: coordination v003's body,
+    kept so a new database's ledger holds the same versions as an old one's. Its ``(table_name, id)`` index (v004) is
+    created no more: an older replica reads it only on a database that already has it.
 
     :param schema: the schema that holds the queue (the platform schema)
     :ptype schema: str
     :return: the statements, in order; run them one at a time (YugabyteDB runs no DDL in a transaction)
     :rtype: tuple[str, ...]
     """
-    marks = f"{quote_identifier(schema)}.{quote_identifier(WRITE_MARKS_TABLE)}"
-    return (
-        f"CREATE TABLE IF NOT EXISTS {marks} ("
-        "id BIGSERIAL PRIMARY KEY, "
-        "table_name TEXT NOT NULL, "
-        "date_created TIMESTAMPTZ NOT NULL DEFAULT now())",
-        _mark_function_sql(schema),
-    )
-
-
-def _mark_function_sql(schema: str) -> str:
-    """the statement that creates, or replaces, the trigger function in ``schema``.
-
-    One mark per table per transaction that changed a row of it: the first changed row inserts the mark and
-    sets a transaction-local setting, and every later row of that table in the transaction finds it set and
-    marks nothing. A statement that changes no row fires no row trigger, so it marks nothing (an idempotent
-    ``INSERT ... WHERE NOT EXISTS`` that found its row, ``UPDATE ... WHERE false``): each mark is an advance,
-    and an advance no follower heard drops the table from every follower's caches. ``ROLLBACK TO SAVEPOINT``
-    takes back the mark and the setting together, so a later row in the transaction marks again.
-    YugabyteDB has no transition tables (``REFERENCING``), which a statement trigger would need to tell a
-    statement that changed nothing.
-
-    :param schema: the schema that holds the queue
-    :ptype schema: str
-    :return: the ``CREATE OR REPLACE FUNCTION`` statement
-    :rtype: str
-    """
-    marks = f"{quote_identifier(schema)}.{quote_identifier(WRITE_MARKS_TABLE)}"
-    function = f"{quote_identifier(schema)}.{quote_identifier(MARK_FUNCTION)}"
-    return (
-        f"CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $mark$\n"
-        "BEGIN\n"
-        f"  IF current_setting({_MARKED_SETTING}, true) = '1' THEN\n"
-        "    RETURN NULL;\n"
-        "  END IF;\n"
-        f"  PERFORM set_config({_MARKED_SETTING}, '1', true);\n"
-        f"  INSERT INTO {marks} (table_name) VALUES (TG_TABLE_NAME);\n"
-        "  RETURN NULL;\n"
-        "END\n"
-        "$mark$"
-    )
-
-
-def write_mark_trigger_sql(*, marks_schema: str, table_schema: str, table: str) -> str:
-    """the statement that gives one table its write-mark trigger.
-
-    Row-level, behind the function's per-transaction setting (:func:`mark_function_sql`): one mark per
-    transaction that changed a row of the table, and none for a statement that changed none.
-
-    :param marks_schema: the schema holding the queue and its function
-    :ptype marks_schema: str
-    :param table_schema: the table's schema
-    :ptype table_schema: str
-    :param table: the table
-    :ptype table: str
-    :return: the ``CREATE TRIGGER`` statement
-    :rtype: str
-    """
-    return (
-        f"CREATE TRIGGER {quote_identifier(WRITE_MARK_TRIGGER)} "
-        f"AFTER INSERT OR UPDATE OR DELETE ON {quote_identifier(table_schema)}.{quote_identifier(table)} "
-        f"FOR EACH ROW EXECUTE FUNCTION {quote_identifier(marks_schema)}.{quote_identifier(MARK_FUNCTION)}()"
-    )
+    return (_MARKS_TABLE_DDL.format(schema=quote_identifier(schema)),)

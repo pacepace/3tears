@@ -42,6 +42,7 @@ from threetears.scheduled_jobs.config import (
 )
 from threetears.scheduled_jobs.protocols import DueSchedule, FireStore, ScheduleStore
 from threetears.scheduled_jobs.types import JobFireResult, JobTrigger
+from threetears.core.backends.sql import SqlL3Backend
 
 
 _BILLING_KIND = "billing_export"
@@ -150,6 +151,7 @@ class _FakeFireStore(FireStore):
         *,
         error: str,
         latency_ms: int | None = None,
+        output: dict[str, Any] | None = None,
     ) -> None:
         return None
 
@@ -356,7 +358,7 @@ class TestStoreSweepIsKindScoped:
     async def test_sweep_sql_constrains_kind(self) -> None:
         pool = _RecordingPool(fetch_rows=[{"partition_key": uuid4(), "fire_id": uuid4()}])
         registry = CollectionRegistry()
-        registry.configure(l3_pool=pool)
+        registry.configure(l3_pool=SqlL3Backend(pool))  # the registry's own wrap of a raw pool
         cfg = DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables="")
         collection = JobFireCollection(registry=registry, config=cfg, nats_client=None)
         now = _now()
@@ -369,16 +371,16 @@ class TestStoreSweepIsKindScoped:
 
         assert reaped == 1
         sql, args = pool.calls[-1]
-        assert "kind = ANY($3)" in sql
-        assert args[0] == REAPED_DISPATCH_ERROR
-        assert args[1] == now - timedelta(seconds=_DATASET_REAP_SECONDS)
-        assert args[2] == [_DATASET_KIND]
+        assert "j.kind = ANY($4::text[])" in sql
+        assert args[1] == REAPED_DISPATCH_ERROR
+        assert args[2] == now - timedelta(seconds=_DATASET_REAP_SECONDS)
+        assert args[3] == [_DATASET_KIND]
 
     async def test_empty_kind_group_sweeps_nothing(self) -> None:
         """An empty group must never widen to "every kind"."""
         pool = _RecordingPool()
         registry = CollectionRegistry()
-        registry.configure(l3_pool=pool)
+        registry.configure(l3_pool=SqlL3Backend(pool))  # the registry's own wrap of a raw pool
         cfg = DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables="")
         collection = JobFireCollection(registry=registry, config=cfg, nats_client=None)
 

@@ -23,6 +23,24 @@ subclasses in ``3tears-agent-tools``):
   ``agent_skills.skill_id``.
 - ``webhook_refusals`` (v010) -- refused deliveries of a subscription,
   counted per reason and minute.
+- ``idx_wake_fires_dispatching`` (v011) -- the fires still in flight, the
+  reaper's sweep.
+- ``idx_wake_schedules_next_fire_asc`` (v012) -- the tick's due scan, range-sharded
+  on YugabyteDB (``next_fire_at ASC``), built beside v001's
+  ``idx_wake_schedules_next_fire``, which it drops.
+- ``idx_wake_schedules_conv_active`` (v013) -- a conversation's active
+  schedules, partial on ``status = 'active'``: the cap's count and the
+  active listing.
+- ``wake_fires_schedule_conversation_fk`` (v014) -- a schedule's fire holds its
+  schedule's conversation: ``(conversation_id, schedule_id)`` references the
+  schedule's primary key, added ``NOT VALID`` (its ``VALIDATE`` waits for the
+  held CONTRACT migration).
+- v015 (CONTRACT, held) drops ``idx_wake_schedules_conv_status``,
+  ``idx_webhook_subs_conv`` and ``idx_wake_fires_started_conversation`` (no read
+  uses them) and validates v014's key: attached only with ``held_contract=True``
+  (the test schemas now; every deployment from the release after v013's and v014's).
+- ``idx_wake_schedules_conv_created`` (v016) -- a conversation's schedules,
+  newest first, completed by the key: the conversation listing's pages.
 
 The package declares
 ``depends_on=("conversations", "agent_skills")`` because:
@@ -110,6 +128,24 @@ from threetears.agent.wake.migrations.v009_fire_source_and_manual_fires import (
 from threetears.agent.wake.migrations.v010_create_webhook_refusals import (
     create_webhook_refusals,
 )
+from threetears.agent.wake.migrations.v011_dispatching_fires_index import (
+    add_dispatching_fires_index,
+)
+from threetears.agent.wake.migrations.v012_next_fire_range_index import (
+    range_shard_next_fire_index,
+)
+from threetears.agent.wake.migrations.v013_active_schedules_index import (
+    add_active_schedules_index,
+)
+from threetears.agent.wake.migrations.v014_fire_schedule_conversation_fk import (
+    add_fire_schedule_conversation_fk,
+)
+from threetears.agent.wake.migrations.v015_contract_unread_indexes_dropped import (
+    drop_unread_indexes_and_validate_fire_key,
+)
+from threetears.agent.wake.migrations.v016_conversation_listing_key_index import (
+    add_conversation_listing_index,
+)
 from threetears.core.data.migrations import (
     MigrationRunner,
     MigrationScope,
@@ -119,7 +155,7 @@ from threetears.core.data.migrations import (
 PACKAGE_NAME = "agent_wake"
 
 
-def register(runner: MigrationRunner) -> PackageMigrations:
+def register(runner: MigrationRunner, *, held_contract: bool = False) -> PackageMigrations:
     """Register agent-wake migrations with ``runner``.
 
     Produces an agent-scoped :class:`PackageMigrations` declaring
@@ -129,6 +165,8 @@ def register(runner: MigrationRunner) -> PackageMigrations:
 
     :param runner: canonical migration runner to register with
     :ptype runner: MigrationRunner
+    :param held_contract: attach v015, the held contract step (drops the unread indexes, validates v014's key)
+    :ptype held_contract: bool
     :return: populated package registration
     :rtype: PackageMigrations
     """
@@ -147,6 +185,13 @@ def register(runner: MigrationRunner) -> PackageMigrations:
     pkg.version(8)(add_checked_quiet_status)
     pkg.version(9)(add_fire_source_and_manual_fires)
     pkg.version(10)(create_webhook_refusals)
+    pkg.version(11)(add_dispatching_fires_index)
+    pkg.version(12)(range_shard_next_fire_index)
+    pkg.version(13)(add_active_schedules_index)
+    pkg.version(14)(add_fire_schedule_conversation_fk)
+    if held_contract:
+        pkg.version(15)(drop_unread_indexes_and_validate_fire_key)
+    pkg.version(16)(add_conversation_listing_index)
     runner.register(pkg)
     return pkg
 
@@ -155,6 +200,7 @@ __all__ = [
     "PACKAGE_NAME",
     "PROTECTED_GATE_SETTING",
     "add_checked_quiet_status",
+    "add_dispatching_fires_index",
     "add_dispatching_status",
     "add_fire_source_and_manual_fires",
     "add_include_conversation_history",
@@ -164,5 +210,6 @@ __all__ = [
     "create_webhook_refusals",
     "create_webhook_subscriptions",
     "open_verification_scheme_check",
+    "range_shard_next_fire_index",
     "register",
 ]

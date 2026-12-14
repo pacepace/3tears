@@ -199,7 +199,7 @@ class TestTheCollectionsBucketIsOpenedEagerly:
         through in seconds -- so a bind that fails because the declaring identity has not run yet
         must be waited out in-process rather than by dying.
         """
-        monkeypatch.setattr(server_module.asyncio, "sleep", AsyncMock())
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
         nc = MagicMock()
         nc.ensure_kv_bucket = AsyncMock(side_effect=[KvError("bucket not found"), MagicMock()])
         server = RegistryServer(namespace="testns", authorizer=AllowAllAuthorizer())
@@ -211,7 +211,7 @@ class TestTheCollectionsBucketIsOpenedEagerly:
     @pytest.mark.asyncio
     async def test_an_exhausted_budget_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """a bounded retry that ended in silence would be the swallow this call exists to avoid."""
-        monkeypatch.setattr(server_module.asyncio, "sleep", AsyncMock())
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
         nc = MagicMock()
         nc.ensure_kv_bucket = AsyncMock(side_effect=KvError("bucket not found"))
         server = RegistryServer(namespace="testns", authorizer=AllowAllAuthorizer())
@@ -320,4 +320,28 @@ class TestTheTeardownSeamIsBoundInEveryAuthorizerMode:
         on_shutdown = captured["on_shutdown"]
         assert callable(on_shutdown)
         # the bug was a NameError raised the moment this ran
-        asyncio.run(on_shutdown())  # type: ignore[operator]
+        asyncio.run(on_shutdown())
+
+
+def test_the_registry_loads_the_declared_collections_at_its_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`python -m threetears.registry` imports every listed collection module before it serves.
+
+    :param monkeypatch: pytest monkeypatch fixture
+    :ptype monkeypatch: pytest.MonkeyPatch
+    :return: nothing
+    :rtype: None
+    """
+    monkeypatch.setenv("THREETEARS_REGISTRY_ALLOW_ALL_TOOLS", "true")
+    order: list[str] = []
+    monkeypatch.setattr(server_module, "load_declared_collections", lambda: order.append("load"))
+
+    class _CapturingServer:
+        def __init__(self, **kwargs: object) -> None:
+            order.append("server")
+
+        async def serve(self) -> None:
+            return None
+
+    monkeypatch.setattr(server_module, "RegistryServer", _CapturingServer)
+    runpy.run_module("threetears.registry", run_name="__main__")
+    assert order == ["load", "server"]

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 from typing import Any
 
 import importlib
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -26,6 +29,7 @@ from sqlalchemy import (
     Table,
 )
 from sqlalchemy.dialects.postgresql import BYTEA, JSONB, UUID
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 
 def _make_metadata() -> MetaData:
@@ -40,6 +44,7 @@ def _make_metadata() -> MetaData:
         Column("data", JSONB),
         Column("created_at", DateTime),
         Column("raw_bytes", BYTEA),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
@@ -48,12 +53,15 @@ def _make_metadata() -> MetaData:
 duckdb = pytest.importorskip("duckdb")
 
 from threetears.core.cache.base import UnsupportedL1ColumnError  # noqa: E402
-from threetears.core.cache.duckdb import DuckDBBackend  # noqa: E402
+from threetears.core.cache.duckdb import DuckDBBackend, PartitionReplacement  # noqa: E402
+from threetears.core.testing.duckdb_fill import fill_table  # noqa: E402
 from threetears.core.utils.cpu_quota import effective_cpu_count  # noqa: E402
+
+from packages.core.tests.optional_support import present  # noqa: E402
 
 
 @pytest.fixture()
-def backend() -> DuckDBBackend:
+def backend() -> Iterator[DuckDBBackend]:
     b = DuckDBBackend()
     metadata = _make_metadata()
     b.initialize(metadata)
@@ -236,6 +244,7 @@ class TestSerializationRoundTrip:
             metadata,
             Column("id", UUID, primary_key=True),
             Column("blob", LargeBinary),
+            info={L1_EVICTION_INFO: TEST_L1_TABLE},
         )
         b = DuckDBBackend()
         b.initialize(metadata)
@@ -261,6 +270,7 @@ class TestSerializationRoundTrip:
             metadata,
             Column("id", UUID, primary_key=True),
             Column("blob", BYTEA),
+            info={L1_EVICTION_INFO: TEST_L1_TABLE},
         )
         b = DuckDBBackend()
         b.initialize(metadata)
@@ -340,6 +350,10 @@ class TestUpsertFiltersToTheRegisteredSchema:
         assert row["age"] == 30
 
 
+#: the scopes the partition tests read: a result's state, declared as a scope key beside the (race, county) key
+_STATE_SCOPES = {"results": (("state",),)}
+
+
 def _partitioned_backend() -> DuckDBBackend:
     metadata = MetaData()
     Table(
@@ -350,8 +364,9 @@ def _partitioned_backend() -> DuckDBBackend:
         Column("state", String(8)),
         Column("votes", Integer),
         Column("counted_at", DateTime(timezone=True)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
-    backend = DuckDBBackend()
+    backend = DuckDBBackend(scope_keys=_STATE_SCOPES)
     backend.initialize(metadata)
     return backend
 
@@ -437,10 +452,11 @@ class TestPartitions:
             Column("id", Integer, primary_key=True),
             Column("label", String(32)),
             Column("big", Numeric(30, 0)),
+            info={L1_EVICTION_INFO: TEST_L1_TABLE},
         )
         backend = DuckDBBackend()
         backend.initialize(metadata)
-        rows = [
+        rows: list[dict[str, Any]] = [
             {"id": 1, "label": "a", "big": 2**70},
             {"id": 2, "label": 7, "big": 3},  # an int where the others are text
         ]
@@ -709,9 +725,85 @@ class TestPartitions:
         assert _partitioned_backend().schema_digest("results") == _partitioned_backend().schema_digest("results")
         other = DuckDBBackend()
         metadata = MetaData()
-        Table("results", metadata, Column("race", String(64), primary_key=True), Column("votes", String(8)))
+        Table(
+            "results",
+            metadata,
+            Column("race", String(64), primary_key=True),
+            Column("votes", String(8)),
+            info={L1_EVICTION_INFO: TEST_L1_TABLE},
+        )
         other.initialize(metadata)
         assert other.schema_digest("results") != _partitioned_backend().schema_digest("results")
+
+
+class TestAScopeIsReadByADeclaredKeysLead:
+    """a scope (export_partition, held_keys, replace_partitions) is read by the lead of a key the table declares: its
+    primary key's, or one the caller declares (``DuckDBBackend(scope_keys=...)``, a copy's keys such as the reports
+    pod's ``COPY_KEYS``, its ``"*"`` entry for every other table). Nothing else becomes a scope's key."""
+
+    def test_an_undeclared_scope_column_is_refused_by_every_scope_read_and_changes_nothing(self) -> None:
+        pa = pytest.importorskip("pyarrow")
+        from threetears.core.cache.duckdb import PartitionReplacement
+
+        metadata = MetaData()
+        Table(
+            "results",
+            metadata,
+            Column("race", String(64), primary_key=True),
+            Column("county", String(64), primary_key=True),
+            Column("state", String(8)),
+            Column("votes", Integer),
+            Column("counted_at", DateTime(timezone=True)),
+            info={L1_EVICTION_INFO: TEST_L1_TABLE},
+        )
+        backend = DuckDBBackend()
+        backend.initialize(metadata)
+        backend.upsert_many("results", [_result("r1", "c1", "TX", 1)], ("race", "county"))
+        probe = pa.table({"race": ["r1"], "county": ["c1"]})
+        # state, votes and county lead no key the table declares (county is its key's second column)
+        for column in ("state", "votes", "county", "nope"):
+            with pytest.raises(ValueError, match="leads no key"):
+                backend.export_partition("results", column, "TX", order_by=("race", "county"))
+            with pytest.raises(ValueError, match="leads no key"):
+                backend.held_keys("results", column, "TX", probe, key=("race", "county"))
+            with pytest.raises(ValueError, match="leads no key"):
+                backend.replace_partitions([PartitionReplacement(table="results", column=column, value="TX", rows=[])])
+        assert backend.execute_query("SELECT count(*) AS n FROM results") == [{"n": 1}]
+        # the primary key's lead is a scope key of its own
+        assert backend.scope_key("results", "race") == "race"
+        assert backend.export_partition("results", "race", "r1", order_by=("race", "county")).num_rows == 1
+
+    def test_a_copys_declared_keys_name_its_scope_columns_its_star_entry_for_every_other_table(self) -> None:
+        pytest.importorskip("pyarrow")
+        metadata = MetaData()
+        for name in ("county_scores", "lsf_held_runs"):
+            Table(
+                name,
+                metadata,
+                Column("state_code", String(8), primary_key=True),
+                Column("county_fips", String(8), primary_key=True),
+                Column("join_state_code", String(8)),
+                Column("state", String(8)),
+                Column("run_id", String(8)),
+                info={L1_EVICTION_INFO: TEST_L1_TABLE},
+            )
+        # the reports pod's COPY_KEYS shape: a named table's keys, and "*" for every table it does not name
+        copy_keys = {
+            "*": (("join_state_code",), ("state",), ("office_key",)),
+            "lsf_held_runs": (("join_state_code", "run_id"), ("state",)),
+        }
+        backend = DuckDBBackend(scope_keys=copy_keys)
+        backend.initialize(metadata)
+        assert backend.scope_key("county_scores", "join_state_code") == "join_state_code"
+        assert backend.scope_key("lsf_held_runs", "join_state_code") == "join_state_code"
+        assert (
+            backend.export_partition("county_scores", "join_state_code", "VA", order_by=("state_code",)).num_rows == 0
+        )
+        # a key's second column is no scope's lead, and a declared key the table lacks is no column of it
+        with pytest.raises(ValueError, match="leads no key"):
+            backend.scope_key("lsf_held_runs", "run_id")
+        with pytest.raises(ValueError, match="leads no key"):
+            backend.scope_key("county_scores", "office_key")
 
 
 class TestMemoryAnExportHolds:
@@ -755,8 +847,9 @@ class TestMemoryAnExportHolds:
         with mock.patch.object(module, "fetch_arrow", wraps=module.fetch_arrow) as fetch:
             assert backend.export_partition("results", "state", "TX", order_by=key).num_rows == 5
             assert backend.export_rows("results", "state", "TX", page, primary_key=key, order_by=key).num_rows == 2
-        # the scope's rows, counted; the page's rows, at most
-        assert [call.args[1] for call in fetch.call_args_list] == [5, 3]
+        # the scope's rows read a piece at a time, never counted first nor asked for as one million-row batch (no
+        # fetch_arrow sized for them); the page's rows, at most
+        assert [call.args[1] for call in fetch.call_args_list] == [3]
 
     def test_the_database_gives_freed_memory_back_from_a_thread_of_its_own(self, backend: DuckDBBackend) -> None:
         found = backend.execute_query("SELECT current_setting('allocator_background_threads') AS on")
@@ -779,6 +872,7 @@ class TestNumericReadsBackAsDecimal:
             Column("price", Numeric(12, 4)),
             Column("wide", Numeric(38, 12)),
             Column("ratio", Float()),
+            info={L1_EVICTION_INFO: TEST_L1_TABLE},
         )
         b = DuckDBBackend()
         b.initialize(metadata)
@@ -802,10 +896,16 @@ class TestNumericReadsBackAsDecimal:
         [(Numeric(), "no declared precision and scale"), (Numeric(39, 2), r"NUMERIC\(39, 2\)")],
     )
     def test_a_numeric_duckdb_cannot_hold_exactly_is_refused_naming_its_column(
-        self, sa_type: Numeric, reason: str
+        self, sa_type: Numeric[Decimal], reason: str
     ) -> None:
         metadata = MetaData()
-        Table("wide", metadata, Column("id", String(255), primary_key=True), Column("amount", sa_type))
+        Table(
+            "wide",
+            metadata,
+            Column("id", String(255), primary_key=True),
+            Column("amount", sa_type),
+            info={L1_EVICTION_INFO: TEST_L1_TABLE},
+        )
         b = DuckDBBackend()
         try:
             with pytest.raises(UnsupportedL1ColumnError, match=rf"wide\.amount: .*{reason}"):
@@ -825,8 +925,9 @@ def _keyless_backend() -> DuckDBBackend:
         Column("state", String(8)),
         Column("votes", Integer),
         Column("counted_at", DateTime(timezone=True)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
-    backend = DuckDBBackend(keyless=["results"])
+    backend = DuckDBBackend(keyless=["results"], scope_keys=_STATE_SCOPES)
     backend.initialize(metadata)
     return backend
 
@@ -873,7 +974,7 @@ class TestKeylessTables:
                 {"race": "r2", "county": "c1", "votes": 3},
             ]
         )
-        assert backend.select_by_id("results", ("r1", "c1"), _KEY)["votes"] == 11
+        assert present(backend.select_by_id("results", ("r1", "c1"), _KEY))["votes"] == 11
 
     def test_values_arrow_cannot_type_as_one_column_still_replace_by_key(self) -> None:
         backend = _keyless_backend()
@@ -886,11 +987,11 @@ class TestKeylessTables:
             {"county": "c2", "state": "TX", "votes": 6},
         ]
 
-    def test_replace_all_and_a_replacement_of_rows_hold_exactly_what_they_give(self) -> None:
+    def test_a_fill_and_a_replacement_of_rows_hold_exactly_what_they_give(self) -> None:
         from threetears.core.cache.duckdb import PartitionReplacement
 
         backend = _keyless_backend()
-        backend.replace_all("results", [_result("r1", "c1", "TX", 1), _result("r1", "c1", "TX", 2)], _KEY)
+        fill_table(backend, "results", [_result("r1", "c1", "TX", 1), _result("r1", "c1", "TX", 2)], _KEY)
         assert backend.execute_query("SELECT votes FROM results") == [{"votes": 2}]
         backend.replace_partitions(
             [
@@ -920,7 +1021,7 @@ class TestKeylessTables:
         source = _partitioned_backend()
         source.upsert_many("results", [_result("r1", "c1", "TX", 10), _result("r2", "c1", "TX", 20)], _KEY)
         chunk = source.export_partition("results", "state", "TX", order_by=_KEY)
-        source.replace_all("results", [_result("r3", "c3", "TX", 30)], _KEY)
+        fill_table(source, "results", [_result("r3", "c3", "TX", 30)], _KEY)
         piece = source.export_partition("results", "state", "TX", order_by=_KEY)
 
         backend = _keyless_backend()
@@ -967,7 +1068,7 @@ class TestKeylessTables:
 
     def test_a_keyless_table_with_no_key_is_refused_before_anything_is_created(self) -> None:
         metadata = MetaData()
-        Table("loose", metadata, Column("a", Integer), Column("b", Integer))
+        Table("loose", metadata, Column("a", Integer), Column("b", Integer), info={L1_EVICTION_INFO: TEST_L1_TABLE})
         backend = DuckDBBackend(keyless=["loose"])
         with pytest.raises(ValueError, match="declares no primary key"):
             backend.initialize(metadata)
@@ -977,3 +1078,220 @@ class TestKeylessTables:
         backend = _keyless_backend()
         with pytest.raises(ValueError, match="key-less table 'results'"):
             backend.load_parquet("results", tmp_path / "none.parquet")
+
+    def test_load_parquet_fills_a_keyless_table_fresh(self, tmp_path: Any) -> None:
+        """a key-less table is filled by a plain INSERT (replace=False): every row of the file, no index built."""
+        import duckdb
+
+        backend = _keyless_backend()
+        duckdb.sql(
+            "COPY (SELECT * FROM (VALUES ('gov', '001', 'TX', 3), ('gov', '002', 'TX', 4)) AS t(race, county, state, "
+            f"votes)) TO '{tmp_path / 'r.parquet'}' (FORMAT parquet)"
+        )
+        try:
+            assert backend.load_parquet("results", tmp_path / "r.parquet", replace=False) == 2
+            rows = backend.execute_query("SELECT race, county, votes FROM results ORDER BY county")
+            assert rows == [
+                {"race": "gov", "county": "001", "votes": 3},
+                {"race": "gov", "county": "002", "votes": 4},
+            ]
+            indexes = (
+                backend.get_connection()
+                .execute(
+                    "SELECT count(*) FROM duckdb_constraints() WHERE table_name = 'results' AND constraint_type = 'PRIMARY KEY'"
+                )
+                .fetchone()
+            )
+            assert indexes == (0,)
+        finally:
+            backend.reset()
+
+
+def _scoped_keyless_backend() -> DuckDBBackend:
+    """a key-less table whose key leads with its scope column, as the reports pod's projections are kept."""
+    metadata = MetaData()
+    Table(
+        "projections",
+        metadata,
+        Column("state", String(8), primary_key=True),
+        Column("run_id", Integer, primary_key=True),
+        Column("county", String(64), primary_key=True),
+        Column("votes", Integer),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
+    )
+    backend = DuckDBBackend(keyless=["projections"])
+    backend.initialize(metadata)
+    return backend
+
+
+def _projection_rows(state: str, runs: range, counties: int) -> list[dict[str, Any]]:
+    return [
+        {"state": state, "run_id": run, "county": f"c{county:04d}", "votes": run * county}
+        for run in runs
+        for county in range(counties)
+    ]
+
+
+class TestAKeylessScopeIsCheckedForRepeats:
+    """a key-less table whose key includes the scope column refuses a scope's added rows that repeat a key the scope
+    holds, and takes the same key in another scope."""
+
+    def test_a_repeat_in_the_scope_is_refused_and_the_same_key_elsewhere_cannot_exist(self) -> None:
+        """Flips if a key the scope holds is added again, or another scope's rows refuse a scope's own."""
+        pytest.importorskip("pyarrow")
+        backend = _scoped_keyless_backend()
+        backend.replace_partitions(
+            [
+                PartitionReplacement(
+                    "projections",
+                    "state",
+                    "TX",
+                    rows=_projection_rows("TX", range(1), 3),
+                    primary_key=("state", "run_id", "county"),
+                ),
+                PartitionReplacement(
+                    "projections",
+                    "state",
+                    "CA",
+                    rows=_projection_rows("CA", range(1), 3),
+                    primary_key=("state", "run_id", "county"),
+                ),
+            ]
+        )
+        arrow = backend.export_partition("projections", "state", "TX", order_by=("run_id", "county")).slice(0, 1)
+        with pytest.raises(duckdb.ConstraintException, match="name a key it holds"):
+            backend.replace_partitions([PartitionReplacement("projections", "state", "TX", arrow=arrow, append=True)])
+        backend.replace_partitions(
+            [
+                PartitionReplacement(
+                    "projections",
+                    "state",
+                    "TX",
+                    rows=_projection_rows("TX", range(1, 2), 3),
+                    primary_key=("state", "run_id", "county"),
+                    append=True,
+                )
+            ]
+        )
+        assert backend.execute_query("SELECT count(*) AS n FROM projections")[0]["n"] == 9
+
+    # bounds its own time on the host (a best-of-five ratio on the wall clock): run apart, never beside other work (tests/timing_suite.py)
+    @pytest.mark.loop_timing
+    def test_adding_a_run_to_a_scope_costs_the_same_beside_six_times_the_rows(self) -> None:
+        """Flips if adding a scope's rows grows with what the other scopes hold: the time beside 6,000,000 rows is
+        held within 1.5x of the time beside 1,000,000.
+
+        Two backends hold the two sizes and their adds are timed in turn, each the best of five, so a stall on a
+        shared runner falls on both sides of the ratio; up to three such pairs are taken and one within the bound
+        passes. A cost that grows with the table fails every pair."""
+        pa = pytest.importorskip("pyarrow")
+        beside_one, beside_six = _scoped_keyless_backend(), _scoped_keyless_backend()
+        schema = beside_one.export_partition("projections", "state", "S000", order_by=("run_id", "county")).schema
+
+        def scope(state: str, runs: int, counties: int) -> Any:
+            count = runs * counties
+            return pa.table(
+                {
+                    "state": pa.array([state] * count, pa.string()),
+                    "run_id": pa.array([n // counties for n in range(count)], pa.int32()),
+                    "county": pa.array([f"c{n % counties:04d}" for n in range(count)], pa.string()),
+                    "votes": pa.array(range(count), pa.int32()),
+                }
+            ).cast(schema)
+
+        other = scope("S000", 20, 2_000)
+
+        def fill(backend: DuckDBBackend, first: int, last: int) -> None:
+            backend.replace_partitions(
+                [
+                    PartitionReplacement(
+                        "projections",
+                        "state",
+                        f"S{n:03d}",
+                        arrow=other.set_column(0, "state", pa.array([f"S{n:03d}"] * other.num_rows, pa.string())).cast(
+                            schema
+                        ),
+                    )
+                    for n in range(first, last)
+                ]
+            )
+
+        run = scope("TX", 1, 2_000)
+
+        def add(backend: DuckDBBackend) -> float:
+            backend.replace_partitions([PartitionReplacement("projections", "state", "TX", arrow=None)])
+            began = time.perf_counter()
+            backend.replace_partitions([PartitionReplacement("projections", "state", "TX", arrow=run, append=True)])
+            return time.perf_counter() - began
+
+        fill(beside_one, 0, 25)
+        fill(beside_six, 0, 150)
+        for _ in range(3):
+            beside_one_million = beside_six_million = float("inf")
+            for _ in range(5):
+                beside_one_million = min(beside_one_million, add(beside_one))
+                beside_six_million = min(beside_six_million, add(beside_six))
+            if beside_six_million <= 1.5 * beside_one_million:
+                break
+        assert beside_six_million <= 1.5 * beside_one_million, (
+            f"adding 2,000 rows took {beside_six_million * 1000:.1f} ms beside 6,000,000 rows, "
+            f"{beside_six_million / beside_one_million:.1f}x the {beside_one_million * 1000:.1f} ms beside 1,000,000"
+        )
+
+
+def test_a_published_version_s_mark_is_read_from_its_view_as_from_the_table() -> None:
+    """A copy that publishes each version as views over shared files publishes its mark the same way, a view named as
+    the table :meth:`DuckDBBackend.apply_staged` writes: :meth:`DuckDBBackend.staged_mark` reads the mark from either,
+    and None where neither is."""
+    pa = pytest.importorskip("pyarrow")
+    conn = duckdb.connect()
+    try:
+        assert DuckDBBackend.staged_mark(conn) is None
+        conn.register("_published_mark", pa.table({"mark": pa.array([42], pa.int64())}))
+        conn.execute('CREATE VIEW "__staged_mark__" AS SELECT * FROM _published_mark')
+        assert DuckDBBackend.staged_mark(conn) == 42
+        conn.execute('DROP VIEW "__staged_mark__"')
+        conn.execute('CREATE TABLE "__staged_mark__" (mark BIGINT)')
+        assert DuckDBBackend.staged_mark(conn) is None
+        conn.execute('INSERT INTO "__staged_mark__" VALUES (7)')
+        assert DuckDBBackend.staged_mark(conn) == 7
+    finally:
+        conn.close()
+
+
+def test_a_fill_deletes_what_it_was_not_given_through_the_backend_s_own_delete() -> None:
+    """:func:`fill_table` lets go of each held key it was not given through the backend's ``delete_by_id``, so a
+    backend that keeps something in step with each delete (a subclass renewing what it takes from the table's rows)
+    keeps it in step; what the table then holds is exactly what the fill gave."""
+
+    class Counting(DuckDBBackend):
+        deleted: list[Any]
+
+        def delete_by_id(self, table: str, entity_id: Any, primary_key: str | tuple[str, ...] = "id") -> None:
+            self.deleted.append(entity_id)
+            super().delete_by_id(table, entity_id, primary_key)
+
+    metadata = MetaData()
+    Table(
+        "results",
+        metadata,
+        Column("race", String(64), primary_key=True),
+        Column("county", String(64), primary_key=True),
+        Column("votes", Integer),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
+    )
+    backend = Counting()
+    backend.deleted = []
+    backend.initialize(metadata)
+    fill_table(
+        backend,
+        "results",
+        [{"race": "r1", "county": "c1", "votes": 1}, {"race": "r2", "county": "c2", "votes": 2}],
+        _KEY,
+    )
+    assert backend.deleted == []
+    fill_table(backend, "results", [{"race": "r2", "county": "c2", "votes": 3}], _KEY)
+    assert backend.deleted == [("r1", "c1")]
+    assert backend.execute_query("SELECT race, county, votes FROM results") == [
+        {"race": "r2", "county": "c2", "votes": 3}
+    ]

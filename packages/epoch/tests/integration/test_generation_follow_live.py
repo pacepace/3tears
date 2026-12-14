@@ -47,6 +47,7 @@ from threetears.epoch import (
     generation_catchup_tick,
 )
 from threetears.nats import NatsClient, set_default_namespace
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 pytestmark = pytest.mark.integration
 
@@ -65,6 +66,7 @@ def _metadata() -> MetaData:
         Column("member_id", String(255)),
         Column("date_created", DateTime(timezone=True)),
         Column("date_updated", DateTime(timezone=True)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
@@ -128,7 +130,10 @@ class _Pod:
         # every row message this pod's listener has handled, so a test can wait for one to arrive
         self.heard: list[str] = []
         self.registry.register_derived_cache(
-            _TABLE, on_row=lambda message: self.heard.append(message.ids[0]), on_table_dropped=lambda: None
+            _TABLE,
+            on_row=lambda message: self.heard.append(message.ids[0]),
+            on_table_dropped=lambda: None,
+            on_partition=lambda _prefix: None,
         )
 
     async def has_heard(self, *entity_ids: str) -> None:
@@ -298,7 +303,10 @@ async def test_a_key_watcher_is_pushed_each_advance_and_applies_only_a_missed_br
         marks = follower.registry.generation_marks
         emptied: list[str] = []
         follower.registry.register_derived_cache(
-            _TABLE, on_row=lambda message: None, on_table_dropped=lambda: emptied.append("ALL")
+            _TABLE,
+            on_row=lambda message: None,
+            on_table_dropped=lambda: emptied.append("ALL"),
+            on_partition=lambda _prefix: emptied.append("SLICE"),
         )
         watcher = asyncio.create_task(
             follow_generation_key(follower.registry, follower.reader, _TABLE, grace=timedelta(seconds=2))
@@ -306,14 +314,14 @@ async def test_a_key_watcher_is_pushed_each_advance_and_applies_only_a_missed_br
         try:
             # the key's latest value is pushed first: this pod's first sight of the table
             await _until(lambda: marks.follows(_TABLE) and marks.recorded(_TABLE) is not None, "the first push")
-            assert emptied == ["ALL"], "a derived cache re-bases its own marks on the first sight"
+            assert emptied == [], "a first sight takes the mark and empties no derived cache"
             assert await _member_id(follower, "m1") == "ada"
 
             await _save(writer, "m2", "grace")
             await _heard_everything(follower)
             # long enough for the watcher to have judged the push it was sent for that write
             await asyncio.sleep(0.5)
-            assert emptied == ["ALL"], "a write whose broadcast arrived dropped the table"
+            assert emptied == [], "a write whose broadcast arrived dropped the table"
             assert follower.members.exists_in_cache_sync("m1")
             assert await _member_id(follower, "m2") == "grace"
 
@@ -322,7 +330,7 @@ async def test_a_key_watcher_is_pushed_each_advance_and_applies_only_a_missed_br
             await _until(
                 lambda: not follower.members.exists_in_cache_sync("m1"), "the watcher to apply the missed epoch"
             )
-            assert emptied == ["ALL"], "a missed write emptied the derived cache"
+            assert emptied == [], "a missed write emptied the derived cache"
             assert follower.members.exists_in_cache_sync("m2")
             assert await _member_id(follower, "m1") == "edsger"
         finally:

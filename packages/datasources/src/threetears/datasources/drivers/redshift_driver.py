@@ -15,7 +15,7 @@ architecture (DS-11-01..15):
   :mod:`threetears.datasources.drivers.sync_bridge`. driver does NOT
   instantiate :class:`concurrent.futures.ThreadPoolExecutor` directly
   (enforcement test catches drift).
-- **connection cache** (``collections.deque``) of size
+- **connection cache** (a tuple replaced whole) of size
   :attr:`RedshiftConnectionConfig.connection_cache_size`. Redshift
   TLS+auth costs 1-3s per fresh connection, so the cache amortizes
   the handshake across queries. mutations guarded by
@@ -136,12 +136,12 @@ on every checkout.
 from __future__ import annotations
 
 import asyncio
-import collections
 import contextlib
 import dataclasses
 import functools
 import socket
 import ssl
+import threading
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -165,11 +165,17 @@ if TYPE_CHECKING:
     RedshiftConnection = Any
     RedshiftCursor = Any
 
+from threetears.core.frozen_state import EMPTY, with_entry, without_entry
 from threetears.core.sql_fragments import FilterValue
+from threetears.core.declared import whole_read
 from threetears.core.fingerprint import fingerprint_sql, relation_key_expression
 from threetears.datasources.config import RedshiftConnectionConfig
 from threetears.datasources.drivers._redshift_connector_internals import connection_socket
+from threetears.datasources.bounded_rows import DEFAULT_PAGE_ROWS, BoundedRows, RowBudget, start_budget
+from threetears.datasources.reply_arrow import ArrowBudget, BoundedArrow, rows_table, start_arrow_budget
 from threetears.datasources.drivers.sync_bridge import AsyncSyncBridge
+from threetears.datasources.drivers.statement_rows import LAST_QUERY_INSERTED_SQL
+from threetears.datasources.drivers.statement_rows import writes_rows
 from threetears.datasources.drivers.sql_fragments import (
     translate_placeholders,
     build_filter,
@@ -205,7 +211,7 @@ from threetears.datasources.drivers.errors import (
     connect_error_from,
     required_password,
 )
-from threetears.observe import contain, get_logger, spawn_background, traced
+from threetears.observe import FrozenWeakKeys, FrozenWeakSet, contain, get_logger, spawn_background, traced
 
 __all__ = [
     "DriverCancellationError",
@@ -234,11 +240,21 @@ log = get_logger(__name__)
 #: the query for every table in scope. so each use sits behind a ``CASE`` on ``table_type``: SQL
 #: takes a ``CASE`` branch only when it applies, where the operands of an ``AND`` have no order.
 #:
+#: ``has_table_privilege`` also RAISES (``42501 permission denied for schema``) on a table in a
+#: schema the user has no USAGE on, and ``SVV_TABLES`` lists such tables all the same, so one such
+#: schema in the allow-list failed the read for every schema in it. the table check therefore runs
+#: only inside a ``CASE`` on ``has_schema_privilege(..., 'USAGE')``, which never raises for a schema
+#: that exists: a table in a schema the user cannot use is not selectable, and is logged as left out.
+#:
 #: the name is resolved against the CURRENT catalog, not the statement's snapshot, so a relation
 #: dropped or renamed mid-read raises ``42P01``; :func:`_privilege_rows` runs the statement again.
 #: the answer is a column (``selectable``), not a WHERE filter, so the driver can say what it left
 #: out for want of a grant (:func:`~threetears.datasources.drivers.base.log_unselectable_relations`).
-_SELECTABLE = "has_table_privilege(current_user, quote_ident(table_schema) || '.' || quote_ident(table_name), 'SELECT')"
+_SELECTABLE = (
+    "CASE WHEN has_schema_privilege(current_user, table_schema, 'USAGE') "
+    "THEN has_table_privilege(current_user, quote_ident(table_schema) || '.' || quote_ident(table_name), 'SELECT') "
+    "ELSE FALSE END"
+)
 
 
 #: list tables visible inside the schema allow-list.
@@ -288,7 +304,7 @@ ORDER BY table_schema, table_name
 #: python, every row outside the set this returns -- on the same connection, one statement
 #: after the other. ``SVV_COLUMNS`` carries no ``table_type`` to guard the check with, which
 #: is the other reason it cannot ride the column queries. a local table or view is kept only
-#: with its SELECT grant; an external table passes, its access being the external schema's
+#: with its SELECT grant and its schema's USAGE; an external table passes, its access being the external schema's
 #: USAGE (see :data:`_SELECTABLE`).
 _REDSHIFT_SELECTABLE_RELATIONS_SQL_TEMPLATE = (
     """
@@ -891,6 +907,19 @@ def _close_connection_sync(conn: "RedshiftConnection") -> None:
         _clear_thread_tls_errors()
 
 
+#: the server-side cursor :meth:`RedshiftDriver.fetch_within` pages through; one per checkout's transaction, which
+#: the release path's rollback closes
+_WITHIN_CURSOR = "threetears_fetch_within"
+
+
+def _leave_running() -> None:
+    """the cancel callback of one page of :meth:`RedshiftDriver.fetch_within`: nothing, the page finishes.
+
+    :return: nothing
+    :rtype: None
+    """
+
+
 def _closer(conn: "RedshiftConnection") -> Callable[[], None]:
     """:func:`_close_connection_sync` bound to ``conn``, for a bridge call or a cancel callback.
 
@@ -900,6 +929,28 @@ def _closer(conn: "RedshiftConnection") -> Callable[[], None]:
     :rtype: Callable[[], None]
     """
     return functools.partial(_close_connection_sync, conn)
+
+
+class _CachedConnections:
+    """a driver's idle connections, oldest first: a small bounded tuple (``connection_cache_size``) replaced whole under
+    the driver's cache lock, never changed in place (Pace, decision 45).
+
+    A holder rather than the tuple itself so the GC-time finalize, which must not reference the driver, still sees
+    whatever is cached when it runs.
+    """
+
+    __slots__ = ("held",)
+
+    def __init__(self) -> None:
+        self.held: tuple[RedshiftConnection, ...] = ()
+
+    def __iter__(self) -> Iterator["RedshiftConnection"]:
+        """the connections cached at the moment iteration starts.
+
+        :return: an iterator over them
+        :rtype: Iterator[RedshiftConnection]
+        """
+        return iter(self.held)
 
 
 def _drain_cache_static(
@@ -1016,6 +1067,7 @@ class RedshiftDriver(Driver):
         datasource_name: str = "unknown",
         connect_guard: ConnectGuard | None = None,
         cancel_timeout_seconds: float = _CANCEL_TIMEOUT_SECONDS,
+        on_page: Callable[[int], None] | None = None,
     ) -> None:
         """capture config; build bridge + cache; register finalize. no I/O.
 
@@ -1031,10 +1083,14 @@ class RedshiftDriver(Driver):
             its server-side terminate before it reports them as failed and moves on; neither is
             abandoned, only the wait ends. the production default is the module's cancel bound
         :ptype cancel_timeout_seconds: float
+        :param on_page: told the rows each ``FETCH FORWARD`` page of a :meth:`fetch_within` read asks for, as it is
+            sent (an operator's or a test's count of the pages a read costs); ``None`` tells no one
+        :ptype on_page: Callable[[int], None] | None
         :return: nothing
         :rtype: None
         """
         self._config = config
+        self._on_page = on_page
         self._connect_guard = connect_guard
         self._cancel_timeout_seconds = cancel_timeout_seconds
         # bridge sized from config -- the enforcement test catches
@@ -1044,11 +1100,12 @@ class RedshiftDriver(Driver):
             max_workers=config.executor_max_workers,
             name=f"rs-{config.host}",
         )
-        # connection cache: deque bounded by config.connection_cache_size.
+        # connection cache: a tuple bounded by config.connection_cache_size, replaced whole under the cache lock.
         # lazy-fill -- no eager warmup. each enqueued connection has
         # already had ``SET statement_timeout`` applied (see
         # :meth:`_open_connection`).
-        self._cache: collections.deque["RedshiftConnection"] = collections.deque(maxlen=config.connection_cache_size)
+        self._cache = _CachedConnections()
+        self._cache_size = config.connection_cache_size
         # cache mutations are guarded inside this lock so concurrent
         # acquire/release on the same event loop don't race.
         self._cache_lock = asyncio.Lock()
@@ -1065,14 +1122,20 @@ class RedshiftDriver(Driver):
         # FRESH connection to issue ``pg_terminate_backend(<pid>)`` --
         # closing the CLIENT socket does NOT kill the SERVER-SIDE
         # query (a real abandoned query ran for 7.4h in production,
-        # leaking a pool slot). a WeakKeyDictionary so an evicted /
-        # GC'd connection drops its pid entry automatically without a
-        # manual cleanup pass.
-        self._backend_pids: weakref.WeakKeyDictionary[RedshiftConnection, int] = weakref.WeakKeyDictionary()
+        # leaking a pool slot). keyed weakly so an evicted / GC'd
+        # connection's pid goes with it, with no cleanup pass.
+        self._backend_pids: FrozenWeakKeys[RedshiftConnection, int] = FrozenWeakKeys()
+        # connections a cancel reached between two statements (fetch_within's pages): their session is idle, so the
+        # cancel path leaves them to the release path's rollback and the cache instead of terminating them
+        self._idle_at_cancel: FrozenWeakSet[RedshiftConnection] = FrozenWeakSet()
+        # the two above are replaced whole under this lock: a pid is kept on a login's worker thread, and logins run
+        # side by side; never held across an await
+        self._held_lock = threading.Lock()
         self._closed = False
         # each fingerprinted relation's boolean columns, kept once a fingerprint has used them and
         # forgotten when one fails, so a relation rebuilt with a column turned boolean is read again
-        self._boolean_columns: dict[str, frozenset[str]] = {}
+        # (one per relation fingerprinted: a few; replaced whole, on the event loop, never from the worker thread)
+        self._boolean_columns: Mapping[str, frozenset[str]] = EMPTY
         # read by :func:`observed` as the ``datasource_name`` attribute
         # on every metric emission. matches the AsyncpgDriver contract.
         self._datasource_name = datasource_name
@@ -1252,7 +1315,8 @@ class RedshiftDriver(Driver):
         # than close / raise.
         pid = self._read_backend_pid_sync(conn)
         if pid is not None:
-            self._backend_pids[conn] = pid
+            with self._held_lock:
+                self._backend_pids = self._backend_pids.with_entry(conn, pid)
         return conn
 
     def _read_backend_pid_sync(self, conn: RedshiftConnection) -> int | None:
@@ -1361,8 +1425,10 @@ class RedshiftDriver(Driver):
             raise RuntimeError("RedshiftDriver is closed")
         conn: RedshiftConnection | None = None
         async with self._cache_lock:
-            if self._cache:
-                conn = self._cache.popleft()
+            held = self._cache.held
+            if held:
+                conn = held[0]
+                self._cache.held = held[1:]
         if conn is not None:
             # re-apply search_path on the reused session: a recycled / reset
             # redshift connection can lose the SET issued at open, which surfaces
@@ -1521,7 +1587,11 @@ class RedshiftDriver(Driver):
             await self._release_connection(checkout.conn)
 
     async def _cancel_checkout(self, checkout: _Checkout) -> None:
-        """abort the in-flight statement and poison the checkout.
+        """abort the in-flight statement and poison the checkout, unless the cancel found the session idle.
+
+        A cancel :meth:`fetch_within` let finish its page reaches here with the session between statements: nothing
+        runs, so nothing is terminated and the release path caches the connection. Every other cancel aborts
+        (:meth:`_abort_checkout`).
 
         the cancel path for every acquire site. terminates the
         SERVER-SIDE backend first -- closing the client socket does NOT
@@ -1534,6 +1604,23 @@ class RedshiftDriver(Driver):
         transaction: Redshift discards the block when the backend dies,
         so a cancellation mid-transaction cannot leave a half-applied
         promote behind.
+
+        :param checkout: the checkout whose statement is being cancelled
+        :ptype checkout: _Checkout
+        :return: nothing
+        :rtype: None
+        """
+        with self._held_lock:
+            idle = checkout.conn in self._idle_at_cancel
+            if idle:
+                # between statements (fetch_within finished its page first): nothing runs to abort, and the release
+                # path's rollback closes the transaction and its cursor before the connection is cached
+                self._idle_at_cancel = self._idle_at_cancel.without_item(checkout.conn)
+        if not idle:
+            await self._abort_checkout(checkout)
+
+    async def _abort_checkout(self, checkout: _Checkout) -> None:
+        """terminate the checkout's backend, close its socket, and poison it: a cancel that reached a running statement.
 
         :param checkout: the checkout whose statement is being cancelled
         :ptype checkout: _Checkout
@@ -1581,11 +1668,12 @@ class RedshiftDriver(Driver):
             return
         evicted: RedshiftConnection | None = None
         async with self._cache_lock:
-            if len(self._cache) == self._cache.maxlen:
-                # the deque would drop the leftmost on append; pop it
-                # explicitly so we can close it cleanly.
-                evicted = self._cache.popleft()
-            self._cache.append(conn)
+            held = self._cache.held
+            if len(held) >= self._cache_size:
+                # the cache is full: drop the oldest explicitly so we can close it cleanly.
+                evicted = held[0]
+                held = held[1:]
+            self._cache.held = (*held, conn)
         if evicted is not None:
             with self._suppress_close():
                 await self._bridge.to_thread_with_cancel(
@@ -1610,8 +1698,10 @@ class RedshiftDriver(Driver):
         async with self._cache_lock:
             # remove if present; the connection may already be out of
             # the cache if it's currently checked out for a query.
-            with self._suppress_close():
-                self._cache.remove(conn)
+            held = self._cache.held
+            if conn in held:
+                at = held.index(conn)
+                self._cache.held = held[:at] + held[at + 1 :]
         with self._suppress_close():
             await self._bridge.to_thread_with_cancel(
                 _closer(conn),
@@ -1908,6 +1998,76 @@ class RedshiftDriver(Driver):
             cursor.close()
         return result
 
+    def _fetch_arrow_sync(
+        self,
+        conn: RedshiftConnection,
+        sql: str,
+        params: tuple[Any, ...],
+        timeout_seconds: int | None,
+        max_rows: int,
+        schema: Any,
+    ) -> Any:
+        """:meth:`_fetch_sync` as Arrow (sync): at most ``max_rows`` rows off the cursor, made a table typed by
+        ``schema`` here, on the bridge's thread, a column at a time (:func:`~threetears.datasources.reply_arrow.rows_table`),
+        never a dict a row.
+
+        :param conn: connection to run on
+        :ptype conn: RedshiftConnection
+        :param sql: already-translated SQL text
+        :ptype sql: str
+        :param params: positional bind values
+        :ptype params: tuple[Any, ...]
+        :param timeout_seconds: per-statement override, or None
+        :ptype timeout_seconds: int | None
+        :param max_rows: the most rows to take off the cursor
+        :ptype max_rows: int
+        :param schema: each column asked for and its Arrow type
+        :ptype schema: pyarrow.Schema
+        :return: the rows
+        :rtype: pyarrow.Table
+        """
+        cursor = conn.cursor()
+        try:
+            self._apply_statement_timeout_sync(cursor, timeout_seconds)
+            if params:
+                cursor.execute(sql, params)
+            else:
+                cursor.execute(sql)
+            rows = cursor.fetchmany(max_rows)
+            names = [c[0] for c in cursor.description]
+        finally:
+            cursor.close()
+        return rows_table(names, rows, schema)
+
+    def _declare_within_sync(
+        self,
+        conn: RedshiftConnection,
+        sql: str,
+        params: tuple[Any, ...],
+        timeout_seconds: int | None,
+    ) -> RedshiftCursor:
+        """declare :meth:`fetch_within`'s cursor over ``sql`` on ``conn`` (sync): the statement runs here.
+
+        :param conn: connection to run on
+        :ptype conn: RedshiftConnection
+        :param sql: already-translated SELECT
+        :ptype sql: str
+        :param params: positional bind values
+        :ptype params: tuple[Any, ...]
+        :param timeout_seconds: per-statement override, or None
+        :ptype timeout_seconds: int | None
+        :return: the cursor the pages are fetched on
+        :rtype: RedshiftCursor
+        """
+        cursor = conn.cursor()
+        self._apply_statement_timeout_sync(cursor, timeout_seconds)
+        declare = f"DECLARE {_WITHIN_CURSOR} CURSOR FOR {sql}"
+        if params:
+            cursor.execute(declare, params)
+        else:
+            cursor.execute(declare)
+        return cursor
+
     def _execute_sync(
         self,
         conn: RedshiftConnection,
@@ -1916,8 +2076,13 @@ class RedshiftDriver(Driver):
         timeout_seconds: int | None,
         *,
         commit: bool,
-    ) -> None:
-        """run one DML / DDL statement on ``conn`` (sync).
+    ) -> int | None:
+        """run one DML / DDL statement on ``conn`` (sync), answering the rows it wrote.
+
+        The rows are the warehouse's own record of the statement: the cursor's ``rowcount`` where the driver reports
+        one, else, for a statement that writes rows and that the driver reports ``-1`` for (``CREATE TABLE AS``),
+        Redshift's ``stl_insert`` log of this session's last query, read on the same session before anything else
+        runs on it.
 
         shared by :meth:`execute` and the transaction handle. the
         transaction handle passes ``commit=False`` -- committing per
@@ -1934,8 +2099,8 @@ class RedshiftDriver(Driver):
         :ptype timeout_seconds: int | None
         :param commit: whether to commit after the statement
         :ptype commit: bool
-        :return: nothing
-        :rtype: None
+        :return: the rows the statement wrote, or ``None`` when neither record names any
+        :rtype: int | None
         """
         cursor = conn.cursor()
         try:
@@ -1944,12 +2109,21 @@ class RedshiftDriver(Driver):
                 cursor.execute(sql, params)
             else:
                 cursor.execute(sql)
+            count = cursor.rowcount
+            rows: int | None = count if isinstance(count, int) and count >= 0 else None
+            # only a statement the driver cannot count (rowcount -1: a CREATE TABLE AS) asks stl_insert, on this
+            # same cursor's session before anything else runs on it; every other statement sends nothing more
+            if isinstance(count, int) and count == -1 and writes_rows(sql):
+                cursor.execute(LAST_QUERY_INSERTED_SQL)
+                logged = cursor.fetchone()
+                rows = int(logged[0]) if logged is not None and logged[0] is not None else None
             if commit:
                 # DDL/DML doesn't always autocommit in DB-API; commit
                 # explicitly so callers see the change.
                 conn.commit()
         finally:
             cursor.close()
+        return rows
 
     @traced
     @observed(driver_type="redshift")
@@ -2048,7 +2222,203 @@ class RedshiftDriver(Driver):
 
     @traced
     @observed(driver_type="redshift")
-    async def execute(self, sql: str, *params: Any, timeout_seconds: int | None = None) -> None:
+    async def fetch_within(
+        self,
+        sql: str,
+        *params: Any,
+        max_bytes: int,
+        encode: Callable[[list[dict[str, Any]]], bytes],
+        max_rows: int | None = None,
+        page_rows: int = DEFAULT_PAGE_ROWS,
+        timeout_seconds: int | None = None,
+    ) -> BoundedRows:
+        """run a SELECT through a server-side cursor, ``page_rows`` at a time, until its rows pass ``max_bytes``.
+
+        ``redshift_connector`` receives a plain SELECT's whole result inside ``execute``, so the statement is
+        declared as a cursor (``DECLARE ... CURSOR FOR``, in the checkout's transaction, after its ``SET LOCAL``
+        timeout) and read with ``FETCH FORWARD``: only the pages up to the cut cross the wire. Each page is
+        read, turned into rows and encoded in the bridge's worker thread, never on the event loop.
+
+        A cancel while the statement runs (the ``DECLARE``) aborts it as every other read does: the backend is
+        terminated and the connection evicted. A cancel while a page is read lets that page finish (it is
+        bounded), so the session stands between statements: the release path's rollback closes the cursor, the
+        connection goes back to the cache, and the cancellation is raised then.
+
+        :param sql: SQL text with ``$1``-style placeholders
+        :ptype sql: str
+        :param params: positional placeholder values
+        :ptype params: Any
+        :param max_bytes: the most bytes the kept rows' JSON array may take, at least 2
+        :ptype max_bytes: int
+        :param encode: rows to their JSON array, as the caller's reply will carry them
+        :ptype encode: Callable[[list[dict[str, Any]]], bytes]
+        :param max_rows: the most rows kept, at least 1; None for no row bound
+        :ptype max_rows: int | None
+        :param page_rows: the rows a page reads, at least 1
+        :ptype page_rows: int
+        :param timeout_seconds: per-statement timeout override, as :meth:`fetch` takes it
+        :ptype timeout_seconds: int | None
+        :return: the rows kept, their encodings, and whether the result had more
+        :rtype: BoundedRows
+        :raises asyncio.CancelledError: after the connection is back in the cache (a cancel while a page was
+            read) or evicted (a cancel while the statement ran)
+        :raises ValueError: if a bound is out of range, or ``timeout_seconds`` is not a positive int
+        :raises RuntimeError: if the driver was previously closed
+        """
+        budget = start_budget(max_bytes=max_bytes, encode=encode, max_rows=max_rows, page_rows=page_rows)
+        if self._closed:
+            raise RuntimeError("RedshiftDriver is closed")
+        if timeout_seconds is not None:
+            build_set_local_statement_timeout_sql(timeout_seconds)
+        translated = translate_placeholders(sql.rstrip().rstrip(";"), "pyformat")
+
+        async def _op(conn: RedshiftConnection) -> None:
+            cursor = await self._bridge.to_thread_with_cancel(
+                functools.partial(self._declare_within_sync, conn, translated, params, timeout_seconds),
+                cancel_cb=_closer(conn),
+            )
+            going = True
+            while going:
+                wanted = budget.wanted(page_rows)
+                if self._on_page is not None:
+                    self._on_page(wanted)
+                page = asyncio.ensure_future(
+                    self._bridge.to_thread_with_cancel(
+                        functools.partial(_page_within_sync, cursor, budget, wanted),
+                        cancel_cb=_leave_running,
+                    )
+                )
+                try:
+                    going = await asyncio.shield(page)
+                except asyncio.CancelledError:
+                    # a page is bounded: let it finish, so the session is between statements and is cached,
+                    # not terminated, by the cancel path (_cancel_checkout) the cancellation goes on to
+                    await page
+                    cursor.close()
+                    with self._held_lock:
+                        self._idle_at_cancel = self._idle_at_cancel.with_item(conn)
+                    raise
+            cursor.close()
+
+        await self._acquire_and_run(_op, timeout_overridden=timeout_seconds is not None)
+        return budget.result()
+
+    @traced
+    @observed(driver_type="redshift")
+    async def fetch_arrow_at_most(
+        self, sql: str, *params: Any, schema: Any, max_rows: int, timeout_seconds: int | None = None
+    ) -> Any:
+        """:meth:`fetch_at_most`, its rows made one Arrow table on the bridge's thread they were read on
+        (:meth:`_fetch_arrow_sync`): never a dict a row, never on the event loop.
+
+        :param sql: SQL text with ``$1``-style placeholders
+        :ptype sql: str
+        :param params: positional placeholder values
+        :ptype params: Any
+        :param schema: each column asked for and its Arrow type, in order
+        :ptype schema: pyarrow.Schema
+        :param max_rows: the most rows to keep, at least 1
+        :ptype max_rows: int
+        :param timeout_seconds: per-statement timeout override, as :meth:`fetch` takes it
+        :ptype timeout_seconds: int | None
+        :return: at most ``max_rows`` rows
+        :rtype: pyarrow.Table
+        :raises ValueError: if ``max_rows`` is below 1, or ``timeout_seconds`` is not a positive int
+        :raises RuntimeError: if the driver was previously closed
+        :raises ReplyNotArrowError: when a column's values are not of its type
+        """
+        check_max_rows(max_rows)
+        if self._closed:
+            raise RuntimeError("RedshiftDriver is closed")
+        if timeout_seconds is not None:
+            build_set_local_statement_timeout_sql(timeout_seconds)
+        translated = translate_placeholders(sql, "pyformat")
+
+        async def _op(conn: RedshiftConnection) -> Any:
+            return await self._bridge.to_thread_with_cancel(
+                functools.partial(self._fetch_arrow_sync, conn, translated, params, timeout_seconds, max_rows, schema),
+                cancel_cb=_closer(conn),
+            )
+
+        return await self._acquire_and_run(_op, timeout_overridden=timeout_seconds is not None)
+
+    @traced
+    @observed(driver_type="redshift")
+    async def fetch_arrow_within(
+        self,
+        sql: str,
+        *params: Any,
+        schema: Any,
+        max_bytes: int,
+        max_rows: int | None = None,
+        page_rows: int = DEFAULT_PAGE_ROWS,
+        timeout_seconds: int | None = None,
+    ) -> BoundedArrow:
+        """:meth:`fetch_within` as Arrow: the same server-side cursor and pages, each page made Arrow on the bridge's
+        thread it was read on and kept while the kept rows' buffers fit ``max_bytes``
+        (:class:`~threetears.datasources.reply_arrow.ArrowBudget`). Cancelled as :meth:`fetch_within` is.
+
+        :param sql: SQL text with ``$1``-style placeholders
+        :ptype sql: str
+        :param params: positional placeholder values
+        :ptype params: Any
+        :param schema: each column asked for and its Arrow type, in order
+        :ptype schema: pyarrow.Schema
+        :param max_bytes: the most bytes the kept rows may take, at least 1
+        :ptype max_bytes: int
+        :param max_rows: the most rows kept, at least 1; None for no row bound
+        :ptype max_rows: int | None
+        :param page_rows: the rows a page reads, at least 1
+        :ptype page_rows: int
+        :param timeout_seconds: per-statement timeout override, as :meth:`fetch` takes it
+        :ptype timeout_seconds: int | None
+        :return: the rows kept, whether the result had more, and their bytes
+        :rtype: BoundedArrow
+        :raises asyncio.CancelledError: as :meth:`fetch_within` raises it
+        :raises ValueError: if a bound is out of range, or ``timeout_seconds`` is not a positive int
+        :raises RuntimeError: if the driver was previously closed
+        :raises ReplyNotArrowError: when a column's values are not of its type
+        """
+        budget = start_arrow_budget(schema=schema, max_bytes=max_bytes, max_rows=max_rows, page_rows=page_rows)
+        if self._closed:
+            raise RuntimeError("RedshiftDriver is closed")
+        if timeout_seconds is not None:
+            build_set_local_statement_timeout_sql(timeout_seconds)
+        translated = translate_placeholders(sql.rstrip().rstrip(";"), "pyformat")
+
+        async def _op(conn: RedshiftConnection) -> None:
+            cursor = await self._bridge.to_thread_with_cancel(
+                functools.partial(self._declare_within_sync, conn, translated, params, timeout_seconds),
+                cancel_cb=_closer(conn),
+            )
+            going = True
+            while going:
+                wanted = budget.wanted(page_rows)
+                if self._on_page is not None:
+                    self._on_page(wanted)
+                page = asyncio.ensure_future(
+                    self._bridge.to_thread_with_cancel(
+                        functools.partial(_page_arrow_sync, cursor, budget, wanted),
+                        cancel_cb=_leave_running,
+                    )
+                )
+                try:
+                    going = await asyncio.shield(page)
+                except asyncio.CancelledError:
+                    # as fetch_within: the bounded page finishes, so the session is cached, not terminated
+                    await page
+                    cursor.close()
+                    with self._held_lock:
+                        self._idle_at_cancel = self._idle_at_cancel.with_item(conn)
+                    raise
+            cursor.close()
+
+        await self._acquire_and_run(_op, timeout_overridden=timeout_seconds is not None)
+        return budget.result()
+
+    @traced
+    @observed(driver_type="redshift")
+    async def execute(self, sql: str, *params: Any, timeout_seconds: int | None = None) -> int | None:
         """run a DML / DDL statement; discard any returned rows.
 
         :param sql: SQL text with ``$1``-style placeholders
@@ -2058,8 +2428,8 @@ class RedshiftDriver(Driver):
         :param timeout_seconds: per-statement timeout override in
             seconds; see :meth:`fetch`
         :ptype timeout_seconds: int | None
-        :return: nothing
-        :rtype: None
+        :return: the rows the statement wrote (:meth:`_execute_sync`), or ``None``
+        :rtype: int | None
         :raises asyncio.CancelledError: propagated after backend cancel
         :raises RuntimeError: if the driver was previously closed
         :raises ValueError: if ``timeout_seconds`` is not a positive int
@@ -2076,7 +2446,8 @@ class RedshiftDriver(Driver):
                 cancel_cb=_closer(conn),
             )
 
-        await self._acquire_and_run(_op, timeout_overridden=timeout_seconds is not None)
+        rows: int | None = await self._acquire_and_run(_op, timeout_overridden=timeout_seconds is not None)
+        return rows
 
     # -------------------------------------------------------------------
     # Driver ABC: transaction surface (DSD-01-01 / DSD-01-02)
@@ -2162,7 +2533,7 @@ class RedshiftDriver(Driver):
         sql: str,
         params: tuple[Any, ...],
         timeout_seconds: int | None,
-    ) -> None:
+    ) -> int | None:
         """run a DML / DDL statement on the transaction's pinned session.
 
         does NOT commit -- the whole point of the transaction API is
@@ -2176,8 +2547,8 @@ class RedshiftDriver(Driver):
         :ptype params: tuple[Any, ...]
         :param timeout_seconds: per-statement override, or None
         :ptype timeout_seconds: int | None
-        :return: nothing
-        :rtype: None
+        :return: the rows the statement wrote (:meth:`_execute_sync`), or ``None``
+        :rtype: int | None
         :raises asyncio.CancelledError: propagated after backend cancel
         :raises ValueError: if ``timeout_seconds`` is not a positive int
         """
@@ -2185,7 +2556,7 @@ class RedshiftDriver(Driver):
         if timeout_seconds is not None:
             build_set_local_statement_timeout_sql(timeout_seconds)
             checkout.timeout_overridden = True
-        await self._with_cancellation(
+        rows: int | None = await self._with_cancellation(
             lambda: self._bridge.to_thread_with_cancel(
                 functools.partial(
                     self._execute_sync,
@@ -2199,6 +2570,7 @@ class RedshiftDriver(Driver):
             ),
             cancel_callback=lambda: self._cancel_checkout(checkout),
         )
+        return rows
 
     async def _transaction_finish(self, checkout: _Checkout, commit: bool) -> None:
         """end the transaction and return its pinned connection.
@@ -2566,43 +2938,50 @@ class RedshiftDriver(Driver):
         relation_key_expression(key)
         known = self._boolean_columns.get(relation)
 
-        def _do_sync(conn: RedshiftConnection) -> list[tuple[Any, ...]]:
+        def _do_sync(conn: RedshiftConnection) -> tuple[list[tuple[Any, ...]], frozenset[str]]:
             cursor = conn.cursor()
             try:
                 booleans = known if known is not None else _read_boolean_columns(cursor, relation)
+                # the warehouse reads the relation whole and answers one row (a row a group): that aggregate is
+                # the fingerprint, by design
                 sql = translate_placeholders(
-                    fingerprint_sql(
-                        relation,
-                        key,
-                        filters,
-                        row_number=_REDSHIFT_ROW_NUMBER,
-                        group_by=group_by,
-                        boolean_columns=booleans,
+                    whole_read(
+                        fingerprint_sql(
+                            relation,
+                            key,
+                            filters,
+                            row_number=_REDSHIFT_ROW_NUMBER,
+                            group_by=group_by,
+                            boolean_columns=booleans,
+                        ),
+                        kind="unbounded_by_warehouse",
+                        reason="a client's warehouse relation fingerprinted for a change probe: it keeps no change record of ours, and the count and key digest are one aggregate the warehouse answers in one row",
+                        ruling="Pace 2026-11-12: unbounded_by_warehouse; coordinator 2026-11-14: a driver's fingerprint of a datasource relation takes it (our speed bar is our side, not the warehouse's)",
+                        proof="packages/datasources/tests/unit/test_fingerprint_reach.py::test_a_fingerprint_is_read_only_by_a_driver_over_its_datasources_warehouse_relation",
                     ),
                     "pyformat",
                 )
-                try:
-                    if values:
-                        cursor.execute(sql, values)
-                    else:
-                        cursor.execute(sql)
-                    rows = [tuple(row) for row in cursor.fetchall()] if group_by else [tuple(cursor.fetchone())]
-                except (
-                    Exception
-                ):  # prawduct:allow prawduct/broad-except -- forgets the column answer, then re-raises unchanged
-                    self._boolean_columns.pop(relation, None)
-                    raise
-                # kept only once it has carried a fingerprint through
-                self._boolean_columns[relation] = booleans
-                return rows
+                if values:
+                    cursor.execute(sql, values)
+                else:
+                    cursor.execute(sql)
+                rows = [tuple(row) for row in cursor.fetchall()] if group_by else [tuple(cursor.fetchone())]
+                return rows, booleans
             finally:
                 cursor.close()
 
         async def _op(conn: RedshiftConnection) -> Any:
             return await self._bridge.to_thread_with_cancel(lambda: _do_sync(conn), cancel_cb=_closer(conn))
 
-        result: list[tuple[Any, ...]] = await self._acquire_and_run(_op)
-        return result
+        try:
+            result: tuple[list[tuple[Any, ...]], frozenset[str]] = await self._acquire_and_run(_op)
+        except Exception:  # prawduct:allow prawduct/broad-except -- forgets the column answer, then re-raises unchanged
+            self._boolean_columns = without_entry(self._boolean_columns, relation)
+            raise
+        rows, booleans = result
+        # kept only once it has carried a fingerprint through
+        self._boolean_columns = with_entry(self._boolean_columns, relation, booleans)
+        return rows
 
     @property
     def export_config(self) -> ExportConfig | None:
@@ -2801,8 +3180,8 @@ class RedshiftDriver(Driver):
         # snapshot + drain under the lock so concurrent acquire/
         # release don't race with the drain.
         async with self._cache_lock:
-            to_close = list(self._cache)
-            self._cache.clear()
+            to_close = list(self._cache.held)
+            self._cache.held = ()
         for conn in to_close:
             with self._suppress_close():
                 await self._bridge.to_thread_with_cancel(
@@ -2834,3 +3213,40 @@ class RedshiftDriver(Driver):
 # alone which driver module is loaded. DEBUG so production logging
 # configurations stay quiet by default.
 log.debug("threetears.datasources.drivers.redshift_driver module loaded")
+
+
+def _page_within_sync(cursor: "RedshiftCursor", budget: RowBudget, wanted: int) -> bool:
+    """fetch one page of :meth:`RedshiftDriver.fetch_within`'s cursor into its budget (sync, in the bridge).
+
+    :param cursor: the cursor the statement was declared on
+    :ptype cursor: RedshiftCursor
+    :param budget: the read's budget
+    :ptype budget: RowBudget
+    :param wanted: the rows to fetch
+    :ptype wanted: int
+    :return: whether a further page may be read (every row kept, and the page was full)
+    :rtype: bool
+    """
+    cursor.execute(f"FETCH FORWARD {wanted} FROM {_WITHIN_CURSOR}")
+    rows = cursor.fetchall()
+    cols = [c[0] for c in cursor.description]
+    return budget.take(dict(zip(cols, row)) for row in rows) and len(rows) == wanted
+
+
+def _page_arrow_sync(cursor: "RedshiftCursor", budget: ArrowBudget, wanted: int) -> bool:
+    """fetch one page of :meth:`RedshiftDriver.fetch_arrow_within`'s cursor, made Arrow, into its budget (sync, in
+    the bridge): the rows become columns in C, never a dict a row.
+
+    :param cursor: the cursor the statement was declared on
+    :ptype cursor: RedshiftCursor
+    :param budget: the read's budget
+    :ptype budget: ArrowBudget
+    :param wanted: the rows to fetch
+    :ptype wanted: int
+    :return: whether a further page may be read (every row kept, and the page was full)
+    :rtype: bool
+    """
+    cursor.execute(f"FETCH FORWARD {wanted} FROM {_WITHIN_CURSOR}")
+    rows = cursor.fetchall()
+    names = [c[0] for c in cursor.description]
+    return budget.take(rows_table(names, rows, budget.schema)) and len(rows) == wanted

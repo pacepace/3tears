@@ -26,6 +26,7 @@ import pytest
 from threetears.agent.memory.migrations import register as register_memory
 from threetears.conversations.migrations import register as register_conversations
 from threetears.core.data.migrations import MigrationRunner
+from threetears.core.testing.schemas import drop_schema
 
 from tests.pg_template import migrated_copy
 
@@ -141,7 +142,8 @@ async def pg_schema(pg_url: str) -> AsyncIterator[tuple[str, str]]:
     yield (pg_url, schema)
     conn = await asyncpg.connect(pg_url)
     try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        # YugabyteDB answers a concurrent catalog write with SerializationError: retried, never a teardown error
+        await drop_schema(conn, schema)
     finally:
         await conn.close()
 
@@ -159,7 +161,7 @@ async def _migrate_memory(conn: asyncpg.Connection, _schema: str) -> None:
     runner = MigrationRunner()
     register_conversations(runner)
     register_memory(runner)
-    await runner.apply_for_agent_schema(AsyncpgStore(conn))  # type: ignore[arg-type]
+    await runner.apply_for_agent_schema(AsyncpgStore(conn))
 
 
 @pytest.fixture

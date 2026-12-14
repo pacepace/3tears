@@ -27,11 +27,11 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from threetears.core.collections import CallerTransaction
-from threetears.observe import get_logger
-
 from threetears.agent.wake.config import WakeConfig
 from threetears.agent.wake.types import FireLimits
+from threetears.core.collections import CallerTransaction
+from threetears.core.keyed import AnyOf, Count, Fragment, aggregate_keyed
+from threetears.observe import get_logger
 
 if TYPE_CHECKING:
     from threetears.agent.wake.collections import WakeScheduleCollection
@@ -56,20 +56,40 @@ __all__ = [
 # serialize. The lock + count + insert MUST share one connection / txn for
 # the cap to hold under concurrency. Protected wakes are not counted: they
 # exist for the agent's own sake and must never crowd out, or be refused by,
-# the cap.
-_COUNT_ACTIVE_SQL = (
-    "SELECT COUNT(*) FROM agent_wake_schedules WHERE agent_id = $1 AND status = 'active' AND NOT protected"
-)
+# the cap. Read off idx_wake_schedules_agent_status (agent_id, status).
+_UNPROTECTED = Fragment("NOT t.protected", ())
 
 
-# The same count for the resume path, EXCLUDING the schedule being
-# (re)activated, so re-resuming an already-active schedule cannot refuse
-# itself at exactly cap: the cap counts OTHER active schedules, then this one
-# makes it ``other + 1 <= cap`` iff ``other < cap``.
-_COUNT_ACTIVE_EXCLUDING_SQL = (
-    "SELECT COUNT(*) FROM agent_wake_schedules "
-    "WHERE agent_id = $1 AND status = 'active' AND NOT protected AND schedule_id != $2"
-)
+async def _count_active(conn: Any, agent_id: UUID, *, excluding: UUID | None = None) -> int:
+    """An agent's unprotected active schedules, on ``conn`` (the caller's lock and transaction, when it holds them).
+
+    The resume path counts EXCLUDING the schedule being (re)activated, so
+    re-resuming an already-active schedule cannot refuse itself at exactly
+    cap: the cap counts OTHER active schedules, then this one makes it
+    ``other + 1 <= cap`` iff ``other < cap``.
+
+    :param conn: asyncpg-compatible connection or pool
+    :ptype conn: Any
+    :param agent_id: the agent
+    :ptype agent_id: UUID
+    :param excluding: a schedule left out of the count; None counts every one
+    :ptype excluding: UUID | None
+    :return: the count
+    :rtype: int
+    """
+    where = [_UNPROTECTED]
+    if excluding is not None:
+        where.append(Fragment('t."schedule_id" != $1', (excluding,)))
+    # __SPANS_PARTITIONS__: an agent's schedules live in several conversations (its cap counts them all), read by
+    # idx_wake_schedules_agent_status
+    (counted,) = await aggregate_keyed(
+        conn,
+        "agent_wake_schedules",
+        aggregates={"n": Count()},
+        by={"agent_id": agent_id, "status": "active"},
+        where=where,
+    )
+    return int(counted["n"])
 
 
 # Per-agent advisory lock taken for the transaction's lifetime. ``hashtext``
@@ -79,36 +99,110 @@ _COUNT_ACTIVE_EXCLUDING_SQL = (
 _ADVISORY_XACT_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)"
 
 
-# Fires that ran, silent ones included, for one schedule / one webhook
-# subscription since a point in time. Both are keyed by the wake's own
-# conversation, the fire rows' partition.
-_COUNT_WAKE_FIRES_SQL = (
-    "SELECT COUNT(*) FROM wake_fires "
-    "WHERE conversation_id = $1 AND schedule_id = $2 AND actual_fired_at > $3 "
-    "AND status IN ('fired', 'fired_silent') AND ($4 OR fire_source <> 'manual')"
+# The fires of a set of an agent's (or a user's) wakes and subscriptions, counted a source table at a time. wake_fires
+# carries no agent or user, so each count names its wakes by a keyed sub-select of the source table (the agent's or the
+# user's index) and reads their fires through the fire table's own wake index (idx_wake_fires_schedule_time,
+# idx_wake_fires_webhook_time) inside the window. A wake's fires are named by its schedule alone: v014's
+# wake_fires_schedule_conversation_fk ties a fire's (conversation_id, schedule_id) to its schedule's primary key, so the
+# conversation would select the same rows (see check_fire_limits). No such key ties a webhook fire to its
+# subscription's conversation, so each subscription fire is also checked to be in it (_IN_ITS_CONVERSATION).
+# Was one statement summing two joined counts (COUNT_AGENT_FIRES_SQL); the halves are now two keyed statements, so a
+# fire landing between them may be counted in one and not the other: a limit read under READ COMMITTED already sees a
+# moment, and the next fire reads the next one.
+_SCHEDULES_OF_AGENT = (
+    '"schedule_id" IN (SELECT s.schedule_id FROM agent_wake_schedules s WHERE s.agent_id = $1 AND NOT s.protected)'
 )
-_COUNT_SUBSCRIPTION_FIRES_SQL = (
-    "SELECT COUNT(*) FROM wake_fires "
-    "WHERE conversation_id = $1 AND webhook_subscription_id = $2 AND actual_fired_at > $3 "
-    "AND status IN ('fired', 'fired_silent')"
+_SUBSCRIPTIONS_OF_AGENT = (
+    '"webhook_subscription_id" IN (SELECT w.subscription_id FROM webhook_subscriptions w WHERE w.agent_id = $1)'
+)
+_SCHEDULES_OF_USER = '"schedule_id" IN (SELECT s.schedule_id FROM agent_wake_schedules s WHERE s.user_id = $1)'
+_SUBSCRIPTIONS_OF_USER = (
+    '"webhook_subscription_id" IN (SELECT w.subscription_id FROM webhook_subscriptions w WHERE w.user_id = $1)'
+)
+# a subscription's fire written in its subscription's conversation, as the joined count's ON named it: no key ties the
+# two, so each fire is checked by its subscription's UNIQUE key (the fire's FK names it, so it exists). Spelled as no
+# subscription row in ANOTHER conversation: as a conversation equality, PostgreSQL turned the probe into a join and read
+# the fires through the conversation's index, and YugabyteDB would read the conversation's every fire through the
+# hashed primary key prefix (see check_fire_limits); this way the subscription's own index serves the fires.
+_IN_ITS_CONVERSATION = Fragment(
+    "NOT EXISTS (SELECT 1 FROM webhook_subscriptions c"
+    ' WHERE c.subscription_id = t."webhook_subscription_id" AND c.conversation_id <> t."conversation_id")',
+    (),
 )
 
-# Fires that ran for every wake and subscription of one agent, protected
-# wakes left out. The agent's wakes live in several conversations, so the
-# count joins the two source tables on the agent.
-_COUNT_AGENT_FIRES_SQL = (
-    "SELECT "
-    "(SELECT COUNT(*) FROM wake_fires wf "
-    " JOIN agent_wake_schedules ws ON wf.schedule_id = ws.schedule_id "
-    " WHERE ws.agent_id = $1 AND NOT ws.protected AND wf.actual_fired_at > $2 "
-    " AND wf.status IN ('fired', 'fired_silent') AND ($3 OR wf.fire_source <> 'manual')) "
-    "+ "
-    "(SELECT COUNT(*) FROM wake_fires wf "
-    " JOIN webhook_subscriptions ws ON wf.webhook_subscription_id = ws.subscription_id "
-    " WHERE ws.agent_id = $1 AND wf.actual_fired_at > $2 "
-    " AND wf.status IN ('fired', 'fired_silent')) "
-    "AS total"
-)
+
+async def _count_agent_fires(conn: Any, agent_id: UUID, since: datetime, *, count_manual: bool) -> int:
+    """The fires that ran, silent ones included, since ``since`` for every wake and subscription of one agent,
+    protected wakes left out; manual fires only when ``count_manual``.
+
+    :param conn: asyncpg-compatible pool or connection
+    :ptype conn: Any
+    :param agent_id: the agent
+    :ptype agent_id: UUID
+    :param since: the window's start, kept out
+    :ptype since: datetime
+    :param count_manual: whether fires run by hand are counted
+    :ptype count_manual: bool
+    :return: the count
+    :rtype: int
+    """
+    ran = {"status": AnyOf(("fired", "fired_silent"), cast=None)}
+    window = Fragment('"actual_fired_at" > $1', (since,))
+    # __SPANS_PARTITIONS__: an agent's (a user's) wakes and their fires live in several conversations; each count is
+    # bounded by the wakes its sub-select names, through each wake's own fire index
+    (wakes,) = await aggregate_keyed(
+        conn,
+        "wake_fires",
+        aggregates={"n": Count()},
+        by=ran,
+        where=[
+            Fragment(_SCHEDULES_OF_AGENT, (agent_id,)),
+            window,
+            Fragment("($1 OR \"fire_source\" <> 'manual')", (count_manual,)),
+        ],
+    )
+    # __SPANS_PARTITIONS__: as the wakes' count above, its subscriptions' fires
+    (hooks,) = await aggregate_keyed(
+        conn,
+        "wake_fires",
+        aggregates={"n": Count()},
+        by=ran,
+        where=[Fragment(_SUBSCRIPTIONS_OF_AGENT, (agent_id,)), _IN_ITS_CONVERSATION, window],
+    )
+    return int(wakes["n"]) + int(hooks["n"])
+
+
+async def _count_user_fires(conn: Any, user_id: UUID, since: datetime) -> int:
+    """The fires that ran (``status='fired'``) since ``since`` for every wake and subscription of one user.
+
+    :param conn: asyncpg-compatible pool or connection
+    :ptype conn: Any
+    :param user_id: the user
+    :ptype user_id: UUID
+    :param since: the window's start, kept out
+    :ptype since: datetime
+    :return: the count
+    :rtype: int
+    """
+    window = Fragment('"actual_fired_at" > $1', (since,))
+    # __SPANS_PARTITIONS__: an agent's (a user's) wakes and their fires live in several conversations; each count is
+    # bounded by the wakes its sub-select names, through each wake's own fire index
+    (wakes,) = await aggregate_keyed(
+        conn,
+        "wake_fires",
+        aggregates={"n": Count()},
+        by={"status": "fired"},
+        where=[Fragment(_SCHEDULES_OF_USER, (user_id,)), window],
+    )
+    # __SPANS_PARTITIONS__: as the wakes' count above, its subscriptions' fires
+    (hooks,) = await aggregate_keyed(
+        conn,
+        "wake_fires",
+        aggregates={"n": Count()},
+        by={"status": "fired"},
+        where=[Fragment(_SUBSCRIPTIONS_OF_USER, (user_id,)), _IN_ITS_CONVERSATION, window],
+    )
+    return int(wakes["n"]) + int(hooks["n"])
 
 
 # Which cap was hit. ``None`` means the fire may proceed.
@@ -180,11 +274,15 @@ async def check_rate_limit(
     # rate-limited row already advanced its next_fire_at past the window, OBS-14). The
     # helper takes a bare pool by contract -- the consumer owns the pool and no Collection
     # reaches this call path.
-    conv_count = await pool.fetchval(
-        "SELECT COUNT(*) FROM wake_fires WHERE conversation_id = $1 AND actual_fired_at > $2 AND status = 'fired'",
-        trigger.conversation_id,
-        since,
-    )
+    conv_count = (
+        await aggregate_keyed(
+            pool,
+            "wake_fires",
+            aggregates={"n": Count()},
+            by={"conversation_id": trigger.conversation_id, "status": "fired"},
+            where=[Fragment("actual_fired_at > $1", (since,))],
+        )
+    )[0]["n"]
     conv_count_int = int(conv_count or 0)
     if conv_count_int >= config.max_fires_per_conv_per_day:
         log.info(
@@ -203,29 +301,10 @@ async def check_rate_limit(
         )
         return "conv"
 
-    # Per-user count covers both schedule-source and webhook-source
-    # fires. The two subqueries union via ``+`` and each hits the
-    # corresponding source-table's PK->wake_fires index.
-    #
-    # cache-bypass: a summed pair of JOINed aggregates spanning three tables
-    # (wake_fires x agent_wake_schedules, wake_fires x webhook_subscriptions) is exactly the
-    # JOIN shape the Collection API cannot express -- user_id lives on the two source tables,
-    # not on wake_fires, so no per-table Collection call can produce this number without
-    # fanning the join out into the application and losing the single-statement read.
-    user_count = await pool.fetchval(
-        "SELECT "
-        "(SELECT COUNT(*) FROM wake_fires wf "
-        " JOIN agent_wake_schedules ws ON wf.schedule_id = ws.schedule_id "
-        " WHERE ws.user_id = $1 AND wf.actual_fired_at > $2 AND wf.status = 'fired') "
-        "+ "
-        "(SELECT COUNT(*) FROM wake_fires wf "
-        " JOIN webhook_subscriptions ws ON wf.webhook_subscription_id = ws.subscription_id "
-        " WHERE ws.user_id = $1 AND wf.actual_fired_at > $2 AND wf.status = 'fired') "
-        "AS total",
-        trigger.user_id,
-        since,
-    )
-    user_count_int = int(user_count or 0)
+    # Per-user count covers both schedule-source and webhook-source fires (_count_user_fires), so a user can't
+    # dodge the cap by alternating subscription types.
+    # cache-bypass: a count over a rolling window must read committed state at fire time.
+    user_count_int = await _count_user_fires(pool, trigger.user_id, since)
     if user_count_int >= config.max_fires_per_user_per_day:
         log.info(
             "rate-limit: per-user cap exceeded",
@@ -288,23 +367,45 @@ async def check_fire_limits(
     since = datetime.now(UTC) - timedelta(hours=RATE_LIMIT_WINDOW_HOURS)
     # cache-bypass: aggregate COUNTs over a rolling window must read committed
     # state at fire time; a cached count is a limit that silently over-fires.
+    # Fires that ran, silent ones included, for one schedule / one webhook subscription since a point in time.
+    # A wake's fires are found by its schedule alone: schedule_id is unique (agent_wake_schedules UNIQUE
+    # (schedule_id)), and v014's wake_fires_schedule_conversation_fk ties a fire's (conversation_id, schedule_id) to
+    # its schedule's primary key (every writer takes the pair from the schedule row), so one schedule's fires are one
+    # conversation's and binding the conversation too would select the same rows. Bound, YugabyteDB's planner reads the
+    # conversation's every fire through the hashed primary key prefix instead of this wake's day.
     if trigger.schedule_id is not None:
-        wake_count = await pool.fetchval(
-            _COUNT_WAKE_FIRES_SQL, trigger.conversation_id, trigger.schedule_id, since, count_manual
-        )
+        wake_count = (
+            await aggregate_keyed(
+                pool,
+                "wake_fires",
+                aggregates={"n": Count()},
+                by={"schedule_id": trigger.schedule_id, "status": AnyOf(("fired", "fired_silent"), cast=None)},
+                where=[
+                    Fragment("actual_fired_at > $1", (since,)),
+                    Fragment("($1 OR fire_source <> 'manual')", (count_manual,)),
+                ],
+            )
+        )[0]["n"]
     else:
-        wake_count = await pool.fetchval(
-            _COUNT_SUBSCRIPTION_FIRES_SQL,
-            trigger.conversation_id,
-            trigger.webhook_subscription_id,
-            since,
-        )
+        wake_count = (
+            await aggregate_keyed(
+                pool,
+                "wake_fires",
+                aggregates={"n": Count()},
+                by={
+                    "conversation_id": trigger.conversation_id,
+                    "webhook_subscription_id": trigger.webhook_subscription_id,
+                    "status": AnyOf(("fired", "fired_silent"), cast=None),
+                },
+                where=[Fragment("actual_fired_at > $1", (since,))],
+            )
+        )[0]["n"]
     if int(wake_count or 0) >= limits.per_wake:
         _log_limit_reached(trigger, "wake", int(wake_count or 0), limits.per_wake)
         return "wake"
-    agent_count = await pool.fetchval(_COUNT_AGENT_FIRES_SQL, trigger.agent_id, since, count_manual)
-    if int(agent_count or 0) >= limits.per_agent:
-        _log_limit_reached(trigger, "agent", int(agent_count or 0), limits.per_agent)
+    agent_count = await _count_agent_fires(pool, trigger.agent_id, since, count_manual=count_manual)
+    if agent_count >= limits.per_agent:
+        _log_limit_reached(trigger, "agent", agent_count, limits.per_agent)
         return "agent"
     return None
 
@@ -373,8 +474,7 @@ async def check_active_schedule_cap(
     elif pool is not None:
         # cache-bypass: aggregate COUNT not pk-addressable, and a cap read from
         # cache is a cap that lets an extra schedule through.
-        value = await pool.fetchval(_COUNT_ACTIVE_SQL, agent_id)
-        count = int(value or 0)
+        count = await _count_active(pool, agent_id)
     else:
         return True
 
@@ -475,7 +575,7 @@ async def create_schedule_serialized(
         async with CallerTransaction(conn):
             await _lock_agent(conn, agent_id)
             if not data.get("protected", False):
-                await _refuse_at_cap(conn, _COUNT_ACTIVE_SQL, (agent_id,), agent_id=agent_id, cap=cap, action="create")
+                await _refuse_at_cap(conn, agent_id=agent_id, cap=cap, action="create")
             row = dict(data)
             if make_wake_conversation is not None:
                 row["conversation_id"] = await make_wake_conversation(conn)
@@ -532,9 +632,8 @@ async def resume_schedule_serialized(
             await _lock_agent(conn, agent_id)
             await _refuse_at_cap(
                 conn,
-                _COUNT_ACTIVE_EXCLUDING_SQL,
-                (agent_id, schedule_id),
                 agent_id=agent_id,
+                excluding=schedule_id,
                 cap=cap,
                 action="resume",
             )
@@ -569,30 +668,27 @@ async def _lock_agent(conn: Any, agent_id: UUID) -> None:
 
 async def _refuse_at_cap(
     conn: Any,
-    sql: str,
-    args: tuple[Any, ...],
     *,
     agent_id: UUID,
     cap: int,
     action: str,
+    excluding: UUID | None = None,
 ) -> None:
     """Count under the lock and raise when the agent is at its cap.
 
     :param conn: the transaction's connection, holding the agent's lock
     :ptype conn: Any
-    :param sql: the count to run
-    :ptype sql: str
-    :param args: its arguments
-    :ptype args: tuple[Any, ...]
     :param agent_id: the agent
     :ptype agent_id: UUID
     :param cap: the cap
     :ptype cap: int
     :param action: ``'create'`` or ``'resume'``, for the log line
     :ptype action: str
+    :param excluding: the schedule being resumed, left out of the count (:func:`_count_active`)
+    :ptype excluding: UUID | None
     :raises ScheduleCapExceeded: when ``count >= cap``
     """
-    count = int(await conn.fetchval(sql, *args) or 0)
+    count = await _count_active(conn, agent_id, excluding=excluding)
     if count >= cap:
         log.info(
             "rate-limit: active-schedule cap exceeded (serialized)",

@@ -16,8 +16,9 @@ from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid7
 
+import pyarrow as pa
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, SecretStr, ValidationError
 
 from threetears.datasources.query_client import (
     BUSY_BACKOFF_SECONDS,
@@ -149,8 +150,8 @@ class TestRequestShape:
         cid = uuid7()
         request = DatasourceQueryRequest(
             correlation_id=cid,
-            identity_token=_TOKEN,
-            user_identity_token="user.assertion",
+            identity_token=SecretStr(_TOKEN),
+            user_identity_token=SecretStr("user.assertion"),
             query="SELECT $1",
             params=[7],
         )
@@ -171,8 +172,8 @@ class TestRequestShape:
         user_secret = "eyJ.user.assertion"
         request = DatasourceQueryRequest(
             correlation_id=uuid7(),
-            identity_token=secret,
-            user_identity_token=user_secret,
+            identity_token=SecretStr(secret),
+            user_identity_token=SecretStr(user_secret),
             query="SELECT 1",
         )
 
@@ -440,7 +441,7 @@ class TestABusyHubIsAskedAgain:
 
     async def test_a_fingerprint_refused_busy_is_asked_again(self, waits: list[float]) -> None:
         reply = DatasourceQueryResponse(
-            success=True, fingerprint={"row_count": 3, "digest": "9"}, correlation_id=uuid7()
+            success=True, fingerprint=RelationFingerprintResult(row_count=3, digest="9"), correlation_id=uuid7()
         )
         fake = _BusyThen(1, reply)
 
@@ -543,11 +544,17 @@ class _CountingNatsClient(_FakeNatsClient):
         self.out -= 1
         return DatasourceQueryResponse(success=False, error_code="ACCESS_DENIED", error_message="no grant")
 
+    async def request_raw(self, **kwargs: Any) -> bytes:
+        """an Arrow ask (``query_arrow``), counted as :meth:`request` counts it, answered the same refusal."""
+        refusal = await self.request(**kwargs)
+        return refusal.model_dump_json().encode()
+
 
 #: one call of every ask the client offers. A coroutine the client gains is added here, or the test
 #: below fails naming it: it must be shown to take its turn too
 _EVERY_ASK: dict[str, Any] = {
     "query": lambda client: client.query("warehouse", "SELECT 1"),
+    "query_arrow": lambda client: client.query_arrow("warehouse", "SELECT 1 AS one", types={"one": pa.int64()}),
     "relation_fingerprint": lambda client: client.relation_fingerprint("warehouse", relation="s.t", key=["a"]),
     "relation_fingerprint_groups": lambda client: client.relation_fingerprint_groups(
         "warehouse", relation="s.t", key=["a"], group_by="state"
@@ -718,7 +725,7 @@ class TestAnExportWaitsForItsOwnDeadline:
 
     async def test_a_fingerprint_keeps_the_general_timeout_beside_an_export_timeout(self) -> None:
         reply = DatasourceQueryResponse(
-            success=True, fingerprint={"row_count": 3, "digest": "9"}, correlation_id=uuid7()
+            success=True, fingerprint=RelationFingerprintResult(row_count=3, digest="9"), correlation_id=uuid7()
         )
         fake = _FakeNatsClient(reply=reply)
         client = DatasourceQueryClient(

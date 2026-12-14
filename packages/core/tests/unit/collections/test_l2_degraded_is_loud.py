@@ -12,6 +12,10 @@ counted and raised.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
+from typing import Any
+
 import json
 import logging
 import uuid
@@ -33,6 +37,7 @@ from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import L2WriteRefusedError
 from threetears.core.testing.bridge import drain_and_shutdown_bridge
 from threetears.nats import KvError, KvFullError, KvStoreExhaustedError, KvValueTooLargeError
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 _SCOPE = "test-principal"
 _TABLE = "l2_degraded_rows"
@@ -46,7 +51,9 @@ class _Row(BaseEntity):
 class _Rows(BaseCollection[_Row]):
     """a three-tier collection whose L3 is a dict."""
 
-    def __init__(self, registry: CollectionRegistry, nats_client: AsyncMock, l3_rows: dict[str, dict]) -> None:
+    def __init__(
+        self, registry: CollectionRegistry, nats_client: AsyncMock, l3_rows: dict[str, dict[str, Any]]
+    ) -> None:
         self._l3_rows = l3_rows
         super().__init__(
             registry, DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables=""), nats_client
@@ -60,21 +67,24 @@ class _Rows(BaseCollection[_Row]):
     def entity_class(self) -> type[_Row]:
         return _Row
 
-    async def fetch_from_store(self, entity_id: object) -> dict | None:
+    async def fetch_from_store(self, entity_id: object) -> dict[str, Any] | None:
         return self._l3_rows.get(str(entity_id))
 
-    async def save_to_store(self, data: dict, original_timestamp: datetime | None = None) -> int:
+    async def save_to_store(
+        self, data: dict[str, Any], original_timestamp: datetime | None = None, *, conn: Any = None
+    ) -> int:
         self._l3_rows[str(data["id"])] = dict(data)
         return 1
 
     async def delete_from_store(self, entity_id: object) -> None:
         self._l3_rows.pop(str(entity_id), None)
 
-    def serialize(self, data: dict) -> bytes:
+    def serialize(self, data: dict[str, Any]) -> bytes:
         return json.dumps(data, default=str).encode()
 
-    def deserialize(self, data: bytes) -> dict:
-        return json.loads(data)
+    def deserialize(self, data: bytes) -> dict[str, Any]:
+        decoded: dict[str, Any] = json.loads(data)
+        return decoded
 
 
 class _StoreRows(_Rows):
@@ -99,9 +109,15 @@ def _bucket(failure: BaseException) -> AsyncMock:
 
 
 @pytest.fixture()
-def registry() -> CollectionRegistry:
+def registry() -> Iterator[CollectionRegistry]:
     metadata = MetaData()
-    Table(_TABLE, metadata, Column("id", String, primary_key=True), Column("score", Integer))
+    Table(
+        _TABLE,
+        metadata,
+        Column("id", String, primary_key=True),
+        Column("score", Integer),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
+    )
     backend = SQLiteBackend(db_name=f"test_l2_degraded_{uuid.uuid4().hex[:8]}")
     backend.initialize(metadata)
     reg = CollectionRegistry()
@@ -158,7 +174,7 @@ class TestAFullBucketBehindADurableTier:
         assert _degraded("get", "full") >= before + 1
 
     async def test_the_save_lands_in_l3_and_counts_full(self, registry: CollectionRegistry) -> None:
-        l3_rows: dict[str, dict] = {}
+        l3_rows: dict[str, dict[str, Any]] = {}
         coll = _Rows(registry, _bucket(_full()), l3_rows=l3_rows)
         before = _degraded("put", "full")
 
@@ -272,3 +288,57 @@ class TestTierReadsAreAPrometheusCounter:
 
         assert REGISTRY.get_sample_value("threetears_tier_reads_total", {"table": table, "tier": "l1"}) == 2
         assert REGISTRY.get_sample_value("threetears_tier_reads_total", {"table": table, "tier": "l3"}) == 1
+
+
+def _family(metric: str) -> float:
+    return REGISTRY.get_sample_value(metric, {"tier": "l2", "name": "collections"}) or 0.0
+
+
+class TestTheCacheFamilyCountsTheL2:
+    """the one cache family (``threetears.core.eviction``) counts the L2 as it counts the L1 and shared memory."""
+
+    @pytest.mark.parametrize(
+        ("error", "refused"),
+        [
+            (KvFullError("full", bucket="b"), True),
+            (KvStoreExhaustedError("out of store", bucket="b"), True),
+            (KvValueTooLargeError("too big", bucket="b"), False),
+            (KvError("connection closed"), False),
+        ],
+    )
+    def test_a_write_with_no_room_is_a_refusal(self, error: KvError, refused: bool) -> None:
+        before = _family("threetears_cache_refusals_total")
+        degrade_l2(error, table=_unique("refusals"), op="put", what="L2 cache write failed")
+        assert _family("threetears_cache_refusals_total") == before + (1 if refused else 0)
+
+    async def test_a_read_l2_answers_is_a_hit_and_one_it_does_not_a_miss(self, registry: CollectionRegistry) -> None:
+        held: dict[str, bytes] = {}
+        bucket = AsyncMock()
+
+        async def get_latest(*, key: str) -> tuple[bytes | None, int]:
+            return held.get(key), 1 if key in held else 0
+
+        async def put(*, key: str, value: bytes, ttl: object = None) -> int:
+            held[key] = value
+            return 1
+
+        bucket.get_latest = AsyncMock(side_effect=get_latest)
+        bucket.put = AsyncMock(side_effect=put)
+        bucket.create = AsyncMock(side_effect=put)
+
+        async def update(*, key: str, value: bytes, revision: int, ttl: object = None) -> int:
+            return await put(key=key, value=value)
+
+        bucket.update = AsyncMock(side_effect=update)
+        nats = AsyncMock()
+        nats.kv_bucket = AsyncMock(return_value=bucket)
+        coll = _Rows(registry, nats, l3_rows={"e1": {"id": "e1", "score": 1}})
+        hits, misses = _family("threetears_cache_hits_total"), _family("threetears_cache_misses_total")
+
+        assert await coll.get("e1") is not None  # not in L2: a miss, read from L3 and written back
+        assert _family("threetears_cache_misses_total") == misses + 1
+        # another process, with no L1 of its own: its read reaches L2 and finds the row the first wrote back
+        elsewhere = CollectionRegistry()
+        elsewhere.configure(kv_key_scope=_SCOPE)
+        assert await _Rows(elsewhere, nats, l3_rows={}).get("e1") is not None
+        assert _family("threetears_cache_hits_total") == hits + 1

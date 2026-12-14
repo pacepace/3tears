@@ -28,8 +28,16 @@ from threetears.geo.collection import (
     TileEntity,
     ViewportRequest,
 )
+from threetears.geo.bounds import BOUNDS_COLUMNS, BoundsOf
 from threetears.geo.features import FeatureCache, FeatureEntity, FeatureLoader
-from threetears.geo.geometry import UndecodableGeometry, decode_geometry, geometry_bounds, point_geometry
+from threetears.geo.geometry import (
+    UndecodableGeometry,
+    decode_geometry,
+    geometry_bounds,
+    point_bounds,
+    point_geometry,
+    wkb_bounds,
+)
 from threetears.geo.mvt import PARTIAL_LAYER_SUFFIX, encode_tile, project_to_tile
 from threetears.geo.overlay import (
     KeyedFeature,
@@ -42,6 +50,7 @@ from threetears.geo.overlay import (
     replace_features,
 )
 from threetears.geo.scope import MAX_CACHE_SCOPE_LENGTH, check_cache_scope
+from threetears.geo.workers import GeometryColumns
 from threetears.geo.tiles import (
     MAX_MERCATOR_LATITUDE,
     TILE_EXTENT,
@@ -53,13 +62,16 @@ from threetears.geo.tiles import (
 )
 
 __all__ = [
+    "BOUNDS_COLUMNS",
     "MAX_CACHE_SCOPE_LENGTH",
     "MAX_MERCATOR_LATITUDE",
     "PARTIAL_LAYER_SUFFIX",
     "UNDECODABLE_PROPERTY",
     "AggregateSpec",
     "BandResult",
+    "BoundsOf",
     "FeatureCache",
+    "GeometryColumns",
     "FeatureEntity",
     "FeatureLoader",
     "LayerDefinition",
@@ -74,7 +86,9 @@ __all__ = [
     "encode_tile",
     "feature_band",
     "geometry_bounds",
+    "point_bounds",
     "point_geometry",
+    "wkb_bounds",
     "project_to_tile",
     "simplification_tolerance",
     "MVT_SCALAR_TYPES",

@@ -18,7 +18,7 @@ from uuid import UUID, uuid7
 
 import pytest
 
-from threetears.agent.acl import NamespaceCollection
+from threetears.agent.acl import AclCache, EvaluationContext, NamespaceCollection
 
 
 def _make_collection(
@@ -113,9 +113,11 @@ class TestListToolNamespacesForActor:
                 cache=MagicMock(),
             )
         sql = pool.fetch.await_args.args[0]
-        assert "tool_eligible = TRUE" in sql
-        assert "skill_eligible" not in sql
-        assert "namespace_type = 'tool'" in sql
+        # a stamped table's read names its declared columns (every flag among them): the filter is the WHERE's
+        where = sql.split(" WHERE ", 1)[1]
+        assert "tool_eligible = TRUE" in where
+        assert "skill_eligible" not in where
+        assert 't."namespace_type" = $2' in sql and pool.fetch.await_args.args[2] == "tool"
 
     @pytest.mark.asyncio
     async def test_returns_only_acl_permitted_candidates(self) -> None:
@@ -126,8 +128,9 @@ class TestListToolNamespacesForActor:
         pool.fetch.return_value = [permitted_row, denied_row]
         coll = _make_collection(NamespaceCollection, l3_pool=pool)
 
-        async def _decisions(ctx: Any, *, cache: Any) -> bool:
-            return ctx.namespace.id == permitted_row["namespace_id"]
+        async def _decisions(ctx: EvaluationContext, *, cache: AclCache) -> bool:
+            permitted: UUID = permitted_row["namespace_id"]
+            return ctx.namespace.id == permitted
 
         with patch(
             "threetears.agent.acl.collections.evaluate_decision",
@@ -194,7 +197,7 @@ class TestListSkillEligibleToolNamespaces:
         # filter columns are exclusive; only one column is referenced
         # in the WHERE clause per call.
         assert "tool_eligible = TRUE" not in sql
-        assert "namespace_type = 'tool'" in sql
+        assert 't."namespace_type" = $2' in sql and pool.fetch.await_args.args[2] == "tool"
 
     @pytest.mark.asyncio
     async def test_returns_only_acl_permitted_skill_tools(self) -> None:
@@ -213,8 +216,9 @@ class TestListSkillEligibleToolNamespaces:
         pool.fetch.return_value = [permitted_row, denied_row]
         coll = _make_collection(NamespaceCollection, l3_pool=pool)
 
-        async def _decisions(ctx: Any, *, cache: Any) -> bool:
-            return ctx.namespace.id == permitted_row["namespace_id"]
+        async def _decisions(ctx: EvaluationContext, *, cache: AclCache) -> bool:
+            permitted: UUID = permitted_row["namespace_id"]
+            return ctx.namespace.id == permitted
 
         with patch(
             "threetears.agent.acl.collections.evaluate_decision",
@@ -264,7 +268,12 @@ class TestNoCallerInputReachesTheEligibilitySql:
         # identical for two different actors: nothing about the caller reaches the text.
         assert tool_sql[0] == tool_sql[1]
         assert skill_sql[0] == skill_sql[1]
-        # the two statements differ in the eligibility column and nothing else.
-        assert tool_sql[0].replace("tool_eligible", "skill_eligible") == skill_sql[0]
-        assert "skill_eligible" not in tool_sql[0]
-        assert "tool_eligible" not in skill_sql[0]
+        # the two statements differ in the eligibility column and nothing else: one projection (a stamped table's read
+        # names its declared columns, both flags among them), and filters that differ in the column alone.
+        tool_projection, tool_where = tool_sql[0].split(" WHERE ", 1)
+        skill_projection, skill_where = skill_sql[0].split(" WHERE ", 1)
+        assert tool_projection == skill_projection
+        assert tool_where.replace("tool_eligible", "skill_eligible") == skill_where
+        # a stamped table's read names its declared columns (both flags among them): each filter is its WHERE's
+        assert "skill_eligible" not in tool_sql[0].split(" WHERE ", 1)[1]
+        assert "tool_eligible" not in skill_sql[0].split(" WHERE ", 1)[1]

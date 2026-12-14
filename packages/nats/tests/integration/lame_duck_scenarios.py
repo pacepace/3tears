@@ -30,7 +30,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import timedelta
 
-from threetears.nats import IncomingMessage, NatsClient, Subject
+from threetears.nats import REAUTH_RETIRE_DRAIN_SECONDS, SYNC_REPLY_BUDGET_SECONDS, IncomingMessage, NatsClient, Subject
 from threetears.nats.subjects import get_default_namespace, set_default_namespace
 
 #: the image both modules run (or stand for, in process mode)
@@ -42,7 +42,14 @@ LAME_DUCK_GRACE = "3s"
 #: how long the workload runs after the server is told to shut down: the grace, the spread of its
 #: closes, and its exit, with margin.
 WORKLOAD_AFTER_LDM_SECONDS = 38.0
+#: how long the workload runs before the server is told to shut down, and again after the handover ends: the
+#: stretches on either side where the feed must be in order
+STEADY_SECONDS = 1.0
 TICK_SECONDS = 0.02
+#: the failure-only bound on the feed's last messages reaching the pod once the publisher has flushed: a fixed 0.5 s
+#: sleep stood here, and a loaded runner can take longer than that to dispatch them (docs/testing.md: wait for the
+#: event, never a fixed sleep)
+FEED_SETTLED_SECONDS = 10.0
 
 
 @dataclass
@@ -155,6 +162,16 @@ async def hands_its_clients_over(cluster: Cluster) -> None:
     while node A is put in lame-duck mode and then exits. Nothing is lost -- no request fails, no feed
     message is missing -- and the pod is on node B before node A closes it.
 
+    The feed is in order everywhere but the handover itself. Core NATS orders a subject's messages along one
+    route, and a server move puts a second route beside the first for a moment: a message still on node A's
+    route can arrive after one node B delivered directly, for as long as the pod still holds its old connection
+    on node A (kept for the work it carries until node A closes it). So an inversion is allowed only inside the
+    handover window -- the feed numbers published from the moment node A entered lame-duck mode to the moment
+    the pod's old connection was closed, widened at each end by the most messages the pod was ever behind by
+    before the move -- and order is required everywhere else. Nothing that carries data depends on cross-server
+    order: a follower walks the numbered change log from its mark, so a late row broadcast only evicts, and an
+    epoch is applied by its sequence, never by its arrival.
+
     :param cluster: the two-node cluster
     :ptype cluster: Cluster
     :return: None
@@ -196,9 +213,19 @@ async def hands_its_clients_over(cluster: Cluster) -> None:
             answered = 0
             published = 0
             moved_at: float | None = None
+            #: the feed numbers published when node A entered lame-duck mode, when the pod was on node B, and
+            #: when the pod's old connection on node A was closed (the end of the handover)
+            published_at_ldm: int | None = None
+            published_at_move: int | None = None
+            published_at_retired: int | None = None
+            # rationale: the end of the handover is when the old connection closes, and only the raw connection
+            # it was says so; the wrapper keeps no public handle on a connection it has replaced
+            leaving = pod.raw
+            #: the most feed messages the pod was behind by before the move: the in-flight depth of one route
+            in_flight = 0
 
             async def _requests() -> None:
-                nonlocal answered, moved_at
+                nonlocal answered, moved_at, published_at_move, published_at_retired, in_flight
                 seq = 0
                 while not stop.is_set():
                     seq += 1
@@ -214,6 +241,11 @@ async def hands_its_clients_over(cluster: Cluster) -> None:
                         answered += 1
                     if moved_at is None and port_of(pod) == port_b:
                         moved_at = time.monotonic()
+                        published_at_move = published
+                    if published_at_ldm is None:
+                        in_flight = max(in_flight, published - len(feed_seen))
+                    elif published_at_retired is None and leaving.is_closed:
+                        published_at_retired = published
                     await asyncio.sleep(TICK_SECONDS)
 
             async def _feed() -> None:
@@ -224,27 +256,52 @@ async def hands_its_clients_over(cluster: Cluster) -> None:
                     await asyncio.sleep(TICK_SECONDS)
 
             workers = [asyncio.create_task(_requests()), asyncio.create_task(_feed())]
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(STEADY_SECONDS)
             ldm_at = time.monotonic()
+            published_at_ldm = published
             node_a.enter_lame_duck()
             await asyncio.sleep(WORKLOAD_AFTER_LDM_SECONDS)
+            # the handover ends when node A has closed the pod's old connection: bounded by the lame-duck grace and
+            # duration, and the pod's own retirement of it (its longest request, then the drain)
+            ends_by = time.monotonic() + SYNC_REPLY_BUDGET_SECONDS + REAUTH_RETIRE_DRAIN_SECONDS
+            while not leaving.is_closed and time.monotonic() < ends_by:
+                await asyncio.sleep(TICK_SECONDS)
+            # and the feed runs on past it, so order after the handover is checked too
+            await asyncio.sleep(STEADY_SECONDS)
             stop.set()
             await asyncio.gather(*workers)
             await service.flush()
-            await asyncio.sleep(0.5)
+            settle_by = time.monotonic() + FEED_SETTLED_SECONDS
+            while len(set(feed_seen)) < published and time.monotonic() < settle_by:
+                await asyncio.sleep(TICK_SECONDS)
 
             missing = sorted(set(range(1, published + 1)) - set(feed_seen))
+            assert published_at_ldm is not None
+            # the handover ends when the old connection closes; still open at the end, it spans the whole run
+            ended = published if published_at_retired is None else published_at_retired
+            window = range(published_at_ldm - max(in_flight, 1), ended + max(in_flight, 1) + 1)
+            inversions = [(a, b) for a, b in zip(feed_seen, feed_seen[1:], strict=False) if a > b]
+            outside = [number for number in feed_seen if number not in window]
             print(  # noqa: T201 - the counts are the evidence this test exists for
                 f"\nlame-duck handover: moved to node B {((moved_at or ldm_at) - ldm_at) * 1000:.0f}ms after "
                 f"node A entered lame-duck mode; {answered} requests answered, {len(failures)} failed; "
                 f"{published} feed messages published, {len(missing)} missing, "
-                f"in order: {feed_seen == sorted(feed_seen)}"
+                f"{len(inversions)} inversion(s) {inversions}, handover window {window.start}..{window.stop - 1} "
+                f"(in flight {in_flight}, old connection closed at feed {published_at_retired})"
             )
+            assert published_at_retired is not None, "the pod's old connection on node A was never closed"
+            assert published > published_at_retired, "the feed ran on past the handover"
             assert moved_at is not None, "the pod never moved to node B"
             assert moved_at - ldm_at < 3.0, "the pod did not move before node A began closing clients"
             assert failures == []
-            assert missing == []
-            assert feed_seen == sorted(feed_seen)
+            assert missing == [], (
+                f"feed numbers never received: {missing[:20]} of {published}; lame duck at {published_at_ldm}, moved at "
+                f"{published_at_move}, old connection closed at {published_at_retired}, in flight {in_flight}"
+            )
+            assert outside == sorted(outside), "the feed is in order outside the handover window"
+            assert all(a in window and b in window for a, b in inversions), (
+                f"an inversion outside the handover window {window.start}..{window.stop - 1}: {inversions}"
+            )
             await pod.shutdown(drain_timeout=timedelta(seconds=2))
             await service.shutdown(drain_timeout=timedelta(seconds=2))
 

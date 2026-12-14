@@ -34,9 +34,10 @@ from uuid import uuid7
 
 import pytest
 
-from threetears.datasources.drivers.sql_fragments import translate_placeholders
+from threetears.datasources.drivers.sql_fragments import PlaceholderStyle, translate_placeholders
 from threetears.datasources.query_client import (
     RESULT_TOO_LARGE,
+    DatasourceQueryClient,
     DatasourceQueryError,
     DatasourceQueryResult,
     IncompleteReadError,
@@ -229,6 +230,7 @@ async def _read(warehouse: _PagingWarehouse, **kwargs: Any) -> list[dict[str, An
         relation="evd_delivery.published_files",
         key=_KEY,
         **kwargs,
+        prove=True,
     )
 
 
@@ -544,7 +546,8 @@ class TestThePredicateIsPortableAndBound:
 
         predicate = warehouse.pages[1]
         expected = len(warehouse.page_params[1])
-        for style, marker in (("pyformat", "%s"), ("numeric", ":"), ("named-at", "@p")):
+        styles: tuple[tuple[PlaceholderStyle, str], ...] = (("pyformat", "%s"), ("numeric", ":"), ("named-at", "@p"))
+        for style, marker in styles:
             translated = translate_placeholders(predicate, style)
             assert "$" not in translated, f"{style} left an untranslated placeholder: {translated}"
             assert translated.count(marker) == expected, (
@@ -581,6 +584,7 @@ class TestArgumentsThatCannotDescribeACompleteRead:
                 columns=_COLUMNS,
                 relation="t",
                 key=(),
+                prove=True,
             )
 
     @pytest.mark.asyncio
@@ -720,8 +724,7 @@ class TestTheContractHoldsAcrossEveryShape:
         assert len(rows) == len(dataset)
 
 
-# parity-with: threetears.datasources.query_client.DatasourceQueryClient
-class _WarehouseWithNullKeys:
+class _WarehouseWithNullKeys(DatasourceQueryClient):
     """a warehouse holding rows a keyset predicate can never reach.
 
     Models SQL's three-valued logic faithfully, because that is the whole defect:
@@ -755,7 +758,6 @@ class _WarehouseWithNullKeys:
         self,
         datasource_name: str,
         query: str,
-        *,
         params: list[Any] | None = None,
         **_: Any,
     ) -> DatasourceQueryResult:
@@ -866,6 +868,7 @@ class TestARowTheKeyCannotReachIsNotLost:
                 relation="published_files",
                 key=_KEY,
                 page_size=page_size,
+                prove=True,
             )
         except IncompleteReadError:
             return
@@ -898,6 +901,7 @@ class TestARowTheKeyCannotReachIsNotLost:
                 relation="published_files",
                 key=_KEY,
                 page_size=1,
+                prove=True,
             )
 
     @pytest.mark.asyncio
@@ -922,6 +926,7 @@ class TestARowTheKeyCannotReachIsNotLost:
                 relation="published_files",
                 key=_KEY,
                 page_size=1,
+                prove=True,
             )
 
     @pytest.mark.asyncio
@@ -952,6 +957,7 @@ class TestARowTheKeyCannotReachIsNotLost:
                 relation="published_files",
                 key=_KEY,
                 page_size=1,
+                prove=True,
             )
 
         assert warehouse.fingerprints == 2, "one read: its count, and the reading that shows nothing moved"
@@ -973,6 +979,7 @@ class TestARowTheKeyCannotReachIsNotLost:
             relation="published_files",
             key=_KEY,
             page_size=2,
+            prove=True,
         )
 
         assert len(rows) == len(dataset)

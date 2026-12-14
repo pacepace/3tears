@@ -51,6 +51,10 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 
+from threetears.core.collections.schema_backed import register_sa_table_indexes
+from threetears.core.eviction import Declared, Policy
+from threetears.core.cache.l1_lru import L1_EVICTION_INFO
+
 __all__ = [
     "job_fires_table",
     "scheduled_jobs_table",
@@ -138,15 +142,33 @@ def scheduled_jobs_table(metadata: MetaData) -> Table:
             name="scheduled_jobs_missed_fire_policy_check",
         ),
         Index(
-            "idx_scheduled_jobs_next_fire",
-            "next_fire_at",
+            "idx_scheduled_jobs_next_fire_key",
+            sa_text("next_fire_at ASC"),
+            sa_text("job_id ASC"),
             postgresql_where=sa_text("status = 'active' AND next_fire_at IS NOT NULL"),
+            info={
+                "purpose": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::ScheduledJobCollection.list_due_for_tick",
+                "plan_test": "packages/scheduled-jobs/tests/integration/test_index_plans.py::test_scheduled_jobs_next_fire",
+            },
         ),
+        # v007: the admin listing's order completed by the key, then the status a filter checks on the entry
         Index(
-            "idx_scheduled_jobs_partition_status",
-            "partition_key",
-            "status",
+            "idx_scheduled_jobs_kind_name_key",
+            sa_text("kind ASC"),
+            sa_text("name ASC NULLS LAST"),
+            sa_text("job_id ASC"),
+            sa_text("status ASC"),
+            info={
+                "purpose": (
+                    "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::ScheduledJobCollection.list_jobs; "
+                    "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::ScheduledJobCollection.count_jobs"
+                ),
+                "plan_test": "packages/scheduled-jobs/tests/integration/test_index_plans.py::test_scheduled_jobs_kind_name",
+            },
         ),
+        info={
+            L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")
+        },
     )
 
 
@@ -208,14 +230,43 @@ def job_fires_table(metadata: MetaData) -> Table:
             "status IN ('dispatching', 'succeeded', 'failed')",
             name="job_fires_status_check",
         ),
+        # v006: one job's fires newest first, completed by the key (covers v001's idx_job_fires_job_time, dropped)
         Index(
-            "idx_job_fires_job_time",
+            "idx_job_fires_job_time_key",
             "job_id",
             sa_text("actual_fired_at DESC"),
+            sa_text("fire_id DESC"),
+            info={
+                "purpose": (
+                    "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::JobFireCollection.latest_for_jobs; "
+                    "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::JobFireCollection.list_for_job; "
+                    # a job's delete reads the fires its ON DELETE CASCADE takes, by the job (DeleteCascade)
+                    "packages/core/src/threetears/core/collections/delete_cascade.py::_children"
+                ),
+                "plan_test": "packages/scheduled-jobs/tests/integration/test_index_plans.py::test_job_fires_job_time",
+            },
         ),
+        # v002: the fires in flight, the reaper's sweep
         Index(
-            "idx_job_fires_partition_time",
-            "partition_key",
-            sa_text("actual_fired_at DESC"),
+            "idx_job_fires_dispatching",
+            "status",
+            "actual_fired_at",
+            postgresql_where=sa_text("status = 'dispatching'"),
+            info={
+                "purpose": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::JobFireCollection.reap_stale_dispatching",
+                "plan_test": "packages/scheduled-jobs/tests/integration/test_index_plans.py::test_job_fires_dispatching",
+            },
         ),
+        info={
+            L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")
+        },
     )
+
+
+# the indexes and partial predicates these tables declare, registered with the keyed helpers on import, as a
+# TableSchema registers its own: a keyed read of them names its serving index to YugabyteDB and writes a predicate's
+# text as its literal (register_sa_table_indexes; 3tears #100: unregistered, YugabyteDB counted a conversation's 10
+# active wakes through the primary key, 400 rows read, on 6 of 6 fresh ANALYZEs)
+_REGISTERED = MetaData()
+for _declare in (scheduled_jobs_table, job_fires_table):
+    register_sa_table_indexes(_declare(_REGISTERED))

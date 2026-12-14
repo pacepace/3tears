@@ -45,15 +45,18 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from pydantic import ValidationError
-from threetears.agent.audit.migrations.v001_create_audit_events import AUDIT_EVENTS_V001_DDL
+from threetears.agent.audit.anonymize import anonymize_details, anonymize_ip, refuse_identifying_details
+from threetears.agent.audit.envelope import AuditEvent
+from threetears.agent.audit.erasure import AuditAnonymization
+from threetears.agent.audit.migrations.v001_create_audit_events import (
+    AUDIT_EVENTS_V001_DDL,
+    AUDIT_EVENTS_V001_TIME_INDEX,
+)
+from threetears.agent.audit.migrations.v002_audit_time_range_index import AUDIT_EVENTS_V002_DDL
+from threetears.core.keyed import AnyOf, Fragment, Selected, Sort, delete_before, keyset_page, update_keyed
 from threetears.core.serialization import json_datetime, to_stored_json
 from threetears.nats import Subjects
 from threetears.observe import cancel_and_wait, get_logger, spawn_background
-from threetears.observe.erasure import ANONYMIZED_MARKER
-
-from threetears.agent.audit.anonymize import anonymize_details, anonymize_ip
-from threetears.agent.audit.envelope import AuditEvent
-from threetears.agent.audit.erasure import AuditAnonymization
 
 __all__ = [
     "AUDIT_EVENTS_DDL",
@@ -80,8 +83,13 @@ AUDIT_MAX_DELIVER = 5
 _FETCH_TIMEOUT_SECONDS = 5.0
 
 #: the table and its indexes; idempotent (``IF NOT EXISTS``). Defined by the package's migrations,
-#: which never change once applied: a new column is a new migration, and joins this list there.
-AUDIT_EVENTS_DDL: tuple[str, ...] = AUDIT_EVENTS_V001_DDL
+#: which never change once applied: a new column is a new migration, and joins this list there. v001's
+#: retention index is left out: v002 replaces it, and building it on every ensure only for v002 to drop it would
+#: rebuild an index over the whole table at each start.
+AUDIT_EVENTS_DDL: tuple[str, ...] = (
+    *(statement for statement in AUDIT_EVENTS_V001_DDL if statement != AUDIT_EVENTS_V001_TIME_INDEX),
+    *AUDIT_EVENTS_V002_DDL,
+)
 
 #: an instant as JSON text: a full date-time with a ``T``, an optional fraction and an explicit offset or ``Z``.
 #: pydantic's wire spelling (``2026-10-01T12:30:00Z``) and the stored one both match; a date, a naive
@@ -178,7 +186,10 @@ async def persist_audit_event(db: AuditStore, event: AuditEvent, *, ip_address: 
     :return: None
     :rtype: None
     :raises ValueError: if ``details`` holds a naive datetime
+    :raises IdentifyingAuditDetail: when ``details`` hold a key that names a person, at any depth (a direct writer
+        is held to the rule :func:`~threetears.agent.audit.publish_audit` holds a producer to; nothing is written)
     """
+    refuse_identifying_details(event.details, event_type=event.event_type)
     await db.execute(
         _INSERT,
         event.id,
@@ -205,7 +216,8 @@ async def persist_audit_event(db: AuditStore, event: AuditEvent, *, ip_address: 
 
 
 async def handle_audit_message(db: AuditStore, msg: Any) -> None:  # noqa: ANN401 -- a JetStream message
-    """parse, persist, ack. A malformed event is acked and dropped; a database fault raises.
+    """parse, persist, ack. A malformed event is acked and dropped; a database fault raises. A key that names a person
+    (from a producer not yet refusing it) is stored masked, as :func:`anonymize_details` masks it.
 
     :param db: the deployment's database
     :ptype db: AuditStore
@@ -233,6 +245,11 @@ async def handle_audit_message(db: AuditStore, msg: Any) -> None:  # noqa: ANN40
         )
         await msg.ack()
         return
+    # a producer not yet on the refusal (a pod mid-rollout) may still publish a key that names a person: the event is
+    # kept, that key's value masked (the rule a new row is written under), never dropped
+    masked = anonymize_details(event.details, event_type=event.event_type)
+    if masked != event.details:
+        event = event.model_copy(update={"details": masked})
     await persist_audit_event(db, event)  # a database fault raises: the consumer retries, then dead-letters
     await msg.ack()
 
@@ -348,37 +365,27 @@ async def prune_audit_events(
     if batch_size < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
     cutoff = (now if now is not None else datetime.now(UTC)) - older_than
-    deleted = 0
-    while True:
-        status = await db.execute(
-            "DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events WHERE timestamp < $1 LIMIT $2)",
-            cutoff,
-            batch_size,
-        )
-        count = _rowcount(status)
-        deleted += count
-        if count < batch_size:
-            break
-    return deleted
-
-
-def _rowcount(status: Any) -> int:  # noqa: ANN401 -- a driver status string
-    """the row count from a command status such as ``"DELETE 3"`` or ``"UPDATE 1"``.
-
-    :param status: the status
-    :ptype status: Any
-    :return: the count (0 when there is none)
-    :rtype: int
-    """
-    tail = str(status).rsplit(" ", 1)[-1]
-    return int(tail) if tail.isdigit() else 0
+    # a page at a time through idx_audit_events_time (timestamp), each page's ids named by RETURNING, until a short
+    # page: what the hand-written "DELETE ... WHERE id IN (SELECT id ... LIMIT $2)" loop deleted, the oldest first
+    # rather than whichever rows the engine found first. No collection or cache serves audit_events.
+    swept = await delete_before(
+        "audit_events",
+        collection=None,
+        key=("id",),
+        column="timestamp",
+        before=cutoff,
+        page=batch_size,
+        conn=db,
+    )
+    return swept.deleted
 
 
 def _anonymize_stored(raw: str | None, *, event_type: str) -> str | None:
     """rewrite one stored ``details`` value by the platform rule, keeping the shape it was stored in.
 
-    an object is judged key by key; a JSON string holding an object is judged as that object and
-    written back string-held; SQL NULL and JSON null stay; anything else becomes the marker.
+    an object is judged as :func:`anonymize_details` judges it; a JSON string holding an object is judged as that
+    object and written back string-held; SQL NULL and JSON null stay; any other value (a list, a scalar, text) is
+    kept as written but for an identifying key in a dict inside it (Pace 2026-11-12: free text stays).
 
     :param raw: ``details::text``
     :ptype raw: str | None
@@ -400,13 +407,9 @@ def _anonymize_stored(raw: str | None, *, event_type: str) -> str | None:
             inner = json.loads(value)
         except ValueError:
             inner = None
-        result = (
-            json.dumps(anonymize_details(inner, event_type=event_type))
-            if isinstance(inner, Mapping)
-            else ANONYMIZED_MARKER
-        )
+        result = json.dumps(anonymize_details(inner, event_type=event_type)) if isinstance(inner, Mapping) else value
     else:
-        result = ANONYMIZED_MARKER
+        result = anonymize_details({"value": value}, event_type=event_type)["value"]
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -442,13 +445,18 @@ async def anonymize_audit_rows(
     matched = changed = 0
     after: UUID | None = None
     while True:
-        rows = await db.fetch(
-            "SELECT id, event_type, details::text AS details, ip_address FROM audit_events "
-            "WHERE actor_user_id = ANY($1::uuid[]) AND ($2::uuid IS NULL OR id > $2) ORDER BY id LIMIT $3",
-            actors,
-            after,
-            batch_size,
-        )
+        rows = (
+            await keyset_page(
+                db,
+                "audit_events",
+                columns=("id", "event_type", Selected("details::text", "details"), "ip_address"),
+                by={"actor_user_id": AnyOf(actors, cast="uuid")},
+                where=[Fragment("($1::uuid IS NULL OR id > $1)", (after,))],
+                order=[Sort("id")],
+                limit=batch_size,
+                records=True,
+            )
+        ).rows
         if not rows:
             break
         for row in rows:
@@ -457,14 +465,19 @@ async def anonymize_audit_rows(
             address = anonymize_ip(row["ip_address"])
             # the DATABASE decides "changed": jsonb renders non-ASCII and numbers its own way, so comparing
             # JSON text counted untouched rows as changed on every pass
-            status = await db.execute(
-                "UPDATE audit_events SET details = $1::text::jsonb, ip_address = $2 WHERE id = $3 "
-                "AND (details IS DISTINCT FROM $1::text::jsonb OR ip_address IS DISTINCT FROM $2)",
-                details,
-                address,
-                row["id"],
+            written = await update_keyed(
+                db,
+                "audit_events",
+                values={"details": Fragment("$1::text::jsonb", (details,)), "ip_address": address},
+                by={"id": row["id"]},
+                where=[
+                    Fragment(
+                        "(details IS DISTINCT FROM $1::text::jsonb OR ip_address IS DISTINCT FROM $2)",
+                        (details, address),
+                    )
+                ],
             )
-            changed += _rowcount(status)
+            changed += written.count
         after = rows[-1]["id"]
     log.info("audit rows anonymized", extra={"extra_data": {"rows_matched": matched, "rows_changed": changed}})
     return AuditAnonymization(rows_matched=matched, rows_changed=changed)

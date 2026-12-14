@@ -12,13 +12,23 @@ though several packages can apply against the same PLATFORM schema.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from typing import Any
 
 from threetears.core.data.migrations import ConnectionSession, MigrationRunner, MigrationScope, PackageMigrations
 from threetears.core.data.store import DataStore
+from threetears.core.ddl.session import SessionReader
+from threetears.core.data.migrations.backfill import backfill_pages
 from threetears.observe import get_logger
 
-__all__ = ["LEGACY_EMPTY_ENRICHMENT_FAILURE", "PACKAGE_NAME", "apply_migrations", "register"]
+__all__ = [
+    "LEGACY_EMPTY_ENRICHMENT_FAILURE",
+    "PACKAGE_NAME",
+    "apply_migrations",
+    "legacy_enrichment_translation",
+    "register",
+]
 
 log = get_logger(__name__)
 
@@ -251,11 +261,13 @@ async def v010_create_scrape_target_health(store: DataStore) -> None:
     )
 
 
-def register(runner: MigrationRunner) -> PackageMigrations:
+def register(runner: MigrationRunner, *, held_contract: bool = False) -> PackageMigrations:
     """Register every 3tears-scrape migration version with the given runner.
 
     :param runner: canonical migration runner to register with
     :ptype runner: MigrationRunner
+    :param held_contract: attach v015, the held contract step (drops the three unread indexes)
+    :ptype held_contract: bool
     :return: populated package registration
     :rtype: PackageMigrations
     """
@@ -273,6 +285,9 @@ def register(runner: MigrationRunner) -> PackageMigrations:
     pkg.version(11)(v011_target_health_last_egress)
     pkg.version(12)(v012_target_health_robots_block)
     pkg.version(13)(v013_extraction_enrichment_status)
+    pkg.version(14)(v014_target_health_walled_indexes)
+    if held_contract:
+        pkg.version(15)(v015_contract_unread_indexes_dropped)
     runner.register(pkg)
     return pkg
 
@@ -349,22 +364,100 @@ async def v013_extraction_enrichment_status(store: DataStore) -> None:
 
     Each statement is its own ``execute``: YugabyteDB auto-commits DDL, so an UPDATE sharing a
     transaction with the ALTER that added its column runs against a stale snapshot and can
-    silently update nothing. Every UPDATE is gated on ``enrichment_status IS NULL``, so a replay
+    silently update nothing. The rows are read a page at a time by key and each page's rows of
+    one outcome written by one keyed ``UPDATE`` (:func:`~threetears.core.data.migrations.backfill.backfill_pages`),
+    never every row in one statement; :func:`legacy_enrichment_translation` decides each row, the
+    same rule the read side applies, and answers nothing for a row that has a status, so a replay
     touches no row the first run, or the pass itself, has already stamped.
     """
     await store.execute("ALTER TABLE scrape_extractions ADD COLUMN IF NOT EXISTS enrichment_status TEXT")
     await store.execute("ALTER TABLE scrape_extractions ADD COLUMN IF NOT EXISTS enrichment_failure TEXT")
+    await backfill_pages(
+        SessionReader(store),
+        "scrape_extractions",
+        ("id",),
+        columns=("enrichment_status", "enrichment_notes"),
+        fill=lambda row: legacy_enrichment_translation(row) or None,
+    )
+
+
+async def v014_target_health_walled_indexes(store: DataStore) -> None:
+    """Index the two legs of ``list_walled``, the queue of targets a human must unblock.
+
+    The list is every target walled now (circuit open on a bot wall) or held back by
+    ``robots.txt``, newest first by whichever stamp it has. v010's index on ``circuit_state``
+    could find neither half by itself -- a robots block never touches the circuit -- so the
+    list read every row and sorted them. Each leg here is one partial index in the list's own
+    order, so a page reads only the targets it returns: a target with a bot-wall stamp sorts
+    by it, one held back only by ``robots.txt`` by that stamp. The legs are disjoint and
+    together are exactly the list.
+    """
     await store.execute(
-        "UPDATE scrape_extractions SET enrichment_status = 'enriched' "
-        "WHERE enrichment_status IS NULL AND enrichment_notes IS NOT NULL "
-        "AND enrichment_notes NOT IN ('{}'::jsonb, '\"{}\"'::jsonb)"
+        "-- purpose: packages/scrape/src/threetears/scrape/health.py::ScrapeTargetHealthCollection.list_walled\n"
+        "-- plan_test: packages/scrape/tests/integration/test_health_l3_roundtrip.py::test_list_walled_reads_its_indexes\n"
+        "CREATE INDEX IF NOT EXISTS scrape_target_health_walled "
+        "ON scrape_target_health (last_blocked_at DESC, target_id DESC) "
+        "WHERE last_blocked_at IS NOT NULL AND (circuit_state <> 'closed' OR robots_blocked_at IS NOT NULL)"
     )
     await store.execute(
-        "UPDATE scrape_extractions SET enrichment_status = 'failed', enrichment_notes = NULL, "
-        "enrichment_failure = $1 "
-        "WHERE enrichment_status IS NULL AND enrichment_notes IN ('{}'::jsonb, '\"{}\"'::jsonb)",
-        LEGACY_EMPTY_ENRICHMENT_FAILURE,
+        "-- purpose: packages/scrape/src/threetears/scrape/health.py::ScrapeTargetHealthCollection.list_walled\n"
+        "-- plan_test: packages/scrape/tests/integration/test_health_l3_roundtrip.py::test_list_walled_reads_its_indexes\n"
+        "CREATE INDEX IF NOT EXISTS scrape_target_health_robots "
+        "ON scrape_target_health (robots_blocked_at DESC, target_id DESC) "
+        "WHERE robots_blocked_at IS NOT NULL AND last_blocked_at IS NULL"
     )
+
+
+async def v015_contract_unread_indexes_dropped(store: DataStore) -> None:
+    """CONTRACT, held: drop the three indexes no read uses.
+
+    ``scrape_extractions`` is written and read by its key alone (an extraction by ``id``), so v001's
+    ``scrape_extractions_target_id`` and ``scrape_extractions_retrieved_at`` serve nothing; v010's
+    ``scrape_target_health_circuit_state`` was never read either (v014's two partial indexes serve the one
+    non-key read, ``list_walled``). A pod of an older release may still plan through them mid-rollout, so the step
+    is held: :func:`register` attaches it only when asked (``held_contract=True``: the test schemas now, every
+    deployment from the release after this one). ``DROP INDEX IF EXISTS``, so re-running it is a no-op.
+    """
+    await store.execute("DROP INDEX IF EXISTS scrape_extractions_target_id")
+    await store.execute("DROP INDEX IF EXISTS scrape_extractions_retrieved_at")
+    await store.execute("DROP INDEX IF EXISTS scrape_target_health_circuit_state")
+
+
+def _json_value(raw: Any) -> Any:
+    """a JSONB field as Python: its text decoded, or the value a codec already decoded (a decoded string that is not
+    JSON text is that string)."""
+    if not isinstance(raw, str):
+        return raw
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def legacy_enrichment_translation(row: Mapping[str, Any]) -> dict[str, Any]:
+    """the enrichment fields a pre-0.55.0 row must read as, or ``{}`` when it needs none: v013's rule, and the read
+    side's for a copy cached before v013 ran (``collections.ScrapeExtraction``).
+
+    A row that has a status is never touched, and neither is one with no notes (the pass never ran). Non-empty
+    notes read ``'enriched'``; ``{}`` (or ``"{}"``, the empty object double-encoded as a JSON string) reads
+    ``'failed'`` with notes cleared and :data:`LEGACY_EMPTY_ENRICHMENT_FAILURE` as the reason.
+
+    :param row: the raw row (``enrichment_status``, ``enrichment_notes``)
+    :ptype row: Mapping[str, Any]
+    :return: the fields to overwrite, or ``{}``
+    :rtype: dict[str, Any]
+    """
+    raw_notes = row.get("enrichment_notes")
+    if row.get("enrichment_status") is not None or raw_notes is None:
+        return {}
+    notes = _json_value(raw_notes)
+    if notes == {} or notes == "{}":
+        return {
+            "enrichment_status": "failed",
+            "enrichment_notes": None,
+            "enrichment_failure": LEGACY_EMPTY_ENRICHMENT_FAILURE,
+        }
+    return {"enrichment_status": "enriched"}
 
 
 async def apply_migrations(pool: Any) -> None:

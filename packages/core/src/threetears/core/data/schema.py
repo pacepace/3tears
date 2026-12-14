@@ -6,6 +6,7 @@ import re
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from threetears.core.collections.schema_backed import MAX_INDEX_COLUMNS
 from threetears.observe import get_logger
 
 __all__ = [
@@ -144,11 +145,29 @@ class IndexDef(BaseModel):
     :ptype columns: list[str]
     :param unique: whether index enforces uniqueness
     :ptype unique: bool
+    :param include: columns the index carries without ordering by them (``INCLUDE (...)``), so a read of
+        them is answered from the index alone
+    :ptype include: list[str]
+    :param asc: the covered columns declared ascending in so many words (``expires_at ASC``): the same index on
+        Postgres, range-sharded rather than hashed on YugabyteDB, so a range or ordered read of them seeks it
+    :ptype asc: list[str]
+    :param purpose: ``<path>::<qualified function>`` of the keyed read that uses the index; the no-whole-reads rule
+        refuses an index with none (never part of the DDL)
+    :ptype purpose: str
+    :param plan_test: ``<test file>::<test function>`` proving that read's plan uses the index
+    :ptype plan_test: str
+    :param reason: why the index carries ``include`` columns, or why its table carries more than three indexes
+    :ptype reason: str
     """
 
     name: str
     columns: list[str]
     unique: bool = False
+    include: list[str] = Field(default_factory=list)
+    asc: list[str] = Field(default_factory=list)
+    purpose: str = ""
+    plan_test: str = ""
+    reason: str = ""
 
     @field_validator("name")
     @classmethod
@@ -177,6 +196,38 @@ class IndexDef(BaseModel):
         """
         for col in value:
             _validate_identifier(col, "column name")
+        return value
+
+    @model_validator(mode="after")
+    def validate_width(self) -> IndexDef:
+        """refuse an index wider than YugabyteDB builds: its columns and included columns together.
+
+        :return: the index
+        :rtype: IndexDef
+        :raises ValueError: past :data:`~threetears.core.collections.schema_backed.MAX_INDEX_COLUMNS`
+        """
+        width = len(self.columns) + len(self.include)
+        if width > MAX_INDEX_COLUMNS:
+            msg = (
+                f"index {self.name!r}: {len(self.columns)} columns and {len(self.include)} included are {width}; "
+                f"YugabyteDB indexes at most {MAX_INDEX_COLUMNS}"
+            )
+            raise ValueError(msg)
+        return self
+
+    @field_validator("include")
+    @classmethod
+    def validate_include(cls, value: list[str]) -> list[str]:
+        """validate every included column name.
+
+        :param value: included column names
+        :ptype value: list[str]
+        :return: the names
+        :rtype: list[str]
+        :raises ValueError: if any name does not match the allowed pattern
+        """
+        for col in value:
+            _validate_identifier(col, "included column name")
         return value
 
 

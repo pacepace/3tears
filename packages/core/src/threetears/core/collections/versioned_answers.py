@@ -93,6 +93,7 @@ from pydantic import ValidationError
 from sqlalchemy import MetaData
 from threetears.core.collections.base import NATS_CLIENT_FROM_REGISTRY, BaseCollection
 from threetears.core.collections.derived import BuildLock, BuildLockHeld, DerivedCollection
+from threetears.core.frozen_state import frozen, with_entry, without_entry
 from threetears.core.collections.generation import L2_WRITE_GENERATION, WriteGenerationDeclaration
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import (
@@ -109,7 +110,8 @@ from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import ConcurrentModificationError, GenerationUnavailableError
 from threetears.nats.collection_key_requests import MAX_PURGED_KEYS, CollectionKeysRequestError
 from threetears.nats.errors import KvError
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_logger, slow_path
+from threetears.core.eviction import Declared, Policy
 
 __all__ = [
     "Announced",
@@ -415,6 +417,8 @@ def _dumps(value: Any) -> str:
     try:
         text = json.dumps(value, default=_json_default, allow_nan=False)
     except ValueError:
+        # written again with every value walked in Python, each non-finite float as null
+        slow_path("versioned_answers.non_finite_json", 1, "an answer holds a non-finite float")
         text = json.dumps(_finite(value), default=_json_default, allow_nan=False)
     return text
 
@@ -873,6 +877,7 @@ def _answers_schema(table_name: str) -> TableSchema:
             Column("date_created", DATETIMETZ_TYPE, nullable=True),
             Column("date_updated", DATETIMETZ_TYPE, nullable=True),
         ],
+        l1_eviction=Declared(Policy.EVICTABLE, "an index copy of L2's; a miss reads L2"),
     )
 
 
@@ -894,6 +899,9 @@ def _index_schema(table_name: str) -> TableSchema:
             Column("date_created", DATETIMETZ_TYPE, nullable=True),
             Column("date_updated", DATETIMETZ_TYPE, nullable=True),
         ],
+        l1_eviction=Declared(
+            Policy.EVICTABLE, "an answer copied from L2, a pure function of its key; a miss reads L2 or computes it"
+        ),
     )
 
 
@@ -1066,7 +1074,7 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         self._table_name = table_name
         self._purger = purger
         self._markers_kept_logged = False
-        self._background: set[asyncio.Task[None]] = set()
+        self._background: frozenset[asyncio.Task[None]] = frozenset()
         super().__init__(registry, config, nats_client, None, build_lock=build_lock)
         # no durable tier to pull through (a miss computes)
         self.l3_pool = None
@@ -1074,7 +1082,7 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
             self._l1.initialize(_l1_metadata(_answers_schema(table_name)))
         self._index = _AnswerIndex(registry, config, nats_client, table_name=f"{table_name}_index")
         #: per scope, this replica's background retirement
-        self._retirements: dict[str, _Retirement] = {}
+        self._retirements: Mapping[str, _Retirement] = frozen()
 
     @property
     def table_name(self) -> str:
@@ -1206,8 +1214,18 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         :rtype: None
         """
         task = asyncio.get_running_loop().create_task(self._awaited_in_background(work))
-        self._background.add(task)
-        task.add_done_callback(self._background.discard)
+        self._background = self._background | {task}
+        task.add_done_callback(self._background_done)
+
+    def _background_done(self, task: asyncio.Task[None]) -> None:
+        """forget a background task once it is done.
+
+        :param task: the task
+        :ptype task: asyncio.Task[None]
+        :return: nothing
+        :rtype: None
+        """
+        self._background = self._background - {task}
 
     async def _awaited_in_background(self, work: Coroutine[Any, Any, None]) -> None:
         """await ``work``, recording what it raises: nothing else awaits a background task.
@@ -1255,7 +1273,10 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         :rtype: None
         """
         del version
-        retirement = self._retirements.setdefault(scope, _Retirement())
+        retirement = self._retirements.get(scope)
+        if retirement is None:
+            retirement = _Retirement()
+            self._retirements = with_entry(self._retirements, scope, retirement)
         if retirement.wanted is not None and order <= retirement.wanted:
             return
         retirement.wanted = order
@@ -1363,7 +1384,8 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         :raises KvError: when the index could not be read or changed
         :raises ConcurrentModificationError: when the index kept changing past the retry budget
         """
-        retirement = self._retirements.pop(scope, None)
+        retirement = self._retirements.get(scope)
+        self._retirements = without_entry(self._retirements, scope)
         if retirement is not None and retirement.task is not None:
             # its failures are recorded by itself: here only its end matters
             await asyncio.gather(retirement.task, return_exceptions=True)

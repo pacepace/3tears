@@ -29,7 +29,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import Column, DateTime, MetaData, String, Table
-from threetears.core.backends.protocol import DurableStore
 from threetears.nats import RequestTimeoutError, Subject
 
 from threetears.core.backends import BrokerGenerationSource
@@ -48,7 +47,7 @@ from threetears.core.collections import (
     CollectionRegistry,
     tables_with_write_generation,
 )
-from threetears.core.collections.generation import GenerationMarks
+from threetears.core.collections.generation import GenerationMarks, GenerationVerdict, vouched_generation
 from threetears.core.collections.schema_backed import STRING_TYPE, SchemaBackedCollection, TableSchema
 from threetears.core.collections.schema_backed import Column as SchemaColumn
 from threetears.core.config import DefaultCoreConfig
@@ -60,18 +59,21 @@ from threetears.core.exceptions import (
     GenerationUnavailableError,
 )
 from threetears.core.testing.kv import FakeNatsClient
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
+
+from packages.core.tests.durable_support import NoL3
+
+
+def _settle(marks: GenerationMarks, table: str, token: str | None) -> GenerationVerdict:
+    """judge ``token`` and take it as the mark unless current: a catch-up whose epochs all applied."""
+    verdict = marks.judge(table, token)
+    if verdict is not GenerationVerdict.CURRENT:
+        marks.adopt_generation(table, token)
+    return verdict
+
 
 _TABLE = "group_members"
 _TX_ID = "019d9a00-0000-7000-8000-000000000000"
-
-
-class _NoL3(DurableStore):
-    """a durable L3 with no ``transaction()``: it satisfies ``DurableStore``, so the registry does not wrap it as SQL.
-
-    this test is not about L3. a bare ``object()`` here was wrapped in ``SqlL3Backend``, whose ``transaction()``
-    calls ``.acquire()``; the flush took its atomic-batch path, failed, and fell back to per-entity writes through
-    a broad ``except``. this goes to the per-entity writes directly, which is what the test means.
-    """
 
 
 class _Broker:
@@ -325,7 +327,7 @@ class TestEachTaskIsHandedItsOwnCommit:
     async def test_concurrent_writers_of_one_table(self) -> None:
         gate = asyncio.Event()
 
-        async def write(token: str) -> str:
+        async def write(token: str) -> str | None:
             await _Broker(_wrote(token)).proxy().execute("DELETE FROM group_members")
             await gate.wait()
             return await BrokerGenerationSource().advance(_TABLE)
@@ -376,6 +378,32 @@ class TestCurrentReadsAndNeverMints:
     async def test_no_reader_raises(self) -> None:
         with pytest.raises(GenerationUnavailableError):
             await BrokerGenerationSource().current(_TABLE)
+
+
+class _VouchingReader(_Reader):
+    """an epoch reader whose log aged the table's every epoch out: compares at ``:0``, vouches the log's newest."""
+
+    def __init__(self, vouched: str | None) -> None:
+        super().__init__("inc:0")
+        self.vouched = vouched
+
+    async def read_vouched(self, table_name: str) -> str | None:
+        return self.vouched
+
+
+class TestAVouchedGenerationForAStamp:
+    """what a pod writer stamps a rebuilt or recovered full at (2026-11-28): never the compare-only ``:0``."""
+
+    async def test_it_reads_the_position_the_log_vouches_for(self) -> None:
+        """Flips if the pod's source stamps a full at the compare-only token of a table whose epochs aged out."""
+        source = BrokerGenerationSource(_VouchingReader("inc:41"))
+        assert await source.current(_TABLE) == "inc:0", "compare-only, unchanged"
+        assert await vouched_generation(source, _TABLE) == "inc:41"
+
+    async def test_a_reader_that_cannot_vouch_answers_its_current_and_none_still_raises(self) -> None:
+        assert await vouched_generation(BrokerGenerationSource(_Reader("inc:9")), _TABLE) == "inc:9"
+        with pytest.raises(GenerationUnavailableError, match="cannot mint"):
+            await BrokerGenerationSource(_VouchingReader(None)).current_vouched(_TABLE)
 
 
 # --------------------------------------------------------------------------------------------
@@ -436,17 +464,25 @@ def _pod(
         Column("id", String(255), primary_key=True),
         Column("date_created", DateTime(timezone=True)),
         Column("date_updated", DateTime(timezone=True)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     l1 = SQLiteBackend(db_name=f"broker_generation_{uuid.uuid4().hex[:8]}")
     l1.initialize(metadata)
     registry = CollectionRegistry()
-    registry.configure(l1_backend=l1, l2_client=bus, l3_pool=_NoL3(), kv_key_scope="pod")  # type: ignore[arg-type]
+    registry.configure(l1_backend=l1, l2_client=bus, l3_pool=NoL3(), kv_key_scope="pod")
     registry.set_generation_source(source if source is not None else BrokerGenerationSource())
     return cls(registry, broker.proxy())
 
 
-def _messages(bus: FakeNatsClient) -> list[CacheInvalidationMessage]:
+def _broadcasts(bus: FakeNatsClient) -> list[CacheInvalidationMessage]:
+    """the invalidation messages published, as sent: a write of many rows is one message naming them all."""
     return [message for message in bus.published if isinstance(message, CacheInvalidationMessage)]
+
+
+def _messages(bus: FakeNatsClient) -> list[CacheInvalidationMessage]:
+    """each row the published messages name, as its own row message (``CacheInvalidationMessage.each_row``): what a
+    receiver applies, a row at a time."""
+    return [row for message in _broadcasts(bus) for row in message.each_row()]
 
 
 class TestASwitchedOnCollectionOnAPod:
@@ -482,14 +518,20 @@ class TestTheBrokerKnowsASwitchedOnTableFromItsClass:
 
         class _On(SchemaBackedCollection[_Member]):
             write_generation = WRITE_GENERATION
-            schema = TableSchema(name="census_on_table", primary_key=("id",), columns=columns)
+            schema = TableSchema(
+                name="census_on_table", primary_key=("id",), columns=columns, l1_eviction=TEST_L1_TABLE
+            )
 
         class _Off(SchemaBackedCollection[_Member]):
-            schema = TableSchema(name="census_off_table", primary_key=("id",), columns=columns)
+            schema = TableSchema(
+                name="census_off_table", primary_key=("id",), columns=columns, l1_eviction=TEST_L1_TABLE
+            )
 
         class _Absences(SchemaBackedCollection[_Member]):
             negative_cache_max_age = timedelta(seconds=30)
-            schema = TableSchema(name="census_absences_table", primary_key=("id",), columns=columns)
+            schema = TableSchema(
+                name="census_absences_table", primary_key=("id",), columns=columns, l1_eviction=TEST_L1_TABLE
+            )
 
         class _PerInstance(_SwitchedOnBrokeredMembers):
             @property
@@ -506,7 +548,7 @@ def _follower_at(token: str) -> GenerationMarks:
     """a follower of the table whose mark stands at ``token``."""
     marks = GenerationMarks()
     marks.follow(_TABLE)
-    marks.settle(_TABLE, token)
+    _settle(marks, _TABLE, token)
     return marks
 
 
@@ -556,7 +598,7 @@ class TestASourceThatCannotReadLeavesAbsenceCachingOff:
     @staticmethod
     def _guard(source: BrokerGenerationSource | None) -> Exception | RevocationGuard:
         registry = CollectionRegistry()
-        registry.configure(l2_client=FakeNatsClient(), l3_pool=_NoL3(), kv_key_scope="pod")  # type: ignore[arg-type]
+        registry.configure(l2_client=FakeNatsClient(), l3_pool=NoL3(), kv_key_scope="pod")
         if source is not None:
             registry.set_generation_source(source)
         assert (registry.readable_generation_source is not None) == (source is not None and source.reads_generations)

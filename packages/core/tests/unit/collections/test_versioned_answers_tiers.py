@@ -26,6 +26,7 @@ from threetears.core.collections.versioned_answers import AnswerOutcome, Version
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.nats.errors import KvError
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 _SCOPE = "tool_pod-answerstiers"
 _TABLE = "tier_answers"
@@ -43,9 +44,9 @@ def _l1() -> SQLiteBackend:
 async def _replica(bus: FakeNatsClient, *, l1: Any = None) -> VersionedAnswers:
     """one replica: its own L1, the shared L2, and the invalidation listener a pod starts."""
     registry = CollectionRegistry()
-    registry.configure(l1_backend=l1 or _l1(), l2_client=bus, l3_pool=None, kv_key_scope=_SCOPE)  # type: ignore[arg-type]
+    registry.configure(l1_backend=l1 or _l1(), l2_client=bus, l3_pool=None, kv_key_scope=_SCOPE)
     answers = VersionedAnswers(registry, DefaultCoreConfig(), bus, table_name=_TABLE)
-    await registry.start_invalidation_listener(bus)  # type: ignore[arg-type]
+    await registry.start_invalidation_listener(bus)
     return answers
 
 
@@ -218,7 +219,7 @@ class TestAMissedBroadcastIsCaughtUp:
         await b_registry.stop_invalidation_listener()  # B's listener is down: it misses what follows
         await a.answer("v2", "page", _Computer(), order=2)
         await a.retire_older_than(2)
-        await b_registry.start_invalidation_listener(bus)  # type: ignore[arg-type]
+        await b_registry.start_invalidation_listener(bus)
         stale = _Computer()
         assert (await b.answer_with_outcome("v1", "page", stale, order=1)).outcome is AnswerOutcome.READ
         assert stale.calls == 0  # the missed retirement left the answer in B's L1
@@ -406,7 +407,7 @@ class TestAWriterReadsTheFloorPastItsL1:
 def _preinitialized(kind: str) -> Any:
     """an L1 backend a host has already initialized with tables of its own, as a pod's registry is."""
     held = MetaData()
-    Table("host_rows", held, SaColumn("id", Text, primary_key=True))
+    Table("host_rows", held, SaColumn("id", Text, primary_key=True), info={L1_EVICTION_INFO: TEST_L1_TABLE})
     backend: Any = SQLiteBackend(db_name=f"answers-l1-{uuid.uuid4().hex}") if kind == "sqlite" else DuckDBBackend()
     backend.initialize(held)
     return backend

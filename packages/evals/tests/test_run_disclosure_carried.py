@@ -190,8 +190,14 @@ def _judge_host(*, clock: Clock | None = None, ids: IdSource = uuid.uuid7) -> La
         profile=dataclasses.replace(
             profile, kinds=(*profile.kinds, dataclasses.replace(JUDGE_KIND_CONTRACT, seats=None))
         ),
+<<<<<<< HEAD
         storage=EvalStorage(InMemoryDocumentStore(), clock=clock),
         clients=lambda _role, _model, *, temperature=None: client,  # type: ignore[arg-type, return-value]
+||||||| merged common ancestors
+        clients=lambda _role, _model, *, temperature=None: client,  # type: ignore[arg-type, return-value]
+=======
+        clients=lambda _role, _model, *, temperature=None: client,  # type: ignore[arg-type]
+>>>>>>> origin/develop
         settings=lambda: TOYHOST_LAUNCH_SETTINGS,
         ids=ids,
     )

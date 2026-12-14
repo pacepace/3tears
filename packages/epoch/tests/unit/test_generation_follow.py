@@ -21,15 +21,15 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, Literal
 
 import pytest
+from pydantic import BaseModel
 from sqlalchemy import Column, DateTime, MetaData, String, Table
 
-from threetears.core.backends.protocol import DurableStore
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import (
     NO_L2,
@@ -55,6 +55,8 @@ from threetears.epoch import (
     generation_kv_key,
 )
 from threetears.nats import KvError, set_default_namespace
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_KEEP
+from packages.core.tests.durable_support import NoL3
 
 _TABLE = "group_members"
 _OTHER = "role_assignments"
@@ -78,17 +80,9 @@ def _metadata() -> MetaData:
             Column("member_id", String(255)),
             Column("date_created", DateTime(timezone=True)),
             Column("date_updated", DateTime(timezone=True)),
+            info={L1_EVICTION_INFO: TEST_L1_KEEP},
         )
     return metadata
-
-
-class _NoL3(DurableStore):
-    """a durable L3 with no ``transaction()``: it satisfies ``DurableStore``, so the registry does not wrap it as SQL.
-
-    this test is not about L3. a bare ``object()`` here was wrapped in ``SqlL3Backend``, whose ``transaction()``
-    calls ``.acquire()``; the flush took its atomic-batch path, failed, and fell back to per-entity writes through
-    a broad ``except``. this goes to the per-entity writes directly, which is what the test means.
-    """
 
 
 class _Row(BaseEntity):
@@ -177,10 +171,12 @@ class _Lossy(FakeNatsClient):
         super().__init__()
         self.deaf = False
 
-    async def publish(self, *, subject: Any, message: Any, reply_to: Any = None) -> None:
+    async def publish(
+        self, *args: Any, subject: Any = None, message: BaseModel | None = None, reply_to: Any = None
+    ) -> None:
         if self.deaf:
             return
-        await super().publish(subject=subject, message=message, reply_to=reply_to)
+        await super().publish(*args, subject=subject, message=message, reply_to=reply_to)
 
 
 class _Pod:
@@ -191,13 +187,13 @@ class _Pod:
         l1.initialize(_metadata())
         self.bus = bus
         self.registry = CollectionRegistry()
-        self.registry.configure(l1_backend=l1, l2_client=bus, l3_pool=_NoL3(), kv_key_scope=scope)  # type: ignore[arg-type]
+        self.registry.configure(l1_backend=l1, l2_client=bus, l3_pool=NoL3(), kv_key_scope=scope)
         self.source = EpochGenerationSource(bus)
         self.registry.set_generation_source(self.source)
         self.reader = EpochGenerationReader(bus)
 
     async def listen(self) -> None:
-        await self.registry.start_invalidation_listener(self.bus)  # type: ignore[arg-type]
+        await self.registry.start_invalidation_listener(self.bus)
 
     async def follow(self, *tables: str) -> None:
         """follow the tables and take each one's first mark, as a pod's first pass does."""
@@ -443,7 +439,8 @@ class TestOneCommitIsOneAdvance:
         assert await follower.tick() == 0
         assert reading.exists_in_cache_sync("kept")
 
-    async def test_a_follower_that_missed_one_row_of_the_transaction_applies_its_record(self, bus: _Lossy) -> None:
+    async def test_a_follower_that_missed_the_transactions_broadcast_applies_its_record(self, bus: _Lossy) -> None:
+        # the transaction's rows go as one message naming them all: losing it loses m3's eviction with the rest
         _, writing, follower, reading = await _two_pods(bus)
         await _save(writing, "kept", "ada")
         await _save(writing, "m3", "ada")
@@ -452,11 +449,13 @@ class TestOneCommitIsOneAdvance:
         lost: list[str] = []
         deliver = FakeNatsClient.publish
 
-        async def lose_one(*, subject: Any, message: Any, reply_to: Any = None) -> None:
-            if isinstance(message, CacheInvalidationMessage) and message.ids == ["m3"]:
-                lost.append(message.ids[0])
+        async def lose_one(
+            *args: Any, subject: Any = None, message: BaseModel | None = None, reply_to: Any = None
+        ) -> None:
+            if isinstance(message, CacheInvalidationMessage) and ["m3"] in (row.ids for row in message.each_row()):
+                lost.append("m3")
                 return
-            await deliver(bus, subject=subject, message=message, reply_to=reply_to)
+            await deliver(bus, *args, subject=subject, message=message, reply_to=reply_to)
 
         bus.publish = lose_one  # type: ignore[method-assign]
         conn = _Conn()
@@ -581,11 +580,18 @@ class _PersonCache:
     def __init__(self, registry: CollectionRegistry, people: tuple[str, ...]) -> None:
         self.entries = {person: f"access-of-{person}" for person in people}
         self.emptied = 0
-        registry.register_derived_cache(_TABLE, on_row=self._on_row, on_table_dropped=self._on_table_dropped)
+        self.slices: list[dict[str, str]] = []
+        registry.register_derived_cache(
+            _TABLE, on_row=self._on_row, on_table_dropped=self._on_table_dropped, on_partition=self._on_slice
+        )
 
     def _on_row(self, message: CacheInvalidationMessage) -> None:
         assert message.columns is not None
         self.entries.pop(str(message.columns["member_id"]), None)
+
+    def _on_slice(self, prefix: Mapping[str, str]) -> None:
+        # a slice of rows keyed by id: this cache, keyed by the person, holds no entry it can place under it
+        self.slices.append(dict(prefix))
 
     def _on_table_dropped(self) -> None:
         self.emptied += 1
@@ -664,7 +670,7 @@ class TestAKeyWatcherFollowsWithoutAPass:
         async with _watching(follower, _TABLE, grace=timedelta(seconds=30)):
             # the key's latest value is pushed first, and is this pod's first sight of the table
             await _until(lambda: marks.follows(_TABLE) and marks.recorded(_TABLE) is not None)
-            assert cache.emptied == 1, "a derived cache re-bases its own marks on the first sight"
+            assert cache.emptied == 0, "a first sight takes the mark and empties no derived cache"
             cache.entries.update({"ada": "access-of-ada", "grace": "access-of-grace"})
             assert await _member_id(reading, "seed") == "ada"
 
@@ -673,7 +679,7 @@ class TestAKeyWatcherFollowsWithoutAPass:
             await _until(lambda: marks.recorded(_TABLE) == f"{marks.recorded(_TABLE).rpartition(':')[0]}:2")  # type: ignore[union-attr]
             await asyncio.sleep(0)
             assert cache.entries == {"ada": "access-of-ada"}
-            assert cache.emptied == 1
+            assert cache.emptied == 0
             assert reading.exists_in_cache_sync("seed")
 
         async with _watching(follower, _TABLE, grace=timedelta(0)):
@@ -682,7 +688,7 @@ class TestAKeyWatcherFollowsWithoutAPass:
             await _save(writing, "seed", "edsger")
             bus.deaf = False
             await _until(lambda: not reading.exists_in_cache_sync("seed"))
-            assert cache.emptied == 1, "a missed write is applied row by row, never by emptying the cache"
+            assert cache.emptied == 0, "a missed write is applied row by row, never by emptying the cache"
             assert cache.entries == {"ada": "access-of-ada"}
             assert await _member_id(reading, "seed") == "edsger"
 

@@ -98,8 +98,9 @@ be calling, but never to same side via wrong member type.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Iterable, Literal
 from uuid import UUID
@@ -107,6 +108,7 @@ from uuid import UUID
 from threetears.agent.acl.cache import (
     AclCache,
     ActorMembershipKey,
+    GroupNamespaceEntry,
     GroupNamespaceKey,
 )
 from threetears.agent.acl.loader import HeldAssignmentsLoader, ParentGroupsLoader
@@ -123,6 +125,7 @@ from threetears.agent.acl.types import (
     RoleAssignment,
     Trail,
 )
+from threetears.core.frozen_state import EMPTY, with_entry
 from threetears.core.namespaces import build_agent_namespace_name
 from threetears.observe import get_logger, traced
 
@@ -611,7 +614,8 @@ class _GroupSetPlanner:
         :rtype: None
         """
         self._cache = cache
-        self._planned: dict[tuple[str, UUID, UUID | None], tuple[UUID, ...]] = {}
+        # one call's working set, a few sides per customer: a small snapshot, replaced whole
+        self._planned: Mapping[tuple[str, UUID, UUID | None], tuple[UUID, ...]] = EMPTY
 
     async def plan(self, ctx: EvaluationContext) -> _SidePlan:
         """the groups each side of ``ctx`` reaches.
@@ -659,7 +663,7 @@ class _GroupSetPlanner:
                     cache=self._cache,
                 )
             planned = await _expand_group_parents(direct_group_ids=direct, namespace=namespace, cache=self._cache)
-            self._planned[key] = planned
+            self._planned = with_entry(self._planned, key, planned)
         return planned
 
 
@@ -804,6 +808,8 @@ async def _group_namespace_contributions(
     role_ids = tuple(_unique_ordered(a.role_id for assignments in held.values() for a in assignments))
     roles = await loader.load_roles(role_ids) if role_ids else {}
     groups = _coerce_groups(await loader.load_groups(missing_groups))
+    computed: dict[GroupNamespaceKey, GroupNamespaceEntry] = {}
+    cached_at = datetime.now(UTC)
     for key, namespace in missing.items():
         assignments = held[(key.group_id, key.namespace_id)]
         actions, trails = _walk_assignments(
@@ -813,8 +819,15 @@ async def _group_namespace_contributions(
             eligible_group_ids=frozenset((key.group_id,)),
             namespace=namespace,
         )
-        cache.put_group_namespace(key, actions, trails, role_ids=frozenset(a.role_id for a in assignments), fence=fence)
+        computed[key] = GroupNamespaceEntry(
+            actions=actions,
+            trails=trails,
+            date_cached=cached_at,
+            role_ids=frozenset(a.role_id for a in assignments),
+        )
         result[key] = (actions, trails)
+    # every computed pair stored at once: the layer's snapshot built once, never once per pair
+    cache.put_group_namespaces(computed, fence=fence)
     return result
 
 
@@ -1081,8 +1094,8 @@ def _walk_assignments(
     return frozenset(actions), tuple(trails)
 
 
-def _coerce_groups(raw: dict[UUID, object]) -> dict[UUID, Group]:
-    """coerce a loader-provided ``dict[UUID, object]`` to ``dict[UUID, Group]``.
+def _coerce_groups(raw: Mapping[UUID, object]) -> dict[UUID, Group]:
+    """coerce a loader-provided ``Mapping[UUID, object]`` to ``dict[UUID, Group]``.
 
     accepts either real :class:`Group` instances or duck-typed objects
     with same three attributes. loader Protocol returns
@@ -1095,7 +1108,7 @@ def _coerce_groups(raw: dict[UUID, object]) -> dict[UUID, Group]:
     treats their absence as "skip this assignment."
 
     :param raw: loader-provided mapping
-    :ptype raw: dict[UUID, object]
+    :ptype raw: Mapping[UUID, object]
     :return: normalized mapping keyed by same group ids
     :rtype: dict[UUID, Group]
     """

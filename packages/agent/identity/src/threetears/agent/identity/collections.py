@@ -25,25 +25,28 @@ from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import MetaData, Table
-
-from threetears.core.collections.schema_backed import (
-    DATETIMETZ_TYPE,
-    ENUM_TYPE,
-    STRING_TYPE,
-    UUID_TYPE,
-    Column,
-    Index as SchemaIndex,
-    SchemaBackedCollection,
-    TableSchema,
-)
-from threetears.observe import get_logger
-
 from threetears.agent.identity.entities import IdentityVersionEntity
 from threetears.agent.identity.types import (
     IDENTITY_BLOCK_KEY_VALUES,
     IDENTITY_STATUS_VALUES,
     IdentityVersionStatus,
 )
+from threetears.core.collections.schema_backed import (
+    DATETIMETZ_TYPE,
+    ENUM_TYPE,
+    STRING_TYPE,
+    UUID_TYPE,
+    Column,
+    SchemaBackedCollection,
+    TableSchema,
+)
+from threetears.core.collections.schema_backed import (
+    Index as SchemaIndex,
+)
+from threetears.core.keyed import Sort, keyset_page, read_by
+from threetears.core.tenancy import TENANT_BY_SCHEMA
+from threetears.observe import get_logger
+from threetears.core.eviction import Declared, Policy
 
 __all__ = [
     "IdentityVersionsCollection",
@@ -56,10 +59,22 @@ log = get_logger(__name__)
 # Explicit column list for multi-row reads (single entry point + parity
 # with the migration DDL). No embedding column -- identity blocks are not
 # semantically searched.
-_IDENTITY_SELECT_COLUMNS = (
-    "version_id, agent_id, customer_id, user_id, block_key, variant, content, "
-    "rationale, content_hash, parent_version_id, status, proposer_agent_id, "
-    "consenter_user_id, date_created, date_updated"
+_IDENTITY_COLUMNS = (
+    "version_id",
+    "agent_id",
+    "customer_id",
+    "user_id",
+    "block_key",
+    "variant",
+    "content",
+    "rationale",
+    "content_hash",
+    "parent_version_id",
+    "status",
+    "proposer_agent_id",
+    "consenter_user_id",
+    "date_created",
+    "date_updated",
 )
 
 
@@ -90,6 +105,8 @@ class IdentityVersionsCollection(SchemaBackedCollection[IdentityVersionEntity]):
     lifecycle fields (``status`` / ``consenter_user_id``). ``date_updated``
     is the CAS fence.
     """
+
+    tenancy = TENANT_BY_SCHEMA
 
     primary_key_column: str | tuple[str, ...] = ("agent_id", "version_id")
     schema = TableSchema(
@@ -154,7 +171,7 @@ class IdentityVersionsCollection(SchemaBackedCollection[IdentityVersionEntity]):
                 "user_id",
                 "block_key",
                 "variant",
-                where=f"status = '{IdentityVersionStatus.ACTIVE.value}'",
+                where="status = 'active'",
                 unique=True,
             ),
             # a block variant's version history, most-recent-first.
@@ -167,14 +184,16 @@ class IdentityVersionsCollection(SchemaBackedCollection[IdentityVersionEntity]):
                 "date_created",
                 desc="date_created",
             ),
-            # the pending consent / veto queue: proposed versions per user.
+            # the pending consent / veto queue: proposed versions per user, oldest first (v004).
             SchemaIndex(
-                "idx_identity_pending",
+                "idx_identity_pending_created",
                 "agent_id",
                 "user_id",
-                where=f"status = '{IdentityVersionStatus.PROPOSED.value}'",
+                "date_created",
+                where="status = 'proposed'",
             ),
         ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     @property
@@ -244,20 +263,26 @@ class IdentityVersionsCollection(SchemaBackedCollection[IdentityVersionEntity]):
         # (single entry point). ORDER BY date_created DESC makes the read
         # deterministic even in the NULL-grain edge where the partial unique
         # index cannot enforce single-active.
-        row = await self.l3_pool.fetchrow(
-            f"SELECT {_IDENTITY_SELECT_COLUMNS} FROM identity_versions "
-            "WHERE agent_id = $1 "
-            "AND customer_id IS NOT DISTINCT FROM $2 "
-            "AND user_id IS NOT DISTINCT FROM $3 "
-            f"AND block_key = $4 AND variant = $5 AND status = '{IdentityVersionStatus.ACTIVE.value}' "
-            "ORDER BY date_created DESC",
-            agent_id,
-            customer_id,
-            user_id,
-            block_key,
-            variant,
+        # the newest active row of the block variant: the first row of a page by uq_identity_active_per_variant's
+        # pins (a None grain pinned IS NULL, as IS NOT DISTINCT FROM matched it), newest first, the key breaking a
+        # tie the hand-written ORDER BY left to the engine
+        page = await keyset_page(
+            self.l3_pool,
+            "identity_versions",
+            columns=_IDENTITY_COLUMNS,
+            by={
+                "agent_id": agent_id,
+                "customer_id": customer_id,
+                "user_id": user_id,
+                "block_key": block_key,
+                "variant": variant,
+                "status": IdentityVersionStatus.ACTIVE.value,
+            },
+            order=[Sort("date_created", descending=True), Sort("version_id", "uuid", descending=True)],
+            limit=1,
+            records=True,
         )
-        return self._row_to_entity(row) if row is not None else None
+        return self._row_to_entity(page.rows[0]) if page.rows else None
 
     async def find_versions_for_block(
         self,
@@ -285,18 +310,35 @@ class IdentityVersionsCollection(SchemaBackedCollection[IdentityVersionEntity]):
         """
         if self.l3_pool is None:
             return []
-        rows = await self.l3_pool.fetch(
-            f"SELECT {_IDENTITY_SELECT_COLUMNS} FROM identity_versions "
-            "WHERE agent_id = $1 "
-            "AND customer_id IS NOT DISTINCT FROM $2 "
-            "AND user_id IS NOT DISTINCT FROM $3 "
-            "AND block_key = $4 AND variant = $5 "
-            "ORDER BY date_created DESC",
-            agent_id,
-            customer_id,
-            user_id,
-            block_key,
-            variant,
+        rows = await read_by(
+            self.l3_pool,
+            "identity_versions",
+            by={
+                "agent_id": agent_id,
+                "customer_id": customer_id,
+                "user_id": user_id,
+                "block_key": block_key,
+                "variant": variant,
+            },
+            columns=(
+                "version_id",
+                "agent_id",
+                "customer_id",
+                "user_id",
+                "block_key",
+                "variant",
+                "content",
+                "rationale",
+                "content_hash",
+                "parent_version_id",
+                "status",
+                "proposer_agent_id",
+                "consenter_user_id",
+                "date_created",
+                "date_updated",
+            ),
+            records=True,
+            order=[Sort("date_created", descending=True)],
         )
         return [self._row_to_entity(row) for row in rows]
 
@@ -317,12 +359,28 @@ class IdentityVersionsCollection(SchemaBackedCollection[IdentityVersionEntity]):
         """
         if self.l3_pool is None:
             return []
-        rows = await self.l3_pool.fetch(
-            f"SELECT {_IDENTITY_SELECT_COLUMNS} FROM identity_versions "
-            "WHERE agent_id = $1 AND user_id IS NOT DISTINCT FROM $2 "
-            f"AND status = '{IdentityVersionStatus.PROPOSED.value}' "
-            "ORDER BY date_created ASC",
-            agent_id,
-            user_id,
+        rows = await read_by(
+            self.l3_pool,
+            "identity_versions",
+            by={"agent_id": agent_id, "user_id": user_id, "status": "proposed"},
+            columns=(
+                "version_id",
+                "agent_id",
+                "customer_id",
+                "user_id",
+                "block_key",
+                "variant",
+                "content",
+                "rationale",
+                "content_hash",
+                "parent_version_id",
+                "status",
+                "proposer_agent_id",
+                "consenter_user_id",
+                "date_created",
+                "date_updated",
+            ),
+            records=True,
+            order=[Sort("date_created")],
         )
         return [self._row_to_entity(row) for row in rows]

@@ -43,9 +43,9 @@ async def _replica(bus: FakeNatsClient) -> VersionedAnswers:
     l1 = SQLiteBackend(db_name=f"l2generation-{uuid.uuid4().hex}")
     l1.initialize(MetaData())
     registry = CollectionRegistry()
-    registry.configure(l1_backend=l1, l2_client=bus, l3_pool=None, kv_key_scope=_SCOPE)  # type: ignore[arg-type]
+    registry.configure(l1_backend=l1, l2_client=bus, l3_pool=None, kv_key_scope=_SCOPE)
     answers = VersionedAnswers(registry, DefaultCoreConfig(), bus, table_name=_TABLE)
-    await registry.start_invalidation_listener(bus)  # type: ignore[arg-type]
+    await registry.start_invalidation_listener(bus)
     return answers
 
 
@@ -146,5 +146,5 @@ class TestAnOnDemandPass:
             await bucket.put(key=key, value=b"not a generation")
         registry = _registry(answers)
         assert await registry.catch_up_l2_generations() == 0
-        assert registry.l2_catch_up_age is None, "a pass that judged nothing quieted the overdue warning"
+        assert registry.l2_catch_up_age is None, "a pass that judged nothing does not count as run"
         await registry.stop_invalidation_listener()

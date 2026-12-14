@@ -34,7 +34,7 @@ from threetears.agent.tools.base_tool import (
     TearsTool,
     ToolResult,
 )
-from threetears.agent.tools.context import ToolContextManager
+from threetears.agent.workspace.pin import PinContext
 from threetears.observe import contain, get_logger
 
 from threetears.agent.workspace.authorize import (
@@ -50,7 +50,8 @@ from threetears.agent.workspace.sandbox import WorkspaceSandbox
 from threetears.agent.workspace.tools.helpers import (
     NoWorkspacePinned,
     WorkspaceNotFound,
-    _next_journal_version,
+    next_journal_version,
+    raise_workspace_version,
     resolve_workspace,
     authorize_workspace,
 )
@@ -93,13 +94,6 @@ ON CONFLICT (workspace_id, relative_path) DO UPDATE SET
     date_updated = EXCLUDED.date_updated
 """
 
-_UPDATE_WORKSPACE_VERSION_SQL = """
-UPDATE workspaces
-SET current_version = GREATEST(current_version, $1),
-    date_updated = $2
-WHERE workspace_id = $3 AND agent_id = $4
-"""
-
 
 class WorkspaceRefreshTool(TearsTool):
     """rescan the sandboxed ``bind`` root and import disk additions / changes.
@@ -118,7 +112,7 @@ class WorkspaceRefreshTool(TearsTool):
         workspace_file_collection: WorkspaceFileCollection,
         workspace_file_version_collection: WorkspaceFileVersionCollection,
         sandbox: WorkspaceSandbox,
-        context_provider: Callable[[], ToolContextManager],
+        context_provider: Callable[[], PinContext],
         agent_id: UUID,
         db_pool: Any,
         acl_cache: AclCache,
@@ -136,7 +130,7 @@ class WorkspaceRefreshTool(TearsTool):
         :param sandbox: workspace sandbox resolving the ``bind`` root
         :ptype sandbox: WorkspaceSandbox
         :param context_provider: zero-arg callable returning conversation context
-        :ptype context_provider: Callable[[], ToolContextManager]
+        :ptype context_provider: Callable[[], PinContext]
         :param agent_id: identifier of agent owning the workspace
         :ptype agent_id: UUID
         :param db_pool: asyncpg pool supplying acquire + transaction
@@ -270,7 +264,7 @@ class WorkspaceRefreshTool(TearsTool):
             async with self._db_pool.acquire() as conn:
                 async with conn.transaction(namespace=workspace.namespace_name):
                     for rel, content, sha in creates:
-                        new_version = await _next_journal_version(
+                        new_version = await next_journal_version(
                             conn,
                             workspace.id,
                             rel,
@@ -289,7 +283,7 @@ class WorkspaceRefreshTool(TearsTool):
                             correlation_id=correlation_id,
                         )
                     for rel, content, sha in updates:
-                        new_version = await _next_journal_version(
+                        new_version = await next_journal_version(
                             conn,
                             workspace.id,
                             rel,
@@ -307,12 +301,8 @@ class WorkspaceRefreshTool(TearsTool):
                             now=now,
                             correlation_id=correlation_id,
                         )
-                    await conn.execute(
-                        _UPDATE_WORKSPACE_VERSION_SQL,
-                        max_version,
-                        now,
-                        workspace.id,
-                        workspace.agent_id,
+                    await raise_workspace_version(
+                        conn, workspace_id=workspace.id, agent_id=workspace.agent_id, version=max_version, now=now
                     )
             n_imported = len(creates) + len(updates)
         return n_imported

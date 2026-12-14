@@ -35,6 +35,8 @@ def _config(
     allowlists: dict[str, str] | None = None,
     waivers: str = "",
     primitives: dict[str, frozenset[str]] | None = None,
+    module: str = _MODULE,
+    migration_modules: tuple[str, ...] = (),
 ) -> EpochDisciplineConfig:
     """write one synthesised module and its ledgers under ``tmp_path``, and configure the gate over them.
 
@@ -48,12 +50,16 @@ def _config(
     :ptype waivers: str
     :param primitives: rule onto primitive entries
     :ptype primitives: dict[str, frozenset[str]] | None
+    :param module: the module's repo-relative path
+    :ptype module: str
+    :param migration_modules: the globs of the modules the migration runner runs
+    :ptype migration_modules: tuple[str, ...]
     :return: the config
     :rtype: EpochDisciplineConfig
     """
-    module = tmp_path / _MODULE
-    module.parent.mkdir(parents=True, exist_ok=True)
-    module.write_text(source, encoding="utf-8")
+    written = tmp_path / module
+    written.parent.mkdir(parents=True, exist_ok=True)
+    written.write_text(source, encoding="utf-8")
     ledgers = tmp_path / "tests"
     ledgers.mkdir(exist_ok=True)
     for rule, body in (allowlists or {}).items():
@@ -64,6 +70,7 @@ def _config(
         src_roots=(tmp_path / "src",),
         ledger_dir=ledgers,
         primitives=primitives or {},
+        migration_modules=migration_modules,
     )
 
 
@@ -91,6 +98,7 @@ _VIOLATIONS: dict[str, list[str]] = {
         "async def wipe(conn):\n    await conn.execute('TRUNCATE memories')\n",
         "async def wipe(conn):\n    await conn.execute('DELETE FROM memories')\n",
         "def on_group(cache):\n    cache.invalidate_all()\n",
+        "def first_sight(registrations):\n    for each in registrations:\n        each.on_table_dropped()\n",
     ],
     RULE_L2_SWALLOW: [
         "async def get(kv, log):\n    try:\n        return await kv.get('k')\n"
@@ -101,17 +109,45 @@ _VIOLATIONS: dict[str, list[str]] = {
         "async def open_(client):\n    return await client.kv_bucket(name='rows', ttl=600)\n",
         "class MemoriesCollection:\n    l1_ttl = 300\n",
         "async def put(kv, key, value):\n    await kv.put(key=key, value=value, ttl=60)\n",
+        "async def put(kv, key, value):\n    timed = {'ttl': 60}\n    await kv.update(key=key, value=value, **timed)\n",
     ],
     RULE_EPOCH_BYPASS: [
         "async def bump(pool, key):\n    await pool.execute('UPDATE agent_skills SET uses = uses + 1 WHERE id = $1', key)\n",
         "_SQL = 'INSERT INTO memories (id) VALUES ($1)'\n\nasync def add(conn, key):\n    await conn.execute(_SQL, key)\n",
         "class Coll:\n    async def remember(self, key, data):\n        await self._save_to_l2(key, data)\n",
         "async def load(backend, files):\n    await backend.load_files('rows', files)\n",
+        "class WidgetCollection:\n    async def stash(self, key, value):\n        kv = await self._ensure_kv()\n"
+        "        await kv.put(key=key, value=value)\n",
+        "class WidgetCollection:\n    async def fill(self, key, value):\n        await self._kv.update(key=key, value=value, revision=0)\n",
+        # a keyed write helper writes the table it is handed, as the SQL it sends would
+        "async def bump(pool, key):\n    await update_keyed(pool, 'agent_skills', values={'uses': 1}, by={'id': key})\n",
+        "_FIRES = 'wake_fires'\n\nasync def drop(pool, key):\n    await delete_keyed(pool, _FIRES, by={'id': key})\n",
+        "async def sweep(conn, t):\n    await delete_before('leases', collection=None, key=['id'], column='at', before=t, page=5)\n",
+        "async def land(conn):\n    await apply_stage(conn, 'results', 'staged', key=['id'])\n",
+        # a private writer is judged at its callers: called from outside the write path, it is that caller's bypass
+        "async def _fenced(pool, table, key):\n    await update_keyed(pool, table, values={'n': 1}, by={'id': key})\n\n"
+        "async def bump(pool, key):\n    await _fenced(pool, 'wake_fires', key)\n",
+        # ... through a chain of private writers, and from the write path's caller too when one caller is not it
+        "async def _write(pool, table, key):\n    await update_keyed(pool, table, values={'n': 1}, by={'id': key})\n\n"
+        "async def _fenced(pool, table, key):\n    await _write(pool, table, key)\n\n"
+        "class WakeCollection:\n    async def save_to_store(self, key):\n        await _fenced(self.pool, 't', key)\n\n"
+        "    async def touch(self, key):\n        await _fenced(self.pool, 't', key)\n",
+        # a private writer its module never calls keeps its hit
+        "async def _orphan(pool, key):\n    await update_keyed(pool, 'wake_fires', values={'n': 1}, by={'id': key})\n",
+        # a store's raw prefix delete: on a receiver other than self, even inside the collection that defines it
+        "async def purge(store, conn):\n    await store.delete_prefixes('t', [{'a': 1}], conn=conn)\n",
+        "class WidgetCollection:\n    async def delete_prefixes(self, prefixes, *, conn):\n        return 0\n\n"
+        "    async def purge(self, store, conn):\n        await store.delete_prefixes('t', [{'a': 1}], conn=conn)\n",
+        # self.delete_prefixes in a class that does not define it, or in a class that is not a collection
+        "class WidgetCollection:\n    async def purge(self, conn):\n        await self.delete_prefixes([{'a': 1}], conn=conn)\n",
+        "class PrefixStore:\n    async def delete_prefixes(self, table, prefixes, *, conn):\n        return 0\n\n"
+        "    async def purge(self, conn):\n        await self.delete_prefixes('t', [{'a': 1}], conn=conn)\n",
     ],
     RULE_WHOLE_REREAD: [
         "async def all_roles(pool):\n    return await pool.fetch('SELECT id, name FROM roles')\n",
         "class Snap:\n    async def _rebuild_scopes(self, scope):\n        return await self._read_scope(scope)\n",
         "async def warm_cache(pool, table):\n    return await pool.fetch(f'SELECT * FROM {table} WHERE scope = $1', 's')\n",
+        "class Coll:\n    async def refill_l2(self):\n        async for page in self.l3_pages(500):\n            yield page\n",
     ],
 }
 
@@ -143,12 +179,32 @@ _COMPLIANT: dict[str, list[str]] = {
         "async def load(conn, rows):\n    await conn.execute('INSERT INTO t SELECT * FROM unnest($1)', rows)\n"
         "    await announce_change('t', rows)\n",
         "async def read(pool, key):\n    return await pool.fetchrow('SELECT * FROM t WHERE id = $1 FOR UPDATE', key)\n",
+        # COPY ... TO STDOUT reads a query's rows out: no write, so no epoch to announce
+        "async def dump(conn, sink):\n    await conn.copy_from_query('SELECT id FROM t', output=sink, format='csv')\n",
+        # a coordination primitive's own bucket holds no collection's rows
+        "class KVLease:\n    async def take(self, key, value):\n        await self._kv.create(key=key, value=value)\n",
+        # a keyed write inside the collection's bypassing_write, or announced
+        "async def touch(coll, key):\n    async with coll.bypassing_write((key,)):\n"
+        "        await update_keyed(coll.l3_pool, 'wake_fires', values={'seen': 1}, by={'id': key})\n",
+        "async def drop(pool, key):\n    await delete_keyed(pool, 't', by={'id': key})\n    await announce_change('t', [key])\n",
+        # a paged keyed write handed its collection runs each page in its bypassing_write
+        "async def sweep(coll, t):\n    await delete_before('leases', collection=coll, key=['id'], column='at', before=t, page=5)\n",
+        # a private writer only the collection write path (or an announcing caller) calls is that write path
+        "async def _fenced(pool, table, key):\n    await update_keyed(pool, table, values={'n': 1}, by={'id': key})\n\n"
+        "class WakeCollection:\n    async def save_to_store(self, key):\n        return await _fenced(self.pool, 't', key)\n",
+        "async def _fenced(pool, table, key):\n    await update_keyed(pool, table, values={'n': 1}, by={'id': key})\n\n"
+        "async def bump(pool, key):\n    await _fenced(pool, 't', key)\n    await announce_change('t', [key])\n",
+        # the collection calling its own delete_prefixes is the epoch-advancing primitive the advice names
+        "class WidgetCollection:\n    async def delete_prefixes(self, prefixes, *, conn):\n        return 0\n\n"
+        "    async def _delete_replaced(self, replaces, conn):\n        await self.delete_prefixes(replaces, conn=conn)\n",
     ],
     RULE_WHOLE_REREAD: [
         "async def one(pool, key):\n    return await pool.fetchrow('SELECT * FROM roles WHERE id = $1', key)\n",
         "async def page(pool):\n    return await pool.fetch('SELECT * FROM roles ORDER BY id LIMIT 100')\n",
         "async def count(pool):\n    return await pool.fetchval('SELECT 1')\n",
         "async def dynamic(pool, where):\n    return await pool.fetch(f'SELECT * FROM roles {where}')\n",
+        # a database's own catalog: SQLite's pages (dbstat), bounded by the database as pg_class is
+        "async def sizes(pool):\n    return await pool.fetch('SELECT name, sum(pgsize) FROM dbstat GROUP BY name')\n",
     ],
 }
 
@@ -252,3 +308,233 @@ def test_counts_measure_an_unadopted_repo_and_ignore_its_ledgers(tmp_path: Path)
     """a consumer measures every rule before it adopts the gates; a ledger does not hide a hit from the count."""
     config = _config(tmp_path, _TWO_DROPS, allowlists={RULE_WHOLE_DROP: f"{_LINE} :: 2 :: {_FIX}\n"})
     assert epoch_violation_counts(config) == {rule: (2 if rule == RULE_WHOLE_DROP else 0) for rule in RULES}
+
+
+# ---- a read declared whole by nature (whole_read), judged as no_whole_reads judges it -----------
+
+_RULING = "Pace 2026-11-12: the one full load is a true no-data cold start"
+
+_DECLARED = """from threetears.core.declared import whole_read
+
+
+async def fill(pool):
+    return await whole_read(
+        pool.fetch('SELECT id, body FROM items'),
+        kind="KIND",
+        reason="an empty copy is filled once at its cold start, nothing in L2",
+        ruling="RULING",
+        proof="tests/test_proof.py::test_fill_only_when_empty",
+        speed="tests/test_proof.py::test_fill_speed",
+    )
+
+
+class Coll:
+    async def refill_l2(self):
+        return await whole_read(
+            self.l3_pages(500),
+            kind="KIND",
+            reason="an empty copy is filled once at its cold start, nothing in L2",
+            ruling="RULING",
+            proof="tests/test_proof.py::test_fill_only_when_empty",
+            speed="tests/test_proof.py::test_fill_speed",
+        )
+"""
+
+_PROOF = """from threetears.core.testing.calibrate import budget_problem
+
+
+def test_fill_only_when_empty():
+    assert fill and refill_l2
+
+
+def test_fill_speed():
+    assert fill and refill_l2
+    budget_problem()
+"""
+
+
+def _declared_findings(tmp_path: Path, source: str, proof: str = _PROOF) -> list[str]:
+    """whole-reread findings over a module holding declared reads, with its proof tests written beside it.
+
+    :return: the findings
+    :rtype: list[str]
+    """
+    config = _config(tmp_path, source.replace("RULING", _RULING))
+    (tmp_path / "tests" / "test_proof.py").write_text(proof, encoding="utf-8")
+    return epoch_discipline_findings(config, RULE_WHOLE_REREAD)
+
+
+def test_a_sound_declaration_lets_its_whole_select_and_recovery_read_through(tmp_path: Path) -> None:
+    """Flips if a whole select or a recovery read wrapped in a sound whole_read of a kind letting it through is
+    still a finding (the copy_checkpoint per-reason reads, an L2 refill at a cold start)."""
+    assert _declared_findings(tmp_path, _DECLARED.replace("KIND", "cold_start")) == []
+
+
+def test_a_kind_lets_through_only_its_own_whole_reads(tmp_path: Path) -> None:
+    """Flips if an operator reset (which lets through a truncate, never a select or a call reading whole) lets the
+    reads it wraps through."""
+    findings = _declared_findings(tmp_path, _DECLARED.replace("KIND", "operator_reset"))
+    assert len(findings) == 2, findings
+    assert any("in fill: SELECT items" in finding for finding in findings)
+    assert any("in Coll.refill_l2: recovery read l3_pages" in finding for finding in findings)
+
+
+@pytest.mark.parametrize(
+    ("change", "proof"),
+    [
+        (("cold_start", "not_a_kind"), _PROOF),
+        (("Pace 2026-11-12: ", ""), _PROOF),
+        (("cold_start", "cold_start"), _PROOF.replace("test_fill_only_when_empty", "test_elsewhere")),
+        (("cold_start", "cold_start"), _PROOF.replace("budget_problem()", "pass")),
+    ],
+    ids=["unknown kind", "no Pace ruling", "proof names no test", "speed test never calls budget_problem"],
+)
+def test_an_unsound_declaration_lets_nothing_through(tmp_path: Path, change: tuple[str, str], proof: str) -> None:
+    """Flips if a declaration no_whole_reads refuses (its kind, ruling, proof or speed test) lets a read through
+    here: both gates judge it by one function."""
+    source = _DECLARED.replace("KIND", "cold_start").replace("RULING", _RULING).replace(*change)
+    findings = _declared_findings(tmp_path, source, proof)
+    assert len(findings) == 2, findings
+
+
+def test_a_whole_select_beside_the_declared_one_is_still_a_finding(tmp_path: Path) -> None:
+    """Flips if a declaration covers more than the read it wraps: a second whole select in the same function, outside
+    the wrapped expression, stays a finding."""
+    source = _DECLARED.replace("KIND", "cold_start").replace(
+        "    return await whole_read(\n        pool.fetch(",
+        "    await pool.fetch('SELECT * FROM others')\n    return await whole_read(\n        pool.fetch(",
+    )
+    findings = _declared_findings(tmp_path, source)
+    assert len(findings) == 1 and "in fill: SELECT others" in findings[0], findings
+
+
+# ---- a migration's stamped write is heard by the runner's announce of its window -------------------------------------
+
+_MIGRATION = "src/pkg/migrations/v011_backfill.py"
+_MIGRATIONS = ("src/*/migrations/v*.py",)
+
+#: v011's shape: the stamp drawn from the caller's transaction, carried into the epoch by rising_stamp, the values bound
+#: to a name the update is handed
+_STAMPED_BY_CALLER = (
+    "async def backfill(conn, keys):\n"
+    "    stamp = CallerTransaction.stamp_for(conn, 'namespaces')\n"
+    "    values = {'owner_id': Fragment('x'), EPOCH_COLUMN: rising_stamp(stamp, '\"epoch\"')}\n"
+    "    await update_keyed(conn, 'namespaces', values=values, keys=keys)\n"
+)
+
+#: stamp_tables' shape: one next_epoch, inline in the values
+_STAMPED_BY_NEXT_EPOCH = (
+    "async def backfill(conn, keys):\n"
+    "    stamp = next_epoch()\n"
+    "    await update_keyed(conn, 'memories', values={EPOCH_COLUMN: stamp}, keys=keys)\n"
+)
+
+
+def _bypasses(tmp_path: Path, source: str, *, module: str = _MIGRATION) -> list[str]:
+    """the epoch-bypass findings of one module beside an empty migration, the repo's migrations
+    ``src/*/migrations/v*.py``.
+
+    :param tmp_path: pytest temporary directory
+    :ptype tmp_path: Path
+    :param source: the module's source
+    :ptype source: str
+    :param module: the module's repo-relative path
+    :ptype module: str
+    :return: the findings
+    :rtype: list[str]
+    """
+    config = _config(tmp_path, source, module=module, migration_modules=_MIGRATIONS)
+    # a migration that writes nothing, so the glob names a module wherever the module under test sits
+    empty = tmp_path / "src/pkg/migrations/v001_create.py"
+    empty.parent.mkdir(parents=True, exist_ok=True)
+    empty.write_text("x = 1\n", encoding="utf-8")
+    return epoch_discipline_findings(config, RULE_EPOCH_BYPASS)
+
+
+@pytest.mark.parametrize("source", [_STAMPED_BY_CALLER, _STAMPED_BY_NEXT_EPOCH], ids=["stamp_for", "next_epoch"])
+def test_a_migration_write_that_stamps_every_row_is_heard(tmp_path: Path, source: str) -> None:
+    """a keyed update in a migration whose epoch is the shared stamp is announced by the runner: no finding."""
+    assert _bypasses(tmp_path, source) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # no epoch at all
+        "async def backfill(conn, keys):\n    await update_keyed(conn, 'namespaces', values={'owner_id': 1}, keys=keys)\n",
+        # other columns stamped, the epoch not: a stamp under another key
+        "async def backfill(conn, keys):\n"
+        "    stamp = next_epoch()\n"
+        "    await update_keyed(conn, 'namespaces', values={'stamped_at': stamp}, keys=keys)\n",
+        # an epoch that is no shared stamp
+        "async def backfill(conn, keys, epoch):\n"
+        "    await update_keyed(conn, 'namespaces', values={EPOCH_COLUMN: epoch}, keys=keys)\n",
+        # rising_stamp of something that is no stamp
+        "async def backfill(conn, keys):\n"
+        "    await update_keyed(conn, 'namespaces', values={EPOCH_COLUMN: rising_stamp(7)}, keys=keys)\n",
+        # a stamp_for of anything but the caller's transaction
+        "async def backfill(conn, keys, other):\n"
+        "    await update_keyed(conn, 'namespaces', values={EPOCH_COLUMN: other.stamp_for(conn, 't')}, keys=keys)\n",
+        # the values rebound after the stamped dict: the walk cannot say which one is written
+        "async def backfill(conn, keys):\n"
+        "    values = {EPOCH_COLUMN: next_epoch()}\n"
+        "    values = {'owner_id': 1}\n"
+        "    await update_keyed(conn, 'namespaces', values=values, keys=keys)\n",
+        # the values built at run time: the walk cannot see an epoch in them
+        "async def backfill(conn, keys, values):\n    await update_keyed(conn, 'namespaces', values=values, keys=keys)\n",
+        # a stamped update beside an unstamped raw write: the raw write is still the bypass
+        _STAMPED_BY_NEXT_EPOCH + "    await conn.execute('UPDATE memories SET body = 1 WHERE id = $1', 1)\n",
+        # a delete stamps nothing
+        "async def prune(conn, keys):\n    await delete_keyed(conn, 'namespaces', keys=keys)\n",
+    ],
+    ids=[
+        "no-epoch",
+        "stamp-not-on-epoch",
+        "epoch-not-a-stamp",
+        "rising-not-a-stamp",
+        "stamp-for-elsewhere",
+        "values-rebound",
+        "values-unseen",
+        "raw-write-beside",
+        "delete",
+    ],
+)
+def test_an_unstamped_migration_write_is_still_a_bypass(tmp_path: Path, source: str) -> None:
+    """a migration write that does not stamp every row it writes with the shared stamp is still a finding."""
+    assert len(_bypasses(tmp_path, source)) == 1
+
+
+@pytest.mark.parametrize("source", [_STAMPED_BY_CALLER, _STAMPED_BY_NEXT_EPOCH], ids=["stamp_for", "next_epoch"])
+def test_a_stamped_write_outside_a_migration_is_still_a_bypass(tmp_path: Path, source: str) -> None:
+    """outside a migration no runner announces the window: a stamped write with no announce is still a finding."""
+    assert len(_bypasses(tmp_path, source, module="src/pkg/backfill.py")) == 1
+    # a module under migrations/ that the globs do not name (the runner's own helpers) is no migration either
+    assert len(_bypasses(tmp_path / "helper", source, module="src/pkg/migrations/stamp_tables.py")) == 1
+
+
+def test_a_migration_glob_naming_no_module_fails(tmp_path: Path) -> None:
+    """a migration glob that matches nothing is stale, and says so."""
+    config = _config(tmp_path, "x = 1\n", migration_modules=("src/gone/migrations/v*.py",))
+    assert any("matches no module" in finding for finding in epoch_discipline_findings(config, RULE_EPOCH_BYPASS))
+
+
+def test_a_block_declaration_lets_its_body_through_and_nothing_after_it(tmp_path: Path) -> None:
+    """Flips if the statement form (``with whole_read_block(...):``) does not cover a whole select in its body, or
+    covers one after it: both gates read it as no_whole_reads reads it."""
+    source = (
+        _DECLARED.replace("KIND", "cold_start")
+        .replace("import whole_read\n", "import whole_read, whole_read_block\n")
+        .replace(
+            "    return await whole_read(\n        pool.fetch('SELECT id, body FROM items'),\n",
+            "    with whole_read_block(\n",
+        )
+        .replace(
+            '        speed="tests/test_proof.py::test_fill_speed",\n    )\n\n\nclass',
+            '        speed="tests/test_proof.py::test_fill_speed",\n    ):\n'
+            "        rows = await pool.fetch('SELECT id, body FROM items')\n"
+            "    await pool.fetch('SELECT * FROM others')\n    return rows\n\n\nclass",
+        )
+    )
+    assert "with whole_read_block(" in source and "SELECT * FROM others" in source, source
+    findings = _declared_findings(tmp_path, source)
+    assert len(findings) == 1 and "in fill: SELECT others" in findings[0], findings

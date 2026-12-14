@@ -32,6 +32,7 @@ from typing import Any, ClassVar, Literal
 import pytest
 from sqlalchemy import BigInteger, Column, DateTime, MetaData, String, Table, Text
 
+from threetears.core.collections.l2_shape import without_shape_header
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.base import BaseCollection
 from threetears.core.collections.registry import CollectionRegistry
@@ -39,6 +40,7 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.nats.errors import KvError
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 _SCOPE = "save-fence-principal"
 _TABLE = "saved_rows"
@@ -59,6 +61,7 @@ def _metadata(*, ordered: bool) -> MetaData:
         *order,
         Column("date_created", DateTime(timezone=True)),
         Column("date_updated", DateTime(timezone=True)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
@@ -166,7 +169,7 @@ async def _replica(cls: type[_Plain], nats: _Nats, store: _Store) -> _Plain:
     registry = CollectionRegistry()
     registry.configure(l1_backend=l1, l2_client=nats, l3_pool=object(), kv_key_scope=_SCOPE)  # type: ignore[arg-type]
     collection = cls(registry, DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables=""), store)
-    await registry.start_invalidation_listener(nats)  # type: ignore[arg-type]
+    await registry.start_invalidation_listener(nats)
     return collection
 
 
@@ -180,7 +183,7 @@ async def _bucket(nats: _Nats) -> FakeKvBucket:
 
 async def _l2_members(nats: _Nats) -> str | None:
     raw = await (await _bucket(nats)).get(key=_KEY)
-    return None if raw is None else str(json.loads(raw)["members"])
+    return None if raw is None else str(json.loads(without_shape_header(raw))["members"])
 
 
 async def _served(coll: _Plain) -> str:
@@ -252,7 +255,7 @@ class TestWhenL2CannotBeRead:
         nats, store = _Nats(), _Store()
         coll = await _replica(cls, nats, store)
         bucket = await _bucket(nats)
-        await bucket.put(key=_KEY, value=json.dumps(_row("stale")).encode())
+        await bucket.put(key=_KEY, value=coll.encode_l2_entry(_row("stale")))
         real_get_latest = bucket.get_latest
 
         async def _unreadable(**_: Any) -> tuple[bytes | None, int]:

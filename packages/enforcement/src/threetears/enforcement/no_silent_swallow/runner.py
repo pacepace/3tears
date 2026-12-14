@@ -34,6 +34,7 @@ from threetears.enforcement.common import (
 from threetears.enforcement.no_silent_swallow.config import (
     NoSilentSwallowConfig,
 )
+from threetears.enforcement.no_silent_swallow.slow_paths import find_uncounted_slow_paths
 from threetears.enforcement.no_silent_swallow.uncontained import find_uncontained
 from threetears.enforcement.underscore_access.ledger import MODULE_SCOPE, enclosing_scopes
 from threetears.enforcement.no_silent_swallow.walkers import (
@@ -92,6 +93,16 @@ def run_no_silent_swallow_enforcement(
         config.nosilent_marker,
     )
     violations.extend(_uncontained_outside_pending(config, src_roots))
+    violations.extend(
+        find_uncounted_slow_paths(
+            src_roots,
+            config.repo_root,
+            config.data_path_modules,
+            config.slow_calls,
+            config.slow_path_counters,
+            config.slow_by_design,
+        )
+    )
 
     exemptions = _load_exemptions(config.exemptions_path)
     filtered = apply_exemptions(violations, exemptions, config.repo_root, scope_of=_scope_of)

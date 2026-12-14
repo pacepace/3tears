@@ -98,6 +98,33 @@ async def _indexes(conn: asyncpg.Connection, schema: str) -> dict[str, str]:
     return {r["indexname"]: r["indexdef"] for r in rows}
 
 
+async def _index_columns(conn: asyncpg.Connection, schema: str, index: str) -> list[str]:
+    """return the key columns of ``schema.index``, in key order, from the catalog.
+
+    read from ``pg_index`` rather than matched in ``indexdef`` text: YugabyteDB spells the same index
+    ``lsm (parent_type HASH, parent_id ASC)``, PostgreSQL ``btree (parent_type, parent_id)``.
+
+    :param conn: live asyncpg connection
+    :ptype conn: asyncpg.Connection
+    :param schema: schema to read
+    :ptype schema: str
+    :param index: index name
+    :ptype index: str
+    :return: column names in key order
+    :rtype: list[str]
+    """
+    rows = await conn.fetch(
+        "SELECT a.attname FROM pg_index i"
+        " JOIN pg_class c ON c.oid = i.indexrelid"
+        " JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, n) ON true"
+        " JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum"
+        " WHERE c.relnamespace = $1::regnamespace AND c.relname = $2 ORDER BY k.n",
+        schema,
+        index,
+    )
+    return [r["attname"] for r in rows]
+
+
 async def _connect(url: str, schema: str) -> asyncpg.Connection:
     """open a connection whose search_path selects ``schema``.
 
@@ -128,11 +155,11 @@ class TestOnThePackageSchema:
         conn = await _connect(url, schema)
         try:
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store, target=10)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store, target=10)
             before = await _columns(conn, schema)
             assert "parent_type" not in before and "parent_id" not in before
 
-            assert await runner.apply_for_agent_schema(store) == 1  # type: ignore[arg-type]
+            assert await runner.apply_for_agent_schema(store, target=11) == 1
             after = await _columns(conn, schema)
             assert after["parent_type"] == ("text", "YES")
             assert after["parent_id"] == ("uuid", "YES")
@@ -141,7 +168,7 @@ class TestOnThePackageSchema:
 
             constraints_once = await _constraints(conn, schema)
             indexes_once = await _indexes(conn, schema)
-            assert await runner.apply_for_agent_schema(store) == 0  # type: ignore[arg-type]
+            assert await runner.apply_for_agent_schema(store, target=11) == 0
             await add_conversation_parent(store)  # type: ignore[arg-type]
             assert await _columns(conn, schema) == after
             assert await _constraints(conn, schema) == constraints_once
@@ -181,7 +208,7 @@ class TestOnAConsumerShapedTable:
             assert constraints_before <= await _constraints(conn, schema)
             indexes_after = await _indexes(conn, schema)
             assert set(indexes_after) - set(indexes_before) == {PARENT_INDEX_NAME}
-            assert "(parent_type, parent_id)" in indexes_after[PARENT_INDEX_NAME]
+            assert await _index_columns(conn, schema, PARENT_INDEX_NAME) == ["parent_type", "parent_id"]
             assert {k: indexes_after[k] for k in indexes_before} == indexes_before
         finally:
             await conn.close()
@@ -244,7 +271,7 @@ async def collection(pg_schema: tuple[str, str]) -> AsyncIterator[ConversationsC
     try:
         runner = MigrationRunner()
         register_conversations(runner)
-        await runner.apply_for_agent_schema(AsyncpgStore(conn))  # type: ignore[arg-type]
+        await runner.apply_for_agent_schema(AsyncpgStore(conn))
     finally:
         await conn.close()
     pool = await asyncpg.create_pool(
@@ -304,10 +331,13 @@ class TestRoundTripThroughTheCollection:
         key = (row["agent_id"], row["conversation_id"])
         collection.evict_from_cache_sync(key)
 
-        stored = await collection.l3_pool.fetchrow(  # type: ignore[union-attr]
+        pool = collection.l3_pool
+        assert pool is not None
+        stored = await pool.fetchrow(
             "SELECT parent_type, parent_id FROM conversations WHERE agent_id = $1 AND conversation_id = $2",
             *key,
         )
+        assert stored is not None
         assert (stored["parent_type"], stored["parent_id"]) == ("wake", parent)
 
         read = await collection.get(key)

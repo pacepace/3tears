@@ -30,6 +30,7 @@ import asyncpg
 import pytest
 from sqlalchemy import MetaData
 
+from threetears.core.collections.l2_shape import without_shape_header
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.caller_transaction import CallerTransaction
@@ -46,6 +47,7 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.nats import NatsClient, set_default_namespace
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
 pytestmark = pytest.mark.integration
 
@@ -72,6 +74,7 @@ class _Sources(SchemaBackedCollection[_SourceRow]):
             Column("date_updated", DATETIMETZ_TYPE, nullable=True),
         ],
         cas_column="date_updated",
+        l1_eviction=TEST_L1_TABLE,
     )
 
     @property
@@ -104,7 +107,7 @@ class _Tiers:
     async def l2(self, source_id: uuid.UUID) -> dict[str, Any] | None:
         bucket = await self.nats.kv_bucket(name="collections")
         raw = await bucket.get(key=self.sources.l2_key(source_id))
-        return None if raw is None else dict(json.loads(raw))
+        return None if raw is None else dict(json.loads(without_shape_header(raw)))
 
 
 @pytest.fixture

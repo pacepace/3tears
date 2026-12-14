@@ -45,6 +45,8 @@ are counted per table, so an unrelated write never costs a reader its cache.
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -52,6 +54,11 @@ from sqlalchemy import Column, MetaData, String, Table, Text
 from threetears.observe import get_logger
 
 from threetears.core.backends.schema_sql import json_default
+from threetears.core import keyed
+from threetears.core.keyed import Sort, inline_l1, run_inline
+from threetears.core.eviction import Declared, Policy
+from threetears.core.cache.l1_lru import L1_EVICTION_INFO
+from threetears.core.frozen_state import frozen, with_entry
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -71,7 +78,64 @@ _scan_cache_table = Table(
     Column("owner_table", Text, nullable=False),
     Column("depends_on", Text, nullable=False),
     Column("payload", Text, nullable=False),
+    info={L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "a cached scan; a miss scans again")},
 )
+
+#: each stored entry's dependencies, one row a (table, entry): an eviction reads the entries of its table by this key
+#: (2026-11-14, no-whole-reads drive). It read every entry of ``collection_scan_cache`` and kept those whose JSON list
+#: named the table, on every broadcast this pod hears; now it reads only the evicted table's own rows, by key
+_DEPS_TABLE = "collection_scan_cache_deps"
+_DEPS_KEY = ("dep_table", "key")
+
+_scan_cache_deps_table = Table(
+    _DEPS_TABLE,
+    SCAN_CACHE_METADATA,
+    Column("dep_table", String, primary_key=True),
+    Column("key", String, primary_key=True),
+    info={
+        L1_EVICTION_INFO: Declared(
+            Policy.KEEP,
+            "which scans depend on which table: an invalidation reads it to find the scans to drop, so it must be whole",
+        )
+    },
+)
+
+#: the entries one statement of an eviction reads (``keyset_rows``' page)
+_DEPS_PAGE = 1_000
+
+
+class _Dependents:
+    """Which tables of one L1 backend are known to have no stored scan depending on them.
+
+    WHY (2026-11-15): every local write and every broadcast runs :meth:`ScanCache.drop_for_table`, and
+    almost none of them is for a table a cached scan depends on. The keyed read of the dependency rows
+    cost about 8.4 us a write on SQLite against about 2 us for the whole-cache select it replaced (2026-11-15;
+    on a loaded 10-core host 69 us against 12 us), all of it the keyed helper building and running a statement that
+    finds nothing. A table an eviction has emptied is marked clean here, and an eviction of a clean table skips L1
+    entirely (about 0.3 us); a store unmarks every table it depends on BEFORE it writes its rows. Nothing here ages:
+    a mark is made only by an eviction that found the table's rows gone, and removed by the next store naming it, so
+    it is exactly as current as the rows (no TTL, no count). The speed test is
+    ``test_scan_cache_write_cost.py``.
+
+    Kept per :class:`ScanCache`, beside its eviction counts and on the same footing: one cache owns its backend's
+    scan tables (a registry's, :attr:`~threetears.core.collections.registry.CollectionRegistry.scan_cache`), and
+    the in-flight check in :meth:`ScanCache.put` already orders only that cache's reads against its own evictions.
+    A table never marked (a new cache over a backend that already held rows) is read on its first eviction, as
+    before.
+
+    One lock orders a store against an eviction: a store's unmark-and-write and an eviction's read-delete-and-mark
+    run whole, one at a time, so an eviction never marks a table clean past a row a store wrote while it read.
+
+    :ivar clean: the tables known to have no dependency row in the backend
+    :ivar lock: held across a store's rows and an eviction's read, delete and mark
+    """
+
+    __slots__ = ("clean", "lock")
+
+    def __init__(self) -> None:
+        """start knowing nothing clean: each table's first eviction reads it."""
+        self.clean: set[str] = set()
+        self.lock = threading.Lock()
 
 
 def _never_trusted(_tables: Sequence[str]) -> bool:
@@ -149,7 +213,7 @@ class ScanCache:
         :class:`ScanReadToken` is checked against
     """
 
-    __slots__ = ("_evictions", "_l1", "_trusted")
+    __slots__ = ("_dependents", "_evictions", "_l1", "_trusted")
 
     def __init__(
         self, l1_backend: L1Backend | None, *, trusted: Callable[[Sequence[str]], bool] = _never_trusted
@@ -169,8 +233,11 @@ class ScanCache:
         # THIS pod's evictions, and both happen in this process. Every pod's evictions
         # reach it through `drop_for_table` -- its own writes via `publish_invalidation`,
         # everyone else's via the listener -- so a local count sees all of them.
-        self._evictions: dict[str, int] = {}
-        if self._l1 is not None and not self._l1.has_table("collection_scan_cache"):
+        self._evictions: Mapping[str, int] = frozen()
+        self._dependents = None if self._l1 is None else _Dependents()
+        if self._l1 is not None and not (
+            self._l1.has_table("collection_scan_cache") and self._l1.has_table(_DEPS_TABLE)
+        ):
             self._l1.initialize(SCAN_CACHE_METADATA)
 
     def get(self, key: ScanCacheKey) -> list[dict[str, Any]] | None:
@@ -252,19 +319,40 @@ class ScanCache:
                     },
                 },
             )
-        elif self._l1 is not None and self._trusted(token.depends_on):
+        elif self._l1 is not None and self._dependents is not None and self._trusted(token.depends_on):
+            with self._dependents.lock:
+                # unmarked before the rows are written, under the lock an eviction marks by (see _Dependents)
+                self._dependents.clean.difference_update(token.depends_on)
+                self._store(key, rows, token.depends_on)
+            stored = True
+        return stored
+
+    def _store(self, key: ScanCacheKey, rows: list[dict[str, Any]], depends_on: tuple[str, ...]) -> None:
+        """write one entry and its dependency rows.
+
+        :param key: the scan identity
+        :ptype key: ScanCacheKey
+        :param rows: the scan's result rows
+        :ptype rows: list[dict[str, Any]]
+        :param depends_on: the tables whose write evicts it
+        :ptype depends_on: tuple[str, ...]
+        :return: nothing
+        :rtype: None
+        """
+        if self._l1 is not None:
             self._l1.upsert(
                 "collection_scan_cache",
                 {
                     "key": key.as_string(),
                     "owner_table": key.owner_table,
-                    "depends_on": json.dumps(list(token.depends_on)),
+                    "depends_on": json.dumps(list(depends_on)),
                     "payload": json.dumps(rows, default=json_default),
                 },
                 "key",
             )
-            stored = True
-        return stored
+            # a row a dependency (a scan names a few tables); a process-local cache's own index, no L3 row
+            for table in depends_on:
+                self._l1.upsert(_DEPS_TABLE, {"dep_table": table, "key": key.as_string()}, _DEPS_KEY)
 
     def drop_for_table(self, table: str) -> int:
         """evict every entry that declared ``table`` as a dependency.
@@ -281,12 +369,47 @@ class ScanCache:
         :return: how many entries were evicted
         :rtype: int
         """
-        self._evictions[table] = self._evictions.get(table, 0) + 1
+        self._evictions = with_entry(self._evictions, table, self._evictions.get(table, 0) + 1)
         dropped = 0
-        if self._l1 is not None and self._l1.has_table("collection_scan_cache"):
-            rows = self._l1.execute_query("SELECT key, depends_on FROM collection_scan_cache")
-            keys = [row["key"] for row in rows if table in json.loads(row["depends_on"])]
+        if self._l1 is not None and self._dependents is not None and self._l1.has_table(_DEPS_TABLE):
+            # a table no stored scan depends on has nothing to read (WHY and numbers at _Dependents)
+            with self._dependents.lock:
+                if table not in self._dependents.clean:
+                    dropped = self._drop_dependents(table)
+                    self._dependents.clean.add(table)
+        return dropped
+
+    def _drop_dependents(self, table: str) -> int:
+        """delete every entry depending on ``table``, with every dependency row naming them.
+
+        :param table: the table that was written
+        :ptype table: str
+        :return: how many entries were deleted
+        :rtype: int
+        """
+        dropped = 0
+        if self._l1 is not None:
+            # the table's entries, by the dependency key (``dep_table`` leads it), never every entry
+            keys = [
+                row["key"]
+                for row in run_inline(
+                    keyed.keyset_rows(
+                        inline_l1(self._l1),
+                        _DEPS_TABLE,
+                        columns=["key"],
+                        by={"dep_table": table},
+                        order=[Sort("key", cast=None)],
+                        page=_DEPS_PAGE,
+                    )
+                )
+            ]
+            # each entry's dependency rows go with it, so no row is left naming an entry that is gone
+            entries = self._l1.select_batch("collection_scan_cache", keys, "key", columns=["key", "depends_on"])
+            links = {(table, key) for key in keys}
+            links |= {(dep, entry["key"]) for entry in entries for dep in json.loads(entry["depends_on"])}
             # one write for every entry: the SQLite L1 locks and commits once, not once an entry
-            self._l1.delete_many_by_id("collection_scan_cache", keys, "key")
-            dropped = len(keys)
+            self._l1.delete_many_by_id_across(
+                [("collection_scan_cache", keys, "key"), (_DEPS_TABLE, sorted(links), _DEPS_KEY)]
+            )
+            dropped = len(entries)
         return dropped

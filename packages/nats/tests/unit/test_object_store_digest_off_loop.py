@@ -7,6 +7,7 @@ request on the pod for 50-100 ms (cobalt prod reports pods, 2026-11-06, the star
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -136,14 +137,21 @@ async def _hashed(data: bytes) -> tuple[list[Tick], list[Tick], int]:
     return ticks, host.ticks, len(got[0])
 
 
+def _object_and_one_hash() -> tuple[bytes, float]:
+    """a 256 MB object, and how long one hash of it takes here, timed on the calling thread."""
+    data = b"\x5a" * (256 << 20)
+    started = time.perf_counter()
+    hashlib.sha256(data).digest()
+    return data, time.perf_counter() - started
+
+
 @pytest.mark.loop_timing
 class TestTheLoopRunsWhileALargeObjectIsHashed:
     async def test_a_ticker_is_never_held_while_a_256_mb_object_is_put_and_got(self) -> None:
-        data = b"\x5a" * (256 << 20)
-        # how long one hash of it takes here, so the bound below is in proportion to this machine
-        started = time.perf_counter()
-        hashlib.sha256(data).digest()
-        one_hash = time.perf_counter() - started
+        # the object made and one hash of it timed on a thread (so the bound below is in proportion to this machine):
+        # the test's own setup, 256 MB filled and hashed, held the loop 0.3 s in one turn on it (the loop-stall guard,
+        # a GitHub runner, 2026-11-30)
+        data, one_hash = await asyncio.to_thread(_object_and_one_hash)
         bound = max(0.05, one_hash / 3)
         # judged past the host's own idle loop at the same moments, and only over a window it was on time for
         ticks, host, got = await trusted(

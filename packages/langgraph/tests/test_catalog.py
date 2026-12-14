@@ -23,6 +23,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 from langgraph.errors import GraphBubbleUp
+from langgraph.prebuilt import ToolRuntime
 
 from threetears.langgraph.middleware_catalog import ObjectCatalogMiddleware
 from threetears.interfaces.media import OBJECT_HANDLE_METADATA_KEY, ObjectHandle
@@ -154,6 +155,11 @@ def _make_handler(tool_map: dict[str, Any], config: RunnableConfig) -> Any:
     return _handler
 
 
+def _no_stream(chunk: Any) -> None:
+    """the stream writer of a run that streams nothing."""
+    _ = chunk
+
+
 async def _run_seam(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
     """Drive :class:`ObjectCatalogMiddleware` over the last AI message's tool calls.
 
@@ -172,7 +178,14 @@ async def _run_seam(state: dict[str, Any], config: RunnableConfig) -> dict[str, 
             tool_call=call,
             tool=tool_map.get(call["name"]),
             state=state,
-            runtime=SimpleNamespace(config=config),
+            runtime=ToolRuntime(
+                state=state,
+                context=None,
+                config=config,
+                stream_writer=_no_stream,
+                tool_call_id=call["id"],
+                store=None,
+            ),
         )
         result = await middleware.awrap_tool_call(request, _make_handler(tool_map, config))
         messages.append(result)
@@ -188,7 +201,7 @@ async def test_catalog_fires_on_object_handle_artifact() -> None:
     ctx = _ctx()
     config = _config(tool, cataloger=cataloger, call_context=ctx)
     state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-    result = await _run_seam(state, config)  # type: ignore[arg-type]
+    result = await _run_seam(state, config)
     # the tool result still flows.
     assert result["messages"][0].content == "2 hosts, 5 open ports"
     # the cataloger received the reconstructed handle + the verified identity.
@@ -208,7 +221,7 @@ async def test_no_cataloger_is_noop() -> None:
     tool = _producing_tool("scan", {OBJECT_HANDLE_METADATA_KEY: _handle().to_metadata()})
     config = _config(tool, call_context=_ctx())
     state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-    result = await _run_seam(state, config)  # type: ignore[arg-type]
+    result = await _run_seam(state, config)
     assert result["messages"][0].content == "2 hosts, 5 open ports"
 
 
@@ -219,7 +232,7 @@ async def test_artifact_without_handle_is_not_cataloged() -> None:
     cataloger = _FakeCataloger()
     config = _config(tool, cataloger=cataloger, call_context=_ctx())
     state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-    await _run_seam(state, config)  # type: ignore[arg-type]
+    await _run_seam(state, config)
     assert cataloger.calls == []
 
 
@@ -230,7 +243,7 @@ async def test_missing_customer_skips_catalog() -> None:
     cataloger = _FakeCataloger()
     config = _config(tool, cataloger=cataloger, call_context=_ctx(customer_id=None))
     state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-    result = await _run_seam(state, config)  # type: ignore[arg-type]
+    result = await _run_seam(state, config)
     assert cataloger.calls == []
     # the tool result still flows.
     assert result["messages"][0].content == "2 hosts, 5 open ports"
@@ -243,7 +256,7 @@ async def test_malformed_handle_soft_fails() -> None:
     cataloger = _FakeCataloger()
     config = _config(tool, cataloger=cataloger, call_context=_ctx())
     state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-    result = await _run_seam(state, config)  # type: ignore[arg-type]
+    result = await _run_seam(state, config)
     assert cataloger.calls == []
     assert result["messages"][0].content == "2 hosts, 5 open ports"
 
@@ -255,6 +268,6 @@ async def test_catalog_failure_soft_fails() -> None:
     cataloger = _FakeCataloger(raises=RuntimeError("db down"))
     config = _config(tool, cataloger=cataloger, call_context=_ctx())
     state: dict[str, Any] = {"messages": [_ai_with_tool_call("scan")]}
-    result = await _run_seam(state, config)  # type: ignore[arg-type]
+    result = await _run_seam(state, config)
     assert len(cataloger.calls) == 1  # attempted
     assert result["messages"][0].content == "2 hosts, 5 open ports"  # but result survives

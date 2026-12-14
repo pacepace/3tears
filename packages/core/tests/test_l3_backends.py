@@ -30,6 +30,16 @@ from threetears.core.backends import (
     parse_rowcount,
 )
 from threetears.core.collections.schema_backed import STRING_TYPE, Column, TableSchema
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
+
+
+#: a registered table for the scan tests: a scan reads only a table whose key the store knows
+_WIDGETS = TableSchema(
+    name="widgets",
+    primary_key="id",
+    columns=[Column("id", STRING_TYPE), Column("kind", STRING_TYPE)],
+    l1_eviction=TEST_L1_TABLE,
+)
 
 
 class _RecordingPool:
@@ -191,13 +201,15 @@ async def test_magicmock_pool_is_not_treated_as_scope_aware() -> None:
 
 @pytest.mark.asyncio
 async def test_sql_durable_store_generates_expected_sql() -> None:
-    # fetch_one → SELECT … WHERE pk
-    pool = _RecordingPool(fetchrow_result={"id": "e1", "name": "Alice"})
+    # fetch_one → SELECT every column WHERE pk, one row asked for (keyed.read_row's statement, read by fetch)
+    pool = _RecordingPool(rows=[{"id": "e1", "name": "Alice"}])
     got = await SqlL3Backend(pool).fetch_one("widgets", {"id": "e1"})
     assert got == {"id": "e1", "name": "Alice"}
     sql, params = pool.calls[-1]
-    assert sql == 'SELECT * FROM "widgets" WHERE "id" = $1'
+    assert sql == 'SELECT t.* FROM "widgets" AS t WHERE t."id" = $1 LIMIT 1'
     assert params == ("e1",)
+    # no row under the key → None
+    assert await SqlL3Backend(_RecordingPool()).fetch_one("widgets", {"id": "e2"}) is None
 
     # upsert (on_conflict=update) → INSERT … ON CONFLICT … DO UPDATE SET mutable=EXCLUDED
     pool = _RecordingPool()
@@ -227,25 +239,40 @@ async def test_sql_durable_store_generates_expected_sql() -> None:
     assert sql == 'DELETE FROM "links" WHERE "a" = $1 AND "b" = $2'
     assert params == (1, 2)
 
-    # scan with filters → SELECT … WHERE; scan() with none → SELECT *
-    pool = _RecordingPool(rows=[{"id": "e1"}])
-    await SqlL3Backend(pool).scan("widgets", {"kind": "gadget"})
-    assert pool.calls[-1][0] == 'SELECT * FROM "widgets" WHERE "kind" = $1'
-    await SqlL3Backend(pool).scan("widgets")
-    assert pool.calls[-1][0] == 'SELECT * FROM "widgets"'
+    # scan reads a registered table in pages of its key, the filters in each page's WHERE; an unregistered table,
+    # whose key the store does not know, is refused unsent (it was one unbounded SELECT *)
+    pool = _RecordingPool(rows=[{"id": "e1", "kind": "gadget"}])
+    backend = SqlL3Backend(pool)
+    backend.register_schema("widgets", _WIDGETS)
+    assert await backend.scan("widgets", {"kind": "gadget"}) == [{"id": "e1", "kind": "gadget"}]
+    sql, params = pool.calls[-1]
+    assert sql.startswith('SELECT * FROM "widgets" WHERE "kind" = $1') and 'ORDER BY "id"' in sql and "LIMIT" in sql
+    assert params[0] == "gadget"
+    await backend.scan("widgets")
+    assert pool.calls[-1][0].startswith('SELECT * FROM "widgets"') and 'ORDER BY "id"' in pool.calls[-1][0]
+    pool = _RecordingPool()
+    with pytest.raises(ValueError, match="no registered schema"):
+        await SqlL3Backend(pool).scan("gizmos", {"kind": "gadget"})
+    with pytest.raises(ValueError, match="no registered schema"):
+        await SqlL3Backend(pool).scan("gizmos")
+    assert pool.calls == [], "an unregistered table's scan reached the pool"
 
 
 @pytest.mark.asyncio
 async def test_sql_l3_backend_rejects_injecting_identifiers() -> None:
     """a quote in a table or column name must not slip into generated SQL: the call refuses it unsent."""
     pool = _RecordingPool()
-    await SqlL3Backend(pool).scan("widgets", {"name": "x"})
-    assert pool.calls[-1][0] == 'SELECT * FROM "widgets" WHERE "name" = $1'
+    backend = SqlL3Backend(pool)
+    backend.register_schema("widgets", _WIDGETS)
+    await backend.scan("widgets", {"kind": "x"})
+    assert pool.calls[-1][0].startswith('SELECT * FROM "widgets" WHERE "kind" = $1')
 
     hostile = 'id"; DROP TABLE x; --'
     pool = _RecordingPool()
+    backend = SqlL3Backend(pool)
+    backend.register_schema("widgets", _WIDGETS)
     with pytest.raises(ValueError):
-        await SqlL3Backend(pool).scan("widgets", {hostile: 1})
+        await backend.scan("widgets", {hostile: 1})
     with pytest.raises(ValueError):
         await SqlL3Backend(pool).delete(hostile, {"id": 1})
     assert pool.calls == [], "a refused identifier reached the pool"
@@ -374,6 +401,7 @@ def _items_schema() -> object:
             Column("date_updated", DATETIMETZ_TYPE),
         ],
         cas_column="date_updated",
+        l1_eviction=TEST_L1_TABLE,
     )
 
 
@@ -600,11 +628,14 @@ class _CuttingSqlitePool:
 async def test_a_scan_of_a_registered_table_reads_every_row_in_pages_under_the_rail_s_cap() -> None:
     """a scan was one statement, which the L3 rail cuts at its cap: a registered table is read in pages of its key."""
     schema = TableSchema(
-        name="widgets", primary_key="id", columns=[Column("id", STRING_TYPE), Column("kind", STRING_TYPE)]
+        name="widgets",
+        primary_key="id",
+        columns=[Column("id", STRING_TYPE), Column("kind", STRING_TYPE)],
+        l1_eviction=TEST_L1_TABLE,
     )
     rows = [(f"w{i:02d}", "gadget" if i % 2 else "gizmo") for i in range(10)]
     backend = SqlL3Backend(_CuttingSqlitePool(rows))
-    backend.register_schema("widgets", schema)  # type: ignore[arg-type]
+    backend.register_schema("widgets", schema)
 
     every = await backend.scan("widgets")
     gadgets = await backend.scan("widgets", {"kind": "gadget"})

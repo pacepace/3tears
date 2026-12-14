@@ -13,14 +13,26 @@ widening or narrowing what rows a caller can see.
 
 from __future__ import annotations
 
-from uuid import uuid4
+import os
+import subprocess
+import sys
+from typing import Any, Final
+from uuid import UUID, uuid4
+
+import pytest
 
 from threetears.agent.acl import (
     MAX_GROUP_MEMBERSHIP_DEPTH,
     caller_visible_customer_clause,
-    caller_visible_customers_query,
+    VisibleCustomers,
     customer_scope_visibility_clause,
     three_scope_visibility_clause,
+    visible_customers,
+)
+from threetears.agent.acl.types import (
+    MAX_CONFIGURABLE_GROUP_NESTING_LEVELS,
+    MAX_GROUP_NESTING_LEVELS_ENV,
+    MIN_CONFIGURABLE_GROUP_NESTING_LEVELS,
 )
 
 
@@ -43,6 +55,16 @@ def test_returns_fragment_and_two_binds() -> None:
     assert "FROM role_assignments ra" in fragment
     assert "JOIN group_members gm ON gm.group_id = ra.group_id" in fragment
     assert "LEFT JOIN namespaces ns ON ns.namespace_id = ra.scope_namespace_id" in fragment
+
+
+def test_a_grant_counts_only_through_a_group_row() -> None:
+    """Flips if the clause left-joins the granting group: the evaluator skips a grant whose group row is absent
+    (``evaluator._walk_assignments``), and a left join reads that grant's group as a platform one, admitting it."""
+    fragment, _ = caller_visible_customer_clause(
+        user_id=uuid4(), customer_id_column="g.customer_id", scope_namespace_type="api_key"
+    )
+    assert "JOIN groups vis_group ON vis_group.group_id = ra.group_id" in fragment
+    assert "LEFT JOIN groups" not in fragment
 
 
 def test_default_param_offset_is_one() -> None:
@@ -270,76 +292,24 @@ def test_three_scope_columns_embedded_verbatim() -> None:
     assert "(ec.user_id IS NULL OR ec.user_id = $1)" in fragment
 
 
-# ---------------------------------------------------------------------------
-# caller_visible_customers_query: the concrete visible-customer set for the RLS GUC
-# ---------------------------------------------------------------------------
-
-
-def test_visible_customers_query_returns_sql_and_two_binds() -> None:
-    user_id = uuid4()
-    sql, params = caller_visible_customers_query(user_id=user_id, scope_namespace_type="api_key")
-    assert params == [user_id, "api_key"]
-    assert "gm.member_id = $1" in sql
-    assert "= 'api_key'" not in sql, "the type is bound, never embedded"
-
-
-def test_visible_customers_query_mirrors_the_three_scope_arms() -> None:
-    # the SET resolver must read the SAME three scope arms as the per-row EXISTS clause, or the
-    # RLS GUC would admit a different set of rows than the app-layer visibility rule -- a leak or
-    # an over-restriction. pins each arm so an edit to one generator without the other fails loud.
-    sql, _ = caller_visible_customers_query(user_id=uuid4(), scope_namespace_type="api_key")
-    assert "FROM role_assignments ra" in sql
-    assert "JOIN roles vis_role ON vis_role.role_id = ra.role_id" in sql
-    assert "JOIN group_members gm ON gm.group_id = ra.group_id" in sql
-    assert "LEFT JOIN namespaces ns ON ns.namespace_id = ra.scope_namespace_id" in sql
-    assert "gm.member_type = 'user'" in sql
-    # scope=all -> the is_all flag (becomes the GUC '*' wildcard)
-    assert "(ra.scope_type = 'all' AND EXISTS (" in sql
-    assert "bool_or(held.admits_all)" in sql
-    assert "AS is_all" in sql
-    # type_customer (of the listed type only) + namespace arms feed the concrete customer_ids array
-    type_arm_at = sql.index("WHEN ra.scope_type = 'type_customer'")
-    assert sql.index("AND ra.scope_namespace_type = $2", type_arm_at) < sql.index("THEN ra.scope_customer_id")
-    namespace_arm_at = sql.index("WHEN ra.scope_type = 'namespace'")
-    assert sql.index("vis_bucket.key IN (ns.namespace_type, '*')", namespace_arm_at) < sql.index("THEN ns.customer_id")
-    assert "AS customer_ids" in sql
-
-
-def test_visible_customers_query_is_fail_closed_on_no_grants() -> None:
-    # a caller with no grants must yield a non-NULL (empty) array, not NULL -- so the GUC admits
-    # only platform (customer_id IS NULL) rows, never silently widening.
-    sql, _ = caller_visible_customers_query(user_id=uuid4(), scope_namespace_type="api_key")
-    assert "COALESCE(bool_or(held.admits_all), false)" in sql
-    assert "ARRAY[]::uuid[]" in sql
-    assert "array_remove(" in sql
-
-
-def test_visible_customers_query_respects_param_offset() -> None:
-    sql, params = caller_visible_customers_query(user_id=uuid4(), scope_namespace_type="api_key", param_offset=3)
-    assert "gm.member_id = $3" in sql
-    assert "vis_bucket.key IN ($4, '*')" in sql
-    assert len(params) == 2
-
-
-def test_both_generators_admit_only_a_role_that_grants_where_its_scope_needs() -> None:
-    """the role predicates ride both generators: the listed type's, and the bound namespace's own.
+def test_the_clause_admits_only_a_role_that_grants_where_its_scope_needs() -> None:
+    """the role predicates ride the clause: the listed type's, and the bound namespace's own.
 
     a fleet-wide or per-type grant admits through a role granting on the listed type; a namespace
     grant through a role granting on the namespace it is bound to. an assignment failing its arm's
-    predicate admits no row:
-    the semantics are proved against a real database in
-    ``integration/test_query_visibility_roles.py``; this pins that neither
-    generator drops the predicate.
+    predicate admits no row: the semantics are proved against a real database in
+    ``integration/test_query_visibility_roles.py`` (beside :func:`visible_customers`, which reads
+    the same roles); this pins that the generator does not drop the predicate.
     """
     fragment, _ = caller_visible_customer_clause(
         user_id=uuid4(), customer_id_column="t.customer_id", scope_namespace_type="thing", param_offset=4
     )
-    sql, _ = caller_visible_customers_query(user_id=uuid4(), scope_namespace_type="thing", param_offset=4)
-    for text in (fragment, sql):
-        assert "JOIN roles vis_role ON vis_role.role_id = ra.role_id" in text
-        assert "vis_bucket.key IN ($5, '*')" in text
-        assert "vis_bucket.key IN (ns.namespace_type, '*')" in text
-        assert "vis_bucket.value <> '[]'::jsonb" in text
+    assert "JOIN roles vis_role ON vis_role.role_id = ra.role_id" in fragment
+    assert "vis_bucket.key IN ($5, '*')" in fragment
+    assert "vis_bucket.key IN (ns.namespace_type, '*')" in fragment
+    # which actions each arm counts (only an action of the type's own) is pinned by behaviour on a real database, where
+    # the clause and visible_customers admit the same customers for every scope and role
+    # (integration/test_query_visibility_roles.py::test_the_customer_set_a_listing_pages_within_is_the_set_the_clause_admits).
 
 
 def test_caller_clause_reaches_through_one_nesting_level() -> None:
@@ -361,14 +331,6 @@ def test_caller_clause_reaches_through_one_nesting_level() -> None:
     assert fragment.count("$1") >= 2
 
 
-def test_customers_query_reaches_through_one_nesting_level() -> None:
-    """the aggregate customers query carries the identical group-hop arm."""
-    sql, _ = caller_visible_customers_query(user_id=uuid4(), scope_namespace_type="thing")
-    assert "gm.member_type = 'group'" in sql
-    assert "gm2.group_id = gm.member_id" in sql
-    assert "gm2.member_type = 'user'" in sql
-
-
 def test_the_clause_nests_one_hop_per_edge_up_to_the_cap() -> None:
     """``MAX_GROUP_MEMBERSHIP_DEPTH - 1`` nested hops, each keyed on the next alias, and none past it."""
     fragment, _ = caller_visible_customer_clause(
@@ -379,3 +341,191 @@ def test_the_clause_nests_one_hop_per_edge_up_to_the_cap() -> None:
     for level in range(2, MAX_GROUP_MEMBERSHIP_DEPTH + 1):
         assert f"gm{level}.group_id = gm{level - 1 if level > 2 else ''}.member_id" in fragment
     assert f"gm{MAX_GROUP_MEMBERSHIP_DEPTH + 1}" not in fragment
+
+
+# ---------------------------------------------------------------------------
+# visible_customers: the concrete visible-customer set, read by key
+# ---------------------------------------------------------------------------
+
+
+class _Tables:
+    """a connection double holding group_members, role_assignments and namespaces rows, answering the keyed reads
+    :func:`visible_customers` sends (``read_by``: pins as ``= $n`` or ``= ANY($n)``, in the order the statement names
+    them)."""
+
+    def __init__(
+        self,
+        members: list[tuple[str, UUID, UUID]],
+        grants: list[dict[str, Any]],
+        namespaces: dict[UUID, UUID | None] | None = None,
+    ) -> None:
+        self.members = members  # (member_type, member_id, group_id)
+        self.grants = grants
+        self.namespaces = namespaces or {}
+        self.reads: list[str] = []
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        """answer the one capped walk :func:`visible_customers` sends: every membership edge within the depth (each a
+        platform row: no customer), each beside its group's grants and a namespace grant's namespace's customer (an
+        edge whose group holds none kept, as LEFT joins keep it); every group and role a platform one."""
+        self.reads.append(sql)
+        assert sql.startswith("WITH RECURSIVE reached") and '"group_members"' in sql, sql
+        # the discriminators are the code's own constants, written as literals (Const) so the generic plan caches
+        assert "t.\"member_type\" = 'user'" in sql and "t.\"member_type\" = 'group'" in sql, sql
+        start_kind, link_kind = "user", "group"
+        user, depth, *_scopes = params
+        level = {(m, g) for t, m, g in self.members if t == start_kind and m == user}
+        edges = set(level)
+        for _ in range(depth - 1):
+            level = {(m, g) for t, m, g in self.members if t == link_kind and m in {above for _, above in level}}
+            edges |= level
+        rows: list[dict[str, Any]] = []
+        for member, group in edges:
+            grants = [grant for grant in self.grants if grant["group_id"] == group] or [{}]
+            for grant in grants:
+                namespace = grant.get("scope_namespace_id")
+                rows.append(
+                    {
+                        "member_id": member,
+                        "customer_id": None,
+                        "group_customer_id": None,
+                        "group_row_id": group,
+                        "role_customer_id": None,
+                        "group_id": group,
+                        **{
+                            key: grant.get(key)
+                            for key in ("scope_type", "scope_customer_id", "scope_namespace_type", "scope_namespace_id")
+                        },
+                        "namespace_customer_id": self.namespaces.get(namespace) if namespace is not None else None,
+                        # the bound namespace's own type, and the role each grant binds (a reader on every type unless
+                        # the grant names its own): the set counts a grant only through a role acting where it needs
+                        "namespace_type": "customer" if namespace in self.namespaces else None,
+                        "role_permissions": grant.get("role_permissions", _READER) if grant else None,
+                    }
+                )
+        return rows
+
+
+#: the role a double's grant binds unless it names its own: a reader on every type
+_READER: Final = {"*": ["read"]}
+
+
+def _grant(group: UUID, scope_type: str, **values: Any) -> dict[str, Any]:
+    return {"group_id": group, "scope_type": scope_type, **values}
+
+
+async def test_visible_customers_reads_the_three_scope_arms() -> None:
+    """Flips if the set stops reading any of the three scope arms the per-row clause admits by (the RLS GUC and the
+    clause must agree): ``all`` sets is_all, ``type_customer`` adds its customer, ``namespace`` its namespace's
+    customer; a ``subtree`` grant adds none."""
+    user, group, namespace = uuid4(), uuid4(), uuid4()
+    first, second = UUID(int=1), UUID(int=2)
+    tables = _Tables(
+        [("user", user, group)],
+        [
+            _grant(group, "type_customer", scope_customer_id=first, scope_namespace_type="tool"),
+            _grant(group, "namespace", scope_namespace_id=namespace, scope_namespace_type="tool"),
+            _grant(group, "subtree", scope_namespace_type="tool"),
+        ],
+        {namespace: second},
+    )
+    assert await visible_customers(tables, user_id=user, namespace_type=None) == VisibleCustomers(
+        is_all=False, customer_ids=(first, second)
+    )
+    tables.grants.append(_grant(group, "all"))
+    assert (await visible_customers(tables, user_id=user, namespace_type=None)).is_all
+
+
+async def test_visible_customers_is_fail_closed_on_no_grants() -> None:
+    """Flips if a caller with no group, or groups with no grant, gets anything but no customer and not every one:
+    the set admits only platform rows then, never silently widening."""
+    user, group = uuid4(), uuid4()
+    nobody = VisibleCustomers(is_all=False, customer_ids=())
+    assert await visible_customers(_Tables([], []), user_id=user, namespace_type="tool") == nobody
+    assert await visible_customers(_Tables([("user", user, group)], []), user_id=user, namespace_type="tool") == nobody
+
+
+async def test_the_typed_set_differs_only_in_its_type_customer_arm() -> None:
+    """Flips if naming a namespace type changes anything but which ``type_customer`` grants add their customer: a
+    grant on another type adds none, a namespace grant and ``all`` are untouched."""
+    user, group, namespace = uuid4(), uuid4(), uuid4()
+    on_type, on_other, by_namespace = UUID(int=1), UUID(int=2), UUID(int=3)
+    tables = _Tables(
+        [("user", user, group)],
+        [
+            _grant(group, "type_customer", scope_customer_id=on_type, scope_namespace_type="tool"),
+            _grant(group, "type_customer", scope_customer_id=on_other, scope_namespace_type="knowledge"),
+            _grant(group, "namespace", scope_namespace_id=namespace, scope_namespace_type="knowledge"),
+        ],
+        {namespace: by_namespace},
+    )
+    untyped = await visible_customers(tables, user_id=user, namespace_type=None)
+    typed = await visible_customers(tables, user_id=user, namespace_type="tool")
+    assert untyped.customer_ids == (on_type, on_other, by_namespace)
+    assert typed.customer_ids == (on_type, by_namespace)
+
+
+async def test_visible_customers_reaches_through_nesting_to_the_configured_depth_and_no_further() -> None:
+    """Flips if the set misses a grant a chain of up to MAX_GROUP_MEMBERSHIP_DEPTH groups reaches (the caller's
+    group nested group in group), or takes one a chain longer than that reaches; a cycle ends the walk."""
+    user = uuid4()
+    chain = [uuid4() for _ in range(MAX_GROUP_MEMBERSHIP_DEPTH + 1)]
+    members = [("user", user, chain[0])]
+    members += [("group", below, above) for below, above in zip(chain, chain[1:])]
+    members.append(("group", chain[1], chain[0]))  # a cycle back down the chain
+    grants = [
+        _grant(group, "type_customer", scope_customer_id=UUID(int=level + 1), scope_namespace_type="tool")
+        for level, group in enumerate(chain)
+    ]
+    visible = await visible_customers(_Tables(members, grants), user_id=user, namespace_type="tool")
+    assert visible.customer_ids == tuple(UUID(int=level + 1) for level in range(MAX_GROUP_MEMBERSHIP_DEPTH))
+
+
+async def test_visible_customers_is_one_statement() -> None:
+    """Flips if the set costs more than one round trip, for a caller in groups or in none: the capped walk and its
+    lookups are one statement."""
+    user, group = uuid4(), uuid4()
+    tables = _Tables([("user", user, group)], [_grant(group, "all")])
+    await visible_customers(tables, user_id=user, namespace_type="tool")
+    alone = _Tables([], [])
+    await visible_customers(alone, user_id=user, namespace_type="tool")
+    assert (len(tables.reads), len(alone.reads)) == (1, 1)
+
+
+_DEPTH_AT_A_NESTING = """
+from threetears.agent.acl import visible_customers
+from threetears.agent.acl.types import MAX_GROUP_MEMBERSHIP_DEPTH
+print(MAX_GROUP_MEMBERSHIP_DEPTH)
+"""
+
+
+def _queries_configured_for(levels: int) -> subprocess.CompletedProcess[str]:
+    """a process whose deployment configures ``levels`` nesting levels (its front door: the environment, read once
+    at import), importing the visible-customer set."""
+    environ = {**os.environ, MAX_GROUP_NESTING_LEVELS_ENV: str(levels)}
+    return subprocess.run(
+        [sys.executable, "-c", _DEPTH_AT_A_NESTING], env=environ, capture_output=True, text=True, check=False
+    )
+
+
+#: every chain a deployment may configure, in groups (levels less the person)
+_CONFIGURABLE_DEPTHS = range(MIN_CONFIGURABLE_GROUP_NESTING_LEVELS - 1, MAX_CONFIGURABLE_GROUP_NESTING_LEVELS)
+
+
+@pytest.mark.parametrize("depth", _CONFIGURABLE_DEPTHS)
+def test_every_configurable_nesting_is_walked(depth: int) -> None:
+    """Flips if a deployment configured for a nesting it may configure walks any other depth."""
+    answered = _queries_configured_for(depth + 1)
+    assert answered.returncode == 0, answered.stderr
+    assert int(answered.stdout.strip()) == depth
+
+
+@pytest.mark.parametrize(
+    "levels", [MIN_CONFIGURABLE_GROUP_NESTING_LEVELS - 1, MAX_CONFIGURABLE_GROUP_NESTING_LEVELS + 1]
+)
+def test_a_nesting_past_the_written_statement_refuses(levels: int) -> None:
+    """Flips if a deployment configured for a nesting the statement is not written out for is cut silently to
+    another walk: the process refuses the setting before any statement is built."""
+    answered = _queries_configured_for(levels)
+    assert answered.returncode != 0
+    assert MAX_GROUP_NESTING_LEVELS_ENV in answered.stderr and "outside" in answered.stderr, answered.stderr

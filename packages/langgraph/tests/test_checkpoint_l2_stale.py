@@ -11,7 +11,9 @@ against a real NATS server and Postgres is ``integration/test_checkpoint_l2_over
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -19,6 +21,9 @@ import pytest
 
 from prometheus_client import REGISTRY
 
+from packages.langgraph.tests.checkpoint_support import make_checkpoint
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import Checkpoint
 from threetears.langgraph.checkpoint import (
     CheckpointPurgeIncompleteError,
     ThreeTierCheckpointSaver,
@@ -31,22 +36,15 @@ _UNSCOPED = CheckpointScope.unscoped(reason="tests pin the un-tenanted keyspace"
 _BUCKET = "checkpoints"
 
 
-def _checkpoint(checkpoint_id: str) -> dict[str, Any]:
+def _checkpoint(checkpoint_id: str) -> Checkpoint:
     """a minimal LangGraph checkpoint carrying ``checkpoint_id``.
 
     :param checkpoint_id: the checkpoint's id
     :ptype checkpoint_id: str
     :return: the checkpoint mapping
-    :rtype: dict[str, Any]
+    :rtype: Checkpoint
     """
-    return {
-        "id": checkpoint_id,
-        "ts": "2026-10-23T06:06:55Z",
-        "channel_values": {},
-        "channel_versions": {},
-        "versions_seen": {},
-        "pending_sends": [],
-    }
+    return make_checkpoint(checkpoint_id, ts="2026-10-23T06:06:55Z")
 
 
 def _make_executor() -> Any:
@@ -60,6 +58,27 @@ def _make_executor() -> Any:
     executor.fetchrow = AsyncMock(return_value=None)
     executor.execute = AsyncMock(return_value="INSERT 0 1")
     return executor
+
+
+def _answer_latest(executor: Any, answer: Any) -> None:
+    """the thread's newest checkpoint -- read as a page of one through ``fetch`` -- answers ``answer`` (a row, None, or
+    an async callable taking the statement and its parameters); the checkpoint's writes, read after it, answer none.
+
+    :param executor: the mock executor
+    :ptype executor: Any
+    :param answer: the row, None, or an async callable answering it
+    :ptype answer: Any
+    :return: nothing
+    :rtype: None
+    """
+
+    async def fetch(sql: str, *params: Any) -> list[Any]:
+        if "checkpoint_writes" in sql:
+            return []
+        row = await answer(sql, *params) if callable(answer) else answer
+        return [] if row is None else [row]
+
+    executor.fetch = AsyncMock(side_effect=fetch)
 
 
 def _fresh(exc: Exception) -> Exception:
@@ -77,7 +96,13 @@ def _fresh(exc: Exception) -> Exception:
 
 
 class _DictL2Cache(CheckpointL2Cache):
-    """an exact-key L2 over a dict whose put and delete can be made to fail, recording every call."""
+    """an exact-key L2 over a dict whose put and delete can be made to fail, recording every call.
+
+    Every call suspends once before it answers, as a NATS round trip does. A double that answers without suspending
+    runs a test's thousands of failed writes in one event-loop turn, which no real cache can: the loop-stall guard
+    failed the 4,096-key bypass tests on that turn (2-3 s of CPU, the contained WARNINGs' tracebacks and the L3 reads
+    of 4,096+ writes in a row), not on any one write.
+    """
 
     def __init__(self) -> None:
         """start empty, with nothing failing.
@@ -101,6 +126,7 @@ class _DictL2Cache(CheckpointL2Cache):
         :return: stored bytes or None
         :rtype: bytes | None
         """
+        await asyncio.sleep(0)
         self.gets.append(key)
         return self.store.get(key)
 
@@ -117,6 +143,7 @@ class _DictL2Cache(CheckpointL2Cache):
         :rtype: None
         :raises Exception: the configured put failure
         """
+        await asyncio.sleep(0)
         self.puts.append(key)
         if self.fail_put is not None:
             raise _fresh(self.fail_put)
@@ -133,6 +160,7 @@ class _DictL2Cache(CheckpointL2Cache):
         :rtype: None
         :raises Exception: the configured delete failure
         """
+        await asyncio.sleep(0)
         if self.fail_delete is not None:
             raise _fresh(self.fail_delete)
         self.store.pop(key, None)
@@ -295,7 +323,7 @@ class TestAnOversizedBlobIsNotCached:
         assert l2.puts == []
         warnings = [r for r in caplog.records if "over the cache's value limit" in r.getMessage()]
         assert len(warnings) == 1
-        assert (warnings[0].size_bytes, warnings[0].max_value_bytes) == (11, 10)
+        assert (vars(warnings[0])["size_bytes"], vars(warnings[0])["max_value_bytes"]) == (11, 10)
 
     async def test_a_blob_at_the_limit_is_cached(self) -> None:
         l2 = _LimitedL2Cache(limit=10)
@@ -317,7 +345,7 @@ class TestAnOversizedBlobIsNotCached:
         """through aput: the newer checkpoint is in L3, so L2 must not still answer with the older one."""
         l2 = _LimitedL2Cache(limit=None)
         saver = ThreeTierCheckpointSaver(executor=_make_executor(), l2_cache=l2, scope=_UNSCOPED)
-        config = {"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}}
+        config: RunnableConfig = {"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}}
         await saver.aput(config, _checkpoint("cp-1"), {}, {})
         assert "t-1" in l2.store
 
@@ -364,7 +392,7 @@ class TestAFailedPutDeletesTheEntry:
         await saver.aget_tuple({"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}})
 
         assert l2.gets == [], "the thread read the older checkpoint still cached in L2"
-        executor.fetchrow.assert_awaited_once()
+        executor.fetch.assert_awaited_once()
         # only that thread: another still reads its cache
         await saver.aget_tuple({"configurable": {"thread_id": "t-2", "checkpoint_ns": ""}})
         assert l2.gets == ["t-2"]
@@ -391,7 +419,15 @@ class TestAPinnedReadDoesNotWarmTheCache:
         l1 = AsyncMock()
         executor = _make_executor()
         saver = ThreeTierCheckpointSaver(executor=executor, l1_cache=l1, l2_cache=l2, scope=_UNSCOPED)
-        executor.fetchrow.return_value = _row(saver, "cp-1")
+        pinned = _row(saver, "cp-1")
+
+        async def _fetch(sql: str, *args: object) -> list[dict[str, Any]]:
+            # the pinned read is a keyed point read of the checkpoint (threetears.core.keyed.read_row), through fetch
+            return (
+                [pinned] if sql.startswith('SELECT t."checkpoint_id", ') and ' FROM "checkpoints" AS t ' in sql else []
+            )
+
+        executor.fetch.side_effect = _fetch
 
         tup = await saver.aget_tuple(
             {"configurable": {"thread_id": "t-1", "checkpoint_ns": "", "checkpoint_id": "cp-1"}}
@@ -409,7 +445,7 @@ class TestAPinnedReadDoesNotWarmTheCache:
         l1.get.return_value = None
         executor = _make_executor()
         saver = ThreeTierCheckpointSaver(executor=executor, l1_cache=l1, l2_cache=l2, scope=_UNSCOPED)
-        executor.fetchrow.return_value = _row(saver, "cp-2")
+        _answer_latest(executor, _row(saver, "cp-2"))
 
         tup = await saver.aget_tuple({"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}})
 
@@ -429,14 +465,14 @@ class TestARefillCannotReplaceANewerCheckpoint:
         executor = _make_executor()
         writer = ThreeTierCheckpointSaver(executor=_make_executor(), l2_cache=l2, scope=_UNSCOPED)
         reader = ThreeTierCheckpointSaver(executor=executor, l1_cache=reader_l1, l2_cache=l2, scope=_UNSCOPED)
-        config = {"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}}
+        config: RunnableConfig = {"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}}
         older_row = _row(reader, "cp-1")
 
         async def _query_then_a_newer_write_lands(*_args: object) -> dict[str, Any]:
             await writer.aput(config, _checkpoint("cp-2"), {}, {})
             return older_row
 
-        executor.fetchrow.side_effect = _query_then_a_newer_write_lands
+        _answer_latest(executor, _query_then_a_newer_write_lands)
 
         tup = await reader.aget_tuple(config)
 
@@ -461,7 +497,7 @@ class TestARefillCannotReplaceANewerCheckpoint:
             await l2.delete(_BUCKET, "t-1")
             return older_row
 
-        executor.fetchrow.side_effect = _query_then_the_key_is_deleted
+        _answer_latest(executor, _query_then_the_key_is_deleted)
 
         await reader.aget_tuple({"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}})
 
@@ -474,7 +510,7 @@ class TestARefillCannotReplaceANewerCheckpoint:
         l1.get.return_value = None
         executor = _make_executor()
         saver = ThreeTierCheckpointSaver(executor=executor, l1_cache=l1, l2_cache=l2, scope=_UNSCOPED)
-        executor.fetchrow.return_value = _row(saver, "cp-1")
+        _answer_latest(executor, _row(saver, "cp-1"))
 
         await saver.aget_tuple({"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}})
 
@@ -485,7 +521,7 @@ class TestARefillCannotReplaceANewerCheckpoint:
         l2 = _RevisionLimitedL2Cache(limit=1)
         executor = _make_executor()
         saver = ThreeTierCheckpointSaver(executor=executor, l2_cache=l2, scope=_UNSCOPED)
-        executor.fetchrow.return_value = _row(saver, "cp-1")
+        _answer_latest(executor, _row(saver, "cp-1"))
 
         await saver.aget_tuple({"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}})
 
@@ -533,7 +569,7 @@ def _contained(site: str, exc_type: str) -> float:
 class TestAFencedCacheThatFails:
     """a fenced cache's failed revision read or failed refill degrades; neither fails the read."""
 
-    _CONFIG: dict[str, Any] = {"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}}
+    _CONFIG: RunnableConfig = {"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}}
 
     async def test_a_failed_revision_read_is_answered_from_l3_and_counted(self) -> None:
         l2 = _RevisionDictL2Cache()
@@ -541,7 +577,7 @@ class TestAFencedCacheThatFails:
         l2.fail_get_latest = RuntimeError("nats: timeout")
         executor = _make_executor()
         saver = ThreeTierCheckpointSaver(executor=executor, l2_cache=l2, scope=_UNSCOPED)
-        executor.fetchrow.return_value = _row(saver, "cp-1")
+        _answer_latest(executor, _row(saver, "cp-1"))
         before = _contained("_l2_read_with_revision", "CheckpointCacheError")
 
         tup = await saver.aget_tuple(self._CONFIG)
@@ -558,7 +594,7 @@ class TestAFencedCacheThatFails:
         l1.get.return_value = None
         executor = _make_executor()
         saver = ThreeTierCheckpointSaver(executor=executor, l1_cache=l1, l2_cache=l2, scope=_UNSCOPED)
-        executor.fetchrow.return_value = _row(saver, "cp-1")
+        _answer_latest(executor, _row(saver, "cp-1"))
         before = _contained("_refill_l2", "RuntimeError")
 
         tup = await saver.aget_tuple(self._CONFIG)
@@ -572,7 +608,7 @@ class TestAFencedCacheThatFails:
 class TestAWriteBypassLiftsWhenTheKeyIsWrittenAgain:
     """an outage's bypass ends with the next write that lands; a purge's bypass does not."""
 
-    _CONFIG: dict[str, Any] = {"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}}
+    _CONFIG: RunnableConfig = {"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}}
 
     async def test_an_outage_bypasses_the_key_and_the_next_landed_put_lifts_it(self) -> None:
         l2 = _DictL2Cache()
@@ -651,10 +687,84 @@ class TestAWriteBypassLiftsWhenTheKeyIsWrittenAgain:
                 await saver.l2_put(f"t-{n}", "", b"cp")
 
         full = [r for r in caplog.records if "write bypass is full" in r.getMessage()]
-        assert len(full) == 1 and full[0].l2_key == "t-0" and full[0].limit == limit
+        assert len(full) == 1 and vars(full[0])["l2_key"] == "t-0" and vars(full[0])["limit"] == limit
         await saver.aget_tuple({"configurable": {"thread_id": "t-0", "checkpoint_ns": ""}})
         await saver.aget_tuple({"configurable": {"thread_id": f"t-{limit}", "checkpoint_ns": ""}})
         assert l2.gets == ["t-0"], "the oldest key was dropped from the bypass; the newest is still on it"
+
+    async def test_a_key_bypassed_again_moves_to_the_newest_end_held_once(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        l2 = _DictL2Cache()
+        l2.fail_put = RuntimeError("nats: timeout")
+        l2.fail_delete = RuntimeError("nats: timeout")
+        limit = 4096
+        saver = ThreeTierCheckpointSaver(executor=_make_executor(), l2_cache=l2, scope=_UNSCOPED)
+
+        with caplog.at_level(logging.WARNING):
+            for n in range(limit):
+                await saver.l2_put(f"t-{n}", "", b"cp")
+            await saver.l2_put("t-0", "", b"cp")  # again: newest now, and still one entry
+            await saver.l2_put(f"t-{limit}", "", b"cp")
+
+        full = [r for r in caplog.records if "write bypass is full" in r.getMessage()]
+        assert [vars(r)["l2_key"] for r in full] == ["t-1"], "t-0 moved to the newest end, so t-1 is the oldest"
+        await saver.aget_tuple({"configurable": {"thread_id": "t-0", "checkpoint_ns": ""}})
+        await saver.aget_tuple({"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}})
+        assert l2.gets == ["t-1"]
+
+    async def test_the_bypass_keeps_every_key_oldest_first_through_lifts_and_drops(self) -> None:
+        """across chunk merges, lifts and drops the bypass holds exactly what an oldest-first set would."""
+        l2 = _DictL2Cache()
+        l2.fail_put = RuntimeError("nats: timeout")
+        l2.fail_delete = RuntimeError("nats: timeout")
+        saver = ThreeTierCheckpointSaver(executor=_make_executor(), l2_cache=l2, scope=_UNSCOPED)
+        expected: list[str] = []  # the model: test-local, oldest first
+
+        for n in range(5000):
+            thread = f"t-{(n * 7919) % 4500}"
+            if n % 5 == 4:
+                l2.fail_put = None  # this write lands, lifting its key
+                await saver.l2_put(thread, "", b"cp")
+                l2.fail_put = RuntimeError("nats: timeout")
+                key = saver.l2_key(thread, "")
+                expected = [k for k in expected if k != key]
+                continue
+            await saver.l2_put(thread, "", b"cp")
+            key = saver.l2_key(thread, "")
+            expected = [*(k for k in expected if k != key), key][-4096:]
+            if n % 997 == 0:
+                assert saver.l2_write_bypass == tuple(expected)
+        assert saver.l2_write_bypass == tuple(expected)
+
+    async def test_failed_writes_and_checks_cost_the_same_with_a_full_bypass_as_with_an_empty_one(self) -> None:
+        """the speed budget: 4096 keys through repeated failed writes, each a write and a read check.
+
+        Timed against the same writes and reads cycling over 8 keys, on the same machine in the same run, so the
+        ratio is what the bypass's size costs. A bypass whose write or check walks every key (the one-key-per-chunk
+        tuple, 1.74 s for 12,288 failed writes) runs far past it; O(log keys) chunks stay within it.
+        """
+
+        async def run(keys: int) -> float:
+            l2 = _DictL2Cache()
+            l2.fail_put = RuntimeError("nats: timeout")
+            l2.fail_delete = RuntimeError("nats: timeout")
+            saver = ThreeTierCheckpointSaver(executor=_make_executor(), l2_cache=l2, scope=_UNSCOPED)
+            started = time.perf_counter()
+            for n in range(3 * 4096):
+                thread = f"t-{n % keys}"
+                await saver.l2_put(thread, "", b"cp")
+                await saver.aget_tuple({"configurable": {"thread_id": thread, "checkpoint_ns": ""}})
+            return time.perf_counter() - started
+
+        # the failure logs are not what is timed: each failed write logs two WARNINGs with tracebacks
+        logging.disable(logging.CRITICAL)
+        try:
+            small = min([await run(8) for _ in range(2)])
+            full = min([await run(4096) for _ in range(2)])
+        finally:
+            logging.disable(logging.NOTSET)
+        assert full < 2 * small, f"{full:.3f}s with 4096 keys bypassed against {small:.3f}s with 8"
 
     async def test_a_reused_failure_does_not_grow_its_traceback(self) -> None:
         l2 = _DictL2Cache()
@@ -676,7 +786,7 @@ class TestACacheThatCannotFence:
             ThreeTierCheckpointSaver(executor=_make_executor(), l2_cache=_DictL2Cache(), scope=_UNSCOPED)
 
         said = [r for r in caplog.records if "cannot fence a refill" in r.getMessage()]
-        assert len(said) == 1 and said[0].l2_cache == "_DictL2Cache"
+        assert len(said) == 1 and vars(said[0])["l2_cache"] == "_DictL2Cache"
 
     def test_a_cache_that_can_fence_is_not_mentioned(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.INFO):

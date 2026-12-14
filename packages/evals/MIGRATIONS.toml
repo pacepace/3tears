@@ -57,9 +57,10 @@
 # callers.
 
 [[release]]
-version = "unreleased"
+version = "0.95.0"
 since = "v0.94.0"
 summary = """
+An L2 failure a collection falls through on is counted by reason, and a full KV bucket raises its own type.
 The report kit (none of it is in a final release): a generation is written by the report
 planner, and a planned analysis's page is the page its stored plan draws. An arm and a template's strata may declare
 the names a page prints for them, a reporter case may judge a report plan, and a campaign's report input may be
@@ -831,14 +832,6 @@ names = ["lint_prose"]
 why = """
 Demoted by the 2026-11-15 owner ruling: it holds the sentences the package's own code writes to the report style
 rules, and no host or page calls it. The rules still hold every rendered sentence.
-"""
-
-[[release]]
-version = "0.95.0"
-since = "v0.94.0"
-summary = """
-An L2 failure a collection falls through on is counted by reason, and a full KV bucket raises its own type: no
-3tears-evals name has moved or been removed since 0.94.0, and no judge wording changed.
 """
 
 [[release]]

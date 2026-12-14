@@ -854,8 +854,9 @@ class TestToolCatalogAvailability:
         marked = catalog.mark_pod_endpoints_available("pod-A")
 
         assert marked == ["tool.shared@1.0"]
-        assert entry.get_endpoint("pod-A").status == "available"
-        assert entry.get_endpoint("pod-B").status == "unavailable"
+        pod_a, pod_b = entry.get_endpoint("pod-A"), entry.get_endpoint("pod-B")
+        assert pod_a is not None and pod_a.status == "available"
+        assert pod_b is not None and pod_b.status == "unavailable"
 
 
 # -- KV persistence tests --
@@ -903,7 +904,7 @@ class TestToolCatalogKVPersistence:
     @pytest.mark.asyncio
     async def test_load_from_an_empty_bucket_starts_empty_and_binds_it(self) -> None:
         """an empty bucket lists no keys; the catalog starts empty and writes to it from then on."""
-        bucket = FakeKvBucket(bucket_name="tool_catalog", storage="file", direct=True)
+        bucket = FakeKvBucket(bucket_name="tool_catalog", storage="memory", direct=True)
         catalog = ToolCatalog()
         await catalog.load_from_kv(bucket)
         assert catalog.search() == []
@@ -913,7 +914,7 @@ class TestToolCatalogKVPersistence:
     @pytest.mark.asyncio
     async def test_a_listing_that_fails_is_raised_not_taken_for_an_empty_bucket(self) -> None:
         """a failed read must not pass for "nothing was persisted": the declaration retries it."""
-        bucket = FakeKvBucket(bucket_name="tool_catalog", storage="file", direct=True)
+        bucket = FakeKvBucket(bucket_name="tool_catalog", storage="memory", direct=True)
         bucket.become_unreachable(KvError("nats: timeout"))
         catalog = ToolCatalog()
         with pytest.raises(KvError, match="nats: timeout"):

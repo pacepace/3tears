@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from threetears.agent.tools.collections import ContextItemCollection
 from threetears.core.testing.sqla_parity import assert_tables_equivalent
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 
 def _reference_context_items_table(metadata: sa.MetaData) -> sa.Table:
@@ -54,16 +55,11 @@ def _reference_context_items_table(metadata: sa.MetaData) -> sa.Table:
             ["conversations.conversation_id"],
             ondelete="CASCADE",
         ),
-        SAIndex("ix_context_items_conv", "conversation_id"),
+        SAIndex("ix_context_items_conv_created", "conversation_id", "date_created"),
         SAIndex(
             "ix_context_items_type",
             "conversation_id",
             "context_type",
-        ),
-        SAIndex(
-            "ix_context_items_lru",
-            "conversation_id",
-            "date_accessed",
         ),
         SAIndex(
             "ix_context_items_agent_var_key",
@@ -83,6 +79,7 @@ def _reference_context_items_table(metadata: sa.MetaData) -> sa.Table:
             postgresql_where=sa_text("context_type = 'tool_result'"),
             postgresql_nulls_not_distinct=True,
         ),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
 
 

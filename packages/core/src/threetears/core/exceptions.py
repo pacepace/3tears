@@ -7,7 +7,9 @@ from typing import Any
 from threetears.nats.errors import KvError
 
 __all__ = [
+    "ChangeLogKeyRefusedError",
     "ConcurrentModificationError",
+    "RestoreTooLargeError",
     "CorruptCacheEntry",
     "DataLayerUnavailableError",
     "DataVersionNotReadyError",
@@ -20,6 +22,7 @@ __all__ = [
     "L2WriteRefusedError",
     "L2ScopeError",
     "L2ScopeNotConfiguredError",
+    "SchemaTenantUnknownError",
 ]
 
 
@@ -32,12 +35,65 @@ class GenerationUnavailableError(Exception):
     """
 
 
+class ChangeLogKeyRefusedError(GenerationUnavailableError):
+    """Raised when a pod's tenants cannot read a table's change-log keys: a wiring error, not an outage.
+
+    The pod's reader names no key for the table (a pod of no schema asked for a schema table), or the broker
+    refused a key the reader asked for (the pod's grant does not name it: the pod's schema is not the one its
+    host grants). Retrying cannot fix either, so the reader remembers it and answers every later read of the
+    table at once, without waiting on the broker again, and a collection logs it at ERROR rather than as a
+    passing outage.
+
+    :ivar table: the table
+    :ivar keys: the change-log keys the reader asked for, empty when it could name none
+    :ivar tenants: the pod's tenants, as the reader was wired with them
+    """
+
+    def __init__(self, message: str, *, table: str, keys: tuple[str, ...], tenants: object) -> None:
+        """record what was refused.
+
+        :param message: what was refused and why
+        :ptype message: str
+        :param table: the table
+        :ptype table: str
+        :param keys: the change-log keys the reader asked for
+        :ptype keys: tuple[str, ...]
+        :param tenants: the pod's tenants (a :class:`~threetears.core.tenancy.PodTenants`)
+        :ptype tenants: object
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.table = table
+        self.keys = keys
+        self.tenants = tenants
+
+
+class RestoreTooLargeError(GenerationUnavailableError):
+    """Raised when a lost change log's restore from the change notes would not fit the log with headroom.
+
+    The restore is not attempted: no record of it is appended and the log is not labelled as continuing
+    the lost one, so every follower of the lost log stays behind (said and counted) rather than walking a
+    partial log as current.
+    """
+
+
 class L2LostError(GenerationUnavailableError):
     """Raised when a table's epoch log is absent from L2: the broker lost it, and nothing put it back.
 
     An L2-first commit is its change message, so a write meeting it does not commit; the refiller
     puts the log back from L3 at its old sequences. Never answered by starting a new log, which no
     follower could follow from its mark.
+    """
+
+
+class SchemaTenantUnknownError(GenerationUnavailableError):
+    """Raised when a write to an agent-schema table would be recorded without the schema it ran in.
+
+    A ``TENANT_BY_SCHEMA`` table's change records are keyed by the schema (``s-<schema>``), the only key that
+    table's pods read it under. A record with no schema would go on ``_all``, where none of them reads, so the
+    write's followers would never hear of it; the record is refused instead. A process that writes L3 itself names
+    its schema with ``CollectionRegistry.set_l3_schema``; a pod's writes go through the broker, which names it.
     """
 
 

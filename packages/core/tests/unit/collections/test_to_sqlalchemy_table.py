@@ -40,7 +40,9 @@ import sys
 
 import pytest
 import sqlalchemy as sa
+from packages.core.tests.dialect_support import pg_dialect
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
+from sqlalchemy.schema import CreateTable
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     BOOL_TYPE,
@@ -48,6 +50,7 @@ from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
     ENUM_TYPE,
     INT_TYPE,
+    JSONB_TYPE,
     NUMERIC_TYPE,
     STRING_TYPE,
     TSVECTOR_TYPE,
@@ -61,6 +64,7 @@ from threetears.core.collections.schema_backed import (
     UniqueConstraintDef,
 )
 from threetears.core.testing.sqla_parity import assert_tables_equivalent
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +84,7 @@ def test_to_sqla_idempotent() -> None:
             Column("a", UUID_TYPE),
             Column("b", STRING_TYPE, nullable=True),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     md = sa.MetaData()
     first = schema.to_sqlalchemy_table(md)
@@ -99,6 +104,7 @@ def test_to_sqla_composite_pk() -> None:
             Column("b", UUID_TYPE),
             Column("c", STRING_TYPE, nullable=True),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     pks = {c.name for c in t.primary_key.columns}
@@ -119,6 +125,7 @@ def test_to_sqla_single_pk() -> None:
             Column("a", UUID_TYPE),
             Column("b", STRING_TYPE, nullable=True),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     pks = {c.name for c in t.primary_key.columns}
@@ -144,6 +151,7 @@ def test_to_sqla_vector_dim_propagates() -> None:
                 nullable=True,
             ),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     emb_col = t.c.emb
@@ -169,6 +177,7 @@ def test_to_sqla_enum_creates_check_constraint() -> None:
                 enum_name="t_status_enum",
             ),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     status_col = t.c.status
@@ -193,6 +202,7 @@ def test_to_sqla_single_fk_inline() -> None:
                 foreign_key=("users", "user_id"),
             ),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     fks = list(t.c.user_id.foreign_keys)
@@ -220,6 +230,7 @@ def test_to_sqla_composite_fk_table_level() -> None:
                 on_delete="CASCADE",
             ),
         ),
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     composite_fks = [c for c in t.constraints if isinstance(c, sa.ForeignKeyConstraint) and len(c.column_keys) > 1]
@@ -248,6 +259,7 @@ def test_to_sqla_composite_fk_no_action_omits_ondelete() -> None:
             Column("b", UUID_TYPE),
         ],
         foreign_keys=(ForeignKey(("a", "b"), "parent", ("a", "b")),),
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     composite_fks = [c for c in t.constraints if isinstance(c, sa.ForeignKeyConstraint) and len(c.column_keys) > 1]
@@ -274,6 +286,7 @@ def test_to_sqla_partial_index_postgresql_where() -> None:
                 where="b IS NOT NULL",
             ),
         ),
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     by_name = {i.name: i for i in t.indexes}
@@ -300,11 +313,30 @@ def test_to_sqla_server_default_propagates() -> None:
                 server_default="image",
             ),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     sd = t.c.category.server_default
     assert sd is not None
     assert str(sd.arg) == "image"
+
+
+def test_to_sqla_server_default_is_the_expression_in_the_ddl() -> None:
+    """Flips if a declared ``server_default`` (a raw Postgres expression) reaches the DDL quoted as a string
+    literal: ``'[]'::jsonb`` becomes an invalid json literal, ``now()`` the text 'now()' cast once at CREATE."""
+    schema = TableSchema(
+        name="t",
+        primary_key="a",
+        columns=[
+            Column("a", UUID_TYPE),
+            Column("tags", JSONB_TYPE, server_default="'[]'::jsonb"),
+            Column("created", DATETIMETZ_TYPE, server_default="now()"),
+        ],
+        l1_eviction=TEST_L1_TABLE,
+    )
+    ddl = str(CreateTable(schema.to_sqlalchemy_table(sa.MetaData())).compile(dialect=pg_dialect()))
+    assert "tags JSONB DEFAULT '[]'::jsonb" in ddl
+    assert "created TIMESTAMP WITH TIME ZONE DEFAULT now()" in ddl
 
 
 def test_to_sqla_pgvector_unavailable_raises_at_call() -> None:
@@ -358,6 +390,7 @@ def test_to_sqla_numeric_precision_scale() -> None:
                 nullable=True,
             ),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     cost_col = t.c.cost
@@ -388,6 +421,7 @@ def test_to_sqla_tsvector_immutable() -> None:
                 immutable=True,
             ),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     assert isinstance(t.c.search_vector.type, TSVECTOR)
@@ -407,6 +441,7 @@ def test_to_sqla_bool_and_bytes_types() -> None:
             Column("flag", BOOL_TYPE),
             Column("blob", BYTES_TYPE, nullable=True),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     assert isinstance(t.c.flag.type, Boolean)
@@ -430,6 +465,7 @@ def test_to_sqla_int_and_bigint_types() -> None:
             Column("small", INT_TYPE),
             Column("size_bytes", BIGINT_TYPE),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     assert isinstance(t.c.small.type, Integer)
@@ -455,6 +491,7 @@ def test_to_sqla_unknown_column_type_raises_keyerror() -> None:
         name="t",
         primary_key="a",
         columns=[col],
+        l1_eviction=TEST_L1_TABLE,
     )
 
     with pytest.raises(KeyError, match="totally_unknown_tag"):
@@ -501,8 +538,10 @@ def test_parity_helper_catches_vector_dim_regression() -> None:
                     nullable=True,
                 ),
             ],
+            l1_eviction=TEST_L1_TABLE,
         )
-        return schema.to_sqlalchemy_table(sa.MetaData())
+        table: sa.Table = schema.to_sqlalchemy_table(sa.MetaData())
+        return table
 
     a = _build(1024)
     b = _build(768)
@@ -530,8 +569,10 @@ def test_parity_helper_catches_enum_value_regression() -> None:
                     enum_name="t_status_enum",
                 ),
             ],
+            l1_eviction=TEST_L1_TABLE,
         )
-        return schema.to_sqlalchemy_table(sa.MetaData())
+        table: sa.Table = schema.to_sqlalchemy_table(sa.MetaData())
+        return table
 
     a = _build(("alpha", "beta", "gamma"))
     b = _build(("alpha", "beta"))  # dropped "gamma"
@@ -560,8 +601,10 @@ def test_parity_helper_catches_numeric_scale_regression() -> None:
                     nullable=True,
                 ),
             ],
+            l1_eviction=TEST_L1_TABLE,
         )
-        return schema.to_sqlalchemy_table(sa.MetaData())
+        table: sa.Table = schema.to_sqlalchemy_table(sa.MetaData())
+        return table
 
     a = _build(8)
     b = _build(4)
@@ -598,6 +641,7 @@ def test_to_sqla_hnsw_index_using_ops() -> None:
                 pg_with={"m": "16", "ef_construction": "64"},
             ),
         ),
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     by_name = {i.name: i for i in t.indexes}
@@ -634,6 +678,7 @@ def test_to_sqla_gin_index_using() -> None:
                 using="gin",
             ),
         ),
+        l1_eviction=TEST_L1_TABLE,
     )
     t = schema.to_sqlalchemy_table(sa.MetaData())
     by_name = {i.name: i for i in t.indexes}
@@ -674,8 +719,10 @@ def test_parity_helper_catches_using_regression() -> None:
                     using=using,
                 ),
             ),
+            l1_eviction=TEST_L1_TABLE,
         )
-        return schema.to_sqlalchemy_table(sa.MetaData())
+        table: sa.Table = schema.to_sqlalchemy_table(sa.MetaData())
+        return table
 
     a = _build("hnsw")
     b = _build("btree")
@@ -694,21 +741,22 @@ def _keyed_by_optional(*, nulls_not_distinct: bool) -> sa.Table:
             Column("key", STRING_TYPE),
         ],
         indexes=(Index("ix_t_owner_key", "owner", "key", unique=True, nulls_not_distinct=nulls_not_distinct),),
+        l1_eviction=TEST_L1_TABLE,
     )
-    return schema.to_sqlalchemy_table(sa.MetaData())
+    table: sa.Table = schema.to_sqlalchemy_table(sa.MetaData())
+    return table
 
 
 def test_nulls_not_distinct_emits_the_dialect_kwarg() -> None:
     """``nulls_not_distinct=True`` reaches SQLAlchemy as ``postgresql_nulls_not_distinct``, and the DDL says so."""
-    from sqlalchemy.dialects import postgresql
     from sqlalchemy.schema import CreateIndex
 
     table = _keyed_by_optional(nulls_not_distinct=True)
     (idx,) = table.indexes
     assert idx.dialect_kwargs.get("postgresql_nulls_not_distinct") is True
-    assert "NULLS NOT DISTINCT" in str(CreateIndex(idx).compile(dialect=postgresql.dialect()))
+    assert "NULLS NOT DISTINCT" in str(CreateIndex(idx).compile(dialect=pg_dialect()))
     (plain,) = _keyed_by_optional(nulls_not_distinct=False).indexes
-    assert "NULLS NOT DISTINCT" not in str(CreateIndex(plain).compile(dialect=postgresql.dialect()))
+    assert "NULLS NOT DISTINCT" not in str(CreateIndex(plain).compile(dialect=pg_dialect()))
 
 
 def test_parity_helper_catches_nulls_not_distinct_regression() -> None:
@@ -751,6 +799,7 @@ def test_to_sqla_unique_constraint_emits_sa_unique_constraint() -> None:
             Column("memory_id", UUID_TYPE),
         ],
         unique_constraints=(UniqueConstraint("uq_t_memory_id", "memory_id"),),
+        l1_eviction=TEST_L1_TABLE,
     )
     table = schema.to_sqlalchemy_table(sa.MetaData())
     uniques = [c for c in table.constraints if isinstance(c, sa.UniqueConstraint)]
@@ -783,6 +832,7 @@ def test_parity_helper_catches_unique_constraint_vs_unique_index() -> None:
         primary_key="a",
         columns=[Column("a", UUID_TYPE), Column("b", UUID_TYPE)],
         unique_constraints=(UniqueConstraint("uq_t_b", "b"),),
+        l1_eviction=TEST_L1_TABLE,
     ).to_sqlalchemy_table(md1)
     # Schema B: unique INDEX (same name, same column)
     b = TableSchema(
@@ -790,6 +840,7 @@ def test_parity_helper_catches_unique_constraint_vs_unique_index() -> None:
         primary_key="a",
         columns=[Column("a", UUID_TYPE), Column("b", UUID_TYPE)],
         indexes=(Index("uq_t_b", "b", unique=True),),
+        l1_eviction=TEST_L1_TABLE,
     ).to_sqlalchemy_table(md2)
     with pytest.raises(AssertionError, match="(unique-constraint|index-signature)"):
         assert_tables_equivalent(a, b)
@@ -817,6 +868,7 @@ def test_unique_constraint_def_rejects_unknown_column() -> None:
             primary_key="a",
             columns=[Column("a", UUID_TYPE)],
             unique_constraints=(UniqueConstraint("uq_t_missing", "nonexistent_col"),),
+            l1_eviction=TEST_L1_TABLE,
         )
 
 
@@ -831,6 +883,7 @@ def test_unique_constraint_def_rejects_name_collision_with_index() -> None:
             columns=[Column("a", UUID_TYPE), Column("b", UUID_TYPE)],
             indexes=(Index("dup_name", "b"),),
             unique_constraints=(UniqueConstraint("dup_name", "b"),),
+            l1_eviction=TEST_L1_TABLE,
         )
 
 
@@ -851,6 +904,7 @@ def _desc_schema(desc: tuple[str, ...] | str = ("date_created",), *columns: str)
             Column("date_created", DATETIMETZ_TYPE),
         ],
         indexes=(Index("ix_t_history", *(columns or ("agent_id", "date_created")), desc=desc),),
+        l1_eviction=TEST_L1_TABLE,
     )
 
 
@@ -858,23 +912,21 @@ def test_to_sqla_desc_column_emits_descending_index() -> None:
     """a ``desc`` column is emitted as ``column.desc()``: the compiled
     ``CREATE INDEX`` equals the migration's ``(agent_id, date_created DESC)``.
     """
-    from sqlalchemy.dialects import postgresql
     from sqlalchemy.schema import CreateIndex
 
     t = _desc_schema().to_sqlalchemy_table(sa.MetaData())
     (idx,) = t.indexes
-    compiled = str(CreateIndex(idx).compile(dialect=postgresql.dialect()))
+    compiled = str(CreateIndex(idx).compile(dialect=pg_dialect()))
     assert compiled == "CREATE INDEX ix_t_history ON t (agent_id, date_created DESC)"
 
 
 def test_to_sqla_index_without_desc_stays_ascending() -> None:
     """an index that names no ``desc`` column compiles with no ``DESC``."""
-    from sqlalchemy.dialects import postgresql
     from sqlalchemy.schema import CreateIndex
 
     t = _desc_schema(()).to_sqlalchemy_table(sa.MetaData())
     (idx,) = t.indexes
-    compiled = str(CreateIndex(idx).compile(dialect=postgresql.dialect()))
+    compiled = str(CreateIndex(idx).compile(dialect=pg_dialect()))
     assert compiled == "CREATE INDEX ix_t_history ON t (agent_id, date_created)"
 
 
@@ -921,11 +973,16 @@ def test_table_def_for_refuses_index_options_it_cannot_carry(options: dict[str, 
             Column("date_created", DATETIMETZ_TYPE),
         ],
         indexes=(Index("ix_t_history", "agent_id", "date_created", **options),),
+        l1_eviction=TEST_L1_TABLE,
     )
     with pytest.raises(ValueError, match="cannot carry"):
         table_def_for(schema)
     plain = TableSchema(
-        name="t", primary_key="a", columns=list(schema.columns), indexes=(Index("ix_t_history", "agent_id"),)
+        name="t",
+        primary_key="a",
+        columns=list(schema.columns),
+        indexes=(Index("ix_t_history", "agent_id"),),
+        l1_eviction=TEST_L1_TABLE,
     )
     assert [index.name for index in table_def_for(plain).indexes] == ["ix_t_history"]
 
@@ -962,5 +1019,6 @@ def test_parity_helper_reads_a_textual_desc_reference_as_descending() -> None:
         sa.Column("agent_id", PgUUID(as_uuid=True), nullable=False),
         sa.Column("date_created", sa.DateTime(timezone=True), nullable=False),
         sa.Index("ix_t_history", "agent_id", sa.text("date_created DESC")),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     assert_tables_equivalent(reference, _desc_schema().to_sqlalchemy_table(sa.MetaData()))

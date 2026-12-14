@@ -12,8 +12,25 @@ from __future__ import annotations
 
 from typing import Any
 
+<<<<<<< HEAD
 from threetears.evals.analysis import CampaignReport, build_code_only_report, campaign_readings
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
+||||||| merged common ancestors
+from threetears.evals.analysis import (
+    CampaignReport,
+    build_campaign_report,
+    build_code_only_report,
+    campaign_readings,
+)
+=======
+from threetears.evals.kernel.identity import IDENTITY_VERSION
+from threetears.evals.analysis import (
+    CampaignReport,
+    build_campaign_report,
+    build_code_only_report,
+    campaign_readings,
+)
+>>>>>>> origin/develop
 from threetears.evals.analysis.report import Report
 from threetears.evals.kernel.declaration import CampaignArm
 from packages.evals.tests.campaign_page_support import campaign_fixture
@@ -345,7 +362,12 @@ async def hostile_campaign_page() -> CampaignReport:
     assert control is not None
     arms = [
         control.model_copy(update={"label": control_label}),
-        CampaignArm(label=candidate_label, role="candidate", variant_key=measured[0].candidate),
+        CampaignArm(
+            identity_version=IDENTITY_VERSION,
+            label=candidate_label,
+            role="candidate",
+            variant_key=measured[0].candidate,
+        ),
     ]
     bundles = {one.bundle.aspect: one.bundle for one in measured}
     read = campaign_readings(campaign, bundles, arms=arms)

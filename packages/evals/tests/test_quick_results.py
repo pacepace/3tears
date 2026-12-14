@@ -44,6 +44,7 @@ from threetears.evals.analysis.service import campaign_verdicts
 from threetears.evals.analysis.campaigns import get_campaign
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.clock_support import frozen_clock
+from packages.evals.tests.unchecked import unchecked
 
 
 @pytest.fixture(autouse=True)
@@ -184,7 +185,7 @@ async def hasty_n(case: Mapping[str, Any]) -> int:
 
 
 def even(case: Mapping[str, Any], answer: Any) -> bool:
-    return answer % 2 == 0
+    return bool(answer % 2 == 0)
 
 
 @pytest.mark.parametrize(
@@ -291,7 +292,7 @@ async def test_a_sync_runner_handed_a_worlds_tools_is_refused_once_before_anythi
     host = callable_host()
     refusal = "sync_agent is not an async function, and a candidate handed a world's tools must be one"
     with pytest.raises(ValueError, match=refusal):
-        await Eval(CASES, World(tools=[lookup])(sync_agent), [QUEUE]).run(host=host, scope=SCOPE)
+        await Eval(CASES, unchecked(World(tools=[lookup]))(sync_agent), [QUEUE]).run(host=host, scope=SCOPE)
     assert off_loop(host.storage.query_templates, SCOPE) == []
 
 

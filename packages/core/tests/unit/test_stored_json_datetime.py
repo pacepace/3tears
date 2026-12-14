@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Column, MetaData, String, Table
 from sqlalchemy.dialects.postgresql import JSONB
 
+from threetears.core.collections.l2_shape import without_shape_header
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.schema_sql import json_default
 from threetears.core.cache.duckdb import DuckDBBackend
@@ -47,6 +48,7 @@ from threetears.core.data.collection_factory import create_dynamic_collection
 from threetears.core.data.schema import ColumnDef, TableDef
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.kv import FakeNatsClient
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 _WHEN = datetime(2026, 10, 1, 12, 30, tzinfo=UTC)
 _CANONICAL = "2026-10-01T12:30:00.000000+00:00"
@@ -101,6 +103,9 @@ class TestTheOneForm:
             def dst(self, dt: datetime | None) -> timedelta | None:
                 return None
 
+            def tzname(self, dt: datetime | None) -> str | None:
+                return None
+
         with pytest.raises(ValueError, match="naive datetime"):
             json_datetime(datetime(2026, 10, 1, 12, 30, tzinfo=NoOffset()))
 
@@ -148,7 +153,13 @@ def _sqlite_with_a_json_column() -> SQLiteBackend:
     :rtype: SQLiteBackend
     """
     metadata = MetaData()
-    Table("rows", metadata, Column("id", String, primary_key=True), Column("data", JSONB))
+    Table(
+        "rows",
+        metadata,
+        Column("id", String, primary_key=True),
+        Column("data", JSONB),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
+    )
     backend = SQLiteBackend(db_name="stored_json_datetime")
     backend.initialize(metadata)
     return backend
@@ -290,6 +301,7 @@ class _TzRows(SchemaBackedCollection[_TzEntity]):
             SchemaColumn("date_created", DATETIMETZ_TYPE),
             SchemaColumn("date_updated", DATETIMETZ_TYPE),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
 
     @property
@@ -330,7 +342,7 @@ class TestADeclaredTimestampColumnIsNotARefusal:
         bucket = await nats.kv_bucket(name=collection.L2_BUCKET_SUFFIX)
         stored = await bucket.get(key=collection.l2_key(_ID))
         assert stored is not None
-        assert json.loads(stored)["date_seen"] == _CANONICAL
+        assert json.loads(without_shape_header(stored))["date_seen"] == _CANONICAL
 
     def test_a_dynamic_tables_wall_clock_column_stays_naive_through_l2(self) -> None:
         """a product table's ``timestamp`` column is naive by declaration: cached as its wall-clock text."""

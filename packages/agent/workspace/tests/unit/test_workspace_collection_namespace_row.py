@@ -12,6 +12,8 @@ write.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
@@ -25,6 +27,7 @@ from threetears.core.config import DefaultCoreConfig
 from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, Text
 
 from threetears.agent.workspace.collections import WorkspaceCollection
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 
 def _workspaces_metadata() -> MetaData:
@@ -47,12 +50,13 @@ def _workspaces_metadata() -> MetaData:
         Column("date_created", DateTime),
         Column("date_updated", DateTime),
         Column("date_deleted", DateTime),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
 
 @pytest.fixture()
-def workspaces_l1() -> SQLiteBackend:
+def workspaces_l1() -> Iterator[SQLiteBackend]:
     """build SQLite L1 backend with workspaces schema.
 
     :yield: initialized SQLite backend

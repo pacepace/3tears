@@ -241,7 +241,7 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
 fi
 if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}" != "off" ] && [ -z "$local_only" ]; then
     if [ "$SUITE" = "default" ]; then
-        echo "test.sh: via testament, pool only (integration tests run with test-integration.sh, loop_timing tests in CI; if the pool is down: docs/testing.md, \"When the pool is down\")" >&2
+        echo "test.sh: via testament, pool only (integration tests run with test-integration.sh; a package's loop_timing tests in their own suite after it; if the pool is down: docs/testing.md, \"When the pool is down\")" >&2
     else
         echo "test.sh: via testament, pool only, suite ${SUITE} (if the pool is down: docs/testing.md, \"When the pool is down\")" >&2
     fi
@@ -249,6 +249,19 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
     if [ -n "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; then
         testament run --suite "$SUITE" ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} ||
             pool_status=$?
+        if [ "$SUITE" = "default" ]; then
+            # a package's loop_timing tests run in their own suite (.testament.toml), alone on a quiet runner; a pool
+            # with none quiet ends it 75, not measured, which this script answers as no verdict (2), never a red
+            timing_status=0
+            testament run --suite loop_timing ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} ||
+                timing_status=$?
+            # 5: the package has no loop_timing test (pytest's "no tests collected")
+            [ "$timing_status" -eq 5 ] && timing_status=0
+            if [ "$timing_status" -ne 0 ]; then
+                echo "test.sh: default suite exit ${pool_status}, loop_timing suite exit ${timing_status}" >&2
+                [ "$pool_status" -eq 0 ] && pool_status=$timing_status
+            fi
+        fi
     else
         testament run --suite "$SUITE" ${AREA_ARGS+"${AREA_ARGS[@]}"} -- ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || pool_status=$?
     fi

@@ -212,7 +212,7 @@ class TestTheSpendLensesFoldTheFiguresAsTheResultsFoldThem:
         read, store = built("enriched")
         storage = _RecordsGroupedReads(EvalStorage(store))
 
-        program_budget(storage, read.scope_id, list_runs=_lister(read))  # type: ignore[arg-type]
+        program_budget(storage, read.scope_id, list_runs=_lister(read))
 
         assert storage.groupings == [
             (
@@ -305,7 +305,7 @@ def _scope_with(
                 )
             )
     if field is not None:
-        store.documents[(REFUSED_SCOPE, "run-1-0")][field] = value
+        store.upsert(store.documents[(REFUSED_SCOPE, "run-1-0")] | {field: value})
     return storage, store, runs
 
 

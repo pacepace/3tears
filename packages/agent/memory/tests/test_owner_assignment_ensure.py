@@ -18,6 +18,7 @@ with.
 
 from __future__ import annotations
 
+
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import NAMESPACE_DNS, UUID, uuid5, uuid7
@@ -29,6 +30,7 @@ from threetears.agent.acl import (
     Role,
     RoleAssignmentCollection,
 )
+from .authorizer_fakes import FakeRoleCollection
 from threetears.agent.memory.authorize import (
     MEMORY_OWNER_GROUP_PREFIX,
     MEMORY_OWNER_ROLE_NAME,
@@ -58,36 +60,6 @@ class _StubNamespace:
         """
         self.id = id
         self.customer_id = customer_id
-
-
-# not a Fake<Name>: the parity walker does not inspect this, and a marker
-# would claim a surface comparison that is not run.
-class _BuiltinRoleCollection:
-    """role collection stand-in serving one builtin role.
-
-    only :meth:`list_builtin` participates in the ensure path; the rest of
-    :class:`~threetears.agent.acl.collections.RoleCollection`'s surface is
-    inherited from :class:`~threetears.core.collections.base.BaseCollection`
-    and is not reached here.
-    """
-
-    def __init__(self, role: Role) -> None:
-        """store the single builtin role this stand-in reports.
-
-        :param role: builtin role the ensure path looks for by name
-        :ptype role: Role
-        :return: nothing
-        :rtype: None
-        """
-        self._role = role
-
-    async def list_builtin(self) -> tuple[Role, ...]:
-        """return the one builtin role.
-
-        :return: single-element tuple carrying the builtin role
-        :rtype: tuple[Role, ...]
-        """
-        return (self._role,)
 
 
 def _pool() -> AsyncMock:
@@ -145,7 +117,7 @@ def wiring() -> tuple[MemoryAuthorizerDependencies, dict[str, AsyncMock], UUID, 
         namespace_collection=MagicMock(),
         group_collection=_collection(GroupCollection, pools["groups"]),
         group_member_collection=_collection(GroupMemberCollection, pools["group_members"]),
-        role_collection=_BuiltinRoleCollection(
+        role_collection=FakeRoleCollection(
             Role(id=uuid7(), name=MEMORY_OWNER_ROLE_NAME, permissions={}, is_built_in=True),
         ),
         role_assignment_collection=_collection(RoleAssignmentCollection, pools["role_assignments"]),
@@ -249,7 +221,7 @@ async def test_ensure_skips_every_write_when_the_owner_role_is_unseeded(
     :rtype: None
     """
     deps, pools, user_id, customer_id, namespace_id = wiring
-    deps.role_collection = _BuiltinRoleCollection(
+    deps.role_collection = FakeRoleCollection(
         Role(id=uuid7(), name="SomeOtherRole", permissions={}, is_built_in=True),
     )
 

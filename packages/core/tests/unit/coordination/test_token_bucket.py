@@ -30,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from threetears.core.coordination import TokenBucket, TokenBucketConflict
+from threetears.core.coordination import TokenBucket, TokenBucketConflict, TokenBucketLike
 
 from threetears.core.testing.kv import FakeNatsClient
 
@@ -453,7 +453,7 @@ class TestOwnerScopedTokenBucketKeys:
     async def test_a_claim_and_a_refund_land_under_the_scope(self) -> None:
         client = FakeNatsClient()
         bucket = TokenBucket(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="ratelimits",
             refill_rate=1.0,
             capacity=2.0,
@@ -470,7 +470,7 @@ class TestOwnerScopedTokenBucketKeys:
     def test_a_scope_that_is_not_one_literal_token_is_refused(self, scope: str) -> None:
         with pytest.raises(ValueError, match="key_scope"):
             TokenBucket(
-                FakeNatsClient(),  # type: ignore[arg-type]
+                FakeNatsClient(),
                 bucket_name="ratelimits",
                 refill_rate=1.0,
                 capacity=2.0,
@@ -495,7 +495,7 @@ class TestStoredForm:
     @pytest.mark.asyncio
     async def test_a_naive_clock_is_refused_naming_the_field(self, client: FakeNatsClient) -> None:
         naive = TokenBucket(
-            client,  # type: ignore[arg-type]
+            client,
             bucket_name="b",
             refill_rate=1.0,
             capacity=5.0,
@@ -542,3 +542,10 @@ class TestStoredForm:
 
         with pytest.raises(ValueError, match="stored bucket state|Expecting|Invalid isoformat|codec"):
             await _bucket(client, clock, refill_rate=1.0, capacity=5.0).claim("k")
+
+
+class TestTokenBucketLike:
+    def test_the_bucket_is_what_a_caller_types_its_pacer_as(self, client: FakeNatsClient, clock: _DrivenClock) -> None:
+        """A parameter typed ``TokenBucketLike`` takes the real bucket, statically and at runtime."""
+        bucket: TokenBucketLike = _bucket(client, clock, refill_rate=1.0, capacity=1.0)
+        assert isinstance(bucket, TokenBucketLike)

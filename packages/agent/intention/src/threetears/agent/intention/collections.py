@@ -18,12 +18,12 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, ClassVar, Final, cast
 from uuid import UUID
 
 from sqlalchemy import MetaData, Table
 
-from threetears.core.collections.salience import apply_salience_decay
+from threetears.core.collections.salience import SalienceDecay
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
     ENUM_TYPE,
@@ -35,13 +35,15 @@ from threetears.core.collections.schema_backed import (
     Index as SchemaIndex,
     SchemaBackedCollection,
     TableSchema,
-    spans_partitions,
 )
 from threetears.core.data.embedding_width import DEFAULT_EMBEDDING_DIM, schema_with_embedding_dim
+from threetears.core.keyed import AnyOf, Fragment, Nearest, Selected, Sort, read_by, read_nearest, update_keyed
 from threetears.observe import get_logger
 
 from threetears.agent.intention.entities import IntentionEntity
 from threetears.agent.intention.types import INTENTION_STATUS_VALUES, IntentionStatus
+from threetears.core.tenancy import TENANT_BY_SCHEMA
+from threetears.core.eviction import Declared, Policy
 
 __all__ = [
     "IntentionsCollection",
@@ -61,11 +63,22 @@ _INTENTION_VECTOR_DIM = DEFAULT_EMBEDDING_DIM
 # Explicit column list for multi-row reads: the pgvector ``embedding``
 # column is cast ``::text`` so asyncpg returns it without a registered
 # vector codec (dedup/semantic paths, added in B2, decode it explicitly).
-_INTENTIONS_SELECT_COLUMNS = (
-    "intention_id, agent_id, customer_id, user_id, status, content, "
-    "embedding::text AS embedding, salience, last_decayed_at, "
-    "last_surfaced_at, source_memory_id, source_conversation_id, "
-    "date_created, date_updated"
+#: the columns each read of whole wants selects, the embedding as its text
+_INTENTION_COLUMNS: Final = (
+    "intention_id",
+    "agent_id",
+    "customer_id",
+    "user_id",
+    "status",
+    "content",
+    Selected("t.embedding::text", "embedding"),
+    "salience",
+    "last_decayed_at",
+    "last_surfaced_at",
+    "source_memory_id",
+    "source_conversation_id",
+    "date_created",
+    "date_updated",
 )
 
 
@@ -103,6 +116,12 @@ class IntentionsCollection(SchemaBackedCollection[IntentionEntity]):
     because the multi-row scan is not primary-key addressable; keeping it
     on the Collection preserves the single-entry-point contract.
     """
+
+    tenancy = TENANT_BY_SCHEMA
+
+    #: salience decay on read (:class:`~threetears.core.collections.salience.SalienceDecay`), off by default: with
+    #: it, the ranked reads order by effective salience and a reinforcement stamps the decay so far into the base
+    salience_decay: ClassVar[SalienceDecay | None] = None
 
     primary_key_column: str | tuple[str, ...] = ("agent_id", "intention_id")
     schema = TableSchema(
@@ -145,7 +164,7 @@ class IntentionsCollection(SchemaBackedCollection[IntentionEntity]):
             ),
             # reuses the memory decay substrate: NUMERIC(5,4) seeded 0.5.
             # ``immutable=True`` (mirrors memory): salience is written ONLY
-            # by the raw decay / bump passes (decay_salience / bump_salience),
+            # by the raw decay / bump passes (bump_salience; decay is read, SalienceDecay),
             # never by a full-entity save -- so a mark_surfaced / refresh save
             # can't carry a stale cached salience back and revert a scheduled
             # decay. Insert still applies the value / server default.
@@ -182,23 +201,30 @@ class IntentionsCollection(SchemaBackedCollection[IntentionEntity]):
                 "agent_id",
                 "user_id",
                 "salience",
-                where=f"status = '{IntentionStatus.OPEN.value}'",
+                where="status = 'open'",
                 desc="salience",
             ),
-            # the cooldown filter reads by last-surfaced recency.
-            SchemaIndex(
-                "idx_intentions_last_surfaced",
-                "agent_id",
-                "last_surfaced_at",
-            ),
-            # HNSW over the embedding for the log-time dedup lookup.
+            # a person's every want, whatever its status (v003): find_by_user, find_similar_for_dedup
+            SchemaIndex("ix_intentions_agent_user", "agent_id", "user_id"),
+            # HNSW over the embedding for the log-time dedup lookup (since v0.15.0). KEEP (coordinator, 2026-11-14, on
+            # that history reason): an owner with many open wants is read through it, a small one is sorted exactly
+            # off idx_intentions_open_ranked; a platform pool's iterative scan keeps the small owner's k rows.
             SchemaIndex(
                 "ix_intentions_embedding_hnsw",
                 "embedding",
                 using="hnsw",
                 ops={"embedding": "vector_cosine_ops"},
+                purpose=(
+                    "packages/agent/intention/src/threetears/agent/intention/collections.py"
+                    "::IntentionsCollection.find_similar_for_dedup"
+                ),
+                plan_test=(
+                    "packages/agent/intention/tests/integration/test_index_plans.py"
+                    "::test_ix_intentions_embedding_hnsw_serves_a_heavy_owners_dedup_read"
+                ),
             ),
         ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     def __init__(self, *args: Any, embedding_dim: int = DEFAULT_EMBEDDING_DIM, **kwargs: Any) -> None:
@@ -268,12 +294,15 @@ class IntentionsCollection(SchemaBackedCollection[IntentionEntity]):
         # cache-bypass: the multi-row scan by (agent_id, user_id) is not
         # primary-key addressable, so the L1 row cache would not serve it;
         # keeping it on the Collection preserves the single entry point.
-        rows = await self.l3_pool.fetch(
-            f"SELECT {_INTENTIONS_SELECT_COLUMNS} FROM intentions "
-            "WHERE agent_id = $1 AND user_id = $2 "
-            "ORDER BY salience DESC, date_created DESC",
-            agent_id,
-            user_id,
+        # the person's rows by ix_intentions_agent_user (agent_id, user_id); no index holds the rank (see
+        # find_open_for_deliberation), so the sort is of that one person's wants
+        rows = await read_by(
+            self.l3_pool,
+            "intentions",
+            by={"agent_id": agent_id, "user_id": user_id},
+            columns=_INTENTION_COLUMNS,
+            order=self._ranked_order(),
+            records=True,
         )
         entities: list[IntentionEntity] = []
         for row in rows:
@@ -318,15 +347,24 @@ class IntentionsCollection(SchemaBackedCollection[IntentionEntity]):
             return []
         # cache-bypass: the ranked multi-row scan is not primary-key
         # addressable, so it stays on the Collection (single entry point).
-        rows = await self.l3_pool.fetch(
-            f"SELECT {_INTENTIONS_SELECT_COLUMNS} FROM intentions "
-            "WHERE agent_id = $1 AND user_id = $2 "
-            f"AND status = '{IntentionStatus.OPEN.value}' "
-            "AND (last_surfaced_at IS NULL OR last_surfaced_at < $3) "
-            "ORDER BY salience DESC, date_created DESC",
-            agent_id,
-            user_id,
-            cooldown_cutoff,
+        # WHY no index holds the order (coordinator ruling 2026-11-14): with
+        # decay on, the rank is ln(salience) + ln2/half_life * epoch(stamp);
+        # EXTRACT(EPOCH FROM timestamptz) is STABLE, not IMMUTABLE, and
+        # half_life is per-class config, so neither a stored generated column
+        # nor an expression index can hold it (only an app-maintained column
+        # written on every salience write could). There is no LIMIT: the read
+        # is one user's open wants, which idx_intentions_open_ranked's
+        # (agent_id, user_id) prefix under status = 'open' bounds, so the sort
+        # is of that small set alone.
+        rows = await read_by(
+            self.l3_pool,
+            "intentions",
+            # the partial index's predicate (status = 'open'), pinned, so the read states it
+            by={"agent_id": agent_id, "user_id": user_id, "status": IntentionStatus.OPEN.value},
+            columns=_INTENTION_COLUMNS,
+            where=[Fragment("(t.last_surfaced_at IS NULL OR t.last_surfaced_at < $1)", (cooldown_cutoff,))],
+            order=self._ranked_order(),
+            records=True,
         )
         entities: list[IntentionEntity] = []
         for row in rows:
@@ -370,23 +408,22 @@ class IntentionsCollection(SchemaBackedCollection[IntentionEntity]):
         """
         if self.l3_pool is None:
             return []
-        embedding_str = json.dumps(embedding)
         # cache-bypass: vector-distance search is not primary-key
         # addressable; the L1 row cache cannot serve it. ``embedding IS
         # NOT NULL`` guards the ``float(similarity)`` cast (``NULL <=>
-        # vector`` is NULL). Only OPEN wants are dedup candidates.
-        rows = await self.l3_pool.fetch(
-            "SELECT intention_id, content, salience, "
-            "1 - (embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity "
-            "FROM intentions "
-            "WHERE agent_id = $2 AND user_id = $3 AND embedding IS NOT NULL "
-            f"AND status = '{IntentionStatus.OPEN.value}' "
-            "ORDER BY embedding OPERATOR(public.<=>) $1::text::public.vector "
-            "LIMIT $4",
-            embedding_str,
-            agent_id,
-            user_id,
-            top_k,
+        # vector`` is NULL). Only OPEN wants are dedup candidates (the
+        # status pin is written as its literal, 'open'). read_nearest
+        # re-sorts the rows by distance: a platform pool's HNSW scan runs
+        # in relaxed order (the comment at read_nearest_statement).
+        rows = await read_nearest(
+            self.l3_pool,
+            "intentions",
+            by={"agent_id": agent_id, "user_id": user_id, "status": IntentionStatus.OPEN.value},
+            where=[Fragment("t.embedding IS NOT NULL", ())],
+            nearest=Nearest("embedding", json.dumps(embedding), similarity="similarity"),
+            limit=top_k,
+            columns=("intention_id", "content", "salience"),
+            records=True,
         )
         return [
             {
@@ -431,68 +468,44 @@ class IntentionsCollection(SchemaBackedCollection[IntentionEntity]):
         if self.l3_pool is None or not intention_ids:
             return None
         async with self.bypassing_write(*[(agent_id, intention_id) for intention_id in intention_ids]):
-            await self.l3_pool.execute(
-                "UPDATE intentions SET salience = LEAST(1.0, salience + $1) "
-                "WHERE agent_id = $2 AND intention_id = ANY($3::uuid[])",
-                access_bump,
-                agent_id,
-                intention_ids,
+            await update_keyed(
+                self.l3_pool,
+                "intentions",
+                values=self._reinforced(access_bump),
+                by={"agent_id": agent_id, "intention_id": AnyOf(intention_ids, cast="uuid")},
             )
         return None
 
-    @spans_partitions(marker_only=True)
-    async def decay_salience(
-        self,
-        *,
-        half_life_days: float,
-        floor: float,
-    ) -> int:
-        """decay stored salience for every want (restraint brake #2).
+    def _ranked_order(self) -> list[Sort]:
+        """the ranked reads' order: the salience rank (:meth:`_salience_rank`) descending, then the newest first.
 
-        The scheduled maintenance pass: ``salience`` sinks toward
-        ``floor`` on a ``half_life_days`` half-life, anchored on
-        ``last_decayed_at`` so total decay over a period is
-        cadence-independent. Delegates to the shared
-        :func:`apply_salience_decay` (factored in A2) so ``agent/memory``
-        and ``agent/intention`` run identical decay; this method stays
-        the single entry point for the ``intentions`` table's SQL.
-
-        ``skip_evergreen=False`` because ``intentions`` carries no
-        ``evergreen`` pin column -- a standing want has no "never decays"
-        concept (design §6.5), so the pass ages every want.
-
-        Cache coherence: the raw L3 decay leaves L1/L2 holding the
-        pre-decay salience, so every decayed pk is invalidated (in one
-        :meth:`invalidate_cache_many` call) -- otherwise ``intention_log``'s
-        dedup-refresh, which reads the want via ``get()`` before bumping
-        it, could re-persist a stale salience and undo the decay.
-
-        Abandoned wants sink out of the salience-ranked deliberation list
-        without being deleted -- a re-log refreshes them.
-
-        :param half_life_days: decay half-life in days
-        :ptype half_life_days: float
-        :param floor: salience asymptote; never decays below this
-        :ptype floor: float
-        :return: number of wants decayed
-        :rtype: int
+        :return: the sort
+        :rtype: list[Sort]
         """
-        if self.l3_pool is None:
-            return 0
-        # __SPANS_PARTITIONS__: salience decay is a global maintenance
-        # sweep with no partition to scope to -- it ages every row the
-        # pool holds. The SQL literal lives in the shared helper (which
-        # carries no ``intentions`` literal), so the partition-enforcement
-        # walker is satisfied and this method holds no raw table SQL.
-        async with self.bypassing_write() as write:
-            result = await apply_salience_decay(
-                self.l3_pool,
-                table="intentions",
-                half_life_seconds=half_life_days * 86400.0,
-                floor=floor,
-                skip_evergreen=False,
-                returning_columns=self.primary_key_columns,
-            )
-            decayed_pks = result if isinstance(result, list) else []
-            write.touches(*decayed_pks)
-        return len(decayed_pks)
+        return [
+            Sort("salience_rank", expression=self._salience_rank(), descending=True),
+            Sort("date_created", descending=True),
+        ]
+
+    def _salience_rank(self) -> str:
+        """what the ranked reads order by: the stored salience, or with decay on read its rank expression.
+
+        :return: the SQL expression
+        :rtype: str
+        """
+        decay = type(self).salience_decay
+        return "salience" if decay is None else decay.rank_sql()
+
+    def _reinforced(self, bump: float) -> dict[str, Fragment]:
+        """a reinforcement's values: the stored salience plus the bump, or with decay on read the effective
+        salience plus the bump, stamped now (:meth:`SalienceDecay.reinforced_values`).
+
+        :param bump: the increment
+        :ptype bump: float
+        :return: column -> its new value
+        :rtype: dict[str, Fragment]
+        """
+        decay = type(self).salience_decay
+        if decay is None:
+            return {"salience": Fragment("LEAST(1.0, salience + $1)", (bump,))}
+        return decay.reinforced_values(bump)

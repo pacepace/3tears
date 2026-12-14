@@ -52,6 +52,7 @@ from threetears.core.config import CoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.interfaces.media import ObjectHandle
 from threetears.observe import get_logger
+from threetears.core.tenancy import tenant_column
 
 __all__ = [
     "OBJECT_RESOLUTIONS_TABLE",
@@ -94,6 +95,8 @@ class ObjectResolutionCollection(BaseCollection[ObjectResolutionEntity]):
     UUIDs: they are grammar-safe for the JetStream KV key charset and contain no
     underscore, so the composite body is unambiguous.
     """
+
+    tenancy = tenant_column("customer_id")
 
     primary_key_column: str | tuple[str, ...] = ("customer_id", "object_id")
 
@@ -247,7 +250,8 @@ class ObjectResolutionCollection(BaseCollection[ObjectResolutionEntity]):
         entity_id = self._pk(customer_id, object_id)
         row: dict[str, Any] | None = None
         if self._l1 is not None:
-            row = self._l1.select_by_id(self.table_name, entity_id, self.primary_key_columns)
+            # through the one L1 read, so a row of a table being dropped is never served
+            row = self._select_from_l1(entity_id)
         if row is None:
             row = await self._get_from_l2(entity_id)
             if row is not None and self._l1 is not None:

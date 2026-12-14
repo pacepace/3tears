@@ -44,7 +44,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
 from pydantic import SecretStr
 
 from threetears.core.collections import CallerTransaction
+from threetears.core.frozen_state import EMPTY, frozen, with_entries, with_entry, without_entry
 from threetears.core.utils.atomic_write import atomic_write_sync
 from threetears.core.backends.git.envelope import DEFAULT_ISSUER, ForwardEnvelope, GitDirReplayAnchor
 from threetears.core.backends.git.advanced import AdvancedListener, RepoAdvanced, publish_advanced
@@ -280,9 +281,9 @@ class _Plan:
     :ivar conflicts: rows whose compare-and-swap missed
     """
 
-    writes: dict[str, bytes | None] = field(default_factory=dict)
-    rows: list[tuple[str, Mapping[str, Any], bool]] = field(default_factory=list)
-    conflicts: list[ConflictedRow] = field(default_factory=list)
+    writes: Mapping[str, bytes | None] = EMPTY
+    rows: tuple[tuple[str, Mapping[str, Any], bool], ...] = ()
+    conflicts: tuple[ConflictedRow, ...] = ()
 
 
 def _message_with_trailers(message: str, trailers: Mapping[str, str] | None) -> str:
@@ -379,19 +380,21 @@ def _with_trailers(message: str, trailers: Mapping[str, str]) -> str:
 class PendingWrite:
     """a save into a pending tail's folder, under the repository's lock (:meth:`GitRepo.pending`)."""
 
-    def __init__(self, scope: str | None, marked: set[str]) -> None:
+    def __init__(self, scope: str | None, mark: Callable[[str | None, Sequence[str]], None]) -> None:
         """start the save.
 
         :param scope: the tail's folder
         :ptype scope: str | None
-        :param marked: the folder's uncommitted paths, added to as the save writes
-        :ptype marked: set[str]
+        :param mark: marks paths the save wrote as the folder's uncommitted ones (the repository's, which replaces its
+            snapshot whole)
+        :ptype mark: Callable[[str | None, Sequence[str]], None]
         :return: None
         :rtype: None
         """
         self.scope = scope
-        self._marked = marked
-        self.written: list[str] = []
+        self._mark = mark
+        #: every path the save wrote, replaced whole on each :meth:`wrote`
+        self.written: tuple[str, ...] = ()
 
     def wrote(self, paths: Sequence[str]) -> None:
         """say which files the save wrote: they are the store's, uncommitted, until the next commit takes them.
@@ -406,8 +409,8 @@ class PendingWrite:
         outside = [path for path in checked if not _covers(self.scope, path)]
         if outside:
             raise ValueError(f"a save into {self.scope!r} wrote outside it: {', '.join(outside)}")
-        self._marked.update(checked)
-        self.written.extend(checked)
+        self._mark(self.scope, checked)
+        self.written = (*self.written, *checked)
 
 
 class GitRepo:
@@ -453,18 +456,20 @@ class GitRepo:
         self._replay_anchor = replay_anchor
         self._lock = asyncio.Lock()
         self._seen_head: str | None = None
-        self._listeners: list[RowsChanged] = []
+        #: replaced whole on add and remove: a listener being told never sees the tuple change under it
+        self._listeners: tuple[RowsChanged, ...] = ()
         self._role: WriterRole | None = None
-        self._tasks: list[PeriodicTask] = []
+        self._tasks: tuple[PeriodicTask, ...] = ()
         self._push_blocked: str | None = None
         self._last_push_error: str | None = None
         self._last_push_at: datetime | None = None
         self._opened = False
         self._log = {"key": config.key, "branch": config.branch}
-        self._tails: dict[str | None, PendingTail] = {}
-        #: each tail's files written and not yet committed
-        self._pending: dict[str | None, set[str]] = {}
-        self._commit_listeners: list[Committed] = []
+        self._tails: Mapping[str | None, PendingTail] = frozen()
+        #: each tail's files written and not yet committed; per tail folder, replaced whole on the loop
+        self._pending: Mapping[str | None, frozenset[str]] = frozen()
+        #: replaced whole on add and remove
+        self._commit_listeners: tuple[Committed, ...] = ()
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -526,16 +531,15 @@ class GitRepo:
         :rtype: None
         """
         name = f"git-store:{self.config.lease_key}"
-        self._tasks.append(
-            PeriodicTask(self._watch, interval=self.config.watch_interval, name=f"{name}:watch", logger=log)
-        )
-        self._tasks.append(
-            PeriodicTask(self._sweep, interval=self.config.sweep_interval, name=f"{name}:sweep", logger=log)
-        )
+        tasks = [
+            PeriodicTask(self._watch, interval=self.config.watch_interval, name=f"{name}:watch", logger=log),
+            PeriodicTask(self._sweep, interval=self.config.sweep_interval, name=f"{name}:sweep", logger=log),
+        ]
         if self.config.push == "interval" and self.config.remote_url is not None:
-            self._tasks.append(
+            tasks.append(
                 PeriodicTask(self._interval_push, interval=self.config.push_interval, name=f"{name}:push", logger=log)
             )
+        self._tasks = (*self._tasks, *tasks)
         for task in self._tasks:
             task.start()
 
@@ -547,7 +551,7 @@ class GitRepo:
         """
         for task in self._tasks:
             await task.stop()
-        self._tasks.clear()
+        self._tasks = ()
         if self._listener is not None and self.config.clone == "own":
             await self._listener.unregister(self.config.key, self.config.branch)
         if self._role is not None:
@@ -723,7 +727,7 @@ class GitRepo:
                     extra={"extra_data": {**self._log, "paths": recovered[:_DIRTY_LOG_LIMIT]}},
                 )
             for scope in list(self._tails):
-                await asyncio.to_thread(self._restore_scope, scope)
+                await self._restore_tail(scope)
             if self.config.remote_url is not None:
                 await self._catch_up_with_origin()
             await self._notice_head()
@@ -803,11 +807,11 @@ class GitRepo:
         for other in self._tails:
             if other is None or scope is None or _covers(other, scope) or _covers(scope, other):
                 raise ValueError(f"a pending tail over {scope!r} overlaps the one over {other!r}")
-        self._tails[scope] = tail
-        self._pending[scope] = set()
+        self._tails = with_entry(self._tails, scope, tail)
+        self._pending = with_entry(self._pending, scope, frozenset())
         if self._opened and self.is_writer:
             async with self._lock:
-                await asyncio.to_thread(self._restore_scope, scope)
+                await self._restore_tail(scope)
                 await self._replay_tail(scope)
 
     def remove_tail(self, scope: str | None) -> PendingTail | None:
@@ -819,8 +823,10 @@ class GitRepo:
         :rtype: PendingTail | None
         """
         key = _scope_key(scope)
-        self._pending.pop(key, None)
-        return self._tails.pop(key, None)
+        tail = self._tails.get(key)
+        self._pending = without_entry(self._pending, key)
+        self._tails = without_entry(self._tails, key)
+        return tail
 
     def pending_paths(self, scope: str | None = None) -> set[str]:
         """the files saved and not yet committed.
@@ -857,7 +863,7 @@ class GitRepo:
         async with self._lock:
             self._require_writer()
             await self._notice_head()
-            save = PendingWrite(key, self._pending.setdefault(key, set()))
+            save = PendingWrite(key, self._mark_pending)
             yield save
             if save.written:
                 head = await asyncio.to_thread(self.git.head)
@@ -910,11 +916,13 @@ class GitRepo:
         :return: a function that stops the calls
         :rtype: Callable[[], None]
         """
-        self._commit_listeners.append(callback)
+        self._commit_listeners = (*self._commit_listeners, callback)
 
         def remove() -> None:
-            if callback in self._commit_listeners:
-                self._commit_listeners.remove(callback)
+            held = self._commit_listeners
+            if callback in held:
+                at = held.index(callback)
+                self._commit_listeners = (*held[:at], *held[at + 1 :])
 
         return remove
 
@@ -942,38 +950,75 @@ class GitRepo:
                 )
         return result
 
-    def _restore_scope(self, scope: str | None) -> None:
-        """put a tail's folder back as HEAD has it: its saved files and every tracked change. BLOCKING.
+    def _mark_pending(self, scope: str | None, paths: Sequence[str]) -> None:
+        """mark ``paths`` as a tail's files written and not yet committed. On the loop; a tail removed meanwhile keeps
+        nothing.
+
+        :param scope: the tail's folder
+        :ptype scope: str | None
+        :param paths: the paths
+        :ptype paths: Sequence[str]
+        :return: None
+        :rtype: None
+        """
+        held = self._pending.get(scope)
+        if held is not None:
+            self._pending = with_entry(self._pending, scope, held | frozenset(paths))
+
+    def _clear_pending(self, scopes: Sequence[str | None]) -> None:
+        """mark no file of these tails as uncommitted (a commit took them). On the loop.
+
+        :param scopes: the tails' folders
+        :ptype scopes: Sequence[str | None]
+        :return: None
+        :rtype: None
+        """
+        self._pending = with_entries(self._pending, {scope: frozenset() for scope in scopes if scope in self._pending})
+
+    async def _restore_tail(self, scope: str | None) -> None:
+        """put a tail's folder back as HEAD has it (:meth:`_restore_scope`), then mark none of its files uncommitted.
 
         :param scope: the folder
         :ptype scope: str | None
         :return: None
         :rtype: None
         """
+        await asyncio.to_thread(self._restore_scope, scope, self._pending.get(scope, frozenset()))
+        self._clear_pending([scope])
+
+    def _restore_scope(self, scope: str | None, pending: frozenset[str]) -> None:
+        """put a tail's folder back as HEAD has it: its saved files and every tracked change. BLOCKING.
+
+        :param scope: the folder
+        :ptype scope: str | None
+        :param pending: its saved files
+        :ptype pending: frozenset[str]
+        :return: None
+        :rtype: None
+        """
         changed = {path for status, path in self.git.dirty(None if scope is None else [scope]) if status != "??"}
-        paths = sorted(changed | self._pending.get(scope, set()))
+        paths = sorted(changed | pending)
         if paths:
             self.git.restore(paths)
             log.info(
                 "git_store.tail.reset: a tail's folder was put back as HEAD has it before its replay",
                 extra={"extra_data": {**self._log, "scope": scope, "paths": paths[:_DIRTY_LOG_LIMIT]}},
             )
-        self._pending[scope] = set()
 
-    async def _replay_tail(self, scope: str | None) -> set[str]:
+    async def _replay_tail(self, scope: str | None) -> frozenset[str]:
         """rebuild a tail's saved edits and mark its files as the store's. Call under the lock, on the writer.
 
         :param scope: the folder
         :ptype scope: str | None
         :return: the folder's uncommitted paths
-        :rtype: set[str]
+        :rtype: frozenset[str]
         """
-        save = PendingWrite(scope, self._pending.setdefault(scope, set()))
+        save = PendingWrite(scope, self._mark_pending)
         save.wrote(list(await self._tails[scope].replay(self)))
         if save.written:
             head = await asyncio.to_thread(self.git.head)
             await self._tell(await asyncio.to_thread(self._rows_in_tree, sorted(set(save.written)), head or ""))
-        return self._pending[scope]
+        return self._pending.get(scope, frozenset())
 
     async def _flush_tails(self, paths: Sequence[str]) -> tuple[list[str], dict[str, str], list[str | None]]:
         """the saved edits a commit of ``paths`` takes along: every tail whose folder it touches. Under the lock.
@@ -1030,7 +1075,7 @@ class GitRepo:
                 sorted({path for _, path in await asyncio.to_thread(self.git.dirty, sorted(marked))}) if marked else []
             )
             if not dirty:
-                marked.clear()  # the saved edits net to no change: nothing to commit
+                self._clear_pending([scope])  # the saved edits net to no change: nothing to commit
                 return CommitResult(sha=None)
             full = _with_trailers(message, await tail.trailers(self))
             root = self.config.work_tree
@@ -1047,7 +1092,7 @@ class GitRepo:
                 )
 
             sha = await self._uninterrupted(stage_and_commit())
-            marked.clear()
+            self._clear_pending([scope])
             changes = await asyncio.to_thread(self.git.changed, head_before, sha)
             await self._reported(sha, await asyncio.to_thread(self._rows_of, changes, head_before, sha, True))
             pushed = await self._push_after_commit()
@@ -1237,7 +1282,7 @@ class GitRepo:
             if head is not None and not await asyncio.to_thread(self.git.is_ancestor, head, remote):
                 raise DivergedError(branch, head, remote)
             for scope in list(self._tails):
-                await asyncio.to_thread(self._restore_scope, scope)
+                await self._restore_tail(scope)
             try:
                 await asyncio.to_thread(self.git.merge_ff_only, f"origin/{branch}")
             finally:
@@ -1574,7 +1619,10 @@ class GitRepo:
         :raises ValueError: for a compare-and-swap on a table with no version column, or a row the
             layout cannot place
         """
-        plan = _Plan()
+        # built in this call, then handed back whole as a read-only plan
+        writes: dict[str, bytes | None] = {}
+        rows: list[tuple[str, Mapping[str, Any], bool]] = []
+        conflicts: list[ConflictedRow] = []
         root = self.config.work_tree
         for change in changes:
             path = locate(self.layout, root, change.table, change.pk, change.row)
@@ -1583,8 +1631,8 @@ class GitRepo:
                     continue  # deleting a row that has no file: nothing to do
                 raise ValueError(f"the layout cannot place a new {change.table} row {dict(change.pk)}")
             key = path.as_posix()
-            if key in plan.writes:
-                current = plan.writes[key]
+            if key in writes:
+                current = writes[key]
             else:
                 target = root / key
                 current = target.read_bytes() if target.is_file() else None
@@ -1596,27 +1644,27 @@ class GitRepo:
                         f"it is refused rather than written unfenced"
                     )
                 if current is None:
-                    plan.conflicts.append(ConflictedRow(change.table, change.pk, "deleted", change.cas))
+                    conflicts.append(ConflictedRow(change.table, change.pk, "deleted", change.cas))
                     continue
                 stored = self.layout.decode(change.table, path, current)
                 if not same_version(stored.get(column), change.cas):
-                    plan.conflicts.append(ConflictedRow(change.table, change.pk, "changed", change.cas))
+                    conflicts.append(ConflictedRow(change.table, change.pk, "changed", change.cas))
                     continue
             if change.row is None:
                 if current is not None:
-                    plan.writes[key] = None
-                    plan.rows.append((change.table, change.pk, True))
+                    writes[key] = None
+                    rows.append((change.table, change.pk, True))
                 continue
             if current is not None and change.on_conflict == "ignore":
                 continue
             if current is not None and change.on_conflict == "raise":
-                plan.conflicts.append(ConflictedRow(change.table, change.pk, "exists"))
+                conflicts.append(ConflictedRow(change.table, change.pk, "exists"))
                 continue
             data = self.layout.encode(change.table, change.row)
             if data != current:
-                plan.writes[key] = data
-                plan.rows.append((change.table, change.pk, False))
-        return plan
+                writes[key] = data
+                rows.append((change.table, change.pk, False))
+        return _Plan(writes=frozen(writes), rows=tuple(rows), conflicts=tuple(conflicts))
 
     async def _write_and_commit(
         self, plan: _Plan, message: str, author: Author, date: datetime | None, *, moving: set[str] | None = None
@@ -1671,8 +1719,7 @@ class GitRepo:
                 await self._replay_tail(scope)
             raise
         await asyncio.to_thread(self._clear_journal)
-        for scope in scopes:
-            self._pending[scope].clear()
+        self._clear_pending(scopes)
         return sha, taken
 
     async def _uninterrupted(self, work: Awaitable[_T]) -> _T:
@@ -1863,8 +1910,7 @@ class GitRepo:
                 )
 
             sha = await self._uninterrupted(stage_and_commit())
-            for scope in scopes:
-                self._pending[scope].clear()
+            self._clear_pending(scopes)
             changes = await asyncio.to_thread(self.git.changed, head_before, sha)
             rows = await asyncio.to_thread(self._rows_of, changes, head_before, sha, True)
             await self._reported(sha, rows)
@@ -1950,7 +1996,11 @@ class GitRepo:
                 return CommitResult(sha=None)
             sha, taken = await self._uninterrupted(
                 self._write_and_commit(
-                    _Plan(writes=writes), message, author or self.config.committer, None, moving=set(moves or {})
+                    _Plan(writes=frozen(writes)),
+                    message,
+                    author or self.config.committer,
+                    None,
+                    moving=set(moves or {}),
                 )
             )
             changes = await asyncio.to_thread(self.git.changed, head_before, sha)
@@ -1975,11 +2025,13 @@ class GitRepo:
         :return: a function that stops the calls
         :rtype: Callable[[], None]
         """
-        self._listeners.append(callback)
+        self._listeners = (*self._listeners, callback)
 
         def remove() -> None:
-            if callback in self._listeners:
-                self._listeners.remove(callback)
+            held = self._listeners
+            if callback in held:
+                at = held.index(callback)
+                self._listeners = (*held[:at], *held[at + 1 :])
 
         return remove
 
@@ -2110,8 +2162,7 @@ class GitRepo:
                 # new writer rebuilds them; on a clone of its own they would block following origin
                 if self.config.clone == "own":
                     await asyncio.to_thread(self.git.restore, sorted(self.pending_paths()))
-                for marked in self._pending.values():
-                    marked.clear()
+                self._clear_pending(list(self._pending))
             if not self.is_writer and self.config.clone == "own" and self.config.remote_url is not None:
                 await self._catch_up_with_origin()
             return await self._notice_head()

@@ -1,0 +1,724 @@
+"""The copy's apply in a worker process (:mod:`threetears.core.collections.shared_copy`): it never runs in the serving
+process, a change rewrites only the parts it lands in and the new version names every other part's file as the
+version before held it, the version holds exactly what the same change applied by DuckDB holds, and the apply makes
+no Python object a row."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import threading
+import tracemalloc
+from concurrent.futures.process import BrokenProcessPool
+from collections.abc import AsyncIterator, Callable, Sequence
+from pathlib import Path
+from types import FrameType
+from typing import Any
+
+import duckdb
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pytest
+from prometheus_client import REGISTRY
+
+from packages.core.tests.unit.collections import copy_hooks
+from threetears.core import arrow_keys
+from threetears.core.collections.copy_parts import WHOLE_PART, PartRule, part_name, scope_of_part, tier_part
+from threetears.core.collections.shared_copy import (
+    KEYS,
+    ByCount,
+    MARK_TABLE,
+    ROWS,
+    ApplyPlan,
+    ChangePage,
+    SharedCopyBackend,
+    apply_job,
+    held_parts,
+)
+from threetears.core.shared_arrow import JobContext, SharedArrowStore, read_version
+
+_STATES = pa.array(["AZ", "GA", "NC", "PA", "VA"], pa.string())
+
+#: the prefix a split table's locator is published beside it under
+_LOCATED = "__located__"
+
+SCHEMA = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("office_key", pa.string()),
+        pa.field("candidate_id", pa.int64()),
+        pa.field("votes", pa.int64()),
+    ]
+)
+RUN_SCHEMA = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("run_id", pa.int64()),
+        pa.field("candidate_id", pa.int64()),
+        pa.field("votes", pa.int64()),
+    ]
+)
+
+_KEY = ("state", "office_key", "candidate_id")
+_RACE_KEY = ("office_key", "candidate_id")
+_RUN_KEY = ("state", "run_id", "candidate_id")
+
+BY_STATE = PartRule("results", _KEY, scope_column="state")
+LOCATED = PartRule("results", _RACE_KEY, scope_column="state", locator="office_key")
+WHOLE = PartRule("results", _KEY)
+BY_RUN = PartRule("runs", _RUN_KEY, scope_column="state", run_column="run_id")
+
+
+def _rows(count: int, seed: int, *, races: int | None = None) -> pa.Table:
+    """rows over five states, unsorted; each race (``office_key``) in one state, a key at most once."""
+    rng = np.random.default_rng(seed)
+    race = rng.integers(0, races or max(count // 4, 1), count)
+    candidate = rng.integers(0, 1 << 40, count)
+    rows = pa.table(
+        {
+            "state": _STATES.take(pa.array(race % len(_STATES))),
+            "office_key": pc.cast(pa.array(race), pa.string()),
+            "candidate_id": pa.array(candidate, pa.int64()),
+            "votes": pa.array(rng.integers(0, 1_000, count), pa.int64()),
+        }
+    )
+    return rows.take(pa.array(arrow_keys.last_rows(rows, _KEY)))
+
+
+def _version_rows(store: SharedArrowStore, table: str, schema: pa.Schema) -> pa.Table:
+    """a table's rows as the current version holds them, every part's together."""
+    current = store.current
+    assert current is not None
+    with read_version(store.root, current.name) as mapped:
+        rows = mapped.tables.get(table, schema.empty_table())
+        return pa.table({name: rows[name].combine_chunks() for name in schema.names}, schema=schema)
+
+
+def _sorted(rows: pa.Table, key: Sequence[str]) -> pa.Table:
+    return rows.sort_by([(column, "ascending") for column in key]).combine_chunks()
+
+
+def _files(store: SharedArrowStore, table: str) -> dict[str, tuple[Path, int]]:
+    """each part of ``table`` the current version holds: its file and the file's inode."""
+    current = store.current
+    assert current is not None
+    return {part: (path, os.stat(path).st_ino) for part, path in held_parts(store.root, current.name, table).items()}
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> SharedArrowStore:
+    return SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
+
+
+async def _backend(
+    store: SharedArrowStore, *tables: tuple[str, pa.Schema, PartRule], **kwargs: Any
+) -> SharedCopyBackend:
+    """a backend over ``tables``. This module pins the cut by scope and by tier itself, so its small scopes are not
+    packed (``pack_below=0``) unless a test says so; packing is ``test_copy_bounded_files``'."""
+    kwargs.setdefault("pack_below", 0)
+    return SharedCopyBackend(
+        store, {name: schema for name, schema, _ in tables}, {name: rule for name, _, rule in tables}, **kwargs
+    )
+
+
+@pytest.fixture
+async def by_state(store: SharedArrowStore) -> AsyncIterator[SharedCopyBackend]:
+    backend = await _backend(store, ("results", SCHEMA, BY_STATE))
+    yield backend
+    await backend.close()
+
+
+class _Calls:
+    """every call this process makes, on any thread, to a function named in ``names`` (by its code's name)."""
+
+    def __init__(self, names: frozenset[str]) -> None:
+        self.names = names
+        self.seen: list[tuple[str, int]] = []
+        self._lock = threading.Lock()
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
+        if event == "call" and frame.f_code.co_name in self.names:
+            with self._lock:
+                self.seen.append((frame.f_code.co_name, threading.get_ident()))
+
+    def __enter__(self) -> _Calls:
+        sys.setprofile(self)
+        threading.setprofile_all_threads(self)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        threading.setprofile_all_threads(None)
+        sys.setprofile(None)
+
+
+class TestTheApplyRunsInTheWorker:
+    async def test_an_apply_never_runs_in_the_serving_process(self, by_state: SharedCopyBackend) -> None:
+        await by_state.apply([ChangePage(ROWS, "results", _rows(2_000, 1))])
+        change = [ChangePage(ROWS, "results", _rows(300, 2)), ChangePage(KEYS, "results", _rows(50, 1).select(_KEY))]
+        # the apply's own work: the job, its settle of the pages, its match of held rows by key. Any of them called in
+        # this process, on any thread, is the apply run here
+        with _Calls(frozenset({"apply_job", "last_rows", "rows_named", "key_codes"})) as calls:
+            applied = await by_state.apply(change)
+        assert calls.seen == []
+        assert applied.worker != os.getpid()
+        assert applied.rows > 0
+
+    async def test_the_change_is_published_with_its_mark(
+        self, by_state: SharedCopyBackend, store: SharedArrowStore
+    ) -> None:
+        applied = await by_state.apply([ChangePage(ROWS, "results", _rows(100, 1))], mark=41)
+        current = store.current
+        assert current is not None and current.name == applied.version
+        with read_version(store.root, current.name) as mapped:
+            assert mapped.tables[MARK_TABLE]["mark"].to_pylist() == [41]
+
+
+class TestAChangeRewritesOnlyItsParts:
+    async def test_untouched_parts_are_the_version_befores_files(
+        self, by_state: SharedCopyBackend, store: SharedArrowStore
+    ) -> None:
+        await by_state.apply([ChangePage(ROWS, "results", _rows(5_000, 1))])
+        before = _files(store, "results")
+        assert sorted(before) == _STATES.to_pylist()
+        held = _version_rows(store, "results", SCHEMA)
+        va = held.filter(pc.equal(held["state"], "VA"))
+        changed = va.slice(0, 3).set_column(3, "votes", pa.array([7, 8, 9], pa.int64()))
+        applied = await by_state.apply(
+            [ChangePage(ROWS, "results", changed), ChangePage(KEYS, "results", va.slice(3, 2).select(_KEY))]
+        )
+        after = _files(store, "results")
+        assert applied.parts == {"results": {"VA": True}}
+        for state in ("AZ", "GA", "NC", "PA"):
+            assert after[state] == before[state]
+        assert after["VA"][1] != before["VA"][1]
+
+    async def test_a_part_the_change_empties_is_dropped(
+        self, by_state: SharedCopyBackend, store: SharedArrowStore
+    ) -> None:
+        rows = _rows(1_000, 1)
+        await by_state.apply([ChangePage(ROWS, "results", rows)])
+        before = _files(store, "results")
+        az = rows.filter(pc.equal(rows["state"], "AZ")).select(_KEY)
+        applied = await by_state.apply([ChangePage(KEYS, "results", az)])
+        assert applied.parts == {"results": {"AZ": False}}
+        after = _files(store, "results")
+        assert sorted(after) == ["GA", "NC", "PA", "VA"]
+        assert all(after[state] == before[state] for state in after)
+
+    async def test_a_small_tables_change_rewrites_its_own_states_rows_and_locator_alone(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a small table is held whole or packed, or its locator rewritten whole: a backend made with its
+        defaults cuts a 400-row table keyed by its race a part a state, and one state's change writes that state's
+        rows and its races' locator part, no row of another state (Pace, 2026-11-29: a change costs its own scopes'
+        rows at every size)."""
+        backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": LOCATED})
+        try:
+            rows = _rows(400, 3, races=40)
+            await backend.apply([ChangePage(ROWS, "results", rows)])
+            tables = ("results", f"{_LOCATED}results")
+            before = {(table, part): held for table in tables for part, held in _files(store, table).items()}
+            assert (
+                sorted(_files(store, "results"))
+                == sorted(_files(store, f"{_LOCATED}results"))
+                == sorted(set(rows["state"].to_pylist()))
+            )
+            ga = rows.filter(pc.equal(rows["state"], "GA"))
+            moved = ga.set_column(3, "votes", pc.add(ga["votes"], 1))
+            applied = await backend.apply([ChangePage(ROWS, "results", moved)])
+            assert applied.parts["results"] == {"GA": True}
+            after = {(table, part): held for table in tables for part, held in _files(store, table).items()}
+            assert after.keys() == before.keys()
+            rewritten = {key for key, (_, inode) in after.items() if inode != before[key][1]}
+            assert ("results", "GA") in rewritten
+            # the locator's GA part at most (its races placed again where they were), never another state's file
+            assert rewritten <= {("results", "GA"), (f"{_LOCATED}results", "GA")}, sorted(rewritten)
+            counted = pa.ipc.open_file(pa.memory_map(str(after[("results", "GA")][0]))).read_all()
+            assert counted.num_rows == ga.num_rows
+        finally:
+            await backend.close()
+
+
+def _duckdb_apply(
+    db: duckdb.DuckDBPyConnection, table: str, key: Sequence[str], pages: Sequence[ChangePage], whole: bool
+) -> None:
+    """the same change in DuckDB, in this process: each page in order, a key's last row kept."""
+    keys = ", ".join(key)
+    types = dict(db.execute(f"SELECT column_name, column_type FROM (DESCRIBE {table})").fetchall())  # noqa: S608
+    same = " AND ".join(f"{table}.{column} = CAST(p.{column} AS {types[column]})" for column in key)
+    if whole:
+        db.execute(f"DELETE FROM {table}")  # noqa: S608
+    for page in pages:
+        db.register("page", page.rows)
+        db.execute(f"DELETE FROM {table} USING page AS p WHERE {same}")  # noqa: S608
+        if page.kind == ROWS:
+            db.execute(
+                f"INSERT INTO {table} SELECT * EXCLUDE (n) FROM (SELECT *, row_number() OVER () AS n FROM page) "  # noqa: S608
+                f"QUALIFY n = max(n) OVER (PARTITION BY {keys})"
+            )
+        db.unregister("page")
+
+
+def _as_text(keys: pa.Table) -> pa.Table:
+    """keys as a copy follower stages them: every column as text."""
+    return pa.table({name: pc.cast(keys[name], pa.string()) for name in keys.column_names})
+
+
+class TestTheVersionEqualsDuckDB:
+    @pytest.mark.parametrize("rule", [BY_STATE, LOCATED, WHOLE], ids=["by-state", "located", "whole"])
+    async def test_a_run_of_changes_leaves_what_duckdb_leaves(self, store: SharedArrowStore, rule: PartRule) -> None:
+        backend = await _backend(store, ("results", SCHEMA, rule))
+        db = duckdb.connect()
+        db.execute(
+            f"CREATE TABLE results (state VARCHAR, office_key VARCHAR, candidate_id BIGINT, votes BIGINT, "
+            f"PRIMARY KEY ({', '.join(rule.key)}))"
+        )
+        try:
+            rng = np.random.default_rng(7)
+            held = _rows(3_000, 1, races=400)
+            for step in range(8):
+                fresh = _rows(400, 100 + step, races=400)
+                current = _version_rows(store, "results", SCHEMA) if step else held
+                some = current.take(pa.array(rng.choice(current.num_rows, 200, replace=False)))
+                again = some.slice(0, 100).set_column(3, "votes", pa.array(rng.integers(0, 9, 100), pa.int64()))
+                # a page naming a key twice keeps its last row; a key deleted, then written again, is back
+                twice = pa.concat_tables(
+                    [again.slice(0, 10), again.slice(0, 10).set_column(3, "votes", pa.array([1] * 10, pa.int64()))]
+                )
+                pages = [
+                    ChangePage(ROWS, "results", held if step == 0 else fresh),
+                    ChangePage(ROWS, "results", again),
+                    ChangePage(KEYS, "results", _as_text(some.slice(100, 100).select(list(rule.key)))),
+                    ChangePage(KEYS, "results", _as_text(again.slice(0, 20).select(list(rule.key)))),
+                    ChangePage(ROWS, "results", twice),
+                ]
+                whole = step == 4
+                await backend.apply(pages, whole={"results"} if whole else ())
+                _duckdb_apply(db, "results", rule.key, pages, whole)
+                expected = _sorted(db.execute("SELECT * FROM results").fetch_arrow_table().cast(SCHEMA), _KEY)
+                assert _sorted(_version_rows(store, "results", SCHEMA), _KEY).equals(expected), f"step {step}"
+            if rule.locator is not None:
+                current = store.current
+                assert current is not None
+                # the locator is a part a state like its table (a change rewrites its own states' locator alone),
+                # each part holding the races of its state, every race the version holds placed once
+                located = held_parts(store.root, current.name, f"{_LOCATED}results")
+                assert set(held_parts(store.root, current.name, "results")) <= located.keys()
+                for state, path in located.items():
+                    pairs = pa.ipc.open_file(pa.memory_map(str(path))).read_all()
+                    assert set(pairs["part"].to_pylist()) == {state}
+        finally:
+            db.close()
+            await backend.close()
+
+    async def test_per_run_tiers_and_their_merge_leave_what_duckdb_leaves(self, store: SharedArrowStore) -> None:
+        backend = await _backend(store, ("runs", RUN_SCHEMA, BY_RUN))
+        db = duckdb.connect()
+        db.execute("CREATE TABLE runs (state VARCHAR, run_id BIGINT, candidate_id BIGINT, votes BIGINT)")
+        try:
+            for run in range(1, 13):
+                rows = pa.table(
+                    {
+                        "state": pa.array(["VA"] * 50 + ["NC"] * 50, pa.string()),
+                        "run_id": pa.array([run] * 100, pa.int64()),
+                        "candidate_id": pa.array(np.arange(100), pa.int64()),
+                        "votes": pa.array(np.full(100, run), pa.int64()),
+                    }
+                )
+                pages = [ChangePage(ROWS, "runs", rows)]
+                await backend.apply(pages)
+                _duckdb_apply(db, "runs", _RUN_KEY, pages, False)
+            before = _files(store, "runs")
+            assert len(before) == 24
+            merged = await backend.merge()
+            assert merged is not None
+            # the lowest level due, the first scope by name: NC's runs 1-10, its newest (12) and 11 left alone
+            assert (merged.table, merged.into) == ("runs", tier_part("NC", 1, 1, 10))
+            assert merged.parts == tuple(tier_part("NC", 0, run, run) for run in range(1, 11))
+            after = _files(store, "runs")
+            assert sorted(set(after) - set(before)) == [merged.into]
+            assert all(after[part] == before[part] for part in after if part != merged.into)
+            # a change to a merged run rewrites the tier holding it
+            fix = pa.table(
+                {
+                    "state": ["NC"],
+                    "run_id": pa.array([3], pa.int64()),
+                    "candidate_id": pa.array([5], pa.int64()),
+                    "votes": pa.array([-1], pa.int64()),
+                }
+            )
+            nc_into = merged.into
+            pages = [ChangePage(ROWS, "runs", fix)]
+            applied = await backend.apply(pages)
+            _duckdb_apply(db, "runs", _RUN_KEY, pages, False)
+            assert applied.parts == {"runs": {nc_into: True}}
+            expected = _sorted(db.execute("SELECT * FROM runs").fetch_arrow_table().cast(RUN_SCHEMA), _RUN_KEY)
+            assert _sorted(_version_rows(store, "runs", RUN_SCHEMA), _RUN_KEY).equals(expected)
+        finally:
+            db.close()
+            await backend.close()
+
+
+class TestShapeAndHooks:
+    async def test_a_table_crossing_into_split_is_cut_whole_as_its_change_lands(self, store: SharedArrowStore) -> None:
+        backend = await _backend(store, ("results", SCHEMA, WHOLE))
+        try:
+            rows = _rows(2_000, 1)
+            await backend.apply([ChangePage(ROWS, "results", rows)])
+            assert sorted(_files(store, "results")) == [WHOLE_PART]
+            backend.use_rules({"results": BY_STATE})
+            more = _rows(10, 5)
+            applied = await backend.apply([ChangePage(ROWS, "results", more)])
+            assert applied.parts["results"][WHOLE_PART] is False
+            assert sorted(_files(store, "results")) == _STATES.to_pylist()
+            both = pa.concat_tables([rows, more])
+            expected = _sorted(both.take(pa.array(arrow_keys.last_rows(both, _KEY))), _KEY)
+            assert _sorted(_version_rows(store, "results", SCHEMA), _KEY).equals(expected)
+        finally:
+            await backend.close()
+
+    async def test_derived_tables_land_in_the_changes_own_publish(self, store: SharedArrowStore) -> None:
+        backend = await _backend(
+            store,
+            ("results", SCHEMA, BY_STATE),
+            (copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA, PartRule(copy_hooks.TOTALS, ("state",))),
+            hooks=copy_hooks.StateTotals(),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            rows = _rows(2_000, 1)
+            first = await backend.apply([ChangePage(ROWS, "results", rows)])
+            va = rows.filter(pc.equal(rows["state"], "VA"))
+            second = await backend.apply([ChangePage(KEYS, "results", va.slice(0, 10).select(_KEY))])
+            assert int(second.version.split("-")[1]) == int(first.version.split("-")[1]) + 1
+            totals = _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
+            held = _version_rows(store, "results", SCHEMA)
+            by_state = {
+                state: pc.sum(held.filter(pc.equal(held["state"], state))["votes"]).as_py()
+                for state in _STATES.to_pylist()
+            }
+            assert dict(zip(totals["state"].to_pylist(), totals["votes"].to_pylist(), strict=True)) == by_state
+        finally:
+            await backend.close()
+
+
+def _failures(why: str) -> float:
+    return REGISTRY.get_sample_value("shared_copy_apply_failures_total", {"why": why}) or 0.0
+
+
+def _room(store: SharedArrowStore) -> tuple[float | None, int]:
+    """the room the copy's gauge says, and the store's room by its own tallies."""
+    return (
+        REGISTRY.get_sample_value("shared_copy_store_room_bytes"),
+        store.max_bytes - int(store.status()["held_bytes"]),
+    )
+
+
+class TestHealth:
+    """the copy's health, which a product's dashboard reads: each failed change counted by why, and the store's room
+    set after each change, failed or not. Each store here has its own bound, so no other test's room can match."""
+
+    async def test_a_change_sets_the_stores_room(self, tmp_path: Path) -> None:
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=(1 << 30) - 4_096)
+        backend = await _backend(store, ("results", SCHEMA, BY_STATE))
+        try:
+            await backend.apply([ChangePage(ROWS, "results", _rows(500, 1))])
+            said, room = _room(store)
+            assert room < store.max_bytes
+            assert said == room
+        finally:
+            await backend.close()
+
+    async def test_a_dead_worker_is_counted_died_and_the_room_set(self, tmp_path: Path) -> None:
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=(1 << 30) - 8_192)
+        dies = tmp_path / "die"
+        backend = await _backend(
+            store,
+            ("results", SCHEMA, BY_STATE),
+            hooks=copy_hooks.DiesWhile(str(dies), once=False),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            await backend.apply([ChangePage(ROWS, "results", _rows(500, 1))])
+            died, failed = _failures("died"), _failures("failed")
+            dies.touch()
+            with pytest.raises(BrokenProcessPool):
+                await backend.apply([ChangePage(ROWS, "results", _rows(500, 2))])
+            assert (_failures("died"), _failures("failed")) == (died + 1, failed)
+            said, room = _room(store)
+            assert said == room
+        finally:
+            await backend.close()
+
+    async def test_any_other_failure_is_counted_failed_and_the_room_set(self, tmp_path: Path) -> None:
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=(1 << 30) - 12_288)
+        fails = tmp_path / "fail"
+        fails.touch()
+        backend = await _backend(
+            store,
+            ("results", SCHEMA, BY_STATE),
+            hooks=copy_hooks.FailsWhile(str(fails)),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            died, failed = _failures("died"), _failures("failed")
+            with pytest.raises(RuntimeError, match="failing while"):
+                await backend.apply([ChangePage(ROWS, "results", _rows(500, 1))])
+            # a whole settle with hooks that cannot derive whole fails too
+            with pytest.raises(ValueError, match="derive_whole"):
+                await backend.settle_whole()
+            assert (_failures("died"), _failures("failed")) == (died, failed + 2)
+            said, room = _room(store)
+            assert said == room == store.max_bytes
+        finally:
+            await backend.close()
+
+
+class TestArrowEndToEnd:
+    """Arrow's buffers live in its own memory pool, which ``tracemalloc`` does not see; every Python object does, and
+    every NumPy buffer. A 4k-row change to 200k held rows in five parts makes NumPy arrays of row numbers and key codes
+    (measured 2026-11-25: 1.16 MB at its peak, about 5 bytes a held row, the held side freed part by part) and a few
+    objects a part or a page; one Python object a held row (a 28-byte int at least, its list's 8-byte slot) would be
+    7 MB more. The change's own rows cost NumPy about 50 bytes a row (its key codes, their sort, the row numbers), so
+    the change is kept small here: the bound is the held rows'."""
+
+    _ROWS = 200_000
+
+    async def test_an_apply_makes_no_python_object_a_row(
+        self, by_state: SharedCopyBackend, store: SharedArrowStore
+    ) -> None:
+        # the rows are built, and the apply measured, on a thread: the apply is the worker's job (the backend runs it in
+        # its apply worker, never on a loop), called here in this process only so tracemalloc sees it; on the loop the
+        # 200k rows' build held it 0.33 s and the apply 0.45 s (the loop-stall guard, 2026-11-26)
+        held = await asyncio.to_thread(_rows, self._ROWS, 1)
+        await by_state.apply([ChangePage(ROWS, "results", held)])
+        some = held.take(pa.array(np.random.default_rng(3).choice(held.num_rows, 4_000, replace=False)))
+        change = some.slice(0, 3_000).set_column(3, "votes", pa.array(np.zeros(3_000, np.int64)))
+        pages = [ChangePage(ROWS, "results", change), ChangePage(KEYS, "results", some.slice(3_000).select(_KEY))]
+        peak = await asyncio.to_thread(self._apply_peak, store, pages)
+        # every part touched, each rewritten: the bound is the apply's own, not an idle one's
+        assert peak < 5 << 19, f"{peak} bytes of Python objects for {self._ROWS} held rows"
+
+    @staticmethod
+    def _apply_peak(store: SharedArrowStore, pages: list[ChangePage]) -> int:
+        """the peak bytes of Python objects :func:`apply_job` makes applying ``pages`` to the current version."""
+        current = store.current
+        assert current is not None
+        plan = ApplyPlan(
+            root=str(store.root),
+            schemas=(("results", SCHEMA),),
+            rules=(("results", BY_STATE),),
+            pages=tuple((page.kind, page.table) for page in pages),
+            whole=frozenset(),
+            hooks=None,
+        )
+        slot = store.reserve(256 << 20)
+        with store.handing({f"p{at}": page.rows for at, page in enumerate(pages)}) as handed, handed.mapped() as tables:
+            with read_version(store.root, current.name) as version:
+                context = JobContext(version=version, result=slot, tables=tables)
+                peak = _python_bytes(lambda: apply_job(context, plan))
+        segment = store.claim(slot)
+        assert segment is not None
+        segment.close()
+        return peak
+
+
+def _python_bytes(run: Callable[[], Any]) -> int:
+    tracemalloc.start()
+    try:
+        run()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return peak
+
+
+SNAP_SCHEMA = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("source_timestamp", pa.string()),
+        pa.field("candidate_id", pa.int64()),
+        pa.field("votes", pa.int64()),
+    ]
+)
+_SNAP_KEY = ("state", "source_timestamp", "candidate_id")
+
+
+class TestAnInstantInAKey:
+    async def test_a_key_named_in_another_spelling_finds_its_row(self, store: SharedArrowStore) -> None:
+        backend = await _backend(
+            store,
+            ("snaps", SNAP_SCHEMA, PartRule("snaps", _SNAP_KEY, scope_column="state")),
+            instants={"snaps": {"source_timestamp"}},
+        )
+        try:
+            # the rail's spelling of the instants, then a change record's (key_text) and an offset's
+            rows = pa.table(
+                {
+                    "state": ["VA", "VA", "NC"],
+                    "source_timestamp": ["2026-11-03T23:59:00Z", "2026-11-04T00:01:00Z", "2026-11-03T22:00:00Z"],
+                    "candidate_id": pa.array([1, 1, 2], pa.int64()),
+                    "votes": pa.array([10, 11, 12], pa.int64()),
+                },
+                schema=SNAP_SCHEMA,
+            )
+            await backend.apply([ChangePage(ROWS, "snaps", rows)])
+            held = _version_rows(store, "snaps", SNAP_SCHEMA)
+            assert sorted(held["source_timestamp"].to_pylist()) == [
+                "2026-11-03T22:00:00.000000+00:00",
+                "2026-11-03T23:59:00.000000+00:00",
+                "2026-11-04T00:01:00.000000+00:00",
+            ]
+            keys = pa.table(
+                {
+                    "state": ["VA", "NC"],
+                    "source_timestamp": ["2026-11-03T23:59:00.000000+00:00", "2026-11-03T17:00:00-05:00"],
+                    "candidate_id": ["1", "2"],
+                }
+            )
+            applied = await backend.apply([ChangePage(KEYS, "snaps", keys)])
+            assert applied.parts == {"snaps": {"VA": True, "NC": False}}
+            assert _version_rows(store, "snaps", SNAP_SCHEMA)["votes"].to_pylist() == [11]
+        finally:
+            await backend.close()
+
+    async def test_an_instant_column_is_a_text_key_column(self, store: SharedArrowStore) -> None:
+        with pytest.raises(ValueError, match="text key column"):
+            await _backend(store, ("results", SCHEMA, BY_STATE), instants={"results": {"votes"}})
+
+
+class TestAWholeChangeLandsInItsFinalTiers:
+    async def test_a_per_run_tables_whole_change_is_never_a_part_a_run(self, store: SharedArrowStore) -> None:
+        backend = await _backend(store, ("runs", RUN_SCHEMA, BY_RUN), merges=ByCount(fan_out=10))
+        try:
+            rows = pa.table(
+                {
+                    "state": pa.array(["VA"] * 250 + ["NC"] * 30, pa.string()),
+                    "run_id": pa.array([*np.repeat(np.arange(1, 26), 10), *np.repeat(np.arange(1, 4), 10)], pa.int64()),
+                    "candidate_id": pa.array(np.tile(np.arange(10), 28), pa.int64()),
+                    "votes": pa.array(np.arange(280), pa.int64()),
+                }
+            )
+            await backend.apply([ChangePage(ROWS, "runs", rows)], whole={"runs"})
+            # VA's 25 runs as the merges leave them: 1-10 and 11-20 a tier each, 21-24 and the newest each its own;
+            # NC's three runs, too few to merge, each its own
+            assert sorted(_files(store, "runs")) == sorted(
+                [
+                    tier_part("VA", 1, 1, 10),
+                    tier_part("VA", 1, 11, 20),
+                    *(tier_part("VA", 0, run, run) for run in range(21, 26)),
+                    *(tier_part("NC", 0, run, run) for run in range(1, 4)),
+                ]
+            )
+            assert await backend.merge() is None
+            assert _sorted(_version_rows(store, "runs", RUN_SCHEMA), _RUN_KEY).equals(_sorted(rows, _RUN_KEY))
+            # a change after it lands in the tier holding its run
+            fix = rows.slice(30, 1).set_column(3, "votes", pa.array([-1], pa.int64()))
+            applied = await backend.apply([ChangePage(ROWS, "runs", fix)])
+            assert applied.parts == {"runs": {tier_part("VA", 1, 1, 10): True}}
+        finally:
+            await backend.close()
+
+
+_ODD_SCOPES = (
+    "O'Brien County",
+    "S\u00e3o Paulo",
+    "all",
+    "VA-r000000000001-000000000001-0",
+    "",
+    "x" * 200,
+    "a.b",
+    "NY-1",
+)
+
+
+class TestAnyScopeValueNamesAPart:
+    @pytest.mark.parametrize("rule", [BY_STATE, LOCATED], ids=["by-state", "located"])
+    async def test_scope_values_of_any_text_publish_and_name_their_parts(
+        self, store: SharedArrowStore, rule: PartRule
+    ) -> None:
+        backend = await _backend(store, ("results", SCHEMA, rule))
+        try:
+            count = len(_ODD_SCOPES)
+            rows = pa.table(
+                {
+                    "state": pa.array(list(_ODD_SCOPES), pa.string()),
+                    "office_key": pa.array([f"race{n}" for n in range(count)], pa.string()),
+                    "candidate_id": pa.array(np.arange(count), pa.int64()),
+                    "votes": pa.array(np.arange(count), pa.int64()),
+                }
+            )
+            await backend.apply([ChangePage(ROWS, "results", rows)])
+            parts = sorted(_files(store, "results"))
+            assert parts == sorted(part_name(scope) for scope in _ODD_SCOPES)
+            assert sorted(scope for scope in (scope_of_part(part) for part in parts) if scope is not None) == sorted(
+                scope for scope in _ODD_SCOPES if len(scope) < 90
+            )
+            # a key of one (without its scope column, for the located table) finds its part
+            gone = rows.slice(0, 1).select(list(rule.key))
+            applied = await backend.apply([ChangePage(KEYS, "results", _as_text(gone))])
+            assert applied.parts == {"results": {part_name(_ODD_SCOPES[0]): False}}
+            assert _sorted(_version_rows(store, "results", SCHEMA), _KEY).equals(_sorted(rows.slice(1), _KEY))
+        finally:
+            await backend.close()
+
+
+class TestAWholeChangeInArrow:
+    """a whole change of a per-run table (a cold start, a reload), its runs routed to their final tiers, its instant
+    key column respelled and a scope value escaped: every row's work in Arrow and NumPy. The NumPy the settle of a
+    change's own rows makes (key codes, their sort, row numbers) is about 50 bytes a row (``TestArrowEndToEnd``), so
+    the bound is that and a margin; one Python object a row (a 28-byte int and its list's slot, or a 60-byte string a
+    respelled instant) would pass it by 7-12 MB."""
+
+    _ROWS = 200_000
+
+    def test_a_whole_change_makes_no_python_object_a_row(self, store: SharedArrowStore) -> None:
+        schema = pa.schema(
+            [
+                pa.field("state", pa.string()),
+                pa.field("run_id", pa.int64()),
+                pa.field("at", pa.string()),
+                pa.field("candidate_id", pa.int64()),
+                pa.field("votes", pa.int64()),
+            ]
+        )
+        rule = PartRule("runs", ("state", "run_id", "at", "candidate_id"), scope_column="state", run_column="run_id")
+        rng = np.random.default_rng(4)
+        count = self._ROWS
+        seconds = pa.array(rng.integers(1_793_750_000, 1_793_760_000, count) * 1_000_000, pa.int64())
+        rows = pa.table(
+            {
+                "state": pa.array(["O'Brien County", "VA", "NC", "GA", "PA"], pa.string()).take(
+                    pa.array(rng.integers(0, 5, count))
+                ),
+                "run_id": pa.array(rng.integers(1, 41, count), pa.int64()),
+                "at": pc.strftime(pc.cast(seconds, pa.timestamp("us", tz="UTC")), format="%Y-%m-%dT%H:%M:%SZ"),
+                "candidate_id": pa.array(np.arange(count), pa.int64()),
+                "votes": pa.array(rng.integers(0, 1_000, count), pa.int64()),
+            }
+        )
+        pages = [ChangePage(ROWS, "runs", rows)]
+        plan = ApplyPlan(
+            root=str(store.root),
+            schemas=(("runs", schema),),
+            rules=(("runs", rule),),
+            pages=(("rows", "runs"),),
+            whole=frozenset({"runs"}),
+            hooks=None,
+            merges=ByCount(),
+            instants=(("runs", frozenset({"at"})),),
+        )
+        slot = store.reserve(512 << 20)
+        with store.handing({"p0": rows}) as handed, handed.mapped() as tables:
+            context = JobContext(version=None, result=slot, tables=tables)
+            outcome: list[Any] = []
+            peak = _python_bytes(lambda: outcome.append(apply_job(context, plan)))
+        segment = store.claim(slot)
+        assert segment is not None
+        segment.close()
+        # five scopes of 40 runs: 1-10, 11-20 and 21-30 a tier each, 31-39 and the newest their own
+        assert len(outcome[0].parts) == 5 * 13
+        assert peak < 14 << 20, f"{peak} bytes of Python objects for a whole change of {count} rows"
+        assert pages[0].rows.num_rows == count

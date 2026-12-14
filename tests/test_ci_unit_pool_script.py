@@ -10,6 +10,9 @@ it, not by reading it:
 - ``run``: the pool's outcome, ``passed``, ``failed`` or ``unreachable``, from testament's exit code
   and envelope. ``unreachable`` (the pool down or lost, no test failed) is what makes ci.yml run the
   shards; a genuine test failure never does. A retryable ending runs once more.
+- ``run loop_timing``: the same for the manifest's ``loop_timing`` suite (each batch alone on a quiet
+  runner). Its ``unreachable`` (no verdict, ``runners_loaded`` among the causes) makes ci.yml run the
+  tests serially on its own shared runner as the fallback.
 
 Self-contained: the script is staged in a miniature repo under ``tmp_path`` (it derives REPO_ROOT
 from its own location), and ``curl``, ``uv`` and ``testament`` are stand-in executables that serve
@@ -225,11 +228,13 @@ class _Stage:
                 (self.stage / f"run{n}.json").write_text(json.dumps(envelope))
             (self.stage / f"run{n}.code").write_text(str(code))
 
-    def go(self, mode: str, **env: str) -> _Run:
+    def go(self, mode: str, *args: str, **env: str) -> _Run:
         """Run the staged script.
 
         :param mode: ``route`` or ``run``
         :ptype mode: str
+        :param args: the arguments after the mode (``run``'s suite)
+        :ptype args: str
         :param env: the environment beyond PATH and the GitHub files; overrides the defaults
         :ptype env: str
         :return: what it did
@@ -254,7 +259,7 @@ class _Stage:
             **env,
         }
         result = subprocess.run(
-            ["bash", str(self.repo / "scripts" / "ci-unit-pool.sh"), mode],
+            ["bash", str(self.repo / "scripts" / "ci-unit-pool.sh"), mode, *args],
             cwd=self.root,
             env=environment,
             capture_output=True,
@@ -474,6 +479,122 @@ class TestTheRunsOutcome:
         assert "::error title=unit (testament pool)::2 test(s) failed or errored" in run.stdout
         assert "running the GitHub shards" not in run.stdout
         assert "Failed on the pool" in run.summary
+
+
+_RUNNERS_LOADED_75 = _unavailable("runners_loaded", retryable=True)
+
+
+class TestTheLoopTimingRun:
+    """``run loop_timing`` runs the manifest's exclusive suite, with the unit run's outcomes and exit codes."""
+
+    @pytest.mark.parametrize(
+        ("answers", "outcome", "exit_code", "runs"),
+        [
+            pytest.param([_PASSED], "passed", 0, 1, id="passed"),
+            pytest.param([_FAILED], "failed", 1, 1, id="a-test-failed"),
+            pytest.param([_RUNNERS_LOADED_75, _PASSED], "passed", 0, 2, id="no-quiet-runner-then-passed"),
+            pytest.param([_RUNNERS_LOADED_75, _RUNNERS_LOADED_75], "unreachable", 0, 2, id="no-quiet-runner-twice"),
+            pytest.param([_LOST, _LOST], "unreachable", 0, 2, id="connection-lost-twice"),
+            pytest.param([_NO_RUNNER], "unreachable", 0, 1, id="no-runner"),
+            pytest.param([_NOTHING_COLLECTED], "failed", 1, 1, id="nothing-collected"),
+            pytest.param([_FORBIDDEN], "failed", 1, 1, id="forbidden"),
+        ],
+    )
+    def test_the_outcome(
+        self,
+        stage: _Stage,
+        answers: list[tuple[int, dict[str, object] | None]],
+        outcome: str,
+        exit_code: int,
+        runs: int,
+    ) -> None:
+        """each ending's outcome, exit status and number of attempts, as for the unit suite.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param answers: what each run answers
+        :ptype answers: list[tuple[int, dict[str, object] | None]]
+        :param outcome: the outcome it must report
+        :ptype outcome: str
+        :param exit_code: the status it must exit with
+        :ptype exit_code: int
+        :param runs: how many times it must run the suite
+        :ptype runs: int
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(*answers)
+        run = stage.go("run", "loop_timing")
+        assert run.outputs.get("outcome") == outcome, run.stdout
+        assert run.returncode == exit_code, run.stdout
+        assert len(run.testament) == runs, run.testament
+
+    def test_the_run_is_the_loop_timing_suite_fresh_uncached_whole(self, stage: _Stage) -> None:
+        """the suite by name, a cold container, every test run, no local fallback, and no selection of its own.
+
+        No ``--``: the suite's own expression (``loop_timing and not integration ...``) and its
+        ``default_selection`` (``packages/`` and ``tests/``) are the selection, as the serial run's are.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_PASSED)
+        run = stage.go("run", "loop_timing")
+        args = run.testament[0].split()
+        assert args[0] == "run"
+        assert {"--fresh", "--no-cache", "--no-fallback", "--json=summary"} <= set(args)
+        assert args[args.index("--suite") + 1] == "loop_timing", args
+        assert "--" not in args, args
+        assert args[args.index("--junit-xml") + 1].endswith("/loop_timing.xml"), args
+        assert (stage.root / "out" / "loop_timing-envelope.json").exists()
+        assert "### loop_timing (testament pool" in run.summary
+
+    def test_no_verdict_says_the_fallback_runs_on_a_shared_runner(self, stage: _Stage) -> None:
+        """no quiet runner is no verdict, never a pass or a red: a warning and the summary name the fallback.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_RUNNERS_LOADED_75, _RUNNERS_LOADED_75)
+        run = stage.go("run", "loop_timing")
+        assert "::warning title=loop_timing route::the pool gave no verdict" in run.stdout
+        assert "::warning title=loop_timing route::the pool run ended retryable" in run.stdout
+        assert "title=unit route" not in run.stdout
+        assert "serially on this shared GitHub runner instead, as the fallback" in run.summary
+        assert "GitHub shards" not in run.stdout + run.summary
+        assert "runners_loaded" in run.outputs["why"]
+
+    def test_a_test_failure_is_named(self, stage: _Stage) -> None:
+        """a failure is an error annotation under the suite's own title, not a fallback.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_FAILED)
+        run = stage.go("run", "loop_timing")
+        assert "::error title=loop_timing (testament pool)::2 test(s) failed or errored" in run.stdout
+        assert "fallback" not in run.stdout
+        assert "Failed on the pool" in run.summary
+
+    def test_a_client_that_cannot_be_had_is_no_verdict(self, stage: _Stage) -> None:
+        """the console down means nothing ran: no verdict, so the fallback runs, never a pass.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.unreachable_console()
+        run = stage.go("run", "loop_timing")
+        assert run.outputs.get("outcome") == "unreachable", run.stdout
+        assert run.returncode == 0
+        assert run.testament == []
 
 
 class TestTheClientDownload:
@@ -720,14 +841,26 @@ class TestTheRoute:
         assert "::error title=unit route::pool unavailable at probe" in run.stdout
 
 
-def test_an_unknown_mode_is_refused(stage: _Stage) -> None:
-    """the script takes ``route`` or ``run`` and nothing else.
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["probe"], id="unknown-mode"),
+        pytest.param(["run", "integration"], id="unknown-suite"),
+        pytest.param(["route", "loop_timing"], id="route-takes-no-suite"),
+        pytest.param(["run", "loop_timing", "extra"], id="too-many"),
+    ],
+)
+def test_an_unknown_mode_is_refused(stage: _Stage, args: list[str]) -> None:
+    """the script takes ``route``, or ``run`` with ``default`` or ``loop_timing``, and nothing else.
 
     :param stage: the staged script
     :ptype stage: _Stage
+    :param args: the script's arguments
+    :ptype args: list[str]
     :return: nothing
     :rtype: None
     """
-    run = stage.go("probe")
+    run = stage.go(*args)
     assert run.returncode == 2
     assert "usage" in run.stdout
+    assert run.testament == []

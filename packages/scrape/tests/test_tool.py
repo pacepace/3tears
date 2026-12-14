@@ -12,29 +12,31 @@ import asyncio
 import json
 import logging
 import socket
+import textwrap
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
-import textwrap
-
 import pytest
-from packages.scrape.tests.scrape_tool_support import derived_target_id, holds_no_probe
-from packages.scrape.tests.egress_fakes import FakeEgress
-from packages.scrape.tests.pacer_fakes import FakeDelayPacer
 from pydantic import SecretStr
+from threetears.agent.tools.base_tool import ToolResult
+from threetears.core.collections.registry import CollectionRegistry
+from threetears.core.config import DefaultCoreConfig
 from threetears.models.circuit_breaker import CircuitBreaker, CircuitState
 from threetears.scrape.challenge import PageVerdict
 from threetears.scrape.circuit import BackoffPolicy, TargetCircuit
 from threetears.scrape.collections import ScrapeExtractionCollection, ScrapeRecipeCollection
+from threetears.scrape.driver import NavStep, RenderedPage, ScrapeDriver
 from threetears.scrape.health import ScrapeTargetHealthCollection
+from threetears.scrape.llm_retry import StructuredCallTimeoutError
 from threetears.scrape.robots import RobotsGate
 from threetears.scrape.session_state import record_session_state, seal_session_state
-from threetears.scrape.driver import NavStep, RenderedPage
-from threetears.scrape.llm_retry import StructuredCallTimeoutError
 from threetears.scrape.tool import MODEL_UNAVAILABLE_STATUS, ScrapeTool
-from threetears.core.collections.registry import CollectionRegistry
-from threetears.core.config import DefaultCoreConfig
+
+from packages.scrape.tests.egress_fakes import FakeEgress
+from packages.scrape.tests.pacer_fakes import FakeDelayPacer
+from packages.scrape.tests.scrape_tool_support import derived_target_id, holds_no_probe
 
 _test_registry = CollectionRegistry()
 _test_config = DefaultCoreConfig()
@@ -71,8 +73,7 @@ _ROWS_HTML = """
 _SINGLE_HTML = "<html><body><table><tr><td>Acme Corp</td><td>42</td></tr></table></body></html>"
 
 
-# parity-with: threetears.scrape.driver.ScrapeDriver
-class _FakeDriver:
+class _FakeDriver(ScrapeDriver):
     def __init__(
         self,
         html: str,
@@ -107,12 +108,11 @@ class _FakeDriver:
         wait_for: str | None = None,
         capture_network: bool = False,
         nav_steps: list[NavStep] | None = None,
-        # Accepted and ignored, like every other optional on this protocol. Fake-parity
-        # enforcement only requires the params production REQUIRES, so an optional added to
-        # ScrapeDriver does not fail the gate -- it fails at the first test that passes it.
-        # ScrapeDriver's contract is "accept the full signature, use what you need", so a
-        # stand-in that does not is not standing in for it.
-        session_state: dict[str, object] | None = None,
+        results_path: str | None = None,
+        fragment_field: str | None = None,
+        link_selector: str | None = None,
+        seen_urls: set[str] | None = None,
+        session_state: dict[str, Any] | None = None,
     ) -> RenderedPage:
         self.render_calls.append(url)
         self.wait_for_calls.append(wait_for)
@@ -129,14 +129,50 @@ class _FakeDriver:
         )
 
 
-def _collections():
+class _DriverPredatingSessionState(ScrapeDriver):
+    """A driver written against 0.19.x, before ``render`` took ``session_state``.
+
+    ``ScrapeDriver`` ships on PyPI as a pluggable contract, so drivers like this exist out of
+    tree, and the tool must still use them. Its ``render`` lacks the parameter on purpose:
+    that missing parameter is what every test using it is about.
+
+    :param page_html: what a render answers; ``None`` means a render must never be attempted
+    :ptype page_html: str | None
+    """
+
+    def __init__(self, page_html: str | None = None) -> None:
+        self._page_html = page_html
+
+    @property
+    def name(self) -> str:
+        return "old"
+
+    async def render(  # type: ignore[override]  # the pre-session_state signature IS the fixture
+        self,
+        url: str,
+        *,
+        timeout: float = 30.0,
+        wait_for: str | None = None,
+        capture_network: bool = False,
+        nav_steps: list[NavStep] | None = None,
+        results_path: str | None = None,
+        fragment_field: str | None = None,
+        link_selector: str | None = None,
+        seen_urls: set[str] | None = None,
+    ) -> RenderedPage:
+        if self._page_html is None:
+            raise AssertionError("a driver that cannot take a stored solve was rendered with one")
+        return RenderedPage(html=self._page_html, status=200, final_url=url, timing_ms=1.0)
+
+
+def _collections() -> tuple[ScrapeRecipeCollection, ScrapeExtractionCollection]:
     return (
         ScrapeRecipeCollection(get_registry(), get_config(), nats_client=None),
         ScrapeExtractionCollection(get_registry(), get_config(), nats_client=None),
     )
 
 
-async def _seed_recipe(recipe_collection, target_id: str, strategy: dict) -> None:
+async def _seed_recipe(recipe_collection: ScrapeRecipeCollection, target_id: str, strategy: dict[str, Any]) -> None:
     entity = recipe_collection.create(
         {
             "target_id": target_id,
@@ -153,7 +189,7 @@ _STORED_SOLVE_KEY = SecretStr("an-operator-master-key-for-the-stored-solve-tests
 _STORED_SOLVE_SCHEMA = {"employer": "str"}
 
 
-def _robots_file(body: str):
+def _robots_file(body: str) -> Callable[[str], Awaitable[tuple[int, str]]]:
     """A robots fetcher serving *body* for every origin."""
 
     async def _fetch(_url: str) -> tuple[int, str]:
@@ -168,7 +204,14 @@ async def _settle_background_tasks() -> None:
         await asyncio.sleep(0)
 
 
-async def _execute_with_a_stored_solve(driver, health, *, url: str, circuit=None, robots=None):
+async def _execute_with_a_stored_solve(
+    driver: ScrapeDriver,
+    health: ScrapeTargetHealthCollection,
+    *,
+    url: str,
+    circuit: TargetCircuit | None = None,
+    robots: RobotsGate | None = None,
+) -> ToolResult:
     """Run ``execute`` for a target a human has already solved, through backend ``"old"``.
 
     The solve is stored the way the operator flow stores one -- sealed under the tool's key in
@@ -195,30 +238,30 @@ async def _execute_with_a_stored_solve(driver, health, *, url: str, circuit=None
 class TestDeriveTargetId:
     """The recipe-reuse key an ad-hoc call is filed under, as the tool reports it."""
 
-    async def test_deterministic_for_the_same_url_and_schema(self):
+    async def test_deterministic_for_the_same_url_and_schema(self) -> None:
         assert await derived_target_id("https://x.gov", {"employer": "str"}) == await derived_target_id(
             "https://x.gov", {"employer": "str"}
         )
 
-    async def test_field_order_does_not_change_the_id(self):
+    async def test_field_order_does_not_change_the_id(self) -> None:
         assert await derived_target_id("https://x.gov", {"a": "str", "b": "int"}) == await derived_target_id(
             "https://x.gov", {"b": "int", "a": "str"}
         )
 
-    async def test_different_url_changes_the_id(self):
+    async def test_different_url_changes_the_id(self) -> None:
         assert await derived_target_id("https://x.gov", {"a": "str"}) != await derived_target_id(
             "https://y.gov", {"a": "str"}
         )
 
-    async def test_different_schema_changes_the_id(self):
+    async def test_different_schema_changes_the_id(self) -> None:
         assert await derived_target_id("https://x.gov", {"a": "str"}) != await derived_target_id(
             "https://x.gov", {"b": "str"}
         )
 
-    async def test_starts_with_adhoc_prefix(self):
+    async def test_starts_with_adhoc_prefix(self) -> None:
         assert (await derived_target_id("https://x.gov", {"a": "str"})).startswith("adhoc_")
 
-    async def test_a_caller_supplied_target_id_wins(self):
+    async def test_a_caller_supplied_target_id_wins(self) -> None:
         """The derivation is the fallback for an ad-hoc call, never an override of a named target."""
         recipe_collection, extraction_collection = _collections()
         await _seed_recipe(recipe_collection, "warn_named", {"selectors": _SINGLE_STRATEGY})
@@ -237,11 +280,12 @@ class TestDeriveTargetId:
             target_id="warn_named",
         )
 
+        assert result.metadata is not None
         assert result.metadata["target_id"] == "warn_named"
 
 
 class TestScrapeToolSchema:
-    def test_mcp_name_and_version(self):
+    def test_mcp_name_and_version(self) -> None:
         recipe_collection, extraction_collection = _collections()
         tool = ScrapeTool(
             recipe_collection=recipe_collection,
@@ -253,7 +297,7 @@ class TestScrapeToolSchema:
         assert tool.mcp_name() == "3tears.scrape"
         assert tool.mcp_version()
 
-    def test_schema_requires_url_and_field_schema(self):
+    def test_schema_requires_url_and_field_schema(self) -> None:
         recipe_collection, extraction_collection = _collections()
         tool = ScrapeTool(
             recipe_collection=recipe_collection,
@@ -269,7 +313,7 @@ class TestScrapeToolSchema:
 
 
 class TestScrapeToolExecute:
-    async def test_what_the_document_could_not_read_reaches_the_eval_loop(self):
+    async def test_what_the_document_could_not_read_reaches_the_eval_loop(self) -> None:
         """The eval loop decides what a partly read document's miss means; it has to be told."""
         recipe_collection, extraction_collection = _collections()
         driver = _FakeDriver(
@@ -295,7 +339,7 @@ class TestScrapeToolExecute:
             "PDF page images could not be rendered (RuntimeError)",
         ]
 
-    async def test_missing_url_is_an_error(self):
+    async def test_missing_url_is_an_error(self) -> None:
         recipe_collection, extraction_collection = _collections()
         tool = ScrapeTool(
             recipe_collection=recipe_collection,
@@ -310,7 +354,7 @@ class TestScrapeToolExecute:
         assert result.success is False
         assert "url" in (result.error or "")
 
-    async def test_missing_field_schema_is_an_error(self):
+    async def test_missing_field_schema_is_an_error(self) -> None:
         recipe_collection, extraction_collection = _collections()
         tool = ScrapeTool(
             recipe_collection=recipe_collection,
@@ -325,7 +369,7 @@ class TestScrapeToolExecute:
         assert result.success is False
         assert "field_schema" in (result.error or "")
 
-    async def test_invalid_field_schema_type_name_is_an_error(self):
+    async def test_invalid_field_schema_type_name_is_an_error(self) -> None:
         recipe_collection, extraction_collection = _collections()
         tool = ScrapeTool(
             recipe_collection=recipe_collection,
@@ -340,7 +384,7 @@ class TestScrapeToolExecute:
         assert result.success is False
         assert "employer" in (result.error or "")
 
-    async def test_unsupported_driver_backend_is_an_error(self):
+    async def test_unsupported_driver_backend_is_an_error(self) -> None:
         recipe_collection, extraction_collection = _collections()
         tool = ScrapeTool(
             recipe_collection=recipe_collection,
@@ -357,7 +401,7 @@ class TestScrapeToolExecute:
         assert result.success is False
         assert "not_a_real_backend" in (result.error or "")
 
-    async def test_render_failure_is_reported_not_raised(self):
+    async def test_render_failure_is_reported_not_raised(self) -> None:
         recipe_collection, extraction_collection = _collections()
         driver = _FakeDriver(_SINGLE_HTML, raise_exc=RuntimeError("connection refused"))
         tool = ScrapeTool(
@@ -373,7 +417,7 @@ class TestScrapeToolExecute:
         assert result.success is False
         assert "connection refused" in (result.error or "")
 
-    async def test_invalid_nav_steps_is_an_error(self):
+    async def test_invalid_nav_steps_is_an_error(self) -> None:
         recipe_collection, extraction_collection = _collections()
         tool = ScrapeTool(
             recipe_collection=recipe_collection,
@@ -392,7 +436,7 @@ class TestScrapeToolExecute:
         assert result.success is False
         assert "nav_steps" in (result.error or "")
 
-    async def test_single_record_extraction_via_seeded_recipe(self):
+    async def test_single_record_extraction_via_seeded_recipe(self) -> None:
         recipe_collection, extraction_collection = _collections()
         target_id = await derived_target_id("https://example.gov/warn", {"employer": "str", "affected_count": "int"})
         # single-record recipes wrap their strategy in a {"selectors": ...}
@@ -414,12 +458,13 @@ class TestScrapeToolExecute:
         )
 
         assert result.success is True
+        assert result.metadata is not None
         assert result.metadata["validation_status"] == "validated"
         assert result.metadata["target_id"] == target_id
         records = json.loads(result.content)["records"]
         assert records == [{"employer": "Acme Corp", "affected_count": 42}]
 
-    async def test_multi_row_extraction_via_seeded_recipe(self):
+    async def test_multi_row_extraction_via_seeded_recipe(self) -> None:
         recipe_collection, extraction_collection = _collections()
         target_id = await derived_target_id("https://example.gov/warn", {"employer": "str", "affected_count": "int"})
         await _seed_recipe(recipe_collection, target_id, _ROW_STRATEGY)
@@ -439,9 +484,10 @@ class TestScrapeToolExecute:
         )
 
         assert result.success is True
+        assert result.metadata is not None
         assert result.metadata["record_count"] == 2
 
-    async def test_wait_for_and_nav_steps_are_forwarded_to_the_driver(self):
+    async def test_wait_for_and_nav_steps_are_forwarded_to_the_driver(self) -> None:
         recipe_collection, extraction_collection = _collections()
         target_id = await derived_target_id("https://example.gov/warn", {"employer": "str", "affected_count": "int"})
         await _seed_recipe(recipe_collection, target_id, {"selectors": _SINGLE_STRATEGY})
@@ -464,7 +510,7 @@ class TestScrapeToolExecute:
         assert driver.wait_for_calls == [".content"]
         assert driver.nav_steps_calls == [[NavStep(action="click", selector="#search")]]
 
-    async def test_explicit_target_id_is_used_verbatim(self):
+    async def test_explicit_target_id_is_used_verbatim(self) -> None:
         recipe_collection, extraction_collection = _collections()
         await _seed_recipe(recipe_collection, "my_custom_id", {"selectors": _SINGLE_STRATEGY})
         driver = _FakeDriver(_SINGLE_HTML)
@@ -482,9 +528,10 @@ class TestScrapeToolExecute:
             target_id="my_custom_id",
         )
 
+        assert result.metadata is not None
         assert result.metadata["target_id"] == "my_custom_id"
 
-    async def test_repeated_call_reuses_the_recipe_with_no_new_candidate_generation(self):
+    async def test_repeated_call_reuses_the_recipe_with_no_new_candidate_generation(self) -> None:
         """The self-healing recipe-reuse contract: a second identical call
         against a target with a healthy recipe never regenerates candidates
         -- proven here via the seeded-recipe path producing consistent
@@ -508,6 +555,8 @@ class TestScrapeToolExecute:
             url="https://example.gov/warn", field_schema={"employer": "str", "affected_count": "int"}
         )
 
+        assert first.metadata is not None
+        assert second.metadata is not None
         assert first.metadata["target_id"] == second.metadata["target_id"] == target_id
         assert first.content == second.content
         recipe = await recipe_collection.get(target_id)
@@ -524,7 +573,7 @@ class TestScrapeToolFetchHealth:
     the eval loop directly.
     """
 
-    async def test_a_wall_keeps_the_recipe_when_a_health_collection_is_supplied(self):
+    async def test_a_wall_keeps_the_recipe_when_a_health_collection_is_supplied(self) -> None:
         recipe_collection, extraction_collection = _collections()
         health_collection = ScrapeTargetHealthCollection(get_registry(), get_config(), nats_client=None)
         target_id = await derived_target_id("https://example.gov/walled", {"employer": "str"})
@@ -543,9 +592,9 @@ class TestScrapeToolFetchHealth:
         )
         seen: list[str] = []
 
-        def _capture(*_args, **_kwargs):
-            def _with_structured_output(_schema, **_kw):
-                async def _ainvoke(prompt):
+        def _capture(*_args: object, **_kwargs: object) -> SimpleNamespace:
+            def _with_structured_output(_schema: object, **_kw: object) -> SimpleNamespace:
+                async def _ainvoke(prompt: str) -> object:
                     seen.append(prompt)
                     return verdict
 
@@ -570,7 +619,7 @@ class TestScrapeToolFetchHealth:
         assert seen, "the tool never reached the classifier"
         assert "HTTP status 503" in seen[0], "the tool held the status and did not pass it to the classifier"
 
-    async def test_without_a_health_collection_the_tool_behaves_exactly_as_before(self):
+    async def test_without_a_health_collection_the_tool_behaves_exactly_as_before(self) -> None:
         """The default, and every pre-existing caller. No classification, no model call at all."""
         recipe_collection, extraction_collection = _collections()
         target_id = await derived_target_id("https://example.gov/unwatched", {"employer": "str"})
@@ -594,8 +643,7 @@ class TestScrapeToolFetchHealth:
         assert recipe.consecutive_validation_failures == 1
 
 
-# parity-with: threetears.scrape.driver.ScrapeDriver
-class _WallDriver:
+class _WallDriver(ScrapeDriver):
     """A wall that renders a fresh per-request id every time, like a real interstitial.
 
     This is the shape that defeats the classifier's verdict cache: the cache keys on a
@@ -618,7 +666,11 @@ class _WallDriver:
         wait_for: str | None = None,
         capture_network: bool = False,
         nav_steps: list[NavStep] | None = None,
-        session_state: dict[str, object] | None = None,
+        results_path: str | None = None,
+        fragment_field: str | None = None,
+        link_selector: str | None = None,
+        seen_urls: set[str] | None = None,
+        session_state: dict[str, Any] | None = None,
     ) -> RenderedPage:
         del timeout, wait_for, capture_network, nav_steps
         self.render_calls += 1
@@ -642,7 +694,14 @@ class TestScrapeToolFetchCircuit:
     """
 
     @staticmethod
-    def _tool(driver, circuit, recipe_collection, extraction_collection, health_collection, **kwargs):
+    def _tool(
+        driver: ScrapeDriver,
+        circuit: TargetCircuit,
+        recipe_collection: ScrapeRecipeCollection,
+        extraction_collection: ScrapeExtractionCollection,
+        health_collection: ScrapeTargetHealthCollection,
+        **kwargs: Any,
+    ) -> ScrapeTool:
         return ScrapeTool(
             recipe_collection=recipe_collection,
             extraction_collection=extraction_collection,
@@ -654,7 +713,7 @@ class TestScrapeToolFetchCircuit:
             block_private_hosts=False,
         )
 
-    async def test_a_repeatedly_blocked_target_stops_being_fetched_and_stops_being_classified(self):
+    async def test_a_repeatedly_blocked_target_stops_being_fetched_and_stops_being_classified(self) -> None:
         recipe_collection, extraction_collection = _collections()
         health_collection = ScrapeTargetHealthCollection(get_registry(), get_config(), nats_client=None)
         url = "https://example.gov/decay"
@@ -674,9 +733,9 @@ class TestScrapeToolFetchCircuit:
         )
         classifications: list[str] = []
 
-        def _capture(*_args, **_kwargs):
-            def _with_structured_output(_schema, **_kw):
-                async def _ainvoke(prompt):
+        def _capture(*_args: object, **_kwargs: object) -> SimpleNamespace:
+            def _with_structured_output(_schema: object, **_kw: object) -> SimpleNamespace:
+                async def _ainvoke(prompt: str) -> object:
                     classifications.append(prompt)
                     return verdict
 
@@ -695,6 +754,7 @@ class TestScrapeToolFetchCircuit:
         )
         assert all(not r.success for r in results)
         assert "backing off" in (results[-1].error or "")
+        assert results[-1].metadata is not None
         assert results[-1].metadata["circuit_state"] == "open"
         assert results[-1].metadata["retry_after_seconds"] > 0
 
@@ -705,7 +765,7 @@ class TestScrapeToolFetchCircuit:
         assert recipe is not None
         assert recipe.consecutive_validation_failures == 0, "a wall counted against the recipe"
 
-    async def test_a_suppressed_poll_persists_no_extraction(self):
+    async def test_a_suppressed_poll_persists_no_extraction(self) -> None:
         """Backing off harder must not write more rows than backing off less.
 
         A suppressed poll made no observation. Persisting one anyway would mean the emptier
@@ -734,7 +794,7 @@ class TestScrapeToolFetchCircuit:
         assert json.loads(result.content)["validation_status"] == "backoff"
         assert await extraction_collection.get(target_id) is None
 
-    async def test_a_target_that_comes_back_clears_its_circuit(self):
+    async def test_a_target_that_comes_back_clears_its_circuit(self) -> None:
         """One good fetch is enough. A recovered target must not stay half-suppressed."""
         recipe_collection, extraction_collection = _collections()
         health_collection = ScrapeTargetHealthCollection(get_registry(), get_config(), nats_client=None)
@@ -757,7 +817,7 @@ class TestScrapeToolFetchCircuit:
         assert row.consecutive_fetch_failures == 0
         assert row.blocked_until is None
 
-    async def test_a_render_that_never_returns_a_page_counts_as_a_fetch_failure(self):
+    async def test_a_render_that_never_returns_a_page_counts_as_a_fetch_failure(self) -> None:
         """A target that stops responding backs off too; it is just not recorded as walled."""
         recipe_collection, extraction_collection = _collections()
         health_collection = ScrapeTargetHealthCollection(get_registry(), get_config(), nats_client=None)
@@ -786,9 +846,10 @@ class TestScrapeToolFetchCircuit:
         assert json.loads(third.content)["validation_status"] == "backoff", (
             "a suppressed poll on a circuit opened by transport failures reported the target as walled"
         )
+        assert third.metadata is not None
         assert third.metadata["validation_status"] == "backoff"
 
-    async def test_an_eval_loop_that_raises_does_not_strand_the_targets_probe(self):
+    async def test_an_eval_loop_that_raises_does_not_strand_the_targets_probe(self) -> None:
         """The permitted path's version of the stranding the suppressed path already handles.
 
         A permitted decision can promote the in-process breaker to HALF_OPEN and mark its
@@ -834,7 +895,7 @@ class TestScrapeToolFetchCircuit:
             "caller is told to retry immediately into a circuit that cannot admit it"
         )
 
-    async def test_a_cancelled_render_does_not_strand_the_targets_probe(self):
+    async def test_a_cancelled_render_does_not_strand_the_targets_probe(self) -> None:
         """The same strand, in the longest await of the function, via the one exception class
         the driver's own handler does not catch.
 
@@ -876,7 +937,7 @@ class TestScrapeToolFetchCircuit:
         )
         assert row is None or row.circuit_state == "closed"
 
-    async def test_a_cancellation_while_recording_the_failure_still_releases_the_probe(self):
+    async def test_a_cancellation_while_recording_the_failure_still_releases_the_probe(self) -> None:
         """A cancellation inside the failure REPORT, and the third strand in this family.
 
         A render that fails with an ordinary exception is handled by reporting the fetch
@@ -908,7 +969,7 @@ class TestScrapeToolFetchCircuit:
             "a cancellation inside the failure report escaped the guard and left the in-process breaker holding a probe"
         )
 
-    async def test_a_refusal_before_the_driver_call_still_releases_the_probe(self):
+    async def test_a_refusal_before_the_driver_call_still_releases_the_probe(self) -> None:
         """The fifth strand, and the one the single guard structurally cannot catch.
 
         The four above are cancellations, which is why one `except BaseException` closed them:
@@ -932,21 +993,11 @@ class TestScrapeToolFetchCircuit:
         target_id = await derived_target_id(url, schema)
         await _seed_recipe(recipe_collection, target_id, {"selectors": _SINGLE_STRATEGY})
 
-        class _PreSessionStateDriver:
-            """# parity-with: threetears.scrape.driver.ScrapeDriver"""
-
-            @property
-            def name(self) -> str:
-                return "old"
-
-            async def render(self, url: str, *, timeout: float = 30.0, wait_for: str | None = None):
-                raise AssertionError("the render must not be attempted once the mismatch is known")
-
         breaker = CircuitBreaker(target_id, failure_threshold=1, recovery_timeout_seconds=0.0)
         breaker.record_failure()
         circuit = TargetCircuit(health_collection, breaker_for=lambda _target: breaker)
         tool = self._tool(
-            _PreSessionStateDriver(),
+            _DriverPredatingSessionState(),
             circuit,
             recipe_collection,
             extraction_collection,
@@ -972,13 +1023,13 @@ class TestScrapeToolFetchCircuit:
         )
 
     @staticmethod
-    def _robots_fetcher(body: str):
+    def _robots_fetcher(body: str) -> Callable[[str], Awaitable[tuple[int, str]]]:
         async def _fetch(_url: str) -> tuple[int, str]:
             return 200, body
 
         return _fetch
 
-    async def test_a_cancellation_during_the_crawl_delay_still_releases_the_probe(self):
+    async def test_a_cancellation_during_the_crawl_delay_still_releases_the_probe(self) -> None:
         """The fourth strand in this family, and the first one that is the EXPECTED case.
 
         The circuit admits a probe, then the crawl delay is waited before the render. That
@@ -1023,7 +1074,7 @@ class TestScrapeToolFetchCircuit:
             "a cancellation was persisted as a fetch failure for a target that did nothing wrong"
         )
 
-    async def test_without_a_circuit_nothing_is_suppressed(self):
+    async def test_without_a_circuit_nothing_is_suppressed(self) -> None:
         """The default, and every pre-existing caller: every call fetches, as it always did."""
         recipe_collection, extraction_collection = _collections()
         url = "https://example.gov/ungated"
@@ -1051,7 +1102,7 @@ class TestScrapeToolFetchCircuit:
 
 
 @pytest.mark.parametrize("driver_kind", ["api", "sidecar"], ids=["api-driver", "sidecar-driver"])
-def test_a_proxied_driver_with_an_unproxied_tool_says_so(caplog, driver_kind: str) -> None:
+def test_a_proxied_driver_with_an_unproxied_tool_says_so(caplog: pytest.LogCaptureFixture, driver_kind: str) -> None:
     """One security property, two wiring points, and getting only one right is invisible.
 
     The page leaves by TOR while the robots.txt read in front of it leaves by the container's
@@ -1092,7 +1143,7 @@ def test_a_proxied_driver_with_an_unproxied_tool_says_so(caplog, driver_kind: st
     )
 
 
-def test_matching_egress_on_both_says_nothing(caplog) -> None:
+def test_matching_egress_on_both_says_nothing(caplog: pytest.LogCaptureFixture) -> None:
     """The correct configuration must not be noisy, or the warning stops being read."""
     from threetears.core.collections.registry import CollectionRegistry
     from threetears.core.config import DefaultCoreConfig
@@ -1116,7 +1167,7 @@ def test_matching_egress_on_both_says_nothing(caplog) -> None:
     assert not caplog.records, f"the correct configuration was noisy: {[r.message for r in caplog.records]}"
 
 
-def _build_tool(caplog, **kwargs):
+def _build_tool(caplog: pytest.LogCaptureFixture, **kwargs: Any) -> list[str]:
     """Construct a ScrapeTool with the collections these warning tests do not care about.
 
     Returns the WARNING records emitted during construction, which is the only thing under test
@@ -1139,7 +1190,7 @@ def _build_tool(caplog, **kwargs):
     return [r.message for r in caplog.records]
 
 
-def test_a_proxied_tool_with_an_unproxied_driver_says_so(caplog) -> None:
+def test_a_proxied_tool_with_an_unproxied_driver_says_so(caplog: pytest.LogCaptureFixture) -> None:
     """The mirror case, and the more damaging one.
 
     With the gate proxied and the driver not, what leaves by the container's own address is the
@@ -1166,7 +1217,7 @@ def test_a_proxied_tool_with_an_unproxied_driver_says_so(caplog) -> None:
     )
 
 
-def test_the_backends_that_cannot_honour_an_exit_are_named(caplog) -> None:
+def test_the_backends_that_cannot_honour_an_exit_are_named(caplog: pytest.LogCaptureFixture) -> None:
     """The README points an operator at this warning, so the warning has to be worth pointing at.
 
     Most backends construct their own bare `httpx.AsyncClient` or launch a browser with no proxy
@@ -1194,7 +1245,7 @@ def test_the_backends_that_cannot_honour_an_exit_are_named(caplog) -> None:
     )
 
 
-def test_the_download_driver_is_named_even_though_it_defers_to_the_sidecar(caplog) -> None:
+def test_the_download_driver_is_named_even_though_it_defers_to_the_sidecar(caplog: pytest.LogCaptureFixture) -> None:
     """It declares no exit, so it is unproxied like the others -- but for a different reason.
 
     Every other unproxied backend builds its own client and reaches the target on the
@@ -1221,7 +1272,7 @@ def test_the_download_driver_is_named_even_though_it_defers_to_the_sidecar(caplo
     )
 
 
-def test_a_caller_supplied_proxied_gate_is_not_called_split(caplog) -> None:
+def test_a_caller_supplied_proxied_gate_is_not_called_split(caplog: pytest.LogCaptureFixture) -> None:
     """Reading the constructor argument called a correct configuration wrong.
 
     Passing a `RobotsGate` built with its own egress is the documented way to control how the
@@ -1244,7 +1295,7 @@ def test_a_caller_supplied_proxied_gate_is_not_called_split(caplog) -> None:
     assert not messages, f"a correctly proxied gate and driver were reported as split: {messages}"
 
 
-def test_a_disabled_gate_has_no_split_to_report(caplog) -> None:
+def test_a_disabled_gate_has_no_split_to_report(caplog: pytest.LogCaptureFixture) -> None:
     """With robots off there is no second request, so there is nothing to be split about.
 
     The old check would warn here, describing a robots.txt read that never happens.
@@ -1261,7 +1312,7 @@ def test_a_disabled_gate_has_no_split_to_report(caplog) -> None:
     assert not messages, f"warned about robots.txt reads for a tool with no robots gate: {messages}"
 
 
-def test_a_wrapper_driver_does_not_hide_its_inner_exit(caplog) -> None:
+def test_a_wrapper_driver_does_not_hide_its_inner_exit(caplog: pytest.LogCaptureFixture) -> None:
     """A wrapper reporting the base class's `None` lands on the safe-looking side.
 
     `NetworkCaptureDriver` wraps a real browser driver and performs no fetch of its own, so the
@@ -1302,8 +1353,8 @@ async def test_the_exit_a_page_came_through_reaches_the_health_row() -> None:
     from threetears.scrape.health import ScrapeTargetHealthCollection
     from threetears.scrape.tool import ScrapeTool
 
-    class _ExitReportingDriver:
-        """# parity-with: threetears.scrape.driver.ScrapeDriver"""
+    class _ExitReportingDriver(ScrapeDriver):
+        """Reports leaving by ``tor`` on a page nothing can be extracted from."""
 
         @property
         def name(self) -> str:
@@ -1383,29 +1434,6 @@ async def test_a_driver_predating_session_state_still_works() -> None:
     from threetears.core.config import DefaultCoreConfig
     from threetears.scrape.collections import ScrapeExtractionCollection, ScrapeRecipeCollection
 
-    class _PreSessionStateDriver:
-        """A driver as it would have been written before this bundle. Deliberately NOT
-        declaring session_state, which is the whole point."""
-
-        @property
-        def name(self) -> str:
-            return "old"
-
-        async def render(
-            self,
-            url: str,
-            *,
-            timeout: float = 30.0,
-            wait_for: str | None = None,
-            capture_network: bool = False,
-            nav_steps: list[NavStep] | None = None,
-            results_path: str | None = None,
-            fragment_field: str | None = None,
-            link_selector: str | None = None,
-            seen_urls: set[str] | None = None,
-        ) -> RenderedPage:
-            return RenderedPage(html=_SINGLE_HTML, status=200, final_url=url, timing_ms=1.0)
-
     reg, cfg = CollectionRegistry(), DefaultCoreConfig(collection_flush="ALWAYS")
     recipes = ScrapeRecipeCollection(reg, cfg, nats_client=None)
     url, schema = "https://example.gov/old-driver", {"employer": "str"}
@@ -1414,7 +1442,7 @@ async def test_a_driver_predating_session_state_still_works() -> None:
     tool = ScrapeTool(
         recipe_collection=recipes,
         extraction_collection=ScrapeExtractionCollection(reg, cfg, nats_client=None),
-        drivers={"nodriver": _PreSessionStateDriver()},  # type: ignore[dict-item]
+        drivers={"nodriver": _DriverPredatingSessionState(_SINGLE_HTML)},
         api_key="k",
         robots=None,
         block_private_hosts=False,
@@ -1442,31 +1470,15 @@ async def test_a_driver_that_cannot_take_a_solve_is_not_backed_off() -> None:
     from threetears.core.collections.registry import CollectionRegistry
     from threetears.core.config import DefaultCoreConfig
 
-    class _PreSessionStateDriver:
-        """# parity-with: threetears.scrape.driver.ScrapeDriver"""
-
-        @property
-        def name(self) -> str:
-            return "old"
-
-        async def render(
-            self,
-            url: str,
-            *,
-            timeout: float = 30.0,
-            wait_for: str | None = None,
-            capture_network: bool = False,
-            nav_steps: list[NavStep] | None = None,
-        ) -> RenderedPage:
-            raise AssertionError("the render must not be attempted once the mismatch is known")
-
     health = ScrapeTargetHealthCollection(CollectionRegistry(), DefaultCoreConfig(), nats_client=None)
     circuit = TargetCircuit(health, policy=BackoffPolicy(failure_threshold=1))
     pacer = FakeDelayPacer()
     gate = RobotsGate(fetch=_robots_file("User-agent: *\nCrawl-delay: 10\n"), delay_pacer=pacer)
     url = "https://example.gov/x"
 
-    result = await _execute_with_a_stored_solve(_PreSessionStateDriver(), health, url=url, circuit=circuit, robots=gate)
+    result = await _execute_with_a_stored_solve(
+        _DriverPredatingSessionState(), health, url=url, circuit=circuit, robots=gate
+    )
 
     assert result.success is False
     assert "does not accept session_state" in (result.error or ""), (
@@ -1500,21 +1512,11 @@ async def test_a_refused_fetch_does_not_charge_the_origins_clock() -> None:
     from threetears.core.config import DefaultCoreConfig
     from threetears.scrape.robots import RobotsGate
 
-    class _PreSessionStateDriver:
-        """# parity-with: threetears.scrape.driver.ScrapeDriver"""
-
-        @property
-        def name(self) -> str:
-            return "old"
-
-        async def render(self, url: str, *, timeout: float = 30.0, wait_for: str | None = None) -> RenderedPage:
-            raise AssertionError("the render must not be attempted once the mismatch is known")
-
     health = ScrapeTargetHealthCollection(CollectionRegistry(), DefaultCoreConfig(), nats_client=None)
     gate = RobotsGate(fetch=_robots_file("User-agent: *\nCrawl-delay: 10\n"))
 
     result = await _execute_with_a_stored_solve(
-        _PreSessionStateDriver(), health, url="https://example.gov/x", robots=gate
+        _DriverPredatingSessionState(), health, url="https://example.gov/x", robots=gate
     )
     assert "does not accept session_state" in (result.error or ""), "the refusal path was not the one taken"
 
@@ -1526,7 +1528,7 @@ async def test_a_refused_fetch_does_not_charge_the_origins_clock() -> None:
     )
 
 
-async def test_a_render_failure_logs_what_actually_went_wrong(caplog) -> None:
+async def test_a_render_failure_logs_what_actually_went_wrong(caplog: pytest.LogCaptureFixture) -> None:
     """This is the log line an operator reads when the fleet backs off.
 
     The same guard calls `record_unreachable` three lines down, which opens the durable circuit
@@ -1565,8 +1567,9 @@ async def test_a_render_failure_logs_what_actually_went_wrong(caplog) -> None:
         "the log line carries no traceback, so the failure that opened the circuit is "
         "indistinguishable from every other failure that opens it"
     )
-    assert record.extra_data["error_type"] == "TimeoutError", (
-        f"the error type is not filterable from the record: {getattr(record, 'extra_data', None)}"
+    extra_data: dict[str, Any] = getattr(record, "extra_data", {})
+    assert extra_data.get("error_type") == "TimeoutError", (
+        f"the error type is not filterable from the record: {extra_data or None}"
     )
 
 
@@ -1591,7 +1594,9 @@ def test_every_gate_is_handled_where_the_outcome_is_decided() -> None:
     # The gate enum's members, read from the module's source like the tail below rather than
     # imported: what this pins is the shape of the source, and a source-inspection test needs
     # no binding to the enum to read its member names.
-    module_source = _inspect.getsource(_inspect.getmodule(ScrapeTool))
+    tool_module = _inspect.getmodule(ScrapeTool)
+    assert tool_module is not None
+    module_source = _inspect.getsource(tool_module)
     (gate_class,) = (
         node for node in ast.parse(module_source).body if isinstance(node, ast.ClassDef) and node.name == "_Gate"
     )
@@ -1630,8 +1635,8 @@ async def test_a_driver_taking_kwargs_is_not_called_incompatible() -> None:
     to receive it is refused before its render.
     """
 
-    class _Forwards:
-        """# parity-with: threetears.scrape.driver.ScrapeDriver"""
+    class _Forwards(ScrapeDriver):
+        """A forwarding wrapper: everything it is given goes on in ``**kwargs``."""
 
         def __init__(self) -> None:
             self.session_states: list[Any] = []
@@ -1644,22 +1649,14 @@ async def test_a_driver_taking_kwargs_is_not_called_incompatible() -> None:
             self.session_states.append(kwargs.get("session_state"))
             raise NotImplementedError
 
-    class _Declines:
-        """# parity-with: threetears.scrape.driver.ScrapeDriver"""
-
-        @property
-        def name(self) -> str:
-            return "declines"
-
-        async def render(self, url: str, *, timeout: float = 30.0) -> RenderedPage:
-            raise AssertionError("a driver that cannot take the solve was called with one")
-
     def _health() -> ScrapeTargetHealthCollection:
         return ScrapeTargetHealthCollection(CollectionRegistry(), DefaultCoreConfig(), nats_client=None)
 
     forwards = _Forwards()
     forwarded = await _execute_with_a_stored_solve(forwards, _health(), url="https://example.gov/fwd")
-    declined = await _execute_with_a_stored_solve(_Declines(), _health(), url="https://example.gov/dec")
+    declined = await _execute_with_a_stored_solve(
+        _DriverPredatingSessionState(), _health(), url="https://example.gov/dec"
+    )
 
     assert "does not accept session_state" not in (forwarded.error or ""), "a forwarding driver was refused"
     assert len(forwards.session_states) == 1 and forwards.session_states[0] is not None, (
@@ -1679,12 +1676,11 @@ class TestEgressByName:
         resolved to, so the robots request reaching the registered exit's transport is the
         resolution, seen from outside.
         """
+        import httpx
         from threetears.core.collections.registry import CollectionRegistry
         from threetears.core.config import DefaultCoreConfig
         from threetears.core.egress import EgressRegistry
         from threetears.scrape.collections import ScrapeExtractionCollection, ScrapeRecipeCollection
-
-        import httpx
 
         url = "https://example.gov/warn"
         schema = {"employer": "str", "affected_count": "int"}
@@ -1742,7 +1738,7 @@ class TestTheFleetAndTheSiteBothBind:
     def _pacer(*, claimed: bool, retry_after: float = 0.0) -> FakeDelayPacer:
         return FakeDelayPacer(claimed=claimed, retry_after_seconds=retry_after)
 
-    async def _slept_waiting_for(self, pacer) -> list[float]:
+    async def _slept_waiting_for(self, pacer: FakeDelayPacer) -> list[float]:
         from threetears.core.collections.registry import CollectionRegistry
         from threetears.core.config import DefaultCoreConfig
         from threetears.scrape.collections import ScrapeExtractionCollection, ScrapeRecipeCollection
@@ -1775,7 +1771,7 @@ class TestTheFleetAndTheSiteBothBind:
             await tool.execute(url=url, field_schema=schema)
         return slept
 
-    async def test_the_fleets_longer_wait_wins(self):
+    async def test_the_fleets_longer_wait_wins(self) -> None:
         """Deleting the `max` silently discards the fleet's answer."""
         slept = await self._slept_waiting_for(self._pacer(claimed=False, retry_after=25.0))
 
@@ -1784,7 +1780,7 @@ class TestTheFleetAndTheSiteBothBind:
             f"the fleet owed 25s and this pod owed ~10s; the tool waited {slept[0]}s"
         )
 
-    async def test_a_suppressed_poll_takes_no_turn_at_all(self):
+    async def test_a_suppressed_poll_takes_no_turn_at_all(self) -> None:
         """The `and fetch_will_happen` guard, asserted where it lives.
 
         The gate-level version of this drives `RobotsGate` directly, and its own docstring says
@@ -1841,7 +1837,7 @@ class TestTheFleetAndTheSiteBothBind:
             "a suppressed poll spent the origin's shared token, so one walled target delays every sibling on that site"
         )
 
-    async def test_the_sites_longer_wait_wins(self):
+    async def test_the_sites_longer_wait_wins(self) -> None:
         """And a granted fleet turn must not shorten what the site itself asked for."""
         slept = await self._slept_waiting_for(self._pacer(claimed=True))
 
@@ -1860,7 +1856,7 @@ class TestACancelledPollReturnsItsTurn:
     fetch that never happened.
     """
 
-    async def test_a_cancellation_after_the_claim_gives_the_turn_back(self):
+    async def test_a_cancellation_after_the_claim_gives_the_turn_back(self) -> None:
         from threetears.core.collections.registry import CollectionRegistry
         from threetears.core.config import DefaultCoreConfig
         from threetears.scrape.collections import ScrapeExtractionCollection, ScrapeRecipeCollection
@@ -1901,7 +1897,7 @@ class TestACancelledPollReturnsItsTurn:
             "a cancelled poll kept the origin's shared turn, so a restart loop starves every other target on that site"
         )
 
-    async def test_a_refused_turn_is_not_given_back(self):
+    async def test_a_refused_turn_is_not_given_back(self) -> None:
         """A refusal consumed nothing, so refunding it credits the pod that DOES hold the turn.
 
         The sibling above covers a granted turn returned after a cancellation. This is the case
@@ -1948,7 +1944,7 @@ class TestACancelledPollReturnsItsTurn:
             "token another pod is currently holding"
         )
 
-    async def test_an_uncancelled_poll_keeps_its_turn(self):
+    async def test_an_uncancelled_poll_keeps_its_turn(self) -> None:
         """The turn is spent on a fetch that happened, so returning it would be wrong."""
         from threetears.core.collections.registry import CollectionRegistry
         from threetears.core.config import DefaultCoreConfig
@@ -2165,6 +2161,7 @@ class TestSsrfGuard:
         result = await tool.execute(url=url, field_schema={"employer": "str", "affected_count": "int"})
         # Reached the fetch/extract path (recipe reuse, no network) rather than being SSRF-refused.
         assert result.success is True
+        assert result.metadata is not None
         assert result.metadata["validation_status"] == "validated"
 
 
@@ -2176,7 +2173,7 @@ class TestScrapeToolModelOutage:
     so in ``error``, under its own status rather than as ``"failed"``.
     """
 
-    async def test_an_outage_is_answered_as_model_unavailable_and_persists_nothing(self):
+    async def test_an_outage_is_answered_as_model_unavailable_and_persists_nothing(self) -> None:
         recipe_collection, extraction_collection = _collections()
         health_collection = ScrapeTargetHealthCollection(get_registry(), get_config(), nats_client=None)
         url = "https://example.gov/model-down"
@@ -2195,8 +2192,8 @@ class TestScrapeToolModelOutage:
             block_private_hosts=False,
         )
 
-        def _down(*_args, **_kwargs):
-            async def _ainvoke(_prompt):
+        def _down(*_args: object, **_kwargs: object) -> SimpleNamespace:
+            async def _ainvoke(_prompt: object) -> None:
                 raise RuntimeError("provider down")
 
             return SimpleNamespace(with_structured_output=lambda _schema, **_kw: SimpleNamespace(ainvoke=_ainvoke))
@@ -2213,6 +2210,7 @@ class TestScrapeToolModelOutage:
             "validation_status": MODEL_UNAVAILABLE_STATUS,
             "records": [],
         }
+        assert result.metadata is not None
         assert result.metadata["validation_status"] == MODEL_UNAVAILABLE_STATUS
         assert result.error is not None
         assert result.error.startswith(
@@ -2226,7 +2224,7 @@ class TestScrapeToolModelOutage:
         assert health.circuit_state == "closed", "a fetched page is a reachable target, whatever the model did"
         assert health.consecutive_fetch_failures == 0
 
-    async def test_a_call_that_outlived_the_loops_deadline_is_answered_the_same_way(self):
+    async def test_a_call_that_outlived_the_loops_deadline_is_answered_the_same_way(self) -> None:
         recipe_collection, extraction_collection = _collections()
         url = "https://example.gov/model-hung"
         schema = {"employer": "str", "affected_count": "int"}
@@ -2244,6 +2242,7 @@ class TestScrapeToolModelOutage:
             result = await tool.execute(url=url, field_schema=schema)
 
         assert not result.success
+        assert result.metadata is not None
         assert result.metadata["validation_status"] == MODEL_UNAVAILABLE_STATUS
         assert result.error is not None
         assert "scrape multi-row judge: no answer within the 120.0s deadline" in result.error

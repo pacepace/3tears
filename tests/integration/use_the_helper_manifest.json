@@ -1,0 +1,5496 @@
+[
+ {
+  "args": [
+   "agent_id",
+   "consolidated_memory_id"
+  ],
+  "columns": [
+   "source_memory_id"
+  ],
+  "function": "MemoryConsolidationsCollection.find_sources",
+  "helper": "read_by",
+  "line": 4784,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'memory_consolidations', by={'agent_id': agent_id, 'consolidated_memory_id': consolidated_memory_id}, columns=('source_memory_id',), records=True)",
+  "old_sql": "SELECT source_memory_id FROM memory_consolidations WHERE agent_id = $1 AND consolidated_memory_id = $2",
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "consolidated_memory_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "memory_consolidations"
+ },
+ {
+  "args": [
+   "workspace_id",
+   "agent_id"
+  ],
+  "columns": null,
+  "function": "WorkspaceCollection.find_by_id",
+  "helper": "read_row",
+  "line": 208,
+  "method": "fetchrow",
+  "new_call": "read_row(self.required_l3_pool, 'workspaces', by={'workspace_id': workspace_id, 'agent_id': agent_id, 'date_deleted': None}, records=True)",
+  "old_sql": "SELECT * FROM workspaces WHERE workspace_id = $1 AND agent_id = $2 AND date_deleted IS NULL",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/collections.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "date_deleted",
+    "kind": "null",
+    "literal": null,
+    "param": null
+   }
+  ],
+  "table": "workspaces"
+ },
+ {
+  "args": [
+   "workspace_id",
+   "agent_id"
+  ],
+  "columns": null,
+  "function": "WorkspaceCollection.find_by_id_and_agent",
+  "helper": "read_row",
+  "line": 238,
+  "method": "fetchrow",
+  "new_call": "read_row(self.required_l3_pool, 'workspaces', by={'workspace_id': workspace_id, 'agent_id': agent_id}, records=True)",
+  "old_sql": "SELECT * FROM workspaces WHERE workspace_id = $1 AND agent_id = $2",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/collections.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "workspaces"
+ },
+ {
+  "args": [
+   "agent_id",
+   "name"
+  ],
+  "columns": null,
+  "function": "WorkspaceCollection.find_by_agent_and_name",
+  "helper": "read_row",
+  "line": 269,
+  "method": "fetchrow",
+  "new_call": "read_row(self.required_l3_pool, 'workspaces', by={'agent_id': agent_id, 'name': name}, records=True)",
+  "old_sql": "SELECT * FROM workspaces WHERE agent_id = $1 AND name = $2",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/collections.py",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "name",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "workspaces"
+ },
+ {
+  "args": [
+   "workspace_id",
+   "relative_path"
+  ],
+  "columns": null,
+  "function": "WorkspaceFileCollection.find_by_workspace_and_relative_path",
+  "helper": "read_row",
+  "line": 393,
+  "method": "fetchrow",
+  "new_call": "read_row(self.required_l3_pool, 'workspace_files', by={'workspace_id': workspace_id, 'relative_path': relative_path}, records=True)",
+  "old_sql": "SELECT * FROM workspace_files WHERE workspace_id = $1 AND relative_path = $2",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/collections.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "relative_path",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "workspace_files"
+ },
+ {
+  "args": [
+   "workspace_id"
+  ],
+  "columns": null,
+  "function": "WorkspaceFileCollection.find_by_workspace",
+  "helper": "read_by",
+  "line": 420,
+  "method": "fetch",
+  "new_call": "read_by(self.required_l3_pool, 'workspace_files', by={'workspace_id': workspace_id}, records=True)",
+  "old_sql": "SELECT * FROM workspace_files WHERE workspace_id = $1",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/collections.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "workspace_files"
+ },
+ {
+  "args": [
+   "datasource_id"
+  ],
+  "columns": null,
+  "function": "CapabilitySourceCollection.find_by_id",
+  "helper": "read_row",
+  "line": 503,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'datasources', by={'id': datasource_id}, records=True)",
+  "old_sql": "SELECT * FROM datasources WHERE id = $1",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "datasources"
+ },
+ {
+  "args": [
+   "datasource_id"
+  ],
+  "columns": [
+   "origin_datasource_id"
+  ],
+  "function": "CapabilitySourceCollection.resolve_origin_datasource_id",
+  "helper": "read_row",
+  "line": 539,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'datasources', by={'id': datasource_id}, columns=('origin_datasource_id',), records=True)",
+  "old_sql": "SELECT origin_datasource_id FROM datasources WHERE id = $1",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "datasources"
+ },
+ {
+  "args": [
+   "entity_id"
+  ],
+  "columns": null,
+  "function": "DataSourceTableCollection._select_row",
+  "helper": "read_row",
+  "line": 614,
+  "method": "fetchrow",
+  "new_call": "read_row(target, 'datasource_tables', by={'id': entity_id}, records=True)",
+  "old_sql": "SELECT * FROM datasource_tables WHERE id = $1",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "datasource_tables"
+ },
+ {
+  "args": [
+   "datasource_id",
+   "schema_name",
+   "table_name"
+  ],
+  "columns": null,
+  "function": "DataSourceTableCollection.get_by_natural_key",
+  "helper": "read_row",
+  "line": 769,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'datasource_tables', by={'datasource_id': datasource_id, 'schema_name': schema_name, 'table_name': table_name}, where=[Fragment('NOT \"gone\"')], records=True)",
+  "old_sql": "SELECT * FROM datasource_tables WHERE datasource_id = $1 AND schema_name = $2 AND table_name = $3 AND NOT \"gone\"",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "datasource_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "schema_name",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "table_name",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "table": "datasource_tables",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [],
+    "kind": "guard",
+    "literal": "NOT \"gone\"",
+    "param": null,
+    "params": []
+   }
+  ]
+ },
+ {
+  "args": [
+   "entity_id"
+  ],
+  "columns": null,
+  "function": "DataSourceColumnCollection._select_row",
+  "helper": "read_row",
+  "line": 770,
+  "method": "fetchrow",
+  "new_call": "read_row(target, 'datasource_columns', by={'id': entity_id}, records=True)",
+  "old_sql": "SELECT * FROM datasource_columns WHERE id = $1",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "datasource_columns"
+ },
+ {
+  "args": [
+   "datasource_id",
+   "schema_name",
+   "table_name",
+   "column_name"
+  ],
+  "columns": null,
+  "function": "DataSourceColumnCollection.get_by_natural_key",
+  "helper": "read_row",
+  "line": 855,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'datasource_columns', by={'datasource_id': datasource_id, 'schema_name': schema_name, 'table_name': table_name, 'column_name': column_name}, records=True)",
+  "old_sql": "\n                SELECT * FROM datasource_columns\n                WHERE datasource_id = $1\n                AND schema_name = $2\n                AND table_name = $3\n                AND column_name = $4\n                ",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "datasource_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "schema_name",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "table_name",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   },
+   {
+    "column": "column_name",
+    "kind": "param",
+    "literal": null,
+    "param": 4
+   }
+  ],
+  "table": "datasource_columns"
+ },
+ {
+  "args": [
+   "entity_id"
+  ],
+  "columns": null,
+  "function": "DataSourceSchemaDigestCollection._select_row",
+  "helper": "read_row",
+  "line": 940,
+  "method": "fetchrow",
+  "new_call": "read_row(target, 'datasource_schema_digests', by={'datasource_id': entity_id}, records=True)",
+  "old_sql": "SELECT * FROM datasource_schema_digests WHERE datasource_id = $1",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "datasource_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "datasource_schema_digests"
+ },
+ {
+  "args": [
+   "entity_id"
+  ],
+  "columns": null,
+  "function": "DataSourceRelationCollection._select_row",
+  "helper": "read_row",
+  "line": 1050,
+  "method": "fetchrow",
+  "new_call": "read_row(target, 'datasource_relations', by={'id': entity_id}, records=True)",
+  "old_sql": "SELECT * FROM datasource_relations WHERE id = $1",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "datasource_relations"
+ },
+ {
+  "args": [
+   "entity_id"
+  ],
+  "columns": null,
+  "function": "TableTemplateCollection._select_row",
+  "helper": "read_row",
+  "line": 1185,
+  "method": "fetchrow",
+  "new_call": "read_row(target, 'table_templates', by={'id': entity_id}, records=True)",
+  "old_sql": "SELECT * FROM table_templates WHERE id = $1",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "table_templates"
+ },
+ {
+  "args": [
+   "subject.path"
+  ],
+  "columns": [
+   "epoch"
+  ],
+  "function": "EpochClient.current",
+  "helper": "read_value",
+  "line": 261,
+  "method": "fetchval",
+  "new_call": "read_value(self._pool, 'config_epochs', by={'subject_path': subject.path}, column='epoch')",
+  "old_sql": "SELECT epoch FROM config_epochs WHERE subject_path = $1",
+  "path": "packages/epoch/src/threetears/epoch/client.py",
+  "pins": [
+   {
+    "column": "subject_path",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "config_epochs"
+ },
+ {
+  "args": [
+   "path"
+  ],
+  "columns": [
+   "epoch",
+   "previous_epoch"
+  ],
+  "function": "EpochClient.versions",
+  "helper": "read_row",
+  "line": 281,
+  "method": "fetchrow",
+  "new_call": "read_row(self._pool, 'config_epochs', by={'subject_path': path}, columns=('epoch', 'previous_epoch'), records=True)",
+  "old_sql": "SELECT epoch, previous_epoch FROM config_epochs WHERE subject_path = $1",
+  "path": "packages/epoch/src/threetears/epoch/client.py",
+  "pins": [
+   {
+    "column": "subject_path",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "config_epochs"
+ },
+ {
+  "args": [
+   "storage_thread_id",
+   "checkpoint_ns",
+   "checkpoint_id"
+  ],
+  "columns": [
+   "checkpoint_id",
+   "parent_checkpoint_id",
+   "type",
+   "checkpoint",
+   "metadata_"
+  ],
+  "function": "ThreeTierCheckpointSaver._l3_get_tuple",
+  "helper": "read_row",
+  "line": 1206,
+  "method": "fetchrow",
+  "new_call": "read_row(self._exec, 'checkpoints', by={'thread_id': storage_thread_id, 'checkpoint_ns': checkpoint_ns, 'checkpoint_id': checkpoint_id}, columns=('checkpoint_id', 'parent_checkpoint_id', 'type', 'checkpoint', 'metadata_'), records=True)",
+  "old_sql": "SELECT checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata_ FROM checkpoints WHERE thread_id = $1 AND checkpoint_ns = $2 AND checkpoint_id = $3",
+  "path": "packages/langgraph/src/threetears/langgraph/checkpoint.py",
+  "pins": [
+   {
+    "column": "thread_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "checkpoint_ns",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "checkpoint_id",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "table": "checkpoints"
+ },
+ {
+  "args": [
+   "grant_id"
+  ],
+  "columns": [
+   "grant_id",
+   "principal_type",
+   "principal_id",
+   "tool_name",
+   "permission",
+   "date_created"
+  ],
+  "function": "McpToolGrantCollection.read_grant",
+  "helper": "read_row",
+  "line": 245,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'mcp_tool_grants', by={'grant_id': grant_id}, columns=('grant_id', 'principal_type', 'principal_id', 'tool_name', 'permission', 'date_created'), records=True)",
+  "old_sql": "SELECT grant_id, principal_type, principal_id, tool_name, permission, date_created FROM mcp_tool_grants WHERE grant_id = $1",
+  "path": "packages/mcp/src/threetears/mcp/rbac.py",
+  "pins": [
+   {
+    "column": "grant_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "mcp_tool_grants"
+ },
+ {
+  "args": [
+   "job_id"
+  ],
+  "columns": [
+   "partition_key",
+   "job_id",
+   "kind",
+   "payload",
+   "schedule_type",
+   "schedule_config",
+   "status",
+   "next_fire_at",
+   "last_fired_at",
+   "missed_fire_policy",
+   "name",
+   "date_created",
+   "date_updated"
+  ],
+  "function": "ScheduledJobCollection.get_by_job_id",
+  "helper": "read_row",
+  "line": 431,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'scheduled_jobs', by={'job_id': job_id}, columns=('partition_key', 'job_id', 'kind', 'payload', 'schedule_type', 'schedule_config', 'status', 'next_fire_at', 'last_fired_at', 'missed_fire_policy', 'name', 'date_created', 'date_updated'), records=True)",
+  "old_sql": "SELECT partition_key, job_id, kind, payload, schedule_type, schedule_config, status, next_fire_at, last_fired_at, missed_fire_policy, name, date_created, date_updated FROM scheduled_jobs WHERE job_id = $1",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "job_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "table": "scheduled_jobs"
+ },
+ {
+  "args": [
+   "partition_key",
+   "job_id"
+  ],
+  "columns": [
+   "schedule_type",
+   "missed_fire_policy",
+   "last_fired_at"
+  ],
+  "function": "ScheduledJobCollection.update_schedule",
+  "helper": "read_row",
+  "line": 573,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'scheduled_jobs', by={'partition_key': partition_key, 'job_id': job_id}, columns=('schedule_type', 'missed_fire_policy', 'last_fired_at'), records=True)",
+  "old_sql": "SELECT schedule_type, missed_fire_policy, last_fired_at FROM scheduled_jobs WHERE partition_key = $1 AND job_id = $2",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "job_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "scheduled_jobs"
+ },
+ {
+  "args": [
+   "partition_key",
+   "job_id"
+  ],
+  "columns": [
+   "partition_key",
+   "job_id",
+   "kind",
+   "payload",
+   "schedule_type",
+   "schedule_config",
+   "status",
+   "next_fire_at",
+   "last_fired_at",
+   "missed_fire_policy",
+   "name",
+   "date_created",
+   "date_updated"
+  ],
+  "function": "ScheduledJobCollection._select_row",
+  "helper": "read_row",
+  "line": 192,
+  "method": "fetchrow",
+  "new_call": "read_row(target, 'scheduled_jobs', by={'partition_key': partition_key, 'job_id': job_id}, columns=('partition_key', 'job_id', 'kind', 'payload', 'schedule_type', 'schedule_config', 'status', 'next_fire_at', 'last_fired_at', 'missed_fire_policy', 'name', 'date_created', 'date_updated'), records=True)",
+  "old_sql": "SELECT partition_key, job_id, kind, payload, schedule_type, schedule_config, status, next_fire_at, last_fired_at, missed_fire_policy, name, date_created, date_updated FROM scheduled_jobs WHERE partition_key = $1 AND job_id = $2",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "job_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "scheduled_jobs"
+ },
+ {
+  "args": [
+   "partition_key",
+   "fire_id"
+  ],
+  "columns": [
+   "partition_key",
+   "fire_id",
+   "job_id",
+   "scheduled_fire_at",
+   "actual_fired_at",
+   "status",
+   "output",
+   "latency_ms",
+   "error",
+   "date_created"
+  ],
+  "function": "JobFireCollection._select_row",
+  "helper": "read_row",
+  "line": 852,
+  "method": "fetchrow",
+  "new_call": "read_row(target, 'job_fires', by={'partition_key': partition_key, 'fire_id': fire_id}, columns=('partition_key', 'fire_id', 'job_id', 'scheduled_fire_at', 'actual_fired_at', 'status', 'output', 'latency_ms', 'error', 'date_created'), records=True)",
+  "old_sql": "SELECT partition_key, fire_id, job_id, scheduled_fire_at, actual_fired_at, status, output, latency_ms, error, date_created FROM job_fires WHERE partition_key = $1 AND fire_id = $2",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "fire_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "job_fires"
+ },
+ {
+  "args": [
+   "workspace.id",
+   "rel"
+  ],
+  "columns": [
+   "content",
+   "sha256",
+   "version"
+  ],
+  "function": "_handle_watch_batch",
+  "helper": "read_row",
+  "line": 1042,
+  "method": "fetchrow",
+  "new_call": "read_row(conn, 'workspace_files', by={'workspace_id': workspace.id, 'relative_path': rel}, columns=('content', 'sha256', 'version'), records=True)",
+  "old_sql": "SELECT content, sha256, version FROM workspace_files WHERE workspace_id = $1 AND relative_path = $2",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/materialize.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "relative_path",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "workspace_files"
+ },
+ {
+  "args": [
+   "workspace.id",
+   "relative_path"
+  ],
+  "columns": [
+   "content",
+   "sha256",
+   "version"
+  ],
+  "function": "write_file_atomic",
+  "helper": "read_row",
+  "line": 690,
+  "method": "fetchrow",
+  "new_call": "read_row(conn, 'workspace_files', by={'workspace_id': workspace.id, 'relative_path': relative_path}, columns=('content', 'sha256', 'version'), records=True)",
+  "old_sql": "SELECT content, sha256, version FROM workspace_files WHERE workspace_id = $1 AND relative_path = $2",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/tools/helpers.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "relative_path",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "workspace_files"
+ },
+ {
+  "args": [
+   "agent_id",
+   "skill_id"
+  ],
+  "columns": [
+   "agent_id",
+   "skill_id",
+   "user_id",
+   "name",
+   "summary",
+   "body",
+   "tool",
+   "arguments",
+   "prompt_mode",
+   "tool_additions",
+   "tool_restrictions",
+   "trigger_keywords",
+   "tags",
+   "source",
+   "enabled",
+   "use_count",
+   "last_used_at",
+   "success_count",
+   "failure_count",
+   "last_failure_at",
+   "date_created",
+   "date_updated"
+  ],
+  "function": "AgentSkillCollection.fetch_from_store",
+  "helper": "read_row",
+  "line": 432,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'agent_skills', by={'agent_id': agent_id, 'skill_id': skill_id}, columns=_SKILL_INSERT_COLUMNS, records=True)",
+  "old_sql": "SELECT agent_id, skill_id, user_id, name, summary, body, tool, arguments, prompt_mode, tool_additions, tool_restrictions, trigger_keywords, tags, source, enabled, use_count, last_used_at, success_count, failure_count, last_failure_at, date_created, date_updated FROM agent_skills WHERE agent_id = $1 AND skill_id = $2",
+  "path": "packages/agent/skills/src/threetears/agent/skills/collections.py",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "skill_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "agent_skills"
+ },
+ {
+  "args": [
+   "agent_id",
+   "user_id",
+   "name"
+  ],
+  "columns": [
+   "agent_id",
+   "skill_id",
+   "user_id",
+   "name",
+   "summary",
+   "body",
+   "tool",
+   "arguments",
+   "prompt_mode",
+   "tool_additions",
+   "tool_restrictions",
+   "trigger_keywords",
+   "tags",
+   "source",
+   "enabled",
+   "use_count",
+   "last_used_at",
+   "success_count",
+   "failure_count",
+   "last_failure_at",
+   "date_created",
+   "date_updated"
+  ],
+  "function": "AgentSkillCollection.find_by_name_for_user",
+  "helper": "read_row",
+  "line": 556,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'agent_skills', by={'agent_id': agent_id, 'user_id': user_id, 'name': name}, columns=_SKILL_INSERT_COLUMNS, records=True)",
+  "old_sql": "SELECT agent_id, skill_id, user_id, name, summary, body, tool, arguments, prompt_mode, tool_additions, tool_restrictions, trigger_keywords, tags, source, enabled, use_count, last_used_at, success_count, failure_count, last_failure_at, date_created, date_updated FROM agent_skills WHERE agent_id = $1 AND user_id = $2 AND name = $3",
+  "path": "packages/agent/skills/src/threetears/agent/skills/collections.py",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "name",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "table": "agent_skills"
+ },
+ {
+  "args": [
+   "agent_id",
+   "invocation_id"
+  ],
+  "columns": [
+   "agent_id",
+   "invocation_id",
+   "skill_id",
+   "user_id",
+   "conversation_id",
+   "message_id",
+   "invocation_source",
+   "invoked_at",
+   "outcome",
+   "outcome_source",
+   "notes",
+   "outcome_notes"
+  ],
+  "function": "AgentSkillInvocationCollection.fetch_from_store",
+  "helper": "read_row",
+  "line": 877,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'agent_skill_invocations', by={'agent_id': agent_id, 'invocation_id': invocation_id}, columns=_INVOCATION_INSERT_COLUMNS, records=True)",
+  "old_sql": "SELECT agent_id, invocation_id, skill_id, user_id, conversation_id, message_id, invocation_source, invoked_at, outcome, outcome_source, notes, outcome_notes FROM agent_skill_invocations WHERE agent_id = $1 AND invocation_id = $2",
+  "path": "packages/agent/skills/src/threetears/agent/skills/collections.py",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "invocation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "table": "agent_skill_invocations"
+ },
+ {
+  "args": [
+   "workspace_id",
+   "relative_path",
+   "int(ref)"
+  ],
+  "columns": [
+   "version_id",
+   "workspace_id",
+   "relative_path",
+   "version",
+   "content",
+   "sha256",
+   "action",
+   "label",
+   "actor_id",
+   "correlation_id",
+   "date_created"
+  ],
+  "function": "resolve_ref",
+  "helper": "read_row",
+  "line": 840,
+  "method": "fetchrow",
+  "new_call": "read_row(with_options(conn, **kwargs), 'workspace_file_versions', by={'workspace_id': workspace_id, 'relative_path': relative_path, 'version': int(ref)}, columns=_VERSION_ROW_COLUMNS, records=True)",
+  "old_sql": "SELECT version_id, workspace_id, relative_path, version, content, sha256, action, label, actor_id, correlation_id, date_created FROM workspace_file_versions WHERE workspace_id = $1 AND relative_path = $2 AND version = $3",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/tools/helpers.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "relative_path",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "version",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "table": "workspace_file_versions"
+ },
+ {
+  "args": [
+   "cutoff",
+   "batch"
+  ],
+  "column": "expires_at",
+  "columns": null,
+  "function": "CoordinationCollection.sweep_expired",
+  "helper": "delete_before",
+  "key": [
+   "purpose",
+   "key"
+  ],
+  "new_call": "delete_before(self.schema.name, collection=self, key=('purpose', 'key'), column='expires_at', before=cutoff, page=int(batch), most_pages=1)",
+  "old_sql": "DELETE FROM coordination_counters WHERE (purpose, key) IN (SELECT purpose, key FROM coordination_counters WHERE expires_at IS NOT NULL AND expires_at < $1 LIMIT $2)",
+  "path": "packages/core/src/threetears/core/coordination/tables.py",
+  "pins": [],
+  "shape": "sweep",
+  "table": "coordination_counters",
+  "table_argument": "self.schema.name"
+ },
+ {
+  "args": [
+   "cutoff",
+   "batch"
+  ],
+  "column": "expires_at",
+  "columns": null,
+  "function": "CoordinationCollection.sweep_expired",
+  "helper": "delete_before",
+  "key": [
+   "purpose",
+   "key"
+  ],
+  "new_call": "delete_before(self.schema.name, collection=self, key=('purpose', 'key'), column='expires_at', before=cutoff, page=int(batch), most_pages=1)",
+  "old_sql": "DELETE FROM coordination_claims WHERE (purpose, key) IN (SELECT purpose, key FROM coordination_claims WHERE expires_at IS NOT NULL AND expires_at < $1 LIMIT $2)",
+  "path": "packages/core/src/threetears/core/coordination/tables.py",
+  "pins": [],
+  "shape": "sweep",
+  "table": "coordination_claims",
+  "table_argument": "self.schema.name"
+ },
+ {
+  "args": [
+   "cutoff",
+   "batch"
+  ],
+  "column": "expires_at",
+  "columns": null,
+  "function": "CoordinationCollection.sweep_expired",
+  "helper": "delete_before",
+  "key": [
+   "purpose",
+   "key"
+  ],
+  "new_call": "delete_before(self.schema.name, collection=self, key=('purpose', 'key'), column='expires_at', before=cutoff, page=int(batch), most_pages=1)",
+  "old_sql": "DELETE FROM coordination_redemptions WHERE (purpose, key) IN (SELECT purpose, key FROM coordination_redemptions WHERE expires_at IS NOT NULL AND expires_at < $1 LIMIT $2)",
+  "path": "packages/core/src/threetears/core/coordination/tables.py",
+  "pins": [],
+  "shape": "sweep",
+  "table": "coordination_redemptions",
+  "table_argument": "self.schema.name"
+ },
+ {
+  "args": [
+   "agent_id",
+   "skill_id"
+  ],
+  "columns": null,
+  "function": "AgentSkillCollection.delete_from_store",
+  "helper": "delete_keyed",
+  "line": 379,
+  "method": "execute",
+  "new_call": "delete_keyed(self.l3_pool, 'agent_skills', by={'agent_id': agent_id, 'skill_id': skill_id})",
+  "old_sql": "DELETE FROM agent_skills WHERE agent_id = $1 AND skill_id = $2",
+  "path": "packages/agent/skills/src/threetears/agent/skills/collections.py",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "skill_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "agent_skills"
+ },
+ {
+  "args": [
+   "agent_id",
+   "invocation_id"
+  ],
+  "columns": null,
+  "function": "AgentSkillInvocationCollection.delete_from_store",
+  "helper": "delete_keyed",
+  "line": 382,
+  "method": "execute",
+  "new_call": "delete_keyed(self.l3_pool, 'agent_skill_invocations', by={'agent_id': agent_id, 'invocation_id': invocation_id})",
+  "old_sql": "DELETE FROM agent_skill_invocations WHERE agent_id = $1 AND invocation_id = $2",
+  "path": "packages/agent/skills/src/threetears/agent/skills/collections.py",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "invocation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "agent_skill_invocations"
+ },
+ {
+  "args": [
+   "agent_id",
+   "invocation_id",
+   "outcome",
+   "source"
+  ],
+  "columns": null,
+  "function": "AgentSkillInvocationCollection.set_outcome",
+  "helper": "update_keyed",
+  "line": 1181,
+  "method": "execute",
+  "new_call": "update_keyed(self.l3_pool, 'agent_skill_invocations', values={'outcome': outcome, 'outcome_source': source}, by={'agent_id': agent_id, 'invocation_id': invocation_id})",
+  "old_sql": "UPDATE agent_skill_invocations SET outcome = $3, outcome_source = $4 WHERE agent_id = $1 AND invocation_id = $2",
+  "path": "packages/agent/skills/src/threetears/agent/skills/collections.py",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "invocation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "sets": [
+   {
+    "column": "outcome",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   },
+   {
+    "column": "outcome_source",
+    "kind": "param",
+    "literal": null,
+    "param": 4
+   }
+  ],
+  "shape": "write",
+  "table": "agent_skill_invocations"
+ },
+ {
+  "args": [
+   "conversation_id",
+   "cid",
+   "now"
+  ],
+  "columns": null,
+  "function": "ContextItemCollection.touch",
+  "helper": "update_keyed",
+  "line": 392,
+  "method": "execute",
+  "new_call": "update_keyed(self.l3_pool, 'context_items', values={'date_accessed': now}, by={'conversation_id': conversation_id, 'context_id': cid})",
+  "old_sql": "UPDATE context_items SET date_accessed = $3 WHERE conversation_id = $1 AND context_id = $2",
+  "path": "packages/agent/tools/src/threetears/agent/tools/collections.py",
+  "pins": [
+   {
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "context_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "sets": [
+   {
+    "column": "date_accessed",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "shape": "write",
+  "table": "context_items"
+ },
+ {
+  "args": [
+   "workspace.id",
+   "rel"
+  ],
+  "columns": null,
+  "function": "_seed_l3_disk_wins",
+  "helper": "delete_keyed",
+  "line": 209,
+  "method": "execute",
+  "new_call": "delete_keyed(conn, 'workspace_files', by={'workspace_id': workspace.id, 'relative_path': rel})",
+  "old_sql": "\nDELETE FROM workspace_files\nWHERE workspace_id = $1 AND relative_path = $2\n",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/materialize.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "relative_path",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "workspace_files"
+ },
+ {
+  "args": [
+   "workspace.id",
+   "rel"
+  ],
+  "columns": null,
+  "function": "_capture_back",
+  "helper": "delete_keyed",
+  "line": 209,
+  "method": "execute",
+  "new_call": "delete_keyed(conn, 'workspace_files', by={'workspace_id': workspace.id, 'relative_path': rel})",
+  "old_sql": "\nDELETE FROM workspace_files\nWHERE workspace_id = $1 AND relative_path = $2\n",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/materialize.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "relative_path",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "workspace_files"
+ },
+ {
+  "args": [
+   "workspace.id",
+   "rel"
+  ],
+  "columns": null,
+  "function": "_handle_watch_batch",
+  "helper": "delete_keyed",
+  "line": 209,
+  "method": "execute",
+  "new_call": "delete_keyed(conn, 'workspace_files', by={'workspace_id': workspace.id, 'relative_path': rel})",
+  "old_sql": "\nDELETE FROM workspace_files\nWHERE workspace_id = $1 AND relative_path = $2\n",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/materialize.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "relative_path",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "workspace_files"
+ },
+ {
+  "args": [
+   "now",
+   "workspace.id",
+   "workspace.agent_id"
+  ],
+  "columns": null,
+  "function": "WorkspaceDeleteTool.execute",
+  "helper": "update_keyed",
+  "line": 65,
+  "method": "execute",
+  "new_call": "update_keyed(conn, 'workspaces', values={'date_deleted': now, 'date_updated': now}, by={'workspace_id': workspace.id, 'agent_id': workspace.agent_id})",
+  "old_sql": "UPDATE workspaces SET date_deleted = $1, date_updated = $1 WHERE workspace_id = $2 AND agent_id = $3",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/tools/workspace_delete.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "sets": [
+   {
+    "column": "date_deleted",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "date_updated",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "shape": "write",
+  "table": "workspaces"
+ },
+ {
+  "args": [
+   "workspace_id",
+   "relative"
+  ],
+  "columns": null,
+  "function": "WorkspaceResetTool._apply_reset",
+  "helper": "delete_keyed",
+  "line": 87,
+  "method": "execute",
+  "new_call": "delete_keyed(conn, 'workspace_files', by={'workspace_id': workspace_id, 'relative_path': relative})",
+  "old_sql": "DELETE FROM workspace_files WHERE workspace_id = $1 AND relative_path = $2",
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/tools/workspace_reset.py",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "relative_path",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "workspace_files"
+ },
+ {
+  "args": [
+   "entity_id"
+  ],
+  "columns": null,
+  "function": "DataSourceColumnCollection.delete_from_store",
+  "helper": "delete_keyed",
+  "line": 808,
+  "method": "execute",
+  "new_call": "delete_keyed(self.l3_pool, 'datasource_columns', by={'id': entity_id})",
+  "old_sql": "DELETE FROM datasource_columns WHERE id = $1",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "datasource_columns"
+ },
+ {
+  "args": [
+   "entity_id"
+  ],
+  "columns": null,
+  "function": "DataSourceSchemaDigestCollection.delete_from_store",
+  "helper": "delete_keyed",
+  "line": 969,
+  "method": "execute",
+  "new_call": "delete_keyed(self.l3_pool, 'datasource_schema_digests', by={'datasource_id': entity_id})",
+  "old_sql": "DELETE FROM datasource_schema_digests WHERE datasource_id = $1",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "datasource_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "datasource_schema_digests"
+ },
+ {
+  "args": [
+   "entity_id"
+  ],
+  "columns": null,
+  "function": "DataSourceRelationCollection.delete_from_store",
+  "helper": "delete_keyed",
+  "line": 1080,
+  "method": "execute",
+  "new_call": "delete_keyed(self.l3_pool, 'datasource_relations', by={'id': entity_id})",
+  "old_sql": "DELETE FROM datasource_relations WHERE id = $1",
+  "path": "packages/datasources/src/threetears/datasources/collections.py",
+  "pins": [
+   {
+    "column": "id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "datasource_relations"
+ },
+ {
+  "args": [
+   "partition_key",
+   "job_id"
+  ],
+  "columns": null,
+  "function": "ScheduledJobCollection.delete_from_store",
+  "helper": "delete_keyed",
+  "line": 117,
+  "method": "execute",
+  "new_call": "delete_keyed(self.l3_pool, 'scheduled_jobs', by={'partition_key': partition_key, 'job_id': job_id})",
+  "old_sql": "DELETE FROM scheduled_jobs WHERE partition_key = $1 AND job_id = $2",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "job_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "scheduled_jobs"
+ },
+ {
+  "args": [
+   "partition_key",
+   "fire_id"
+  ],
+  "columns": null,
+  "function": "JobFireCollection.delete_from_store",
+  "helper": "delete_keyed",
+  "line": 120,
+  "method": "execute",
+  "new_call": "delete_keyed(self.l3_pool, 'job_fires', by={'partition_key': partition_key, 'fire_id': fire_id})",
+  "old_sql": "DELETE FROM job_fires WHERE partition_key = $1 AND fire_id = $2",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "fire_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "sets": [],
+  "shape": "write",
+  "table": "job_fires"
+ },
+ {
+  "args": [
+   "status",
+   "output",
+   "latency_ms",
+   "partition_key",
+   "fire_id"
+  ],
+  "columns": null,
+  "function": "JobFireCollection.finalize_success",
+  "helper": "update_keyed",
+  "line": 990,
+  "method": "execute",
+  "new_call": "update_keyed(self.l3_pool, 'job_fires', values={'status': status, 'output': output, 'latency_ms': latency_ms}, by={'partition_key': partition_key, 'fire_id': fire_id})",
+  "old_sql": "UPDATE job_fires SET status = $1, output = $2, latency_ms = $3 WHERE partition_key = $4 AND fire_id = $5",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 4
+   },
+   {
+    "column": "fire_id",
+    "kind": "param",
+    "literal": null,
+    "param": 5
+   }
+  ],
+  "sets": [
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "output",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "latency_ms",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "shape": "write",
+  "table": "job_fires"
+ },
+ {
+  "args": [
+   "target_scope",
+   "customer_id",
+   "datetime.now(UTC)",
+   "namespace_id",
+   "previous_scope"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection._rescope_existing",
+  "helper": "update_keyed",
+  "line": 2804,
+  "method": "fetchrow",
+  "new_call": "(await update_keyed(self.required_l3_pool, 'namespaces', values=self.stamped_values({'row_scope': target_scope, 'customer_id': customer_id, 'date_updated': datetime.now(UTC)}), by={'namespace_id': namespace_id}, where=[Fragment('\"row_scope\" = $1', (previous_scope,))], returning=('namespace_id',))).row",
+  "old_sql": "UPDATE namespaces   SET row_scope = $1, customer_id = $2, date_updated = $3 WHERE namespace_id = $4 AND row_scope = $5 RETURNING namespace_id",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "column": "namespace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 4
+   }
+  ],
+  "returning": [
+   "namespace_id"
+  ],
+  "sets": [
+   {
+    "column": "row_scope",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "date_updated",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "shape": "write",
+  "table": "namespaces",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "row_scope"
+    ],
+    "kind": "guard",
+    "literal": "\"row_scope\" = $1",
+    "param": null,
+    "params": [
+     5
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "status",
+   "now",
+   "partition_key",
+   "job_id"
+  ],
+  "columns": null,
+  "function": "ScheduledJobCollection.set_status",
+  "helper": "update_keyed",
+  "line": 534,
+  "method": "fetchval",
+  "new_call": "(await update_keyed(self.l3_pool, 'scheduled_jobs', values={'status': status, 'date_updated': now}, by={'partition_key': partition_key, 'job_id': job_id}, returning=('job_id',))).value",
+  "old_sql": "UPDATE scheduled_jobs SET status = $1, date_updated = $2 WHERE partition_key = $3 AND job_id = $4 RETURNING job_id",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   },
+   {
+    "column": "job_id",
+    "kind": "param",
+    "literal": null,
+    "param": 4
+   }
+  ],
+  "returning": [
+   "job_id"
+  ],
+  "sets": [
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "date_updated",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "shape": "write",
+  "table": "scheduled_jobs"
+ },
+ {
+  "args": [
+   "schedule_config",
+   "next_fire_at",
+   "now",
+   "partition_key",
+   "job_id"
+  ],
+  "columns": null,
+  "function": "ScheduledJobCollection.update_schedule",
+  "helper": "update_keyed",
+  "line": 606,
+  "method": "fetchval",
+  "new_call": "(await update_keyed(self.l3_pool, 'scheduled_jobs', values={'schedule_config': schedule_config, 'next_fire_at': next_fire_at, 'date_updated': now}, by={'partition_key': partition_key, 'job_id': job_id}, returning=('job_id',))).value",
+  "old_sql": "UPDATE scheduled_jobs SET schedule_config = $1, next_fire_at = $2, date_updated = $3 WHERE partition_key = $4 AND job_id = $5 RETURNING job_id",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 4
+   },
+   {
+    "column": "job_id",
+    "kind": "param",
+    "literal": null,
+    "param": 5
+   }
+  ],
+  "returning": [
+   "job_id"
+  ],
+  "sets": [
+   {
+    "column": "schedule_config",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "next_fire_at",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "date_updated",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "shape": "write",
+  "table": "scheduled_jobs"
+ },
+ {
+  "args": [
+   "now",
+   "partition_key",
+   "job_id"
+  ],
+  "columns": null,
+  "function": "ScheduledJobCollection.request_immediate_fire",
+  "helper": "update_keyed",
+  "line": 655,
+  "method": "fetchval",
+  "new_call": "(await update_keyed(self.l3_pool, 'scheduled_jobs', values={'next_fire_at': now, 'date_updated': now}, by={'partition_key': partition_key, 'job_id': job_id, 'status': 'active'}, returning=('job_id',))).value",
+  "old_sql": "UPDATE scheduled_jobs SET next_fire_at = $1, date_updated = $1 WHERE partition_key = $2 AND job_id = $3 AND status = 'active' RETURNING job_id",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "job_id",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   },
+   {
+    "column": "status",
+    "kind": "literal",
+    "literal": "active",
+    "param": null
+   }
+  ],
+  "returning": [
+   "job_id"
+  ],
+  "sets": [
+   {
+    "column": "next_fire_at",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "date_updated",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "shape": "write",
+  "table": "scheduled_jobs"
+ },
+ {
+  "args": [
+   "computed_next_fire",
+   "now",
+   "new_status",
+   "partition_key",
+   "job_id",
+   "expected_next_fire"
+  ],
+  "columns": null,
+  "function": "ScheduledJobCollection.claim_and_reschedule",
+  "helper": "update_keyed",
+  "line": 772,
+  "method": "fetchval",
+  "new_call": "(await update_keyed(self.l3_pool, 'scheduled_jobs', values={'next_fire_at': computed_next_fire, 'last_fired_at': now, 'date_updated': now, 'status': new_status}, by={'partition_key': partition_key, 'job_id': job_id, 'next_fire_at': expected_next_fire}, returning=('job_id',))).value",
+  "old_sql": "UPDATE scheduled_jobs SET next_fire_at = $1, last_fired_at = $2, date_updated = $2, status = $3 WHERE partition_key = $4 AND job_id = $5 AND next_fire_at = $6 RETURNING job_id",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 4
+   },
+   {
+    "column": "job_id",
+    "kind": "param",
+    "literal": null,
+    "param": 5
+   },
+   {
+    "column": "next_fire_at",
+    "kind": "param",
+    "literal": null,
+    "param": 6
+   }
+  ],
+  "returning": [
+   "job_id"
+  ],
+  "sets": [
+   {
+    "column": "next_fire_at",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "last_fired_at",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "date_updated",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "shape": "write",
+  "table": "scheduled_jobs"
+ },
+ {
+  "args": [
+   "gist_id",
+   "agent_id",
+   "source_memory_ids"
+  ],
+  "columns": null,
+  "function": "MemoriesCollection.mark_superseded",
+  "helper": "update_keyed",
+  "line": 2757,
+  "method": "execute",
+  "new_call": "update_keyed(self.l3_pool, 'memories', values={'superseded_by': gist_id, 'date_updated': Fragment(\"now()\")}, by={'agent_id': agent_id, 'memory_id': AnyOf(source_memory_ids, cast='uuid')})",
+  "old_sql": "UPDATE memories SET superseded_by = $1, date_updated = now() WHERE agent_id = $2 AND memory_id = ANY($3::uuid[])",
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "cast": "uuid",
+    "column": "memory_id",
+    "kind": "any",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "returning": [],
+  "sets": [
+   {
+    "cast": null,
+    "column": "superseded_by",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "cast": null,
+    "column": "date_updated",
+    "kind": "now",
+    "literal": null,
+    "param": null
+   }
+  ],
+  "shape": "write",
+  "table": "memories"
+ },
+ {
+  "args": [
+   "agent_id",
+   "list(invocation_ids)",
+   "message_id"
+  ],
+  "columns": null,
+  "function": "AgentSkillInvocationCollection.set_message_id",
+  "helper": "update_keyed",
+  "line": 1119,
+  "method": "execute",
+  "new_call": "update_keyed(self.l3_pool, 'agent_skill_invocations', values={'message_id': message_id}, by={'agent_id': agent_id, 'invocation_id': AnyOf(list(invocation_ids), cast='uuid')})",
+  "old_sql": "UPDATE agent_skill_invocations SET message_id = $3 WHERE agent_id = $1 AND invocation_id = ANY($2::uuid[])",
+  "path": "packages/agent/skills/src/threetears/agent/skills/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "cast": "uuid",
+    "column": "invocation_id",
+    "kind": "any",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "returning": [],
+  "sets": [
+   {
+    "cast": null,
+    "column": "message_id",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "shape": "write",
+  "table": "agent_skill_invocations"
+ },
+ {
+  "args": [
+   "conversation_id",
+   "schedule_id",
+   "dict(schedule_config)",
+   "next_fire_at"
+  ],
+  "columns": null,
+  "function": "update_protected",
+  "helper": "update_keyed",
+  "line": 65,
+  "method": "execute",
+  "new_call": "update_keyed(conn, 'agent_wake_schedules', values={'schedule_config': dict(schedule_config), 'next_fire_at': next_fire_at, 'date_updated': Fragment(\"now()\")}, by={'conversation_id': conversation_id, 'schedule_id': schedule_id, 'protected': True})",
+  "old_sql": "UPDATE agent_wake_schedules SET schedule_config = $3, next_fire_at = $4, date_updated = now() WHERE conversation_id = $1 AND schedule_id = $2 AND protected",
+  "path": "packages/agent/wake/src/threetears/agent/wake/protected.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "cast": null,
+    "column": "schedule_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "cast": null,
+    "column": "protected",
+    "kind": "literal",
+    "literal": true,
+    "param": null
+   }
+  ],
+  "returning": [],
+  "sets": [
+   {
+    "cast": null,
+    "column": "schedule_config",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   },
+   {
+    "cast": null,
+    "column": "next_fire_at",
+    "kind": "param",
+    "literal": null,
+    "param": 4
+   },
+   {
+    "cast": null,
+    "column": "date_updated",
+    "kind": "now",
+    "literal": null,
+    "param": null
+   }
+  ],
+  "shape": "write",
+  "table": "agent_wake_schedules"
+ },
+ {
+  "args": [
+   "conversation_id",
+   "schedule_id"
+  ],
+  "columns": null,
+  "function": "_delete",
+  "helper": "delete_keyed",
+  "line": 69,
+  "method": "execute",
+  "new_call": "delete_keyed(conn, 'agent_wake_schedules', by={'conversation_id': conversation_id, 'schedule_id': schedule_id, 'protected': True})",
+  "old_sql": "DELETE FROM agent_wake_schedules WHERE conversation_id = $1 AND schedule_id = $2 AND protected",
+  "path": "packages/agent/wake/src/threetears/agent/wake/protected.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "cast": null,
+    "column": "schedule_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "cast": null,
+    "column": "protected",
+    "kind": "literal",
+    "literal": true,
+    "param": null
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "write",
+  "table": "agent_wake_schedules"
+ },
+ {
+  "args": [
+   "REAPED_DISPATCH_ERROR",
+   "list(fire_ids)"
+  ],
+  "columns": null,
+  "function": "JobFireCollection.reap_fires",
+  "helper": "update_keyed",
+  "line": 1162,
+  "method": "fetch",
+  "new_call": "(await update_keyed(self.l3_pool, 'job_fires', values={'status': 'failed', 'error': REAPED_DISPATCH_ERROR}, by={'status': 'dispatching', 'fire_id': AnyOf(list(fire_ids), cast='uuid')}, returning=('partition_key', 'fire_id'))).rows",
+  "old_sql": "UPDATE job_fires SET status = 'failed', error = $1 WHERE status = 'dispatching' AND fire_id = ANY($2::uuid[]) RETURNING partition_key, fire_id",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "status",
+    "kind": "literal",
+    "literal": "dispatching",
+    "param": null
+   },
+   {
+    "cast": "uuid",
+    "column": "fire_id",
+    "kind": "any",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "returning": [
+   "partition_key",
+   "fire_id"
+  ],
+  "sets": [
+   {
+    "cast": null,
+    "column": "status",
+    "kind": "literal",
+    "literal": "failed",
+    "param": null
+   },
+   {
+    "cast": null,
+    "column": "error",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "shape": "write",
+  "table": "job_fires"
+ },
+ {
+  "args": [
+   "list(role_ids)"
+  ],
+  "columns": [
+   "role_id",
+   "name",
+   "permissions",
+   "is_builtin",
+   "customer_id"
+  ],
+  "function": "RoleCollection.get_many",
+  "helper": "read_by",
+  "line": 1263,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'roles', by={'role_id': AnyOf(list(role_ids), cast='uuid')}, columns=('role_id', 'name', 'permissions', 'is_builtin', 'customer_id'), records=True)",
+  "old_sql": "\n                SELECT role_id, name, permissions, is_builtin, customer_id\n                  FROM roles\n                 WHERE role_id = ANY($1::uuid[])\n                ",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": "uuid",
+    "column": "role_id",
+    "kind": "any",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "roles"
+ },
+ {
+  "args": [
+   "agent_id",
+   "source_memory_id"
+  ],
+  "columns": [
+   "consolidated_memory_id"
+  ],
+  "function": "MemoryConsolidationsCollection.find_consolidated_into",
+  "helper": "read_by",
+  "line": 4942,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'memory_consolidations', by={'agent_id': agent_id, 'source_memory_id': source_memory_id}, columns=('consolidated_memory_id',), records=True)",
+  "old_sql": "SELECT consolidated_memory_id FROM memory_consolidations WHERE agent_id = $1 AND source_memory_id = $2",
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "source_memory_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "memory_consolidations"
+ },
+ {
+  "args": [
+   "salience",
+   "agent_id",
+   "memory_ids"
+  ],
+  "columns": null,
+  "function": "MemoriesCollection.set_salience",
+  "helper": "update_keyed",
+  "line": 2554,
+  "method": "execute",
+  "new_call": "update_keyed(self.l3_pool, 'memories', values={'salience': Fragment('GREATEST(0.0, LEAST(1.0, $1))', (salience,))}, by={'agent_id': agent_id, 'memory_id': AnyOf(memory_ids, cast='uuid'), 'evergreen': False})",
+  "old_sql": "UPDATE memories SET salience = GREATEST(0.0, LEAST(1.0, $1)) WHERE agent_id = $2 AND memory_id = ANY($3::uuid[]) AND NOT evergreen",
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": "uuid",
+    "column": "memory_id",
+    "kind": "any",
+    "literal": null,
+    "param": 3,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "evergreen",
+    "kind": "literal",
+    "literal": false,
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [
+   {
+    "cast": null,
+    "column": "salience",
+    "kind": "fragment",
+    "literal": "GREATEST(0.0, LEAST(1.0, $1))",
+    "param": null,
+    "params": [
+     1
+    ]
+   }
+  ],
+  "shape": "write",
+  "table": "memories"
+ },
+ {
+  "args": [
+   "agent_id",
+   "list(skill_ids)"
+  ],
+  "columns": null,
+  "function": "AgentSkillCollection.bump_use_count",
+  "helper": "update_keyed",
+  "line": 712,
+  "method": "execute",
+  "new_call": "update_keyed(self.l3_pool, 'agent_skills', values={'use_count': Increment(1), 'last_used_at': Fragment(\"now()\"), 'date_updated': Fragment(\"now()\")}, by={'agent_id': agent_id, 'skill_id': AnyOf(list(skill_ids), cast='uuid')})",
+  "old_sql": "UPDATE agent_skills SET use_count = use_count + 1, last_used_at = now(), date_updated = now() WHERE agent_id = $1 AND skill_id = ANY($2::uuid[])",
+  "path": "packages/agent/skills/src/threetears/agent/skills/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": "uuid",
+    "column": "skill_id",
+    "kind": "any",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [
+   {
+    "cast": null,
+    "column": "use_count",
+    "kind": "increment",
+    "literal": 1,
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "last_used_at",
+    "kind": "now",
+    "literal": null,
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "date_updated",
+    "kind": "now",
+    "literal": null,
+    "param": null,
+    "params": []
+   }
+  ],
+  "shape": "write",
+  "table": "agent_skills"
+ },
+ {
+  "args": [
+   "error",
+   "latency_ms",
+   "partition_key",
+   "fire_id",
+   "output"
+  ],
+  "columns": null,
+  "function": "JobFireCollection.finalize_failed",
+  "helper": "update_keyed",
+  "line": 1031,
+  "method": "execute",
+  "new_call": "update_keyed(self.l3_pool, 'job_fires', values={'status': 'failed', 'error': error, 'latency_ms': latency_ms, 'output': Fragment('COALESCE($1::jsonb, output)', (output,))}, by={'partition_key': partition_key, 'fire_id': fire_id})",
+  "old_sql": "UPDATE job_fires SET status = 'failed', error = $1, latency_ms = $2, output = COALESCE($5::jsonb, output) WHERE partition_key = $3 AND fire_id = $4",
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "partition_key",
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "fire_id",
+    "kind": "param",
+    "literal": null,
+    "param": 4,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [
+   {
+    "cast": null,
+    "column": "status",
+    "kind": "literal",
+    "literal": "failed",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "error",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "latency_ms",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "output",
+    "kind": "fragment",
+    "literal": "COALESCE($1::jsonb, output)",
+    "param": null,
+    "params": [
+     5
+    ]
+   }
+  ],
+  "shape": "write",
+  "table": "job_fires"
+ },
+ {
+  "args": [
+   "group_id"
+  ],
+  "columns": null,
+  "function": "GroupCollection.find_by_id",
+  "helper": "read_row",
+  "line": 629,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'groups', by={'row_scope': AnyOf(('platform', 'customer'), cast=None), 'group_id': group_id}, records=True)",
+  "old_sql": "SELECT * FROM groups WHERE row_scope IN ('platform', 'customer') AND group_id = $1",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "kind": "anylit",
+    "literal": [
+     "platform",
+     "customer"
+    ],
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "group_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "groups"
+ },
+ {
+  "args": [
+   "list(group_ids)"
+  ],
+  "columns": null,
+  "function": "GroupCollection.get_many",
+  "helper": "read_by",
+  "line": 788,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'groups', by={'row_scope': AnyOf(('platform', 'customer'), cast=None), 'group_id': AnyOf(list(group_ids), cast='uuid')}, records=True)",
+  "old_sql": "SELECT * FROM groups WHERE row_scope IN ('platform', 'customer') AND group_id = ANY($1::uuid[])",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "kind": "anylit",
+    "literal": [
+     "platform",
+     "customer"
+    ],
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": "uuid",
+    "column": "group_id",
+    "kind": "any",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "groups"
+ },
+ {
+  "args": [
+   "assignment_id"
+  ],
+  "columns": null,
+  "function": "RoleAssignmentCollection.find_by_id",
+  "helper": "read_row",
+  "line": 1611,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'role_assignments', by={'row_scope': AnyOf(('platform', 'customer'), cast=None), 'assignment_id': assignment_id}, records=True)",
+  "old_sql": "SELECT * FROM role_assignments WHERE row_scope IN ('platform', 'customer') AND assignment_id = $1",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "kind": "anylit",
+    "literal": [
+     "platform",
+     "customer"
+    ],
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "assignment_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "role_assignments"
+ },
+ {
+  "args": [
+   "namespace_id"
+  ],
+  "columns": [
+   "row_scope",
+   "customer_id"
+  ],
+  "function": "NamespaceCollection.rescope",
+  "helper": "read_row",
+  "line": 2744,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'namespaces', by={'namespace_id': namespace_id}, columns=('row_scope', 'customer_id'), records=True)",
+  "old_sql": "SELECT row_scope, customer_id FROM namespaces WHERE namespace_id = $1",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "namespace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "namespaces"
+ },
+ {
+  "args": [
+   "namespace_id"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection.find_by_id",
+  "helper": "read_row",
+  "line": 2854,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'namespaces', by={'namespace_id': namespace_id}, records=True)",
+  "old_sql": "SELECT * FROM namespaces WHERE namespace_id = $1",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "namespace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "namespaces"
+ },
+ {
+  "args": [
+   "list(namespace_ids)"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection.get_many",
+  "helper": "read_by",
+  "line": 2876,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'namespaces', by={'namespace_id': AnyOf(list(namespace_ids), cast='uuid')}, records=True)",
+  "old_sql": "SELECT * FROM namespaces WHERE namespace_id = ANY($1::uuid[])",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": "uuid",
+    "column": "namespace_id",
+    "kind": "any",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "namespaces"
+ },
+ {
+  "args": [
+   "name"
+  ],
+  "columns": null,
+  "function": "GroupCollection.get_by_name",
+  "helper": "read_row",
+  "line": 113,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'groups', by={'name': name, 'customer_id': None}, records=True)",
+  "old_sql": "SELECT * FROM groups WHERE name = $1 AND customer_id IS NULL",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "name",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "customer_id",
+    "kind": "null",
+    "literal": null,
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "groups"
+ },
+ {
+  "args": [
+   "customer_id",
+   "name"
+  ],
+  "columns": null,
+  "function": "GroupCollection.get_by_name",
+  "helper": "read_row",
+  "line": 116,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'groups', by={'customer_id': customer_id, 'name': name}, records=True)",
+  "old_sql": "SELECT * FROM groups WHERE customer_id = $1 AND name = $2",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "name",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "groups"
+ },
+ {
+  "args": [
+   "list(group_ids)"
+  ],
+  "columns": [
+   "row_scope",
+   "assignment_id",
+   "role_id",
+   "group_id",
+   "scope_type",
+   "scope_namespace_id",
+   "scope_namespace_type",
+   "scope_customer_id",
+   "scope_namespace_name"
+  ],
+  "function": "RoleAssignmentCollection.load_for_groups",
+  "helper": "read_by",
+  "line": 121,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'role_assignments', by={'group_id': AnyOf(list(group_ids), cast='uuid')}, columns=('row_scope', 'assignment_id', 'role_id', 'group_id', 'scope_type', 'scope_namespace_id', 'scope_namespace_type', 'scope_customer_id', 'scope_namespace_name'), records=True)",
+  "old_sql": "SELECT row_scope, assignment_id, role_id, group_id, scope_type, scope_namespace_id, scope_namespace_type, scope_customer_id, scope_namespace_name FROM role_assignments WHERE group_id = ANY($1::uuid[])",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": "uuid",
+    "column": "group_id",
+    "kind": "any",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "role_assignments"
+ },
+ {
+  "args": [
+   "[group_id]"
+  ],
+  "columns": [
+   "row_scope",
+   "assignment_id",
+   "role_id",
+   "group_id",
+   "scope_type",
+   "scope_namespace_id",
+   "scope_namespace_type",
+   "scope_customer_id",
+   "scope_namespace_name"
+  ],
+  "function": "GroupCollection.read_cascade",
+  "helper": "read_by",
+  "line": 121,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'role_assignments', by={'group_id': AnyOf([group_id], cast='uuid')}, columns=('row_scope', 'assignment_id', 'role_id', 'group_id', 'scope_type', 'scope_namespace_id', 'scope_namespace_type', 'scope_customer_id', 'scope_namespace_name'), records=True)",
+  "old_sql": "SELECT row_scope, assignment_id, role_id, group_id, scope_type, scope_namespace_id, scope_namespace_type, scope_customer_id, scope_namespace_name FROM role_assignments WHERE group_id = ANY($1::uuid[])",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": "uuid",
+    "column": "group_id",
+    "kind": "any",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "role_assignments"
+ },
+ {
+  "args": [
+   "member_type",
+   "list(member_ids)"
+  ],
+  "columns": [
+   "group_id",
+   "member_type",
+   "member_id",
+   "customer_id"
+  ],
+  "function": "GroupMemberCollection._load_naming",
+  "helper": "read_by",
+  "line": 157,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'group_members', by={'member_type': member_type, 'member_id': AnyOf(list(member_ids), cast='uuid')}, columns=('group_id', 'member_type', 'member_id', 'customer_id'), records=True)",
+  "old_sql": "SELECT group_id, member_type, member_id, customer_id FROM group_members WHERE member_type = $1 AND member_id = ANY($2::uuid[])",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "member_type",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": "uuid",
+    "column": "member_id",
+    "kind": "any",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "group_members"
+ },
+ {
+  "args": [
+   "name"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection.get_by_name",
+  "helper": "read_row",
+  "line": 168,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'namespaces', by={'name': name}, records=True)",
+  "old_sql": "SELECT * FROM namespaces WHERE name = $1",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "name",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "namespaces"
+ },
+ {
+  "args": [
+   "agent_id",
+   "namespace_type"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection.get_by_agent_id",
+  "helper": "read_row",
+  "line": 196,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'namespaces', by={'row_scope': 'customer', 'owner_agent_id': agent_id, 'namespace_type': namespace_type}, records=True)",
+  "old_sql": "SELECT * FROM namespaces WHERE row_scope = 'customer' AND owner_agent_id = $1 AND namespace_type = $2",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "kind": "literal",
+    "literal": "customer",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "owner_agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "namespace_type",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "namespaces"
+ },
+ {
+  "args": [
+   "customer_id",
+   "namespace_type"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection.find_by_type_and_customer",
+  "helper": "read_by",
+  "line": 219,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'namespaces', by={'row_scope': 'customer', 'customer_id': customer_id, 'namespace_type': namespace_type}, records=True)",
+  "old_sql": "SELECT * FROM namespaces WHERE row_scope = 'customer' AND customer_id = $1 AND namespace_type = $2",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "kind": "literal",
+    "literal": "customer",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "namespace_type",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "namespaces"
+ },
+ {
+  "args": [
+   "customer_id",
+   "namespace_type"
+  ],
+  "columns": [
+   "namespace_id"
+  ],
+  "function": "NamespaceCollection.list_ids_by_customer_and_type",
+  "helper": "read_by",
+  "line": 224,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'namespaces', by={'row_scope': 'customer', 'customer_id': customer_id, 'namespace_type': namespace_type}, columns=('namespace_id',), records=True)",
+  "old_sql": "SELECT namespace_id FROM namespaces WHERE row_scope = 'customer' AND customer_id = $1 AND namespace_type = $2",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "kind": "literal",
+    "literal": "customer",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "namespace_type",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "namespaces"
+ },
+ {
+  "args": [
+   "name"
+  ],
+  "columns": null,
+  "function": "RoleCollection.find_platform_by_name",
+  "helper": "read_row",
+  "line": 239,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'roles', by={'name': name, 'customer_id': None}, records=True)",
+  "old_sql": "SELECT * FROM roles WHERE name = $1 AND customer_id IS NULL",
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "name",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "customer_id",
+    "kind": "null",
+    "literal": null,
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "roles"
+ },
+ {
+  "args": [
+   "agent_id",
+   "user_id"
+  ],
+  "columns": null,
+  "function": "FolderCollection.find_by_user",
+  "helper": "read_by",
+  "line": 178,
+  "method": "fetch",
+  "new_call": "read_by(self.required_l3_pool, 'folders', by={'agent_id': agent_id, 'user_id': user_id}, records=True, order=[Sort('name')])",
+  "old_sql": "SELECT * FROM folders WHERE agent_id = $1 AND user_id = $2 ORDER BY name ASC",
+  "order": [
+   {
+    "column": "name",
+    "descending": false,
+    "nulls": null
+   }
+  ],
+  "path": "packages/conversations/src/threetears/conversations/folder_collection.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "folders"
+ },
+ {
+  "args": [
+   "agent_id",
+   "user_id"
+  ],
+  "columns": null,
+  "function": "MemoriesCollection.count_by_user",
+  "helper": "holds_any",
+  "line": 1419,
+  "method": "fetchval",
+  "new_call": "(await holds_any(self.l3_pool, 'memories', order=['agent_id', 'user_id', 'date_created'], by={'agent_id': agent_id, 'user_id': user_id}))",
+  "old_sql": "SELECT EXISTS(SELECT 1 FROM memories WHERE agent_id = $1 AND user_id = $2)",
+  "order": [],
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "count",
+  "table": "memories",
+  "walk": [
+   "agent_id",
+   "user_id",
+   "date_created"
+  ]
+ },
+ {
+  "args": [
+   "conversation_id",
+   "agent_id",
+   "limit"
+  ],
+  "columns": [
+   "conversation_id",
+   "item_id",
+   "item_type",
+   "short_desc",
+   "date_created",
+   "date_updated",
+   "agent_id"
+  ],
+  "function": "MemoryRefsCollection.find_by_conversation",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "param": 3
+  },
+  "line": 4705,
+  "method": "fetch",
+  "new_call": "(await keyset_page(self.l3_pool, 'conversation_memory_refs', columns=('conversation_id', 'item_id', 'item_type', 'short_desc', 'date_created', 'date_updated', 'agent_id'), by={'conversation_id': conversation_id, 'agent_id': agent_id}, order=[Sort('date_created', descending=True), Sort('item_id', descending=True)], limit=limit, records=True)).rows",
+  "old_sql": "SELECT conversation_id, item_id, item_type, short_desc, date_created, date_updated, agent_id FROM conversation_memory_refs WHERE conversation_id = $1 AND agent_id = $2 ORDER BY date_created DESC LIMIT $3",
+  "order": [
+   {
+    "column": "date_created",
+    "descending": true,
+    "nulls": null
+   },
+   {
+    "column": "item_id",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "conversation_memory_refs"
+ },
+ {
+  "args": [
+   "workspace_id",
+   "limit"
+  ],
+  "columns": null,
+  "function": "WorkspaceFileVersionCollection.find_by_workspace",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "param": 2
+  },
+  "line": 553,
+  "method": "fetch",
+  "new_call": "(await keyset_page(self.required_l3_pool, 'workspace_file_versions', columns=None, by={'workspace_id': workspace_id}, order=[Sort('date_created', descending=True), Sort('version_id', descending=True)], limit=limit, records=True)).rows",
+  "old_sql": "SELECT * FROM workspace_file_versions WHERE workspace_id = $1 ORDER BY date_created DESC LIMIT $2",
+  "order": [
+   {
+    "column": "date_created",
+    "descending": true,
+    "nulls": null
+   },
+   {
+    "column": "version_id",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "workspace_file_versions"
+ },
+ {
+  "args": [
+   "workspace_id",
+   "relative_path",
+   "limit"
+  ],
+  "columns": null,
+  "function": "WorkspaceFileVersionCollection.find_by_workspace_and_path",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "param": 3
+  },
+  "line": 584,
+  "method": "fetch",
+  "new_call": "(await keyset_page(self.required_l3_pool, 'workspace_file_versions', columns=None, by={'workspace_id': workspace_id, 'relative_path': relative_path}, order=[Sort('date_created', descending=True), Sort('version_id', descending=True)], limit=limit, records=True)).rows",
+  "old_sql": "SELECT * FROM workspace_file_versions WHERE workspace_id = $1 AND relative_path = $2 ORDER BY date_created DESC LIMIT $3",
+  "order": [
+   {
+    "column": "date_created",
+    "descending": true,
+    "nulls": null
+   },
+   {
+    "column": "version_id",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "relative_path",
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "workspace_file_versions"
+ },
+ {
+  "args": [
+   "trigger.schedule_id",
+   "since",
+   "count_manual"
+  ],
+  "columns": null,
+  "function": "check_fire_limits",
+  "helper": "aggregate_keyed",
+  "line": 91,
+  "method": "fetchval",
+  "new_call": "(await aggregate_keyed(pool, 'wake_fires', aggregates={'n': Count()}, by={'schedule_id': trigger.schedule_id, 'status': AnyOf(('fired', 'fired_silent'), cast=None)}, where=[Fragment('actual_fired_at > $1', (since,)), Fragment(\"($1 OR fire_source <> 'manual')\", (count_manual,))]))[0]['n']",
+  "old_sql": "SELECT COUNT(*) FROM wake_fires WHERE schedule_id = $1 AND actual_fired_at > $2 AND status IN ('fired', 'fired_silent') AND ($3 OR fire_source <> 'manual')",
+  "order": [],
+  "path": "packages/agent/wake/src/threetears/agent/wake/rate_limit.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "schedule_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "status",
+    "compared": [],
+    "kind": "anylit",
+    "literal": [
+     "fired",
+     "fired_silent"
+    ],
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "count",
+  "table": "wake_fires",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "actual_fired_at"
+    ],
+    "kind": "guard",
+    "literal": "actual_fired_at > $1",
+    "param": null,
+    "params": [
+     2
+    ]
+   },
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     ":bool"
+    ],
+    "kind": "guard",
+    "literal": "($1 OR fire_source <> 'manual')",
+    "param": null,
+    "params": [
+     3
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "trigger.conversation_id",
+   "trigger.webhook_subscription_id",
+   "since"
+  ],
+  "columns": null,
+  "function": "check_fire_limits",
+  "helper": "aggregate_keyed",
+  "line": 96,
+  "method": "fetchval",
+  "new_call": "(await aggregate_keyed(pool, 'wake_fires', aggregates={'n': Count()}, by={'conversation_id': trigger.conversation_id, 'webhook_subscription_id': trigger.webhook_subscription_id, 'status': AnyOf(('fired', 'fired_silent'), cast=None)}, where=[Fragment('actual_fired_at > $1', (since,))]))[0]['n']",
+  "old_sql": "SELECT COUNT(*) FROM wake_fires WHERE conversation_id = $1 AND webhook_subscription_id = $2 AND actual_fired_at > $3 AND status IN ('fired', 'fired_silent')",
+  "order": [],
+  "path": "packages/agent/wake/src/threetears/agent/wake/rate_limit.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "conversation_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "webhook_subscription_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "status",
+    "compared": [],
+    "kind": "anylit",
+    "literal": [
+     "fired",
+     "fired_silent"
+    ],
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "count",
+  "table": "wake_fires",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "actual_fired_at"
+    ],
+    "kind": "guard",
+    "literal": "actual_fired_at > $1",
+    "param": null,
+    "params": [
+     3
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "trigger.conversation_id",
+   "since"
+  ],
+  "columns": null,
+  "function": "check_rate_limit",
+  "helper": "aggregate_keyed",
+  "line": 191,
+  "method": "fetchval",
+  "new_call": "(await aggregate_keyed(pool, 'wake_fires', aggregates={'n': Count()}, by={'conversation_id': trigger.conversation_id, 'status': 'fired'}, where=[Fragment('actual_fired_at > $1', (since,))]))[0]['n']",
+  "old_sql": "SELECT COUNT(*) FROM wake_fires WHERE conversation_id = $1 AND actual_fired_at > $2 AND status = 'fired'",
+  "order": [],
+  "path": "packages/agent/wake/src/threetears/agent/wake/rate_limit.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "conversation_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "status",
+    "compared": [],
+    "kind": "literal",
+    "literal": "fired",
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "count",
+  "table": "wake_fires",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "actual_fired_at"
+    ],
+    "kind": "guard",
+    "literal": "actual_fired_at > $1",
+    "param": null,
+    "params": [
+     2
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "agent_id",
+   "conversation_id",
+   "limit"
+  ],
+  "columns": [
+   "agent_id",
+   "invocation_id",
+   "skill_id",
+   "user_id",
+   "conversation_id",
+   "message_id",
+   "invocation_source",
+   "invoked_at",
+   "outcome",
+   "outcome_source",
+   "notes",
+   "outcome_notes"
+  ],
+  "function": "AgentSkillInvocationCollection.list_for_conversation",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "param": 3
+  },
+  "line": 1091,
+  "method": "fetch",
+  "new_call": "(await keyset_page(self.l3_pool, 'agent_skill_invocations', columns=('agent_id', 'invocation_id', 'skill_id', 'user_id', 'conversation_id', 'message_id', 'invocation_source', 'invoked_at', 'outcome', 'outcome_source', 'notes', 'outcome_notes'), by={'agent_id': agent_id, 'conversation_id': conversation_id}, order=[Sort('invoked_at', descending=True), Sort('invocation_id')], limit=limit, records=True)).rows",
+  "old_sql": "SELECT agent_id, invocation_id, skill_id, user_id, conversation_id, message_id, invocation_source, invoked_at, outcome, outcome_source, notes, outcome_notes FROM agent_skill_invocations WHERE agent_id = $1 AND conversation_id = $2 ORDER BY invoked_at DESC LIMIT $3",
+  "order": [
+   {
+    "column": "invoked_at",
+    "descending": true,
+    "nulls": null
+   },
+   {
+    "column": "invocation_id",
+    "descending": false,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/skills/src/threetears/agent/skills/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "conversation_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "agent_skill_invocations"
+ },
+ {
+  "args": [
+   "customer_id"
+  ],
+  "columns": [
+   "customer_id",
+   "status",
+   "requested_at",
+   "requested_by",
+   "granted_at",
+   "granted_by",
+   "ttl_seconds",
+   "expires_at",
+   "date_created",
+   "date_updated"
+  ],
+  "function": "ImpersonationGateCollection.get_effective_status",
+  "helper": "read_row",
+  "line": 3499,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'impersonation_gates', by={'customer_id': customer_id}, columns=('customer_id', 'status', 'requested_at', 'requested_by', 'granted_at', 'granted_by', 'ttl_seconds', 'expires_at', 'date_created', 'date_updated'), records=True)",
+  "old_sql": "SELECT customer_id, status, requested_at, requested_by, granted_at, granted_by, ttl_seconds, expires_at, date_created, date_updated FROM impersonation_gates WHERE customer_id = $1",
+  "order": [],
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "customer_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "impersonation_gates"
+ },
+ {
+  "args": [
+   "customer_id",
+   "ImpersonationGateStatus.DISABLED.value",
+   "current"
+  ],
+  "columns": null,
+  "function": "ImpersonationGateCollection.disable",
+  "helper": "update_keyed",
+  "line": 3644,
+  "method": "fetchrow",
+  "new_call": "(await update_keyed(self.l3_pool, 'impersonation_gates', values={'status': ImpersonationGateStatus.DISABLED.value, 'date_updated': current}, by={'customer_id': customer_id}, returning=('customer_id', 'status', 'requested_at', 'requested_by', 'granted_at', 'granted_by', 'ttl_seconds', 'expires_at', 'date_created', 'date_updated'))).row",
+  "old_sql": "\n            UPDATE impersonation_gates\n               SET status = $2, date_updated = $3\n             WHERE customer_id = $1\n            RETURNING customer_id, status, requested_at, requested_by, granted_at, granted_by, ttl_seconds, expires_at, date_created, date_updated\n            ",
+  "order": [],
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "customer_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [
+   "customer_id",
+   "status",
+   "requested_at",
+   "requested_by",
+   "granted_at",
+   "granted_by",
+   "ttl_seconds",
+   "expires_at",
+   "date_created",
+   "date_updated"
+  ],
+  "sets": [
+   {
+    "cast": null,
+    "column": "status",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "date_updated",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   }
+  ],
+  "shape": "write",
+  "table": "impersonation_gates"
+ },
+ {
+  "args": [
+   "scheduled_fire_at",
+   "now",
+   "partition_key",
+   "job_id",
+   "claimed_status",
+   "claimed_next_fire_at",
+   "claimed_at"
+  ],
+  "columns": null,
+  "function": "ScheduledJobCollection.undo_claim",
+  "helper": "update_keyed",
+  "line": 740,
+  "method": "fetchval",
+  "new_call": "(await update_keyed(self.l3_pool, 'scheduled_jobs', values={'next_fire_at': scheduled_fire_at, 'status': 'active', 'date_updated': now}, by={'partition_key': partition_key, 'job_id': job_id, 'status': claimed_status, 'last_fired_at': claimed_at, 'date_updated': claimed_at}, where=[Fragment('next_fire_at IS NOT DISTINCT FROM $1::timestamptz', (claimed_next_fire_at,))], returning=('job_id',))).value",
+  "old_sql": "UPDATE scheduled_jobs SET next_fire_at = $1, status = 'active', date_updated = $2 WHERE partition_key = $3 AND job_id = $4 AND status = $5 AND next_fire_at IS NOT DISTINCT FROM $6::timestamptz AND last_fired_at = $7 AND date_updated = $7 RETURNING job_id",
+  "order": [],
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "partition_key",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "job_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 4,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "status",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 5,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "last_fired_at",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 7,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "date_updated",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 7,
+    "params": []
+   }
+  ],
+  "returning": [
+   "job_id"
+  ],
+  "sets": [
+   {
+    "cast": null,
+    "column": "next_fire_at",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "status",
+    "compared": [],
+    "kind": "literal",
+    "literal": "active",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "date_updated",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "shape": "write",
+  "table": "scheduled_jobs",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "next_fire_at"
+    ],
+    "kind": "guard",
+    "literal": "next_fire_at IS NOT DISTINCT FROM $1::timestamptz",
+    "param": null,
+    "params": [
+     6
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "now",
+   "list(kinds)",
+   "limit"
+  ],
+  "columns": [
+   "partition_key",
+   "job_id",
+   "kind",
+   "payload",
+   "schedule_type",
+   "schedule_config",
+   "status",
+   "next_fire_at",
+   "last_fired_at",
+   "missed_fire_policy",
+   "name",
+   "date_created",
+   "date_updated"
+  ],
+  "function": "ScheduledJobCollection.list_due_for_tick",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "param": 3
+  },
+  "line": 310,
+  "method": "fetch",
+  "new_call": "(await keyset_page(self.l3_pool, 'scheduled_jobs', columns=('partition_key', 'job_id', 'kind', 'payload', 'schedule_type', 'schedule_config', 'status', 'next_fire_at', 'last_fired_at', 'missed_fire_policy', 'name', 'date_created', 'date_updated'), by={'status': 'active', 'kind': AnyOf(list(kinds), cast=None)}, where=[Fragment('next_fire_at IS NOT NULL', ()), Fragment('next_fire_at <= $1', (now,))], order=[Sort('next_fire_at'), Sort('job_id')], limit=limit, records=True)).rows",
+  "old_sql": "SELECT partition_key, job_id, kind, payload, schedule_type, schedule_config, status, next_fire_at, last_fired_at, missed_fire_policy, name, date_created, date_updated FROM scheduled_jobs WHERE status = 'active' AND next_fire_at IS NOT NULL AND next_fire_at <= $1 AND kind = ANY($2) ORDER BY next_fire_at ASC LIMIT $3",
+  "order": [
+   {
+    "column": "next_fire_at",
+    "descending": false,
+    "nulls": null
+   },
+   {
+    "column": "job_id",
+    "descending": false,
+    "nulls": null
+   }
+  ],
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "status",
+    "compared": [],
+    "kind": "literal",
+    "literal": "active",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "kind",
+    "compared": [],
+    "kind": "any",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "scheduled_jobs",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [],
+    "kind": "guard",
+    "literal": "next_fire_at IS NOT NULL",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "next_fire_at"
+    ],
+    "kind": "guard",
+    "literal": "next_fire_at <= $1",
+    "param": null,
+    "params": [
+     1
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "row_scope",
+   "namespace_type",
+   "owner_agent_id",
+   "customer_id"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection.get_by_owner_and_customer",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "literal": 1
+  },
+  "line": 178,
+  "method": "fetchrow",
+  "new_call": "next(iter((await keyset_page(self.l3_pool, 'namespaces', columns=None, by={'row_scope': row_scope, 'namespace_type': namespace_type, 'owner_agent_id': owner_agent_id, 'customer_id': customer_id}, order=[Sort('namespace_id')], limit=1, records=True)).rows), None)",
+  "old_sql": "SELECT * FROM namespaces WHERE row_scope = $1 AND namespace_type = $2 AND owner_agent_id = $3 AND customer_id IS NOT DISTINCT FROM $4 ORDER BY namespace_id ASC LIMIT 1",
+  "order": [
+   {
+    "column": "namespace_id",
+    "descending": false,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "namespace_type",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "owner_agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "customer_id",
+    "compared": [],
+    "kind": "nullsafe",
+    "literal": null,
+    "param": 4,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "namespaces"
+ },
+ {
+  "args": [
+   "row_scope",
+   "customer_id",
+   "namespace_type"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection.get_by_owner_and_customer",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "literal": 1
+  },
+  "line": 184,
+  "method": "fetchrow",
+  "new_call": "next(iter((await keyset_page(self.l3_pool, 'namespaces', columns=None, by={'row_scope': row_scope, 'customer_id': customer_id, 'namespace_type': namespace_type, 'owner_agent_id': None}, order=[Sort('namespace_id')], limit=1, records=True)).rows), None)",
+  "old_sql": "SELECT * FROM namespaces WHERE row_scope = $1 AND customer_id = $2 AND namespace_type = $3 AND owner_agent_id IS NULL ORDER BY namespace_id ASC LIMIT 1",
+  "order": [
+   {
+    "column": "namespace_id",
+    "descending": false,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "customer_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "namespace_type",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "owner_agent_id",
+    "compared": [],
+    "kind": "null",
+    "literal": null,
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "namespaces"
+ },
+ {
+  "args": [
+   "row_scope",
+   "namespace_type"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection.get_by_owner_and_customer",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "literal": 1
+  },
+  "line": 190,
+  "method": "fetchrow",
+  "new_call": "next(iter((await keyset_page(self.l3_pool, 'namespaces', columns=None, by={'row_scope': row_scope, 'customer_id': None, 'namespace_type': namespace_type, 'owner_agent_id': None}, order=[Sort('namespace_id')], limit=1, records=True)).rows), None)",
+  "old_sql": "SELECT * FROM namespaces WHERE row_scope = $1 AND customer_id IS NULL AND namespace_type = $2 AND owner_agent_id IS NULL ORDER BY namespace_id ASC LIMIT 1",
+  "order": [
+   {
+    "column": "namespace_id",
+    "descending": false,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "customer_id",
+    "compared": [],
+    "kind": "null",
+    "literal": null,
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "namespace_type",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "owner_agent_id",
+    "compared": [],
+    "kind": "null",
+    "literal": null,
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "namespaces"
+ },
+ {
+  "args": [
+   "owner_namespace_id"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection.list_owned_by",
+  "helper": "read_by",
+  "line": 3578,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'namespaces', by={'row_scope': AnyOf(('platform', 'customer'), cast=None), 'owner_namespace_id': owner_namespace_id}, where=[Fragment('namespace_id <> $1', (owner_namespace_id,))], records=True, order=[Sort('namespace_id')])",
+  "old_sql": "SELECT * FROM namespaces WHERE row_scope IN ('platform', 'customer') AND owner_namespace_id = $1 AND namespace_id <> $1 ORDER BY namespace_id",
+  "order": [
+   {
+    "column": "namespace_id",
+    "descending": false,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "compared": [],
+    "kind": "anylit",
+    "literal": [
+     "platform",
+     "customer"
+    ],
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "owner_namespace_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "namespaces",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "namespace_id"
+    ],
+    "kind": "guard",
+    "literal": "namespace_id <> $1",
+    "param": null,
+    "params": [
+     1
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "schema_name"
+  ],
+  "columns": null,
+  "function": "NamespaceCollection.schema_in_use",
+  "helper": "holds_any",
+  "line": 172,
+  "method": "fetchval",
+  "new_call": "(await holds_any(self.l3_pool, 'namespaces', order=['row_scope', 'namespace_id'], by={'row_scope': AnyOf(('platform', 'customer'), cast=None), 'schema_name': schema_name}))",
+  "old_sql": "SELECT EXISTS (SELECT 1 FROM namespaces WHERE row_scope IN ('platform', 'customer') AND schema_name = $1)",
+  "order": [],
+  "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "row_scope",
+    "compared": [],
+    "kind": "anylit",
+    "literal": [
+     "platform",
+     "customer"
+    ],
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "schema_name",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "count",
+  "table": "namespaces",
+  "walk": [
+   "row_scope",
+   "namespace_id"
+  ]
+ },
+ {
+  "args": [
+   "agent_id",
+   "customer_id",
+   "user_id",
+   "block_key",
+   "variant"
+  ],
+  "columns": [
+   "version_id",
+   "agent_id",
+   "customer_id",
+   "user_id",
+   "block_key",
+   "variant",
+   "content",
+   "rationale",
+   "content_hash",
+   "parent_version_id",
+   "status",
+   "proposer_agent_id",
+   "consenter_user_id",
+   "date_created",
+   "date_updated"
+  ],
+  "function": "IdentityVersionsCollection.find_versions_for_block",
+  "helper": "read_by",
+  "line": 292,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'identity_versions', by={'agent_id': agent_id, 'customer_id': customer_id, 'user_id': user_id, 'block_key': block_key, 'variant': variant}, columns=('version_id', 'agent_id', 'customer_id', 'user_id', 'block_key', 'variant', 'content', 'rationale', 'content_hash', 'parent_version_id', 'status', 'proposer_agent_id', 'consenter_user_id', 'date_created', 'date_updated'), records=True, order=[Sort('date_created', descending=True)])",
+  "old_sql": "SELECT version_id, agent_id, customer_id, user_id, block_key, variant, content, rationale, content_hash, parent_version_id, status, proposer_agent_id, consenter_user_id, date_created, date_updated FROM identity_versions WHERE agent_id = $1 AND customer_id IS NOT DISTINCT FROM $2 AND user_id IS NOT DISTINCT FROM $3 AND block_key = $4 AND variant = $5 ORDER BY date_created DESC",
+  "order": [
+   {
+    "column": "date_created",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/identity/src/threetears/agent/identity/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "customer_id",
+    "compared": [],
+    "kind": "nullsafe",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "compared": [],
+    "kind": "nullsafe",
+    "literal": null,
+    "param": 3,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "block_key",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 4,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "variant",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 5,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "identity_versions"
+ },
+ {
+  "args": [
+   "agent_id",
+   "user_id"
+  ],
+  "columns": [
+   "version_id",
+   "agent_id",
+   "customer_id",
+   "user_id",
+   "block_key",
+   "variant",
+   "content",
+   "rationale",
+   "content_hash",
+   "parent_version_id",
+   "status",
+   "proposer_agent_id",
+   "consenter_user_id",
+   "date_created",
+   "date_updated"
+  ],
+  "function": "IdentityVersionsCollection.find_pending",
+  "helper": "read_by",
+  "line": 324,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'identity_versions', by={'agent_id': agent_id, 'user_id': user_id, 'status': 'proposed'}, columns=('version_id', 'agent_id', 'customer_id', 'user_id', 'block_key', 'variant', 'content', 'rationale', 'content_hash', 'parent_version_id', 'status', 'proposer_agent_id', 'consenter_user_id', 'date_created', 'date_updated'), records=True, order=[Sort('date_created')])",
+  "old_sql": "SELECT version_id, agent_id, customer_id, user_id, block_key, variant, content, rationale, content_hash, parent_version_id, status, proposer_agent_id, consenter_user_id, date_created, date_updated FROM identity_versions WHERE agent_id = $1 AND user_id IS NOT DISTINCT FROM $2 AND status = 'proposed' ORDER BY date_created ASC",
+  "order": [
+   {
+    "column": "date_created",
+    "descending": false,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/identity/src/threetears/agent/identity/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "compared": [],
+    "kind": "nullsafe",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "status",
+    "compared": [],
+    "kind": "literal",
+    "literal": "proposed",
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "identity_versions"
+ },
+ {
+  "args": [
+   "agent_id",
+   "user_id"
+  ],
+  "columns": null,
+  "function": "ConversationsCollection.find_by_user",
+  "helper": "read_by",
+  "line": 573,
+  "method": "fetch",
+  "new_call": "read_by(self.required_l3_pool, 'conversations', by={'agent_id': agent_id, 'user_id': user_id}, records=True, order=[Sort('date_created', descending=True)])",
+  "old_sql": "SELECT * FROM conversations WHERE agent_id = $1 AND user_id = $2 ORDER BY date_created DESC",
+  "order": [
+   {
+    "column": "date_created",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/conversations/src/threetears/conversations/collection.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "conversations"
+ },
+ {
+  "args": [
+   "agent_id",
+   "user_id",
+   "\"closed\""
+  ],
+  "columns": null,
+  "function": "ConversationsCollection.find_by_user",
+  "helper": "read_by",
+  "line": 579,
+  "method": "fetch",
+  "new_call": "read_by(self.required_l3_pool, 'conversations', by={'agent_id': agent_id, 'user_id': user_id}, where=[Fragment('status != $1', (\"closed\",))], records=True, order=[Sort('date_created', descending=True)])",
+  "old_sql": "SELECT * FROM conversations WHERE agent_id = $1 AND user_id = $2 AND status != $3 ORDER BY date_created DESC",
+  "order": [
+   {
+    "column": "date_created",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/conversations/src/threetears/conversations/collection.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "conversations",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "status"
+    ],
+    "kind": "guard",
+    "literal": "status != $1",
+    "param": null,
+    "params": [
+     3
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "agent_id",
+   "folder_id"
+  ],
+  "columns": null,
+  "function": "ConversationsCollection.find_by_folder",
+  "helper": "read_by",
+  "line": 621,
+  "method": "fetch",
+  "new_call": "read_by(self.required_l3_pool, 'conversations', by={'agent_id': agent_id, 'folder_id': folder_id}, records=True, order=[Sort('date_created', descending=True)])",
+  "old_sql": "SELECT * FROM conversations WHERE agent_id = $1 AND folder_id = $2 ORDER BY date_created DESC",
+  "order": [
+   {
+    "column": "date_created",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/conversations/src/threetears/conversations/collection.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "folder_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "conversations"
+ },
+ {
+  "args": [
+   "agent_id",
+   "channel_type",
+   "conversation_ref"
+  ],
+  "columns": null,
+  "function": "ConversationsCollection.find_by_ref",
+  "helper": "read_by",
+  "line": 721,
+  "method": "fetch",
+  "new_call": "read_by(self.required_l3_pool, 'conversations', by={'agent_id': agent_id, 'channel_type': channel_type, 'conversation_ref': conversation_ref}, records=True, order=[Sort('date_created', descending=True)])",
+  "old_sql": "SELECT * FROM conversations WHERE agent_id = $1 AND channel_type = $2 AND conversation_ref = $3 ORDER BY date_created DESC",
+  "order": [
+   {
+    "column": "date_created",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/conversations/src/threetears/conversations/collection.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "channel_type",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "conversation_ref",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "conversations"
+ },
+ {
+  "args": [
+   "actors",
+   "after",
+   "batch_size"
+  ],
+  "columns": [
+   "id",
+   "event_type",
+   {
+    "alias": "details",
+    "expr": "details::text"
+   },
+   "ip_address"
+  ],
+  "function": "anonymize_audit_rows",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "param": 3
+  },
+  "line": 460,
+  "method": "fetch",
+  "new_call": "(await keyset_page(db, 'audit_events', columns=('id', 'event_type', Selected('details::text', 'details'), 'ip_address'), by={'actor_user_id': AnyOf(actors, cast='uuid')}, where=[Fragment('($1::uuid IS NULL OR id > $1)', (after,))], order=[Sort('id')], limit=batch_size, records=True)).rows",
+  "old_sql": "SELECT id, event_type, details::text AS details, ip_address FROM audit_events WHERE actor_user_id = ANY($1::uuid[]) AND ($2::uuid IS NULL OR id > $2) ORDER BY id LIMIT $3",
+  "order": [
+   {
+    "column": "id",
+    "descending": false,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/audit/src/threetears/agent/audit/persist.py",
+  "pins": [
+   {
+    "cast": "uuid",
+    "column": "actor_user_id",
+    "compared": [],
+    "kind": "any",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "audit_events",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "id"
+    ],
+    "kind": "guard",
+    "literal": "($1::uuid IS NULL OR id > $1)",
+    "param": null,
+    "params": [
+     2
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "agent_id",
+   "folder_id"
+  ],
+  "columns": null,
+  "function": "ConversationsCollection.count_by_folder",
+  "helper": "aggregate_keyed",
+  "line": 696,
+  "method": "fetchval",
+  "new_call": "(await aggregate_keyed(self.required_l3_pool, 'conversations', aggregates={'n': Count()}, by={'agent_id': agent_id, 'folder_id': folder_id}))[0]['n']",
+  "old_sql": "SELECT COUNT(*) FROM conversations WHERE agent_id = $1 AND folder_id = $2",
+  "order": [],
+  "path": "packages/conversations/src/threetears/conversations/collection.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "folder_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "count",
+  "table": "conversations"
+ },
+ {
+  "args": [
+   "agent_id",
+   "user_id",
+   "alias"
+  ],
+  "clauses": [
+   {
+    "at": 683,
+    "build": "threetears.agent.memory.read_filter:filter_clause",
+    "call": "clause_guards(filter_clause, self.read_filter, 't.tags')",
+    "leading": [
+     "memories.tags"
+    ],
+    "respelled": [
+     "t.tags"
+    ],
+    "subjects": "tests.integration.clause_subjects:read_filters"
+   }
+  ],
+  "columns": [
+   "memory_id",
+   "agent_id",
+   "customer_id",
+   "user_id",
+   "conversation_id",
+   "message_id_source",
+   "type_memory",
+   "content",
+   "date_created",
+   "date_updated",
+   "alias",
+   "evergreen",
+   "tags",
+   "superseded_by",
+   {
+    "alias": "superseded_at",
+    "expr": "(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)"
+   },
+   {
+    "alias": "corrected_by",
+    "expr": "(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)"
+   }
+  ],
+  "function": "MemoriesCollection.find_by_alias",
+  "helper": "read_row",
+  "line": 1633,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'memories', by={'agent_id': agent_id, 'user_id': user_id, 'alias': alias}, where=[*clause_guards(filter_clause, self.read_filter, 't.tags')], columns=('memory_id', 'agent_id', 'customer_id', 'user_id', 'conversation_id', 'message_id_source', 'type_memory', 'content', 'date_created', 'date_updated', 'alias', 'evergreen', 'tags', 'superseded_by', Selected('(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)', 'superseded_at'), Selected('(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)', 'corrected_by')), records=True)",
+  "old_sql": "\n            SELECT memory_id, agent_id, customer_id, user_id, conversation_id,\n                   message_id_source, type_memory, content,\n                   date_created, date_updated, alias, evergreen, tags, superseded_by, (SELECT g.date_created FROM memories g WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by) AS superseded_at, (SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = memories.agent_id AND c.source_memory_id = memories.memory_id AND memories.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1) AS corrected_by\n            FROM memories\n            WHERE agent_id = $1 AND user_id = $2 AND alias = $3\n            ",
+  "order": [],
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "alias",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "memories"
+ },
+ {
+  "args": [
+   "agent_id",
+   "memory_ids",
+   "user_id"
+  ],
+  "clauses": [
+   {
+    "at": 608,
+    "build": "threetears.agent.memory.read_filter:filter_clause",
+    "call": "clause_guards(filter_clause, self.read_filter, 't.tags')",
+    "leading": [
+     "memories.tags"
+    ],
+    "respelled": [
+     "t.tags"
+    ],
+    "subjects": "tests.integration.clause_subjects:read_filters"
+   }
+  ],
+  "columns": [
+   "memory_id",
+   "type_memory",
+   "content",
+   "date_created",
+   "alias",
+   "evergreen",
+   "tags",
+   "superseded_by",
+   {
+    "alias": "superseded_at",
+    "expr": "(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)"
+   },
+   {
+    "alias": "corrected_by",
+    "expr": "(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)"
+   }
+  ],
+  "function": "MemoriesCollection.search_by_ids",
+  "helper": "read_by",
+  "line": 1992,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'memories', by={'agent_id': agent_id, 'memory_id': AnyOf(memory_ids, cast='uuid'), 'user_id': user_id}, where=[*clause_guards(filter_clause, self.read_filter, 't.tags')], columns=('memory_id', 'type_memory', 'content', 'date_created', 'alias', 'evergreen', 'tags', 'superseded_by', Selected('(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)', 'superseded_at'), Selected('(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)', 'corrected_by')), records=True)",
+  "old_sql": "\n            SELECT memory_id, type_memory, content, date_created, alias, evergreen, tags, superseded_by, (SELECT g.date_created FROM memories g WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by) AS superseded_at, (SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = memories.agent_id AND c.source_memory_id = memories.memory_id AND memories.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1) AS corrected_by\n            FROM memories\n            WHERE agent_id = $1\n              AND memory_id = ANY($2::uuid[])\n              AND user_id = $3\n            ",
+  "order": [],
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": "uuid",
+    "column": "memory_id",
+    "compared": [],
+    "kind": "any",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "memories"
+ },
+ {
+  "args": [
+   "agent_id",
+   "memory_id",
+   "user_id"
+  ],
+  "clauses": [
+   {
+    "at": 530,
+    "build": "threetears.agent.memory.read_filter:filter_clause",
+    "call": "clause_guards(filter_clause, self.read_filter, 't.tags')",
+    "leading": [
+     "memories.tags"
+    ],
+    "respelled": [
+     "t.tags"
+    ],
+    "subjects": "tests.integration.clause_subjects:read_filters"
+   }
+  ],
+  "columns": [
+   "memory_id",
+   "type_memory",
+   "content",
+   "date_created",
+   "alias",
+   "evergreen",
+   "tags",
+   "superseded_by",
+   {
+    "alias": "superseded_at",
+    "expr": "(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)"
+   },
+   {
+    "alias": "corrected_by",
+    "expr": "(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)"
+   }
+  ],
+  "function": "MemoriesCollection.find_for_recall",
+  "helper": "read_row",
+  "line": 2256,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'memories', by={'agent_id': agent_id, 'memory_id': memory_id, 'user_id': user_id}, where=[*clause_guards(filter_clause, self.read_filter, 't.tags')], columns=('memory_id', 'type_memory', 'content', 'date_created', 'alias', 'evergreen', 'tags', 'superseded_by', Selected('(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)', 'superseded_at'), Selected('(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)', 'corrected_by')), records=True)",
+  "old_sql": "SELECT memory_id, type_memory, content, date_created, alias, evergreen, tags, superseded_by, (SELECT g.date_created FROM memories g WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by) AS superseded_at, (SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = memories.agent_id AND c.source_memory_id = memories.memory_id AND memories.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1) AS corrected_by FROM memories WHERE agent_id = $1 AND memory_id = $2 AND user_id = $3",
+  "order": [],
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "memory_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "memories"
+ },
+ {
+  "args": [
+   "agent_id",
+   "chunk_id",
+   "user_id"
+  ],
+  "clauses": [
+   {
+    "at": 614,
+    "build": "threetears.agent.memory.collections:_chunk_parent_clause",
+    "call": "clause_guards(_chunk_parent_clause, self.read_filter, 't')",
+    "leading": [
+     "mc"
+    ],
+    "parents": "tests.integration.clause_subjects:chunk_parents",
+    "respelled": [
+     "t"
+    ],
+    "subjects": "tests.integration.clause_subjects:read_filters"
+   }
+  ],
+  "columns": [
+   "content",
+   "memory_id",
+   "chunk_index",
+   "date_created",
+   "heading_context",
+   "page_number",
+   {
+    "alias": "total",
+    "expr": "(SELECT count(*) FROM memory_chunks s WHERE s.agent_id = t.agent_id AND s.memory_id = t.memory_id AND s.user_id = t.user_id)"
+   },
+   {
+    "alias": "metadata_json",
+    "expr": "(SELECT med.metadata_json FROM media med WHERE med.agent_id = t.agent_id AND med.memory_id = t.memory_id LIMIT 1)"
+   }
+  ],
+  "function": "MemoryChunkCollection.find_for_recall",
+  "helper": "read_row",
+  "line": 4068,
+  "method": "fetchrow",
+  "new_call": "read_row(self.l3_pool, 'memory_chunks', by={'agent_id': agent_id, 'chunk_id': chunk_id, 'user_id': user_id}, where=[*clause_guards(_chunk_parent_clause, self.read_filter, 't')], columns=('content', 'memory_id', 'chunk_index', 'date_created', 'heading_context', 'page_number', Selected('(SELECT count(*) FROM memory_chunks s WHERE s.agent_id = t.agent_id AND s.memory_id = t.memory_id AND s.user_id = t.user_id)', 'total'), Selected('(SELECT med.metadata_json FROM media med WHERE med.agent_id = t.agent_id AND med.memory_id = t.memory_id LIMIT 1)', 'metadata_json')), records=True)",
+  "old_sql": "\n            SELECT mc.content, mc.memory_id, mc.chunk_index, mc.date_created,\n                   mc.heading_context, mc.page_number,\n                   (SELECT count(*) FROM memory_chunks s\n                    WHERE s.agent_id = mc.agent_id AND s.memory_id = mc.memory_id\n                      AND s.user_id = mc.user_id) AS total,\n                   (SELECT med.metadata_json FROM media med\n                    WHERE med.agent_id = mc.agent_id AND med.memory_id = mc.memory_id LIMIT 1) AS metadata_json\n            FROM memory_chunks mc\n            WHERE mc.agent_id = $1 AND mc.chunk_id = $2 AND mc.user_id = $3\n            ",
+  "order": [],
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "chunk_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "memory_chunks"
+ },
+ {
+  "args": [
+   "agent_id"
+  ],
+  "columns": null,
+  "function": "WorkspaceCollection.find_by_agent",
+  "helper": "read_by",
+  "line": 172,
+  "method": "fetch",
+  "new_call": "read_by(self.required_l3_pool, 'workspaces', by={'agent_id': agent_id}, records=True, order=[Sort('date_updated', descending=True)])",
+  "old_sql": "SELECT * FROM workspaces WHERE agent_id = $1 ORDER BY date_updated DESC",
+  "order": [
+   {
+    "column": "date_updated",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "workspaces"
+ },
+ {
+  "args": [
+   "agent_id"
+  ],
+  "columns": null,
+  "function": "WorkspaceCollection.find_by_agent",
+  "helper": "read_by",
+  "line": 174,
+  "method": "fetch",
+  "new_call": "read_by(self.required_l3_pool, 'workspaces', by={'agent_id': agent_id, 'date_deleted': None}, records=True, order=[Sort('date_updated', descending=True)])",
+  "old_sql": "SELECT * FROM workspaces WHERE agent_id = $1 AND date_deleted IS NULL ORDER BY date_updated DESC",
+  "order": [
+   {
+    "column": "date_updated",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "date_deleted",
+    "compared": [],
+    "kind": "null",
+    "literal": null,
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "workspaces"
+ },
+ {
+  "args": [
+   "partition_key"
+  ],
+  "columns": [
+   "partition_key",
+   "job_id",
+   "kind",
+   "payload",
+   "schedule_type",
+   "schedule_config",
+   "status",
+   "next_fire_at",
+   "last_fired_at",
+   "missed_fire_policy",
+   "name",
+   "date_created",
+   "date_updated"
+  ],
+  "function": "ScheduledJobCollection.list_for_partition",
+  "helper": "read_by",
+  "line": 355,
+  "method": "fetch",
+  "new_call": "read_by(self.l3_pool, 'scheduled_jobs', by={'partition_key': partition_key}, columns=('partition_key', 'job_id', 'kind', 'payload', 'schedule_type', 'schedule_config', 'status', 'next_fire_at', 'last_fired_at', 'missed_fire_policy', 'name', 'date_created', 'date_updated'), records=True, order=[Sort('date_created', descending=True)])",
+  "old_sql": "SELECT partition_key, job_id, kind, payload, schedule_type, schedule_config, status, next_fire_at, last_fired_at, missed_fire_policy, name, date_created, date_updated FROM scheduled_jobs WHERE partition_key = $1 ORDER BY date_created DESC",
+  "order": [
+   {
+    "column": "date_created",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "partition_key",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "list",
+  "table": "scheduled_jobs"
+ },
+ {
+  "args": [
+   "self.customer_id",
+   "self.datasource_names"
+  ],
+  "columns": [
+   "id"
+  ],
+  "function": "SchemaPrimingIntegration.datasource_ids",
+  "helper": "read_by",
+  "line": 141,
+  "method": "fetch",
+  "new_call": "read_by(pool, 'datasources', by={'name': AnyOf(self.datasource_names, cast=None), 'status': 'active'}, where=[Fragment('NOT \"gone\"'), Fragment(\"( customer_id = $1 OR visibility = 'public' OR EXISTS ( SELECT 1 FROM datasource_customers dc WHERE dc.datasource_id = t.id AND dc.customer_id = $1 ))\", (self.customer_id,))], columns=('id',), records=True)",
+  "old_sql": "SELECT id FROM datasources WHERE name = ANY($2) AND status = 'active' AND NOT \"gone\" AND (  customer_id = $1  OR visibility = 'public'  OR EXISTS (       SELECT 1 FROM datasource_customers dc        WHERE dc.datasource_id = datasources.id AND dc.customer_id = $1  ))",
+  "order": [],
+  "path": "packages/datasources/src/threetears/datasources/schema_priming.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "name",
+    "compared": [],
+    "kind": "any",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "status",
+    "compared": [],
+    "kind": "literal",
+    "literal": "active",
+    "param": null,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "point",
+  "table": "datasources",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [],
+    "kind": "guard",
+    "literal": "NOT \"gone\"",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "customer_id"
+    ],
+    "kind": "guard",
+    "literal": "( customer_id = $1 OR visibility = 'public' OR EXISTS ( SELECT 1 FROM datasource_customers dc WHERE dc.datasource_id = t.id AND dc.customer_id = $1 ))",
+    "param": null,
+    "params": [
+     1
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "embedding_str",
+   "agent_id",
+   "user_id",
+   "top_k"
+  ],
+  "clauses": [
+   {
+    "at": 515,
+    "build": "threetears.agent.memory.read_filter:filter_clause",
+    "call": "clause_guards(filter_clause, self.read_filter, 't.tags')",
+    "leading": [
+     "memories.tags"
+    ],
+    "respelled": [
+     "t.tags"
+    ],
+    "subjects": "tests.integration.clause_subjects:read_filters"
+   }
+  ],
+  "columns": [
+   "memory_id",
+   "content",
+   "type_memory"
+  ],
+  "function": "MemoriesCollection.find_similar_for_dedup",
+  "helper": "read_nearest",
+  "key_from": null,
+  "limit": {
+   "param": 4
+  },
+  "line": 1521,
+  "method": "fetch",
+  "nearest": {
+   "column": "embedding",
+   "operator": "<=>",
+   "param": 1,
+   "schema": "public",
+   "similarity": "similarity"
+  },
+  "new_call": "read_nearest(self.l3_pool, 'memories', by={'agent_id': agent_id, 'user_id': user_id}, where=[Fragment('embedding IS NOT NULL', ()), Fragment('(superseded_by IS NULL OR NOT EXISTS ( SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))', ()), Fragment(\"NOT (COALESCE(tags, '[]'::jsonb) ? 'retracted')\", ()), *clause_guards(filter_clause, self.read_filter, 't.tags')], nearest=Nearest('embedding', embedding_str, similarity='similarity'), limit=top_k, columns=('memory_id', 'content', 'type_memory'), records=True)",
+  "old_sql": "\n            SELECT memory_id, content, type_memory,\n                   1 - (embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity\n            FROM memories\n            WHERE agent_id = $2 AND user_id = $3 AND embedding IS NOT NULL\n              AND (superseded_by IS NULL OR NOT EXISTS (\n                    SELECT 1 FROM memories g\n                    WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by))\n              AND NOT (COALESCE(tags, '[]'::jsonb) ? 'retracted')\n            ORDER BY embedding OPERATOR(public.<=>) $1::text::public.vector\n            LIMIT $4\n            ",
+  "order": [],
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "memories",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [],
+    "kind": "guard",
+    "literal": "embedding IS NOT NULL",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "",
+    "compared": [],
+    "kind": "guard",
+    "literal": "(superseded_by IS NULL OR NOT EXISTS ( SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "",
+    "compared": [],
+    "kind": "guard",
+    "literal": "NOT (COALESCE(tags, '[]'::jsonb) ? 'retracted')",
+    "param": null,
+    "params": []
+   }
+  ]
+ },
+ {
+  "args": [
+   "json.dumps(embedding)",
+   "agent_id",
+   "user_id",
+   "message_ids",
+   "top_k"
+  ],
+  "clauses": [
+   {
+    "at": 600,
+    "build": "threetears.agent.memory.read_filter:filter_clause",
+    "call": "clause_guards(filter_clause, self.read_filter, 't.tags')",
+    "leading": [
+     "memories.tags"
+    ],
+    "respelled": [
+     "t.tags"
+    ],
+    "subjects": "tests.integration.clause_subjects:read_filters"
+   }
+  ],
+  "columns": [
+   "memory_id",
+   "content",
+   "type_memory",
+   "evergreen",
+   "date_created",
+   "tags"
+  ],
+  "function": "MemoriesCollection.find_same_event",
+  "helper": "read_nearest",
+  "key_from": null,
+  "limit": {
+   "param": 5
+  },
+  "line": 1587,
+  "method": "fetch",
+  "nearest": {
+   "column": "embedding",
+   "operator": "<=>",
+   "param": 1,
+   "schema": "public",
+   "similarity": "similarity"
+  },
+  "new_call": "read_nearest(self.l3_pool, 'memories', by={'agent_id': agent_id, 'user_id': user_id, 'message_id_source': AnyOf(message_ids, cast='uuid')}, where=[Fragment('embedding IS NOT NULL', ()), Fragment('(superseded_by IS NULL OR NOT EXISTS ( SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))', ()), Fragment(\"NOT (COALESCE(tags, '[]'::jsonb) ? 'retracted')\", ()), *clause_guards(filter_clause, self.read_filter, 't.tags')], nearest=Nearest('embedding', json.dumps(embedding), similarity='similarity'), limit=top_k, columns=('memory_id', 'content', 'type_memory', 'evergreen', 'date_created', 'tags'), records=True)",
+  "old_sql": "\n            SELECT memory_id, content, type_memory, evergreen, date_created, tags,\n                   1 - (embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity\n            FROM memories\n            WHERE agent_id = $2 AND user_id = $3 AND embedding IS NOT NULL\n              AND message_id_source = ANY($4::uuid[])\n              AND (superseded_by IS NULL OR NOT EXISTS (\n                    SELECT 1 FROM memories g\n                    WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by))\n              AND NOT (COALESCE(tags, '[]'::jsonb) ? 'retracted')\n            ORDER BY embedding OPERATOR(public.<=>) $1::text::public.vector\n            LIMIT $5\n            ",
+  "order": [],
+  "path": "packages/agent/memory/src/threetears/agent/memory/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "agent_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "user_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   },
+   {
+    "cast": "uuid",
+    "column": "message_id_source",
+    "compared": [],
+    "kind": "any",
+    "literal": null,
+    "param": 4,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "memories",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [],
+    "kind": "guard",
+    "literal": "embedding IS NOT NULL",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "",
+    "compared": [],
+    "kind": "guard",
+    "literal": "(superseded_by IS NULL OR NOT EXISTS ( SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "",
+    "compared": [],
+    "kind": "guard",
+    "literal": "NOT (COALESCE(tags, '[]'::jsonb) ? 'retracted')",
+    "param": null,
+    "params": []
+   }
+  ]
+ },
+ {
+  "args": [
+   "after or UUID(int=0)",
+   "limit"
+  ],
+  "columns": [
+   "grant_id",
+   "principal_type",
+   "principal_id",
+   "tool_name",
+   "permission",
+   "date_created"
+  ],
+  "function": "McpToolGrantCollection.list_grants_page",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "param": 2
+  },
+  "line": 263,
+  "method": "fetch",
+  "new_call": "(await keyset_page(self.l3_pool, 'mcp_tool_grants', columns=('grant_id', 'principal_type', 'principal_id', 'tool_name', 'permission', 'date_created'), by={}, where=[Fragment('grant_id > $1', (after or UUID(int=0),))], order=[Sort('grant_id')], limit=limit, records=True)).rows",
+  "old_sql": "SELECT grant_id, principal_type, principal_id, tool_name, permission, date_created FROM mcp_tool_grants WHERE grant_id > $1 ORDER BY grant_id LIMIT $2",
+  "order": [
+   {
+    "column": "grant_id",
+    "descending": false,
+    "nulls": null
+   }
+  ],
+  "path": "packages/mcp/src/threetears/mcp/rbac.py",
+  "pins": [],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "mcp_tool_grants",
+  "where": [
+   {
+    "cast": null,
+    "column": "",
+    "compared": [
+     "grant_id"
+    ],
+    "kind": "guard",
+    "literal": "grant_id > $1",
+    "param": null,
+    "params": [
+     1
+    ]
+   }
+  ]
+ },
+ {
+  "args": [
+   "partition_key",
+   "job_id",
+   "limit"
+  ],
+  "columns": [
+   "partition_key",
+   "fire_id",
+   "job_id",
+   "scheduled_fire_at",
+   "actual_fired_at",
+   "status",
+   "output",
+   "latency_ms",
+   "error",
+   "date_created"
+  ],
+  "function": "JobFireCollection.list_for_job",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "param": 3
+  },
+  "line": 1234,
+  "method": "fetch",
+  "new_call": "(await keyset_page(self.l3_pool, 'job_fires', columns=('partition_key', 'fire_id', 'job_id', 'scheduled_fire_at', 'actual_fired_at', 'status', 'output', 'latency_ms', 'error', 'date_created'), by={'partition_key': partition_key, 'job_id': job_id}, order=[Sort('actual_fired_at', descending=True), Sort('fire_id', descending=True)], limit=limit, records=True)).rows",
+  "old_sql": "SELECT partition_key, fire_id, job_id, scheduled_fire_at, actual_fired_at, status, output, latency_ms, error, date_created FROM job_fires WHERE partition_key = $1 AND job_id = $2 ORDER BY actual_fired_at DESC LIMIT $3",
+  "order": [
+   {
+    "column": "actual_fired_at",
+    "descending": true,
+    "nulls": null
+   },
+   {
+    "column": "fire_id",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "partition_key",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "job_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "job_fires"
+ },
+ {
+  "args": [
+   "workspace_id",
+   "relative_path"
+  ],
+  "columns": [
+   "version_id",
+   "workspace_id",
+   "relative_path",
+   "version",
+   "content",
+   "sha256",
+   "action",
+   "label",
+   "actor_id",
+   "correlation_id",
+   "date_created"
+  ],
+  "function": "resolve_ref",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "literal": 1
+  },
+  "line": 733,
+  "method": "fetchrow",
+  "new_call": "next(iter((await keyset_page(with_options(conn, **kwargs), 'workspace_file_versions', columns=('version_id', 'workspace_id', 'relative_path', 'version', 'content', 'sha256', 'action', 'label', 'actor_id', 'correlation_id', 'date_created'), by={'workspace_id': workspace_id, 'relative_path': relative_path}, order=[Sort('version', descending=True)], limit=1, records=True)).rows), None)",
+  "old_sql": "SELECT version_id, workspace_id, relative_path, version, content, sha256, action, label, actor_id, correlation_id, date_created FROM workspace_file_versions WHERE workspace_id = $1 AND relative_path = $2 ORDER BY version DESC LIMIT 1",
+  "order": [
+   {
+    "column": "version",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/tools/helpers.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "workspace_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "relative_path",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "workspace_file_versions"
+ },
+ {
+  "args": [
+   "workspace_id",
+   "relative_path",
+   "ref"
+  ],
+  "columns": [
+   "version_id",
+   "workspace_id",
+   "relative_path",
+   "version",
+   "content",
+   "sha256",
+   "action",
+   "label",
+   "actor_id",
+   "correlation_id",
+   "date_created"
+  ],
+  "function": "resolve_ref",
+  "helper": "keyset_page",
+  "key_from": 1,
+  "limit": {
+   "literal": 1
+  },
+  "line": 756,
+  "method": "fetchrow",
+  "new_call": "next(iter((await keyset_page(with_options(conn, **kwargs), 'workspace_file_versions', columns=('version_id', 'workspace_id', 'relative_path', 'version', 'content', 'sha256', 'action', 'label', 'actor_id', 'correlation_id', 'date_created'), by={'workspace_id': workspace_id, 'relative_path': relative_path, 'action': 'checkpoint', 'label': ref}, order=[Sort('version', descending=True)], limit=1, records=True)).rows), None)",
+  "old_sql": "SELECT version_id, workspace_id, relative_path, version, content, sha256, action, label, actor_id, correlation_id, date_created FROM workspace_file_versions WHERE workspace_id = $1 AND relative_path = $2 AND action = 'checkpoint' AND label = $3 ORDER BY version DESC LIMIT 1",
+  "order": [
+   {
+    "column": "version",
+    "descending": true,
+    "nulls": null
+   }
+  ],
+  "path": "packages/agent/workspace/src/threetears/agent/workspace/tools/helpers.py",
+  "pins": [
+   {
+    "cast": null,
+    "column": "workspace_id",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 1,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "relative_path",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 2,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "action",
+    "compared": [],
+    "kind": "literal",
+    "literal": "checkpoint",
+    "param": null,
+    "params": []
+   },
+   {
+    "cast": null,
+    "column": "label",
+    "compared": [],
+    "kind": "param",
+    "literal": null,
+    "param": 3,
+    "params": []
+   }
+  ],
+  "returning": [],
+  "sets": [],
+  "shape": "first",
+  "table": "workspace_file_versions"
+ }
+]

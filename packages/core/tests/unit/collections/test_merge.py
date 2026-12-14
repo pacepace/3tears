@@ -15,7 +15,7 @@ class _RecordingConn:
 
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self._rows = rows
-        self.sql: str | None = None
+        self.sql = ""
         self.params: tuple[Any, ...] = ()
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
@@ -41,13 +41,13 @@ async def test_builds_scoped_update_with_touch() -> None:
         to_user_id=to_id,
     )
 
-    assert "UPDATE channel_identities SET user_id = $2" in conn.sql
-    assert "date_updated = $3" in conn.sql
-    assert "WHERE user_id = $1" in conn.sql
-    assert "RETURNING id" in conn.sql
-    # $1 source, $2 master, $3 touch timestamp
-    assert conn.params[0] == from_id
-    assert conn.params[1] == to_id
+    # the keyed update's spelling (threetears.core.keyed.update_keyed): $1 master, $2 touch timestamp, $3 source
+    assert 'UPDATE "channel_identities" SET "user_id" = $1' in conn.sql
+    assert '"date_updated" = $2' in conn.sql
+    assert 'WHERE "user_id" = $3' in conn.sql
+    assert 'RETURNING "id"' in conn.sql
+    assert conn.params[2] == from_id
+    assert conn.params[0] == to_id
     assert len(conn.params) == 3
     assert result == [(pk1,)]
 
@@ -71,7 +71,7 @@ async def test_composite_pk_returns_tuples() -> None:
         to_user_id=uuid4(),
     )
 
-    assert "RETURNING agent_id, id" in conn.sql
+    assert 'RETURNING "agent_id", "id"' in conn.sql
     assert result == [("a1", "c1"), ("a2", "c2")]
 
 
@@ -91,7 +91,7 @@ async def test_no_touch_column_omits_set() -> None:
     )
 
     assert "date_updated" not in conn.sql
-    assert conn.sql.count("$") == 2  # $1 where, $2 set, no touch param
+    assert conn.sql.count("$") == 2  # $1 set, $2 where, no touch param
     assert len(conn.params) == 2
 
 
@@ -110,5 +110,55 @@ async def test_custom_user_column() -> None:
         touch_column=None,
     )
 
-    assert "SET requested_by_user_id = $2" in conn.sql
-    assert "WHERE requested_by_user_id = $1" in conn.sql
+    assert 'SET "requested_by_user_id" = $1' in conn.sql
+    assert 'WHERE "requested_by_user_id" = $2' in conn.sql
+
+
+@pytest.mark.asyncio
+async def test_an_agents_table_is_repointed_by_agent_and_user() -> None:
+    """Flips if the agent repoint stops pinning the agent beside the user (the (agent_id, user_id) index reads it)."""
+    agent_id = uuid4()
+    from_id = uuid4()
+    to_id = uuid4()
+    conv = uuid4()
+    conn = _RecordingConn([{"agent_id": agent_id, "conversation_id": conv}])
+
+    result = await repoint_user_rows(
+        conn,
+        user_column="user_id",
+        table="conversations",
+        agent_id=agent_id,
+        pk_columns=["agent_id", "conversation_id"],
+        from_user_id=from_id,
+        to_user_id=to_id,
+    )
+
+    assert 'UPDATE "conversations" SET "user_id" = $1, "date_updated" = $2' in conn.sql
+    assert 'WHERE "agent_id" = $3 AND "user_id" = $4' in conn.sql
+    assert 'RETURNING "agent_id", "conversation_id"' in conn.sql
+    assert conn.params[0] == to_id
+    assert conn.params[2:] == (agent_id, from_id)
+    assert result == [(agent_id, conv)]
+
+
+@pytest.mark.asyncio
+async def test_an_agents_table_without_a_touch_column_sets_only_the_owner() -> None:
+    """touch_column=None sets only user_id; the agent and the source user are the two pins."""
+    agent_id = uuid4()
+    from_id = uuid4()
+    conn = _RecordingConn([])
+
+    await repoint_user_rows(
+        conn,
+        user_column="user_id",
+        table="media",
+        agent_id=agent_id,
+        pk_columns=["agent_id", "media_id"],
+        from_user_id=from_id,
+        to_user_id=uuid4(),
+        touch_column=None,
+    )
+
+    assert "date_updated" not in conn.sql
+    assert 'WHERE "agent_id" = $2 AND "user_id" = $3' in conn.sql
+    assert conn.params[1:] == (agent_id, from_id)

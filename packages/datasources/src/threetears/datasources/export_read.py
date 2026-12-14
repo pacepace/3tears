@@ -21,8 +21,11 @@ warning:
   says).
 
 **Then it is deleted, always** (Pace's ruling, 2026-10-09: delete after load, no timer, no lifecycle
-rule): from the moment the hub answered the export, every way out -- the part proven and read, a
-proof refusing it, a read failing -- asks the hub to delete every version under the destination
+rule): from the moment the export is asked, every way out -- the part proven and read, a
+proof refusing it, a read failing, the ask failing or the caller cancelled while it was in flight (the
+delete is sent at once and the cancel raised without waiting for the ``UNLOAD``: the hub keeps the
+export's record and deletes it when the ``UNLOAD`` ends) -- asks the hub to delete every version under
+the destination
 (``export_delete``), with a delete-only grant the reader does not hold, so no copy of warehouse rows
 outlives the load. A refused export is logged at WARNING with what was refused (the proof and the
 counts) so an operator can tell why without the files. A delete that fails is raised
@@ -48,12 +51,14 @@ Needs ``pyarrow`` (the ``export`` extra), imported only when a file is read.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
 from threetears.core.backends.protocol import LOAD_FILES_MAX_WAIT_SECONDS, LoadFile
+from threetears.core.keyed import Selected
 from threetears.observe import get_logger
 
 try:
@@ -66,9 +71,18 @@ except ImportError:  # NOSILENT: the export extra is optional; reading an export
 
 from threetears.datasources.export import sql_string_literal
 from threetears.datasources.query_client import (
+    _ACCESS_DENIED,
+    _MALFORMED_REQUEST,
+    DATASOURCE_BUSY,
+    EXPORT_NOT_GRANTED,
+    EXPORT_REFUSED,
+    EXPORT_UNSUPPORTED,
     DatasourceExportResult,
     DatasourceQueryClient,
+    DatasourceQueryError,
     RelationFingerprintRequest,
+    plain_columns,
+    select_list,
 )
 
 __all__ = [
@@ -78,6 +92,7 @@ __all__ = [
     "IncompleteExportError",
     "PresigningExportStore",
     "export_part",
+    "export_part_arrow",
     "export_select",
     "read_export",
 ]
@@ -91,6 +106,24 @@ __all__ = [
 DEFAULT_PRESIGN_SECONDS = LOAD_FILES_MAX_WAIT_SECONDS + 900
 
 log = get_logger(__name__)
+
+#: the hub's answers to an export ask that it gives before the warehouse runs anything, so nothing sits
+#: under the destination and there is nothing to delete: not granted, not exportable, a ``SELECT`` or
+#: destination refused (or one overlapping an export not yet deleted), busy (the hub released its claim
+#: unrun), a request it could not read, a caller with no read. Every other end of the ask -- a transport
+#: failure or timeout, a warehouse error midway (an ``UNLOAD`` that failed can leave some of its files),
+#: an unknown code, a cancel while it was in flight -- may have left files, and is deleted
+_REFUSED_BEFORE_WRITING: Final = frozenset(
+    {
+        EXPORT_NOT_GRANTED,
+        EXPORT_UNSUPPORTED,
+        EXPORT_REFUSED,
+        DATASOURCE_BUSY,
+        _MALFORMED_REQUEST,
+        _ACCESS_DENIED,
+        "INVALID_DATASOURCE_NAME",
+    }
+)
 
 
 class IncompleteExportError(RuntimeError):
@@ -146,7 +179,7 @@ class PresigningExportStore(ExportStore, Protocol):
 
 def export_select(
     relation: str,
-    columns: Sequence[str],
+    columns: Sequence[str | Selected],
     where: Mapping[str, str] | None = None,
     where_in: Mapping[str, Sequence[str]] | None = None,
 ) -> str:
@@ -158,8 +191,9 @@ def export_select(
 
     :param relation: the relation, ``name`` or ``schema.name``
     :ptype relation: str
-    :param columns: the columns to export, in order
-    :ptype columns: Sequence[str]
+    :param columns: the columns to export, in order: plain identifiers, or
+        :class:`~threetears.core.keyed.Selected` expressions under their names (a row's hash, ``alias=None``)
+    :ptype columns: Sequence[str | Selected]
     :param where: column -> value; every row when None
     :ptype where: Mapping[str, str] | None
     :param where_in: column -> the values it may hold, each written in as a literal
@@ -169,12 +203,13 @@ def export_select(
     :raises ValueError: when a name is not a plain identifier
     :raises ExportRefusedError: when a value cannot be written as a literal
     """
-    checked = RelationFingerprintRequest(relation=relation, key_columns=list(columns), where=dict(where or {}))
+    checked = RelationFingerprintRequest(relation=relation, key_columns=plain_columns(columns), where=dict(where or {}))
     sets = {column: list(values) for column, values in (where_in or {}).items()}
     if sets:
         # the set filters' columns, checked by the same grammar as the key's
         RelationFingerprintRequest(relation=relation, key_columns=list(sets))
-    statement = f"SELECT {', '.join(checked.key_columns)} FROM {checked.relation}"  # noqa: S608 - identifiers checked
+    # the plain columns as the model checked them; a Selected expression is the caller's TRUSTED SQL
+    statement = f"SELECT {select_list(columns)} FROM {checked.relation}"  # noqa: S608 - identifiers checked
     # the values as given (text), the columns as the model checked them
     conditions = [f"{column} = {sql_string_literal(value)}" for column, value in dict(where or {}).items()]
     for column, values in sets.items():
@@ -332,23 +367,80 @@ async def read_export(store: ExportStore, result: DatasourceExportResult, *, buc
     :raises IncompleteExportError: when the export is elsewhere, its manifest names a file outside it,
         or its files hold a different number of rows than the warehouse wrote
     """
-    _check_export_location(result, bucket=bucket)
     rows: list[dict[str, Any]] = []
+    for data in await _export_files(store, result, bucket=bucket):
+        rows.extend(_parquet_rows(data))
+    _held_to_count(len(rows), result)
+    return rows
+
+
+async def _read_export_arrow(store: ExportStore, result: DatasourceExportResult, *, bucket: str) -> pa.Table:
+    """:func:`read_export`, its rows one Arrow table as the files hold them (each file read on a thread), never one
+    Python object a row: for a caller that hands the rows on (a worker process) rather than reads them.
+
+    :param store: an object store over the export bucket
+    :ptype store: ExportStore
+    :param result: the export
+    :ptype result: DatasourceExportResult
+    :param bucket: the bucket the caller reads; an export in any other is refused
+    :ptype bucket: str
+    :return: the rows; a table of no columns when the export wrote none
+    :rtype: pyarrow.Table
+    :raises IncompleteExportError: as :func:`read_export`
+    """
+    tables = [
+        await asyncio.to_thread(_parquet_table, data) for data in await _export_files(store, result, bucket=bucket)
+    ]
+    # each file's own types, widened where two files differ (a decimal's precision is each file's own): no value moves
+    table = pa.concat_tables(tables, promote_options="permissive") if tables else pa.table({})
+    _held_to_count(table.num_rows, result)
+    return table
+
+
+async def _export_files(store: ExportStore, result: DatasourceExportResult, *, bucket: str) -> list[bytes]:
+    """the bytes of every file an export's manifest lists, the manifest's count held to the warehouse's.
+
+    :param store: an object store over the export bucket
+    :ptype store: ExportStore
+    :param result: the export
+    :ptype result: DatasourceExportResult
+    :param bucket: the bucket the caller reads
+    :ptype bucket: str
+    :return: each file's bytes, in the manifest's order
+    :rtype: list[bytes]
+    :raises IncompleteExportError: when the export is elsewhere, its manifest names a file outside it, or counts
+        other rows than the warehouse wrote
+    """
+    _check_export_location(result, bucket=bucket)
+    files: list[bytes] = []
     if result.row_count > 0:
         manifest = json.loads(await _read_object(store, result.manifest_path))
-        files = _manifest_files(manifest, result)
-        counted = _counted_total(files)
+        listed = _manifest_files(manifest, result)
+        counted = _counted_total(listed)
         if counted is not None and counted != result.row_count:
             raise IncompleteExportError(
                 f"the export's manifest counts {counted} rows, the warehouse says it wrote {result.row_count}"
             )
-        for file in files:
-            rows.extend(_parquet_rows(await _read_object(store, file.object_name)))
-    if len(rows) != result.row_count:
+        for file in listed:
+            files.append(await _read_object(store, file.object_name))
+    return files
+
+
+def _held_to_count(rows: int, result: DatasourceExportResult) -> None:
+    """refuse an export whose files hold other than the rows the warehouse says it wrote.
+
+    :param rows: the rows the files hold
+    :ptype rows: int
+    :param result: the export
+    :ptype result: DatasourceExportResult
+    :return: nothing
+    :rtype: None
+    :raises IncompleteExportError: naming both counts
+    """
+    if rows != result.row_count:
         raise IncompleteExportError(
-            f"the export's files hold {len(rows)} rows, the warehouse says it wrote {result.row_count}"
+            f"the export's files hold {rows} rows, the warehouse says it wrote {result.row_count}"
         )
-    return rows
 
 
 def _check_export_location(result: DatasourceExportResult, *, bucket: str) -> None:
@@ -397,11 +489,73 @@ async def export_part(
     datasource_name: str,
     *,
     relation: str,
-    columns: Sequence[str],
+    columns: Sequence[str | Selected],
     destination: str,
     bucket: str,
     where: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
+    """one part of a relation, read through an export and proven whole and unmoved (:func:`_export_part`).
+
+    :return: the part's rows
+    :rtype: list[dict[str, Any]]
+    """
+    rows: list[dict[str, Any]] = await _export_part(
+        client,
+        store,
+        datasource_name,
+        relation=relation,
+        columns=columns,
+        destination=destination,
+        bucket=bucket,
+        where=where,
+        read=read_export,
+    )
+    return rows
+
+
+async def export_part_arrow(
+    client: DatasourceQueryClient,
+    store: ExportStore,
+    datasource_name: str,
+    *,
+    relation: str,
+    columns: Sequence[str | Selected],
+    destination: str,
+    bucket: str,
+    where: Mapping[str, str] | None = None,
+) -> pa.Table:
+    """:func:`export_part`, its rows one Arrow table as the export's files hold them (:func:`_read_export_arrow`): for a
+    caller that hands the rows on to a worker process rather than reads them.
+
+    :return: the part's rows
+    :rtype: pyarrow.Table
+    """
+    table: pa.Table = await _export_part(
+        client,
+        store,
+        datasource_name,
+        relation=relation,
+        columns=columns,
+        destination=destination,
+        bucket=bucket,
+        where=where,
+        read=_read_export_arrow,
+    )
+    return table
+
+
+async def _export_part(
+    client: DatasourceQueryClient,
+    store: ExportStore,
+    datasource_name: str,
+    *,
+    relation: str,
+    columns: Sequence[str | Selected],
+    destination: str,
+    bucket: str,
+    where: Mapping[str, str] | None = None,
+    read: Callable[..., Awaitable[Any]] = read_export,
+) -> Any:
     """one part of a relation, read through an export and proven whole and unmoved.
 
     :param client: the caller's datasource client (its identity asks for the export)
@@ -412,16 +566,19 @@ async def export_part(
     :ptype datasource_name: str
     :param relation: the relation
     :ptype relation: str
-    :param columns: the columns to read; the fingerprint covers all of them
-    :ptype columns: Sequence[str]
+    :param columns: the columns to read; the fingerprint covers every one read as written (a
+        :class:`~threetears.core.keyed.Selected` expression is computed from them)
+    :ptype columns: Sequence[str | Selected]
     :param destination: a fresh relative path under the datasource's export prefix
     :ptype destination: str
     :param bucket: the bucket the store reads
     :ptype bucket: str
     :param where: the part, as equality filters; the whole relation when None
     :ptype where: Mapping[str, str] | None
-    :return: the part's rows
-    :rtype: list[dict[str, Any]]
+    :param read: how the export's files are read: :func:`read_export` (dicts) or :func:`_read_export_arrow`
+    :ptype read: Callable[..., Awaitable[Any]]
+    :return: the part's rows, as ``read`` answers them
+    :rtype: Any
     :raises IncompleteExportError: when the part moved during the export, the export is not the one
         asked for, or it does not hold exactly its rows
     :raises ExportNotDeletedError: when the proven export could not be deleted
@@ -429,11 +586,21 @@ async def export_part(
     """
     select = export_select(relation, columns, where)
     filters = dict(where or {})
-    before = await client.relation_fingerprint(datasource_name, relation=relation, key=columns, where=filters)
-    result = await client.export(datasource_name, select, destination=destination)
+    before = await client.relation_fingerprint(
+        datasource_name, relation=relation, key=plain_columns(columns), where=filters
+    )
+    what = f"{relation} {filters or ''}".rstrip()
+    # an ask that ends in no answer (a cancel while it was in flight among them) is deleted before it is raised
+    result = await _asked_export(
+        client,
+        datasource_name,
+        client.export(datasource_name, select, destination=destination),
+        destination=destination,
+        what=what,
+    )
     # from here every way out deletes the export, refused or read: no copy of warehouse rows
     # outlives the load (delete after load, Pace's ruling)
-    rows: list[dict[str, Any]] = []
+    rows: Any = []
     refused: IncompleteExportError | None = None
     unwinding: BaseException | None = None
     try:
@@ -443,7 +610,9 @@ async def export_part(
                     f"the hub answered an export at {result.object_prefix!r}, not the destination {destination!r} "
                     "asked for"
                 )
-            after = await client.relation_fingerprint(datasource_name, relation=relation, key=columns, where=filters)
+            after = await client.relation_fingerprint(
+                datasource_name, relation=relation, key=plain_columns(columns), where=filters
+            )
             if after != before:
                 raise IncompleteExportError(
                     f"{relation} {filters or ''} changed while it was exported ({before.row_count} rows before, "
@@ -454,7 +623,7 @@ async def export_part(
                     f"{relation} {filters or ''}: the warehouse exported {result.row_count} rows, the relation "
                     f"holds {before.row_count}"
                 )
-            rows = await read_export(store, result, bucket=bucket)
+            rows = await read(store, result, bucket=bucket)
         except IncompleteExportError as exc:
             refused = exc
             raise
@@ -467,7 +636,7 @@ async def export_part(
             datasource_name,
             result,
             destination=destination,
-            what=f"{relation} {filters or ''}".rstrip(),
+            what=what,
             refused=refused,
             unwinding=unwinding,
             refusal_detail={"warehouse_rows": result.row_count, "fingerprint": [before.row_count, before.digest]},
@@ -488,10 +657,119 @@ async def export_part(
     return rows
 
 
+async def _to_its_end[T](work: Awaitable[T]) -> T:
+    """run ``work`` to its end even when the caller is cancelled, and only then let the cancel through.
+
+    A bare ``asyncio.shield`` lets the cancel out at once while the shielded work goes on: the caller
+    unwinds (a pod's ``close`` returns, its loop ends) before the work is done. Here the cancel waits
+    for it, a second cancel too, and is raised once it has finished; a failure of the work under a
+    cancel is read (the work logs its own), the cancel is what is raised.
+
+    :param work: what must not be cut short
+    :ptype work: Awaitable[T]
+    :return: its result
+    :rtype: T
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                # NOSILENT: cancelled again while the work finishes; the cancel is raised once it has
+                continue
+        if not task.cancelled():
+            task.exception()  # read, so a failure under a cancel isn't reported as never retrieved
+        raise
+
+
+async def _asked_export(
+    client: DatasourceQueryClient,
+    datasource_name: str,
+    ask: Awaitable[DatasourceExportResult],
+    *,
+    destination: str,
+    what: str,
+) -> DatasourceExportResult:
+    """the hub's answer to an export ask, and the export deleted when the ask does not end in one.
+
+    The export's location is known before it is asked: the hub writes it under ``destination``, and
+    deletes it by that destination alone, so an ask that ends in anything but an answer -- the caller
+    cancelled while it was in flight, a transport failure or a timeout, a warehouse error midway -- is
+    deleted there too, unless the hub refused it before anything ran (:data:`_REFUSED_BEFORE_WRITING`).
+
+    A cancel does not stop the hub: the ``UNLOAD`` goes on writing after the caller stops waiting. So
+    the hub takes a delete asked while its ``UNLOAD`` may still be writing and defers it: it keeps the
+    export's record, marked delete-pending, and deletes the files by the destination when the
+    ``UNLOAD`` ends, failed or written; a hub stopped before that leaves the record for this pod's
+    next sweep of its own exports (``list_own_exports``). Under a cancel, then, the wait for the
+    answer is dropped, the delete sent at once and run to its end, and the cancel raised: a pod's
+    shutdown or rollout never waits out an ``UNLOAD``. The hub's deferral is required, not probed:
+    the datasource rail names no capability (only the ``l3.query`` rail's replies do), and every hub
+    this client meets defers, the two having shipped in one cutover. A hub that did not would delete
+    the files written so far and its record, and the files written after it would be left.
+
+    :param client: the caller's datasource client
+    :ptype client: DatasourceQueryClient
+    :param datasource_name: the datasource
+    :ptype datasource_name: str
+    :param ask: the export ask (``client.export(...)``), not yet awaited
+    :ptype ask: Awaitable[DatasourceExportResult]
+    :param destination: the destination it is asked at (what the hub deletes under)
+    :ptype destination: str
+    :param what: what is read, for the messages
+    :ptype what: str
+    :return: the hub's answer
+    :rtype: DatasourceExportResult
+    :raises asyncio.CancelledError: when the caller was cancelled, once the delete was asked (the hub
+        runs it when the ``UNLOAD`` ends)
+    :raises DatasourceQueryError: when the hub refused the export, or the ask failed (deleted first)
+    """
+    asking = asyncio.ensure_future(ask)
+    stopped: asyncio.CancelledError | None = None
+    try:
+        await asyncio.wait({asking})
+    except asyncio.CancelledError as exc:
+        # NOSILENT: the caller stopped waiting while the hub may still be writing; the wait for its answer is
+        # dropped, the delete is asked at once (the hub runs it when the UNLOAD ends), and the cancel raised
+        stopped = exc
+        asking.cancel()
+    while not asking.done():
+        # the ask's own wait unwinding, which holds no warehouse work; a second cancel is the same cancel
+        try:
+            await asyncio.wait({asking})
+        except asyncio.CancelledError:
+            # NOSILENT: cancelled again while the ask's wait unwinds; the cancel is raised after the delete
+            continue
+    if asking.cancelled():
+        stopped = stopped or asyncio.CancelledError()
+    failure = None if asking.cancelled() else asking.exception()
+    handed_back = failure is None and stopped is None
+    nothing_written = isinstance(failure, DatasourceQueryError) and failure.error_code in _REFUSED_BEFORE_WRITING
+    if not handed_back and not nothing_written:
+        await _delete_after_load(
+            client,
+            datasource_name,
+            asking.result() if failure is None and not asking.cancelled() else None,
+            destination=destination,
+            what=what,
+            refused=None,
+            unwinding=stopped or failure,
+            refusal_detail={},
+        )
+    if stopped is not None:
+        raise stopped
+    if failure is not None:
+        raise failure
+    return asking.result()
+
+
 async def _delete_after_load(
     client: DatasourceQueryClient,
     datasource_name: str,
-    result: DatasourceExportResult,
+    result: DatasourceExportResult | None,
     *,
     destination: str,
     what: str,
@@ -499,18 +777,22 @@ async def _delete_after_load(
     unwinding: BaseException | None,
     refusal_detail: Mapping[str, Any],
 ) -> int | None:
-    """delete an export on its way out, whatever the way: the one rule both export readers keep.
+    """delete an export on its way out, whatever the way: the one rule every export reader keeps.
 
     A refused export is logged at WARNING with its proof first, then deleted all the same. A delete
     that fails is raised as :class:`ExportNotDeletedError` when nothing is unwinding; when an error
     already is (a refusal among them), that error wins and the failed delete is logged at ERROR.
 
+    The delete runs to its end even when the caller is cancelled meanwhile (:func:`_to_its_end`): a
+    cancel landing on the delete would otherwise leave the export it was deleting. The cancel is
+    raised once the delete is done.
+
     :param client: the caller's datasource client
     :ptype client: DatasourceQueryClient
     :param datasource_name: the datasource
     :ptype datasource_name: str
-    :param result: the export the hub answered
-    :ptype result: DatasourceExportResult
+    :param result: the export the hub answered; None when the ask ended without an answer
+    :ptype result: DatasourceExportResult | None
     :param destination: the destination the export was asked at (what the hub deletes under)
     :ptype destination: str
     :param what: what was read, for the messages
@@ -524,7 +806,14 @@ async def _delete_after_load(
     :return: the versions deleted; None when the delete failed under an unwinding error
     :rtype: int | None
     :raises ExportNotDeletedError: when the delete failed and nothing else is unwinding
+    :raises asyncio.CancelledError: when the caller was cancelled during the delete, once it is done
     """
+    object_prefix = None if result is None else result.object_prefix
+    where = (
+        f"under its destination {destination!r}"
+        if result is None
+        else f"at s3://{result.bucket}/{result.object_prefix}"
+    )
     if refused is not None:
         log.warning(
             "an export was refused; it is deleted all the same",
@@ -532,29 +821,35 @@ async def _delete_after_load(
                 "extra_data": {
                     "datasource": datasource_name,
                     "read": what,
-                    "object_prefix": result.object_prefix,
+                    "object_prefix": object_prefix,
+                    "destination": destination,
                     "proof": str(refused),
                     **refusal_detail,
                 }
             },
         )
-    try:
-        return await client.delete_export(datasource_name, destination=destination)
-    except Exception as exc:  # prawduct:allow prawduct/broad-except -- raised as the named failure when nothing else is; logged when an error already unwinds, which wins
-        log.error(
-            "an export could not be deleted; its rows are still in the bucket",
-            extra={
-                "extra_data": {
-                    "datasource": datasource_name,
-                    "object_prefix": result.object_prefix,
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "unwinding": None if unwinding is None else type(unwinding).__name__,
-                }
-            },
-        )
-        if unwinding is None:
-            raise ExportNotDeletedError(
-                f"{what}: the export was read, but it could not be deleted and is still at "
-                f"s3://{result.bucket}/{result.object_prefix}: {type(exc).__name__}: {exc}"
-            ) from exc
-        return None
+
+    async def delete() -> int | None:
+        try:
+            return await client.delete_export(datasource_name, destination=destination)
+        except Exception as exc:  # prawduct:allow prawduct/broad-except -- raised as the named failure when nothing else is; logged when an error already unwinds, which wins
+            log.error(
+                "an export could not be deleted; its rows are still in the bucket",
+                extra={
+                    "extra_data": {
+                        "datasource": datasource_name,
+                        "object_prefix": object_prefix,
+                        "destination": destination,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "unwinding": None if unwinding is None else type(unwinding).__name__,
+                    }
+                },
+            )
+            if unwinding is None:
+                raise ExportNotDeletedError(
+                    f"{what}: the export was read, but it could not be deleted and is still {where}: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            return None
+
+    return await _to_its_end(delete())

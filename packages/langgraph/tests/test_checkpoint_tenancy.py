@@ -35,12 +35,15 @@ from uuid import UUID
 
 import pytest
 
+from langgraph.checkpoint.base import Checkpoint
+from packages.langgraph.tests.checkpoint_support import make_checkpoint
 from threetears.langgraph.checkpoint import (
     CheckpointCacheError,
     CheckpointPurgeIncompleteError,
     ThreeTierCheckpointSaver,
 )
 from threetears.langgraph.checkpoint_scope import CheckpointScope
+from threetears.langgraph.migrations.v002_checkpoint_customer_column import customer_of
 from threetears.langgraph.protocols import CheckpointL2Cache, CheckpointL2PrefixCache
 
 _LOGGER = "threetears.langgraph.checkpoint"
@@ -61,14 +64,7 @@ _FROM_CONFIG = CheckpointScope.from_config()
 
 _DEFAULT_CONFIG_KEY = "customer_id"
 
-_CHECKPOINT: dict[str, Any] = {
-    "id": "cp-1",
-    "ts": "2026-01-01T00:00:00Z",
-    "channel_values": {},
-    "channel_versions": {},
-    "versions_seen": {},
-    "pending_sends": [],
-}
+_CHECKPOINT: Checkpoint = make_checkpoint("cp-1", ts="2026-01-01T00:00:00Z")
 
 
 def _make_executor() -> Any:
@@ -96,11 +92,12 @@ def _no_statement_reached_the_executor(executor: Any) -> bool:
     :return: True when no execute/fetch/fetchrow call was made
     :rtype: bool
     """
-    return (
+    untouched: bool = (
         executor.execute.await_args_list == []
         and executor.fetch.await_args_list == []
         and executor.fetchrow.await_args_list == []
     )
+    return untouched
 
 
 class _DictL2Cache(CheckpointL2Cache):
@@ -541,7 +538,7 @@ class TestL3StatementsAreScoped:
 
         await saver.aget_tuple({"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}})
 
-        _sql, *params = executor.fetchrow.await_args.args
+        _sql, *params = executor.fetch.await_args.args
         assert params[0] == f"{_CUSTOMER_A}/t-1"
 
     async def test_aget_tuple_returns_the_logical_thread_id(self) -> None:
@@ -553,15 +550,19 @@ class TestL3StatementsAreScoped:
         executor = _make_executor()
         saver = ThreeTierCheckpointSaver(executor=executor, scope=_SCOPE_A)
         cp_type, cp_blob = saver.serde.dumps_typed(_CHECKPOINT)
-        executor.fetchrow = AsyncMock(
-            return_value={
-                "checkpoint_id": "cp-1",
-                "parent_checkpoint_id": None,
-                "type": cp_type,
-                "checkpoint": cp_blob,
-                "metadata_": b"\x00",
-            },
-        )
+        row = {
+            "checkpoint_id": "cp-1",
+            "parent_checkpoint_id": None,
+            "type": cp_type,
+            "checkpoint": cp_blob,
+            "metadata_": b"\x00",
+        }
+
+        async def fetch(sql: str, *_params: Any) -> list[Any]:
+            # the newest checkpoint answers the row; its writes, read after it, answer none
+            return [] if "checkpoint_writes" in sql else [row]
+
+        executor.fetch = AsyncMock(side_effect=fetch)
 
         tup = await saver.aget_tuple({"configurable": {"thread_id": "t-1", "checkpoint_ns": ""}})
 
@@ -804,15 +805,17 @@ class TestPerCustomerPurge:
         await saver.adelete_customer_threads()
 
         statements = [call.args[0] for call in executor.execute.await_args_list]
-        assert "DELETE FROM checkpoint_writes" in statements[0]
-        assert "DELETE FROM checkpoints" in statements[1]
+        assert 'DELETE FROM "checkpoint_writes"' in statements[0]
+        assert 'DELETE FROM "checkpoints"' in statements[1]
 
     async def test_purge_matches_only_this_customers_prefix(self) -> None:
-        """the pattern is the customer's own prefix and nothing wider.
+        """the rows deleted are the customer's own prefix's and nothing wider.
 
-        a UUID's text form contains no ``%`` and no ``_``, so the pattern needs
-        no ESCAPE clause -- asserted here so a future change of separator or id
-        type has to confront it.
+        each statement pins ``customer_id`` to this customer alone; the column is
+        the customer a stored thread id's prefix names (langgraph v002's trigger,
+        :func:`customer_of` its reading), so it names exactly the rows whose
+        thread id starts with ``"<customer>/"``: never a thread id that only
+        shares the UUID's text, an unscoped one, or another customer's.
 
         :return: nothing
         :rtype: None
@@ -822,10 +825,16 @@ class TestPerCustomerPurge:
 
         await saver.adelete_customer_threads()
 
-        patterns = [call.args[1] for call in executor.execute.await_args_list]
-        assert patterns == [f"{_CUSTOMER_A}/%", f"{_CUSTOMER_A}/%"]
-        assert "%" not in str(_CUSTOMER_A)
-        assert "_" not in str(_CUSTOMER_A)
+        assert [call.args[1:] for call in executor.execute.await_args_list] == [(_CUSTOMER_A,), (_CUSTOMER_A,)]
+        assert all('WHERE "customer_id" = $1' in call.args[0] for call in executor.execute.await_args_list)
+        assert customer_of(f"{_CUSTOMER_A}/t-1") == _CUSTOMER_A
+        assert customer_of(f"{_CUSTOMER_A}/{_CUSTOMER_B}/t-1") == _CUSTOMER_A
+        assert customer_of(f"{_CUSTOMER_A}t-1") is None
+        lettered = UUID("abcdef01-2345-6789-abcd-ef0123456789")
+        assert customer_of(f"{lettered}/t-1") == lettered
+        assert customer_of(f"{str(lettered).upper()}/t-1") is None
+        assert customer_of(f"x{_CUSTOMER_A}/t-1") is None
+        assert customer_of("t-1") is None
 
     async def test_purge_sweeps_the_customers_l2_keys(self) -> None:
         """a purged blob still served from cache is not a purge.
@@ -942,7 +951,7 @@ class TestPrefixCacheCapability:
         l1.get.return_value = None
         cache = _DeleteDown()
         saver = ThreeTierCheckpointSaver(executor=executor, l1_cache=l1, l2_cache=cache, scope=_UNSCOPED)
-        bundle = saver.serialize_checkpoint_tuple({"id": "erased", "channel_values": {}}, {}, None, [])  # type: ignore[arg-type]
+        bundle = saver.serialize_checkpoint_tuple(make_checkpoint("erased"), {}, None, [])
         await saver.l2_put("t-1", "", bundle)
 
         with pytest.raises(
@@ -1189,7 +1198,7 @@ class TestFromConfigResolvesTheCustomerPerCall:
             {"configurable": {"thread_id": "t-1", "checkpoint_ns": "", _DEFAULT_CONFIG_KEY: _CUSTOMER_A}},
         )
 
-        assert executor.fetchrow.await_args.args[1] == f"{_CUSTOMER_A}/t-1"
+        assert executor.fetch.await_args.args[1] == f"{_CUSTOMER_A}/t-1"
 
     async def test_alist_binds_the_config_customer(self) -> None:
         """:return: nothing
@@ -1558,8 +1567,7 @@ class TestDeletingUnderFromConfig:
 
         await saver.adelete_customer_threads(customer=_CUSTOMER_A)
 
-        patterns = [call.args[1] for call in executor.execute.await_args_list]
-        assert patterns == [f"{_CUSTOMER_A}/%", f"{_CUSTOMER_A}/%"]
+        assert [call.args[1:] for call in executor.execute.await_args_list] == [(_CUSTOMER_A,), (_CUSTOMER_A,)]
 
 
 class TestTheDeleteArgumentCannotCrossScopes:
@@ -1619,8 +1627,7 @@ class TestTheDeleteArgumentCannotCrossScopes:
 
         await saver.adelete_customer_threads(customer=_CUSTOMER_A)
 
-        patterns = [call.args[1] for call in executor.execute.await_args_list]
-        assert patterns == [f"{_CUSTOMER_A}/%", f"{_CUSTOMER_A}/%"]
+        assert [call.args[1:] for call in executor.execute.await_args_list] == [(_CUSTOMER_A,), (_CUSTOMER_A,)]
 
     async def test_a_scoped_purge_refuses_another_customer(self) -> None:
         """asking a saver built for A to erase B is the mistake worth catching.

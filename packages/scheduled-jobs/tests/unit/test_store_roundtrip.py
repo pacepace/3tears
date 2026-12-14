@@ -34,6 +34,7 @@ from threetears.scheduled_jobs.collections import (
 )
 from threetears.scheduled_jobs.entities import JobFireEntity, ScheduledJobEntity
 from threetears.scheduled_jobs.protocols import DueSchedule, FireStore, ScheduleStore
+from threetears.core.backends.sql import SqlL3Backend
 
 
 def _now() -> datetime:
@@ -57,11 +58,14 @@ class _RecordingPool:
         fetch_rows: list[dict[str, Any]] | None = None,
         fetchrow_row: dict[str, Any] | None = None,
         fetchval_result: Any = None,
+        written: list[dict[str, Any]] | None = None,
     ) -> None:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self._fetch_rows = fetch_rows or []
         self._fetchrow_row = fetchrow_row
         self._fetchval_result = fetchval_result
+        #: what a keyed write (threetears.core.keyed.update_keyed, its statement's table quoted) returns
+        self._written = written or []
 
     async def execute(self, sql: str, *args: Any) -> str:
         self.calls.append((sql, args))
@@ -69,6 +73,8 @@ class _RecordingPool:
 
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
         self.calls.append((sql, args))
+        if sql.startswith('UPDATE "'):
+            return self._written
         return self._fetch_rows
 
     async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
@@ -82,14 +88,14 @@ class _RecordingPool:
 
 def _make_schedule_collection(pool: _RecordingPool) -> ScheduledJobCollection:
     registry = CollectionRegistry()
-    registry.configure(l3_pool=pool)
+    registry.configure(l3_pool=SqlL3Backend(pool))  # the registry's own wrap of a raw pool
     cfg = DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables="")
     return ScheduledJobCollection(registry=registry, config=cfg, nats_client=None)
 
 
 def _make_fire_collection(pool: _RecordingPool) -> JobFireCollection:
     registry = CollectionRegistry()
-    registry.configure(l3_pool=pool)
+    registry.configure(l3_pool=SqlL3Backend(pool))  # the registry's own wrap of a raw pool
     cfg = DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables="")
     return JobFireCollection(registry=registry, config=cfg, nats_client=None)
 
@@ -142,7 +148,7 @@ class TestClaimAndReschedule:
 
     async def test_claim_hit_returns_true(self) -> None:
         job_id = uuid4()
-        pool = _RecordingPool(fetchval_result=job_id)
+        pool = _RecordingPool(written=[{"job_id": job_id}])
         coll = _make_schedule_collection(pool)
         partition = uuid4()
         expected = _now()
@@ -157,17 +163,17 @@ class TestClaimAndReschedule:
         )
         assert ok is True
         sql, args = pool.calls[-1]
-        assert "UPDATE scheduled_jobs" in sql
-        assert "next_fire_at = $6" in sql  # the CAS predicate column
-        # bound params: computed, now, status, partition, job, expected
+        assert 'UPDATE "scheduled_jobs"' in sql
+        assert 'AND "next_fire_at" = $7 ' in sql  # the CAS predicate column
+        # bound params: computed, now, now, status, partition, job, expected
         assert args[0] == computed
-        assert args[2] == "active"
-        assert args[3] == partition
-        assert args[4] == job_id
-        assert args[5] == expected
+        assert args[3] == "active"
+        assert args[4] == partition
+        assert args[5] == job_id
+        assert args[6] == expected
 
     async def test_claim_miss_returns_false(self) -> None:
-        pool = _RecordingPool(fetchval_result=None)
+        pool = _RecordingPool(written=[])
         coll = _make_schedule_collection(pool)
         ok = await coll.claim_and_reschedule(
             partition_key=uuid4(),
@@ -204,7 +210,7 @@ class TestFireStoreWrites:
         fire_id, partition = uuid4(), uuid4()
         await coll.finalize_success(partition, fire_id, status="succeeded", output={"ok": 1}, latency_ms=9)
         sql, args = pool.calls[-1]
-        assert "UPDATE job_fires SET status = $1" in sql
+        assert 'UPDATE "job_fires" SET "status" = $1' in sql
         assert args[0] == "succeeded"
         assert args[1] == {"ok": 1}
         assert args[2] == 9
@@ -217,9 +223,13 @@ class TestFireStoreWrites:
         fire_id, partition = uuid4(), uuid4()
         await coll.finalize_failed(partition, fire_id, error="boom", latency_ms=None)
         sql, args = pool.calls[-1]
-        assert "status = 'failed'" in sql
-        assert args[0] == "boom"
-        assert args[4] is None
+        assert sql.startswith('UPDATE "job_fires" SET "status" = $1, "error" = $2')
+        assert args[:2] == ("failed", "boom")
+        # no latency: the column is set NULL; no output reported: the output bind is None, so COALESCE keeps the row's
+        assert '"latency_ms" = NULL' in sql
+        assert '"output" = COALESCE($3::jsonb, output)' in sql
+        assert args[2] is None
+        assert args[3:] == (partition, fire_id)
 
     async def test_finalize_failed_keeps_a_reported_output(self) -> None:
         pool = _RecordingPool()
@@ -227,33 +237,35 @@ class TestFireStoreWrites:
         fire_id, partition = uuid4(), uuid4()
         await coll.finalize_failed(partition, fire_id, error="boom", latency_ms=3, output={"delivered": False})
         sql, args = pool.calls[-1]
-        assert "output = COALESCE($5::jsonb, output)" in sql
-        assert args == ("boom", 3, partition, fire_id, {"delivered": False})
+        assert '"output" = COALESCE($4::jsonb, output)' in sql
+        assert args == ("failed", "boom", 3, {"delivered": False}, partition, fire_id)
 
     async def test_reap_stale_dispatching_updates_old_dispatching_rows(self) -> None:
         # two reclaimed rows come back from RETURNING -> count == 2
-        pool = _RecordingPool(fetch_rows=[{"partition_key": uuid4(), "fire_id": uuid4()} for _ in range(2)])
+        pool = _RecordingPool(written=[{"partition_key": uuid4(), "fire_id": uuid4()} for _ in range(2)])
         coll = _make_fire_collection(pool)
         now = _now()
         reaped = await coll.reap_stale_dispatching(now, older_than=timedelta(seconds=900), kinds=("safety_commit",))
         assert reaped == 2
         sql, args = pool.calls[-1]
-        assert "UPDATE job_fires SET status = 'failed'" in sql
-        assert "status = 'dispatching'" in sql
-        assert "actual_fired_at < $2" in sql
-        # the reaper marker error + the computed cutoff are bound
-        assert args[0] == REAPED_DISPATCH_ERROR
-        assert args[1] == now - timedelta(seconds=900)
+        assert sql.startswith('UPDATE "job_fires" SET "status" = $1, "error" = $2')
+        # the in-flight index's own literal, so a generic plan can prove its predicate
+        assert "\"status\" = 'dispatching'" in sql
+        assert '"actual_fired_at" < $3' in sql
+        assert "j.kind = ANY($4::text[])" in sql
+        # the terminal status, the reaper marker error, the computed cutoff and the kinds are bound
+        assert args == ("failed", REAPED_DISPATCH_ERROR, now - timedelta(seconds=900), ["safety_commit"])
 
     async def test_reap_fires_fails_only_the_named_fires_still_dispatching(self) -> None:
         named = [uuid4(), uuid4()]
-        pool = _RecordingPool(fetch_rows=[{"partition_key": uuid4(), "fire_id": named[0]}])
+        pool = _RecordingPool(written=[{"partition_key": uuid4(), "fire_id": named[0]}])
         coll = _make_fire_collection(pool)
         assert await coll.reap_fires(named) == [named[0]]
         sql, args = pool.calls[-1]
-        assert "UPDATE job_fires SET status = 'failed'" in sql
-        assert "status = 'dispatching' AND fire_id = ANY($2::uuid[])" in sql
-        assert args == (REAPED_DISPATCH_ERROR, named)
+        assert sql.startswith('UPDATE "job_fires" SET "status" = $1, "error" = $2')
+        # the in-flight index's own literal (a declared partial predicate), so a generic plan can prove it
+        assert 'WHERE "status" = \'dispatching\' AND "fire_id" = ANY($3::uuid[])' in sql
+        assert args == ("failed", REAPED_DISPATCH_ERROR, named)
 
     async def test_reap_fires_with_nothing_named_touches_nothing(self) -> None:
         pool = _RecordingPool(fetch_rows=[{"partition_key": uuid4(), "fire_id": uuid4()}])
@@ -291,9 +303,11 @@ class TestListDueForTick:
         assert sched.missed_fire_policy == "coalesce"
         assert sched.next_fire_at == row["next_fire_at"]
         # the due query filters active + non-null next_fire_at
-        sql, _args = pool.calls[-1]
-        assert "status = 'active'" in sql
-        assert "next_fire_at <= $1" in sql
+        # (the keyed page pins the status by a bound value and keeps the window as its guard)
+        sql, args = pool.calls[-1]
+        assert '"status" = $1' in sql and args[0] == "active"
+        assert "next_fire_at IS NOT NULL" in sql
+        assert "next_fire_at <= $3" in sql and args[2] == _now()
 
 
 class TestSaveFetchRoundTrip:
@@ -301,8 +315,9 @@ class TestSaveFetchRoundTrip:
 
     async def test_round_trip(self) -> None:
         row = _job_row()
-        # the pool returns the same row on fetchrow so the round-trip is real
-        pool = _RecordingPool(fetchrow_row=row)
+        # the pool returns the same row on the store read (a keyed point read, sent through fetch) so the round-trip
+        # is real
+        pool = _RecordingPool(fetch_rows=[row])
         coll = _make_schedule_collection(pool)
 
         # save: the entity's data projects to the upsert params + executes
