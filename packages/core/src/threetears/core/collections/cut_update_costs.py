@@ -41,7 +41,9 @@ in exactly one stage (``test_cut_updates``, the pool's own job count against the
   list blocks by name; in one figure a slow list read and a slow walk could not be told apart. Its numbers cover
   opening and parsing those blocks; the log's tail past the list is read by the serving process and is in no stage.
 - ``moved_keys``: walking each range's delta files for their keys (``moved_keys_job``): one job a pass. Its numbers
-  cover reading the files' key columns, sorting the distinct keys by cut, and writing them to the job's result.
+  cover reading the files' key columns, sorting the distinct keys by cut, and writing them to the job's result. With
+  the pass's shared walks (``moved_keys.RangeWalks``) it is still one job a set's read (``walked_keys_job``): the walk
+  of the ranges no set of the pass walked yet, none when every range was, and the set's keys sorted by cut.
 - ``moved_rows``: fetching the copy's rows of those keys (``moved_rows.cut_rows_job``, over 3tears ``keyed_reads_job``):
   one job a cut read. Its numbers cover reading each table's rule from the version (its columns file's footer), the
   keyed read in the copy's mapped parts and writing the rows taken to the job's result.
@@ -76,7 +78,14 @@ from enum import StrEnum
 from typing import Any, Final
 
 from threetears.core.request_timing import RequestTimings, timing_requests
-from threetears.core.collections.moved_keys import JobPool, KeysVerdict, MovedKeys, WaitReason, moved_keys_job
+from threetears.core.collections.moved_keys import (
+    JobPool,
+    KeysVerdict,
+    MovedKeys,
+    WaitReason,
+    moved_keys_job,
+    walked_keys_job,
+)
 from threetears.core.collections.moved_rows import MovedRows, cut_rows_job
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.process_workers import JobCost, job_cost
@@ -118,7 +127,11 @@ class Stage(StrEnum):
 #: each worker job on the update's pool, by the stage that runs it: a job not named here is refused
 #: (:meth:`MeasuringPool.run`), so a new job on the update path says which stage it is
 _JOB_STAGES: Final[Mapping[Callable[..., Any], Stage]] = frozen(
-    ((moved_keys_job, Stage.MOVED_KEYS), (cut_rows_job, Stage.MOVED_ROWS))
+    (
+        (moved_keys_job, Stage.MOVED_KEYS),
+        (walked_keys_job, Stage.MOVED_KEYS),
+        (cut_rows_job, Stage.MOVED_ROWS),
+    )
 )
 
 
