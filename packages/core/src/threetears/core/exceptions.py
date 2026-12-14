@@ -32,6 +32,7 @@ __all__ = [
     "L2WriteRefusedError",
     "LoadCountMismatchError",
     "LoadFilesBusyError",
+    "LoadPrefixesTooLargeError",
     "L2ScopeError",
     "L2ScopeNotConfiguredError",
     "SchemaTenantUnknownError",
@@ -312,6 +313,46 @@ class LoadCountMismatchError(PicklesWhole, DataLayerUnavailableError):
             for index, (declared, committed) in enumerate(zip(self.declared, self.committed, strict=True))
             if declared != committed
         )
+
+
+class LoadPrefixesTooLargeError(PicklesWhole, ValueError):
+    """Raised when a load of a table that opts in to delta files names key prefixes past what one change record of it
+    holds (``epoch_change.LOAD_KEY_PREFIXES_MAX_BYTES``): NOTHING WAS SENT.
+
+    The hub's broker records a load naming more by its constants, dropping its prefixes, and checks the bound with the
+    copy prefixes only on the load's last request, after the others committed. For a table whose copies read each
+    change from its delta file, a stopped load recorded that way names no file: a hole no copy can fill. So the pod
+    refuses the load before its first request, and the caller names fewer, wider prefixes. A :class:`ValueError`, as
+    every other refusal of a load's arguments is.
+
+    :ivar table: the table
+    :ivar size: the bytes the load's prefixes take, measured as the broker measures them
+        (``epoch_change.key_prefixes_bytes``)
+    :ivar limit: the bytes they may take
+    :ivar prefixes: how many prefixes the load named, each once
+    """
+
+    def __init__(self, message: str, *, table: str, size: int, limit: int, prefixes: int) -> None:
+        """record what was refused.
+
+        :param message: what was refused, its size, the bound and what to do
+        :ptype message: str
+        :param table: the table
+        :ptype table: str
+        :param size: the bytes the prefixes take
+        :ptype size: int
+        :param limit: the bytes they may take
+        :ptype limit: int
+        :param prefixes: how many prefixes the load named
+        :ptype prefixes: int
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.table = table
+        self.size = size
+        self.limit = limit
+        self.prefixes = prefixes
 
 
 class DataVersionSupersededError(DataLayerUnavailableError):

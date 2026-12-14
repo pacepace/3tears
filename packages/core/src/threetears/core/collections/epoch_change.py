@@ -189,6 +189,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "EPOCH_CHANGE_MAX_AGE",
+    "LOAD_KEY_PREFIXES_MAX_BYTES",
+    "key_prefixes_bytes",
     "OWED_CLEARED",
     "OWED_KEYS",
     "OwedKind",
@@ -361,6 +363,30 @@ _EPOCH_CHANGE_MAX_RECORD_BYTES: Final = 256 * 1024
 
 #: what a record holds beside its rows (the table, the token, the field names), kept free under the bound.
 _RECORD_OVERHEAD_BYTES: Final = 1024
+
+#: the most a load's key prefixes, with the prefixes its last request drops from the copies, may hold together, as
+#: :func:`key_prefixes_bytes` measures them: half the record bound, because a load's whole-table record is never split
+#: and must leave room for its file, its token and its fields. ONE bound for both ends: the hub's broker records a load
+#: past it by its constants alone (dropping its prefixes), and a pod refuses such a load of a table that opts in to
+#: delta files before sending anything (``SchemaBackedCollection.load_files``), since there the dropped record of a
+#: stopped load would name no file
+LOAD_KEY_PREFIXES_MAX_BYTES: Final = _EPOCH_CHANGE_MAX_RECORD_BYTES // 2
+
+
+def key_prefixes_bytes(prefixes: Iterable[Mapping[str, str]]) -> int:
+    """what key prefixes take in a record, as the hub's broker measures a load's: each prefix's JSON text, summed.
+
+    Shared so the pod's refusal and the broker's bound (:data:`LOAD_KEY_PREFIXES_MAX_BYTES`) can never measure apart:
+    a pod passing a load the broker then drops would put back the fileless record the refusal exists to prevent. The
+    prefixes as text (each value a string), each once. ASCII JSON (``json.dumps``' default), so its length is its bytes.
+
+    :param prefixes: the prefixes
+    :ptype prefixes: Iterable[Mapping[str, str]]
+    :return: the bytes they take
+    :rtype: int
+    """
+    return sum(len(json.dumps(prefix)) for prefix in prefixes)
+
 
 #: records refused for their size (:func:`record_too_large`): left past the bound after the writer's splitting, or
 #: refused by the log itself for its size, so nothing of the record is appended. Counted rather than logged and passed
