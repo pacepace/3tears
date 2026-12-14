@@ -2690,6 +2690,14 @@ class NatsKvBucket:
             )
             return await self.update(key=key, value=value, revision=0, ttl=ttl)
         except KeyWrongLastSequenceError:
+            # a marker the SERVER placed when the key expired (Nats-Marker-Reason: MaxAge, ADR-43) carries no
+            # KV-Operation, so nats-py's create reads it as a live value and is refused, while every read here answers
+            # the key absent (get_latest): a lease whose holder died could not be taken until the marker itself aged
+            # out (test_landed_cuts_live, 2026-12-14). The create lands over it at its revision, as nats-py's does
+            # over a client's deletion; refused there, the key was written since, and the create is lost
+            latest_value, latest = await self.get_latest(key=key)
+            if latest_value is None and latest > 0:
+                return await self.update(key=key, value=value, revision=latest, ttl=ttl)
             # A lost create is a documented result (None), but a burst of them is contention on
             # one key -- two writers racing a lock or a leader election -- which only shows up
             # here. The value is not logged; the key is structural, the same identifier already
