@@ -767,8 +767,9 @@ def part_scope(part: str) -> str | None:
     """
     if part == WHOLE_PART:
         return None
-    tier = tier_of(part)
-    return scope_of_part(part if tier is None else tier[0])
+    # every per-run name form (:func:`tier_scope`: marked or not, ranged or not), else a part a value's own name
+    scope = tier_scope(part)
+    return scope_of_part(part if scope is None else scope)
 
 
 @dataclass(frozen=True, slots=True)
@@ -939,11 +940,12 @@ class Locator:
         return Locator(pa.concat_tables([kept, newer.located.cast(_LOCATED)]).combine_chunks())
 
 
-def shape_mismatch(rule: PartRule, held: Collection[str]) -> str | None:
+def shape_mismatch(rule: PartRule, held: Collection[str], *, any_name_form: bool = False) -> str | None:
     """how a table's held parts, by their names, are not the shape ``rule`` names; None when they are (or none are
     held). A table with no scope column is the one part :data:`WHOLE_PART`; a split table never holds it, and its own
     parts (packs aside: a split table's shape at every rule) are all tiers (:func:`tier_of`) for a per-run rule and
-    none for any other.
+    none for any other; with ``any_name_form``, all per-run parts in any name form :func:`tier_part` writes
+    (:func:`tier_scope`: marked or not, ranged or not).
 
     **Why one judgement.** The copy's apply re-cuts a table whose parts are not its rule's shape
     (``shared_copy._misshapen``), and a keyed read refuses one (``keyed_parts.keyed_rows``): a key's part is named from
@@ -953,6 +955,11 @@ def shape_mismatch(rule: PartRule, held: Collection[str]) -> str | None:
     :ptype rule: PartRule
     :param held: the table's held part names
     :ptype held: Collection[str]
+    :param any_name_form: a per-run part's name may drop its range (a marked name of a scope over
+        :data:`_RANGED_SCOPE_MAX` characters): the copy's own apply, which routes such a part by its run list
+        (``shared_copy._misshapen``). A keyed read leaves it False: it prunes a part with no run list by its name's
+        range, so a range-less name is refused there, never answered absent
+    :ptype any_name_form: bool
     :return: the shape found, in words, or None
     :rtype: str | None
     """
@@ -965,7 +972,8 @@ def shape_mismatch(rule: PartRule, held: Collection[str]) -> str | None:
     if WHOLE_PART in held:
         return f"one whole part {WHOLE_PART!r}, where the rule cuts it by {rule.scope_column}"
     own = [part for part in held if not is_pack(part)]
-    tiered = [part for part in own if tier_of(part) is not None]
+    per_run = tier_scope if any_name_form else tier_of
+    tiered = [part for part in own if per_run(part) is not None]
     if not own or (len(tiered) == len(own) and rule.run_column is not None):
         return None
     if not tiered and rule.run_column is None:
