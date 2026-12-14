@@ -32,6 +32,11 @@ shouldn't be trying to do anything to 0.96.7". Asked then whether to hold the Bi
 or override the gate for them, the owner said: "override". So the BigQuery branch leaves the three as develop has
 them, and its review runs with `--force` for those three alone; any other failing test still blocks.
 
+**2026-12-13 (the v0.96.7 ledger tests, the filtered-store-contracts branch).** Shown that the review of the
+branch stacked on the BigQuery one is refused for the same three tests, failing for the same cause, and asked
+whether the same override holds for it, the owner said: "yes to the override." So that branch's review runs with
+`--force` for those three alone; any other failing test still blocks.
+
 **2026-12-13.** On BigQuery as a durable store, shown a store kept outside this repo that held the four basic
 operations and about fifteen methods no contract here names: "we have sqlite l3, postgres l3, git l3, this needs to
 add in like those, no half way done. SO do this all the way this time." Asked before that whether an application
