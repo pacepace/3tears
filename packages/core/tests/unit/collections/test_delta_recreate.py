@@ -592,12 +592,13 @@ async def test_a_copy_finding_a_changes_file_missing_or_unreadable_reads_no_l3_a
     _volume: Path, damage: str | None
 ) -> None:
     """Flips if a copy that finds a change's file missing (damage None) or unreadable sends L3 a statement, applies
-    anything of that table before the file is back, asks the writer more than once, stops applying another table
-    meanwhile, or does not end equal to L3 once the writer has recreated the file (decision 29). Flips too if a kind of
+    anything of that table before the file is back, asks the writer more than once, stops applying another table's
+    scopes the wait does not hold meanwhile, applies another table's row of a scope it holds, or does not end equal to L3 once the writer has recreated the file (decision 29). Flips too if a kind of
     damage is not read as unreadable (each is checked to raise DeltaFileUnreadableError first)."""
     world = _world()
     await _warmed(world)
     held = _copy(world.backend, _RESULTS)
+    tallies_before = _copy(world.backend, _TALLIES)
     # the change whose file is lost: VA 1 updated, VA 4 deleted
     updated = _row("VA", 1, 61, "second")
     world.db.insert(_RESULTS, [updated])
@@ -609,11 +610,14 @@ async def test_a_copy_finding_a_changes_file_missing_or_unreadable_reads_no_l3_a
         with pytest.raises(DeltaFileUnreadableError):
             read_delta_file(_volume / name, table=_RESULTS)
     epoch = world.log.commit(_RESULTS, [("VA", 1), ("VA", 4)], name)
-    # the other table's change, whose file is whole
-    tallied = _row("VA", 2, 72, "tallied")
-    world.db.insert(_TALLIES, [tallied])
-    world.log.commit(_TALLIES, [("VA", 2)], _save(_volume, _TALLIES, "fine", [tallied]))
-    world.lock.commit("state:VA")
+    # the other table's change, whose file is whole: its IL row applies while results waits; its VA row is held with
+    # results' VA until the wait ends (a waiting table's scope is held whole in every table, the owner's ruling of
+    # 2026-12-14), then applies with VA's label
+    tallied = _row("IL", 2, 72, "tallied")
+    tallied_va = _row("VA", 2, 73, "tallied")
+    world.db.insert(_TALLIES, [tallied, tallied_va])
+    world.log.commit(_TALLIES, [("IL", 2), ("VA", 2)], _save(_volume, _TALLIES, "fine", [tallied, tallied_va]))
+    world.lock.commit("state:VA", "state:IL")
     why = "file_missing" if damage is None else "file_unreadable"
     waits = _counted("copy_follower_delta_file_waits_total", {"table": _RESULTS, "why": why})
     asked = _counted("copy_follower_delta_file_recreate_requests_total", {"table": _RESULTS, "outcome": "recreated"})
@@ -628,7 +632,14 @@ async def test_a_copy_finding_a_changes_file_missing_or_unreadable_reads_no_l3_a
         assert _copy(world.backend, _RESULTS) == held, "nothing of the waiting table is applied"
         assert name in world.follower.status().waiting_for_file[_RESULTS]
         assert why in world.follower.status().waiting_for_file[_RESULTS]
-        assert _same(world, _TALLIES), "another table is applied while one waits"
+        tallies = _copy(world.backend, _TALLIES)
+        tallies_l3 = [(*row[:-1], _instant(row[-1])) for row in world.db.held(_TALLIES)]
+        assert [row for row in tallies if row[0] == "IL"] == [row for row in tallies_l3 if row[0] == "IL"], (
+            "another table's scope the wait does not hold is applied while one waits"
+        )
+        assert [row for row in tallies if row[0] == "VA"] == [row for row in tallies_before if row[0] == "VA"], (
+            "another table's row of the waiting scope is held with it"
+        )
         assert _counted("copy_follower_delta_file_waits_total", {"table": _RESULTS, "why": why}) - waits == 1
 
         let.set()
