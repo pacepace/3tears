@@ -9573,9 +9573,14 @@ class SharedCopyBackend:
                 # the one publish that holds its base's data exactly (a tier merge or a packing: parts rewritten, no
                 # row a read answers changed), so a pin on the base follows it (``shared_arrow.FollowingPin``). Every
                 # other publish here (a change, its let-go, a whole change landed a state at a time, a whole settle)
-                # changes rows while keeping its base's mark, and is never said to
+                # changes rows while keeping its base's mark, and is never said to.
+                # A merge that let go of any row is not the same data either: when a key was held twice (a fault,
+                # never normal running), the merge keeps its newest row and drops the older, so a reader pinned on the
+                # base could see a row the new version no longer holds. A pin promises exactly its version's rows, so
+                # it stays where it is (a few files held longer) rather than follow onto other rows
                 base = current.name
-                await asyncio.to_thread(lambda: self._store.publish(version, tables, base=base, same_data=True))
+                same_data = not outcome.superseded
+                await asyncio.to_thread(lambda: self._store.publish(version, tables, base=base, same_data=same_data))
                 files = await asyncio.to_thread(lambda: len(version_files(self._store.root, version)))
             finally:
                 await asyncio.to_thread(segment.close)
@@ -9593,6 +9598,9 @@ class SharedCopyBackend:
                     "files": files,
                     "compared": outcome.compared,
                     "reordered": outcome.reordered,
+                    # rows a later row of their key replaced: above 0 only when a key was held twice, and then the
+                    # publish is not said to hold its base's data (a pin stays on the base)
+                    "superseded": outcome.superseded,
                     "seconds": round(time.monotonic() - began, 3),
                 }
             },

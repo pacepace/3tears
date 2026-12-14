@@ -11,6 +11,7 @@ version, and with it every part the merges after it rewrote: 1.9 GiB on each of 
   named gone from the store's directory (no superseded byte held);
 - a pin stops just before the first publish that is not a same-data one (a change, a let-go), and its version stays
   readable and unchanged;
+- a merge that drops a row (a key held twice, its older row let go) is not a same-data publish: the pin stays;
 - a reader that took its version from the pin keeps it while the pin moves;
 - the pin's work a publish is a fixed few calls, whatever the version's files.
 """
@@ -18,6 +19,7 @@ version, and with it every part the merges after it rewrote: 1.9 GiB on each of 
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 from collections.abc import AsyncIterator
@@ -27,11 +29,13 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.compute as pc  # type: ignore[import-untyped]
 import pytest
 
 from packages.core.tests.unit.collections import copy_hooks
-from threetears.core.collections.copy_parts import PartRule
-from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend
+from threetears.core.arrow_keys import KEY_ORDER_MARK
+from threetears.core.collections.copy_parts import PartRule, tier_of
+from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend, held_parts
 from threetears.core.shared_arrow import FollowingPin, Parts, SharedArrowStore, read_version, version_files
 
 RUN_SCHEMA = pa.schema(
@@ -198,6 +202,61 @@ async def test_a_change_leaves_the_pin_where_it_is(store: SharedArrowStore, back
         await asyncio.to_thread(store.settle)
         assert pinned_on in store.status()["versions"]
         assert (await asyncio.to_thread(_rows, store, pinned_on)).equals(rows)
+    finally:
+        await pin.arelease()
+
+
+def _marked(rows: pa.Table) -> pa.Table:
+    """rows in key order, saying so as a copy's writer does."""
+    ordered = rows.sort_by([(column, "ascending") for column in _RUN_KEY]).combine_chunks()
+    return ordered.replace_schema_metadata({KEY_ORDER_MARK: json.dumps(list(_RUN_KEY)).encode()})
+
+
+async def test_a_merge_that_drops_a_row_of_a_key_held_twice_leaves_the_pin_where_it_is(
+    store: SharedArrowStore, backend: SharedCopyBackend
+) -> None:
+    """Flips if a merge that lets go of a row is said to hold its base's data: a key held twice (each state's run-2
+    tier also holds a newer row of run 1's candidate 5, a fault no writer of today makes), a pin on that version, then
+    a merge keeping the newer row and dropping the older. The pin promises exactly its version's rows, so it stays,
+    its version readable with both rows as before, ``pins_moved`` unchanged."""
+    for run in range(1, _RUNS):
+        await backend.apply([ChangePage(ROWS, "runs", _run_rows(run))])
+    current = store.current
+    assert current is not None
+    held = held_parts(store.root, current.name, "runs")
+    second_tiers = {}
+    for part in held:
+        tier = tier_of(part)
+        if tier is not None and tier[2] == 2:
+            second_tiers[tier[0]] = part
+    assert sorted(second_tiers) == sorted(_STATES), held
+    twice = {
+        part: _marked(
+            pa.concat_tables(
+                [
+                    _run_rows(2, (state,)),
+                    _run_rows(1, (state,), votes=777).filter(pc.equal(pc.field("candidate_id"), 5)),
+                ]
+            )
+        )
+        for state, part in second_tiers.items()
+    }
+    store.publish("planted", {"runs": Parts(schema=RUN_SCHEMA, parts=dict(twice))}, base=current.name)
+    pin = await _follow(store)
+    try:
+        assert pin.version == "planted"
+        rows = await asyncio.to_thread(_rows, store, "planted")
+        held_twice = rows.filter(pc.and_(pc.equal(rows["run_id"], 1), pc.equal(rows["candidate_id"], 5))).num_rows
+        assert held_twice == 2 * len(_STATES), "each state holds run 1's candidate 5 twice"
+        moved = store.status()["pins_moved"]
+        merged = await backend.merge()
+        assert merged is not None and merged.superseded == 1, "the merge kept the newer row and dropped the older"
+        assert _current(store) == merged.version != "planted"
+        assert pin.version == "planted" and pin.steps == 0
+        assert store.status()["pins_moved"] == moved
+        await asyncio.to_thread(store.settle)
+        assert "planted" in store.status()["versions"]
+        assert (await asyncio.to_thread(_rows, store, "planted")).equals(rows)
     finally:
         await pin.arelease()
 
