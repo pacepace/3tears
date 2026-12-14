@@ -705,50 +705,43 @@ async def test_a_gone_files_record_whose_states_are_not_known_complete_reloads_t
     world.follower.stop()
 
 
-async def test_a_failed_swap_of_some_states_leaves_the_copy_as_it_was_and_drops_both_its_stages(
+async def test_a_failed_landing_of_some_states_leaves_the_copy_as_it_was_and_the_next_pass_lands_them(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Flips if a reload of some states whose swap fails changes the copy, or leaves either of its stages behind: the
-    keys it staged (the copy's keys of the states, which leave) as well as its rows (once only the rows were dropped).
-    Looked for again, the reload then applies."""
+    """Flips if a reload of some states whose landing apply fails changes the copy, lets VA's label move, drops the
+    staged part (the next pass would then have nothing to land), or sends the table waiting again: the pass fails as a
+    pass does, its stages kept, and the next pass lands VA, the copy equal to L3. (Before order 5 of the label fix the
+    reload swapped VA in alone, and a failed swap dropped both its stages and looked again.)"""
     world = _World(_volume, recreate=_covered)
     await _held_past_a_gone_file(world, ["state:VA", EVERY_STATE_NAMED], [])
     held = world.copy(_RESET)
     real_apply, real_drop = world.backend.apply_staged, world.backend.drop_stage
     failed: list[Any] = []
     dropped: list[str] = []
-    release = threading.Event()
 
     def apply(changes: Any, **kwargs: Any) -> int:
-        if any(is_reload_stage(change.rows) for change in changes):
-            if not failed:
-                failed.append(list(changes))
-                raise RuntimeError("the swap failed")
-            release.wait(5)
+        if not failed and any(change.rows is not None and is_reload_stage(change.rows) for change in changes):
+            failed.append(list(changes))
+            raise RuntimeError("the landing failed")
         return int(real_apply(changes, **kwargs))
 
     def drop(*stages: str) -> None:
-        if failed and not dropped:
-            # the first drop after the failed swap: its own, before the reload is looked for again
-            dropped.extend(stages)
+        if failed:
+            # after the failed apply (a stage's own drop before it is made is not the landing's)
+            dropped.extend(stage for stage in stages if is_reload_stage(stage))
         real_drop(*stages)
 
     monkeypatch.setattr(world.backend, "apply_staged", apply)
     monkeypatch.setattr(world.backend, "drop_stage", drop)
-    for _ in range(500):
-        if failed and dropped:
-            break
-        await asyncio.sleep(0.01)
-    try:
-        assert failed, "the reload never swapped"
-        change = failed[0][0]
-        assert change.keys is not None and not change.whole, "a reload of some states stages the keys that leave"
-        assert {change.keys, change.rows} <= set(dropped), "both of the failed swap's stages are dropped"
-        assert world.copy(_RESET) == held
-        assert _RESET in world.follower.status().waiting_for_full
-    finally:
-        release.set()
     await world.reloaded(_RESET)
+    with pytest.raises(RuntimeError, match="the landing failed"):
+        await world.follower.catch_up()
+    assert failed, "no pass applied the landing"
+    assert world.copy(_RESET) == held
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held, stamp
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert not dropped, f"a failed landing dropped its staged part: {dropped}"
     assert await world.follower.catch_up()
     assert world.same()
     world.follower.stop()
@@ -3381,6 +3374,275 @@ async def test_the_landing_of_one_state_on_the_worker_backend_costs_its_own_part
     assert not read, f"CA's landing read its part off the volume again: {read}"
     stamp = world.follower.status().stamp
     assert not isinstance(stamp, PartialStamp) or not stamp.held, stamp
+    assert world.same(_OTHER, _PLAIN)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+def _publish_states_full(world: _World, at: str, states: Sequence[str], *extra: FullPart) -> None:
+    """the writer's full at ``at``: the reset table's part of each of ``states`` as L3 holds it now (read by state),
+    with ``extra`` parts; tallies whole as L3 holds it."""
+    parts = tuple(
+        write_full_part(
+            world.volume,
+            _RESET,
+            f"state:{state}",
+            _part_rows(
+                world.l3.db.execute(
+                    f"SELECT {', '.join(_NAMES)} FROM {_RESET} WHERE state = ? ORDER BY geo_id",  # noqa: S608
+                    [state],
+                ).fetchall()
+            ),
+            at,
+        )
+        for state in states
+    )
+    publish_full_manifest(
+        world.volume,
+        term=2,
+        tables={
+            _RESET: FullTable(version=at, parts=(*parts, *extra)),
+            _OTHER: _entry(world.volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+
+
+@pytest.mark.parametrize("shared", [False], ids=["duckdb"])
+async def test_a_reload_of_some_states_lands_in_one_version_with_every_tables_held_keys_and_its_label(
+    _volume: Path, shared: bool
+) -> None:
+    """Flips if a reload of some states (a covered file's: its commit's record named VA complete) is shown before the
+    version that lands it, or lands without the changes its table heard after the full, without the other tables' keys
+    of VA held while it waited, or under a label that keeps VA back (the owner's rulings of 2026-12-14, order 5): the
+    swap applied VA's part alone under the label as it stood, every other table's VA still held, one label over rows of
+    two moments. Every version published is judged against the label it carries."""
+    world = _World(_volume, recreate=_covered, shared=shared)
+    await world.started()
+    before = {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}
+    published, wrong = _judging(world, before)
+    _too_big(world, _RESET, [("VA", 0, 300), ("VA", 9, 309)], [("VA", 3)], ["state:VA", EVERY_STATE_NAMED])
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    world.write(_OTHER, [("VA", 1, 111), ("IL", 2, 212)])
+    world.write(_PLAIN, [("VA", 1, 112), ("IL", 2, 213)])
+    await world.follower.catch_up()
+    assert _of_state(world.copy(_OTHER), "VA") == _of_state(before[_OTHER], "VA")
+    _publish_states_full(world, f"inc:{world.log.count[_RESET]}", ["VA"])
+    # after the full: kept, folded onto VA's part before it is shown
+    world.write(_RESET, [("VA", 2, 902), ("VA", 7, 907)])
+    await world.reloaded(_RESET)
+    shown = len(published)
+    assert world.copy(_RESET) == before[_RESET], "a staged state's part was readable before its landing"
+    assert await world.follower.catch_up()
+    landed = [copies for _, copies in published[shown:] if copies[_RESET] != before[_RESET]]
+    assert landed, "no version landed VA"
+    first = landed[0]
+    assert first[_RESET] == world.l3.held(_RESET), "VA landed without its later changes folded on"
+    assert ("VA", 7, 907) in first[_RESET] and ("VA", 3, 13) not in first[_RESET]
+    assert first[_OTHER] == world.l3.held(_OTHER) and first[_PLAIN] == world.l3.held(_PLAIN), (
+        "another table's keys held for VA did not land with it"
+    )
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, stamp
+    assert not wrong, "a published version misstated its rows:\n" + "\n".join(wrong)
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+@pytest.mark.parametrize("shared", [False], ids=["duckdb"])
+async def test_a_reloaded_state_mid_change_stays_staged_under_its_old_label_while_the_quiet_one_lands(
+    _volume: Path, shared: bool
+) -> None:
+    """Flips if, of a reload of some states (VA and IL, a covered file's), a state that moves in the landing pass
+    (between its two stamp reads) lands in it, or holds the quiet one back, or if any version published meanwhile
+    labels a state over rows of two moments (the owner's ruling of 2026-12-14, (b) state by state): VA lands; IL keeps
+    the copy's rows from before the full in every table under its old label, and lands on the next pass."""
+    world = _World(_volume, recreate=_covered, shared=shared)
+    await world.started()
+    before = {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}
+    published, wrong = _judging(world, before)
+    _too_big(world, _RESET, [("VA", 0, 300), ("IL", 0, 400)], [], ["state:VA", "state:IL", EVERY_STATE_NAMED])
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    world.write(_OTHER, [("VA", 1, 711), ("IL", 1, 811)])
+    await world.follower.catch_up()
+    _publish_states_full(world, f"inc:{world.log.count[_RESET]}", ["IL", "VA"])
+    await world.reloaded(_RESET)
+    _moves_between_reads(world, "IL")
+    assert await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and "state:IL" in stamp.held, stamp
+    assert "state:VA" not in stamp.held, f"the quiet state was held back by the busy one: {stamp!r}"
+    for name in (_RESET, _OTHER):
+        copy, now = world.copy(name), world.l3.held(name)
+        assert _of_state(copy, "IL") == _of_state(before[name], "IL"), f"{name}'s IL moved under its held label"
+        assert _of_state(copy, "VA") == _of_state(now, "VA"), f"{name}'s VA did not land"
+    assert await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, stamp
+    assert world.same()
+    assert len(published) >= 2
+    assert not wrong, "a published version misstated its rows:\n" + "\n".join(wrong)
+    world.follower.stop()
+
+
+@pytest.mark.parametrize("shared", [False], ids=["duckdb"])
+async def test_a_reload_held_past_the_cap_lands_only_with_the_waiting_tables_state_and_its_label(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    """Flips if a table's reload of the states it held past the cap (tallies' VA, while results waits for a lost VA
+    file) is shown while results still holds VA back: the swap applied it alone under a label that keeps VA at the
+    epoch the copy held it at, results' VA still from before (the gap named in the label fix's landing diagnosis).
+    It stays staged until results catches up, then lands with results' VA and VA's label in one version; every
+    version published is judged against its label, and nothing is read from L3."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    asks = _StatesAsks()
+    world = _World(_volume, recreate=asks, shared=shared)
+    await world.started()
+    before = {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}
+    published, wrong = _judging(world, before)
+    world.write(_RESET, [("VA", 0, 900)])
+    lost = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
+    assert lost is not None
+    saved = (_volume / lost).read_bytes()
+    (_volume / lost).unlink()
+    await world.follower.catch_up()
+    world.write(_OTHER, [("VA", geo, 700 + geo) for geo in range(4)])
+    await world.follower.catch_up()
+    for _ in range(500):
+        if world.follower.status().full_reach.get(_OTHER) == ("state:VA",):
+            break
+        await asyncio.sleep(0.01)
+    assert world.follower.status().full_reach.get(_OTHER) == ("state:VA",), world.follower.status()
+    newest = f"inc:{world.log.count[_OTHER]}"
+    held = world.l3.held(_OTHER)
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _OTHER: FullTable(
+                version=newest,
+                parts=(
+                    write_full_part(_volume, _OTHER, "state:VA", _part_rows(_of_state(held, "VA")), newest),
+                    write_full_part(_volume, _OTHER, "state:IL", _part_rows(_of_state(held, "IL")), "inc:1"),
+                ),
+            )
+        },
+    )
+    await world.reloaded(_OTHER)
+    await world.follower.catch_up()
+    assert _of_state(world.copy(_OTHER), "VA") == _of_state(before[_OTHER], "VA"), (
+        "tallies' VA was shown while results still holds VA back"
+    )
+    shown = len(published)
+    (_volume / lost).write_bytes(saved)
+    async with asyncio.timeout(10):
+        while _RESET in world.follower.status().waiting_for_file:
+            await asyncio.sleep(0.01)
+    assert await world.follower.catch_up()
+    landed = [copies for _, copies in published[shown:] if copies[_OTHER] != before[_OTHER]]
+    assert landed, "tallies' VA never landed"
+    assert landed[0][_RESET] == world.l3.held(_RESET), "tallies' VA landed without results' VA"
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, stamp
+    assert not wrong, "a published version misstated its rows:\n" + "\n".join(wrong)
+    assert world.same()
+    assert world.l3.statements[_RESET] == world.l3.statements[_OTHER] == 0
+    world.follower.stop()
+
+
+async def test_the_landing_of_a_reload_of_some_states_costs_each_states_own_part_and_keys(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the landing of a reload of some states (VA and CA, a covered file's) does work sized to another state
+    or to the table: with 1,000,000 rows of CA in the full (mid-change in the landing pass, so it stays staged), the
+    pass that lands VA reads no part, writes VA's part (4 rows), VA's five kept keys folded on and the other tables'
+    ten held keys of VA, and reads the staged parts by key for the kept keys alone (VA's five and CA's one, never CA's
+    stage whole, never the table); IL, not reloaded, is never read; CA then lands on the next pass at the cost of its
+    own part once. Counted at the copy's front doors, as the whole reload's landing cost test counts them."""
+    world = _World(_volume, recreate=_covered)
+    await world.started()
+    await asyncio.to_thread(
+        world.l3.db.execute,
+        f"INSERT INTO {_RESET} SELECT 'CA', geo, geo % 1000 FROM range({_BIG_STATE_ROWS}) AS r(geo)",  # noqa: S608
+    )
+    _too_big(
+        world,
+        _RESET,
+        [("VA", 0, 300), ("VA", 1, 301), ("VA", 9, 309)],
+        [("VA", 3)],
+        ["state:VA", "state:CA", EVERY_STATE_NAMED],
+    )
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    for name in (_OTHER, _PLAIN):
+        world.write(name, [("VA", geo, 300 + geo) for geo in range(5)] + [("CA", geo, 400 + geo) for geo in range(5)])
+    await world.follower.catch_up()
+    covered_at = f"inc:{world.log.count[_RESET]}"
+    read = _parts_read(monkeypatch, world)
+    big = await asyncio.to_thread(_big_part, _volume, covered_at)
+    await asyncio.to_thread(_publish_states_full, world, covered_at, ["IL", "VA"], big)
+    # after the full: kept, folded onto it as each state lands
+    world.write(_RESET, [("VA", geo, 900 + geo) for geo in range(5)] + [("CA", 7, 907)])
+    await world.reloaded(_RESET)
+    assert sorted(str(scope) for scope in read) == ["state:CA", "state:VA"], f"each part read once at the stage: {read}"
+    read.clear()
+
+    staged_reads: list[Any] = []
+    staged_asked: list[int] = []
+    stage_rows_of_keys = world.published.stage_rows_of_keys
+
+    def reading_stage(stage: str, table: str, columns: Any, keys: Any, out: Any) -> Any:
+        rows = stage_rows_of_keys(stage, table, columns, keys, out)
+        staged_asked.append(keys.num_rows)
+        staged_reads.append(rows)
+        return rows
+
+    monkeypatch.setattr(world.published, "stage_rows_of_keys", reading_stage)
+    copy_reads_asked: list[int] = []
+    rows_of_keys = copy_reads.QueriedReads.rows_of_keys
+
+    async def reading_copy(self: Any, table: Any, columns: Any, keys: Any, out: Any) -> Any:
+        if table.name == _RESET:
+            copy_reads_asked.append(keys.num_rows)
+        return await rows_of_keys(self, table, columns, keys, out)
+
+    monkeypatch.setattr(copy_reads.QueriedReads, "rows_of_keys", reading_copy)
+
+    def applied_rows() -> list[int]:
+        return [
+            record.extra_data["rows"]  # type: ignore[attr-defined]
+            for record in caplog.records
+            if record.getMessage() == "copy follower pass applied"
+        ]
+
+    _moves_between_reads(world, "CA")
+    caplog.clear()
+    with caplog.at_level("INFO", logger=copy_follower.__name__):
+        assert await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and "state:CA" in stamp.held and "state:VA" not in stamp.held, stamp
+    # VA's part (geos 0, 1, 2, 9), VA's 5 kept keys folded on, and 5 held keys of VA in each other table
+    assert applied_rows() == [4 + 5 + 5 + 5], f"the landing of VA wrote {applied_rows()} rows"
+    assert not read, f"the landing read parts off the volume again: {read}"
+    assert sum(staged_asked) == 6, f"the staged parts were read past the kept keys: {staged_asked}"
+    answered = pa.concat_tables(staged_reads)
+    assert answered.num_rows <= 6 and set(answered.column("state").to_pylist()) <= {"CA", "VA"}, answered
+    assert sum(copy_reads_asked) <= 5, f"the landing read the copy's rows of the table: {copy_reads_asked}"
+    # VA's geos 0-4 and 9, IL's four as the copy held them; CA not landed
+    assert _count(world, _RESET) == 6 + 4
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger=copy_follower.__name__):
+        assert await world.follower.catch_up()
+    (rows,) = applied_rows()
+    assert _BIG_STATE_ROWS <= rows <= _BIG_STATE_ROWS + 1 + 5 + 5, rows
+    assert not read, f"CA's landing read its part off the volume again: {read}"
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, stamp
+    held_count = world.l3.db.execute(f"SELECT count(*) FROM {_RESET}").fetchone()  # noqa: S608
+    assert held_count is not None and _count(world, _RESET) == int(held_count[0])
     assert world.same(_OTHER, _PLAIN)
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
@@ -6187,9 +6449,11 @@ async def test_a_reload_of_51_states_stages_and_applies_them_in_groups_bounded_b
 ) -> None:
     """Flips if a copy reloading many states from the full stages them as one change past ``START_SEGMENT_ROWS``
     (2026-12-05, run 3: 51 states, 5,706,290 rows in one change; its apply worker passed 5.0 GiB and died), reloads a
-    state twice, or lets a reader see a state missing between groups: each group's parts hold at most the bound (a state
-    larger alone is a group of its own), every state is reloaded once, each reader's view holds every state with all of
-    its old rows or all of its new ones, and the copy ends equal to L3 with no L3 read."""
+    state twice, or lets a reader see a state missing between groups: each state is staged on its own (a stage a
+    state, order 5 of the label fix: each lands alone), at most the bound, every state is reloaded once, each reader's
+    view holds every state with all of its old rows or all of its new ones, and the copy ends equal to L3 with no L3
+    read. The states land in the passes that find them quiet, every state of a group in one version (before order 5
+    each group was swapped in alone, a version each)."""
     monkeypatch.setattr(copy_follower, "START_SEGMENT_ROWS", 10)
     states = _states_of(51)
     old = {state: 2 for state in states} | {"S50": 30}
@@ -6213,15 +6477,15 @@ async def test_a_reload_of_51_states_stages_and_applies_them_in_groups_bounded_b
     await _reloaded_within(world, 30)
     assert await world.follower.catch_up()
 
-    assert len(staged) > 1, "the states were reloaded as one change"
+    assert len(staged) == len(states), "the states were not staged a state at a time"
     for group, rows in staged:
-        assert rows <= 10 or group == {"state:S50"}, f"a group past the bound: {sorted(group)} ({rows} rows)"
+        assert rows <= 10 or group == {"state:S50"}, f"a stage past the bound: {sorted(group)} ({rows} rows)"
     assert sorted(state for group, _ in staged for state in group) == [f"state:{state}" for state in states]
-    assert len(seen) == len(staged)
+    assert seen, "no pass landed the states"
     for view in seen:
         assert sorted(view) == states, "a state went missing between groups"
         assert all(view[state] in (old[state], new[state]) for state in states), "a state was served part reloaded"
-    assert any(view != new for view in seen[:-1]) and seen[-1] == new
+    assert seen[-1] == new
     assert world.same()
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
@@ -6230,10 +6494,11 @@ async def test_a_reload_of_51_states_stages_and_applies_them_in_groups_bounded_b
 async def test_a_reload_whose_second_group_fails_keeps_waiting_and_resumes_with_only_the_states_left(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Flips if a group's failed apply ends the wait, changes the copy, or makes the next look reload a state an
-    earlier group already swapped in: the first group lands, the wait stands narrowed to the states left (the status
-    says so), the failed group's states keep the rows the copy held, and the next look reloads only the states left,
-    each once, ending equal to L3."""
+    """Flips if a group's failed stage ends the wait, changes the copy, or makes the next look reload a state an
+    earlier group already took: the first group (three states of three rows, under the bound of ten) is staged and
+    judged, the wait stands narrowed to the states left (the status says so), every state keeps the rows the copy held
+    (the first group's land only once the wait ends: order 5 of the label fix; before it they were swapped in alone),
+    and the next look reloads only the states left, each once, ending equal to L3."""
     monkeypatch.setattr(copy_follower, "START_SEGMENT_ROWS", 10)
     states = _states_of(51)
     old = {state: 2 for state in states}
@@ -6242,39 +6507,35 @@ async def test_a_reload_whose_second_group_fails_keeps_waiting_and_resumes_with_
     world = _World(_volume, recreate=_covered)
     await _started_with_states(world, old)
     staged = _staged_groups(monkeypatch)
-    real_apply = world.backend.apply_staged
-    applied: list[int] = []
     failed: list[dict[str, int]] = []
+    recording = VolumeFulls.stage
 
-    def apply(changes: Any, **kwargs: Any) -> int:
-        if any(change.rows is not None and is_reload_stage(change.rows) for change in changes):
-            applied.append(len(applied))
-            if len(applied) == 2:
-                failed.append(_counts_by_state(world))
-                raise RuntimeError("the second group's apply failed")
-        return int(real_apply(changes, **kwargs))
+    async def stage(self: VolumeFulls, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("states") is not None and len(staged) == 3 and not failed:
+            # the first state of the second group
+            failed.append(_counts_by_state(world))
+            raise RuntimeError("the second group's stage failed")
+        return await recording(self, *args, **kwargs)
 
-    monkeypatch.setattr(world.backend, "apply_staged", apply)
+    monkeypatch.setattr(VolumeFulls, "stage", stage)
     await _load_covered(world, new, 7)
     await world.follower.catch_up()
     for _ in range(1000):
         if failed:
             break
         await asyncio.sleep(0.01)
-    assert failed, "the second group never applied"
-    first, second = staged[0][0], staged[1][0]
+    assert failed, "the second group was never staged"
+    first = frozenset(state for group, _ in staged[:3] for state in group)
     status = world.follower.status()
     assert _RESET in status.waiting_for_full, "a failed group ended the wait"
     assert set(status.full_reach[_RESET]) == {f"state:{state}" for state in states} - first
-    assert {state: count for state, count in _counts_by_state(world).items()} == failed[0]
-    assert all(failed[0][state[len("state:") :]] == 3 for state in first)
-    assert all(failed[0][state[len("state:") :]] == 2 for state in second)
+    assert _counts_by_state(world) == failed[0] == old, "a state changed while the table still waits"
 
     await _reloaded_within(world, 30)
     assert await world.follower.catch_up()
 
-    later = [group for group, _ in staged[2:]]
-    assert all(not group & first for group in later), "a state the first group swapped in was reloaded again"
+    later = [group for group, _ in staged[3:]]
+    assert all(not group & first for group in later), "a state the first group took was reloaded again"
     assert sorted(state for group in (first, *later) for state in group) == [f"state:{state}" for state in states]
     assert world.same()
     assert world.l3.statements[_RESET] == 0
@@ -6284,36 +6545,36 @@ async def test_a_reload_whose_second_group_fails_keeps_waiting_and_resumes_with_
 async def test_a_reset_heard_while_a_reload_groups_swap_drains_stops_the_groups_and_keeps_waiting_for_its_full(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Flips if a reload in groups takes the wait standing after a group's swap as the next group's wait: a reset heard
-    while the first group swaps is drained by that swap and replaces the wait, so the next group, staged from the full
-    before the reset, passed the swap's check against the reset's own wait and ended it. The copy then served that full
-    with nothing waiting for the reset's. Now the groups stop at a wait they did not set: no later group is staged, the
-    table waits for a full at or past the reset, and reloads from that one, equal to L3."""
+    """Flips if a reload in groups takes the wait standing after a group's stand as the next group's wait: a reset heard
+    while the first group stands is drained by that stand and replaces the wait, so the next group, staged from the full
+    before the reset, passed the stand's check against the reset's own wait and ended it. The copy then served that
+    full with nothing waiting for the reset's. Now the groups stop at a wait they did not set: no later group is staged,
+    the first group's landing is let go (never landed), the table waits for a full at or past the reset, and reloads
+    from that one, equal to L3. (Before order 5 of the label fix the reset was heard while the first group swapped.)"""
     monkeypatch.setattr(copy_follower, "START_SEGMENT_ROWS", 10)
     states = _states_of(51)
     world = _World(_volume, recreate=_covered)
     await _started_with_states(world, {state: 2 for state in states})
     staged = _staged_groups(monkeypatch)
-    real_apply = world.backend.apply_staged
     told: list[str] = []
-    reset = _on_the_loop(lambda: told.append(_reset_now(world, _AFTER_RESET)))
+    real_fold = world.follower.fold_onto_staged_full
 
-    def apply(changes: Any, **kwargs: Any) -> int:
-        rows = int(real_apply(changes, **kwargs))
-        if not told and any(change.rows is not None and is_reload_stage(change.rows) for change in changes):
-            reset()  # heard while the first group swaps: the swap's own drain takes it
-        return rows
+    def fold(table: str, stage: str | None, *, scope: str | None = None) -> None:
+        real_fold(table, stage, scope=scope)
+        if not told and stage is not None:
+            # heard while the first group stands (on the loop, as the stand is): the stand's own drain takes it
+            told.append(_reset_now(world, _AFTER_RESET))
 
-    monkeypatch.setattr(world.backend, "apply_staged", apply)
+    monkeypatch.setattr(world.follower, "fold_onto_staged_full", fold)
     await _load_covered(world, {state: 3 for state in states}, 7)
     await world.follower.catch_up()
     for _ in range(500):
         if told:
             break
         await asyncio.sleep(0.01)
-    assert told, "the first group never applied"
+    assert told, "the first group never stood"
     await asyncio.sleep(0.3)  # the old loop staged every later group in this time
-    assert len(staged) == 1, f"{len(staged) - 1} later group(s) were staged from the full before the reset"
+    assert len(staged) == 3, f"{len(staged) - 3} later state(s) were staged from the full before the reset"
     assert _RESET in world.follower.status().waiting_for_full, "the reset's wait ended with no full past it"
 
     publish_full_manifest(
