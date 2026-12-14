@@ -36,6 +36,10 @@ NO_WHOLE_READS_CONFIG = NoWholeReadsConfig(
     relation_producers={
         "QuietCleanup._progress": ("table_name", "scope"),
         "QuietCleanup._run_markers": ("table_name", "scope", "prefix", "epoch"),
+        # a versioned table's reset markers (keys._reset_markers_relation: VersionedTable.resets in the read's schema,
+        # only ever RUN_MARKERS_TABLE), read for the newest reset by the same key, as a scalar in each page statement
+        # and once before a paged read's pages (reset_floor_read)
+        "_reset_markers_relation": ("table_name", "scope", "prefix", "epoch"),
     },
     # the collections, caches and follower: load code, where even one key's count or fingerprint re-verifies by
     # scanning what the epoch already said

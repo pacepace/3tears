@@ -1513,14 +1513,29 @@ def marker_seek(table: VersionedTable, row: str, read_as: str) -> str:
     )
 
 
+def _reset_markers_relation(resets: str, read_as: str) -> str:
+    """the run-marker table ``resets`` (:attr:`VersionedTable.resets`) in ``read_as``'s schema, quoted: where the
+    table's reset markers are. Named at run time, it only ever names a run-marker table, so the no-whole-reads rule
+    judges each read of it by that table's declared key ``(table_name, scope, prefix, epoch)``
+    (``threetears.core.collections.run_markers.RUN_MARKERS_SCHEMA``; the gate's ``relation_producers``).
+
+    :param resets: the run-marker table's bare name
+    :ptype resets: str
+    :param read_as: the table as the read names it (``schema.table`` or bare)
+    :ptype read_as: str
+    :return: the quoted relation
+    :rtype: str
+    """
+    schema = read_as.rsplit(".", 1)[0] + "." if "." in read_as else ""
+    return quoted_table(schema + resets)
+
+
 def _newest_reset(resets: str, read_as: str, named: str, counted: str) -> str:
     """the newest reset marker's epoch of the table ``named`` (SQL: a literal or a placeholder) passing ``counted`` (SQL
     after an ``AND``, or empty), as a parenthesised scalar ``SELECT``: ONE keyed read of the run-marker table
     ``resets`` in ``read_as``'s schema (:func:`reset_cut`)."""
-    schema = read_as.rsplit(".", 1)[0] + "." if "." in read_as else ""
-    marks = quoted_table(schema + resets)
     return (
-        f"(SELECT reset_mark.epoch FROM {marks} AS reset_mark "
+        f"(SELECT reset_mark.epoch FROM {_reset_markers_relation(resets, read_as)} AS reset_mark "
         f"WHERE reset_mark.table_name = {named} AND reset_mark.scope = chr({_TABLE_RESET_SCOPE_CODE}) "
         f"AND reset_mark.prefix = ''{counted} ORDER BY reset_mark.epoch DESC LIMIT 1)"
     )
@@ -1544,10 +1559,8 @@ def reset_floor_read(table: VersionedTable, read_as: str) -> str | None:
     """
     if table.resets is None or table.counts is not None:
         return None
-    schema = read_as.rsplit(".", 1)[0] + "." if "." in read_as else ""
-    marks = quoted_table(schema + table.resets)
     return (
-        f"SELECT reset_mark.epoch AS floor FROM {marks} AS reset_mark "
+        f"SELECT reset_mark.epoch AS floor FROM {_reset_markers_relation(table.resets, read_as)} AS reset_mark "
         f"WHERE reset_mark.table_name = $1 AND reset_mark.scope = chr({_TABLE_RESET_SCOPE_CODE}) "
         f"AND reset_mark.prefix = '' ORDER BY reset_mark.epoch DESC LIMIT 1"
     )
