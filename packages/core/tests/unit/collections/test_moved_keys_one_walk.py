@@ -17,13 +17,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Final
 
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.compute as pc  # type: ignore[import-untyped]
 import pytest
-from threetears.core.collections import moved_keys as moved_keys_module
 from threetears.core.collections.delta_files import read_delta_key_rows
 from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.moved_keys import (
@@ -271,12 +271,11 @@ def _all_at_once(root: Path, read: TableRead) -> pa.Table:
 
 @pytest.mark.parametrize("fold_rows", [1, 7, 64, 1 << 20])
 async def test_a_walk_folding_as_it_goes_answers_what_one_group_by_of_every_row_does(
-    lists: ProcessWorkers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fold_rows: int
+    lists: ProcessWorkers, tmp_path: Path, fold_rows: int
 ) -> None:
     """Flips if folding the keys as the walk goes changes any key, its last delete flag, its cut, its order or its
     schema from one group-by of every row of the range; or if the walk holds more than about twice its distinct keys
     and one fold's rows (it held every row of the range before)."""
-    monkeypatch.setattr(moved_keys_module, "_FOLD_ROWS", fold_rows)
     root = tmp_path / "delta"
     log = MovedLog()
     start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
@@ -290,7 +289,7 @@ async def test_a_walk_folding_as_it_goes_answers_what_one_group_by_of_every_row_
         biggest = max(biggest, len(written) + len(deletes))
     log.fold(root)
     (read,) = await _reads(lists, log, root, _RESULTS, start)
-    ((rows, walk, _clears),) = read_moved_keys(str(root), [read])
+    ((rows, walk, _clears),) = read_moved_keys(str(root), [read], fold_rows=fold_rows)
     expected = _all_at_once(root, read)
     assert rows is not None and rows.equals(expected, check_metadata=True)
     assert rows.schema.equals(expected.schema, check_metadata=True)
@@ -310,7 +309,7 @@ _NIGHT_FOLD: Final = 200_000
 
 
 async def test_the_walks_memory_is_its_distinct_keys_and_one_fold_never_its_range(
-    lists: ProcessWorkers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    lists: ProcessWorkers, tmp_path: Path
 ) -> None:
     """Flips if the walk holds more key rows at once than about twice its distinct keys and one fold
     (:attr:`TableWalk.key_rows_held`), whatever the range's length, at night size: a history reload's range of 2.4
@@ -322,12 +321,13 @@ async def test_the_walks_memory_is_its_distinct_keys_and_one_fold_never_its_rang
     worker on macOS, 2026-12-13); Linux's resident high water sees it, and that is what grew on dev. The walk copies
     each file's keys out as it takes it and lets the file go, so it maps one file at a time beside the rows counted
     here. Walked here, on a thread, so the fold's size is the test's."""
-    monkeypatch.setattr(moved_keys_module, "_FOLD_ROWS", _NIGHT_FOLD)
     root = tmp_path / "delta"
     log, start, changed = await asyncio.to_thread(_history, root, _NIGHT_VERSIONS, _NIGHT_ROWS)
     (read,) = await _reads(lists, log, root, _RESULTS, start)
     held_bound = 2 * _NIGHT_ROWS + _NIGHT_FOLD + _NIGHT_ROWS + 7
-    ((_rows, walk, _clears),) = await asyncio.to_thread(read_moved_keys, str(root), [read])
+    ((_rows, walk, _clears),) = await asyncio.to_thread(
+        partial(read_moved_keys, str(root), [read], fold_rows=_NIGHT_FOLD)
+    )
     print(f"walk of {changed} key rows over {_NIGHT_ROWS} keys: held at most {walk.key_rows_held} (bound {held_bound})")  # noqa: T201
     assert walk.key_rows_read == changed
     assert walk.key_rows_held <= held_bound < changed // 4, f"held {walk.key_rows_held} key rows at once"

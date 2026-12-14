@@ -1292,7 +1292,9 @@ def _distinct(rows: pa.Table, source: MovedSource) -> pa.Table:
     return cut.sort_by([(CUT_COLUMN, "ascending"), *((column, "ascending") for column in source.key)])
 
 
-def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk, dict[str, pa.Table]]:
+def _walk_table(
+    root: Path, read: TableRead, fold_rows: int = _FOLD_ROWS
+) -> tuple[pa.Table | None, TableWalk, dict[str, pa.Table]]:
     """one table's range walked (:func:`_walk_range`) and its keys filed by its source's cuts (:func:`_filed_walk`):
     what one set's read of the range answers.
 
@@ -1300,12 +1302,14 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
     :ptype root: Path
     :param read: the table and its range
     :ptype read: TableRead
+    :param fold_rows: the key rows the walk lets wait before folding them
+    :ptype fold_rows: int
     :return: its moved keys (None when unknown or none were taken), its walk, and its cleared prefixes' tables by
         their names in the walk (:attr:`TableWalk.clears`)
     :rtype: tuple[pyarrow.Table | None, TableWalk, dict[str, pyarrow.Table]]
     :raises DeltaKeyMismatchError: (a ``ValueError``) when a file's key is not the table's declared key
     """
-    folded, walk = _walk_range(root, read)
+    folded, walk = _walk_range(root, read, fold_rows)
     return _filed_walk(folded, walk, read.source)
 
 
@@ -1316,7 +1320,7 @@ def _stripped(found: DeltaKeyRows) -> DeltaKeyRows:
     return replace(found, rows=found.rows.schema.empty_table(), state_unknown=None)
 
 
-def _walk_range(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk]:
+def _walk_range(root: Path, read: TableRead, fold_rows: int = _FOLD_ROWS) -> tuple[pa.Table | None, TableWalk]:
     """one table's range walked oldest first: each record's file read for its keys alone (once, however many records
     name it), then the record judged by 3tears' rule (``delta_range_keys`` over that record alone: the rule's answer
     for a record depends on that record and its file's read, nothing before it), the first not known deciding. Known:
@@ -1325,7 +1329,7 @@ def _walk_range(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
     list cut short by a passing reason (:attr:`TableRead.waits`) that no record stopped stops at its end, the same way.
 
     The keys taken are folded as the walk goes (:func:`_last_of_keys`, module doc "Memory"): the rows waiting are
-    folded into the distinct keys held once they reach :data:`_FOLD_ROWS` or the keys held, whichever is more. What
+    folded into the distinct keys held once they reach ``fold_rows`` or the keys held, whichever is more. What
     this answers depends on the table, its key and scope column and the range alone, never on the set reading it, so
     one walk serves every set reading the same range (:class:`RangeWalks`); the cuts are :func:`_filed_walk`'s.
 
@@ -1333,6 +1337,8 @@ def _walk_range(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
     :ptype root: Path
     :param read: the table and its range
     :ptype read: TableRead
+    :param fold_rows: the key rows the walk lets wait before folding them
+    :ptype fold_rows: int
     :return: the distinct keys taken, in the order each first appears, unsorted and filed under no cut
         (:func:`_last_of_keys`' shape; None when the keys are unknown or no file was taken), and the walk (its cleared
         prefixes, no cut, clear or count of a set's)
@@ -1392,7 +1398,7 @@ def _walk_range(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
                 cleared.append(found.prefixes)
             kept = 0 if held is None else held.num_rows
             held_most = max(held_most, kept + waiting_rows)
-            if waiting_rows >= max(_FOLD_ROWS, kept):
+            if waiting_rows >= max(fold_rows, kept):
                 held = _folded(held, waiting, source)
                 waiting, waiting_rows = [], 0
         reached = record.token
@@ -1476,7 +1482,7 @@ def _distinct_prefixes(cleared: Sequence[pa.Table]) -> pa.Table | None:
 
 
 def read_moved_keys(
-    root: str, reads: Sequence[TableRead]
+    root: str, reads: Sequence[TableRead], *, fold_rows: int = _FOLD_ROWS
 ) -> tuple[tuple[pa.Table | None, TableWalk, dict[str, pa.Table]], ...]:
     """each table's moved keys from its delta files: the pure walk the worker runs (and a test may run here).
 
@@ -1486,12 +1492,14 @@ def read_moved_keys(
     :ptype root: str
     :param reads: each table and its range
     :ptype reads: Sequence[TableRead]
+    :param fold_rows: the key rows a walk lets wait before folding them (:data:`_FOLD_ROWS` unless a caller sizes it)
+    :ptype fold_rows: int
     :return: per read, in order: its moved keys (None when unknown or none), its walk and its cleared prefixes' tables
     :rtype: tuple[tuple[pyarrow.Table | None, TableWalk, dict[str, pyarrow.Table]], ...]
     :raises DeltaKeyMismatchError: (a ``ValueError``) when a file's key is not the table's declared key
     """
     base = Path(root)
-    return tuple(_walk_table(base, read) for read in reads)
+    return tuple(_walk_table(base, read, fold_rows) for read in reads)
 
 
 def moved_keys_job(context: JobContext, root: str, reads: tuple[TableRead, ...]) -> tuple[TableWalk, ...]:
