@@ -42,7 +42,7 @@ from collections.abc import Sequence
 from typing import Any, Final
 
 from threetears.core.ddl.row_epoch import RESTORE_DECLARATION_MARK
-from threetears.interfaces.keyed.keys import RUN_MARKER_VERSION, prefix_text
+from threetears.interfaces.keyed.keys import OPERATOR_RESET_VERSION, RUN_MARKER_VERSION, prefix_text
 
 __all__ = [
     "RUN_MARKERS_TABLE",
@@ -144,7 +144,8 @@ def table_reset_marker_sql(*, table: str = RUN_MARKERS_TABLE, stamped: bool = Fa
         ``schema.table`` quoted by the caller, TRUSTED
     :ptype table: str
     :param stamped: bind the write's version after the epoch (the table holds :data:`RUN_MARKERS_EXPAND`'s column). An
-        operator's ``TRUNCATE`` (:func:`record_table_reset`) is no write's and never stamps
+        operator's ``TRUNCATE`` (:func:`record_table_reset`) is no write's: it binds
+        :data:`~threetears.interfaces.keyed.keys.OPERATOR_RESET_VERSION`
     :ptype stamped: bool
     :return: the ``INSERT``
     :rtype: str
@@ -161,7 +162,8 @@ class _TableResetUnrecordedError(RuntimeError):
 
 #: the table a reset names, as the catalog holds it: its schema, whether one of its indexes carries a restore
 #: declaration (a versioned or stamped table, which a restore reads back), and whether its schema holds the run-marker
-#: table. ``$1`` the table as the statement names it, ``$2`` the declaration's ``LIKE`` pattern. A catalog read by oid
+#: table, and whether that table holds :data:`RUN_MARKERS_EXPAND`'s column. ``$1`` the table as the statement names it,
+#: ``$2`` the declaration's ``LIKE`` pattern. A catalog read by oid
 _RESET_TARGET_SQL: Final[str] = f"""
 SELECT n.nspname::text AS table_schema, c.relname::text AS table_name,
        EXISTS (
@@ -169,7 +171,12 @@ SELECT n.nspname::text AS table_schema, c.relname::text AS table_name,
            JOIN pg_description d ON d.objoid = i.indexrelid AND d.classoid = 'pg_class'::regclass AND d.objsubid = 0
            WHERE i.indrelid = c.oid AND d.description LIKE $2
        ) AS declared,
-       to_regclass(quote_ident(n.nspname) || '.{RUN_MARKERS_TABLE}') IS NOT NULL AS run_markers
+       to_regclass(quote_ident(n.nspname) || '.{RUN_MARKERS_TABLE}') IS NOT NULL AS run_markers,
+       EXISTS (
+           SELECT 1 FROM pg_attribute a
+           WHERE a.attrelid = to_regclass(quote_ident(n.nspname) || '.{RUN_MARKERS_TABLE}')
+             AND a.attname = '{RUN_MARKER_VERSION}' AND NOT a.attisdropped
+       ) AS stamps
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.oid = to_regclass($1)
 """
@@ -181,6 +188,13 @@ async def record_table_reset(conn: Any, table: str, epoch: int) -> bool:
 
     A table that carries no restore declaration is read back by no restore, so nothing is written for it. A table that
     carries one, in a schema with no run-marker table, is refused: the reset would be lost with the change log.
+
+    The marker is stamped :data:`~threetears.interfaces.keyed.keys.OPERATOR_RESET_VERSION` where the run-marker table
+    holds the write-version column (:data:`RUN_MARKERS_EXPAND`), unstamped where it does not. WHY stamped: an unstamped
+    marker is what a writer before the expand step left, which a writer judging a withheld state must doubt (it may be
+    a dead write's clear); this one is no write's and counts for every state, so it never makes a state doubted.
+    Every reader counts 0 as it counts NULL: a count cut's bounds are all at least 0, and a read judging no cut never
+    reads the column.
 
     WHY before the ``TRUNCATE`` and committed on its own, not in one transaction with it: on YugabyteDB a ``TRUNCATE``
     takes effect apart from the transaction around it, so a marker committed with that transaction could be lost after
@@ -210,5 +224,11 @@ async def record_table_reset(conn: Any, table: str, epoch: int) -> bool:
             f"migration that creates the table, then reset again"
         )
     quoted = '"' + schema.replace('"', '""') + '".' + RUN_MARKERS_TABLE
-    await conn.execute(table_reset_marker_sql(table=quoted), str(rows[0]["table_name"]), epoch)
+    # a run-marker table the expand step has not reached takes the marker unstamped, as before it (NULL counts alike);
+    # read by name so an answer without the column (an older catalog read's shape) is that same table
+    stamped = bool(rows[0].get("stamps"))
+    version = (OPERATOR_RESET_VERSION,) if stamped else ()
+    await conn.execute(
+        table_reset_marker_sql(table=quoted, stamped=stamped), str(rows[0]["table_name"]), epoch, *version
+    )
     return True

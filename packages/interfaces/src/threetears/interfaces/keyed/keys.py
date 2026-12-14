@@ -75,6 +75,7 @@ from threetears.interfaces.keyed.filters import (
 from threetears.interfaces.keyed.page import Sort, past_condition
 
 __all__ = [
+    "OPERATOR_RESET_VERSION",
     "RUN_MARKER_VERSION",
     "CountCut",
     "DeclaredIndex",
@@ -840,6 +841,13 @@ def prefix_text(term: str, declared: str) -> str:
 #: NULL for a marker an older writer wrote, which always counts (the expand step)
 RUN_MARKER_VERSION: Final[str] = "source_version"
 
+#: the :data:`RUN_MARKER_VERSION` of an operator's table reset (``threetears.core.ddl.run_markers.record_table_reset``:
+#: a ``TRUNCATE``, or a table the hub created or recreated), no write's. WHY 0: every scope's committed bound is at
+#: least 0, so :class:`CountCut` counts it for every scope exactly as it counts NULL, and a read that judges no cut never
+#: reads the column; what it adds is that it is stamped, so :meth:`CountCut.doubts` never takes it for a dead write's
+#: clear, and it ends the doubt of every unstamped clear older than it (``delta_fold._newest_unstamped``)
+OPERATOR_RESET_VERSION: Final[int] = 0
+
 
 @dataclass(frozen=True, slots=True)
 class CountCut:
@@ -992,6 +1000,11 @@ class CountCut:
     # earlier commit recorded (``ScopeEpochs.begin``: ``last_epoch``, folded into the version row at each commit), and
     # one writer's lanes share one clock. So every stamp of a write that began after a scope's last commit is above
     # every row any committed write of the scope stamped. Hence :meth:`doubts`.
+    #
+    # An operator's table reset is stamped :data:`OPERATOR_RESET_VERSION`, so it is never such a clear, and an unstamped
+    # clear older than it is not one either: the reset counts for every scope, so every read hides each version older
+    # than it, and the rows a clear older still could have hidden are older still. What a scope holds after the reset
+    # is what was written after it; a dead write's unstamped clear newer than it is judged as before.
 
     def committed_bound(self, scope: str) -> int:
         """the committed bound of ``scope``: :attr:`bounds`'s entry, else :attr:`floor`.
