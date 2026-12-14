@@ -103,7 +103,7 @@ import os
 import secrets
 import sys
 import time
-from itertools import chain
+from itertools import chain, compress
 from operator import attrgetter
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -13734,12 +13734,14 @@ class CopyFollower:
             if table.scope is None or table.scope[0] not in columns:
                 raise LookupError(f"{table.name}: a key of a full staged by state names its state")
             column, prefix = table.scope
-            values = tuple(sorted(scope[len(prefix) :] for scope in full if scope is not None))
-            mine = pc.fill_null(pc.is_in(keys.column(column), value_set=pa.array(values, pa.string())), False)
+            held = tuple(sorted(scope[len(prefix) :] for scope in full if scope is not None))
+            states = pa.array(held, pa.string())
+            mine = pc.fill_null(pc.is_in(keys.column(column), value_set=states), False)
             staged_keys, rest = keys.filter(mine), keys.filter(pc.invert(mine))
-            # only the states the keys name: never another state's parts
-            # (a value a state, never one a key)
-            values = tuple(sorted(pc.unique(staged_keys.column(column)).to_pylist())) if staged_keys.num_rows else ()
+            # only the states the keys name: never another state's parts. Picked among the stages' own states (a
+            # state a stage, already named here), by an Arrow mask over them: no key's value is made a Python object
+            named = pc.is_in(states, value_set=staged_keys.column(column)).to_numpy(zero_copy_only=False)
+            values = tuple(compress(held, named))
         found: list[Any] = []  # function-local: the staged rows and the copy's
         searched: tuple[str, ...] = ()
         if rest.num_rows:
@@ -13747,8 +13749,15 @@ class CopyFollower:
             found.append(rows)
         if staged_keys.num_rows:
             parts = await backend.staged_full_parts(whole or next(iter(full.values())), table.name, values)
+            # each prefix compared as the copy's read of the landed states' keys above compares it (one spelling)
             answer = await self._workers.run(
-                staged_prefix_rows_job, parts, table.name, tuple(columns), ipc_bytes(staged_keys), tuple(out)
+                staged_prefix_rows_job,
+                parts,
+                table.name,
+                tuple(columns),
+                ipc_bytes(staged_keys),
+                tuple(out),
+                lookup_casts(table, columns),
             )
             staged = from_ipc(answer)
             if staged.num_rows or not found:
