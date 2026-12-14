@@ -13,12 +13,19 @@ its type, text and attributes all survive. :func:`sendable_error` is the pools' 
 error itself when it survives a round trip, else its text with its type named. The workspace's enforcement test
 (``tests/enforcement/test_errors_cross_a_process.py``) builds every error class of the packages that run pool jobs and
 holds each to a round trip.
+
+**Where it lives.** :class:`PicklesWhole` is defined in the package's ``__init__`` (stdlib only) and named here, so a
+module on the search leaf's floor (``threetears.interfaces.media``, ``threetears.search.contracts``) mixes it in without
+loading this module: the floor's import-cost test (``packages/search/tests/test_import_cost.py``, D24) permits the
+package's ``__init__`` and the media tree, not ``threetears.interfaces.errors``.
 """
 
 from __future__ import annotations
 
 import pickle
-from typing import Any, Final, cast
+from typing import Final
+
+from threetears.interfaces import PicklesWhole
 
 __all__ = ["PicklesWhole", "sendable_error"]
 
@@ -36,41 +43,6 @@ _NOT_ROUND_TRIPPED: Final = (
     ImportError,
     RuntimeError,
 )
-
-
-def _rebuilt_error(kind: type[BaseException], args: tuple[Any, ...], state: dict[str, Any]) -> BaseException:
-    """an error rebuilt from its type, ``args`` and attributes, never by its ``__init__``: the unpickling half of
-    :class:`PicklesWhole`.
-
-    :param kind: the error's type
-    :ptype kind: type[BaseException]
-    :param args: its ``args``, as it held them
-    :ptype args: tuple[Any, ...]
-    :param state: its attributes
-    :ptype state: dict[str, Any]
-    :return: the error
-    :rtype: BaseException
-    """
-    error = kind.__new__(kind, *args)
-    error.args = args
-    error.__dict__.update(state)
-    return error
-
-
-class PicklesWhole:
-    """mixed into an error whose ``__init__`` does not take its own ``args`` back (module docstring): it pickles as its
-    type, ``args`` and attributes, rebuilt by :func:`_rebuilt_error`. Put it first among the bases."""
-
-    __slots__ = ()
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        """how the error pickles: :func:`_rebuilt_error` over its type, ``args`` and attributes.
-
-        :return: the reduction
-        :rtype: tuple
-        """
-        held = cast(BaseException, self)  # a mixin of errors only
-        return _rebuilt_error, (type(held), held.args, dict(vars(held)))
 
 
 def sendable_error(error: BaseException) -> BaseException:

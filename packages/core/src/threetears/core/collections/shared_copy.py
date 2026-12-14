@@ -3839,7 +3839,8 @@ def _merged_in_order(files: Mapping[str, Any], table: str, group: Sequence[str],
     **Why merged by key** (2026-12-02): written one tier after another, the merged part was in key order only when each
     tier's keys came wholly after the one before (a key leading with its run); a key with its run after another column
     left it unmarked, and the keyed read and the apply by key then refused the version. Tiers whose keys do ascend one
-    after another still cost a few compares (``merged_order`` compares the ends of two runs first).
+    after another cost one compare a key column a boundary (``merged_order``'s stretches) and stream as slices of the
+    mapped parts (:func:`_sliced_batches`), as the merge before it did.
 
     **Memory**: the parts stay mapped (their pages the store's); the worker holds one output batch of about a part's
     rows privately at a time, as many batches as the group's parts, the count the concatenation wrote.
@@ -3891,6 +3892,18 @@ def _merged_in_order(files: Mapping[str, Any], table: str, group: Sequence[str],
     metadata[KEY_ORDER_MARK] = json.dumps(list(key)).encode()
     marked = columns.with_metadata(metadata)
     joined = pa.concat_tables([rows.replace_schema_metadata(None) for rows in held])
+    starts, lengths = _row_runs(order)
+    if len(starts) <= len(held):
+        # the parts' keys do not interleave (tiers of disjoint runs, a key leading with its run): the merged order is
+        # whole stretches of the parts taken one after another, streamed as slices of the mapped parts, one copy (the
+        # write), never gathered (:func:`_sliced_batches`)
+        return _MergedRows(
+            pa.RecordBatchReader.from_batches(marked, _sliced_batches(joined, starts, lengths, marked)),
+            found.compared,
+            reordered,
+            reordered_rows,
+            superseded,
+        )
     bounds = np.linspace(0, len(order), num=max(len(held), 1) + 1).astype(np.int64)
 
     def batches() -> Iterator[pa.RecordBatch]:
@@ -3902,6 +3915,55 @@ def _merged_in_order(files: Mapping[str, Any], table: str, group: Sequence[str],
     return _MergedRows(
         pa.RecordBatchReader.from_batches(marked, batches()), found.compared, reordered, reordered_rows, superseded
     )
+
+
+def _row_runs(order: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """an order's stretches of consecutive row numbers: each one's first row and its length, in the order's order.
+
+    :param order: row numbers
+    :ptype order: np.ndarray
+    :return: the stretches' first rows and lengths
+    :rtype: tuple[np.ndarray, np.ndarray]
+    """
+    if not len(order):
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    breaks = np.flatnonzero(np.diff(order) != 1) + 1
+    starts = np.asarray(order[np.concatenate(([0], breaks))], dtype=np.int64)
+    lengths = np.diff(np.concatenate(([0], breaks, [len(order)]))).astype(np.int64)
+    return starts, lengths
+
+
+def _sliced_batches(
+    joined: pa.Table, starts: np.ndarray, lengths: np.ndarray, marked: pa.Schema
+) -> Iterator[pa.RecordBatch]:
+    """a tier merge's rows when its order is a few whole stretches of its parts (:func:`_merged_in_order`): each
+    stretch a slice of the mapped parts, a record batch a part it spans, its columns the parts' own (no copy until the
+    merge's file is written). A Python object a stretch and a part, never a row.
+
+    **Why** (2026-12-14, ``test_copy_start_newest_first_budget``): the merge by key (668b43a4d) gathered every merged
+    row with ``arrow_keys.rows_taken`` over the group's parts, two takes of every column (a take a part, then one back
+    into order), where the merge before it streamed the parts as they were. A newest-first start back fills older runs
+    as tiers below the held ones, so its tier merges' orders are the identity. Measured on ``lsf_projections``' 12
+    columns (2026-12-14, an M-series laptop): two tiers of 15 runs (88,230 rows) gathered in 189 ms, sliced in 0.08 ms;
+    four (176,460 rows) 389 ms against 0.14 ms. With the merge's order (``arrow_keys._ascending_stretches``) the
+    copy's 89 merge jobs of that start took 4.5 s on brooks-nas before the merge by key and 64.7 s after it.
+
+    :param joined: the group's parts, one after another (a chunk a part)
+    :ptype joined: pa.Table
+    :param starts: each stretch's first row among them
+    :ptype starts: np.ndarray
+    :param lengths: each stretch's rows
+    :ptype lengths: np.ndarray
+    :param marked: the merge's schema, marked in key order
+    :ptype marked: pa.Schema
+    :return: the batches, in the merged order
+    :rtype: Iterator[pa.RecordBatch]
+    """
+    named = joined.select(marked.names)
+    for start, length in zip(starts.tolist(), lengths.tolist(), strict=True):
+        for batch in named.slice(start, length).to_batches():
+            if batch.num_rows:
+                yield pa.record_batch(batch.columns, schema=marked)
 
 
 def _without(held: pa.Table, rows: np.ndarray) -> pa.Table:

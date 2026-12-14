@@ -1509,12 +1509,13 @@ def merged_order(parts: Sequence[pa.Table], key: Sequence[str]) -> MergedOrder:
         for column in key
     ]
     starts = np.cumsum([0, *(part.num_rows for part in parts)])
-    # one run a part, the two shortest merged first; Python objects one a part
+    stretches, compared = _ascending_stretches(columns, starts)
+    # one run a stretch of parts whose keys ascend one after another, the two shortest merged first; Python objects
+    # one a part
     runs = [
-        (int(stop - start), at, np.arange(start, stop, dtype=np.int64))
-        for at, (start, stop) in enumerate(zip(starts[:-1], starts[1:], strict=True))
+        (int(starts[last + 1] - starts[first]), at, np.arange(starts[first], starts[last + 1], dtype=np.int64))
+        for at, (first, last) in enumerate(stretches)
     ]
-    compared = 0
     strict = True
     made = len(runs)
     while len(runs) > 1:
@@ -1527,6 +1528,40 @@ def merged_order(parts: Sequence[pa.Table], key: Sequence[str]) -> MergedOrder:
         made += 1
     order = runs[0][2] if runs else np.zeros(0, dtype=np.int64)
     return MergedOrder(order, compared, strict)
+
+
+def _ascending_stretches(columns: Sequence[_Column], starts: np.ndarray) -> tuple[list[tuple[int, int]], int]:
+    """the parts (row ``starts[i]`` up to ``starts[i + 1]`` of ``columns``, each in key order) as stretches, in the order
+    given, whose keys ascend one after another: each part's last key less than the next non-empty part's first, so a
+    stretch's rows one after another are already in key order, each key once across its parts, and merge as one run.
+    One compare a key column a boundary between two non-empty parts; an empty part is in no stretch.
+
+    **Why** (2026-12-14, ``test_copy_start_newest_first_budget``, brooks-nas): the runs were merged two shortest first,
+    so tiers of disjoint runs that were not neighbours were merged first and the tier between them was then searched
+    row by row into the pair (a binary search a row, each probe a take of the key columns across the parts' chunks). A
+    newest-first start back fills each state's older runs as tiers below the held ones, and its tier merges' groups are
+    such neighbours: :func:`merged_order` took 40.4 s of the copy's 56.9 s of merge jobs over 108 merges (profiled),
+    the start 19.9x its bare work against its 17x bound, where the merge before the merge by key (668b43a4d) streamed
+    the tiers one after another. A group in run order is now one stretch, merged in ``len(parts) - 1`` compares a key
+    column; parts whose keys interleave are merged as before.
+
+    :param columns: the key's columns over the parts, one after another
+    :ptype columns: Sequence[_Column]
+    :param starts: each part's first row, then the rows of them all
+    :ptype starts: np.ndarray
+    :return: each stretch's first and last part, in the order given, and the key values compared
+    :rtype: tuple[list[tuple[int, int]], int]
+    """
+    filled = [at for at in range(len(starts) - 1) if starts[at + 1] > starts[at]]
+    if len(filled) < 2:
+        return [(at, at) for at in filled], 0
+    lasts = np.array([starts[at + 1] - 1 for at in filled[:-1]], dtype=np.int64)
+    firsts = np.array([starts[at] for at in filled[1:]], dtype=np.int64)
+    ascends = _less(_key_at(columns, lasts), _key_at(columns, firsts))
+    stretches = [(filled[0], filled[0])]
+    for at, after in zip(filled[1:], ascends.tolist(), strict=True):
+        stretches[-1:] = [(stretches[-1][0], at)] if after else [stretches[-1], (at, at)]
+    return stretches, (len(filled) - 1) * len(columns)
 
 
 def _run_size(run: tuple[int, int, np.ndarray]) -> tuple[int, int]:
