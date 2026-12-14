@@ -34,7 +34,9 @@ import pyarrow.ipc as ipc
 from threetears.core.cache.duckdb import DuckDBBackend, StagedChange, fetch_arrow_sized
 from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.copy_parts import PartDeclaration, PartRule, part_rules, parts_of_keys
+from threetears.core.collections.copy_lane import ApplyLane
 from threetears.core.collections.copy_queries import CopyQueries
+from threetears.core.collections.copy_reload import ReloadLane
 from threetears.core.collections.copy_stages import SharedCopyStages
 from threetears.core.collections.delta_files import ORDERED_METADATA, in_key_order
 from threetears.core.collections.schema_backed import rail_arrow_types
@@ -357,6 +359,10 @@ class SharedCopy:
     :ptype columns: ColumnHooks | None
     :param records: the tables the backend keeps a record of recent deletes of (``SharedCopyBackend(records=)``)
     :ptype records: Collection[str]
+    :param max_replay_bytes: the most bytes of changes the reload lane keeps to apply over one reload
+        (``ReloadLane(max_replay_bytes=)``, the lane given to the stages as ``SharedCopyStages(reloads=)``); None for
+        the lane's own bound
+    :ptype max_replay_bytes: int | None
     """
 
     def __init__(
@@ -373,6 +379,7 @@ class SharedCopy:
         declared: PartDeclaration | None = None,
         columns: ColumnHooks | None = None,
         records: Collection[str] = (),
+        max_replay_bytes: int | None = None,
     ) -> None:
         self._root = Path(tempfile.mkdtemp(prefix="shared-copy-"))
         #: the store the copy publishes in
@@ -391,19 +398,25 @@ class SharedCopy:
                 for table, schema in schemas.items()
             },
         )
-        #: the follower's backend
-        self.copy = SharedCopyStages(
-            SharedCopyBackend(
-                self.store,
-                schemas,
-                held,
-                hooks=hooks,
-                preload=preload,
-                declared=declared,
-                columns=columns,
-                records=records,
-            )
+        backend = SharedCopyBackend(
+            self.store,
+            schemas,
+            held,
+            hooks=hooks,
+            preload=preload,
+            declared=declared,
+            columns=columns,
+            records=records,
         )
+        if max_replay_bytes is None:
+            #: the follower's backend
+            self.copy = SharedCopyStages(backend)
+        else:
+            # the stages' own lanes, made as SharedCopyStages makes them, the reload lane given its bound
+            lane = ApplyLane(backend)
+            self.copy = SharedCopyStages(
+                backend, lane=lane, reloads=ReloadLane(backend, lane, max_replay_bytes=max_replay_bytes)
+            )
         #: the follower's query pool over the store, given each located table's locator column from the copy's rules
         #: (a keyed read of a table keyed without its scope finds its parts through it, ``CopyQueries.lookup``)
         self.queries = CopyQueries(
