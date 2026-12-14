@@ -350,6 +350,111 @@ async def test_a_prepared_reload_dropped_before_its_swap_publishes_nothing() -> 
     assert shared.rows(_TABLE) == []
 
 
+async def _prepared_reload(shared: SharedCopy, rows: Any) -> StagedChange:
+    """the copy holding VA 1 and IL 2 at mark 1, and a whole reload of ``rows`` staged under the reload's stage."""
+    copy = shared.copy
+    held = f"{STAGE_PREFIX}r"
+    await _staged(shared, copy.stage_rows, held, _TABLE, _rows(("VA", 1, 1), ("IL", 2, 2)), _KEY)
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=held)], mark=1)
+    stage = reload_stage(_TABLE)
+    await _staged(shared, copy.stage_rows, stage, _TABLE, rows, _KEY)
+    return StagedChange(table=_TABLE, key=_KEY, rows=stage, whole=True, whole_kind="recovery")
+
+
+async def test_a_prepared_reload_named_among_other_changes_publishes_them_over_it_in_one_version() -> None:
+    """Order 4 of the label fix's landing (owner's rulings of 2026-12-14): a pass that lands a reload applies its own
+    change in the reload's version. ``apply_staged`` takes the prepared reload's stage as a part of its call, and the
+    rest of the call (TX 3, and a later row of IL 2) applies over the reload in the same publish, with the call's mark.
+    Flips if the call is refused (the old exact-match rule: a prepared stage among other changes was read again) or
+    published as two versions."""
+    shared = await _copy()
+    copy = shared.copy
+    change = await _prepared_reload(shared, _rows(("VA", 1, 10), ("IL", 2, 20)))
+    await copy.prepare_staged([change])
+    rest = f"{STAGE_PREFIX}rest__rows"
+    await _staged(shared, copy.stage_rows, rest, _TABLE, _rows(("TX", 3, 3), ("IL", 2, 22)), _KEY)
+    applied = copy.lane.status().applied
+    await copy.apply_staged([change, StagedChange(table=_TABLE, key=_KEY, rows=rest)], mark=3)
+    assert shared.rows(_TABLE) == [("IL", 2, 22), ("TX", 3, 3), ("VA", 1, 10)]
+    assert shared.rows(MARK_TABLE) == [(3,)]
+    assert copy.reloads.status().reloads == 1 and copy.lane.status().applied == applied, "published as two versions"
+    assert copy.staged_stages() == []
+
+
+async def test_a_change_published_with_one_reload_is_kept_by_another_reloads_watch() -> None:
+    """A change published with a reload is a change like any other to every other reload in flight: a second reload
+    of the table, given before it, keeps it and applies it again over its own rows as it publishes. Flips if the
+    change published with the first reload is lost when the second publishes."""
+    shared = await _copy()
+    copy = shared.copy
+    first = await _prepared_reload(shared, _rows(("VA", 1, 10)))
+    await copy.prepare_staged([first])
+    second_stage = f"{STAGE_PREFIX}{_TABLE}__second__full"
+    await _staged(shared, copy.stage_rows, second_stage, _TABLE, _rows(("VA", 1, 11), ("IL", 2, 21)), _KEY)
+    second = StagedChange(table=_TABLE, key=_KEY, rows=second_stage, whole=True, whole_kind="recovery")
+    await copy.prepare_staged([second])
+    rest = f"{STAGE_PREFIX}rest__rows"
+    await _staged(shared, copy.stage_rows, rest, _TABLE, _rows(("TX", 3, 3)), _KEY)
+    await copy.apply_staged([first, StagedChange(table=_TABLE, key=_KEY, rows=rest)], mark=2)
+    await copy.apply_staged([second], mark=3)
+    assert shared.rows(_TABLE) == [("IL", 2, 21), ("TX", 3, 3), ("VA", 1, 11)]
+
+
+async def test_a_reloads_own_landing_change_is_never_counted_against_the_watchs_bound() -> None:
+    """The watch's bound holds the changes others apply during a reload, kept to apply again over it; the change a
+    pass publishes with the reload is its own and is never counted (order 4: a large held backlog never sends the
+    reload round again). With a bound of one byte, the reload publishes with a change far past it; a change applied
+    by another during the reload still overruns it. Flips if the landing's own pages are counted, or none is."""
+    shared = await _copy()
+    copy = shared.copy
+    copy.reloads._max_replay_bytes = 1  # noqa: SLF001 -- the bound, small enough that any page passes it
+    change = await _prepared_reload(shared, _rows(("VA", 1, 10)))
+    await copy.prepare_staged([change])
+    rest = f"{STAGE_PREFIX}rest__rows"
+    await _staged(shared, copy.stage_rows, rest, _TABLE, _rows(*(("TX", i, i) for i in range(100))), _KEY)
+    await copy.apply_staged([change, StagedChange(table=_TABLE, key=_KEY, rows=rest)], mark=2)
+    assert len(shared.rows(_TABLE)) == 101 and ("VA", 1, 10) in shared.rows(_TABLE)
+    # another reload, and a change applied by another meanwhile: kept, past the bound, so the reload is read again
+    again = await _prepared_reload(shared, _rows(("VA", 1, 11)))
+    await copy.prepare_staged([again])
+    other = f"{STAGE_PREFIX}other__rows"
+    await _staged(shared, copy.stage_rows, other, _TABLE, _rows(("OH", 5, 5)), _KEY)
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=other)], mark=3)
+    with pytest.raises(LookupError):
+        await copy.apply_staged([again], mark=4)
+
+
+async def test_a_reload_landed_by_state_publishes_each_states_parts_alone_and_keeps_the_rest_staged_until_the_last() -> (
+    None
+):
+    """Order 4 (owner's ruling of 2026-12-14, a reload lands state by state): a whole reload given by state
+    (``prepare_landing``) publishes, for a call naming VA's stage, VA's staged parts alone with the call's other change
+    in one version: IL stays as the copy holds it, and its staged part stays readable (``staged_full_parts`` of IL
+    alone names IL's part and no other); the call naming IL's stage publishes the rest, and the reload's stages and
+    files go. Flips if a publish of some states shows another state's staged rows, or lets the rest go before the last."""
+    shared = await _copy()
+    copy = shared.copy
+    change = await _prepared_reload(shared, _rows(("VA", 1, 10), ("VA", 4, 40), ("IL", 2, 20)))
+    va, il = (f"{STAGE_PREFIX}{_TABLE}__s{index}__full" for index in range(2))
+    assert await copy.prepare_landing(change, "state", {va: "VA", il: "IL"})
+    rest = f"{STAGE_PREFIX}rest__rows"
+    await _staged(shared, copy.stage_rows, rest, _TABLE, _rows(("TX", 3, 3)), _KEY)
+    await copy.apply_staged(
+        [StagedChange(table=_TABLE, key=_KEY, rows=va), StagedChange(table=_TABLE, key=_KEY, rows=rest)], mark=2
+    )
+    assert shared.rows(_TABLE) == [("IL", 2, 2), ("TX", 3, 3), ("VA", 1, 10), ("VA", 4, 40)]
+    assert shared.rows(MARK_TABLE) == [(2,)]
+    parts, _located, _packed, _columns = await copy.staged_full_parts(il, _TABLE, ["IL"])
+    assert [name for name, _ in parts] == ["IL"], parts
+    assert copy.reloads.status().reloads == 0, "the reload ended before its last state"
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=il)], mark=3)
+    assert shared.rows(_TABLE) == [("IL", 2, 20), ("TX", 3, 3), ("VA", 1, 10), ("VA", 4, 40)]
+    assert copy.reloads.status().reloads == 1
+    assert copy.staged_stages() == []
+    with pytest.raises(LookupError):
+        await copy.staged_full_parts(il, _TABLE, ["IL"])
+
+
 # --- a follower on it, end to end ------------------------------------------------------------------------------------
 
 
