@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a versioned table's keyset page reads about its own rows on both engines
+
+**Fixed** (`test_keep_record_live`, red since its first commit: one state's 1,800 keep decisions read as 2,601 rows on
+PostgreSQL, 2,640 on YugabyteDB). A keyset read of a versioned table (`keyset_pages`, `keyset_arrow_pages`, and
+`read_prefix_pages_arrow` over them) reads the table's reset floor once before its first page and names it in each
+page as a number, so PostgreSQL no longer guesses a third of the range and reads and sorts all of it each page; on
+PostgreSQL a page names its cursor by the row comparison alone (the expansion's `OR` drove the same guess on the last
+pages); and a page counts the versions it read as a running count, which reads no row past its `LIMIT` (on YugabyteDB
+that row cost a storage request of up to `yb_fetch_row_limit` rows). Now 1,826 and 1,840 rows; at 200 keys a page
+2,017 and 2,124 (PostgreSQL read 3,160). A read is one statement more (the floor, one keyed read of the run markers),
+and its pages no longer read the markers inside each statement. A reset landing in the middle of a paged
+read no longer hides the older rows of its later pages.
+
+**Added.** `threetears.interfaces.keyed.keys.NEWEST_READ`, `KnownFloor`, `reset_floor_read`; `newest_relation`'s
+`running` and `floor`, `reset_cut`'s `floor`; `threetears.core.backends.arrow_reply.without_running`.
+
+**Consumers.** None to act on: the read's calls and answers are unchanged. A fake L3 that answers a fill page's
+statements by hand answers the floor's (`floor`, NULL for none) and the page's `_newest_read` in place of
+`_newest_versions`.
+
 ### core: one instant in a pod's copy is one key, whichever path spelled it
 
 **Fixed** (wrong data: reports' `result_snapshots_by_id`, `source_timestamp` in its key). A pod's copy kept a

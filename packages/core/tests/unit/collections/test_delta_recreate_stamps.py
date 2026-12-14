@@ -132,8 +132,13 @@ class _L3:
         return rows
 
     def marker_reads(self) -> list[tuple[str, int]]:
-        """the statements that read the run-marker table alone (a read of the table's rows names both)."""
-        return [(sql, rows) for sql, rows in self.sent if RUN_MARKERS_TABLE in sql and _TABLE not in sql]
+        """the statements that read the run-marker table alone (a read of the table's rows names both), past the reset
+        floor a paged read of the table reads once before its pages (``reset_floor_read``: its reset markers, by key)."""
+        return [
+            (sql, rows)
+            for sql, rows in self.sent
+            if RUN_MARKERS_TABLE in sql and _TABLE not in sql and "reset_mark" not in sql
+        ]
 
 
 class _Log:
