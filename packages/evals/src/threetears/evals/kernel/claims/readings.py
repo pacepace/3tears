@@ -9,12 +9,18 @@ composite:
 - **R1b** ``<c>_false_unit_share``: the share of units holding at least one. Lower is better.
 - **R2** ``<c>_grounded_share``: of asserted specific world claims, the share the grader judges a document the
   candidate itself was given to support, for a criterion declaring ``grounded_in``. Code checks a citation's provenance,
-  never its support, so the share reads the grader's judgement, which a claim read checks against people. A claim the ground step left unresolved is in its denominator
-  and never its numerator, so it is a lower bound; ``<c>_grounded_share_resolved``, a diagnostic beside it, leaves
-  those claims out, the upper bound. Higher is better.
-- **R2b** ``<c>_unresolved_share``: of the same claims, the share the ground step left unresolved, the claims the
-  grader's reply could not place (a reply still malformed after its repairs), so the grader's noise is read apart from
-  grounding. Lower is better.
+  never its support, so the share reads the grader's judgement, which a claim read checks against people. A claim the
+  ground step left unresolved, and an asserted specific world item the extraction dropped, are in its denominator and
+  never its numerator, so it is a lower bound; ``<c>_grounded_share_resolved``, a diagnostic beside it, leaves both
+  out, the upper bound. Higher is better.
+- **R2b** ``<c>_unresolved_share``: of the same claims, the dropped items among them, the share the ground step left
+  unresolved or the extraction dropped: the claims the grader's reply could not place (a reply still malformed after
+  its repairs) and the items the extractor's could not, so the graders' noise is read apart from grounding. Lower is
+  better.
+
+The items an extraction dropped (:attr:`~threetears.evals.schema.ClaimTally.dropped`) are counted by a diagnostic of
+their own, ``<c>_dropped``, wherever the tally is read, so arms are compared on what the extractor could not place.
+Every truth reading is read over the claims kept: a dropped item has no verdict.
 
 Every other reading is a diagnostic: it explains a movement and has no better end. A host may add readings of its own,
 computed from each cell's grade and claim evidence by its claim reader and stored on the tally
@@ -50,6 +56,8 @@ from threetears.evals.schema import (
     EvalTemplate,
 )
 from threetears.evals.schema.models import (
+    CLAIM_DROPPED_FLOOR,
+    CLAIM_DROPPED_SHARE,
     CLAIM_PENDING,
     CLAIM_UNRESOLVED_FLOOR,
     CLAIM_UNRESOLVED_SHARE,
@@ -86,7 +94,8 @@ class _ClaimReadingSpec:
 _TRUTH = (
     "a claim is false when the case's own evidence (its key facts and case documents, the same for every arm) "
     "contradicts it, or, for a claim no case evidence covers that the judge doubts, when a quote from a web page does; "
-    "the candidate's own documents never decide truth"
+    "the candidate's own documents never decide truth; an item the extraction dropped has no verdict, so with drops "
+    "the reading is over the claims kept (the dropped reading counts them)"
 )
 _TALLIED = "every cell the criterion graded, not lost"
 _WITH_UNITS = "cells with at least one unit, not lost; a claim in a segment outside every unit counts in no unit"
@@ -122,6 +131,17 @@ _UNRESOLVED = (
     f"{spell_share(float(CLAIM_UNRESOLVED_SHARE))} of its asserted specific claims or {CLAIM_UNRESOLVED_FLOOR} loses its "
     "ground step (unresolved_over_ceiling), and reads none of these"
 )
+_DROPPED = (
+    "an item the extraction listed is dropped when its excerpt or its restates quote still failed its checks after "
+    "its repairs, or the repair budget left it un-asked, or the claim it restated was dropped; it is graded by no "
+    "step. A cell with more dropped items than the larger of "
+    f"{spell_share(float(CLAIM_DROPPED_SHARE))} of the items listed or {CLAIM_DROPPED_FLOOR} loses the criterion "
+    "(repair_budget_spent)"
+)
+_DROPPED_SPECIFIC = (
+    "an asserted specific world item the extraction dropped (by the extractor's own tags) is in the denominator and "
+    f"never the numerator; {_DROPPED}"
+)
 _SPECIFIC = f"A specific claim states a name, number, date or rule a source could settle; {_ASSERTED}"
 
 #: Every reading, by the suffix its name takes after the criterion's (``<criterion>_<suffix>``), ranked first.
@@ -149,30 +169,32 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             "Grounded share of specific claims",
             lower_is_better=False,
             share=True,
-            formula="asserted specific world claims a grounded_in document supports / asserted specific world claims, "
-            "the unresolved ones in the denominator and never the numerator: the lower bound",
+            formula="asserted specific world claims a grounded_in document supports / (asserted specific world "
+            "claims + asserted specific world items dropped), the unresolved and the dropped in the denominator and "
+            "never the numerator: the lower bound",
             population=f"{_GROUNDED_CELLS}; a cell whose candidate was given no document reads 0",
-            evidence=f"{_GROUNDED_BY}; {_UNRESOLVED}. {_SPECIFIC}",
+            evidence=f"{_GROUNDED_BY}; {_UNRESOLVED}; {_DROPPED_SPECIFIC}. {_SPECIFIC}",
         ),
         "unresolved_share": _ClaimReadingSpec(
             "Share of specific claims the grader's reply could not place",
             lower_is_better=True,
             share=True,
-            formula="asserted specific world claims the ground step left unresolved / asserted specific world claims",
+            formula="(asserted specific world claims the ground step left unresolved + asserted specific world items "
+            "dropped) / (asserted specific world claims + asserted specific world items dropped)",
             population=_ASKED_CELLS,
-            evidence=f"{_UNRESOLVED}. It reads the grader's replies, never the candidate's sources or whether a claim "
-            f"is supported, so the grounded share's movement is read apart from it. {_SPECIFIC}",
+            evidence=f"{_UNRESOLVED}; {_DROPPED_SPECIFIC}. It reads the graders' replies, never the candidate's sources "
+            f"or whether a claim is supported, so the grounded share's movement is read apart from it. {_SPECIFIC}",
         ),
         "grounded_share_resolved": _ClaimReadingSpec(
             "Grounded share of resolved specific claims",
             None,
             share=True,
             formula="asserted specific world claims a grounded_in document supports / asserted specific world claims "
-            "not left unresolved: the upper bound",
+            "not left unresolved, the dropped items left out: the upper bound",
             population=f"{_GROUNDED_CELLS}, with at least one such claim not left unresolved; a cell whose candidate "
             "was given no document reads 0, as the grounded share does",
-            evidence=f"{_GROUNDED_BY}; {_UNRESOLVED}. Detail beside the grounded share, the bracket's upper end, never "
-            f"a figure in its own right. {_SPECIFIC}",
+            evidence=f"{_GROUNDED_BY}; {_UNRESOLVED}; {_DROPPED}. Detail beside the grounded share, the bracket's "
+            f"upper end, never a figure in its own right. {_SPECIFIC}",
         ),
         "false": _ClaimReadingSpec(
             "False claims",
@@ -329,6 +351,16 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             evidence="claims about the output or session itself (what was just presented, what comes next, a count "
             "of the session's own state), which no truth step grades and no world reading counts",
         ),
+        "dropped": _ClaimReadingSpec(
+            "Items the extraction dropped",
+            None,
+            share=False,
+            formula="items the extraction listed and dropped, of every scope and tag",
+            population=_TALLIED,
+            evidence=f"{_DROPPED}. It reads the extractor's checks on the model's excerpts and quotes, never whether a "
+            "claim is true or grounded, so an arm's drops are compared apart from its readings; a tally stored before "
+            "drops counts none, which is true of it",
+        ),
         "ground_lost": _ClaimReadingSpec(
             "Cells whose groundedness was lost",
             None,
@@ -345,8 +377,9 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             share=True,
             formula="1 when the criterion lost the cell, else 0",
             population="every cell the criterion was asked to grade",
-            evidence="a lost cell (a reply cut short or unreadable, a budget spent, a failed port or trace write, the "
-            "cost cap, the deadline) carries no other reading of the criterion, and keeps every other reading",
+            evidence="a lost cell (a reply cut short or unreadable, more items dropped than the extraction's ceiling, "
+            "a truth answer past its repairs, a failed port or trace write, the cost cap, the deadline) carries no "
+            "other reading of the criterion, and keeps every other reading",
         ),
     }
 )
@@ -411,15 +444,19 @@ def claim_readings(
     # The groundedness readings stand only where the ground step was asked of declared documents and not lost.
     ground_read = grounded and tally.documents_declared and tally.ground_loss is None
     resolved = count.asserted_specific - count.unresolved_specific
+    # A dropped asserted specific world item is in the grounded share's denominator and never its numerator.
+    specific = count.asserted_specific + tally.dropped_specific
     # A tally stored before the true count existed lacks it, and nothing else stored gives it.
     true = tally.asserted_true
     decided = (true or 0) + count.asserted_contradicted
     values: dict[str, float | None] = {
         "false_per_unit": _ratio(count.asserted_contradicted, tally.units),
         "false_unit_share": _ratio(tally.units_with_false, tally.units),
-        "grounded_share": _ratio(count.grounded_specific, count.asserted_specific) if ground_read else None,
+        "grounded_share": _ratio(count.grounded_specific, specific) if ground_read else None,
         "unresolved_share": (
-            _ratio(count.unresolved_specific, count.asserted_specific) if ground_read and tally.ground_asked else None
+            _ratio(count.unresolved_specific + tally.dropped_specific, specific)
+            if ground_read and tally.ground_asked
+            else None
         ),
         "grounded_share_resolved": _ratio(count.grounded_specific, resolved) if ground_read else None,
         "false": count.asserted_contradicted,
@@ -439,6 +476,7 @@ def claim_readings(
         "web_checked": count.web_checked,
         "web_skipped": count.web_skipped,
         "session_claims": tally.session_claims,
+        "dropped": tally.dropped,
         "ground_lost": (0.0 if tally.ground_loss is None else 1.0) if grounded else None,
         "lost": 0.0,
     }
@@ -811,6 +849,9 @@ def claim_tally(
       grounded, and counts in ``unresolved_specific`` when asserted and specific. The tally records whether the ground
       step asked the grader anything (``ground_asked``: the grade made a ground call), which alone gives the cell an
       unresolved share.
+    - A **dropped item** (:attr:`ClaimGrade.dropped`: one the extraction could not repair) counts in ``dropped``,
+      for the cell and under no judge, since no call decided it; and in ``dropped_specific`` when the extractor tagged
+      it a world item, specific, and neither hedged nor attributed.
     - A **lost ground step** (``ground_loss``) costs only groundedness: every world claim's ``grounded`` reads None,
       no claim is grounded or counted unresolved, the truth counts stand, and the tally records the loss so no
       grounded or unresolved share is read. A step lost to ``unresolved_over_ceiling`` still stores each unresolved
@@ -843,8 +884,8 @@ def claim_tally(
         criterion asks no groundedness), or a key fact as its ground; a world claim's groundedness disagrees with
         whether the criterion asks it and whether its ground step was lost; a criterion with ``grounded_in`` grades a
         cell whose documents are undeclared with its ground step not lost as ``documents_undeclared``; a silent cell
-        lists a claim or loses a step; a world claim names no deciding call; or a claim sits in a segment the
-        evidence does not hold, or names a unit other than its segment's.
+        lists a claim, drops an item or loses a step; a world claim names no deciding call; or a claim sits in a
+        segment the evidence does not hold, or names a unit other than its segment's.
     """
     if grounded_in is None and ground_loss is not None:
         raise ValueError(f"a ground step was lost ({ground_loss!r}), and the criterion asks no groundedness")
@@ -854,8 +895,8 @@ def claim_tally(
             "a criterion with grounded_in reads the documents the candidate was given, and the cell declares none, "
             "which loses its ground step as documents_undeclared"
         )
-    if silent and (grade.claims or ground_loss is not None):
-        raise ValueError("a cell whose candidate said nothing lists no claim and loses no step")
+    if silent and (grade.claims or grade.dropped or ground_loss is not None):
+        raise ValueError("a cell whose candidate said nothing lists no claim, drops no item and loses no step")
     provenance = {entry.ref: entry.provenance for entry in grade.evidence}
     key_facts = {entry.ref for entry in grade.evidence if entry.fact is not None}
     allowed = frozenset(grounded_in or ())
@@ -931,6 +972,12 @@ def claim_tally(
         # Provenance: whether the engine dropped the cell's text maps at the trace's cap. No count reads it.
         maps_dropped=evidence.maps_dropped,
         asserted_true=true,
+        dropped=len(grade.dropped),
+        dropped_specific=sum(
+            # prose-canary: allow — `scope` is the closed Literal world/session the extractor tagged, not free text
+            item.scope == "world" and item.specific and not item.hedged and not item.attributed
+            for item in grade.dropped
+        ),
         # A cell that declared no documents asked no ground step, whatever calls its grade holds.
         ground_asked=grounded_in is not None
         and evidence.documents is not None

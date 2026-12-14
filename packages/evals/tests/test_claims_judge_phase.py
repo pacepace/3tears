@@ -65,6 +65,7 @@ from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.claims.readings import claim_judge_config_id, claim_readings
 from threetears.evals.kernel.claims import grading as grading_module
 from threetears.evals.kernel.claims.grading import (
+    CriterionLoss,
     claim_payload_bytes,
     criterion_ceiling,
     criterion_fingerprint,
@@ -479,18 +480,59 @@ async def test_a_run_a_claims_completion_breaks_records_its_cell_with_what_it_sp
 
 async def test_the_extractions_repairs_count_against_the_criterions_repair_budget() -> None:
     misquoted = {**_LISTED, "excerpt": "The Lantern Almanac was first bound in 1921"}
-    judge = _FakeClaimsJudge(script={"claim_listing": [_listing(misquoted)]})
+    judge = _FakeClaimsJudge(script={"claim_listing": [_listing(_LISTED, misquoted)]})
     template = _template(_criterion(repairs=RepairBudget(rounds=2, max_items_per_cell=0)))
 
     result, trace = await _cell(judge, template, _FakeClaimsKind(_output()))
 
-    assert result.claim_failures == {_CRITERION: "repair_budget_spent"}
-    assert judge.asked == ["claim_listing"], "a budget of no items asks none again"
-    record = trace.claim_losses[_CRITERION]
-    assert [call.reason for call in record.calls] == [None], "the step stopped before it asked anything again"
-    assert record.failure is not None and record.failure.startswith(
-        "the claim extractor would ask 1 claim(s) again with 0 of the step's 0 repairs spent: claim 0: "
-    ), "the failure that spent the budget is kept, naming the claim, though no call carried it"
+    assert judge.asked == ["claim_listing", "claim_truth", "claim_ground"], "a budget of no items asks none again"
+    assert result.claim_failures == {} and result.claim_tallies[_CRITERION].dropped == 1
+    (dropped,) = trace.claim_grades[_CRITERION].dropped
+    assert dropped.failure.startswith("its excerpt is not in segment 1"), "the failure that dropped it is kept"
+    assert dropped.failure.endswith("; never asked again: the step's 0 repairs were spent")
+
+
+async def test_an_item_the_extraction_cannot_repair_is_dropped_stored_and_read_and_the_criterion_graded() -> None:
+    misquoted = {**_LISTED, "excerpt": "The Lantern Almanac was first bound in 1921"}
+    again = json.dumps({key: value for key, value in misquoted.items() if key != "segment"})
+    judge = _FakeClaimsJudge(script={"claim_listing": [_listing(_LISTED, misquoted)], "claim_repair": [again]})
+    host, result, _ = await _stored_cell(judge, _template(), _FakeClaimsJudge())
+
+    stored = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert stored is not None
+    (dropped,) = stored.claim_grades[_CRITERION].dropped
+    assert (dropped.segment, dropped.excerpt) == (1, misquoted["excerpt"]), "kept as the model last gave it"
+    assert dropped.failure.startswith("its excerpt is not in segment 1")
+    assert judge.asked.count("claim_repair") == 2, "asked again for both rounds before it was dropped"
+    tally = result.claim_tallies[_CRITERION]
+    assert (tally.dropped, tally.dropped_specific) == (1, 1) and result.claim_failures == {}
+    readings = claim_readings(_CRITERION, tally, grounded=True)
+    assert readings[f"{_CRITERION}_dropped"] == 1.0
+    assert readings[f"{_CRITERION}_grounded_share"] == 0.5, "the dropped item is in the denominator, the lower bound"
+    assert readings[f"{_CRITERION}_grounded_share_resolved"] == 1.0, "and left out of the upper bound"
+
+
+async def test_a_criterion_records_the_claim_step_that_lost_it_and_a_loss_no_step_made_records_none() -> None:
+    template = _template(_criterion(repairs=RepairBudget(rounds=2, max_items_per_cell=1)))
+    truth, _ = await _cell(_spends_its_truth_repairs(), template, _FakeClaimsKind(_output()))
+    listing, _ = await _cell(
+        _FakeClaimsJudge(script={"claim_listing": ["not json"]}), template, _FakeClaimsKind(_output())
+    )
+    provider, _ = await _cell(
+        _FakeClaimsJudge(script={"claim_listing": [ConnectionError("unavailable")]}),
+        template,
+        _FakeClaimsKind(_output()),
+    )
+
+    assert (truth.claim_failures, truth.claim_failure_steps) == (
+        {_CRITERION: "repair_budget_spent"},
+        {_CRITERION: "truth"},
+    )
+    assert (listing.claim_failures, listing.claim_failure_steps) == (
+        {_CRITERION: "unreadable"},
+        {_CRITERION: "extraction"},
+    )
+    assert (provider.claim_failures, provider.claim_failure_steps) == ({_CRITERION: "provider_error"}, {})
 
 
 #: A truth answer citing a key fact the step never showed: a fault every repair is asked to fix.
@@ -754,6 +796,7 @@ async def test_a_criterion_the_cap_has_no_room_for_is_lost_to_it_and_the_rubric_
     result, _, stopped = await _judged_run(judge, _template(rubric=_RUBRIC), kind, cap_usd=1.0)
 
     assert result.claim_failures == {_CRITERION: "cost_cap"}
+    assert result.claim_failure_steps == {}, "the cap refused the criterion before any claim step"
     assert [score.dim for score in result.rubric_scores] == ["doc.clarity"] and not result.judging_set_aside
     assert not any(name.startswith("claim_") for name in judge.asked), "nothing of the criterion was asked"
     assert stopped is not None, "the cap had too little left, so the run starts no further cell"
@@ -1467,10 +1510,12 @@ async def test_a_rejudge_that_grades_a_lost_criterion_drops_its_stale_loss_recor
     template = _template(_ONE_REPAIR)
     host, result, trace = await _stored_cell(_spends_its_truth_repairs(), template, _FakeClaimsJudge())
     assert result.claim_failures == {_CRITERION: "repair_budget_spent"} and _CRITERION in trace.claim_losses
+    assert result.claim_failure_steps == {_CRITERION: "truth"}
 
     rejudged = await rejudge_result(host, result.id, "u")
 
     assert rejudged.claim_failures == {} and _CRITERION in rejudged.claim_tallies
+    assert rejudged.claim_failure_steps == {}, "the step goes with the loss it named"
     stored = off_loop(host.storage.load_eval_trace, result.id, "u")
     assert stored is not None
     assert _CRITERION in stored.claim_grades
@@ -1487,6 +1532,7 @@ async def test_a_rejudge_that_loses_a_criterion_again_records_what_spent_its_own
     rejudged = await rejudge_result(host, result.id, "u")
 
     assert rejudged.claim_failures == {_CRITERION: "repair_budget_spent"}
+    assert rejudged.claim_failure_steps == {_CRITERION: "truth"}, "the new loss's step replaces the old"
     stored_trace = off_loop(host.storage.load_eval_trace, result.id, "u")
     assert stored_trace is not None
     record = stored_trace.claim_losses[_CRITERION]
@@ -2154,7 +2200,7 @@ async def test_a_regrade_is_not_applied_to_a_result_that_moved_to_another_defini
     moved = earlier.model_copy(update={"claim_fingerprints": {_CRITERION: today}})
 
     with pytest.raises(ValueError, match="under another definition than its re-grade read"):
-        apply_claim_regrade(moved, inputs, {_CRITERION: "provider_error"}, usage=[], cost_usd=None)
+        apply_claim_regrade(moved, inputs, {_CRITERION: CriterionLoss("provider_error")}, usage=[], cost_usd=None)
 
 
 async def test_a_capped_regrade_holds_its_criterion_to_its_ceiling_and_loses_it_rather_than_spend_past() -> None:

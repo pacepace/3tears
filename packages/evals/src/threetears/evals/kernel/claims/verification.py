@@ -1893,7 +1893,12 @@ class ClaimVerifier:
             self.sink.write(recorded, step=step, reason=reason)
         cut_short = describe_incomplete_completion(completion)
         if cut_short is not None:
-            raise ClaimGradingFailed(f"the claim verifier's {role} reply was cut short: {cut_short}", loss="cut_short")
+            raise ClaimGradingFailed(
+                f"the claim verifier's {role} reply was cut short: {cut_short}",
+                loss="cut_short",
+                # A ground call's failure costs the ground step alone, recorded on the verification, never the criterion.
+                step="truth" if step in ("truth", "reask") else None,
+            )
         return completion.content, len(calls) - 1
 
     async def _ask_batch(
@@ -1959,7 +1964,9 @@ class ClaimVerifier:
                 refused = unusable
                 user = _AGAIN_TEMPLATE.format(user=first, failure=_unreadable(unusable))
         raise ClaimGradingFailed(
-            f"the claim verifier's {what} could not be used in {_ATTEMPTS} attempts", loss="unreadable"
+            f"the claim verifier's {what} could not be used in {_ATTEMPTS} attempts",
+            loss="unreadable",
+            step="truth" if role == "truth" else None,
         ) from refused
 
     @staticmethod
@@ -2027,6 +2034,7 @@ class ClaimVerifier:
                     f"the claim verifier would ask {len(failing)} {step} claim(s) again with {asked} of the step's "
                     f"{self.repairs.max_items_per_cell} repairs spent: {_named(failing, checked)}",
                     loss="repair_budget_spent",
+                    step="truth",
                 )
             # A ground round asks what the budget holds: a claim the budget cannot reach costs that claim alone,
             # never the claims it can.
@@ -2073,6 +2081,7 @@ class ClaimVerifier:
                 f"the claim verifier could not repair {len(failing)} claim(s) in {self.repairs.rounds} round(s): "
                 f"{_named(failing, checked)}",
                 loss="repair_budget_spent",
+                step="truth",
             )
         return asked
 

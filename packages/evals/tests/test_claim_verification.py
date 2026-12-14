@@ -1980,7 +1980,7 @@ async def test_a_reply_cut_short_is_refused_at_once_and_still_billed() -> None:
     with pytest.raises(ClaimGradingFailed, match="truth reply was cut short") as failed:
         await _verify(client, ledger=ledger)
 
-    assert failed.value.loss == "cut_short"
+    assert (failed.value.loss, failed.value.step) == ("cut_short", "truth")
     (row,) = ledger.rows()
     assert row.call_count == 1
 
@@ -1993,7 +1993,7 @@ async def test_an_extraction_failure_names_its_loss_too() -> None:
             _SEGMENTS, ledger=RoleUsageLedger(role="judge")
         )
 
-    assert failed.value.loss == "cut_short"
+    assert (failed.value.loss, failed.value.step) == ("cut_short", "extraction")
 
 
 # --- batches, restatements and session claims -----------------------------------------------------------------------

@@ -10,9 +10,12 @@ where it names ``grounded_in``, against the documents the candidate itself was g
 
 **Every way a criterion fails is its own loss**, raised as
 :class:`~threetears.evals.kernel.claims.failures.ClaimGradingFailed` with the loss the cell records: a step's reply
-cut short, unreadable or past its repairs, and a grade whose payload would not fit the trace even with no web
-check in it (``evidence_over_cap``). :func:`grade_or_loss` turns each, and a provider's failure, into the loss the
-cell records, for the judge phase and a re-judge alike. A lost ground step is not a failure here: it rides on the
+cut short or unreadable, an extraction that dropped more items than its ceiling, a truth answer past its repairs, and
+a grade whose payload would not fit the trace even with no web check in it (``evidence_over_cap``).
+:func:`grade_or_loss` turns each, and a provider's failure, into the loss the cell records with the claim step that
+raised it (``extraction`` or ``truth``, none for a loss no claim step raised), for the judge phase and a re-judge
+alike. An item the extraction dropped within its ceiling is no failure: the grade keeps it apart
+(:attr:`~threetears.evals.schema.models.ClaimGrade.dropped`), and the tally counts it. A lost ground step is not a failure here: it rides on the
 grade and its tally (``ground_loss``), and truth stands, so a tally recomputed from a stored grade
 (:func:`grade_tally`) reads a lost groundedness as exactly that.
 
@@ -79,6 +82,7 @@ from threetears.evals.schema.models import (
     ClaimGrade,
     ClaimTally,
     EvalTemplate,
+    KnownClaimFailureStep,
     KnownClaimLoss,
     WebCheckRecord,
 )
@@ -106,6 +110,19 @@ class GradedCriterion:
     tally: ClaimTally
     ground_failure: str | None = None
     web_failure: str | None = None
+
+
+@dataclass(frozen=True)
+class CriterionLoss:
+    """Why one criterion lost one cell, as the cell records it.
+
+    :ivar loss: The loss (``EvalResult.claim_failures``).
+    :ivar step: The claim step that raised it (``EvalResult.claim_failure_steps``): ``extraction`` or ``truth``; None
+        where no claim step raised it (the cost cap, a hold, the trace's cap, a provider's failure).
+    """
+
+    loss: KnownClaimLoss
+    step: KnownClaimFailureStep | None = None
 
 
 def criterion_steps(
@@ -537,7 +554,8 @@ async def grade_criterion(
     :param replaced: The grades a re-grade replaced that the trace will keep (``EvalTrace.claim_grades_replaced``),
         which its cap counts beside this one; None keeps none.
     :return: The grade and its tally.
-    :raises ClaimGradingFailed: A step failed (``cut_short``, ``unreadable``, ``repair_budget_spent``, or
+    :raises ClaimGradingFailed: A step failed (``cut_short``, ``unreadable``, ``repair_budget_spent``, each with its
+        step, or
         ``cost_cap`` or ``hold_exceeded`` from a client its hold refuses outside the web step), or the grade would
         take the trace past :data:`~threetears.evals.schema.models.CLAIM_TRACE_BYTES` with no web check in it
         (``evidence_over_cap``); web checks past the cap are the web step's loss alone (:func:`within_the_trace`).
@@ -560,7 +578,8 @@ async def grade_criterion(
     # Each step folds its completions into a ledger it requires; the judge phase bills the calls from the client.
     ledger = RoleUsageLedger(role="judge")
     calls: list[ClaimCall] = []
-    claims = await extractor.extract(evidence.segments, ledger=ledger, calls=calls)
+    extraction = await extractor.extract(evidence.segments, ledger=ledger, calls=calls)
+    claims = extraction.claims
     fingerprint = criterion_fingerprint(criterion, extractor, verifier)
 
     def nominated(verification: Verification) -> list[int]:
@@ -592,6 +611,7 @@ async def grade_criterion(
                 segment_sha256=tuple(text_sha256(segment.text) for segment in evidence.segments),
                 documents_truncated=verification.documents_truncated,
                 claims=graded_claims(claims, verification, calls_before=len(calls), web=outcomes),
+                dropped=extraction.dropped,
                 web=records,
                 ground_loss=verification.ground_loss,
                 web_loss=loss,
@@ -670,11 +690,11 @@ async def grade_or_loss(
     sink: ClaimCallSink | None = None,
     stored_web: Sequence[StoredCheck] | None = None,
     replaced: Mapping[str, Sequence[ClaimGrade]] | None = None,
-) -> GradedCriterion | KnownClaimLoss:
+) -> GradedCriterion | CriterionLoss:
     """Grade one cell under one criterion (:func:`grade_criterion`), or name the loss the cell records instead.
 
-    Every way the criterion fails is its own loss, logged: a step's (:class:`ClaimGradingFailed`), and the provider
-    failing a call (``provider_error``). Raised instead, failing what asked, since neither is an outcome of the cell:
+    Every way the criterion fails is its own loss, logged: a step's (:class:`ClaimGradingFailed`, with the claim step
+    that raised it, where one did), and the provider failing a call (``provider_error``, with none). Raised instead, failing what asked, since neither is an outcome of the cell:
     a completion that breaks the protocol in the extraction or a truth call, and a call the rig could not serve (a
     replay's miss). The host's claim reader failing is neither a loss nor raised: the tally records it
     (:func:`grade_tally`).
@@ -696,7 +716,7 @@ async def grade_or_loss(
         provider's or a search port's failure is not, since its message is the provider's.
     :param stored_web: See :func:`grade_criterion`.
     :param replaced: See :func:`grade_criterion`.
-    :return: The grade and its tally, or the loss.
+    :return: The grade and its tally, or the loss and the claim step that raised it.
     :raises CompletionProtocolDefect: A completion in the extraction or a truth call breaks the protocol.
     :raises ApparatusError: The rig could not serve a call.
     """
@@ -717,10 +737,10 @@ async def grade_or_loss(
         )
     except ClaimGradingFailed as failed:
         # Recorded, never swallowed: the loss is the criterion's on the cell, which keeps every other reading.
-        log.warning("%s lost (%s): %s", what, failed.loss, failed)
+        log.warning("%s lost (%s, %s step): %s", what, failed.loss, failed.step or "no claim", failed)
         if sink is not None:
             sink.failed(str(failed))
-        return failed.loss
+        return CriterionLoss(failed.loss, failed.step)
     except CompletionProtocolDefect, ApparatusError:
         raise
     except (
@@ -728,7 +748,7 @@ async def grade_or_loss(
     ) as e:  # prawduct:ok-broad-except — judge boundary; a provider's failure is this criterion's loss alone
         # NOSILENT: returned as provider_error, which the cell records as the criterion's loss.
         contain(e, log=log, what=f"{what} failed", level="error")
-        return "provider_error"
+        return CriterionLoss("provider_error")
     if sink is not None and (failure := _step_failures(outcome)) is not None:
         sink.failed(failure)
     return outcome
