@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the writer's drift sample compares a timestamp's instant, not its text
+
+**Fixed** (cobalt dev and prod: 287-300 of 300 sampled keys "differ" on every table loaded from export files).
+`DeltaDriftSampler` hashes each `timestamptz` column (`DATETIMETZ_TYPE`) of both sides, the full's row and L3's, as
+its instant, and names a timestamp key column by its one canonical text (`key_text(..., instant=True)`), so a delta
+file's zone-less `2026-11-03T21:45:00` and the rail's `2026-11-03T21:45:00Z` are one value; an instant a second off,
+or any other column, still differs. A full's fingerprint is unchanged (format `f2`).
+
 ### agent-tools: a replica that stood down leaves the control calls to its siblings
 
 **Added** (reports' dev, 2026-12-14: a stood-down replica stayed in the call group, won control calls and refused them
