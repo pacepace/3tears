@@ -13,6 +13,25 @@ packages (bumped in lock-step).
 its instant, and names a timestamp key column by its one canonical text (`key_text(..., instant=True)`), so a delta
 file's zone-less `2026-11-03T21:45:00` and the rail's `2026-11-03T21:45:00Z` are one value; an instant a second off,
 or any other column, still differs. A full's fingerprint is unchanged (format `f2`).
+### core: an operator's reset of a table never makes a withheld state doubted
+
+**Fixed** (reports' dev, 2026-12-14: a set reset emptied the tables through the hub, whose truncate wrote each table's
+reset marker with no write version; with the rows gone no committed row was newer than it, so every state withheld at
+that moment was doubted for ever and the copy refused the tables). `record_table_reset` (an operator's `TRUNCATE`, a
+table the hub created or recreated) now stamps its marker `OPERATOR_RESET_VERSION` (0) where the run-marker table holds
+the `source_version` column (its catalog read now asks), unstamped where the expand step has not run. A count cut counts
+0 for every state exactly as it counts NULL (every bound is at least 0), and a read under no cut never reads the
+column, so no reader, old or new, reads a row differently. A withheld state's doubt (`CountCut.doubts`) no longer takes
+the operator's marker for a dead write's clear, and leaves out every unstamped clear older than the table's newest
+operator's reset: that reset counts for every state, so the rows such a clear hid are hidden anyway. A dead write's
+unstamped clear newer than the reset still doubts, as before. The same keyed read of the state's markers; no new
+statement. The refusal's text no longer says a set reset frees the states: it names a write that rewrites and commits
+them, or an operator's reset of the table.
+
+**Added.** `threetears.interfaces.keyed.keys.OPERATOR_RESET_VERSION`.
+
+**Consumers.** The hub takes it with no change of call (`record_table_reset` is unchanged in shape). A fake of its
+catalog read that answers no `stamps` gets the unstamped marker, as before.
 
 ### agent-tools: a replica that stood down leaves the control calls to its siblings
 
