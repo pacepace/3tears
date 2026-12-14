@@ -24,9 +24,10 @@ from threetears.core.collections.delta_fold import DeltaFolds
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count
 from threetears.core.collections.schema_backed import BIGINT_TYPE, BOOL_TYPE, STRING_TYPE, Column, rail_arrow_types
 from threetears.core.collections.scope_epochs import ScopeEpochs, WriterLease
-from threetears.core.ddl.run_markers import run_marker_insert_sql
+from threetears.core.ddl.run_markers import record_table_reset, run_marker_insert_sql
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.keyed import ThreadedDuckDB
+from threetears.interfaces.keyed.keys import RUN_MARKER_VERSION
 
 from packages.core.tests.unit.collections.scope_epochs_db import EpochsCollection, EpochsDb
 
@@ -44,6 +45,10 @@ COLUMNS = (
 TYPES = rail_arrow_types((*COLUMNS, Column("epoch", BIGINT_TYPE), Column("gone", BOOL_TYPE)))
 ARROW = pa.schema(list(TYPES.items()))
 SCOPE = ("state", "state:")
+_TABLE_DDL = (
+    f"CREATE TABLE {TABLE} (state VARCHAR, geo_id BIGINT, votes BIGINT, source_version BIGINT, "
+    "epoch BIGINT, gone BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (state, geo_id, epoch))"
+)
 LSF = "lsf"
 IL, VA = "state:IL", "state:VA"
 #: the votes a dead write's rows carry
@@ -64,10 +69,7 @@ class CountedL3:
 
     def __init__(self) -> None:
         self.db = duckdb.connect()
-        self.db.execute(
-            f"CREATE TABLE {TABLE} (state VARCHAR, geo_id BIGINT, votes BIGINT, source_version BIGINT, "
-            "epoch BIGINT, gone BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (state, geo_id, epoch))"
-        )
+        self.db.execute(_TABLE_DDL)
         self.db.execute(
             "CREATE TABLE threetears_run_markers (table_name VARCHAR, scope VARCHAR, prefix VARCHAR, epoch BIGINT, "
             "source_version BIGINT)"
@@ -91,6 +93,19 @@ class CountedL3:
         self.db.execute(f"INSERT INTO {TABLE} SELECT *, false FROM held")
         self.db.unregister("held")
 
+    async def operator_reset(self, *, recreate: bool = False) -> None:
+        """an operator empties the table as the hub does: its reset marker by 3tears' own ``record_table_reset``, then
+        the ``TRUNCATE``; ``recreate``, a table-list upgrade that drops and creates the table, then writes the marker.
+        The run-marker table, never emptied by either, keeps every marker."""
+        self.epoch += 1
+        if recreate:
+            self.db.execute(f"DROP TABLE {TABLE}")
+            self.db.execute(_TABLE_DDL)
+            assert await record_table_reset(_OperatorConnection(self.db), TABLE, self.epoch)
+        else:
+            assert await record_table_reset(_OperatorConnection(self.db), TABLE, self.epoch)
+            self.db.execute(f"TRUNCATE {TABLE}")
+
     def clear(self, state: str, version: int) -> None:
         """a run marker of ``state``'s whole prefix, written by ``version``."""
         self.epoch += 1
@@ -110,6 +125,37 @@ class CountedL3:
 
     def reads(self) -> list[tuple[str, tuple[Any, ...], int]]:
         return [statement for statement in self.statements if TABLE in statement[0]]
+
+
+class _OperatorConnection:
+    """the hub's connection for an operator's reset, over the world's DuckDB: the catalog read of the table reset
+    answered as PostgreSQL's catalog would (the table carries a restore declaration, its schema holds the run-marker
+    table, and whether that table holds the write-version column, read from DuckDB's own catalog); every other
+    statement run as sent."""
+
+    def __init__(self, db: duckdb.DuckDBPyConnection) -> None:
+        self.db = db
+
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        assert "pg_class" in query, f"an operator's reset read other than the catalog: {query}"
+        columns = {
+            str(row[0])
+            for row in self.db.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'threetears_run_markers'"
+            ).fetchall()
+        }
+        return [
+            {
+                "table_schema": "main",
+                "table_name": TABLE,
+                "declared": True,
+                "run_markers": True,
+                "stamps": RUN_MARKER_VERSION in columns,
+            }
+        ]
+
+    async def execute(self, query: str, *params: Any) -> None:
+        self.db.execute(query, list(params))
 
 
 class Generations:

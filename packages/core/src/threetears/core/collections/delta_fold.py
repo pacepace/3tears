@@ -92,8 +92,11 @@ rebuild read it, the state is judged by :meth:`~threetears.interfaces.keyed.keys
 newest unstamped marker (its run markers' and the table's resets') is newer than every row of it a committed write
 stamped, or when its epoch moved past its bound and any such marker applies. A doubted state is never re-read: its part
 is left exactly as it was, it stays unvouched, the table stays unflagged, a copy refuses it, and the writer logs the
-states with the way out (the loader's rescue rewrites them and its commit moves them, or the set is reset), counted as
-``outcome="unstamped_clear"``. A rebuild's doubted states stay unvouched the same way. Every other withheld state is
+states with the way out (the loader's rescue rewrites them and its commit moves them, or an operator resets the
+table), counted as ``outcome="unstamped_clear"``. An operator's reset (stamped
+:data:`~threetears.interfaces.keyed.keys.OPERATOR_RESET_VERSION`: a ``TRUNCATE``, a table the hub created or recreated)
+is never such a clear, and no unstamped clear older than the table's newest one is judged: the reset counts for every
+state, so the rows such a clear hid are hidden by the reset anyway. A rebuild's doubted states stay unvouched the same way. Every other withheld state is
 re-read and counted as before. Cost: a keyed read of the state's own markers, and, only where an unstamped one is found,
 the state's versions as stored from its stamp up, a page at a time, stopping at the first a committed write stamped. Cost (``test_delta_fold_gated_start_rereads.py``): the rows of the
 withheld states alone, never another state's; one recovery pass a withheld state, each a listing of the table's delta
@@ -357,7 +360,13 @@ from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, keyse
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.protocol import ArrowL3Reader
 from threetears.core.sql_fragments import quote_identifier
-from threetears.interfaces.keyed.keys import RUN_MARKER_VERSION, CountCut, counting, versioned_table
+from threetears.interfaces.keyed.keys import (
+    OPERATOR_RESET_VERSION,
+    RUN_MARKER_VERSION,
+    CountCut,
+    counting,
+    versioned_table,
+)
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.core.collections.volume_fulls import (
     PIECES_2_LAYOUT,
@@ -6532,17 +6541,19 @@ async def _state_rows(
 
 #: what a doubted state's refusal tells the operator (module docstring, "A clear no write version names")
 _UNSTAMPED_EXIT: Final = (
-    "an older writer's clear with no write version at these states, newer than every row a committed write left them, "
-    "so no reader can tell it from a dead write's clear: their parts are left as they were, unvouched, and a copy "
-    "refuses the table. Fix: let the loader's rescue rewrite the states (its commit moves them and the table is "
-    "flagged), or reset the set"
+    "an older writer's clear with no write version at these states, newer than every row a committed write left them "
+    "and than the table's newest operator reset, so no reader can tell it from a dead write's clear: their parts are "
+    "left as they were, unvouched, and a copy refuses the table. Fix: a write that rewrites these states and commits "
+    "them (its commit moves them and the table is flagged); or an operator's reset of the table (a TRUNCATE through "
+    "the hub), after which the writer's next start counts these states as holding only what was written after it"
 )
 
 
 async def _newest_unstamped(l3: Any, name: str, schema: str | None, text: str) -> int | None:
     """the epoch of the newest marker no write version names that applies to the state ``text`` of the table its
     markers name ``name``: its run markers and the table's resets, read by the run markers' key ``(table_name,
-    scope)``; the rows read are the state's markers and the table's resets alone, never another state's."""
+    scope)``; the rows read are the state's markers and the table's resets alone, never another state's. None of
+    them older than the table's newest operator's reset (:data:`OPERATOR_RESET_VERSION`), which that same read holds."""
     # the markers are in the table's own schema: named as the table is read (bare, by the session's search path)
     if schema is None:
         rows = await keyset_rows(
@@ -6560,11 +6571,27 @@ async def _newest_unstamped(l3: Any, name: str, schema: str | None, text: str) -
             by={"table_name": name, "scope": AnyOf([text, TABLE_RESET_SCOPE])},
             order=[Sort("scope"), Sort("prefix"), Sort("epoch", cast="bigint")],
         )
-    # function-local: one state's markers, each a scalar compared once
+    # function-local: one state's markers, each a scalar compared once. An operator's reset (stamped
+    # OPERATOR_RESET_VERSION, a TRUNCATE or a table the hub created or recreated) counts for every state, so every read
+    # hides each version older than it: an unstamped clear older than the newest one hid nothing a read still reads, and
+    # is no doubt (CountCut's "a clear no write version names"). Strictly older: one at the same stamp is still doubted
+    operator = max(
+        (
+            int(row["epoch"])
+            for row in rows
+            if row["scope"] == TABLE_RESET_SCOPE
+            and row["prefix"] == ""
+            and row[RUN_MARKER_VERSION] is not None
+            and int(row[RUN_MARKER_VERSION]) == OPERATOR_RESET_VERSION
+        ),
+        default=None,
+    )
     epochs = [
         int(row["epoch"])
         for row in rows
-        if row[RUN_MARKER_VERSION] is None and (row["scope"] == text or row["prefix"] == "")
+        if row[RUN_MARKER_VERSION] is None
+        and (row["scope"] == text or row["prefix"] == "")
+        and (operator is None or int(row["epoch"]) >= operator)
     ]
     return max(epochs) if epochs else None
 

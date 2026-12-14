@@ -20,7 +20,13 @@ from threetears.core.collections.delta_files import LoadDelta
 from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import row_versions, wall_clock_ms
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
-from threetears.core.ddl.run_markers import RUN_MARKERS_EXPAND, run_marker_insert_sql, table_reset_marker_sql
+from threetears.core.ddl.run_markers import (
+    RUN_MARKERS_EXPAND,
+    record_table_reset,
+    run_marker_insert_sql,
+    table_reset_marker_sql,
+)
+from threetears.interfaces.keyed.keys import OPERATOR_RESET_VERSION
 
 from packages.core.tests.arrow_door_support import RecordingHub, collection_of
 from packages.core.tests.unit.ddl.versioned_store_support import held, store_of
@@ -205,3 +211,38 @@ _PLAIN = TableSchema(
     l1_eviction=TEST_L1_TABLE,
     delta_files=True,
 )
+
+
+class _ResetConnection:
+    """the connection an operator's reset runs on: the catalog read answered as given, every statement kept."""
+
+    def __init__(self, answer: dict[str, Any]) -> None:
+        self.answer = answer
+        self.executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        assert "pg_attribute" in query and "source_version" in query, "the catalog read does not ask for the column"
+        return [self.answer]
+
+    async def execute(self, query: str, *params: Any) -> None:
+        self.executed.append((query, params))
+
+
+_TARGET = {"table_schema": "s1", "table_name": "lsf_rows", "declared": True, "run_markers": True}
+
+
+@pytest.mark.parametrize(
+    ("answer", "stamped"),
+    [({**_TARGET, "stamps": True}, True), ({**_TARGET, "stamps": False}, False), (_TARGET, False)],
+    ids=["expanded", "not-expanded", "older-answer"],
+)
+async def test_an_operator_s_reset_marker_is_stamped_where_the_column_is(answer: dict[str, Any], stamped: bool) -> None:
+    """Flips if an operator's reset (a TRUNCATE, a table the hub created or recreated) writes its marker unstamped
+    where the run-marker table holds the write-version column (every withheld state would then be doubted), stamps it
+    with anything but OPERATOR_RESET_VERSION, or names the column on a table the expand step has not reached."""
+    conn = _ResetConnection(answer)
+    assert await record_table_reset(conn, "s1.lsf_rows", 12345)
+    quoted = '"s1".threetears_run_markers'
+    version: tuple[int, ...] = (OPERATOR_RESET_VERSION,) if stamped else ()
+    expected = [(table_reset_marker_sql(table=quoted, stamped=stamped), ("lsf_rows", 12345, *version))]
+    assert conn.executed == expected

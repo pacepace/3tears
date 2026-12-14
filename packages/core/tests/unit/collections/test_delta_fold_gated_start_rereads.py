@@ -556,3 +556,196 @@ async def test_the_reread_reads_the_withheld_states_rows_alone_one_state_at_a_ti
         ][:3]
         assert not dead, f"a part still holds the dead write's rows: {dead}"
     assert seen == [withheld * _ROWS_A_STATE] * 2, f"the rows read grew with the table: {seen}"
+
+
+# -- an operator's reset is never a doubtful clear (the owner's ruling of 2026-12-14) --------------------------------
+#
+# reports' dev, 2026-12-14 (``diagnosis-reset-leaves-states-withheld``): a set reset emptied the tables through the hub,
+# whose truncate wrote each table's reset marker with no write version. With the rows gone no committed row was newer
+# than it, so every state withheld at that moment was doubted for ever, and the copy refused the tables. The reset
+# counts for every state, so a read hides each version older than it: what a state holds after it is what was written
+# after it, and an unstamped clear older than it hid nothing a read still reads.
+
+
+@pytest.mark.parametrize("recreate", [False, True], ids=["truncate", "recreate"])
+async def test_an_operator_reset_leaves_no_withheld_state_doubted(
+    tmp_path: Path, workers: ProcessWorkers, recreate: bool
+) -> None:
+    """Flips if, with IL withheld by a dead write, an operator's truncate of the table (or a table-list upgrade that
+    recreates it) leaves IL doubted: its part left unvouched, the table unflagged and a copy refused for ever. IL is
+    re-read under the cut (nothing is left of it), the table is flagged, and a copy starts serving IL empty."""
+    world = CommittedReadsWorld(tmp_path)
+    await _ungated_night(world, tmp_path, workers)
+    await world.l3.operator_reset(recreate=recreate)
+    world.l3.statements.clear()
+
+    folds = await _gated_start(world, tmp_path, workers)
+    try:
+        assert _entry(tmp_path).commit_gated, "IL doubted after an operator's reset: the table was left unflagged"
+        assert _held(tmp_path, IL) == {}, "IL's part holds rows the operator's reset removed"
+        by_state = _state_reads(world.l3.reads())
+        assert [states for states, _ in by_state] == [("IL",)] * len(by_state), "a state not withheld was read"
+        assert len(by_state) == len(world.l3.reads()), "a read of the table not by state"
+    finally:
+        await folds.close()
+
+    async with _Copy(tmp_path, world) as copy:
+        await copy.follower.catch_up()
+        assert copy.votes("IL") == {}
+
+
+@pytest.mark.parametrize("recreate", [False, True], ids=["truncate", "recreate"])
+async def test_a_rebuild_after_an_operator_reset_counts_the_withheld_states(
+    tmp_path: Path, workers: ProcessWorkers, recreate: bool
+) -> None:
+    """The night itself: the reset emptied the tables and the volume, so the gated writer rebuilds from L3 with IL
+    still withheld by a dead write. Flips if IL is doubted (the rebuild published unflagged, the copy refusing it), or
+    if the rebuild serves a row the reset removed."""
+    world = CommittedReadsWorld(tmp_path)
+    a = await world.begin()
+    await world.touch(a, (IL, VA))
+    world.save(a, rows_of("IL", [1, 2, 3, *BYSTANDERS], 1) + rows_of("VA", [1, 2], 1))
+    await world.commit(a)
+    dead = await world.begin(withheld=True)
+    await world.touch(dead, (IL,))
+    world.save(dead, rows_of("IL", D_KEYS, DEAD))
+    await world.abandon(dead)
+    await world.l3.operator_reset(recreate=recreate)
+
+    folds = await _gated_start(world, tmp_path, workers)
+    try:
+        assert _entry(tmp_path).commit_gated, "IL doubted after an operator's reset: the rebuild published unflagged"
+        assert _held(tmp_path, IL) == {} and _held(tmp_path, VA) == {}
+    finally:
+        await folds.close()
+    async with _Copy(tmp_path, world) as copy:
+        await copy.follower.catch_up()
+        assert copy.votes("IL") == {}
+
+
+async def test_rows_a_write_committed_after_an_operator_reset_count(tmp_path: Path, workers: ProcessWorkers) -> None:
+    """Flips if the rows a write committed after the reset are not what IL holds once a later dead write withholds it
+    again: P's rows count, the dead write's never, the table is flagged."""
+    world = CommittedReadsWorld(tmp_path)
+    a = await world.begin()
+    await world.touch(a, (IL,))
+    world.save(a, rows_of("IL", [1, 2, 3], 1))
+    await world.commit(a)
+    await world.l3.operator_reset()
+    p = await world.begin()
+    await world.touch(p, (IL,))
+    world.save(p, rows_of("IL", [1, 2], 6))
+    await world.commit(p)
+    dead = await world.begin(withheld=True)
+    await world.touch(dead, (IL,))
+    world.save(dead, rows_of("IL", D_KEYS, DEAD))
+    await world.abandon(dead)
+
+    folds = await _gated_start(world, tmp_path, workers)
+    try:
+        assert _held(tmp_path, IL) == {1: 6, 2: 6}, "IL other than as P committed it after the reset"
+        assert _entry(tmp_path).commit_gated
+    finally:
+        await folds.close()
+    async with _Copy(tmp_path, world) as copy:
+        await copy.follower.catch_up()
+        assert copy.votes("IL") == {1: 6, 2: 6}
+
+
+@pytest.mark.parametrize("unstamped_clear", ["run", "reset"])
+async def test_an_unstamped_clear_older_than_an_operator_reset_is_no_doubt(
+    tmp_path: Path, workers: ProcessWorkers, unstamped_clear: str
+) -> None:
+    """Flips if a dead write's clear with no write version (a run marker of IL, or a table reset), written before an
+    operator's reset of the table, still doubts IL: the reset hides every row older than it, so the clear hid nothing
+    a read still reads. IL is re-read (nothing is left of it), the table is flagged and a copy starts."""
+    world = CommittedReadsWorld(tmp_path)
+    await _ungated_night(world, tmp_path, workers, unstamped_clear=unstamped_clear)
+    await world.l3.operator_reset()
+
+    folds = await _gated_start(world, tmp_path, workers)
+    try:
+        assert _entry(tmp_path).commit_gated, "a clear older than the operator's reset still doubts IL"
+        assert _held(tmp_path, IL) == {}
+    finally:
+        await folds.close()
+    async with _Copy(tmp_path, world) as copy:
+        await copy.follower.catch_up()
+        assert copy.votes("IL") == {}
+
+
+@pytest.mark.parametrize("unstamped_clear", ["run", "reset"])
+async def test_an_unstamped_clear_newer_than_an_operator_reset_still_doubts(
+    tmp_path: Path, workers: ProcessWorkers, unstamped_clear: str
+) -> None:
+    """Flips if a dead write's clear with no write version written AFTER an operator's reset stops doubting IL: P
+    committed IL after the reset, then D, withheld, cleared IL with no write version and died. Nothing tells D's clear
+    from a committed one, so IL stays unvouched, the table unflagged, and a copy refuses it, exactly as with no
+    reset."""
+    world = CommittedReadsWorld(tmp_path)
+    a = await world.begin()
+    await world.touch(a, (IL, VA))
+    world.save(a, rows_of("IL", [1, 2, 3], 1) + rows_of("VA", [1, 2], 1))
+    await world.commit(a)
+    await world.l3.operator_reset()
+    p = await world.begin()
+    await world.touch(p, (IL,))
+    world.save(p, rows_of("IL", [1, 2], 6))
+    await world.commit(p)
+    dead = await world.begin(withheld=True)
+    await world.touch(dead, (IL,))
+    world.l3.epoch += 1
+    if unstamped_clear == "run":
+        world.l3.db.execute(run_marker_insert_sql(["text"], 0), [TABLE, world.l3.epoch, "IL"])
+    else:
+        world.l3.db.execute(table_reset_marker_sql(), [TABLE, world.l3.epoch])
+    world.save(dead, rows_of("IL", D_KEYS, DEAD))
+    await world.abandon(dead)
+
+    folds = await _gated_start(world, tmp_path, workers)
+    try:
+        assert DEAD not in _held(tmp_path, IL).values()
+        assert not _entry(tmp_path).commit_gated, "flagged with IL read under a dead write's clear newer than the reset"
+    finally:
+        await folds.close()
+    with pytest.raises(UngatedFullRefusedError):
+        async with _Copy(tmp_path, world):
+            pass
+
+
+@pytest.mark.parametrize("states", [50, 150])
+async def test_an_operator_reset_adds_no_read_and_every_read_stays_by_state(
+    tmp_path: Path, workers: ProcessWorkers, states: int
+) -> None:
+    """Flips if judging an operator's reset reads anything beyond what a night with no clear at all reads: each withheld
+    state's own markers once, its rows by state, the same statements at every table size (37 withheld, as on dev's
+    night). Each withheld state has an unstamped clear older than the reset, which is no doubt. Sizes kept small: the
+    statements counted do not depend on them (the night-size read above holds the rows at 1,000 and 3,000 states)."""
+    withheld = 37
+    counts: list[int] = []
+    for reset in (False, True):
+        root = tmp_path / f"{states}-{reset}"
+        root.mkdir()
+        world = CommittedReadsWorld(root)
+        await _night_of(world, root, workers, states, withheld)
+        names = [f"S{index:05d}" for index in range(withheld)]
+        if reset:
+            for name in names:
+                world.l3.epoch += 1
+                world.l3.db.execute(run_marker_insert_sql(["text"], 0), [TABLE, world.l3.epoch, name])
+            await world.l3.operator_reset()
+        world.l3.statements.clear()
+        folds = await _gated_start(world, root, workers)
+        await folds.close()
+        reads = world.l3.reads()
+        by_state = _state_reads(reads)
+        assert all(len(read) == 1 for read, _ in by_state), "a statement read more than one state's part"
+        assert len({read for read, _ in by_state}) == withheld, "a state not withheld was read"
+        assert len(by_state) == len(reads), "a read of the table not by state"
+        markers = [params for sql, params, _ in world.l3.statements if 'FROM "threetears_run_markers" AS t' in sql]
+        assert sorted(params[1][0] for params in markers) == names, "markers read beyond the withheld states"
+        assert _entry(root).commit_gated
+        if reset:
+            assert sum(rows for _, rows in by_state) == 0, "a row the reset removed was read"
+        counts.append(len(world.l3.statements))
+    assert counts[0] == counts[1], f"the reset changed the statements a start issues: {counts}"
