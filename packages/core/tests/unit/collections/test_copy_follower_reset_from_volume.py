@@ -2834,6 +2834,102 @@ async def test_a_table_waiting_for_a_loads_file_keeps_applying_its_other_states(
     assert world.l3.statements[_RESET] == 0
 
 
+async def _pending(table: str, file: str, epoch: str) -> str:
+    """the writer's answer for a missing delta file while it recreates it: the copy keeps looking for it."""
+    return "pending"
+
+
+def _of_state(rows: Sequence[tuple[Any, ...]], state: str) -> list[tuple[Any, ...]]:
+    return [row for row in rows if row[0] == state]
+
+
+def _untrue_under_the_label(world: _World, before: dict[str, list[tuple[Any, ...]]], stamp: Any = None) -> list[str]:
+    """each (table, scope) whose copy rows the label misstates: a scope the label holds back must read as the copy held
+    it when the wait began (``before``) in every table, and a scope it names current must read as L3 holds it now in
+    every table that does not wait. A waiting table's scopes its wait cannot name (a reset's) are labelled by the
+    table's own mark, not the scope's (``CopyFollower._waiting_scopes``' why, 2026-12-01), so are not judged here.
+    ``stamp``: the label a published copy version carries (``on_change``); None for the follower's label now."""
+    status = world.follower.status()
+    stamp = status.stamp if stamp is None else stamp
+    held = stamp.held if isinstance(stamp, PartialStamp) else frozenset()
+    waiting = {*status.waiting_for_file, *status.waiting_for_full}
+    wrong: list[str] = []
+    for name in (_RESET, _OTHER, _PLAIN):
+        copy = world.copy(name)
+        now = world.l3.held(name)
+        for state in ("VA", "IL", "TX"):
+            scope = f"state:{state}"
+            if scope not in held and name in waiting:
+                continue
+            expect = _of_state(before[name], state) if scope in held else _of_state(now, state)
+            if _of_state(copy, state) != expect:
+                kind = "held" if scope in held else "current"
+                wrong.append(f"{name} {scope} ({kind}): copy {_of_state(copy, state)} != {expect}")
+    return wrong
+
+
+@pytest.mark.parametrize("wait", ["delta_file", "full"])
+async def test_a_label_never_names_an_epoch_while_rows_of_a_later_moment_are_read_under_it(
+    _volume: Path, wait: str
+) -> None:
+    """Flips if, while one table of a scope waits (for a delta file, or for its full after a reset), another table's
+    rows of that scope are applied under a label that keeps the scope at the epoch the copy held it at: one label then
+    covers rows of two moments, a combination that never existed in L3 (a reports pod, 2026-12-06: one label held 18
+    minutes over 63 copy versions that applied 14.8M other tables' rows of its scopes). Late is allowed; a label that
+    misstates its rows is not. After every pass, each scope the label holds back reads in every table as it did when
+    the wait began, and each scope it names current reads as L3; once the wait ends, the copy equals L3 under a label
+    holding nothing back."""
+    world = _World(_volume, recreate=_pending if wait == "delta_file" else None)
+    await world.started()
+    tables = (_RESET, _OTHER, _PLAIN)
+    before = {name: world.copy(name) for name in tables}
+    # every copy version published from here, judged against the label it was published under: a swap-in that lands
+    # alone, between passes, is judged as a pass's apply is
+    published: list[str] = []
+    world.follower.on_change(lambda stamp: published.extend(_untrue_under_the_label(world, before, stamp)))
+
+    saved = b""
+    lost = ""
+    if wait == "delta_file":
+        world.write(_RESET, [("VA", 0, 900)])
+        record = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
+        assert record is not None
+        lost = record
+        saved = (_volume / lost).read_bytes()
+        (_volume / lost).unlink()
+        await world.follower.catch_up()
+        assert lost in world.follower.status().waiting_for_file[_RESET]
+    else:
+        await _waiting_for_full(world)
+    assert not _untrue_under_the_label(world, before), _untrue_under_the_label(world, before)
+
+    for round_ in ((("VA", 1, 111), ("IL", 1, 211)), (("VA", 3, 133), ("IL", 3, 233))):
+        world.write(_OTHER, list(round_))
+        world.write(_PLAIN, [(state, geo, votes + 1) for state, geo, votes in round_])
+        world.write(_RESET, [("VA", 2, 902)])
+        await world.follower.catch_up()
+        stamp = world.follower.status().stamp
+        assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held, f"labelled {stamp!r} while results waits"
+        wrong = _untrue_under_the_label(world, before)
+        assert not wrong, "the label misstates the copy's rows:\n" + "\n".join(wrong)
+
+    if wait == "delta_file":
+        (_volume / lost).write_bytes(saved)
+        async with asyncio.timeout(10):
+            while _RESET in world.follower.status().waiting_for_file:
+                await asyncio.sleep(0.01)
+    else:
+        _publish_reset_full(world, term=2)
+        await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, f"still held after the wait: {stamp!r}"
+    assert world.same()
+    assert not published, "a published copy version misstated its rows:\n" + "\n".join(published)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 class _StatesAsks:
     """the writer's side as a copy asks it: a load's intent answered ``pending`` (its loader alive), and each ask for
     some states of a table's full recorded and answered ``recovering``."""
