@@ -10831,16 +10831,13 @@ class CopyFollower:
         :return: the scopes
         :rtype: frozenset[str]
         """
-        scopes: set[str] = set()
-        whole_waits: set[str] = set()
-        for name in self._waiting_tables():
-            light = self._light_holds(name)
-            if light is None:
-                whole_waits.add(name)
-            else:
-                scopes.update(light)
-        if whole_waits:
-            scopes.update(self._waiting_scopes(known, names=frozenset(whole_waits)))
+        # each waiting table with its light holds, or None when its wait holds every scope it names: no table is read
+        # by this, it only names which scopes are held
+        holds = tuple((name, self._light_holds(name)) for name in self._waiting_tables())
+        scopes = {scope for _, light in holds if light is not None for scope in light}
+        naming = frozenset(name for name, light in holds if light is None)
+        if naming:
+            scopes.update(self._waiting_scopes(known, names=naming))
         return frozenset(scopes)
 
     def _reset_states(self, name: str) -> frozenset[str]:
