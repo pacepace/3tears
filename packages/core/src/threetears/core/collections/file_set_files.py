@@ -233,6 +233,7 @@ __all__ = [
     "FileSetRedefinedError",
     "WRITTEN_BYTES_KEY",
     "WRITTEN_GZIP_BYTES_KEY",
+    "FileSetGroups",
     "FileSetPositions",
     "LentRows",
     "ListedDefinitions",
@@ -2057,14 +2058,31 @@ def _table_streams(path: Path, table: str) -> tuple[list[tuple[int | None, Any]]
 
     :raises DeltaFileUnreadableError: when the bytes are not this format, or a stream names no table
     """
-    found, streamed = _tables_streams(path, frozenset({table}))
-    return found.get(table, []), streamed
+    read = _tables_streams(path, frozenset({table}))
+    return read.found.get(table, []), read.streamed_bytes
 
 
-def _tables_streams(path: Path, tables: frozenset[str]) -> tuple[dict[str, list[tuple[int | None, Any]]], int]:
-    """the named tables' streams in a file, by table, each its cleared width (:func:`_stream_width`) and rows, and the
-    bytes they take; every other table's stream passed by its messages' headers, its body never decoded. Blocking: the
-    file memory-mapped (uncompressed IPC: a passed stream's pages are not read past its headers).
+@dataclass(frozen=True, slots=True)
+class _Streams:
+    """what :func:`_tables_streams` found in a file and what that took.
+
+    :ivar found: the named tables' streams, by table, each its cleared width and rows
+    :ivar streamed_bytes: bytes of the named tables' streams decoded
+    :ivar rows_decoded: rows of those streams (rows and cleared prefixes alike)
+    :ivar streams_passed: other tables' streams passed by their messages' headers, never decoded
+    """
+
+    found: dict[str, list[tuple[int | None, Any]]]
+    streamed_bytes: int
+    rows_decoded: int
+    streams_passed: int
+
+
+def _tables_streams(path: Path, tables: frozenset[str]) -> _Streams:
+    """the named tables' streams in a file, by table, each its cleared width (:func:`_stream_width`) and rows, and
+    what the read took (:class:`_Streams`); every other table's stream passed by its messages' headers, its body
+    never decoded. Blocking: the file memory-mapped (uncompressed IPC: a passed stream's pages are not read past its
+    headers).
 
     :raises DeltaFileUnreadableError: when the bytes are not this format, or a stream names no table
     """
@@ -2073,6 +2091,8 @@ def _tables_streams(path: Path, tables: frozenset[str]) -> tuple[dict[str, list[
     reader = pa.BufferReader(whole)
     found: dict[str, list[tuple[int | None, Any]]] = {}
     streamed = 0
+    decoded = 0
+    passed = 0
     while reader.tell() < whole.size:
         begins = reader.tell()
         with _unreadable(path):
@@ -2083,10 +2103,12 @@ def _tables_streams(path: Path, tables: frozenset[str]) -> tuple[dict[str, list[
                 rows = pa_ipc.open_stream(reader).read_all()
                 found.setdefault(named, []).append((_stream_width(path, named, rows), rows))
                 streamed += reader.tell() - begins
+                decoded += rows.num_rows
             else:
                 for _message in messages:
                     pass  # another table's stream: its messages passed, to its end
-    return found, streamed
+                passed += 1
+    return _Streams(found, streamed, decoded, passed)
 
 
 def _group_of(
@@ -2505,6 +2527,36 @@ class LiveGroup:
     streamed_bytes: int
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class FileSetGroups(Mapping[str, tuple[Any, Any]]):
+    """one single's whole-group changes (:func:`read_file_set_groups`): table -> (the groups it replaced, their rows
+    after it), a mapping as a dict of them reads (equal to one with the same items), and what the read took.
+
+    Why it says what it took: rows decoded against rows changed is the read's cost, and a caller or a proof run checks
+    it from the answer (a five-row change decodes those rows and its clears, whatever the cut's size) rather than
+    reaching into the read.
+
+    :ivar changes: table -> (the groups replaced, their rows after it), each table asked that the single changes
+    :ivar rows_decoded: rows decoded of the asked tables' streams (their rows and their cleared prefixes)
+    :ivar streamed_bytes: bytes of the asked tables' streams decoded
+    :ivar streams_passed: the single's other tables' streams, passed by their messages' headers, never decoded
+    """
+
+    changes: dict[str, tuple[Any, Any]]
+    rows_decoded: int
+    streamed_bytes: int
+    streams_passed: int
+
+    def __getitem__(self, table: str) -> tuple[Any, Any]:
+        return self.changes[table]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.changes)
+
+    def __len__(self) -> int:
+        return len(self.changes)
+
+
 class FileSetImportDigestError(ValueError):
     """an imported file's bytes, once whole, are not the ones its sha256 names: the staged bytes are discarded and
     nothing lands under the name."""
@@ -2853,9 +2905,7 @@ def read_file_set_first(root: Path, set_name: str, cut: str, name: str) -> dict[
     return _read_file(directory / name)
 
 
-def read_file_set_groups(
-    root: Path, set_name: str, cut: str, name: str, plans: Sequence[TablePlan]
-) -> dict[str, tuple[Any, Any]]:
+def read_file_set_groups(root: Path, set_name: str, cut: str, name: str, plans: Sequence[TablePlan]) -> FileSetGroups:
     """one single's change to each table of ``plans`` it holds, read by its set, cut and name (as a listing names it,
     ``d/<a>-<b>.arrow`` or ``md/...``), for a table each write changes by whole groups (key the group's column first;
     each write clears its groups' one value of that column, then writes their rows, as a by-race or by-scope derived
@@ -2881,8 +2931,9 @@ def read_file_set_groups(
     :ptype plans: Sequence[TablePlan]
     :return: table -> (the groups replaced, the key's first column in its declared type; their rows after it, the
         declared schema, metadata naming the table, in the order a file holds them, no row for a group written empty),
-        for each table asked that the single changes; a table it does not change is absent
-    :rtype: dict[str, tuple[pyarrow.Array, pyarrow.Table]]
+        for each table asked that the single changes (a table it does not change is absent), and what the read
+        decoded and passed
+    :rtype: FileSetGroups
     :raises ValueError: when the name is not a single's, or the set's name or the cut is not well formed
     :raises FileNotFoundError: when the single is not there
     :raises LiveGroupUnfitError: when it changed a table asked other than by whole groups (no clear, a clear of
@@ -2896,8 +2947,11 @@ def read_file_set_groups(
     if found is None or int(found[1]) >= int(found[2]):
         raise ValueError(f"{name!r} is no single's name: a single is d/<a>-<b>{_SUFFIX} or md/..., a before b")
     rules = _rules(plans)
-    streams, _streamed = _tables_streams(directory / name, frozenset(rules))
-    return {table: _groups_of(name, held, rules[table], (set_name, cut)) for table, held in sorted(streams.items())}
+    read = _tables_streams(directory / name, frozenset(rules))
+    changes = {
+        table: _groups_of(name, held, rules[table], (set_name, cut)) for table, held in sorted(read.found.items())
+    }
+    return FileSetGroups(changes, read.rows_decoded, read.streamed_bytes, read.streams_passed)
 
 
 def _groups_of(

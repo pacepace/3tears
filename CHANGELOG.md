@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: one single's whole-group read says what it decoded (`FileSetGroups`)
+
+**Changed** (the root rule suite red on this line: `test_slf001_pragma_policy` and `test_private_binding` flagged
+`test_file_set_live_group.py`, whose rows-read test reached the private `_tables_streams` to count what the read
+decoded). `file_set_files.read_file_set_groups` now answers a `FileSetGroups`: a mapping of table -> (groups replaced,
+their rows), read as the dict it answered before (`.items()`, `[table]`, equal to a dict of the same items), that also
+says what the read took: `rows_decoded` (the asked tables' rows and cleared prefixes), `streamed_bytes`, and
+`streams_passed` (the single's other tables' streams, passed by their headers, never decoded). The rows-read test
+asserts on those: a five-row change decodes 6 rows (its rows and its one cleared group) in a cut of 20 rows and in one
+of 20,000 alike, and passes the other table's one stream. A proof run can check the same counts. **Consumers:**
+reports' `since_groups` reads it as the dict it was; nothing to change.
+
 ### core: a failed pool job lets go of what it wrote and mapped as it fails
 
 **Fixed** (reports' dev pods, 2026-12-14). A shared Arrow worker kept a failed job's error with its traceback
