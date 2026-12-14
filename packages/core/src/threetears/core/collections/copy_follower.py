@@ -6295,7 +6295,9 @@ class CopyFollower:
         backend = self._backend
         if _reads_staged_parts(backend) and _prepares_landing(backend):
             states = None
-            if by_state:
+            # by state only for a key leading with its state column: every key and cleared prefix of it names its
+            # state, so each is read where its state is (_folded_rows_of_keys); any other lands as one whole group
+            if by_state and followed.scope is not None and tuple(followed.key[:1]) == (followed.scope[0],):
                 assert entry is not None and held is not None  # noqa: S101 -- by_state's
                 states = sorted(
                     {part.scope for part in entry.parts if part.scope is not None} | {s for s in held if s is not None}

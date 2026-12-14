@@ -848,7 +848,7 @@ async def test_a_running_copy_hearing_a_reset_of_an_opted_in_table_reads_no_l3_a
     2026-12-14: VA, which the reset table's change heard names, stays as the label names it in every table); or if,
     once the writer publishes the reset table's full, it does not reload that table alone from it and apply the later
     deltas from their files, ending equal to L3. On the worker backend the reload stages in its reload worker and
-    publishes through its apply lane (``SharedCopyStages.prepare_staged``).
+    publishes through its apply lane a state at a time (``SharedCopyStages.prepare_landing``).
 
     A copy holding the row epoch (2026-12-05): a full whose parts carry the fold's row epoch (the fold's columns)
     loads every row's epoch null, at the start and at the reload, because the fold's epoch is not known exact (it kept

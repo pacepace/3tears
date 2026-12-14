@@ -17,15 +17,29 @@ takes only the change (100,000 held keys behind a wait, a five-key change of ano
 L3 read). Held-back keys of a file-fed table count against its existing cap of keys held while waiting; past it the
 table asks for a full of just those states through the existing loud path, nothing dropped. After a reset, the states
 the table held rows of keep the label's epoch in every table until its reload lands (the owner's ruling of
-2026-12-14, over "a reset holds no scope" of 2026-12-01 for this case alone). Not yet: a reload still swaps in its full
-alone, under the label held from before it, so the red proof's `full` case (a reset's reload) still fails; the decided
-fix (stage the full, apply it in the next pass with the kept and held-back keys in one version) needs a keyed read of a
-staged full and a reload apply that takes other changes, which neither backend has. Proven by
+2026-12-14, over "a reset holds no scope" of 2026-12-01 for this case alone). A whole table's reload (a reset, a
+schema change) no longer shows its full alone under the label from before it: the full is staged and lands state by
+state, each state in the pass that finds it quiet, in that pass's one version with the changes the table heard after
+the full folded onto it, every other table's held keys of the state and the state's label moved; a state mid-change
+lands on a later pass, held in every table meanwhile. Both backends: on the copy's worker backend the reload worker
+stages the full a part a state, held, and a pass publishes the quiet states' parts with its own change in one version
+(`SharedCopyStages.prepare_landing`, `SharedCopyBackend.publish_reload`'s `states`); the merge's worker reads each
+key's held row off the staged parts of a state not yet landed, else off the copy. A clear the reloaded table heard
+after its full now reaches the staged full's keys too (it reached only the copy's, so a key only the full held came
+back after L3 removed it). Landing one state costs its own part and keys: with 1,000,000 rows of another state staged,
+the pass landing three small states writes 19 rows and reads no part off the volume, on both backends. Not yet: a
+reload of some states (a covered or lost delta file, a table past its held cap) and a lost log's recovered full still
+apply alone, under the label as it stands. Proven by
 `test_a_label_never_names_an_epoch_while_rows_of_a_later_moment_are_read_under_it[delta_file]`,
 `test_keys_held_back_for_a_waiting_tables_scope_past_the_cap_wait_for_a_full_of_just_their_states`,
 `test_a_reset_tables_states_keep_their_label_from_before_the_reset_until_its_reload`,
-`test_a_pass_during_a_hold_costs_the_change_not_the_backlog_held_behind_the_wait` and
-`test_arrival_parts_written_on_the_worker_backend_during_a_hold_obey_it`.
+`test_a_pass_during_a_hold_costs_the_change_not_the_backlog_held_behind_the_wait`,
+`test_arrival_parts_written_on_the_worker_backend_during_a_hold_obey_it`, the red proof's `[full]` case, and on both
+backends `test_a_staged_full_is_shown_only_in_the_version_that_lands_it_with_its_later_changes_and_every_tables_keys`,
+`test_a_state_mid_change_stays_staged_under_its_old_label_while_quiet_states_land_then_lands_next_pass`,
+`test_a_table_changing_every_pass_lands_each_state_at_its_first_quiet_pass`,
+`test_a_clear_heard_after_the_full_folds_onto_the_staged_full_and_lands_with_its_state`, the two landing-cost tests
+and `test_copy_stages.py`'s publish of a prepared reload with the rest of its call.
 
 ### core: a failed pool job lets go of what it wrote and mapped as it fails
 
