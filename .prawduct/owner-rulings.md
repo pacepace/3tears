@@ -561,3 +561,8 @@ guarded against. (2) #1478 goes ahead of the #1502 keyset fix. (3) The #1502 fix
 three inherited v0.96.7 reds (as 2026-12-13 allowed for the timing guard), then committed, opened as a PR into
 `develop` (0.97.0), and merged into #1447's branch. (4) The git-hygiene tidy runs. Not granted: merging a PR into
 `develop` or `main`, a release, a yank.
+
+**2026-12-09 (night, #1163).** Asked whether to move #1163's branch (`evals/trust-numbers`, the whole evals line's PR)
+from e71cb845e to the evals line's head 66621e30a (#1399 landed), as granted for #1397, the owner said "yes, and tell
+discodon". Fast-forwarded and pushed. Not granted: merging #1163, a release.
+(Recovered 2026-12-14 from an uncommitted edit in the evals-1399 worktree; it had landed nowhere.)
