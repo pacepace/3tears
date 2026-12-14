@@ -20,8 +20,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Final
 
-import pyarrow as pa
-import pyarrow.compute as pc
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.compute as pc  # type: ignore[import-untyped]
 import pytest
 from threetears.core.collections import moved_keys as moved_keys_module
 from threetears.core.collections.delta_files import read_delta_key_rows
@@ -29,14 +29,12 @@ from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.moved_keys import (
     CUT_COLUMN,
     DELETED_COLUMN,
-    FOLD_ROWS,
     CutRule,
     MovedKeys,
     MovedSource,
     RangeWalks,
     TableRead,
     moved_keys,
-    moved_keys_job,
     plan_reads,
     read_moved_keys,
 )
@@ -87,7 +85,6 @@ async def pool(tmp_path: Path) -> AsyncIterator[SharedArrowPool]:
         workers=1,
         private_bytes=1 << 30,
         name="one-walk-test",
-        trace_allocations=True,
         preload=("threetears.core.collections.moved_keys",),
     )
     yield made
@@ -279,7 +276,7 @@ async def test_a_walk_folding_as_it_goes_answers_what_one_group_by_of_every_row_
     """Flips if folding the keys as the walk goes changes any key, its last delete flag, its cut, its order or its
     schema from one group-by of every row of the range; or if the walk holds more than about twice its distinct keys
     and one fold's rows (it held every row of the range before)."""
-    monkeypatch.setattr(moved_keys_module, "FOLD_ROWS", fold_rows)
+    monkeypatch.setattr(moved_keys_module, "_FOLD_ROWS", fold_rows)
     root = tmp_path / "delta"
     log = MovedLog()
     start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
@@ -308,33 +305,29 @@ async def test_a_walk_folding_as_it_goes_answers_what_one_group_by_of_every_row_
 #: 100,000 keys (2.4 million key rows read, 100,000 distinct)
 _NIGHT_VERSIONS: Final = 24
 _NIGHT_ROWS: Final = 100_000
+#: the fold the night-size walk is held to: the module's own is a million rows, about half this range
+_NIGHT_FOLD: Final = 200_000
 
 
 async def test_the_walks_memory_is_its_distinct_keys_and_one_fold_never_its_range(
-    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+    lists: ProcessWorkers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Flips if the walk's job holds more key rows at once than about twice its distinct keys and one fold
+    """Flips if the walk holds more key rows at once than about twice its distinct keys and one fold
     (:attr:`TableWalk.key_rows_held`), whatever the range's length, at night size: a history reload's range of 2.4
-    million key rows over 100,000 keys. Before, the walk held every file's read to its end: the range's 2.4 million
-    rows, and every file of it mapped whole.
+    million key rows over 100,000 keys, folded every :data:`_NIGHT_FOLD` rows. Before, the walk held every file's read
+    to its end: the range's 2.4 million rows, and every file of it mapped whole.
 
     WHY rows held and not bytes: a file's read is zero-copy from its mapping, which neither Arrow's allocation count
-    nor macOS's footprint sees (the walk that held every file and this one both counted about 6 MB allocated here on
-    macOS, 2026-12-13); Linux's resident high water sees it, and that is what grew on dev. The walk copies each file's
-    keys out as it takes it and lets the file go, so it maps one file at a time beside the rows counted here."""
+    nor macOS's footprint sees (the walk that held every file and this one both counted about 6 MB allocated in a
+    worker on macOS, 2026-12-13); Linux's resident high water sees it, and that is what grew on dev. The walk copies
+    each file's keys out as it takes it and lets the file go, so it maps one file at a time beside the rows counted
+    here. Walked here, on a thread, so the fold's size is the test's."""
+    monkeypatch.setattr(moved_keys_module, "_FOLD_ROWS", _NIGHT_FOLD)
     root = tmp_path / "delta"
     log, start, changed = await asyncio.to_thread(_history, root, _NIGHT_VERSIONS, _NIGHT_ROWS)
     (read,) = await _reads(lists, log, root, _RESULTS, start)
-    biggest = _NIGHT_ROWS + 7
-    held_bound = 2 * _NIGHT_ROWS + FOLD_ROWS + biggest
-    done = await pool.run(moved_keys_job, str(root), (read,), read=False, result_pieces=16 << 20)
-    try:
-        walk = done.value[0]
-        print(
-            f"walk of {changed} key rows over {_NIGHT_ROWS} keys: held at most {walk.key_rows_held} (bound {held_bound})"
-        )  # noqa: T201
-        assert walk.key_rows_read == changed
-        assert walk.key_rows_held <= held_bound < changed, f"held {walk.key_rows_held} key rows at once"
-    finally:
-        if done.segment is not None:
-            done.segment.close()
+    held_bound = 2 * _NIGHT_ROWS + _NIGHT_FOLD + _NIGHT_ROWS + 7
+    ((_rows, walk, _clears),) = await asyncio.to_thread(read_moved_keys, str(root), [read])
+    print(f"walk of {changed} key rows over {_NIGHT_ROWS} keys: held at most {walk.key_rows_held} (bound {held_bound})")  # noqa: T201
+    assert walk.key_rows_read == changed
+    assert walk.key_rows_held <= held_bound < changed // 4, f"held {walk.key_rows_held} key rows at once"

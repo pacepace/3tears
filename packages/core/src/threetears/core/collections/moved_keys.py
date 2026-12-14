@@ -80,7 +80,7 @@ million and took 1,914 to 1,970 s, so every pass covered more than the last and 
 zero-copy from its mapping, every column of the file (``read_delta_key_rows``), so a read kept keeps the whole file
 mapped. Each file taken is copied out at once as its own distinct keys, the key columns alone (:func:`_last_of_keys`),
 and its read kept as its flags alone for 3tears' rule (``delta_range_keys`` reads no row): one file is mapped at a
-time. Those keys are folded into the distinct keys taken so far once the rows waiting reach :data:`FOLD_ROWS` or the
+time. Those keys are folded into the distinct keys taken so far once the rows waiting reach :data:`_FOLD_ROWS` or the
 keys held, whichever is more, so a walk holds at most about twice its distinct keys and one fold's worth of rows
 (:attr:`TableWalk.key_rows_held`), whatever the range's length. WHY (same diagnosis, item 4): the walk kept every
 file's read, so every file of its range stayed mapped until its end, and the job grew 1.0 to 3.5 GiB a run (Linux's
@@ -134,7 +134,6 @@ __all__ = [
     "DELETED_COLUMN",
     "EVERY_CUT",
     "EVERY_SCOPE_CUT",
-    "FOLD_ROWS",
     "STOPPED_FILE_UNREAD",
     "STOPPED_OWED",
     "STOPPED_UNCONFIRMED",
@@ -149,7 +148,6 @@ __all__ = [
     "MovedTable",
     "RangeWalks",
     "UnknownReason",
-    "WalkedRead",
     "WaitReason",
     "clears_of_cut",
     "moved_keys",
@@ -361,7 +359,7 @@ _RESULT_PIECE_BYTES: Final = 16 << 20
 #: distinct keys and this many rows. *Assumed* a million rows: a key row is a few columns (about 40 to 80 bytes), so
 #: tens of MB waiting at most, against the 0.7 to 3.5 GiB a walk holding its whole range reached on dev (2026-12-14);
 #: one LSF version's file is a few hundred thousand rows, so a fold every few files of a history reload
-FOLD_ROWS: Final = 1 << 20
+_FOLD_ROWS: Final = 1 << 20
 
 
 class KeysVerdict(StrEnum):
@@ -515,7 +513,7 @@ class TableWalk:
     :ivar detail: the list's read as text for the log, where it decided the range unknown with one (3tears
         ``DeltaListRange.detail`` / ``DeltaListAt.detail``: the log's walk, from where to where); None otherwise
     :ivar key_rows_held: the most key rows the walk held at once (its distinct keys so far and the rows waiting to be
-        folded into them, :data:`FOLD_ROWS`): what bounds its memory, never the range's rows; 0 for no file walked
+        folded into them, :data:`_FOLD_ROWS`): what bounds its memory, never the range's rows; 0 for no file walked
     """
 
     reached: str
@@ -1327,7 +1325,7 @@ def _walk_range(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
     list cut short by a passing reason (:attr:`TableRead.waits`) that no record stopped stops at its end, the same way.
 
     The keys taken are folded as the walk goes (:func:`_last_of_keys`, module doc "Memory"): the rows waiting are
-    folded into the distinct keys held once they reach :data:`FOLD_ROWS` or the keys held, whichever is more. What
+    folded into the distinct keys held once they reach :data:`_FOLD_ROWS` or the keys held, whichever is more. What
     this answers depends on the table, its key and scope column and the range alone, never on the set reading it, so
     one walk serves every set reading the same range (:class:`RangeWalks`); the cuts are :func:`_filed_walk`'s.
 
@@ -1394,7 +1392,7 @@ def _walk_range(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
                 cleared.append(found.prefixes)
             kept = 0 if held is None else held.num_rows
             held_most = max(held_most, kept + waiting_rows)
-            if waiting_rows >= max(FOLD_ROWS, kept):
+            if waiting_rows >= max(_FOLD_ROWS, kept):
                 held = _folded(held, waiting, source)
                 waiting, waiting_rows = [], 0
         reached = record.token
@@ -1560,7 +1558,7 @@ _WALKED: Final = "w"
 
 
 @dataclass(frozen=True, slots=True)
-class WalkedRead:
+class _WalkedRead:
     """one read of a set's in :func:`walked_keys_job` (pickled: names and the walk, no row): its range walked in the
     job, or already walked in the pass and its keys lent.
 
@@ -1584,7 +1582,7 @@ def walked_keys_job(
     root: str,
     walking: tuple[TableRead, ...],
     lent: tuple[SegmentTables, ...],
-    reads: tuple[WalkedRead, ...],
+    reads: tuple[_WalkedRead, ...],
 ) -> tuple[tuple[TableWalk, ...], tuple[TableWalk, ...]]:
     """one set's moved keys in one job, its ranges walked once a pass (:class:`RangeWalks`): each range in
     ``walking`` (none of the pass's sets walked it yet) walked (:func:`_walk_range`) and its distinct keys written to
@@ -1605,7 +1603,7 @@ def walked_keys_job(
     :param lent: earlier walks' results' tables, lent (``MappedSegment.lend``)
     :ptype lent: tuple[SegmentTables, ...]
     :param reads: each of the set's reads: where its range is walked, the walk and the set's source
-    :ptype reads: tuple[WalkedRead, ...]
+    :ptype reads: tuple[_WalkedRead, ...]
     :return: each range walked here, its walk (no set's cuts); and per read, its walk with its cuts and clears
     :rtype: tuple[tuple[TableWalk, ...], tuple[TableWalk, ...]]
     :raises DeltaKeyMismatchError: (a ``ValueError``) when a file's key is not the table's declared key
@@ -1727,11 +1725,11 @@ class RangeWalks:
         walking = tuple(read for read, walked in zip(reads, found, strict=True) if walked is None)
         segments: list[MappedSegment] = []
         names: list[set[str]] = []
-        specs: list[WalkedRead] = []
+        specs: list[_WalkedRead] = []
         walked_at = 0
         for read, entry in zip(reads, found, strict=True):
             if entry is None:
-                specs.append(WalkedRead(walked_at, -1, None, None, read.source))
+                specs.append(_WalkedRead(walked_at, -1, None, None, read.source))
                 walked_at += 1
                 continue
             self.shared += 1
@@ -1745,7 +1743,7 @@ class RangeWalks:
                     segments.append(entry.segment)
                     names.append(set())
                 names[place].add(entry.name)
-            specs.append(WalkedRead(-1, place, entry.name if place >= 0 else None, walk, read.source))
+            specs.append(_WalkedRead(-1, place, entry.name if place >= 0 else None, walk, read.source))
         lent = tuple(segment.lend(held) for segment, held in zip(segments, names, strict=True))
         done = await pool.run(
             walked_keys_job, str(root), walking, lent, tuple(specs), read=False, result_pieces=_RESULT_PIECE_BYTES
