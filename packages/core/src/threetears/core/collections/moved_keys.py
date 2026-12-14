@@ -1024,6 +1024,7 @@ class JobPool(Protocol):
         read: bool | str = ...,
         result_pieces: int | None = ...,
         tables: Mapping[str, Any] | None = ...,
+        result_grow_to: int | None = ...,
     ) -> Awaitable[JobResult]:
         """run ``job(context, *args)`` in a worker; its result tables mapped back.
 
@@ -1038,6 +1039,9 @@ class JobPool(Protocol):
         :param tables: tables handed to it (``SharedArrowStore.hand``: written on a thread, mapped in the worker as
             ``context.tables``); None for none
         :ptype tables: Mapping[str, Any] | None
+        :param result_grow_to: the most one piece may grow to for a file of its own (``result_grow_to``); None for
+            no growth: a caller sizes its first piece to what it expects and grows past it as it writes
+        :ptype result_grow_to: int | None
         :return: its value and result
         :rtype: Awaitable[JobResult]
         """
