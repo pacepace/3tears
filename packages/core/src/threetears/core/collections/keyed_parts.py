@@ -188,25 +188,6 @@ def _picked(names: pa.Array, name: str) -> np.ndarray:
     return np.flatnonzero(np.asarray(same.to_numpy(zero_copy_only=False), dtype=bool))
 
 
-def _tiers(parts: Mapping[str, Path]) -> dict[str, tuple[np.ndarray, np.ndarray, list[str]]]:
-    """each scope's held tiers (``copy_parts.tier_of``): their first runs, last runs and names, by first run. A Python
-    object a part."""
-    found: dict[str, list[tuple[int, int, str]]] = {}
-    for part in parts:
-        tier = tier_of(part)
-        if tier is not None:
-            found.setdefault(tier[0], []).append((tier[2], tier[3], part))
-    by_scope: dict[str, tuple[np.ndarray, np.ndarray, list[str]]] = {}
-    for scope, tiers in found.items():
-        tiers.sort()
-        by_scope[scope] = (
-            np.array([first for first, _, _ in tiers], dtype=np.int64),
-            np.array([last for _, last, _ in tiers], dtype=np.int64),
-            [name for _, _, name in tiers],
-        )
-    return by_scope
-
-
 #: a locator part's columns: the locator value (text), then its scope's part name
 _VALUE, _PART = Locator().located.schema.names
 
@@ -671,8 +652,13 @@ def _wanted(
     :ptype runs: Mapping[str, pa.Table] | None
     :raises MisshapenTableError: for an index (a locator, a packs index) naming a part the table does not hold
     """
-    listed = runs is not None and rule.run_column is not None
-    tiers = _tiers(parts) if rule.run_column is not None and not listed else {}
+    # a per-run scope's parts are chosen part by part, by run list where the part carries one, else by the range its
+    # name carries (_held_by_part), never as the one tier whose first run is at or below the key's: since a change's
+    # own rows land in an arrival part (``shared_copy._arrival_parts``) whose range overlaps the state's older parts,
+    # a run may lie inside two parts' ranges, and the one tier found by its first run answered a key held in the
+    # other absent (``design-copy-writes-only-what-changed.md`` 2.3). With disjoint ranges this picks the same one part
+    listed = rule.run_column is not None
+    lists: Mapping[str, pa.Table] = EMPTY if runs is None else runs
     by_scope = _per_run_parts(parts) if listed else {}
     wanted: dict[str, np.ndarray] = {}
     unheld = False
@@ -681,7 +667,7 @@ def _wanted(
         if name in parts:
             wanted[str(name)] = searched[picked]
             continue
-        if listed and runs is not None and rule.run_column is not None and str(name) in by_scope:
+        if listed and rule.run_column is not None and str(name) in by_scope:
             own = by_scope[str(name)]
             if rule.run_column not in named.column_names:
                 for part in own:
@@ -689,32 +675,14 @@ def _wanted(
                 continue
             asked_runs = pc.cast(named.column(rule.run_column).take(pa.array(picked, pa.int64())), pa.int64())
             for part in own:
-                mine = picked[_held_by_part(asked_runs, runs.get(part), part)]
+                mine = picked[_held_by_part(asked_runs, lists.get(part), part)]
                 if len(mine):
                     wanted[part] = searched[mine]
             continue
-        held = tiers.get(str(name))
-        if held is None or rule.run_column is None:
-            if indexed or is_pack(str(name)):
-                # the version's own index (its locator, its packs index) names a part it does not hold
-                raise MisshapenTableError(rule, f"its index naming part {name!r}, which it does not hold")
-            unheld = True
-            continue
-        firsts, lasts, tier_names = held
-        if rule.run_column not in named.column_names:
-            for tier_name in tier_names:
-                wanted[tier_name] = searched[picked]
-            continue
-        key_runs = np.asarray(
-            pc.cast(named.column(rule.run_column).take(pa.array(picked, pa.int64())), pa.int64()).to_numpy(
-                zero_copy_only=False
-            ),
-            dtype=np.int64,
-        )
-        tier = np.searchsorted(firsts, key_runs, side="right") - 1
-        inside = (tier >= 0) & (key_runs <= lasts[np.clip(tier, 0, None)])
-        for index in np.unique(tier[inside]):
-            wanted[tier_names[int(index)]] = searched[picked[inside & (tier == index)]]
+        if indexed or is_pack(str(name)):
+            # the version's own index (its locator, its packs index) names a part it does not hold
+            raise MisshapenTableError(rule, f"its index naming part {name!r}, which it does not hold")
+        unheld = True
     return wanted, unheld
 
 
@@ -725,7 +693,8 @@ def _held_by_part(asked_runs: pa.Array, held_runs: pa.Table | None, part: str) -
 
     **Why the name's range for a part with no list** (dev replay, two pods, 2026-12-11). The list-less case was kept
     for parts written before the lists, read as their state's, as the copy was to write a list on every part it
-    writes; it does not yet (``shared_copy`` writes none, only the writer's fold does), so every copy-written part of a
+    writes; it did not then (``shared_copy`` wrote none, only the writer's fold did; it writes one on every per-run
+    part since the arrival parts were folded in, 2026-12-14), so every copy-written part of a
     per-run table is list-less and was searched for every asked key of its state. For one 34,001-key forecast update
     the copy stage's held read searched 117 parts, then 901 parts later in the same replay (rows probed 0.45M -> 2.76M, stage
     0.55 -> 3.8 s, about 4.2 ms a part searched), bounded only by the tier limit (24 tiers a state x 51 states), all of
@@ -734,7 +703,7 @@ def _held_by_part(asked_runs: pa.Array, held_runs: pa.Table | None, part: str) -
 
     **Why it is safe.** Every name a per-run part is given covers its rows' runs: the copy names a new part by its
     rows' lowest and highest run and widens a held part's name to every run it places into it
-    (``shared_copy._placed_run_parts``), names a merge by its inputs' joint range, and the writer names a piece by its
+    (``shared_copy._arrival_parts``), names a merge by its inputs' joint range, and the writer names a piece by its
     rows' runs or its held range widened by the runs joining it (``full_pieces._rewritten``, ``_new``). ``_misfit``
     checks only a part's first row's run against its range (its lowest run only where the run follows the scope in the
     key), so it is a spot check of the name, never a proof that every row lies inside it. Ranges may overlap (pieces chosen by list

@@ -34,6 +34,7 @@ from threetears.core.collections.copy_parts import (
     PartRule,
     pack_name,
     tier_part,
+    tier_scope,
 )
 from threetears.core.collections.copy_reload import ReloadLane
 from threetears.core.collections.delta_files import ORDERED_METADATA
@@ -705,17 +706,41 @@ class TestEveryWriterMarksOrder:
         finally:
             await backend.close()
 
-    async def test_a_recut_marks_its_parts(self, store: SharedArrowStore) -> None:
-        """``_recut``: a table held a part a state, its rule tiered after, cut afresh in tiers by a merge."""
+    @pytest.mark.parametrize(
+        ("states", "runs", "rows", "parts_a_state"),
+        [
+            # small: the whole cut leaves one part a state
+            (("VA", "NC"), 3, 30, 1),
+            # past PIECE_ROWS (200,000) in a state: the whole cut leaves two parts of VA (two runs, then one)
+            (("VA",), 3, 90_000, 2),
+        ],
+    )
+    async def test_a_recut_marks_its_parts(
+        self, store: SharedArrowStore, states: tuple[str, ...], runs: int, rows: int, parts_a_state: int
+    ) -> None:
+        """``_recut``: a table held a part a state, its rule tiered after, cut afresh in per-run parts by a merge.
+        Every part it writes says it is in key order, and the mark matches the rows (read and judged).
+
+        **Why the part count changed** (2026-12-14): the re-cut once gave each state's newest run a part of its own
+        beside its older runs, so this re-cut of two small states left more than two parts. The re-cut now cuts a state
+        as the shared planner does (``run_pieces.whole_cut``, the owner's ruling of 2026-12-07): runs filled into parts
+        up to the planner's caps, so a small state is one part. The count is now the planner's own, one part a state at
+        the small size, and the second case is sized past ``run_pieces.PIECE_ROWS`` so one state's re-cut writes two
+        parts, each proven marked: the marking is still proven across several parts of one scope."""
         backend = _runs_backend(store, PartRule("runs", _RUN_KEY, scope_column="state"))
         try:
-            rows = pa.concat_tables([_run_rows(state, run, 30) for state in ("VA", "NC") for run in (1, 2, 3)])
-            await backend.apply([ChangePage(ROWS, "runs", _shuffled(rows))])
+            held = pa.concat_tables([_run_rows(state, run, rows) for state in states for run in range(1, runs + 1)])
+            await backend.apply([ChangePage(ROWS, "runs", _shuffled(held))])
+            assert set(_marks(store, "runs")) == set(states)
             backend.use_rules({"runs": BY_RUN})
             merged = await backend.merge()
             assert merged is not None
             marks = _marks(store, "runs")
-            assert len(marks) > 2 and all(marks.values())
+            by_state = {state: sorted(part for part in marks if tier_scope(part) == state) for state in states}
+            assert all(len(parts) == parts_a_state for parts in by_state.values()), by_state
+            assert set(marks) == {part for parts in by_state.values() for part in parts}, sorted(marks)
+            assert all(marks.values()), marks
+            assert marks == _ordered(store, "runs", _RUN_KEY)
         finally:
             await backend.close()
 

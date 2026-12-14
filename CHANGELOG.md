@@ -23,16 +23,17 @@ files, about 125 MB, before), and the store's count is what its directory holds.
 
 **Fixed** (cobalt dev, 2026-12-14: both reports pods refused every change from 10:46:10Z, "no room to grow a piece to
 50,045,252 bytes in 8,589,934,592 bytes"). The cache tools' index pin, taken on the first tier merge after a change,
-kept that version while the copy published a merge a second on it, and with it every part the merges rewrote: 1.9 GiB
-on each pod. `SharedArrowStore.follow` (and `afollow`) now takes a `FollowingPin`: a lease that the store moves onto
-each version published as holding exactly the pinned one's data, the newer leased before the older is let go. A
-publish says so with `publish(..., same_data=True)`, recorded in the version's own directory (`.same-data`, naming
-its base; never carried into a later version). `SharedCopyBackend.merge` (tier merges and packings) is the only
-publish that says so: a change, its let-go, a whole change landed a state at a time and a whole settle keep their
-base's mark while changing rows, and a pin never crosses them. The move is the publish's own work, a fixed few calls
-a publish (one keyed read of the record, one lease taken and one let go a pin), never a version's files. A reader
-holds the version it took from the pin (`FollowingPin.lease`/`alease`) until it lets it go. `status()` says
-`pins_following` and `pins_moved`.
+kept that version while the copy published a merge a second on it, and with it every part the merges rewrote: 1.9 GiB on
+each pod. `SharedArrowStore.follow` (and `afollow`) now takes a `FollowingPin`: a lease that the store moves onto each
+version published as holding exactly the pinned one's data, the newer leased before the older is let go. A publish says
+so with `publish(..., same_data=True)`, recorded in the version's own directory (`.same-data`, naming its base; never
+carried into a later version). `SharedCopyBackend.merge` (tier merges and packings) is the only publish that says so: a
+change, its let-go, a whole change landed a state at a time and a whole settle keep their base's mark while changing
+rows, and a pin never crosses them. A merge that let go of a row (a key held twice, its older row dropped) does not say
+so either, so a pin keeps exactly its version's rows. The move is the publish's own work, a fixed few calls a publish
+(one keyed read of the record, one lease taken and one let go a pin), never a version's files. A reader holds the
+version it took from the pin (`FollowingPin.lease`/`alease`) until it lets it go. `status()` says `pins_following` and
+`pins_moved`.
 
 **Added.** `threetears.core.shared_arrow.FollowingPin`; `SharedArrowStore.follow`, `afollow`; `publish`'s `same_data`.
 
