@@ -17,6 +17,11 @@ arms on their own, never in a composite and never in a case's pass:
 - **The unresolved share** (``<name>_unresolved_share``), with ``grounded_in``: of the same claims, the share the
   grader's reply could not place, which reads the grader's noise apart from grounding. Lower is better. An answer with more unresolved
   claims than the larger of 10% of them or 2 reads no groundedness at all (``unresolved_over_ceiling``).
+- **Dropped items** (``<name>_dropped``), a diagnostic: an item the model lists whose excerpt or ``restates`` quote
+  still fails its checks after its repairs is dropped, with a later item restating it, and the rest of the answer is
+  graded. A dropped specific item counts as not grounded in the grounded share and as unplaced in the unresolved share,
+  and the resolved share leaves it out. An answer with more items dropped than the larger of 10% of those listed or 2
+  is the criterion's loss (``repair_budget_spent``).
 
 What the grader reads, each the eval's to say:
 
@@ -265,7 +270,8 @@ class Claims:
         :param web: How far the web check may go in one cell; ``None`` takes a generic budget (two searches for each
             doubted claim, five claims a cell) when ``search`` is given. Needs ``search``.
         :param pages: How much of a cell's documents each verify step reads.
-        :param repairs: How much each step asks again before the cell is the criterion's loss.
+        :param repairs: How much each step asks again before an extracted item is dropped, or a truth answer is the
+            criterion's loss.
         :raises ValueError: A client naming no model; a name, unit or guidance that is not text; a ``grounded_in``
             naming another provenance; a web budget with no search; a ``case_documents`` that is neither a field
             name nor a callable; nothing to check a claim against (no ``case_documents``, no ``search`` and no

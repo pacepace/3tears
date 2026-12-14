@@ -5,10 +5,11 @@ spent and each reply is chosen. The claims come back ordered by segment, each ex
 offsets the verbatim check found, ``restates`` resolved from its quote of an earlier claim's excerpt to the first claim
 of its chain and renumbered with the order. A quote names the claim whose excerpt holds it, never a counted place: a
 line said word for word in two segments resolves to the first, and a position given in its place is unreadable.
-Repair, not refusal: a reply that will not parse is asked again in full naming why; an item that fails a check (an
-excerpt not in its segment, a ``restates`` quote no earlier excerpt holds, or that excerpts of different facts hold)
-is asked again alone with its failure named,
-for two rounds, then the extraction raises. Every claim carries a scope, ``world`` or ``session``: a back-announce
+Repair, then drop, within a ceiling: a reply that will not parse is asked again in full naming why; an item that fails
+a check (an excerpt not in its segment, a ``restates`` quote no earlier excerpt holds, or that excerpts of different
+facts hold) is asked again alone with its failure named, for two rounds or what the repair budget holds in list order,
+then dropped with its failure, and a later item restating it with it; past the larger of a tenth of the items listed
+or two dropped, the extraction raises. Every claim carries a scope, ``world`` or ``session``: a back-announce
 line splits into a session claim and a world claim, and a ``restates`` crossing scopes is repaired; a cut-short reply raises at once. The failure is ``ClaimGradingFailed``,
 no ``ApparatusError``. Every completion is billed to the ``judge`` ledger. A cell's units are numbered 0..n-1 with no
 gap, a unit spanning any number of segments, or the cell is refused before any call; a segment's tags never reach a prompt. The identity names the model,
@@ -27,11 +28,11 @@ from pydantic import ValidationError
 
 from threetears.evals.kernel import RoleUsageLedger
 from threetears.evals.schema.completion import CompletionClient
-from threetears.evals.kernel.claims.extraction import ClaimExtractor, ExtractedClaim
+from threetears.evals.kernel.claims.extraction import ClaimExtractor, ExtractedClaim, Extraction
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.host import ApparatusError
 from threetears.evals.schema import Segment
-from threetears.evals.schema.models import RepairBudget
+from threetears.evals.schema.models import CLAIM_DROPPED_FLOOR, CLAIM_DROPPED_SHARE, RepairBudget
 
 _MODEL = "scripted/claims"
 
@@ -153,7 +154,7 @@ async def test_the_claims_come_back_checked_with_each_excerpt_the_segments_own_s
         ]
     )
 
-    claims = await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))).claims
 
     text = _CELL[1].text
     start = text.index("It’s")
@@ -202,7 +203,7 @@ async def test_an_excerpts_offsets_are_code_points_into_the_segments_unnormalize
         [_listing(_item(0, "The Varn Bridge was built in 1894.", "the Varn Bridge was built in 1894"))]
     )
 
-    (claim,) = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    (claim,) = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert text[claim.start : claim.end] == claim.excerpt == "the Varn Bridge was built in 1894"
     assert claim.start == text.index("the Varn")
@@ -214,7 +215,7 @@ async def test_a_rumour_comes_back_attributed() -> None:
         [_listing(_item(0, "The Varn Bridge was first planned in stone.", "first planned in stone", attributed=True))]
     )
 
-    (claim,) = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    (claim,) = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert (claim.attributed, claim.hedged) == (True, False)
     assert "attributed: true when the text reports the claim without vouching for it" in client.calls[0]["system"]
@@ -226,7 +227,7 @@ async def test_a_statement_backed_by_a_source_comes_back_asserted() -> None:
         [_listing(_item(0, "The Varn Bridge opened in 1894.", "the Varn Bridge opened in 1894", attributed=False))]
     )
 
-    (claim,) = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    (claim,) = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert (claim.attributed, claim.hedged) == (False, False)
     assert "backs with a source" in client.calls[0]["system"]
@@ -237,7 +238,7 @@ async def test_an_instruction_that_states_a_rule_carries_its_claim() -> None:
     cell = (Segment(text="To cross at high tide, take the upper path: the lower one floods.", unit=0),)
     client = _FakeScriptedClient([_listing(_item(0, "The lower path floods at high tide.", "the lower one floods"))])
 
-    (claim,) = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    (claim,) = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claim.scope == "world"
     system = client.calls[0]["system"]
@@ -261,7 +262,7 @@ async def test_a_back_announce_splits_into_a_session_claim_and_a_world_claim() -
         ]
     )
 
-    claims = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert [(claim.scope, claim.excerpt) for claim in claims] == [
         ("session", "That was the Varn Bridge"),
@@ -298,7 +299,7 @@ async def test_a_restates_crossing_scopes_is_asked_again() -> None:
         ]
     )
 
-    claims = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert [(claim.scope, claim.restates) for claim in claims] == [("session", None), ("session", 0), ("world", None)]
     repair = client.calls[1]
@@ -335,7 +336,7 @@ async def test_a_repair_that_changes_a_targets_scope_sends_its_restatement_to_re
         ]
     )
 
-    claims = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert [(claim.scope, claim.restates) for claim in claims] == [("session", None), ("session", 0), ("world", None)]
     assert len(client.calls) == 3
@@ -373,7 +374,7 @@ async def test_the_claims_are_ordered_by_segment_and_restates_is_renumbered_with
         ]
     )
 
-    claims = await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert [claim.segment for claim in claims] == [1, 2, 2]
     assert claims[0].claim == "Hela Orsk built the Varn Bridge."
@@ -393,7 +394,7 @@ async def test_a_restates_chain_is_resolved_to_its_first_claim() -> None:
         ]
     )
 
-    claims = await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert [claim.restates for claim in claims] == [None, 0, 0]
 
@@ -438,7 +439,7 @@ async def test_a_text_identical_restatement_in_another_segment_resolves_to_the_f
         ]
     )
 
-    claims = await _extractor(client).extract(_LOOP, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_LOOP, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert [claim.restates for claim in claims] == [None, None, None, 0, 0, 1]
     assert len(client.calls) == 1, "every quote named one claim: nothing is asked again"
@@ -456,7 +457,7 @@ async def test_a_quote_names_the_claim_whose_excerpt_holds_it_never_a_counted_pl
         ]
     )
 
-    claims = await _extractor(client).extract(_LOOP, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_LOOP, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claims[3].restates == 1
     assert claims[claims[3].restates].excerpt == "built by Hela Orsk", "the target is the claim the quote names"
@@ -476,7 +477,7 @@ async def test_a_position_given_for_restates_is_unreadable_and_asked_again_in_fu
         ]
     )
 
-    claims = await _extractor(client).extract(_LOOP, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_LOOP, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claims[2].restates == 1, "the corrected quote names the builder, which the counted place 0 did not"
     assert "It could not be used: it is not the shape the response format states" in client.calls[1]["user"]
@@ -504,7 +505,7 @@ async def test_a_quote_of_a_whole_excerpt_names_it_over_a_longer_excerpt_that_ho
         [_listing(_YEAR, _ENGINEER, _item(1, *_AGAIN, restates="Gareth Jones engineering People Are People"))]
     )
 
-    claims = await _extractor(client).extract(_NESTED, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_NESTED, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claims[2].restates == 1, "the engineer's whole excerpt names the engineer, not the year it sits inside"
     assert len(client.calls) == 1
@@ -521,7 +522,7 @@ async def test_a_quote_adding_a_neighbours_words_never_names_the_neighbour() -> 
         ]
     )
 
-    claims = await _extractor(client).extract(_NESTED, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_NESTED, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claims[2].restates == 1
     failure = client.calls[1]["user"]
@@ -552,7 +553,7 @@ async def test_an_excerpt_two_facts_share_is_asked_again_offering_null_as_the_an
         ]
     )
 
-    claims = await _extractor(client).extract(_SHARED, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_SHARED, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claims[2].restates is None, "null leaves the restatement to be checked on its own"
     failure = client.calls[1]["user"]
@@ -576,7 +577,7 @@ async def test_an_excerpt_a_claim_and_its_restatement_share_names_the_first_of_t
         ]
     )
 
-    claims = await _extractor(client).extract(_SHARED, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_SHARED, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert [claim.restates for claim in claims] == [None, 0, 0], "both holders state one fact: the first of them"
     assert len(client.calls) == 1
@@ -608,7 +609,7 @@ async def test_a_number_or_a_fragment_is_no_quote_even_where_one_excerpt_holds_i
         ]
     )
 
-    claims = await _extractor(client).extract(_LOOP, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_LOOP, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claims[3].restates == 0
     assert (
@@ -628,7 +629,7 @@ async def test_a_short_excerpt_quoted_whole_names_its_claim() -> None:
         ]
     )
 
-    claims = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert [claim.restates for claim in claims] == [None, 0], "a number that is a claim's whole excerpt names it"
     assert len(client.calls) == 1
@@ -646,7 +647,7 @@ async def test_a_short_number_no_excerpt_equals_is_still_refused() -> None:
         ]
     )
 
-    claims = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claims[1].restates == 0
     assert 'its restates quotes "2", a number or a fragment, which names no claim' in client.calls[1]["user"]
@@ -678,7 +679,7 @@ async def test_a_short_number_no_excerpt_equals_is_still_refused() -> None:
         ),
     ],
 )
-async def test_a_quote_naming_no_single_claim_after_the_repair_rounds_fails_the_grading(
+async def test_a_quote_naming_no_single_claim_after_the_repair_rounds_is_dropped_and_the_rest_kept(
     cell: tuple[Segment, ...], listed: tuple[dict[str, Any], ...], quote: str, named: str
 ) -> None:
     *earlier, restating = listed
@@ -691,13 +692,12 @@ async def test_a_quote_naming_no_single_claim_after_the_repair_rounds_fails_the_
         ]
     )
 
-    with pytest.raises(
-        ClaimGradingFailed, match=r"could not repair 1 claim\(s\) in 2 rounds: claim \d+: its restates"
-    ) as raised:
-        await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    extraction = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
 
-    assert named in str(raised.value)
-    assert raised.value.loss == "repair_budget_spent"
+    assert [claim.claim for claim in extraction.claims] == [item["claim"] for item in earlier]
+    (dropped,) = extraction.dropped
+    assert (dropped.claim, dropped.excerpt, dropped.restates) == (again["claim"], again["excerpt"], quote)
+    assert dropped.failure.startswith("its restates quotes") and named in dropped.failure
     assert len(client.calls) == 3
 
 
@@ -710,7 +710,7 @@ async def test_an_excerpt_not_in_its_segment_is_asked_again_alone_with_the_failu
     )
     ledger = RoleUsageLedger(role="judge")
 
-    claims = await _extractor(client).extract(_CELL, ledger=ledger)
+    claims = (await _extractor(client).extract(_CELL, ledger=ledger)).claims
 
     assert [claim.excerpt for claim in claims] == [
         "the Varn Bridge, built in 1894",
@@ -742,7 +742,7 @@ async def test_an_elided_excerpt_is_asked_again_as_one_not_in_its_segment() -> N
         ]
     )
 
-    (claim,) = await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))
+    (claim,) = (await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claim.excerpt == "built in 1894 by Hela Orsk"
     assert "its excerpt is not in segment 1; an excerpt is one unbroken stretch" in client.calls[1]["user"]
@@ -773,7 +773,7 @@ async def test_an_excerpt_differing_from_its_segment_in_quotes_or_spacing_is_kep
     cell = (Segment(text=segment, unit=0),)
     client = _FakeScriptedClient([_listing(_item(0, "The bridge opened in 1894.", excerpt))])
 
-    (claim,) = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    (claim,) = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert len(client.calls) == 1, "no repair call"
     assert claim.excerpt == kept
@@ -806,7 +806,7 @@ async def test_a_restates_quote_spaced_as_the_models_own_excerpt_names_the_claim
         ]
     )
 
-    claims = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert len(client.calls) == 1, "no repair call"
     assert "1.5million" in claims[0].excerpt
@@ -817,7 +817,7 @@ async def test_an_excerpt_through_an_ellipsis_the_text_holds_is_kept() -> None:
     cell = (Segment(text="The bridge opened… in 1894, late.", unit=0),)
     client = _FakeScriptedClient([_listing(_item(0, "The bridge opened in 1894.", "opened... in 1894"))])
 
-    (claim,) = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+    (claim,) = (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claim.excerpt == "opened… in 1894"
     assert len(client.calls) == 1
@@ -839,7 +839,7 @@ async def test_a_restates_quoting_a_later_claim_is_asked_again_and_the_correctio
         ]
     )
 
-    claims = await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))
+    claims = (await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert [claim.restates for claim in claims] == [None, None]
     repair = client.calls[1]
@@ -863,13 +863,15 @@ async def test_a_restates_naming_no_other_claim_is_asked_again(restates: str) ->
         ]
     )
 
-    (claim,) = await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))
+    (claim,) = (await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claim.restates is None
     assert "and no world claim listed before it has that excerpt" in client.calls[1]["user"]
 
 
-async def test_an_item_still_failing_after_two_repair_rounds_raises_naming_it_and_every_call_is_billed() -> None:
+async def test_an_item_still_failing_after_two_repair_rounds_is_dropped_with_its_failure_and_every_call_is_billed() -> (
+    None
+):
     wrong = _item(2, "Hela Orsk built the mill.", "Orsk designed the mill")
     client = _FakeScriptedClient(
         [
@@ -880,14 +882,217 @@ async def test_an_item_still_failing_after_two_repair_rounds_raises_naming_it_an
     )
     ledger = RoleUsageLedger(role="judge")
 
-    with pytest.raises(ClaimGradingFailed, match=r"could not repair 1 claim\(s\) in 2 rounds: claim 1: its excerpt"):
-        await _extractor(client).extract(_CELL, ledger=ledger)
+    extraction = await _extractor(client).extract(_CELL, ledger=ledger)
 
+    assert [claim.excerpt for claim in extraction.claims] == ["the Varn Bridge, built in 1894"]
+    (dropped,) = extraction.dropped
+    assert (dropped.segment, dropped.claim) == (2, "Hela Orsk built the mill.")
+    assert dropped.excerpt == "Orsk designed the mill", "the item as the model gave it, never repaired"
+    assert (dropped.scope, dropped.specific, dropped.hedged, dropped.attributed) == ("world", True, False, False)
+    assert dropped.failure.startswith("its excerpt is not in segment 2")
+    assert "and the last correction could not be used: No valid JSON object" in dropped.failure
     assert len(client.calls) == 3
     assert "the last correction could not be used" not in client.calls[2]["user"]
     (row,) = ledger.rows()
     assert row.call_count == 3
     assert row.cost_usd == pytest.approx(0.006)
+
+
+#: A walk of thirty stops, one fact to each: room for a cell whose listing a single item cannot cost.
+_STOPS = tuple(
+    Segment(text=f"Stop {stop}: the gate here was raised in {1800 + stop}.", unit=stop) for stop in range(30)
+)
+
+
+def _stop(stop: int, **tags: Any) -> dict[str, Any]:
+    """Stop ``stop``'s claim, its excerpt the segment's own words."""
+    return _item(stop, f"The gate at stop {stop} was raised in {1800 + stop}.", f"raised in {1800 + stop}", **tags)
+
+
+def _misquoted(stop: int) -> dict[str, Any]:
+    """Stop ``stop``'s claim, its excerpt words the segment does not hold."""
+    return _item(stop, f"The gate at stop {stop} was raised in {1800 + stop}.", f"built in {1800 + stop}")
+
+
+async def test_one_item_of_thirty_past_its_repairs_is_dropped_and_the_other_twenty_nine_kept() -> None:
+    bad = _misquoted(17)
+    again = _repair(bad["claim"], bad["excerpt"])
+    client = _FakeScriptedClient([_listing(*(bad if stop == 17 else _stop(stop) for stop in range(30))), again, again])
+
+    extraction = await _extractor(client).extract(_STOPS, ledger=RoleUsageLedger(role="judge"))
+
+    assert [claim.segment for claim in extraction.claims] == [stop for stop in range(30) if stop != 17]
+    (dropped,) = extraction.dropped
+    assert (dropped.segment, dropped.excerpt) == (17, "built in 1817")
+    assert dropped.failure.startswith("its excerpt is not in segment 17")
+    assert len(client.calls) == 3, "the item was asked again for both rounds before it was dropped"
+
+
+async def test_an_item_the_repair_budget_cannot_reach_is_dropped_un_asked_and_the_budget_asks_in_list_order() -> None:
+    listed = (_misquoted(0), _stop(1), _misquoted(2), _misquoted(3), _stop(4))
+    client = _FakeScriptedClient(
+        [
+            _listing(*listed),
+            _repair(_stop(0)["claim"], _stop(0)["excerpt"]),
+            _repair(_stop(2)["claim"], _stop(2)["excerpt"]),
+        ]
+    )
+
+    extraction = await _extractor(client, repairs=RepairBudget(rounds=2, max_items_per_cell=2)).extract(
+        _STOPS[:5], ledger=RoleUsageLedger(role="judge")
+    )
+
+    assert len(client.calls) == 3, "the budget held two repairs"
+    assert "# The claim, at position 0" in client.calls[1]["user"]
+    assert "# The claim, at position 2" in client.calls[2]["user"], "asked in list order, the third left un-asked"
+    assert [claim.segment for claim in extraction.claims] == [0, 1, 2, 4]
+    (dropped,) = extraction.dropped
+    assert dropped.segment == 3
+    assert dropped.failure.endswith("; never asked again: the step's 2 repairs were spent")
+
+
+async def test_an_item_restating_a_dropped_item_is_dropped_with_it_and_nothing_else_is() -> None:
+    mill = _item(2, "Hela Orsk built the mill.", "Orsk designed the mill")
+    restating = _item(2, "Hela Orsk built the mill.", "Hela Orsk built this too", restates="Orsk designed the mill")
+    again = _repair(mill["claim"], mill["excerpt"])
+    client = _FakeScriptedClient([_listing(_BRIDGE_YEAR, mill, restating, _MILL_YEAR), again, again])
+
+    extraction = await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))
+
+    assert [claim.excerpt for claim in extraction.claims] == ["the Varn Bridge, built in 1894", "around 1901"]
+    first, second = extraction.dropped
+    assert (first.excerpt, second.excerpt) == ("Orsk designed the mill", "Hela Orsk built this too")
+    assert second.restates == "Orsk designed the mill"
+    assert "with the items dropped left out it names no claim kept" in second.failure
+    assert len(client.calls) == 3, "a restatement dropped with its claim is never asked again"
+
+
+_OPENINGS = (
+    Segment(text="The Varn Bridge opened in 1894, the first of the harbour's crossings.", unit=0),
+    Segment(text="The mill followed, built by Hela Orsk.", unit=1),
+    Segment(text="So yes, the bridge opened in 1894.", unit=2),
+)
+
+
+async def test_a_quote_only_a_dropped_items_excerpt_made_ambiguous_names_its_claim_and_is_kept() -> None:
+    """The dropped item's misquote is the kept claim's own excerpt, so with every item listed the restatement's quote
+    names two claims; without the dropped item it names one, and the restatement stands."""
+    opened = _item(0, "The Varn Bridge opened in 1894.", "opened in 1894")
+    misquoted = _item(1, "The mill opened in 1894.", "opened in 1894")
+    restating = _item(2, "The Varn Bridge opened in 1894.", "the bridge opened in 1894", restates="opened in 1894")
+    listed = (
+        opened,
+        _item(0, "The Varn Bridge was the harbour's first crossing.", "the first of the harbour's crossings"),
+        _item(1, "Hela Orsk built the mill.", "built by Hela Orsk"),
+        misquoted,
+        restating,
+        _item(1, "The mill came after the bridge.", "The mill followed"),
+    )
+    again = (
+        _repair(misquoted["claim"], misquoted["excerpt"]),
+        _repair(restating["claim"], restating["excerpt"], restates="opened in 1894"),
+    )
+    client = _FakeScriptedClient([_listing(*listed), *again, *again])
+
+    extraction = await _extractor(client).extract(_OPENINGS, ledger=RoleUsageLedger(role="judge"))
+
+    (dropped,) = extraction.dropped
+    assert (dropped.segment, dropped.claim) == (1, "The mill opened in 1894.")
+    assert dropped.failure.startswith("its excerpt is not in segment 1")
+    (kept,) = [claim for claim in extraction.claims if claim.segment == 2]
+    assert kept.restates is not None and extraction.claims[kept.restates].excerpt == "opened in 1894"
+    assert len(extraction.claims) == 5
+
+
+_RETARGETED = (
+    Segment(text="The Varn Bridge was built in 1894 by Hela Orsk.", unit=0),
+    Segment(text="Its builder was Hela Orsk, they say.", unit=1),
+    Segment(text="Again: the Varn Bridge was built in 1894.", unit=2),
+)
+
+
+async def test_a_restatement_that_names_another_kept_claim_once_its_original_drops_is_dropped_with_it() -> None:
+    """Its quote is the dropped item's whole excerpt; without that item it is held by an earlier claim's excerpt
+    instead. Keeping it would hand it that claim's verdict, which it never named."""
+    listed = (
+        _item(0, "The Varn Bridge was built in 1894.", "built in 1894"),
+        _item(1, "The Varn Bridge was built in 1894.", "Varn Bridge was built in 1894"),
+        _item(
+            2,
+            "The Varn Bridge was built in 1894.",
+            "the Varn Bridge was built in 1894",
+            restates="Varn Bridge was built in 1894",
+        ),
+    )
+    client = _FakeScriptedClient([_listing(*listed)])
+    no_repairs = RepairBudget(rounds=2, max_items_per_cell=0)
+
+    extraction = await _extractor(client, repairs=no_repairs).extract(_RETARGETED, ledger=RoleUsageLedger(role="judge"))
+
+    assert [claim.excerpt for claim in extraction.claims] == ["built in 1894"]
+    original, restating = extraction.dropped
+    assert original.failure.startswith("its excerpt is not in segment 1")
+    assert restating.failure == (
+        'its restates quotes "Varn Bridge was built in 1894", which named claim 1 as listed; with the items dropped '
+        "left out it names claim 0 instead"
+    )
+
+
+_CHAINED = (
+    Segment(text="The Varn Bridge was built in 1894.", unit=0),
+    Segment(text="Hela Orsk built it, and the mill too.", unit=1),
+    Segment(text="Orsk again: she built the mill.", unit=2),
+)
+
+
+async def test_a_restatement_of_an_item_that_drops_for_its_own_quote_drops_on_the_next_pass() -> None:
+    """The middle item's quote names nothing, so it drops; the last item names the middle one, which it still does
+    while the middle one is listed, and names nothing once it is gone: a second pass drops it."""
+    listed = (
+        _item(0, "The Varn Bridge was built in 1894.", "The Varn Bridge was built in 1894"),
+        _item(1, "Hela Orsk built the mill.", "and the mill too", restates="a ferry crossing in 1902"),
+        _item(2, "Hela Orsk built the mill.", "she built the mill", restates="and the mill too"),
+    )
+    client = _FakeScriptedClient([_listing(*listed)])
+    no_repairs = RepairBudget(rounds=2, max_items_per_cell=0)
+
+    extraction = await _extractor(client, repairs=no_repairs).extract(_CHAINED, ledger=RoleUsageLedger(role="judge"))
+
+    assert [claim.segment for claim in extraction.claims] == [0]
+    middle, last = extraction.dropped
+    assert middle.failure.startswith('its restates quotes "a ferry crossing in 1902", and no world claim listed')
+    assert middle.failure.endswith("; never asked again: the step's 0 repairs were spent")
+    assert last.failure == (
+        'its restates quotes "and the mill too", which named claim 1 as listed; with the items dropped left out it '
+        "names no claim kept"
+    )
+
+
+@pytest.mark.parametrize(("listed", "bad"), [(20, 3), (6, 3), (30, 4)], ids=["3-of-20", "3-of-6", "4-of-30"])
+async def test_more_items_dropped_than_the_ceiling_loses_the_criterion_naming_each(listed: int, bad: int) -> None:
+    items = [_misquoted(stop) if stop < bad else _stop(stop) for stop in range(listed)]
+    client = _FakeScriptedClient([_listing(*items)])
+    no_repairs = RepairBudget(rounds=2, max_items_per_cell=0)
+
+    with pytest.raises(ClaimGradingFailed, match=rf"dropped {bad} of the {listed} claims listed") as raised:
+        await _extractor(client, repairs=no_repairs).extract(_STOPS[:listed], ledger=RoleUsageLedger(role="judge"))
+
+    assert (raised.value.loss, raised.value.step) == ("repair_budget_spent", "extract")
+    assert all(f"claim {stop}: its excerpt is not in segment {stop}" in str(raised.value) for stop in range(bad))
+
+
+@pytest.mark.parametrize(("listed", "bad"), [(6, 2), (20, 2), (30, 3)], ids=["2-of-6", "2-of-20", "3-of-30"])
+async def test_as_many_items_dropped_as_the_ceiling_keeps_the_criterion(listed: int, bad: int) -> None:
+    items = [_misquoted(stop) if stop < bad else _stop(stop) for stop in range(listed)]
+    client = _FakeScriptedClient([_listing(*items)])
+    no_repairs = RepairBudget(rounds=2, max_items_per_cell=0)
+
+    extraction = await _extractor(client, repairs=no_repairs).extract(
+        _STOPS[:listed], ledger=RoleUsageLedger(role="judge")
+    )
+
+    assert (len(extraction.claims), len(extraction.dropped)) == (listed - bad, bad)
+    assert bad == max(CLAIM_DROPPED_FLOOR, int(listed * CLAIM_DROPPED_SHARE)), "the ceiling itself, never past it"
 
 
 async def test_an_unreadable_repair_reply_is_named_in_the_next_round() -> None:
@@ -899,7 +1104,7 @@ async def test_an_unreadable_repair_reply_is_named_in_the_next_round() -> None:
         ]
     )
 
-    (claim,) = await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))
+    (claim,) = (await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claim.excerpt == "Hela Orsk built this too"
     assert "the last correction could not be used" in client.calls[2]["user"]
@@ -931,7 +1136,7 @@ async def test_a_reply_naming_a_segment_the_cell_lacks_is_asked_again_in_full() 
         [_listing(_item(3, "The Varn Bridge was built in 1894.", "built in 1894")), _listing(_BRIDGE_YEAR)]
     )
 
-    (claim,) = await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))
+    (claim,) = (await _extractor(client).extract(_CELL, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert claim.segment == 1
     assert "claim 0 names segment 3, and the segments are 0 to 2" in client.calls[1]["user"]
@@ -1009,7 +1214,7 @@ async def test_units_in_any_order_with_other_segments_between_are_accepted() -> 
         Segment(text="Earlier.", unit=0),
     )
 
-    assert await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge")) == ()
+    assert (await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))).claims == ()
     assert len(client.calls) == 1
 
 
@@ -1023,7 +1228,7 @@ async def test_no_segments_make_no_call() -> None:
     client = _FakeScriptedClient([])
     ledger = RoleUsageLedger(role="judge")
 
-    assert await _extractor(client).extract((), ledger=ledger) == ()
+    assert await _extractor(client).extract((), ledger=ledger) == Extraction(claims=(), dropped=())
     assert client.calls == []
     assert ledger.rows() == []
 
@@ -1113,7 +1318,7 @@ async def test_a_repair_naming_every_claim_before_it_costs_no_more_than_the_pric
     two = ClaimExtractor(
         client=cast(CompletionClient, client), repairs=RepairBudget(rounds=1, max_items_per_cell=2)
     ).price_ceiling(cell)
-    claims = await extractor.extract(cell, ledger=RoleUsageLedger(role="judge"))
+    claims = (await extractor.extract(cell, ledger=RoleUsageLedger(role="judge"))).claims
 
     assert one is not None and two is not None
     assert claims[-1].restates is None
@@ -1144,7 +1349,11 @@ async def test_the_hosts_guidance_reaches_both_prompts() -> None:
 #: The identity of :func:`_extractor` over a client of :data:`_MODEL`, from the shipped prompts, schemas, fold, excerpt
 #: rule and budgets. Produced by ``ClaimExtractor.identity`` itself; it moves with any change to them, and with the
 #: fold's classes or Unicode version, which is a new definition: write the new value here deliberately.
-_PINNED_IDENTITY = "scripted/claims|claims:810ac7b2dbe8"
+_PINNED_IDENTITY = "scripted/claims|claims:d2c4b59622ac"
+
+#: The identity the same extractor had while an item still failing after its repairs lost the criterion. Grades
+#: listed under it never pool with grades that dropped such an item and kept the rest.
+_RAISE_ON_FAULT_IDENTITY = "scripted/claims|claims:810ac7b2dbe8"
 
 #: The identity the same extractor had while ``restates`` named its original by position in the list. Grades listed
 #: under it never pool with grades whose restatements were named by quote.
@@ -1157,6 +1366,7 @@ def test_the_identity_names_the_model_and_moves_with_the_guidance() -> None:
 
     assert base.identity == _PINNED_IDENTITY
     assert base.identity != _POSITION_POINTER_IDENTITY, "naming the original by quote is a new definition"
+    assert base.identity != _RAISE_ON_FAULT_IDENTITY, "dropping an item past repair is a new definition"
     assert base.identity == _extractor(_FakeScriptedClient([])).identity
     others = {
         _extractor(client, guidance="A dated restoration counts as a claim.").identity,

@@ -139,7 +139,8 @@ is refused as before, and the registry is that ``Literal``'s values. The open vo
 (``COST_CAP_ORIGINS``), ``MeteredCallOrigin`` (``METERED_CALL_ORIGINS``), ``CellTimeoutOrigin``
 (``CELL_TIMEOUT_ORIGINS``), ``ModelRoleOrigin`` (``MODEL_ROLE_ORIGINS``), ``RoleModelOrigin``
 (``ROLE_MODEL_ORIGINS``), ``ReasoningEffort`` (``REASONING_EFFORTS``), ``OutOfRunPurpose``
-(``OUT_OF_RUN_PURPOSES``), ``RefusalKind`` (``REFUSAL_KINDS``), ``ClaimLoss`` (``CLAIM_LOSSES``) and ``TextDecoder``
+(``OUT_OF_RUN_PURPOSES``), ``RefusalKind`` (``REFUSAL_KINDS``), ``ClaimLoss`` (``CLAIM_LOSSES``),
+``ClaimFailureStep`` (``CLAIM_FAILURE_STEPS``) and ``TextDecoder``
 (``TEXT_DECODERS``), whose one reader, a text map span's length check, has no rule for a decoder it does not know; on a
 durable
 shape, ``GapKind``
@@ -692,7 +693,22 @@ CORE_SCHEMA_VERSION: int = 15
 #:   no identity, key, label key or digest, and no reading reads it. An older build reads a run carrying it under its
 #:   newer-minor tolerance and writes it back.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 32
+#: - **v15.33** — an item the claim extraction cannot repair is dropped and counted, and the criterion stands:
+#:   ``ClaimGrade.dropped`` (default empty, left out while empty), each a ``DroppedClaim`` (``segment``, ``claim``,
+#:   ``excerpt``, ``scope``, ``specific``, ``hedged``, ``attributed``, ``restates`` and ``failure``: the item as the
+#:   model last gave it, its tags its own, and why it was dropped), so a grade stored before it is stored byte for byte
+#:   as before. ``ClaimTally.dropped`` and ``ClaimTally.dropped_specific`` (default 0, left out while 0) count them for
+#:   the cell, the second the world items tagged specific and neither hedged nor attributed; a tally stored before them
+#:   reads 0, which is true, since then such an item lost the criterion. Past the larger of 10% of the items listed or
+#:   2 the criterion is still lost as ``repair_budget_spent``. A result records which claim step raised a criterion's
+#:   loss: ``EvalResult.claim_failure_steps`` (criterion -> a ``ClaimFailureStep``, the open vocabulary
+#:   ``CLAIM_FAILURE_STEPS``: ``extract``, ``truth``; default empty, left out while empty), whose every key is a
+#:   criterion in ``claim_failures``; a loss no claim step raised has none, and none is back-filled. In no identity,
+#:   key, label key or digest. An older build reads a dropped item, the counts and the steps under its newer-minor
+#:   tolerance, keeps them and writes them back; it reads the grounded share without the dropped items in its
+#:   denominator, the upper side of what this build reads, and no drop count.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 33
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

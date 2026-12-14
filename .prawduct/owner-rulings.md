@@ -550,3 +550,41 @@ passed to every arm's launch and refusing `monitoring` as `run_launch` does, bui
 (the two `test_api_surface.py` release-section tests and `test_changelog_names_consumer_changes`' ledger test: v0.96.7
 is tagged and develop has no 0.96.7 section until #1447 lands), as the 2026-12-13 ruling allowed for test-cacheability
 phase 1. The branch touches none of the files those tests read.
+
+**2026-12-14 (#1478 for Discodon, #1502, tidy).** Asked four things; the owner said "yes approved on all -- do what you
+think is best. And develop is 0.97.0 or higher now I think". (1) #1478 (an unrepairable extracted claim is dropped and
+counted, not the criterion lost; a criterion loss records its step) is built on the evals line as
+`.prawduct/artifacts/build-plan-evals-extraction-drops-1478.md` lays it out (the design Discodon confirmed, with the
+upper bound it asked for), merged into `integrate/discodon-search-extract`, and tagged `discodon-search-extract.22`.
+This reverses the extractor's "a failing item is never dropped" rule; the bounds and the drop count carry the bias it
+guarded against. (2) #1478 goes ahead of the #1502 keyset fix. (3) The #1502 fix's verify pass is forced past develop's
+three inherited v0.96.7 reds (as 2026-12-13 allowed for the timing guard), then committed, opened as a PR into
+`develop` (0.97.0), and merged into #1447's branch. (4) The git-hygiene tidy runs. Not granted: merging a PR into
+`develop` or `main`, a release, a yank.
+
+**2026-12-09 (night, #1163).** Asked whether to move #1163's branch (`evals/trust-numbers`, the whole evals line's PR)
+from e71cb845e to the evals line's head 66621e30a (#1399 landed), as granted for #1397, the owner said "yes, and tell
+discodon". Fast-forwarded and pushed. Not granted: merging #1163, a release.
+(Recovered 2026-12-14 from an uncommitted edit in the evals-1399 worktree; it had landed nowhere.)
+
+**2026-12-14 (worktrees and branches).** The owner: "this is the only 3tears session on this machine -- any local
+branch or worktree you're not using is either done, or abandoned (and we should try to avoid losing work)". Applied:
+48 clean worktrees whose HEAD a remote branch or tag holds were removed; 8 with uncommitted work were saved whole
+(untracked files included) as local `wip/<worktree>-20261214` branches, then removed; 2 clean ones with local-only
+commits were removed and their branches kept. Merged local branches are deleted with `git branch -d`; a branch
+whose commits no remote holds is kept. Remote branches are not deleted under this ruling.
+
+**2026-12-14 (later, #1478 merge).** The owner: "when done please go ahead and merge and get the updated pin to
+@discodon". Taken as: once #1478's review and checks pass, merge `evals/extraction-drops-1478` into `evals/main`,
+merge `evals/main` into `integrate/discodon-search-extract`, re-certify there if stale, tag
+`discodon-search-extract.22`, push, and send Discodon the tag and SHA. Not taken as merging #1509 or #1447 into
+`develop`, which the 2026-12-14 ruling left ungranted.
+
+**2026-12-14 (testament tier 2).** Asked whether to serve the `default` suite from testament's tier 2 (same inputs)
+now, by lowering its gate target to about its current count (407,505 could-have-come-from-cache results since
+2026-12-08, 0 contradicted) and turning `serve2` on, leaving the integration suites gated. The owner: "yes".
+
+**2026-12-14 (cache follow-ups).** (1) File on testament's own repo a proposal for a "memo" path class: reads under a
+declared path (3tears' `.cache/**`) don't key a result, for stores that revalidate their tracked inputs on every
+lookup. Owner: "yes great idea". (2) File per-package parametrization of the per-file enforcement gates, built after
+tier 2 is confirmed. Owner: "yes file".

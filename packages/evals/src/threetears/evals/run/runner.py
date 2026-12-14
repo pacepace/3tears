@@ -87,6 +87,7 @@ from threetears.evals.kernel.claims.cuts import cut_of
 from threetears.evals.kernel.claims.derived import ClaimDerivation, claim_derivations
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.grading import (
+    CriterionLoss,
     GradedCriterion,
     claim_payload_bytes,
     criterion_ceiling,
@@ -153,6 +154,7 @@ from threetears.evals.schema.models import (
     JudgeCutShort,
     JudgedArtifact,
     JudgeEvidence,
+    KnownClaimFailureStep,
     KnownClaimLoss,
     LatencyMetrics,
     PreconditionOutcome,
@@ -701,6 +703,8 @@ class _ClaimsRecord:
         trace's cap, and every criterion was lost to it.
     :ivar tallies: criterion -> its counts, for each criterion that graded the cell (``EvalResult.claim_tallies``).
     :ivar failures: criterion -> why the cell lost it, for each other (``EvalResult.claim_failures``).
+    :ivar failure_steps: criterion -> the claim step that raised its loss, for each lost criterion whose loss a claim
+        step raised (``EvalResult.claim_failure_steps``).
     :ivar grades: criterion -> its grade, for each tallied criterion (``EvalTrace.claim_grades``).
     :ivar fingerprints: criterion -> the fingerprint of its definition, for every criterion the phase was due
         (``EvalResult.claim_fingerprints``).
@@ -718,6 +722,7 @@ class _ClaimsRecord:
     fingerprints: Mapping[str, str]
     cut: ClaimCut
     losses: Mapping[str, ClaimLossRecord] = field(default_factory=dict)
+    failure_steps: Mapping[str, KnownClaimFailureStep] = field(default_factory=dict)
 
 
 @dataclass
@@ -731,6 +736,7 @@ class _ClaimsPhase:
     :ivar criteria: Every criterion the phase grades, in the template's order.
     :ivar tallies: criterion -> its counts, as each lands.
     :ivar failures: criterion -> its loss, as each is lost.
+    :ivar failure_steps: criterion -> the claim step that raised its loss, as each is lost to one.
     :ivar grades: criterion -> its grade, as each lands.
     :ivar billed: Every completion a claims call returned, in order: what the cell's judge rows fold in beside its
         dims' calls.
@@ -746,6 +752,7 @@ class _ClaimsPhase:
     fingerprints: Mapping[str, str]
     tallies: dict[str, ClaimTally] = field(default_factory=dict)
     failures: dict[str, KnownClaimLoss] = field(default_factory=dict)
+    failure_steps: dict[str, KnownClaimFailureStep] = field(default_factory=dict)
     grades: dict[str, ClaimGrade] = field(default_factory=dict)
     billed: list[object] = field(default_factory=list)
     #: Every search a claims grade sent to the run's web port, in order: what the cell's judge rows fold in as rows of
@@ -791,6 +798,8 @@ class _ClaimsPhase:
                 {**self.tallies, **{name: graded.tally for name, graded in kept.items()}}, evidence
             ),
             failures=lost,
+            # A criterion cut unfinished was lost by no claim step, so only a step that raised names one.
+            failure_steps={name: step for name, step in self.failure_steps.items() if name in lost},
             grades=grades,
             fingerprints=dict(self.fingerprints),
             cut=cut_of(self.evidence),
@@ -2763,12 +2772,14 @@ async def _run_claims_phase(
                 )
                 raise
             else:
-                if isinstance(graded, str):
-                    phase.failures[name] = graded
+                if isinstance(graded, CriterionLoss):
+                    phase.failures[name] = graded.loss
+                    if graded.step is not None:
+                        phase.failure_steps[name] = graded.step
                 else:
                     phase.grades[name] = graded.grade
                     phase.tallies[name] = graded.tally
-                if not isinstance(graded, str) and graded.ground_failure is not None:
+                if not isinstance(graded, CriterionLoss) and graded.ground_failure is not None:
                     # Recorded on the grade and its tally; logged so an operator sees which step was lost and why.
                     log.warning(
                         "Eval run %s: claim criterion %s lost its ground step case=%s (%s): %s",
@@ -2778,7 +2789,7 @@ async def _run_claims_phase(
                         graded.tally.ground_loss,
                         graded.ground_failure,
                     )
-                if not isinstance(graded, str) and graded.web_failure is not None:
+                if not isinstance(graded, CriterionLoss) and graded.web_failure is not None:
                     log.warning(
                         "Eval run %s: claim criterion %s lost its web step case=%s (%s); truth stands: %s",
                         eval_run_id,
@@ -3431,6 +3442,7 @@ def assemble_completed_cell(
         judging_set_aside=judged.set_aside,
         claim_tallies=dict(judged.claims.tallies) if judged.claims is not None else {},
         claim_failures=dict(judged.claims.failures) if judged.claims is not None else {},
+        claim_failure_steps=dict(judged.claims.failure_steps) if judged.claims is not None else {},
         claim_fingerprints=dict(judged.claims.fingerprints) if judged.claims is not None else {},
         claim_cut=judged.claims.cut if judged.claims is not None else None,
         variant_key=variant.variant_key,
@@ -3582,6 +3594,7 @@ def _cut_short_cell(
         {
             "claim_tallies": dict(claims.tallies),
             "claim_failures": dict(claims.failures),
+            "claim_failure_steps": dict(claims.failure_steps),
             "claim_fingerprints": dict(claims.fingerprints),
             "claim_cut": claims.cut,
         }

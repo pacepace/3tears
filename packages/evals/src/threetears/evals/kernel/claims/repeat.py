@@ -212,6 +212,8 @@ async def repeat_grade(
         segment_sha256=tuple(text_sha256(segment.text) for segment in evidence.segments),
         documents_truncated=verification.documents_truncated,
         claims=graded_claims(claims, verification, calls_before=0, web=outcomes),
+        # The extraction is the first grade's, so what it dropped is too.
+        dropped=grade.dropped,
         web=web.records,
         ground_loss=verification.ground_loss,
         web_loss=web.loss,

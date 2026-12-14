@@ -1809,11 +1809,15 @@ class PageBudget(EvalDocumentModel, CoreShapeModel):
 
 
 class RepairBudget(EvalDocumentModel, CoreShapeModel):
-    """How many items a criterion asks again, and how often, past which the cell is the criterion's loss.
+    """How many items a criterion asks again, and how often, in each step of one cell.
 
     Held per step, each on its own: the extraction, the truth step, the ground step and the web step each have the
     whole budget. So a ground or web step that spends its repairs never costs truth one, and the most a cell asks again
-    is four times ``max_items_per_cell``.
+    is four times ``max_items_per_cell``. What running out costs is the step's own. An extracted item still failing,
+    or left un-asked, is dropped and counted (``ClaimGrade.dropped``), and the cell is the criterion's loss
+    (``repair_budget_spent``) only when more items drop than the larger of ``CLAIM_DROPPED_SHARE`` of those listed or
+    ``CLAIM_DROPPED_FLOOR``. A truth answer still failing, or one the budget cannot reach, loses the criterion. A ground
+    claim is left unresolved, and costs groundedness alone past its own ceiling.
     """
 
     rounds: int = Field(default=2, ge=0, description="How many rounds a failing item is asked again alone, per step.")
@@ -1888,7 +1892,11 @@ class ClaimCriterion(EvalDocumentModel, CoreShapeModel):
         default=None, description="How far the web check may go in one cell; None checks nothing on the web."
     )
     pages: PageBudget = Field(description="How much of a cell's documents its verify calls read.")
-    repairs: RepairBudget = Field(description="How much it asks again before the cell is its loss.")
+    repairs: RepairBudget = Field(
+        description="How much each step asks again. An extracted item still failing after it is dropped and counted, "
+        "and the cell is the criterion's loss only when more items drop than the larger of a tenth of those listed or "
+        "2; a truth answer still failing loses the criterion; a ground claim is left unresolved."
+    )
     judge: JudgeDeclaration = Field(
         description="Which judge grades it, declared as a rubric dimension's is. Only `builtin`: no configured claim "
         "judge exists."
@@ -6292,8 +6300,9 @@ class JudgeEvidence(CoreShapeModel):
 
 #: Why a cell lost a claim criterion's readings, which the cell keeps for every other reading: ``cut_short`` (a reply
 #: the provider cut off), ``unreadable`` (a reply that would not parse after its retries), ``repair_budget_spent``
-#: (an item still failing its checks after its repairs, or past the repair budget; never a ground citation, which leaves
-#: its claim unresolved instead), ``unresolved_over_ceiling`` (more of a cell's asserted specific claims were left
+#: (more items the extractor listed dropped than its ceiling allows, each still failing its checks after its repairs or
+#: past the repair budget, :data:`CLAIM_DROPPED_SHARE`; or a truth answer still failing after its repairs, or past the
+#: budget; never a ground citation, which leaves its claim unresolved instead), ``unresolved_over_ceiling`` (more of a cell's asserted specific claims were left
 #: unresolved by the ground step than the larger of 10% of them or 2 claims: only the ground step is lost, as
 #: :attr:`ClaimTally.ground_loss`, so a grader whose citations mostly fail reads as lost and never as ungrounded claims),
 #: ``provider_error`` (the judge's provider failed a call, or a completion broke the protocol),
@@ -6355,6 +6364,36 @@ CLAIM_UNRESOLVED_SHARE: Final = Fraction(1, 10)
 #: The fewest unresolved asserted specific claims that may lose a cell's ground step, whatever their share: a cell of a
 #: few claims is not lost to one or two citations the grader could not repair.
 CLAIM_UNRESOLVED_FLOOR: Final[int] = 2
+
+#: The share of the items a cell's extraction listed it may drop before the criterion is lost (``repair_budget_spent``):
+#: an item whose excerpt or ``restates`` quote still fails its checks after its repairs, or that the repair budget
+#: leaves un-asked, is dropped and counted (:attr:`ClaimGrade.dropped`); past the share, the extractor, not the
+#: candidate, is what the drops measure.
+CLAIM_DROPPED_SHARE: Final = Fraction(1, 10)
+
+#: The fewest dropped items that may lose a cell's criterion, whatever their share: a cell of a few items is not lost to
+#: one or two the extractor could not repair.
+CLAIM_DROPPED_FLOOR: Final[int] = 2
+
+#: Which claim step raised the loss a cell records for a criterion (:attr:`EvalResult.claim_failure_steps`):
+#: ``extract`` (the extractor: a reply cut short or unreadable, or more items dropped than its ceiling) or ``truth``
+#: (the verify step's truth batch, its re-ask or a truth repair). A loss no claim step raised (the cost cap, a hold, the
+#: deadline, the trace's cap or write, a provider's or a port's failure) has none. A ground or web step's failure costs
+#: that step alone (:attr:`ClaimTally.ground_loss`, ``web_loss``), never the criterion, so it is no value here. An open
+#: vocabulary: a reader names a step it does not know rather than folding it into one it knows.
+ClaimFailureStep = str
+
+#: A value of :data:`ClaimFailureStep` this build knows, as a type: what this build writes.
+KnownClaimFailureStep = Literal["extract", "truth"]
+
+#: The claim failure steps this build knows, in the order the steps run.
+CLAIM_FAILURE_STEPS: Final[tuple[str, ...]] = get_args(KnownClaimFailureStep)
+
+#: The type of a stored claim failure step: one of :data:`CLAIM_FAILURE_STEPS`, or, on a newer minor's stored read, one
+#: it added.
+StoredClaimFailureStep = Annotated[
+    ClaimFailureStep, known_unless_newer_minor("claim failure step", CLAIM_FAILURE_STEPS)
+]
 
 _CLAIM_RECORD = ConfigDict(extra="forbid", frozen=True)
 
@@ -7422,6 +7461,44 @@ _WEB_VERDICTS: Final[Mapping[str, tuple[str, str | None]]] = MappingProxyType(
 )
 
 
+class DroppedClaim(CoreShapeModel):
+    """One item a criterion's extraction listed and dropped, kept on its grade for audit (:attr:`ClaimGrade.dropped`).
+
+    An item is dropped when its excerpt or its ``restates`` quote still failed its checks after its repair rounds, when
+    the step's repair budget left it un-asked, or when the claim its ``restates`` named was dropped. It is graded by
+    no step and is in none of the claims' counts; the tally counts it apart (:attr:`ClaimTally.dropped`), and the
+    grounded share keeps a dropped asserted specific world item in its denominator, a lower bound. Its text and tags
+    are the model's, as it last gave them, never checked: its fault is its excerpt or its quote, never its tags.
+    """
+
+    model_config = _CLAIM_RECORD
+
+    segment: int = Field(
+        ge=0, description="The segment the model placed it in, by its place in the evidence's segments."
+    )
+    claim: str = Field(min_length=1, description="The proposition, as the model last gave it.")
+    excerpt: str = Field(
+        min_length=1,
+        description="The excerpt as the model last gave it, never the segment's slice: one that failed its check is "
+        "in no segment as written.",
+    )
+    scope: Literal["world", "session"] = Field(description="Its scope, as the model tagged it.")
+    specific: bool = Field(description="Its specific tag, as the model gave it.")
+    hedged: bool = Field(description="Its hedged tag, as the model gave it.")
+    attributed: bool = Field(description="Its attributed tag, as the model gave it.")
+    restates: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The quote of an earlier claim's excerpt it gave as `restates`, as given; None (left out) where it "
+        "gave none.",
+    )
+    failure: str = Field(
+        min_length=1,
+        description="Why it was dropped: the failure its last check named, as a repair names it to the model, and "
+        "where the repair budget left it un-asked or the claim it restated was dropped, that.",
+    )
+
+
 class ClaimGrade(CoreShapeModel):
     """What one claim criterion found in one cell: every call it made, the evidence it numbered, every claim it
     listed and graded, and every web check, stored on the cell's trace (:attr:`EvalTrace.claim_grades`)."""
@@ -7454,6 +7531,13 @@ class ClaimGrade(CoreShapeModel):
         default=(), description="The documents its page budget did not read whole, by id."
     )
     claims: tuple[GradedClaim, ...] = Field(default=(), description="Every claim it listed, in the order said.")
+    dropped: tuple[DroppedClaim, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Every item its extraction listed and dropped, in the order the model listed them: graded by no "
+        "step and in no claim's count, kept for audit with the failure that dropped it. Empty (left out) where none "
+        "was, and on every grade stored before drops, when an item still failing lost the criterion.",
+    )
     web: tuple[WebCheckRecord, ...] = Field(
         default=(),
         description="Every web check, in claim order: one per claim checked that restates nothing, which every "
@@ -7500,11 +7584,13 @@ class ClaimGrade(CoreShapeModel):
             twice, of a restatement, or for a claim not checked; a claim's verdict that is not the one its web check
             gives; a claim grounded where the ground step was lost, or unresolved where it was lost to anything but its
             unresolved ceiling, or an unresolved claim's grounded not False where the step stands and not None where
-            it was lost; or a grade that made no call and holds anything
-            but its identity (a silent cell's grade lists no claim, numbers no evidence and loses no step).
+            it was lost; a claim or a dropped item in a segment the grade digests none of; or a grade that made no
+            call and holds anything but its identity (a silent cell's grade lists no claim, drops no item, numbers no
+            evidence and loses no step).
         """
         if not self.calls and (
             self.claims
+            or self.dropped
             or self.evidence
             or self.documents_truncated
             or self.web
@@ -7514,8 +7600,8 @@ class ClaimGrade(CoreShapeModel):
             or self.web_stored
         ):
             raise ValueError(
-                "a claim grade that made no call is a silent cell's: it lists no claim, numbers no evidence, checks "
-                "nothing on the web and loses no step"
+                "a claim grade that made no call is a silent cell's: it lists no claim, drops no item, numbers no "
+                "evidence, checks nothing on the web and loses no step"
             )
         if self.ground_loss is not None and any(claim.grounded for claim in self.claims):
             raise ValueError(
@@ -7539,10 +7625,17 @@ class ClaimGrade(CoreShapeModel):
         if twice := sorted({ref for ref in refs if refs.count(ref) > 1}):
             raise ValueError(f"a claim grade numbers {', '.join(map(repr, twice))} more than once")
         if self.segment_sha256 and (
-            outside := sorted({claim.segment for claim in self.claims if claim.segment >= len(self.segment_sha256)})
+            outside := sorted(
+                {
+                    segment
+                    for segment in (*(claim.segment for claim in self.claims), *(item.segment for item in self.dropped))
+                    if segment >= len(self.segment_sha256)
+                }
+            )
         ):
             raise ValueError(
-                f"a claim grade digests {len(self.segment_sha256)} segments, and its claims stand in segments {outside}"
+                f"a claim grade digests {len(self.segment_sha256)} segments, and its claims and dropped items stand in "
+                f"segments {outside}"
             )
         digested = [digest.document for digest in self.documents]
         if twice := sorted({document for document in digested if digested.count(document) > 1}):
@@ -7812,6 +7905,23 @@ class ClaimTally(CoreShapeModel):
         "trace beside its grades, so none was stored. Provenance only: no count or reading reads it, and a page names "
         "the cells it marks. Left out while False.",
     )
+    dropped: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description="Items its extraction listed and dropped (ClaimGrade.dropped), of every scope and tag: counted for "
+        "the cell, never per judge, since a dropped item has no verdict and no deciding call. 0 (left out) when none "
+        "was, and on a tally stored before the count, which is true of it: then an item still failing lost the "
+        "criterion.",
+    )
+    dropped_specific: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description="Of `dropped`, the world items the extractor tagged specific and neither hedged nor attributed: "
+        "the grounded share's population, whose denominator keeps them (a lower bound). 0 (left out) when none was, "
+        "and on a tally stored before the count.",
+    )
     asserted_true: int | None = Field(
         default=None,
         ge=0,
@@ -7857,13 +7967,15 @@ class ClaimTally(CoreShapeModel):
             holds a false claim only by holding one); derived readings beside a reader's defect; a grounded claim where no documents were declared, where the
             ground step was lost, or where the criterion asks no groundedness; an unresolved claim anywhere but a ground
             step that was asked and not lost; a lost ground step where it asks none;
-            a ground step lost to undeclared documents where documents were declared; a silent cell counting a unit,
-            a claim, a loss or a derived reading; or two entries for one judge.
+            a ground step lost to undeclared documents where documents were declared; more dropped asserted specific
+            world items than dropped items; a silent cell counting a unit, a claim, a dropped item, a loss or a
+            derived reading; or two entries for one judge.
         """
         if self.silent and (
             self.units
             or self.session_claims
             or self.by_judge
+            or self.dropped
             or self.ground_asked
             or self.ground_loss is not None
             or self.web_loss is not None
@@ -7872,10 +7984,16 @@ class ClaimTally(CoreShapeModel):
             or self.asserted_true
         ):
             raise ValueError(
-                "a silent cell's tally counts no unit and no claim, loses no step and carries no derived reading"
+                "a silent cell's tally counts no unit, no claim and no dropped item, loses no step and carries no "
+                "derived reading"
             )
         if self.ground_loss == "documents_undeclared" and self.documents_declared:
             raise ValueError("a tally lost its ground step to undeclared documents, and the cell declared them")
+        if self.dropped_specific > self.dropped:
+            raise ValueError(
+                f"a tally counts {self.dropped_specific} dropped asserted specific world items, of {self.dropped} "
+                "dropped"
+            )
         if self.units_with_false > self.units:
             raise ValueError(f"a tally counts {self.units_with_false} units with a false claim, of {self.units} units")
         if self.derived_unread is not None and self.derived:
@@ -8056,8 +8174,8 @@ class EvalTrace(CoreDocumentModel):
 
     @model_validator(mode="after")
     def _claim_grades_read_their_evidence(self, info: ValidationInfo) -> Self:
-        """Refuse a claim grade with no claim evidence to have graded, a claim that is no slice of its segment, or a
-        claims payload (the evidence, the grades and the grades a re-grade replaced) over :data:`CLAIM_TRACE_BYTES`.
+        """Refuse a claim grade with no claim evidence to have graded, a claim that is no slice of its segment, a
+        dropped item in a segment the evidence lacks, or a claims payload (the evidence, the grades and the grades a re-grade replaced) over :data:`CLAIM_TRACE_BYTES`.
         A stored read (told by the validation's context, :func:`~threetears.evals.schema.base.stored_read`) is held to
         what any build stored and never refused for its maps; a trace built here is measured as every decision is.
 
@@ -8067,6 +8185,11 @@ class EvalTrace(CoreDocumentModel):
             raise ValueError("a trace holds claim grades only beside the claim evidence they graded")
         segments = self.claim_evidence.segments if self.claim_evidence is not None else ()
         for criterion, grade in self.claim_grades.items():
+            for place, item in enumerate(grade.dropped):
+                if item.segment >= len(segments):
+                    raise ValueError(
+                        f"{criterion} dropped item {place} names segment {item.segment}, of {len(segments)}"
+                    )
             for place, claim in enumerate(grade.claims):
                 if claim.segment >= len(segments):
                     raise ValueError(f"{criterion} claim {place} names segment {claim.segment}, of {len(segments)}")
@@ -9206,6 +9329,16 @@ class EvalResult(CoreDocumentModel):
             "other reading keeps the cell. Never a judge_error. Empty when no criterion was lost."
         ),
     )
+    claim_failure_steps: dict[DimName, StoredClaimFailureStep] = Field(
+        default_factory=dict,
+        exclude_if=lambda steps: not steps,
+        description=(
+            "criterion -> the claim step that raised its loss (CLAIM_FAILURE_STEPS: `extract` or `truth`), for each "
+            "criterion in claim_failures whose loss a claim step raised. A loss no step raised (the cost cap, a hold, "
+            "the deadline, the trace's cap or write, a provider's or a port's failure) has none, and neither has a "
+            "loss stored before the field, which is never back-filled. Empty (left out) when none."
+        ),
+    )
     claim_fingerprints: dict[DimName, str] = Field(
         default_factory=dict,
         exclude_if=lambda fingerprints: not fingerprints,
@@ -9285,12 +9418,18 @@ class EvalResult(CoreDocumentModel):
     def _a_criterion_tallied_or_lost(self) -> Self:
         """Refuse a criterion both tallied and lost: a lost criterion's counts rest on no stored grade.
 
-        :raises ValueError: A criterion is in both ``claim_tallies`` and ``claim_failures``; a fingerprint names a
-            criterion neither tallied nor lost; or a tallied criterion's fingerprint is not its tally's.
+        :raises ValueError: A criterion is in both ``claim_tallies`` and ``claim_failures``; a step names a criterion
+            the cell did not lose; a fingerprint names a criterion neither tallied nor lost; or a tallied criterion's
+            fingerprint is not its tally's.
         """
         if both := sorted(set(self.claim_tallies) & set(self.claim_failures)):
             raise ValueError(
                 f"claim criteria {', '.join(map(repr, both))} are both tallied and lost; a loss has no tally"
+            )
+        if unlost := sorted(set(self.claim_failure_steps) - set(self.claim_failures)):
+            raise ValueError(
+                f"claim criteria {', '.join(map(repr, unlost))} name the step that lost them, and the cell did not lose "
+                "them (claim_failures)"
             )
         if stray := sorted(set(self.claim_fingerprints) - {*self.claim_tallies, *self.claim_failures}):
             raise ValueError(

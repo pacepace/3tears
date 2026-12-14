@@ -38,7 +38,7 @@ from threetears.evals.kernel.claims.derived import ClaimDerivation, claim_deriva
 from threetears.evals.kernel.capped_completion import call_ceiling, refresh_prices
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
-from threetears.evals.kernel.claims.grading import GradedCriterion, finish_web_step, grade_or_loss
+from threetears.evals.kernel.claims.grading import CriterionLoss, GradedCriterion, finish_web_step, grade_or_loss
 from threetears.evals.kernel.claims.web import SearchBill, query_price, search_bill, send_search
 from threetears.evals.kernel.usage_capture import ExternalRateTable
 from threetears.evals.schema.web_search import WebSearch, WebSearchResult
@@ -533,8 +533,8 @@ async def _rejudge_held(
                 for name, sink in sinks.items()
                 if (
                     record := sink.kept(
-                        lost=isinstance(outcome := regraded[name], str),
-                        grade=None if isinstance(outcome, str) else outcome.grade,
+                        lost=isinstance(outcome := regraded[name], CriterionLoss),
+                        grade=None if isinstance(outcome, CriterionLoss) else outcome.grade,
                     )
                 )
                 is not None
@@ -780,13 +780,13 @@ async def _regrade_claims(
     result_id: str,
     derivations: Mapping[str, ClaimDerivation],
     sinks: dict[str, ClaimCallSink],
-) -> dict[str, GradedCriterion | str]:
+) -> dict[str, GradedCriterion | CriterionLoss]:
     """Grade each criterion a claims re-judge grades again, whole, and finish each lost web step, in the template's
     order, beside the grades the trace keeps.
 
     :param sinks: The caller's: criterion -> where each criterion graded again whole writes its calls and the failure
         that lost it, as the judge phase's grade does.
-    :return: criterion -> its grade, or its loss.
+    :return: criterion -> its grade, or its loss and the claim step that raised it.
     :raises CompletionProtocolDefect: A completion in an extraction, a truth call or a web call breaks the protocol.
     :raises ApparatusError: The rig could not serve a call or a search.
     """
@@ -797,9 +797,9 @@ async def _regrade_claims(
     # The grades the trace keeps when it is written: every one kept before, and under today's definition each grade a
     # criterion graded again replaces (apply_claim_regrade). The trace's cap counts them beside the new grades.
     replaced = kept_after_regrade(inputs)
-    regraded: dict[str, GradedCriterion | str] = {}
+    regraded: dict[str, GradedCriterion | CriterionLoss] = {}
     for name in (name for name in criteria if name in {*inputs.regrade, *inputs.web_steps}):
-        outcome: GradedCriterion | str
+        outcome: GradedCriterion | CriterionLoss
         client.holding(name)
         if name in inputs.web_steps:
             # A completed grade: its truth and ground steps stand, and only the web step it lost is finished.
@@ -831,7 +831,7 @@ async def _regrade_claims(
                 replaced=replaced,
             )
         regraded[name] = outcome
-        if not isinstance(outcome, str):
+        if not isinstance(outcome, CriterionLoss):
             graded[name] = outcome.grade
             if outcome.ground_failure is not None:
                 # Recorded on the grade and its tally; logged so an operator sees which step was lost and why.
