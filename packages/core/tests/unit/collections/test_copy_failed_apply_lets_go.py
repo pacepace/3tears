@@ -22,7 +22,7 @@ import subprocess
 from pathlib import Path
 
 import numpy as np
-import pyarrow as pa
+import pyarrow as pa  # type: ignore[import-untyped]
 import pytest
 
 from packages.core.tests.unit.collections import copy_hooks

@@ -247,6 +247,7 @@ Nothing here knows who reads a page: work is caused by a data change, never by a
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -713,6 +714,7 @@ async def _pass(
     start: CutPosition | None = None,
     choice: VersionChoice | None = None,
     live: Mapping[str, Any] | None = None,
+    rekeyed: Rekeyed | None = None,
 ) -> CutWrite:
     """the cut's pass (:func:`_read_and_write`), unless its listing records no position for a table the pass reads
     to (``at.wanted``): a table the set gained after the cut was written; or its files record another definition than
@@ -732,7 +734,7 @@ async def _pass(
     elif _listed_unfit(cut, standing, spec):
         answer = CutWrite(cut, Wrote.REDEFINED, _NO_COSTS, own_read=start is not None)
     else:
-        answer = await _read_and_write(at, writer, spec, cut, standing, made, shared, start, choice, live)
+        answer = await _read_and_write(at, writer, spec, cut, standing, made, shared, start, choice, live, rekeyed)
     return answer
 
 
@@ -761,15 +763,25 @@ async def _read_and_write(
     start: CutPosition | None,
     choice: VersionChoice | None,
     live: Mapping[str, Any] | None,
+    rekeyed: Rekeyed | None = None,
 ) -> CutWrite:
     """the reads and the write, inside one tally (``making``), so the L3 requests of all of them are counted. With
     ``shared`` (a set's one read, :func:`update_set`) the cut's keys are taken from it and it is not closed here;
     otherwise the cut's own range is read from ``start`` (the listing's, by default) and closed with the pass. ``choice``
     is the cut's own (:class:`VersionChoice`), the same on either path; None for the defaults. ``live`` is the cut's
     live record when the caller already read it under the claim (the write takes its number from it, no read again);
-    None reads it at the write."""
+    None reads it at the write.
+
+    **A reset's keys** (``moved_keys(whole_on_reset=)``). The cut's own read is asked with its choice's
+    :attr:`VersionChoice.whole_on_reset`: a table whose range clears the whole table is then read for its files' words
+    alone, no key, since the cut is answered :attr:`Wrote.RESET`, or a table that cannot advance, and neither reads a
+    key. A set's one read left such a table's keys unread (:attr:`MovedKeys.keys_unread`) is taken from ``rekeyed``
+    instead by a cut writing the reset as a delta (``whole_on_reset`` False): the set's range read again with every
+    key, once for the set, its job counted on the first cut that asked."""
     owned = shared is None
+    chosen = VersionChoice() if choice is None else choice
     moved = shared
+    counted: MovedKeys | None = None
     if moved is None:
         moved = await moved_keys(
             made.pool,
@@ -781,9 +793,16 @@ async def _read_and_write(
             list_workers=at.list_workers,
             asks=at.asks,
             walks=at.walks,
+            whole_on_reset=chosen.whole_on_reset,
         )
-    counted = moved if owned else _unread(moved)
-    chosen = VersionChoice() if choice is None else choice
+        counted = moved
+    elif moved.keys_unread and not chosen.whole_on_reset:
+        if rekeyed is None:
+            raise ValueError("a set's read left a reset's keys unread, and nothing reads them again")
+        moved, first = await rekeyed.keys(made.pool)
+        counted = moved if first else None
+    if counted is None:
+        counted = _unread(moved)
     rows: MovedRows | None = None
     # the caller's number is the one the cut's listing names already (:func:`_number_listed`): nothing written
     listed = False
@@ -2429,6 +2448,50 @@ async def _cleared(positions: KvBucketLike, cut: CutKey, upto: CutPosition, pref
         return False
 
 
+class Rekeyed:
+    """a set's range read again with every key (``moved_keys(whole_on_reset=False)``), once for the set, for a cut
+    writing a reset as a delta when the set's one read left a reset table's keys unread
+    (:attr:`MovedKeys.keys_unread`). The first cut asking reads it, in its own tally; every later cut takes the same
+    read. Its segment is the set's to close (:meth:`aclose`), once every cut has read from it; given the pass's walks
+    (``UpdatePass.walks``) the read is one of theirs, a range another set's read walked with every key lent, not walked
+    again, and a result holding a walk the walks' to close (:attr:`MovedKeys.kept`).
+
+    WHY lazily, not decided before the read: each cut's choice is asked under its claim, after the set's read named the
+    cut; a set whose cuts all write a reset whole (the reports' browser files) never reads a reset's keys, and a cut
+    writing it as a delta still gets every key of the range, as one read of the set gave before.
+    """
+
+    def __init__(self, read: Callable[[JobPool], Awaitable[MovedKeys]]) -> None:
+        self._read = read
+        self._lock = asyncio.Lock()
+        self._moved: MovedKeys | None = None
+
+    async def keys(self, pool: JobPool) -> tuple[MovedKeys, bool]:
+        """the range's every key, read on ``pool`` by the first cut asking.
+
+        :param pool: the asking cut's measured pool (its tally counts the read's job when it is the first)
+        :ptype pool: JobPool
+        :return: the read, and whether this call made it
+        :rtype: tuple[MovedKeys, bool]
+        """
+        async with self._lock:
+            first = self._moved is None
+            if self._moved is None:
+                self._moved = await self._read(pool)
+            moved = self._moved
+        return moved, first
+
+    async def aclose(self) -> None:
+        """the read's segment let go, off the loop (as the set's own read is); nothing when it was never read, or
+        when the pass's walks keep it (:attr:`MovedKeys.kept`: they close it after every set).
+
+        :return: nothing
+        :rtype: None
+        """
+        if self._moved is not None and self._moved.segment is not None and not self._moved.kept:
+            await self._moved.segment.aclose()
+
+
 async def update_set(
     positions: KvBucketLike,
     lease: KVLease | None,
@@ -2548,6 +2611,10 @@ async def update_set(
     )
     if position is None or reaches(Recorded(reached=position), at.wanted):
         return nothing
+    # WHY a reset's keys are left unread when the caller gives choices (dev replay, 2026-12-12): after a data reset each
+    # set's one read decoded 15 to 17 million key rows (about 45 s a pod a reset, each of 21 sets) and every cut was
+    # answered the reset, which reads no key. Given no choice every cut writes a reset as a delta (the default), so the
+    # keys are read as before; given choices, a cut writing it as a delta reads them once for the set (``rekeyed``)
     async with making(at.pool) as made:
         moved = await moved_keys(
             made.pool,
@@ -2559,7 +2626,23 @@ async def update_set(
             list_workers=at.list_workers,
             asks=at.asks,
             walks=at.walks,
+            whole_on_reset=choices is not None,
         )
+
+    async def every_key(pool: JobPool) -> MovedKeys:
+        return await moved_keys(
+            pool,
+            at.reader,
+            _sources(at),
+            position,
+            at.wanted,
+            at.delta_root,
+            list_workers=at.list_workers,
+            asks=at.asks,
+            walks=at.walks,
+        )
+
+    rekeyed = Rekeyed(every_key)
     try:
         read_costs = made.costs(moved, [])
         named = _named(moved, specs, rule, at.every)
@@ -2615,7 +2698,7 @@ async def update_set(
                         live = None if choices is None else await _claim_read(_live_of(writer, set_name, cut.cut))
                         choice = None if live is None or choices is None else await choices(cut, live)
                         written = await _pass(
-                            at, writer, specs[cut.cut], cut, standing, tally, shared, start, choice, live
+                            at, writer, specs[cut.cut], cut, standing, tally, shared, start, choice, live, rekeyed
                         )
             except CutFailure:
                 raise
@@ -2647,9 +2730,12 @@ async def update_set(
     finally:
         # awaited, freed off the loop: the set's one read closed on the loop thread was part of the stalls measured at
         # :func:`_read_and_write`'s close
-        if moved.segment is not None and not moved.kept:
-            # a result holding the pass's walk is the walks' to close (``moved_keys.RangeWalks``), after every set
-            await moved.segment.aclose()
+        try:
+            if moved.segment is not None and not moved.kept:
+                # a result holding the pass's walk is the walks' to close (``moved_keys.RangeWalks``), after every set
+                await moved.segment.aclose()
+        finally:
+            await rekeyed.aclose()
     updates = tuple(CutUpdate(outcome, done.get(outcome.cut), failed.get(outcome.cut)) for outcome in outcomes)
     reached: CutPosition | None = None
     advanced = False

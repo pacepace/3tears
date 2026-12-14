@@ -19,6 +19,26 @@ where it was raised stays with it as a note. No collection is added. Proven by
 `test_copy_failed_apply_lets_go.py`: after a refused apply no process maps or holds open a removed store file (68
 files, about 125 MB, before), and the store's count is what its directory holds.
 
+### core: a pin that follows versions of the same data, so a pin across a run of merges keeps no superseded file
+
+**Fixed** (cobalt dev, 2026-12-14: both reports pods refused every change from 10:46:10Z, "no room to grow a piece to
+50,045,252 bytes in 8,589,934,592 bytes"). The cache tools' index pin, taken on the first tier merge after a change,
+kept that version while the copy published a merge a second on it, and with it every part the merges rewrote: 1.9 GiB
+on each pod. `SharedArrowStore.follow` (and `afollow`) now takes a `FollowingPin`: a lease that the store moves onto
+each version published as holding exactly the pinned one's data, the newer leased before the older is let go. A
+publish says so with `publish(..., same_data=True)`, recorded in the version's own directory (`.same-data`, naming
+its base; never carried into a later version). `SharedCopyBackend.merge` (tier merges and packings) is the only
+publish that says so: a change, its let-go, a whole change landed a state at a time and a whole settle keep their
+base's mark while changing rows, and a pin never crosses them. The move is the publish's own work, a fixed few calls
+a publish (one keyed read of the record, one lease taken and one let go a pin), never a version's files. A reader
+holds the version it took from the pin (`FollowingPin.lease`/`alease`) until it lets it go. `status()` says
+`pins_following` and `pins_moved`.
+
+**Added.** `threetears.core.shared_arrow.FollowingPin`; `SharedArrowStore.follow`, `afollow`; `publish`'s `same_data`.
+
+**Consumers.** Reports' scope-version pins switch to `follow` to stop keeping superseded files. A version written by
+an older build carries no record and is never followed: a pin on it stays where it is, as every pin did before.
+
 ### core: a pool worker freezes its start heap, so the release after a big job walks only what jobs made
 
 **Fixed** (hub broker, 2026-12-13: a 12 MB copy came back in 165-225 ms where its own work took 35-45 ms, 3.3-6.1x its
@@ -487,6 +507,24 @@ another database's, said by `EpochGenerationReader.changes_after` only when ever
 up this database's older records of the key too); otherwise the range stays `list_behind_log`. A record of this
 database the walk finds is answered among the range's records; one the log lost, named by a later record of its key,
 still refuses. No new read: the walk and the newest read are the ones the rule already made. **Consumers:** nothing.
+
+### core: a set's read after a reset reads no key of the reset table when its cuts write a reset whole
+
+**Changed** (cobalt dev replay 2026-12-12: after a data reset each report set's one read decoded 15 to 17 million key
+rows of the range, about 45 s a pod a reset for each of 21 sets, then answered every cut `Wrote.RESET` and dropped
+the keys). `moved_keys` takes `whole_on_reset` (default False, as before). With it, a table whose range the durable
+list names a reset in (the entries' `reset`, already read with the range) has its files read for their words alone
+(`delta_files.read_delta_file_facts`: the same checksum, metadata and column checks as `read_delta_key_rows`, no key
+column decoded); when the files taken clear the whole table no key is read (`MovedTable.keys_unread`,
+`MovedKeys.keys_unread`), else the range is read again for its keys as ever. Every record is judged as before, so the
+verdict, reach, prefixes and cuts named are a read of every key's. `update_set` reads so when given `choices`, and a cut
+whose choice writes the reset as a delta (`whole_on_reset` False) takes every key from one read again of the set's range
+(`cut_updates.Rekeyed`, once a set); a cut's own read and `write_cut_update` read with the cut's own choice. Every
+cut's answer is unchanged; the set's `read_costs.rows_read` drops by the reset table's key rows. A prefix naming a
+locator value in a range read so is filed with no key to place it (`clears_every_cut` may count it). With the pass's
+shared walks (`moved_keys.RangeWalks`) a walk left without its keys is lent only to a read of the same source that
+also writes the reset whole, and the read again for a cut writing it as a delta is one of the pass's walks (a range
+another set walked with every key is lent, not walked again). **Consumers:** nothing.
 
 ### core: a quiet mark followed by a write of its table no longer refuses the cuts that read it
 

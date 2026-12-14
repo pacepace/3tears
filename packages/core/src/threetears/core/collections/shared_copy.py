@@ -9570,7 +9570,12 @@ class SharedCopyBackend:
                 if outcome.index is not None or outcome.index_dropped:
                     index = None if outcome.index is None else segment.files[outcome.index]
                     tables[f"{_PACKED_PREFIX}{table}"] = Parts(_INDEX, {WHOLE_PART: index})
-                await asyncio.to_thread(self._store.publish, version, tables, base=current.name)
+                # the one publish that holds its base's data exactly (a tier merge or a packing: parts rewritten, no
+                # row a read answers changed), so a pin on the base follows it (``shared_arrow.FollowingPin``). Every
+                # other publish here (a change, its let-go, a whole change landed a state at a time, a whole settle)
+                # changes rows while keeping its base's mark, and is never said to
+                base = current.name
+                await asyncio.to_thread(lambda: self._store.publish(version, tables, base=base, same_data=True))
                 files = await asyncio.to_thread(lambda: len(version_files(self._store.root, version)))
             finally:
                 await asyncio.to_thread(segment.close)
