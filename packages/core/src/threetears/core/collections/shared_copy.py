@@ -56,9 +56,13 @@ stamped``); a change replacing held rows one for one writes each in its row's pl
 in Arrow's kernels and NumPy over the row numbers, never a Python object a row or a key: Python objects here are one a
 table, a part or a page.
 
-**An instant in a key.** A table's key columns named in ``instants`` hold an instant as text in one spelling
-(``arrow_keys.stored_instants``, in Arrow), of the rows and the keys alike: a key a change record names
-(``2026-11-03T23:59:00.000000+00:00``) finds the row the rail wrote (``2026-11-03T23:59:00Z``).
+**An instant in one spelling.** A table's ``timestamptz`` columns named in ``instants``, its key's or not, hold an
+instant as text in one spelling (``arrow_keys.instants_respelled``, in Arrow), of the rows a change writes and the
+keys alike: a key a change record names (``2026-11-03T23:59:00.000000+00:00``) finds the row the rail wrote
+(``2026-11-03T23:59:00Z``), and a column outside the key holds one text for one instant whichever path wrote its row.
+Rows already held keep their text until a change writes them with another instant (``arrow_keys.held_spellings``), so
+a respelling is never a change: no column token moves for it, no part is rewritten for it, nothing is read for it.
+A full's part files loaded as they are keep the writer's text; only an instant in the key keeps a table off that path.
 
 **A key held as text in one spelling.** A table's key columns named in ``canonical`` (a ``NUMERIC`` or a UUID the
 copy holds as the rail's text) are kept in their type's one spelling (``arrow_keys.canonical_texts``: ``1.50`` is
@@ -173,7 +177,8 @@ from threetears.core.arrow_keys import (
     spliced_order,
     states_key_order,
     instant_seconds,
-    stored_instants,
+    held_spellings,
+    instants_respelled,
 )
 from threetears.core.collections.copy_pieces import (
     PARTS,
@@ -1301,8 +1306,8 @@ class ApplyPlan:
     :ivar whole: the tables the change replaces whole
     :ivar hooks: the product's hooks; None for none
     :ivar merges: the tier merges a per-run table's whole change lands in (:class:`MergePolicy`)
-    :ivar instants: each table and its key columns holding an instant as text, kept in one spelling
-        (``arrow_keys.stored_instants``)
+    :ivar instants: each table and its ``timestamptz`` columns held as text, its key's or not, kept in one spelling
+        (``arrow_keys.instants_respelled``)
     :ivar reloads: the tables a reload staged, put in place of the version's before the pages apply over them
         (:meth:`SharedCopyBackend.publish_reload`); none for a change
     :ivar pack_below: a split table's scope value under this many bytes is packed (the copy's ``pack_below``,
@@ -2742,11 +2747,10 @@ def _under(rows: pa.Table, schema: pa.Schema) -> pa.Table:
 
 
 def _respelled(page: pa.Table, instants: Collection[str], canonical: Mapping[str, str] = EMPTY) -> pa.Table:
-    """a page with each of its instant key columns in its stored spelling (``arrow_keys.stored_instants``) and each
-    canonical key column in its type's one spelling (``arrow_keys.canonical_texts``)."""
-    for column in sorted(instants):
-        if column in page.column_names:
-            page = page.set_column(page.column_names.index(column), column, stored_instants(page[column]))
+    """a page with each of its instant columns, its key's or not, in their one spelling
+    (``arrow_keys.instants_respelled``) and each canonical key column in its type's one spelling
+    (``arrow_keys.canonical_texts``)."""
+    page = instants_respelled(page, instants)
     for column, cast in sorted(canonical.items()):
         if column in page.column_names:
             page = page.set_column(page.column_names.index(column), column, canonical_texts(page[column], cast))
@@ -2766,7 +2770,7 @@ def _settled(
     a key whose last page is a leave page (:data:`LEAVE`) is neither: the change leaves it as held. A key whose last
     page is a drops page (:data:`DROPS`) is deleted and named among the dropped too.
 
-    An instant in the key (``instants``) is kept in one spelling, of the rows and of the keys alike, so a key a change
+    An instant (``instants``, in the key or not) is kept in one spelling, of the rows and of the keys alike, so a key a change
     record names (``key_text``: ``2026-11-03T23:59:00.000000+00:00``) finds the row the rail wrote
     (``2026-11-03T23:59:00Z``), and a row a warehouse export loaded (``2026-11-03T23:59:00``, read as UTC) is the
     rail's row of that key.
@@ -2780,7 +2784,7 @@ def _settled(
     :ptype key: Sequence[str]
     :param pages: each page's kind and rows, in order
     :ptype pages: Sequence[tuple[str, pa.Table]]
-    :param instants: its key columns holding an instant as text
+    :param instants: its ``timestamptz`` columns held as text, its key's or not
     :ptype instants: Collection[str]
     :param canonical: its key columns held as text in one spelling, and their SQL types
     :ptype canonical: Mapping[str, str]
@@ -2792,7 +2796,8 @@ def _settled(
     :rtype: _Settled
     """
     key_schema = pa.schema([schema.field(column) for column in key])
-    by_epoch = whole and bool(instants) and EPOCH_COLUMN in schema.names
+    # two spellings of one instant are two keys only where the instant is in the key (_newest_first's why)
+    by_epoch = whole and not frozenset(instants).isdisjoint(key) and EPOCH_COLUMN in schema.names
     rows: list[pa.Table] = []
     events: list[pa.Table] = []
     epochs: list[pa.Array | pa.ChunkedArray] = []  # function-local: each event's row epoch, null for a key's
@@ -4577,6 +4582,7 @@ def _spliced_part(
     result: _Result,
     newer: _Newer | None = None,
     leaving_at: np.ndarray | None = None,
+    spelled: Collection[str] = frozenset(),
 ) -> _Spliced | None:
     """a held part in key order with a change applied by key: its rows of the keys the change names found by search
     (``arrow_keys.key_places``, the keys held in this part alone), the rows it writes spliced in at their places
@@ -4611,6 +4617,9 @@ def _spliced_part(
     :param leaving_at: the part's rows of the keys the change moves out of it, found before (:func:`_moved_newer`);
         None finds them here
     :ptype leaving_at: np.ndarray | None
+    :param spelled: the table's instant columns outside its key: a written row replacing a held row of the same
+        instant keeps the held text (``arrow_keys.held_spellings``), so a respelling leaves the column as held
+    :ptype spelled: Collection[str]
     :return: the part rewritten; None for a part not saying it is in key order, or a change naming a null key, which
         the caller rewrites as before (:func:`_part_rows`), that part alone
     :rtype: _Spliced | None
@@ -4666,6 +4675,8 @@ def _spliced_part(
         # column itself (never copied, its token kept), proven by the changed rows' own values
         at = held.take(pa.array(spliced.replaced))
         result.stamped += count * held.num_columns
+        if spelled:
+            ordered = held_spellings(ordered, at, spelled)
         index = None
         columns: list[pa.ChunkedArray | pa.Array] = []
         same: set[str] = set()
@@ -4706,6 +4717,9 @@ class _Result:
     base: Mapping[str, Any] = EMPTY
     #: each copied table's rule: a part of one is marked in key order when its rows are (:func:`_order_marked`)
     rules: Mapping[str, PartRule] = EMPTY
+    #: each table's instant columns (:attr:`_Tables.instants`): a part written over its held part, row for row, keeps
+    #: a held row's text where the instant is unchanged (``arrow_keys.held_spellings``)
+    instants: Mapping[str, frozenset[str]] = EMPTY
     written_bytes: int = 0
     #: each part written and its file's bytes, the last write's
     sizes: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -4938,9 +4952,14 @@ class _Result:
                     f"{table}'s part {part!r} is not in key order {list(key)} with each key once after its newest rows "
                     "were kept: a copy never publishes a part that does not say so"
                 )
-        if same is None and held is not None and _map(held.path).num_rows == marked.num_rows:
+        if same is None and held is not None and (base_rows := _map(held.path)).num_rows == marked.num_rows:
             # stamped compares each column with the held part's, position by position, when the row counts agree
             self.stamped += marked.num_rows * marked.num_columns
+            # an instant outside the key written again unchanged keeps its held text, so its column compares equal and
+            # keeps its token: a respelling is no change (a key's instant was matched in its one spelling already)
+            spelled = self.instants.get(table, frozenset()).difference(key or ())
+            if spelled:
+                marked = held_spellings(marked, base_rows, spelled)
         if rule is not None and rule.split and rule.run_column is not None and not is_pack(part):
             # every per-run part this result writes carries its run list (:func:`_with_runs`)
             run_column = rule.run_column
@@ -5284,6 +5303,7 @@ def _apply_table(
                 result,
                 newer,
                 None if leaves is None else leaves.leaving,
+                tables.instants.get(table, frozenset()).difference(key),
             )
         )
         if spliced is None:
@@ -5753,7 +5773,7 @@ def _loads_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Tabl
         and rule.scope_column in rule.key
         and rule.locator is None
         and (not tables.unread(table) or _names_parts(pages))
-        and not tables.instants.get(table)
+        and tables.instants.get(table, frozenset()).isdisjoint(rule.key)
         and not tables.canonical.get(table)
     )
 
@@ -5794,7 +5814,7 @@ def _adds_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table
         and rule.locator is None
         and not tables.packing(table)
         and (not tables.unread(table) or _names_parts(pages))
-        and not tables.instants.get(table)
+        and tables.instants.get(table, frozenset()).isdisjoint(rule.key)
         and not tables.canonical.get(table)
         and any(
             ranges is None and part is not None and tier_scope(part) is not None
@@ -7347,7 +7367,7 @@ def _let_go_job(context: JobContext, plan: _LetGoPlan) -> _Outcome:
         unpacked=plan.unpacked,
     )
     with context.result.writing() as step:
-        result = _Result(step, [], files, tables.rules)
+        result = _Result(step, [], files, tables.rules, tables.instants)
         lost = _let_go(tables, files, [(table, _map(Path(path))) for table, path in plan.let_go], result)
         due = _pack_due(tables, files, result)
     parts, _ = _settled_parts(files, (), result.parts)
@@ -7392,7 +7412,7 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
     files = version_files(plan.root, version)
     tables = replace(_tables_of(plan), whole=frozenset())
     with context.result.writing() as step:
-        result = _Result(step, [], files, tables.rules)
+        result = _Result(step, [], files, tables.rules, tables.instants)
         applied = AppliedTables(
             root=plan.root,
             version=version,
@@ -7550,7 +7570,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
     with slot.writing() as step:
         # stamped against the version itself, a reloaded table's parts too: a column the reload and the pages over it
         # leave as the version held it keeps the token its readers last saw
-        result = _Result(step, [], base, tables.rules)
+        result = _Result(step, [], base, tables.rules, tables.instants)
         view = _reloaded(tables, base, (*plan.reloads, *_trimmed(tables, base, plan.trims, plan.reloads)), result)
         files = view.files
         # the change's own rows its hooks would let go at once, never written (a reload's publish settles whole)
@@ -8463,9 +8483,11 @@ class SharedCopyBackend:
     :ptype private_bytes: int
     :param preload: modules the worker holds from its start (the hooks' among them)
     :ptype preload: Sequence[str]
-    :param instants: each table's key columns holding an instant as text (a ``timestamptz`` the copy keeps as its
-        text): kept in one spelling, of rows and keys alike (``arrow_keys.stored_instants``), so a key named in any
-        ISO spelling finds its row
+    :param instants: each table's ``timestamptz`` columns the copy keeps as text, its key's or not: kept in one
+        spelling, of the rows a change writes and the keys alike (``arrow_keys.instants_respelled``), so a key named in
+        any ISO spelling finds its row and a column holds one text for one instant whichever path wrote it. A row held
+        keeps its text until a change writes another instant over it (``arrow_keys.held_spellings``); a table with
+        none in its key still loads a full's part files as they are
     :ptype instants: Mapping[str, Collection[str]]
     :param canonical: each table's key columns held as text whose type has one spelling, and that type
         (``arrow_keys.CANONICAL_CASTS``: a ``NUMERIC``, a UUID): kept in it, of rows and keys alike, as each change is
@@ -8702,9 +8724,11 @@ class SharedCopyBackend:
         rule = self._record_rules.get(name)
         if rule is None:
             return None
+        # a record holds a table's keys alone: its instants are those of the key
         instants = next((columns for named, columns in self._instants if named == table), frozenset())
         canonical = next((columns for named, columns in self._canonical if named == table), ())
-        return RecordSpec(table, name, self._schemas[name], tuple(rule.key[2:]), frozenset(instants), tuple(canonical))
+        key = tuple(rule.key[2:])
+        return RecordSpec(table, name, self._schemas[name], key, frozenset(instants) & frozenset(key), tuple(canonical))
 
     @property
     def derives_whole(self) -> bool:
@@ -9214,7 +9238,7 @@ class SharedCopyBackend:
             and rule.locator is None
             and self._pack_below == 0
             and not (self._columns is not None and self._columns.computed.get(table))
-            and not any(name == table and columns for name, columns in self._instants)
+            and not any(name == table and not columns.isdisjoint(rule.key) for name, columns in self._instants)
             and not any(name == table and columns for name, columns in self._canonical)
         )
 
@@ -9713,7 +9737,8 @@ def _table_bytes(files: Mapping[str, VersionFile], schemas: Collection[str]) -> 
 def _instant_keys(
     schemas: Mapping[str, pa.Schema], rules: Mapping[str, PartRule], instants: Mapping[str, Collection[str]]
 ) -> tuple[tuple[str, frozenset[str]], ...]:
-    """each table's instant key columns, as the plan carries them, each a text key column of a table the copy holds."""
+    """each table's instant columns, as the plan carries them, each a text column of a table the copy holds, its key's
+    or not (owner's ruling 2026-12-14: every ``timestamptz`` column holds one spelling, not only a key's)."""
     found: list[tuple[str, frozenset[str]]] = []
     for table, columns in sorted(instants.items()):
         if table not in rules:
@@ -9721,14 +9746,14 @@ def _instant_keys(
         wrong = sorted(
             column
             for column in columns
-            if column not in rules[table].key
+            if column not in schemas[table].names
             or not (
                 pa.types.is_string(schemas[table].field(column).type)
                 or pa.types.is_large_string(schemas[table].field(column).type)
             )
         )
         if wrong:
-            raise ValueError(f"{table}: an instant kept in one spelling is a text key column, not {wrong}")
+            raise ValueError(f"{table}: an instant kept in one spelling is a text column of the table, not {wrong}")
         if columns:
             found.append((table, frozenset(columns)))
     return tuple(found)

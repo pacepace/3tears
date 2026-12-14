@@ -134,7 +134,13 @@ try:
     import pyarrow.ipc as pa_ipc
     import pyarrow.parquet as pa_parquet
 
-    from threetears.core.arrow_keys import PREFIX_WIDTH, distinct_keys, prefix_table_schema, prefix_widths
+    from threetears.core.arrow_keys import (
+        PREFIX_WIDTH,
+        distinct_keys,
+        instants_respelled,
+        prefix_table_schema,
+        prefix_widths,
+    )
 
     _PYARROW = True
 except ImportError:  # NOSILENT: the snapshot extra is optional; a delta file refuses without it, saying so
@@ -648,6 +654,9 @@ class TableDelta:
         file says so (:data:`_ORIGIN_METADATA`), so a copy never applies it as a finished write's own rows
     :ivar loaded: one load request's delta (``SchemaBackedCollection._save_load_delta``), its rows the whole change of its
         record: its file says so (:data:`_LOAD_METADATA`). Set by that writer alone; False for any other delta
+    :ivar instants: its ``timestamptz`` columns the rail answers as text (``schema_backed.rail_instant_columns``): the
+        file holds each in one spelling, whichever path handed the row (:func:`build_file_table`); empty keeps every
+        text as handed, as a file was before
     """
 
     name: str
@@ -667,6 +676,7 @@ class TableDelta:
     copy_prefix_epochs: tuple[int | None, ...] = ()
     from_l3: bool = False
     loaded: bool = False
+    instants: frozenset[str] = frozenset()
 
     @property
     def stamped(self) -> bool:
@@ -1057,6 +1067,7 @@ class TableDelta:
             prefix_epochs=self.stamped_epochs(),
             from_l3=self.from_l3,
             load=self.loaded,
+            instants=self.instants,
         )
 
     def stamped_epochs(self) -> tuple[int, ...] | None:
@@ -1244,6 +1255,7 @@ def build_file_table(
     prefix_epochs: Sequence[int] | None = None,
     from_l3: bool = False,
     load: bool = False,
+    instants: Collection[str] = (),
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
     rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
@@ -1295,6 +1307,13 @@ def build_file_table(
     :param load: mark it one load request's own file, its rows the whole change of its record (:data:`_LOAD_METADATA`):
         every segment a load's, no prefix cleared before the rows (its copy-only clears allowed), and saved by the write
     :ptype load: bool
+    :param instants: the table's ``timestamptz`` columns held as text (:attr:`TableDelta.instants`): each in one
+        spelling (``arrow_keys.instants_respelled``), rows and delete markers alike. Why: a warehouse export's rows
+        spelled an instant with no zone, the rail's and L3's ``...Z``, and a delete marker of a datetime key its
+        ``isoformat``; the file, the full folded from it and every copy loading that full held the spelling of the path
+        that wrote each row. Respelled here, over the file's own rows, where they are typed (the save's worker): the
+        cost is the write's, and no row is added, read or compared for it
+    :ptype instants: Collection[str]
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
@@ -1378,6 +1397,8 @@ def build_file_table(
         ]
     )
     joined = pa.concat_tables(joined_segments) if joined_segments else schema.empty_table()
+    # in one spelling before the rows are put in key order: an instant in the key orders as its one text
+    joined = instants_respelled(joined, instants)
     joined, ordered = _in_key_order(joined, key)
     metadata = {
         _TABLE_METADATA: name.encode(),

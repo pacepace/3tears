@@ -29,7 +29,7 @@ every package's source off Acero.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -79,6 +79,9 @@ __all__ = [
     "spliced_order",
     "rows_not_named",
     "states_key_order",
+    "InstantSpellingError",
+    "held_spellings",
+    "instants_respelled",
     "stored_instants",
     "zoned_instant_texts",
 ]
@@ -441,7 +444,8 @@ def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
     ``timestamptz`` with no offset as UTC (``key_text(..., instant=True)``). A row a warehouse export loaded
     (``2026-11-03T23:59:00``, zone-less) and the rail's row of the same key (``...Z``) were then two rows in a pod's
     copy, and a delete marker of an Arrow timestamp key (``2026-11-03 23:59:00.000000``) missed the rail's row. Every
-    caller is a ``timestamptz`` key column (the copy's ``instants``, ``_compared``'s ``timestamptz``).
+    caller is a ``timestamptz`` column, its key's or not (:func:`instants_respelled`: the copy's ``instants``, a delta
+    file's, a rebuild's pages).
 
     **Why** (moved from reports' ``follower_parts.stored_instants``). The rail answers a ``timestamptz`` as the hub's
     JSON writes it (``2026-11-03T23:59:00Z``) and a change record names a key's instant as ``key_text`` does: matched
@@ -507,6 +511,88 @@ def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
     spelled = pc.strftime(utc, format=_STORED_ZONED)
     stored: pa.Array = pc.if_else(pc.fill_null(real, False), spelled, text)
     return stored
+
+
+class InstantSpellingError(ValueError):
+    """a ``timestamptz`` column's text that is no instant: refused, never kept as written (:func:`instants_respelled`)."""
+
+
+def instants_respelled(rows: pa.Table, columns: Collection[str]) -> pa.Table:
+    """``rows`` with each of ``columns`` it holds as text in the one spelling :func:`stored_instants` gives an instant
+    (``2026-11-03T23:59:00.000000+00:00``), every other column as it is. A null stays null, the microsecond is kept, a
+    column already in that spelling is read once and kept. In Arrow's kernels alone, where the rows are already being
+    typed (a delta file's build, a copy's settle, a rebuild's page): the cost is the rows', never a table's.
+
+    **Why every ``timestamptz`` column, not only a key's** (owner's ruling, 2026-12-14). The copy keeps a
+    ``timestamptz`` as text, and each path spelled it its own way: a warehouse export's rows with no zone, the rail and
+    L3 ``...Z``, a key read through here ``...000000+00:00``. A column outside the key kept the spelling of whichever
+    path wrote its row: one cut of a pod's copy held 3,408 rows of ``lsf_projections.data_time`` ending ``Z`` and
+    110,078 with no zone, every pair the same instant, and a file and its copy differed by text alone.
+
+    **A text that is no instant is refused** (:class:`InstantSpellingError`), never kept as written: L3 holds only
+    instants in such a column, so one is a fault upstream that a reader would otherwise meet as a null or a failed
+    cast.
+
+    :param rows: the rows
+    :ptype rows: pa.Table
+    :param columns: the ``timestamptz`` columns held as text; one the rows lack, or holding no text, is left alone
+    :ptype columns: Collection[str]
+    :return: the rows, each such column in the one spelling
+    :rtype: pa.Table
+    :raises InstantSpellingError: for a non-null value that is no instant
+    """
+    for column in sorted(columns):
+        if column not in rows.column_names:
+            continue
+        at = rows.column_names.index(column)
+        field = rows.schema.field(at)
+        if not (pa.types.is_string(field.type) or pa.types.is_large_string(field.type)):
+            continue
+        spelled = stored_instants(rows.column(at))
+        refused = pc.invert(pc.fill_null(pc.match_substring_regex(spelled, _STORED_RE2), True))
+        if pc.any(refused).as_py():
+            raise InstantSpellingError(
+                f"column {column!r}: {pc.sum(refused).as_py()} value(s) of a timestamptz column are no instant, "
+                f"the first {pc.filter(spelled, refused)[0]}"
+            )
+        rows = rows.set_column(at, field, spelled.cast(field.type))
+    return rows
+
+
+def held_spellings(written: pa.Table, held: pa.Table, columns: Collection[str]) -> pa.Table:
+    """``written`` with each of ``columns`` taking ``held``'s text at a place where both name the same instant: the rows
+    a change writes over held rows, each at its held row's place (as many rows, position by position), so a row whose
+    instant did not change keeps the text it was held in. A column byte-equal already, or one either lacks, is left
+    alone; a place where either text is no instant keeps the written text. In Arrow's kernels alone.
+
+    **Why** (the same ruling): a held row an older path spelled (``2026-11-03T23:59:00``, no zone) written again as the
+    same instant in the one spelling would differ by text alone, and the part's column would take a fresh token: a
+    browser's file of that column fetched again, for no change. The one spelling reaches such a row when its instant
+    changes, never by a rewrite of its text alone.
+
+    :param written: the rows written, each at its held row's place
+    :ptype written: pa.Table
+    :param held: the held rows they replace, as many, in the same places
+    :ptype held: pa.Table
+    :param columns: the ``timestamptz`` columns held as text
+    :ptype columns: Collection[str]
+    :return: the written rows, those columns' unchanged instants in their held text
+    :rtype: pa.Table
+    """
+    if written.num_rows != held.num_rows:
+        return written
+    for column in sorted(columns):
+        if column not in written.column_names or column not in held.column_names:
+            continue
+        at = written.column_names.index(column)
+        mine, theirs = written.column(at), held.column(column)
+        if mine.type != theirs.type or mine.equals(theirs):
+            continue
+        same = pc.fill_null(pc.equal(stored_instants(mine), stored_instants(theirs)), False)
+        if pc.any(same).as_py():
+            kept = pc.if_else(same, theirs.combine_chunks(), mine.combine_chunks())
+            written = written.set_column(at, written.schema.field(at), kept)
+    return written
 
 
 def zoned_instant_texts(values: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray | pa.Array:

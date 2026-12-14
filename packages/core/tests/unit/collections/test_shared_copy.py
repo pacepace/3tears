@@ -757,8 +757,8 @@ class TestAnInstantInAKey:
         finally:
             await backend.close()
 
-    async def test_an_instant_column_is_a_text_key_column(self, store: SharedArrowStore) -> None:
-        with pytest.raises(ValueError, match="text key column"):
+    async def test_an_instant_column_is_a_text_column(self, store: SharedArrowStore) -> None:
+        with pytest.raises(ValueError, match="text column of the table"):
             await _backend(store, ("results", SCHEMA, BY_STATE), instants={"results": {"votes"}})
 
 

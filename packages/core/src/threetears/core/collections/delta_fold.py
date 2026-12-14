@@ -360,7 +360,13 @@ from threetears.core.frozen_state import EMPTY, frozen, with_entries, with_entry
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.generation import GenerationSource, split_generation_token, vouched_generation
 from threetears.core.collections.scope_epochs import EpochSnapshot, _held_scope
-from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
+from threetears.core.collections.schema_backed import (
+    DATETIMETZ_TYPE,
+    TableSchema,
+    rail_arrow_types,
+    rail_instant_columns,
+    sql_cast,
+)
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError
 from threetears.core.keyed import KeyBatch, read_keyed_arrow
@@ -407,6 +413,7 @@ from threetears.core.arrow_keys import (
     PREFIX_WIDTH,
     distinct_rows,
     instant_seconds,
+    instants_respelled,
     key_codes,
     prefix_widths,
     rows_not_named,
@@ -5531,7 +5538,9 @@ class DeltaFolds:
         """
         types = _table_types(table)
         file = f"{_REBUILD_DIR}/{table.name}/{uuid.uuid7().hex}.arrow"
-        sink = await asyncio.to_thread(_RowsFile, self.root / file, pa.schema(list(types.items())))
+        sink = await asyncio.to_thread(
+            _RowsFile, self.root / file, pa.schema(list(types.items())), _kinds_instants(table.kinds)
+        )
         after: tuple[Any, ...] | None = None
         taken = 0
         try:
@@ -5562,7 +5571,9 @@ class DeltaFolds:
         """
         types = _table_types(table)
         file = f"{_REBUILD_DIR}/{table.name}/{uuid.uuid7().hex}.arrow"
-        sink = await asyncio.to_thread(_RowsFile, self.root / file, pa.schema(list(types.items())))
+        sink = await asyncio.to_thread(
+            _RowsFile, self.root / file, pa.schema(list(types.items())), _kinds_instants(table.kinds)
+        )
         try:
             async for page in pages:
                 await asyncio.to_thread(sink.write, page)
@@ -6828,6 +6839,18 @@ def _kinds_types(kinds: Sequence[tuple[str, str]]) -> dict[str, Any]:
     return rail_arrow_types([_Kind(name, kind) for name, kind in kinds])
 
 
+def _kinds_instants(kinds: Sequence[tuple[str, str]]) -> frozenset[str]:
+    """the ``timestamptz`` columns the rail answers as text, from their ``(column, column_type)`` tags: those a file the
+    writer makes of L3's rows holds in one spelling (``schema_backed.rail_instant_columns``).
+
+    :param kinds: each column's type tag, :attr:`FoldedTable.kinds`
+    :ptype kinds: Sequence[tuple[str, str]]
+    :return: the columns
+    :rtype: frozenset[str]
+    """
+    return rail_instant_columns([_Kind(name, kind) for name, kind in kinds])
+
+
 def _table_types(table: FoldedTable) -> dict[str, Any]:
     """a table's columns' Arrow types as the L3 rail answers them, in order.
 
@@ -7328,23 +7351,29 @@ class _RowsFile:
     :ptype path: Path
     :param schema: the rows' schema
     :ptype schema: pyarrow.Schema
+    :param instants: the ``timestamptz`` columns held as text, each written in one spelling
+        (``arrow_keys.instants_respelled``): a full rebuilt from L3's rows (``...Z``) holds the spelling a delta file's
+        rows do. None for a file whose rows a delta file is made from, which spells them as it is built
+    :ptype instants: Collection[str]
     """
 
-    def __init__(self, path: Path, schema: Any) -> None:
+    def __init__(self, path: Path, schema: Any, instants: Collection[str] = ()) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.schema = schema
+        self.instants = frozenset(instants)
         self.rows = 0
         self._sink = pa.OSFile(str(path), "wb")
         self._writer = pa_ipc.new_file(self._sink, schema)
 
     def write(self, page: Any) -> None:
-        """append ``page``, cast to the schema, and count its rows.
+        """append ``page``, cast to the schema, its instants in one spelling, and count its rows. In the thread the
+        page is cast and written in: the page's rows' cost, Arrow's kernels alone.
 
         :param page: rows to append
         :ptype page: pyarrow.Table
         """
-        self._writer.write_table(page.cast(self.schema))
+        self._writer.write_table(instants_respelled(page.cast(self.schema), self.instants))
         self.rows += page.num_rows
 
     def close(self) -> None:
@@ -8335,7 +8364,16 @@ def recovery_delta_job(
     # these rows are read from L3, not saved by a write, so the file says so: under a running load they can hold that
     # load's half-written rows, and the copy must not take the file for a finished load's own
     built = build_file_table(
-        table.name, types, table.key, {}, before, segments, write_id, copy_prefixes=after, from_l3=True
+        table.name,
+        types,
+        table.key,
+        {},
+        before,
+        segments,
+        write_id,
+        copy_prefixes=after,
+        from_l3=True,
+        instants=_kinds_instants(kinds),
     )
     file = write_table_file(base, table.name, write_id, built)
     return file, int(rows.num_rows), int(count)

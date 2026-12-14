@@ -6,6 +6,24 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: every timestamptz column a copy and its delta files hold is in one spelling, its key's or not
+
+**Fixed** (cobalt dev, 2026-12-14; owner ruling the same day). A column outside the key kept the spelling of the path
+that wrote its row: a warehouse export's no zone (`2026-11-03T23:59:00`), the rail's and L3's `...Z`. One cut of a pod's
+copy held 3,408 rows of `lsf_projections.data_time` ending `Z` and 110,078 with no zone, every pair the same instant, so
+a file and its copy differed by text alone. Every `timestamptz` column held as text is now spelled as a key's is
+(`...000000+00:00`, `arrow_keys.instants_respelled`, in Arrow; the microsecond kept, a null null, a text that is no
+instant refused with `InstantSpellingError`) wherever a row comes in: a delta file as it is built (`TableDelta.instants`,
+`build_file_table(instants=)`; a write's rows, a load's, delete markers, a recreate or recovery from L3), a full rebuilt
+from L3, and a copy's change (`SharedCopyBackend(instants=)` now takes any text column, not only a key's;
+`schema_backed.rail_instant_columns` names them).
+
+**Rolling upgrade.** Nothing already written is rewritten or read again for its spelling. A full, a file or a copy an
+older pod wrote in two spellings is read as it is; a held row takes the one spelling when a write changes its instant,
+and a row written again with the same instant keeps its held text (`arrow_keys.held_spellings`), so no column token
+moves and no browser file is fetched again for a respelling. A table with no instant in its key still loads a full's
+part files as they are. Old readers read the new spelling: it is the one a copy has held its key instants in.
+
 ### core: a load of a delta-file table past the broker's prefix bound is refused before anything is sent
 
 **Fixed** (lost-log diagnosis, 2026-12-14; owner ruling the same day). The hub's broker records an `l3.load_files`
