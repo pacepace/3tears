@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: while one table of a scope waits, the copy holds that scope whole, in every table
+
+**Fixed** (a reports pod, 2026-12-06: one label held a scope back for 18 minutes over 63 copy versions that applied
+14.8M other tables' rows of it, so the label named one moment while the rows read under it were of a later one). While
+a table waits (a lost or unreadable delta file, or its full after a reset), each scope its wait holds is now held for
+every table (`CopyFollower._frozen_scopes`): other tables' keys of it are kept behind the wait (parked, or left in their
+files), and apply in the version that moves its label; scopes no wait holds apply as before, and a pass during a hold
+takes only the change (100,000 held keys behind a wait, a five-key change of another state: ten keys taken, one keyed
+L3 read). Held-back keys of a file-fed table count against its existing cap of keys held while waiting; past it the
+table asks for a full of just those states through the existing loud path, nothing dropped. After a reset, the states
+the table held rows of keep the label's epoch in every table until its reload lands (the owner's ruling of
+2026-12-14, over "a reset holds no scope" of 2026-12-01 for this case alone). Not yet: a reload still swaps in its full
+alone, under the label held from before it, so the red proof's `full` case (a reset's reload) still fails; the decided
+fix (stage the full, apply it in the next pass with the kept and held-back keys in one version) needs a keyed read of a
+staged full and a reload apply that takes other changes, which neither backend has. Proven by
+`test_a_label_never_names_an_epoch_while_rows_of_a_later_moment_are_read_under_it[delta_file]`,
+`test_keys_held_back_for_a_waiting_tables_scope_past_the_cap_wait_for_a_full_of_just_their_states`,
+`test_a_reset_tables_states_keep_their_label_from_before_the_reset_until_its_reload`,
+`test_a_pass_during_a_hold_costs_the_change_not_the_backlog_held_behind_the_wait` and
+`test_arrival_parts_written_on_the_worker_backend_during_a_hold_obey_it`.
+
 ### core: a failed pool job lets go of what it wrote and mapped as it fails
 
 **Fixed** (reports' dev pods, 2026-12-14). A shared Arrow worker kept a failed job's error with its traceback
