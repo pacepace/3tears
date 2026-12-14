@@ -114,11 +114,12 @@ def _every_scopes(store: SharedArrowStore, version: str) -> int:
     """every scope's bytes of the cut's tables, read off the version's manifest: each table's whole file and every one
     of its parts. What the old read reserved for one scope's full."""
     parts = version_parts(store.root, version)
-    return sum(
-        (0 if parts[name].whole is None else parts[name].whole.nbytes)
-        + sum(file.nbytes for file in parts[name].parts.values())
-        for name, _scope in TABLES
-    )
+    every = 0
+    for name, _scope in TABLES:
+        files = parts[name]
+        every += sum(file.nbytes for file in files.parts.values())
+        every += 0 if files.whole is None else files.whole.nbytes
+    return every
 
 
 def _live_version(root: Path, cut: str) -> int | None:
