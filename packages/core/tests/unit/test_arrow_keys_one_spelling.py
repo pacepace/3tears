@@ -14,7 +14,7 @@ import pytest
 
 pa = pytest.importorskip("pyarrow")
 
-from threetears.core.arrow_keys import InstantSpellingError, held_spellings, instants_respelled  # noqa: E402
+from threetears.core.arrow_keys import held_spellings, instants_respelled  # noqa: E402
 
 #: one instant as each path spells it: a warehouse export, the rail, an offset, the one spelling, Postgres' text
 _SPELLINGS = (
@@ -66,7 +66,7 @@ def test_a_large_text_column_keeps_its_type() -> None:
 
 @pytest.mark.parametrize("value", ["not a time", "2026-02-30T00:00:00Z", ""])
 def test_a_text_that_is_no_instant_is_refused_loudly(value: str) -> None:
-    with pytest.raises(InstantSpellingError, match="data_time"):
+    with pytest.raises(ValueError, match="data_time"):
         instants_respelled(_rows(["2026-11-03T23:59:00Z", value]), {"data_time"})
 
 

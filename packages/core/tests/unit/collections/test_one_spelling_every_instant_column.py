@@ -25,7 +25,6 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 
 from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
-from threetears.core.arrow_keys import InstantSpellingError  # noqa: E402
 from threetears.core.collections import delta_fold  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
@@ -138,7 +137,7 @@ async def test_a_column_outside_the_key_is_held_in_one_spelling_whichever_path_w
 async def test_a_text_that_is_no_instant_fails_the_change_loudly(store: SharedArrowStore) -> None:
     backend = _backend(store)
     try:
-        with pytest.raises(InstantSpellingError, match="data_time"):
+        with pytest.raises(ValueError, match="data_time"):
             await backend.apply([ChangePage(ROWS, "feed", _rows(["yesterday"], [1]))])
     finally:
         await backend.close()
@@ -259,7 +258,7 @@ def test_a_delta_file_refuses_a_text_that_is_no_instant() -> None:
     delta.arrow(
         pa.table({"office": ["S"], "taken_at": [_EXPORT], "data_time": ["soon"], "payload": ["arrow"]}), ["payload"]
     )
-    with pytest.raises(InstantSpellingError, match="data_time"):
+    with pytest.raises(ValueError, match="data_time"):
         delta.table("w1")
 
 

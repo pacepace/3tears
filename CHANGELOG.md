@@ -13,7 +13,7 @@ that wrote its row: a warehouse export's no zone (`2026-11-03T23:59:00`), the ra
 copy held 3,408 rows of `lsf_projections.data_time` ending `Z` and 110,078 with no zone, every pair the same instant, so
 a file and its copy differed by text alone. Every `timestamptz` column held as text is now spelled as a key's is
 (`...000000+00:00`, `arrow_keys.instants_respelled`, in Arrow; the microsecond kept, a null null, a text that is no
-instant refused with `InstantSpellingError`) wherever a row comes in: a delta file as it is built (`TableDelta.instants`,
+instant refused with a `ValueError`) wherever a row comes in: a delta file as it is built (`TableDelta.instants`,
 `build_file_table(instants=)`; a write's rows, a load's, delete markers, a recreate or recovery from L3), a full rebuilt
 from L3, and a copy's change (`SharedCopyBackend(instants=)` now takes any text column, not only a key's;
 `schema_backed.rail_instant_columns` names them).

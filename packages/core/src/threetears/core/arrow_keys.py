@@ -79,7 +79,6 @@ __all__ = [
     "spliced_order",
     "rows_not_named",
     "states_key_order",
-    "InstantSpellingError",
     "held_spellings",
     "instants_respelled",
     "stored_instants",
@@ -513,10 +512,6 @@ def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
     return stored
 
 
-class InstantSpellingError(ValueError):
-    """a ``timestamptz`` column's text that is no instant: refused, never kept as written (:func:`instants_respelled`)."""
-
-
 def instants_respelled(rows: pa.Table, columns: Collection[str]) -> pa.Table:
     """``rows`` with each of ``columns`` it holds as text in the one spelling :func:`stored_instants` gives an instant
     (``2026-11-03T23:59:00.000000+00:00``), every other column as it is. A null stays null, the microsecond is kept, a
@@ -529,7 +524,7 @@ def instants_respelled(rows: pa.Table, columns: Collection[str]) -> pa.Table:
     path wrote its row: one cut of a pod's copy held 3,408 rows of ``lsf_projections.data_time`` ending ``Z`` and
     110,078 with no zone, every pair the same instant, and a file and its copy differed by text alone.
 
-    **A text that is no instant is refused** (:class:`InstantSpellingError`), never kept as written: L3 holds only
+    **A text that is no instant is refused** (``ValueError``), never kept as written: L3 holds only
     instants in such a column, so one is a fault upstream that a reader would otherwise meet as a null or a failed
     cast.
 
@@ -539,7 +534,7 @@ def instants_respelled(rows: pa.Table, columns: Collection[str]) -> pa.Table:
     :ptype columns: Collection[str]
     :return: the rows, each such column in the one spelling
     :rtype: pa.Table
-    :raises InstantSpellingError: for a non-null value that is no instant
+    :raises ValueError: for a non-null value that is no instant
     """
     for column in sorted(columns):
         if column not in rows.column_names:
@@ -551,7 +546,7 @@ def instants_respelled(rows: pa.Table, columns: Collection[str]) -> pa.Table:
         spelled = stored_instants(rows.column(at))
         refused = pc.invert(pc.fill_null(pc.match_substring_regex(spelled, _STORED_RE2), True))
         if pc.any(refused).as_py():
-            raise InstantSpellingError(
+            raise ValueError(
                 f"column {column!r}: {pc.sum(refused).as_py()} value(s) of a timestamptz column are no instant, "
                 f"the first {pc.filter(spelled, refused)[0]}"
             )
