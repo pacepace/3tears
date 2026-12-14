@@ -273,3 +273,7 @@ branch, and ask before merging into `evals/main`) drew the owner's "yes to recs"
 merge and tell Discodon the ref, and (2) to confirm or veto the two inferred decisions in
 `.prawduct/artifacts/build-plan-evals-decided-false-rate.md` (the three counts are over asserted claims, so they add
 up; `<c>_undetermined` sits beside `<c>_unverifiable`), the owner said "1 yes. 2. confirmed". Not granted: a release.
+
+**2026-12-09 (night, #1163).** Asked whether to move #1163's branch (`evals/trust-numbers`, the whole evals line's PR)
+from e71cb845e to the evals line's head 66621e30a (#1399 landed), as granted for #1397, the owner said "yes, and tell
+discodon". Fast-forwarded and pushed. Not granted: merging #1163, a release.
