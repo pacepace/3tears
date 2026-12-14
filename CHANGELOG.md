@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a failed pool job lets go of what it wrote and mapped as it fails
+
+**Fixed** (reports' dev pods, 2026-12-14). A shared Arrow worker kept a failed job's error with its traceback
+(`_run_job`'s `error`): a cycle through the catching frame that held every frame of the job, and with them the tables it
+had mapped, until a later collection. A change's apply refused for room (`SharedArrowFullError`) kept 93 files the store
+had deleted mapped in the apply worker, 1,632,870,400 bytes of result pieces and 95,125,504 bytes of hand-off, until its
+next attempt: the store's count did not see them, the memory-backed volume did (9,939,296,256 bytes against its
+10,737,418,240-byte limit), and each retry began with 1.7 GB less room than the store believed it had. The error's
+frames are now let go where it is caught (`threetears.observe.frames_released`), before it is logged and sent back;
+where it was raised stays with it as a note. No collection is added. Proven by
+`test_copy_failed_apply_lets_go.py`: after a refused apply no process maps or holds open a removed store file (68
+files, about 125 MB, before), and the store's count is what its directory holds.
+
 ### core: a pool worker freezes its start heap, so the release after a big job walks only what jobs made
 
 **Fixed** (hub broker, 2026-12-13: a 12 MB copy came back in 165-225 ms where its own work took 35-45 ms, 3.3-6.1x its

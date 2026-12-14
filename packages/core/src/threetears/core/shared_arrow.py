@@ -143,7 +143,16 @@ from threetears.core.process_memory import (
 )
 from threetears.core.processes import exit_with_parent, freeze_start_heap, name_process, start_worker_server
 from threetears.interfaces.errors import PicklesWhole, sendable_error
-from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
+from threetears.observe import (
+    BuildOnce,
+    FrozenWeakKeys,
+    FrozenWeakSet,
+    contain,
+    frames_released,
+    get_logger,
+    remove_tree,
+    slow_path,
+)
 from threetears.observe.metrics import counter, gauge, histogram
 
 
@@ -6085,6 +6094,17 @@ def _run_job(
                     mapped = None if version is None else held.enter_context(read_version(root, version))
                     value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
             except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
+                # the error is kept past this block (``error``, returned): its frames are let go first, so the job's
+                # locals -- the tables it mapped, its result's pieces, its hand-off -- go as it fails, never at a later
+                # collection. WHY (reports' dev pods, 2026-12-14): kept with its traceback, ``error`` is a cycle (this
+                # frame -> error -> traceback -> this frame) holding every frame of the failed job, which only a full
+                # collection frees. A change's apply refused for room (``SharedArrowFullError``) kept 93 files the
+                # store had deleted mapped in the apply worker, 1,632,870,400 bytes of result pieces and 95,125,504
+                # of hand-off, until its next attempt: the store's count did not see them, the memory-backed volume
+                # did (9,939,296,256 bytes against its 10,737,418,240-byte limit), and each retry (about every 68 s)
+                # began with 1.7 GB less room than the store believed it had. Let go before it is logged too: a log
+                # handler keeping the record would keep the traceback; where it was raised stays in the log as a note
+                frames_released(exc)
                 contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
                 # proven to round trip, never only to pickle: one that cannot be rebuilt here breaks the whole pool
                 error = sendable_error(exc)
