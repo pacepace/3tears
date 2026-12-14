@@ -22,6 +22,7 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
+from threetears.core.collections import file_set_files
 from threetears.core.collections.file_set_files import (
     LiveGroup,
     LiveGroupMissingError,
@@ -54,6 +55,10 @@ _TABLES = {
 }
 #: the night's state count: the set's other cuts, beside the one read
 _NIGHT_CUTS = 51
+#: a cut's groups and rows per group at night (a big state's derived table by race: 1,000 races, 20 rows each), and in
+#: the small cut beside it (10 races, 2 rows each)
+_NIGHT_GROUPS, _NIGHT_ROWS = 1_000, 20
+_SMALL_GROUPS, _SMALL_ROWS = 10, 2
 
 
 def _at(version: int) -> datetime:
@@ -293,3 +298,55 @@ async def test_a_singles_groups_are_read_by_its_name(writer: FileSetWriter, root
         read_file_set_groups(root, _SET, "TX", singles[3], spec.plans())
     with pytest.raises(ValueError, match="no single's name"):
         read_file_set_groups(root, _SET, "TX", "full/1-1.arrow", grouped)
+
+
+async def _five_rows_changed(writer: FileSetWriter, root: Path, cut: str, groups: int, rows: int) -> str:
+    """a cut of ``groups`` groups of ``rows`` rows each in its full (and another table as large beside it), then one
+    version changing one group to five rows and the other table as much as the full held: the single's name"""
+    spec = _spec(cut)
+    held = pa.concat_tables([_group(f"G{n:04d}", 1, rows) for n in range(groups)])
+    beside = pa.table(
+        {"id": pa.array(range(groups * rows), pa.int64()), "v": pa.array(["o"] * (groups * rows))}, schema=_OTHER_SCHEMA
+    )
+    await writer.write_full(spec, 1, {_GROUP: held, _OTHER: beside}, data_time=_at(1))
+    await writer.write_version(
+        spec,
+        2,
+        {_GROUP: _group("G0003", 2, 5), _OTHER: beside},
+        {},
+        data_time=_at(2),
+        cleared={_GROUP: [_state("G0003")]},
+    )
+    live = json.loads((file_set_dir(root, _SET, cut) / "live.json").read_bytes())["live"]
+    (name,) = [str(entry["name"]) for entry in live["files"] if entry["kind"] in ("d", "md") and int(entry["to"]) == 2]
+    return name
+
+
+async def test_a_singles_groups_read_touches_its_change_alone_at_night_size(
+    writer: FileSetWriter, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows read against rows changed: a five-row change to one group, read by its single's name, decodes those five
+    rows and the one cleared group of the table asked, and no more, in a cut of 10 groups of 2 rows and in one of
+    1,000 groups of 20 rows (20,000 rows, 4,000 times the change) alike; the other table's change in the same single
+    (as many rows as the cut) is passed by its headers, never decoded. Flips if the read decodes the cut's rows, the
+    full's, or a table not asked."""
+    decoded: list[tuple[int, int]] = []
+    streams: Callable[..., Any] = file_set_files._tables_streams  # noqa: SLF001 - counted where the read decodes
+
+    def counted(path: Path, tables: frozenset[str]) -> Any:
+        found, streamed = streams(path, tables)
+        decoded.append((sum(rows.num_rows for held in found.values() for _w, rows in held), streamed))
+        return found, streamed
+
+    monkeypatch.setattr(file_set_files, "_tables_streams", counted)
+    answers = []
+    for cut, groups, rows in (("SM", _SMALL_GROUPS, _SMALL_ROWS), ("NT", _NIGHT_GROUPS, _NIGHT_ROWS)):
+        name = await _five_rows_changed(writer, root, cut, groups, rows)
+        grouped = [plan for plan in _spec(cut).plans() if plan[0] == _GROUP]
+        answers.append(read_file_set_groups(root, _SET, cut, name, grouped))
+    small, night = decoded
+    assert small[0] == night[0] == 5 + 1, (small, night)
+    assert small[1] == night[1], "the same bytes decoded whatever the cut's size"
+    for answer in answers:
+        ((table, (changed, rows)),) = answer.items()
+        assert table == _GROUP and changed.to_pylist() == ["G0003"] and rows.num_rows == 5
