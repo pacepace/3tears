@@ -389,6 +389,43 @@ class TestAMergeOfPartsInKeyOrder:
         assert found.compared <= (len(widened) - 1) * 4 * len(_MERGE_KEY)
         assert found.order.tolist() == list(range(800))
 
+    def test_parts_whose_keys_ascend_cost_one_compare_a_boundary_whatever_their_sizes(self) -> None:
+        """Flips if parts given in key order, each wholly after the one before, are merged two shortest first: short
+        tiers that are not neighbours are paired, and the tier between them is then searched row by row into the
+        pair (a newest-first start's tier merges, 2026-12-14: 40.4 s of a start's merge jobs). One compare a key
+        column a boundary, nothing searched."""
+        sizes = (300, 20, 300, 20, 300)
+        parts = [
+            pa.table(
+                {
+                    "item": pa.array([f"{run:02d}{at:04d}" for at in range(size)], pa.string()),
+                    "run": pa.array(np.full(size, run), pa.int64()),
+                }
+            ).replace_schema_metadata({KEY_ORDER_MARK: json.dumps(list(_MERGE_KEY)).encode()})
+            for run, size in enumerate(sizes, start=1)
+        ]
+        found = merged_order(parts, _MERGE_KEY)
+        assert found.compared == (len(parts) - 1) * len(_MERGE_KEY)
+        assert found.strict
+        assert found.order.tolist() == list(range(sum(sizes)))
+
+    def test_ascending_stretches_between_interleaved_parts_merge_into_the_order_a_sort_gives(self) -> None:
+        """parts in key order, some wholly after the one before and some interleaved with it, an empty one among
+        them: merged as a sort orders them, each key once."""
+        rng = np.random.default_rng(14)
+        low = _part(np.arange(0, 100), 1)
+        high = _part(np.arange(9_000, 9_100), 2)
+        mixed = _part(rng.choice(np.arange(100, 9_000), size=300, replace=False), 3)
+        empty = _part(np.array([], dtype=np.int64), 4)
+        parts = [low, empty, high, mixed, _part(np.arange(9_100, 9_150), 5)]
+        found = merged_order(parts, _MERGE_KEY)
+        assert found.strict
+        assert _merged(parts, found.order).equals(
+            pa.concat_tables([part.replace_schema_metadata(None) for part in parts]).sort_by(
+                [(column, "ascending") for column in _MERGE_KEY]
+            )
+        )
+
     def test_a_key_in_two_parts_is_merged_and_said_not_strict(self) -> None:
         one, two = _part(np.array([1, 3, 5]), 1), _part(np.array([3, 4]), 1)
         found = merged_order([one, two], _MERGE_KEY)
