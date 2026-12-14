@@ -1,0 +1,65 @@
+dominance
+survivors (18):
+  - arm: arm:atlas-m.off.r0; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:brisk-s.off.r0, arm:brisk-s.off.r1, arm:brisk-s.low.r0, arm:brisk-s.low.r1, arm:brisk-s.high.r0, arm:brisk-s.high.r1, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.atlas-m.off.r0 = $1.00
+  - arm: arm:atlas-m.off.r1; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:atlas-m.off.r0, arm:brisk-s.off.r0, arm:brisk-s.off.r1, arm:brisk-s.low.r0, arm:brisk-s.low.r1, arm:brisk-s.high.r0, arm:brisk-s.high.r1, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.atlas-m.off.r1 = $1.06
+  - arm: arm:atlas-m.low.r0; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:atlas-m.off.r0, arm:atlas-m.off.r1, arm:brisk-s.off.r0, arm:brisk-s.off.r1, arm:brisk-s.low.r0, arm:brisk-s.low.r1, arm:brisk-s.high.r0, arm:brisk-s.high.r1, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.atlas-m.low.r0 = $1.60
+  - arm: arm:atlas-m.low.r1; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:atlas-m.off.r0, arm:atlas-m.off.r1, arm:atlas-m.low.r0, arm:brisk-s.off.r0, arm:brisk-s.off.r1, arm:brisk-s.low.r0, arm:brisk-s.low.r1, arm:brisk-s.high.r0, arm:brisk-s.high.r1, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.atlas-m.low.r1 = $1.66
+  - arm: arm:atlas-m.high.r0; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:atlas-m.off.r0, arm:atlas-m.off.r1, arm:atlas-m.low.r0, arm:atlas-m.low.r1, arm:brisk-s.off.r0, arm:brisk-s.off.r1, arm:brisk-s.low.r0, arm:brisk-s.low.r1, arm:brisk-s.high.r0, arm:brisk-s.high.r1, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.atlas-m.high.r0 = $3.40
+  - arm: arm:atlas-m.high.r1; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:atlas-m.off.r0, arm:atlas-m.off.r1, arm:atlas-m.low.r0, arm:atlas-m.low.r1, arm:atlas-m.high.r0, arm:brisk-s.off.r0, arm:brisk-s.off.r1, arm:brisk-s.low.r0, arm:brisk-s.low.r1, arm:brisk-s.high.r0, arm:brisk-s.high.r1, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.atlas-m.high.r1 = $3.48
+  - arm: arm:brisk-s.off.r0; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.brisk-s.off.r0 = $0.18
+  - arm: arm:brisk-s.off.r1; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:brisk-s.off.r0, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.brisk-s.off.r1 = $0.20
+  - arm: arm:brisk-s.low.r0; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:brisk-s.off.r0, arm:brisk-s.off.r1, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.brisk-s.low.r0 = $0.29
+  - arm: arm:brisk-s.low.r1; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:brisk-s.off.r0, arm:brisk-s.off.r1, arm:brisk-s.low.r0, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.brisk-s.low.r1 = $0.30
+  - arm: arm:brisk-s.high.r0; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:brisk-s.off.r0, arm:brisk-s.off.r1, arm:brisk-s.low.r0, arm:brisk-s.low.r1, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.brisk-s.high.r0 = $0.61
+  - arm: arm:brisk-s.high.r1; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:brisk-s.off.r0, arm:brisk-s.off.r1, arm:brisk-s.low.r0, arm:brisk-s.low.r1, arm:brisk-s.high.r0, arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0, arm:nano-xs.high.r1]
+    figures (1):
+      cost_per_1k.brisk-s.high.r1 = $0.63
+  - arm: arm:nano-xs.off.r0; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: []
+    figures (1):
+      cost_per_1k.nano-xs.off.r0 = $0.0300
+  - arm: arm:nano-xs.off.r1; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:nano-xs.off.r0]
+    figures (1):
+      cost_per_1k.nano-xs.off.r1 = $0.0360
+  - arm: arm:nano-xs.low.r0; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:nano-xs.off.r0, arm:nano-xs.off.r1]
+    figures (1):
+      cost_per_1k.nano-xs.low.r0 = $0.0480
+  - arm: arm:nano-xs.low.r1; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0]
+    figures (1):
+      cost_per_1k.nano-xs.low.r1 = $0.0540
+  - arm: arm:nano-xs.high.r0; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1]
+    figures (1):
+      cost_per_1k.nano-xs.high.r0 = $0.10
+  - arm: arm:nano-xs.high.r1; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: [arm:nano-xs.off.r0, arm:nano-xs.off.r1, arm:nano-xs.low.r0, arm:nano-xs.low.r1, arm:nano-xs.high.r0]
+    figures (1):
+      cost_per_1k.nano-xs.high.r1 = $0.11
+out: []
+dominant: [arm:nano-xs.off.r0]
+axes: []
+dominant_with_axes: [arm:nano-xs.off.r0]
+code_call:
+  reads_as: code's reading of the declared criteria: an interpretive fact for the analyst and the editor to weigh, never a constraint on what the report says
+  modes: [decide]
+  dominant: [arm:nano-xs.off.r0]
+  ranking_rule: []

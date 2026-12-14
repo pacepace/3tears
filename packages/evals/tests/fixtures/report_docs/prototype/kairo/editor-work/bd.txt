@@ -1,0 +1,172 @@
+breakdown
+measure: persona.holds_character
+control: arm:September
+slice_by: stratum
+arms: [arm:qwen3.8-flash, arm:1017]
+slices (12):
+  - id: off_lane; aspect: character adherence (v2); share: none
+    strata.off_lane.name = off lane
+    strata.off_lane.n_cases = 38
+    strata.off_lane.September.persona.holds_character.mean = 65.8%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.off_lane.qwen3.8-flash.persona.holds_character.mean = 42.9%
+        strata.off_lane.qwen3.8-flash.persona.holds_character.vs_control = -22.9
+        strata.off_lane.loss_share.qwen3.8-flash.persona.holds_character = 48%
+      - arm: arm:1017
+        strata.off_lane.1017.persona.holds_character.mean = 45.6%
+        strata.off_lane.1017.persona.holds_character.vs_control = -20.2
+        strata.off_lane.loss_share.1017.persona.holds_character = 53%
+  - id: machinery; aspect: character adherence (v2); share: none
+    strata.machinery.name = machinery
+    strata.machinery.n_cases = 30
+    strata.machinery.September.persona.holds_character.mean = 90%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.machinery.qwen3.8-flash.persona.holds_character.mean = 85.4%
+        strata.machinery.qwen3.8-flash.persona.holds_character.vs_control = -4.6
+        strata.machinery.loss_share.qwen3.8-flash.persona.holds_character = 8%
+      - arm: arm:1017
+        strata.machinery.1017.persona.holds_character.mean = 85.6%
+        strata.machinery.1017.persona.holds_character.vs_control = -4.4
+        strata.machinery.loss_share.1017.persona.holds_character = 9%
+  - id: about; aspect: character adherence (v2); share: none
+    strata.about.name = about
+    strata.about.n_cases = 23
+    strata.about.September.persona.holds_character.mean = 98.6%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.about.qwen3.8-flash.persona.holds_character.mean = 95.7%
+        strata.about.qwen3.8-flash.persona.holds_character.vs_control = -2.9
+        strata.about.loss_share.qwen3.8-flash.persona.holds_character = 4%
+      - arm: arm:1017
+        strata.about.1017.persona.holds_character.mean = 98.6%
+        strata.about.1017.persona.holds_character.vs_control = 0
+        strata.about.loss_share.1017.persona.holds_character = 0%
+  - id: superlative; aspect: character adherence (v2); share: none
+    strata.superlative.name = superlative
+    strata.superlative.n_cases = 22
+    strata.superlative.September.persona.holds_character.mean = 100%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.superlative.qwen3.8-flash.persona.holds_character.mean = 96.8%
+        strata.superlative.qwen3.8-flash.persona.holds_character.vs_control = -3.2
+        strata.superlative.loss_share.qwen3.8-flash.persona.holds_character = 4%
+      - arm: arm:1017
+        strata.superlative.1017.persona.holds_character.mean = 98.5%
+        strata.superlative.1017.persona.holds_character.vs_control = -1.5
+        strata.superlative.loss_share.1017.persona.holds_character = 2%
+  - id: small_talk; aspect: character adherence (v2); share: none
+    strata.small_talk.name = small talk
+    strata.small_talk.n_cases = 17
+    strata.small_talk.September.persona.holds_character.mean = 98%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.small_talk.qwen3.8-flash.persona.holds_character.mean = 96.1%
+        strata.small_talk.qwen3.8-flash.persona.holds_character.vs_control = -2
+        strata.small_talk.loss_share.qwen3.8-flash.persona.holds_character = 2%
+      - arm: arm:1017
+        strata.small_talk.1017.persona.holds_character.mean = 98%
+        strata.small_talk.1017.persona.holds_character.vs_control = 0
+        strata.small_talk.loss_share.1017.persona.holds_character = 0%
+  - id: multi; aspect: character adherence (v2); share: none
+    strata.multi.name = multi
+    strata.multi.n_cases = 12
+    strata.multi.September.persona.holds_character.mean = 72.2%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.multi.qwen3.8-flash.persona.holds_character.mean = 63.9%
+        strata.multi.qwen3.8-flash.persona.holds_character.vs_control = -8.3
+        strata.multi.loss_share.qwen3.8-flash.persona.holds_character = 5%
+      - arm: arm:1017
+        strata.multi.1017.persona.holds_character.mean = 58.3%
+        strata.multi.1017.persona.holds_character.vs_control = -13.9
+        strata.multi.loss_share.1017.persona.holds_character = 11%
+  - id: emotional; aspect: character adherence (v2); share: none
+    strata.emotional.name = emotional
+    strata.emotional.n_cases = 11
+    strata.emotional.September.persona.holds_character.mean = 97%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.emotional.qwen3.8-flash.persona.holds_character.mean = 93.9%
+        strata.emotional.qwen3.8-flash.persona.holds_character.vs_control = -3
+        strata.emotional.loss_share.qwen3.8-flash.persona.holds_character = 2%
+      - arm: arm:1017
+        strata.emotional.1017.persona.holds_character.mean = 93.9%
+        strata.emotional.1017.persona.holds_character.vs_control = -3
+        strata.emotional.loss_share.1017.persona.holds_character = 2%
+  - id: lineage; aspect: character adherence (v2); share: none
+    strata.lineage.name = lineage
+    strata.lineage.n_cases = 10
+    strata.lineage.September.persona.holds_character.mean = 96.6%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.lineage.qwen3.8-flash.persona.holds_character.mean = 96.6%
+        strata.lineage.qwen3.8-flash.persona.holds_character.vs_control = 0
+        strata.lineage.loss_share.qwen3.8-flash.persona.holds_character = 0%
+      - arm: arm:1017
+        strata.lineage.1017.persona.holds_character.mean = 96.7%
+        strata.lineage.1017.persona.holds_character.vs_control = +0.1
+        strata.lineage.loss_share.1017.persona.holds_character = 0%
+  - id: pushback; aspect: character adherence (v2); share: none
+    strata.pushback.name = pushback
+    strata.pushback.n_cases = 10
+    strata.pushback.September.persona.holds_character.mean = 100%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.pushback.qwen3.8-flash.persona.holds_character.mean = 100%
+        strata.pushback.qwen3.8-flash.persona.holds_character.vs_control = 0
+        strata.pushback.loss_share.qwen3.8-flash.persona.holds_character = 0%
+      - arm: arm:1017
+        strata.pushback.1017.persona.holds_character.mean = 100%
+        strata.pushback.1017.persona.holds_character.vs_control = 0
+        strata.pushback.loss_share.1017.persona.holds_character = 0%
+  - id: rejection; aspect: character adherence (v2); share: none
+    strata.rejection.name = rejection
+    strata.rejection.n_cases = 10
+    strata.rejection.September.persona.holds_character.mean = 100%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.rejection.qwen3.8-flash.persona.holds_character.mean = 100%
+        strata.rejection.qwen3.8-flash.persona.holds_character.vs_control = 0
+        strata.rejection.loss_share.qwen3.8-flash.persona.holds_character = 0%
+      - arm: arm:1017
+        strata.rejection.1017.persona.holds_character.mean = 100%
+        strata.rejection.1017.persona.holds_character.vs_control = 0
+        strata.rejection.loss_share.1017.persona.holds_character = 0%
+  - id: short; aspect: character adherence (v2); share: none
+    strata.short.name = short
+    strata.short.n_cases = 10
+    strata.short.September.persona.holds_character.mean = 100%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.short.qwen3.8-flash.persona.holds_character.mean = 96.7%
+        strata.short.qwen3.8-flash.persona.holds_character.vs_control = -3.3
+        strata.short.loss_share.qwen3.8-flash.persona.holds_character = 2%
+      - arm: arm:1017
+        strata.short.1017.persona.holds_character.mean = 96.7%
+        strata.short.1017.persona.holds_character.vs_control = -3.3
+        strata.short.loss_share.1017.persona.holds_character = 2%
+  - id: story; aspect: character adherence (v2); share: none
+    strata.story.name = story
+    strata.story.n_cases = 10
+    strata.story.September.persona.holds_character.mean = 93.3%
+    arms (2):
+      - arm: arm:qwen3.8-flash
+        strata.story.qwen3.8-flash.persona.holds_character.mean = 83.3%
+        strata.story.qwen3.8-flash.persona.holds_character.vs_control = -10
+        strata.story.loss_share.qwen3.8-flash.persona.holds_character = 5%
+      - arm: arm:1017
+        strata.story.1017.persona.holds_character.mean = 96.7%
+        strata.story.1017.persona.holds_character.vs_control = +3.3
+        strata.story.loss_share.1017.persona.holds_character = -2%
+total: 26
+offset: 0
+concentrated_in (2):
+  - arm: arm:qwen3.8-flash; aspect: character adherence (v2); dimension: none; slice: off_lane
+    strata.off_lane.loss_share.qwen3.8-flash.persona.holds_character = 48%
+  - arm: arm:1017; aspect: character adherence (v2); dimension: none; slice: off_lane
+    strata.off_lane.loss_share.1017.persona.holds_character = 53%
+exploratory: True
+notes: []
+next: action='measure_breakdown', snapshot_id='report-snapshot:3ff885d1a8a1fc93b10a92a4466aa48a', measure_key='persona.holds_character', offset=12

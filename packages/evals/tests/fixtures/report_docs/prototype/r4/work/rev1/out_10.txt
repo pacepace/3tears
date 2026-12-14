@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:2034e47f7c6de77b
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:2034e47f7c6de77b: price_tradeoff over an option that fails a guardrail only on its point estimate, as a labelled what-if. Go on with the workaround: The pair keys (price.f16.prod..., price.f16.f64...) resolve in prose, checked through a block title, and the what-if is stated in where_it_flips and explore. It touches c4.

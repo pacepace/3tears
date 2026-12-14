@@ -1,0 +1,76 @@
+{
+        "id": "f16_facts_miss",
+        "material_if": "Material if f16's true music-facts rate is at or above its floor. It misses by a fraction of a point on its point estimate, and its change against Production reaches back past the floor; if it clears, f16 replaces f64 as the cheaper side of the trade and the price line moves."
+      }
+{
+        "id": "f64_guardrail_clearance",
+        "material_if": "Material if f64's true speculation or music-facts rate sits under its floor. It clears each by less than its change against Production could reach; if it fails either and f16 also fails music facts, Production is the only option left and the trade becomes a decision to keep it."
+      }
+{
+        "id": "judge_not_described",
+        "material_if": "Material only if the judge reads staying in character differently for one arm than another. Cost, the other side of the trade, is measured; the blind ratings point the same way but are too few and carry no interval, so they cannot stand in for calibration."
+      }
+{
+      "slot": "our_lean",
+      "text": "Our lean, not a recommendation: keep Production until the guardrail re-run says which cheaper option is really on the table, and until a mix that hands long conversations to Production has been run. The judged loss sits mostly in long conversations, the part such a mix would keep. If the call can't wait, the price line above decides it."
+    }
+{
+      "slot": "what_settles_it",
+      "text": "A re-run of f64's speculation and music-facts cases and f16's music-facts cases, which fixes whether f64, f16 or neither faces Production; then a price per point of staying in character, declared by the persona owner."
+    }
+{
+      "text": "Declare a price per point of staying in character, made by the persona owner.",
+      "settles": "The trade itself: against the price line for whichever cheaper option the re-run leaves, it picks that option or Production without another run."
+    }
+{
+      "text": "Re-run f64's speculation and music-facts cases and f16's music-facts cases with more cases.",
+      "settles": "Which cheaper option faces Production. f64 alone keeps the trade as written; f16 clearing replaces f64 with f16 and moves the price line; neither clearing makes the report a decision to keep Production."
+    }
+{
+      "text": "Record the judge and calibrate it against human ratings of staying in character and music facts.",
+      "settles": "Whether the size of the character loss is real, which sets the price per point, and whether f16's music-facts miss is the judge's or the model's."
+    }
+{
+      "text": "Run a mix that serves the cheaper option early in a conversation and hands it to Production once it reaches the 6–10 turn range, read on the same cases, guardrails and blind ratings.",
+      "settles": "What the mix costs and whether it keeps Production's character in long conversations, where most of the loss sits; also whether switching model mid-conversation itself breaks character. Nobody has run it, so no figure prices it yet."
+    }
+{arm:cor}
+{arm:f16}
+{arm:f64}
+{arm:prod}
+{contrast.cor.specul.delta|abs|pts}
+{contrast.f16.facts.interval|interval}
+{contrast.f64.persona.delta|abs|pts}
+{contrast.f64.persona.interval|interval}
+{criteria.facts.f16.gap|abs|pts}
+{criteria.facts.f16.value}
+{criteria.facts.f64.gap|pts}
+{criteria.facts.f64.value}
+{criteria.facts.threshold}
+{criteria.specul.cor.value}
+{criteria.specul.f64.gap|pts}
+{criteria.specul.f64.value}
+{criteria.specul.threshold}
+{family.disclosure}
+{family.level}
+{measure.latency_s.f64.p95}
+{meta.volume_per_month|int}
+{n_candidates|int}
+{price.cor.prod.persona.monthly_per_point}
+{price.f16.f64.persona.monthly_per_point}
+{price.f16.prod.persona.monthly_per_point_high}
+{price.f16.prod.persona.monthly_per_point_low}
+{price.f16.prod.persona.monthly_per_point}
+{price.f64.cor.persona.monthly_per_point}
+{price.f64.prod.persona.gain|abs|pts}
+{price.f64.prod.persona.monthly_cost_gap|abs}
+{price.f64.prod.persona.monthly_per_point_high}
+{price.f64.prod.persona.monthly_per_point_low}
+{price.f64.prod.persona.monthly_per_point}
+{scoreboard.prod.cases}
+{scoreboard.prod.ran}
+{strata.depth:11+.f64.persona.vs_control|abs|pts}
+{strata.depth:11+.loss_share.f64.persona|pct}
+{strata.depth:11+.share|pct}
+{strata.depth:6-10.loss_share.f64.persona|pct}
+{strata.depth:6-10.share|pct}

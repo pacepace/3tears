@@ -1,0 +1,156 @@
+contrast listing
+contrasts (16):
+  - measure: production_replicating_cost; aspect: character adherence (v2); confounds: []
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (6):
+      contrast.qwen3.8-flash.production_replicating_cost.delta = +$0.000616
+      contrast.qwen3.8-flash.production_replicating_cost.interval = +$0.000379 to +$0.000853
+      contrast.qwen3.8-flash.production_replicating_cost.verdict = regressed
+      contrast.qwen3.8-flash.production_replicating_cost.p_adjusted = < 0.000001
+      contrast.qwen3.8-flash.production_replicating_cost.level = 99.69%
+      contrast.qwen3.8-flash.production_replicating_cost.materiality = material
+  - measure: __outcome__; aspect: character adherence (v2); confounds: []
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (6):
+      contrast.qwen3.8-flash.__outcome__.delta = -0.2129
+      contrast.qwen3.8-flash.__outcome__.interval = -0.3065 to -0.1194
+      contrast.qwen3.8-flash.__outcome__.verdict = regressed
+      contrast.qwen3.8-flash.__outcome__.p_adjusted = < 0.000001
+      contrast.qwen3.8-flash.__outcome__.level = 99.69%
+      contrast.qwen3.8-flash.__outcome__.materiality = material
+  - measure: production_replicating_cost; aspect: character adherence (v2); confounds: [confound:observed:reasoning_ratio]
+    arm:1017 = 1017 (B)
+    figures (6):
+      contrast.1017.production_replicating_cost.delta = +$0.000492
+      contrast.1017.production_replicating_cost.interval = +$0.000174 to +$0.000811
+      contrast.1017.production_replicating_cost.verdict = regressed
+      contrast.1017.production_replicating_cost.p_adjusted = 0.00008342
+      contrast.1017.production_replicating_cost.level = 99.69%
+      contrast.1017.production_replicating_cost.materiality = material
+  - measure: passed; aspect: character adherence (v2); confounds: []
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (6):
+      contrast.qwen3.8-flash.passed.delta = -7.6
+      contrast.qwen3.8-flash.passed.interval = -12.6 to -2.6
+      contrast.qwen3.8-flash.passed.verdict = regressed
+      contrast.qwen3.8-flash.passed.p_adjusted = 0.0001211
+      contrast.qwen3.8-flash.passed.level = 99.69%
+      contrast.qwen3.8-flash.passed.materiality = material
+  - measure: persona.holds_character; aspect: character adherence (v2); confounds: []
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (6):
+      contrast.qwen3.8-flash.persona.holds_character.delta = -6
+      contrast.qwen3.8-flash.persona.holds_character.interval = -10.1 to -1.8
+      contrast.qwen3.8-flash.persona.holds_character.verdict = regressed
+      contrast.qwen3.8-flash.persona.holds_character.p_adjusted = 0.0002682
+      contrast.qwen3.8-flash.persona.holds_character.level = 99.69%
+      contrast.qwen3.8-flash.persona.holds_character.materiality = material
+  - measure: persona.holds_character; aspect: character adherence (v2); confounds: [confound:observed:reasoning_ratio]
+    arm:1017 = 1017 (B)
+    figures (6):
+      contrast.1017.persona.holds_character.delta = -4.7
+      contrast.1017.persona.holds_character.interval = -8.2 to -1.3
+      contrast.1017.persona.holds_character.verdict = regressed
+      contrast.1017.persona.holds_character.p_adjusted = 0.0006398
+      contrast.1017.persona.holds_character.level = 99.69%
+      contrast.1017.persona.holds_character.materiality = material
+  - measure: __transcript__; aspect: character adherence (v2); confounds: []
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (6):
+      contrast.qwen3.8-flash.__transcript__.delta = -0.1321
+      contrast.qwen3.8-flash.__transcript__.interval = -0.2442 to -0.02
+      contrast.qwen3.8-flash.__transcript__.verdict = regressed
+      contrast.qwen3.8-flash.__transcript__.p_adjusted = 0.005154
+      contrast.qwen3.8-flash.__transcript__.level = 99.69%
+      contrast.qwen3.8-flash.__transcript__.materiality = material
+  - measure: goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1; aspect: character adherence (v2); confounds: []
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (6):
+      contrast.qwen3.8-flash.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.delta = -0.01003
+      contrast.qwen3.8-flash.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.interval = -0.0219 to +0.001837
+      contrast.qwen3.8-flash.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.verdict = not_separated
+      contrast.qwen3.8-flash.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.p_adjusted = 0.1108
+      contrast.qwen3.8-flash.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.level = 99.69%
+      contrast.qwen3.8-flash.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.materiality = material
+  - measure: persona.booth_stays_offstage; aspect: character adherence (v2); confounds: []
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (6):
+      contrast.qwen3.8-flash.persona.booth_stays_offstage.delta = -3
+      contrast.qwen3.8-flash.persona.booth_stays_offstage.interval = -6.8 to +0.9
+      contrast.qwen3.8-flash.persona.booth_stays_offstage.verdict = not_separated
+      contrast.qwen3.8-flash.persona.booth_stays_offstage.p_adjusted = 0.1795
+      contrast.qwen3.8-flash.persona.booth_stays_offstage.level = 99.69%
+      contrast.qwen3.8-flash.persona.booth_stays_offstage.materiality = material
+  - measure: passed; aspect: character adherence (v2); confounds: [confound:observed:reasoning_ratio]
+    arm:1017 = 1017 (B)
+    figures (6):
+      contrast.1017.passed.delta = -3
+      contrast.1017.passed.interval = -7.4 to +1.3
+      contrast.1017.passed.verdict = not_separated
+      contrast.1017.passed.p_adjusted = 0.2792
+      contrast.1017.passed.level = 99.69%
+      contrast.1017.passed.materiality = material
+  - measure: goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1; aspect: character adherence (v2); confounds: [confound:observed:reasoning_ratio]
+    arm:1017 = 1017 (B)
+    figures (6):
+      contrast.1017.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.delta = +0.003344
+      contrast.1017.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.interval = -0.002389 to +0.009078
+      contrast.1017.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.verdict = not_separated
+      contrast.1017.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.p_adjusted = 0.4996
+      contrast.1017.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.level = 99.69%
+      contrast.1017.goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1.materiality = material
+  - measure: failed_reply_notices; aspect: character adherence (v2); confounds: [confound:observed:reasoning_ratio]
+    arm:1017 = 1017 (B)
+    figures (6):
+      contrast.1017.failed_reply_notices.delta = -0.00223 notices
+      contrast.1017.failed_reply_notices.interval = -0.006919 notices to +0.00246 notices
+      contrast.1017.failed_reply_notices.verdict = not_separated
+      contrast.1017.failed_reply_notices.p_adjusted = 0.7882
+      contrast.1017.failed_reply_notices.level = 99.69%
+      contrast.1017.failed_reply_notices.materiality = material
+  - measure: failed_reply_notices; aspect: character adherence (v2); confounds: []
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (6):
+      contrast.qwen3.8-flash.failed_reply_notices.delta = -0.00223 notices
+      contrast.qwen3.8-flash.failed_reply_notices.interval = -0.006919 notices to +0.00246 notices
+      contrast.qwen3.8-flash.failed_reply_notices.verdict = not_separated
+      contrast.qwen3.8-flash.failed_reply_notices.p_adjusted = 0.7882
+      contrast.qwen3.8-flash.failed_reply_notices.level = 99.69%
+      contrast.qwen3.8-flash.failed_reply_notices.materiality = material
+  - measure: __outcome__; aspect: character adherence (v2); confounds: [confound:observed:reasoning_ratio]
+    arm:1017 = 1017 (B)
+    figures (6):
+      contrast.1017.__outcome__.delta = +0.01449
+      contrast.1017.__outcome__.interval = -0.05828 to +0.08727
+      contrast.1017.__outcome__.verdict = not_separated
+      contrast.1017.__outcome__.p_adjusted = 1
+      contrast.1017.__outcome__.level = 99.69%
+      contrast.1017.__outcome__.materiality = material
+  - measure: __transcript__; aspect: character adherence (v2); confounds: [confound:observed:reasoning_ratio]
+    arm:1017 = 1017 (B)
+    figures (6):
+      contrast.1017.__transcript__.delta = +0.01672
+      contrast.1017.__transcript__.interval = -0.08519 to +0.1186
+      contrast.1017.__transcript__.verdict = not_separated
+      contrast.1017.__transcript__.p_adjusted = 1
+      contrast.1017.__transcript__.level = 99.69%
+      contrast.1017.__transcript__.materiality = material
+  - measure: persona.booth_stays_offstage; aspect: character adherence (v2); confounds: [confound:observed:reasoning_ratio]
+    arm:1017 = 1017 (B)
+    figures (6):
+      contrast.1017.persona.booth_stays_offstage.delta = +0.8
+      contrast.1017.persona.booth_stays_offstage.interval = -2.4 to +3.9
+      contrast.1017.persona.booth_stays_offstage.verdict = not_separated
+      contrast.1017.persona.booth_stays_offstage.p_adjusted = 1
+      contrast.1017.persona.booth_stays_offstage.level = 99.69%
+      contrast.1017.persona.booth_stays_offstage.materiality = material
+families (1):
+  - aspect: character adherence (v2); merit_axes: []
+    figures (5):
+      family.disclosure = 16 comparisons this question asks about carried a p and were corrected together by Holm's method at α=0.05; a separation stands only where the adjusted p is below it and the interval excludes zero. Each interval is at 99.69%, so the family's intervals hold together at 95%.
+      family.correction = holm
+      family.alpha = 0.05
+      family.family_size = 16
+      family.level = 99.69%
+total: 16
+offset: 0

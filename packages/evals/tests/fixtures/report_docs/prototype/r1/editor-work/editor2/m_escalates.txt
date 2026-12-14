@@ -1,0 +1,30 @@
+measure figures
+measure: escalates
+by: task
+slices (1):
+  - slice: trouble; aspect: none
+    task.trouble.name = Troubleshooting (multi-turn)
+    task.trouble.n_cases = 180
+rows (4):
+  - aspect: none; slice: trouble
+    arm:atlas-l = Atlas-L (A)
+    figures (2):
+      task.trouble.atlas-l.escalates.mean = 94%
+      task.trouble.atlas-l.escalates.half_width = 3.5%
+  - aspect: none; slice: trouble
+    arm:atlas-m = Atlas-M (B)
+    figures (2):
+      task.trouble.atlas-m.escalates.mean = 95%
+      task.trouble.atlas-m.escalates.half_width = 3.2%
+  - aspect: none; slice: trouble
+    arm:brisk-s = Brisk-S (C)
+    figures (2):
+      task.trouble.brisk-s.escalates.mean = 85%
+      task.trouble.brisk-s.escalates.half_width = 5.2%
+  - aspect: none; slice: trouble
+    arm:open-70b = Open-70B (D)
+    figures (2):
+      task.trouble.open-70b.escalates.mean = 90%
+      task.trouble.open-70b.escalates.half_width = 4.4%
+total: 4
+offset: 0

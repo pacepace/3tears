@@ -1,0 +1,36 @@
+sensitivity
+parameter: threshold:facts
+swept: every threshold from range_low to range_high, on criterion facts
+criteria.facts.threshold = 90%
+boundary_belongs_to: below
+declared_call:
+  modes: [tradeoff]
+  dominant: []
+reads_as: code's reading of the declared criteria: an interpretive fact for the analyst and the editor to weigh, never a constraint on what the report says
+segments (3):
+  - low: none; modes: [tradeoff]; dominant: []
+    high:
+      criteria.facts.f64.value = 92.1%
+  - modes: [decide]; dominant: [arm:prod]
+    low:
+      criteria.facts.f64.value = 92.1%
+    high:
+      criteria.facts.prod.value = 93%
+  - modes: [no_call]; dominant: []
+    low:
+      criteria.facts.prod.value = 93%
+    high:
+      criteria.facts.cor.value = 94%
+holds: False
+flips (4):
+  - arm: arm:f16; where: none; call_changes: False
+    criteria.facts.f16.value = 89.4%
+  - arm: arm:f64; where: none; call_changes: True
+    criteria.facts.f64.value = 92.1%
+  - arm: arm:prod; where: none; call_changes: True
+    criteria.facts.prod.value = 93%
+  - arm: arm:cor; where: none; call_changes: False
+    criteria.facts.cor.value = 94%
+total: 4
+offset: 0
+notes: []

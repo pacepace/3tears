@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:75ae4ead05d3fa98
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:75ae4ead05d3fa98: A rounded money filter for figure keys (nearest dollar or nearest ten dollars). Go on with the workaround: Keep the usd keys, say the line sits near the figure, and state the band beside it. It touches c1.

@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:596f6facdde5ec60
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:596f6facdde5ec60: Judge description in the snapshot: which judge read persona and facts, and its calibration tier and agreement. Go on with the workaround: Carry the judge as an open report-wide caveat with a material_if clause; lean on the relative reading and the blind human ratings.

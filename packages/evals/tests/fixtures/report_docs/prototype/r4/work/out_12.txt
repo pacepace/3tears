@@ -1,0 +1,23 @@
+measure figures
+measure: persona
+by: arm
+slices: []
+rows (4):
+  - aspect: none; slice: none
+    arm:prod = Production (P)
+    figures (1):
+      judged.persona.prod.mean = 91.7%
+  - aspect: none; slice: none
+    arm:f64 = f64 (A)
+    figures (1):
+      judged.persona.f64.mean = 85.6%
+  - aspect: none; slice: none
+    arm:f16 = f16 (B)
+    figures (1):
+      judged.persona.f16.mean = 84.3%
+  - aspect: none; slice: none
+    arm:cor = cor (C)
+    figures (1):
+      judged.persona.cor.mean = 89.5%
+total: 4
+offset: 0

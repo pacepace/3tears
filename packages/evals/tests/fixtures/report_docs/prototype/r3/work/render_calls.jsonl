@@ -1,0 +1,7 @@
+c1 / 1	{"action": "block_render", "block_kind": "lattice", "query": {"source": "configs", "measures": ["balanced_accuracy"]}}
+c2 / 1	{"action": "block_render", "block_kind": "dot_interval", "query": {"source": "measures", "measures": ["balanced_accuracy"]}, "reference": "floor", "emphasis": "brisk-s.few"}
+c3 / 1	{"action": "block_render", "block_kind": "heatmap", "query": {"source": "cells", "measures": ["accuracy"], "arms": ["brisk-s.few", "nano-xs.few"]}, "reference": "floor"}
+c3 / 2	{"action": "block_render", "block_kind": "heatmap", "query": {"source": "cells", "measures": ["accuracy"]}, "reference": "floor"}
+c4 / 1	{"action": "block_render", "block_kind": "gate_scatter", "query": {"source": "configs", "measures": ["balanced_accuracy", "latency_ms"]}}
+c5 / 1	{"action": "block_render", "block_kind": "bars", "query": {"source": "configs", "measures": ["balanced_accuracy"]}, "reference": "floor"}
+c5 / 2	{"action": "block_render", "block_kind": "diff_heatmap", "query": {"source": "cells", "measures": ["accuracy"], "arms": ["nano-xs.few", "nano-xs.rubric"]}}

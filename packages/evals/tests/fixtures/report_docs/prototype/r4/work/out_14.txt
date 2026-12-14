@@ -1,0 +1,27 @@
+measure figures
+measure: latency_s
+by: arm
+slices: []
+rows (4):
+  - aspect: none; slice: none
+    arm:prod = Production (P)
+    figures (2):
+      measure.latency_s.prod.p50 = 1.1 s
+      measure.latency_s.prod.p95 = 2.4 s
+  - aspect: none; slice: none
+    arm:f64 = f64 (A)
+    figures (2):
+      measure.latency_s.f64.p50 = 0.7 s
+      measure.latency_s.f64.p95 = 1.6 s
+  - aspect: none; slice: none
+    arm:f16 = f16 (B)
+    figures (2):
+      measure.latency_s.f16.p50 = 0.6 s
+      measure.latency_s.f16.p95 = 1.3 s
+  - aspect: none; slice: none
+    arm:cor = cor (C)
+    figures (2):
+      measure.latency_s.cor.p50 = 1.3 s
+      measure.latency_s.cor.p95 = 2.9 s
+total: 4
+offset: 0

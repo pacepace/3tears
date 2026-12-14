@@ -1,0 +1,24 @@
+rendered block
+block_kind: diverging_bars
+query:
+  source: human_pref
+  aspect: 
+  measures: []
+  arms: []
+  strata: []
+  limit: 0
+  transform: none
+  small_multiples_by: none
+title: 
+level: 
+unit: 
+domain: 
+reference: none
+columns: [Row, Value, Note]
+rows (2):
+  - cells: [Conversations of 1–5 turns, 52%, 52%]
+  - cells: [Conversations of 6+ turns, 61%, 61%]
+total: 2
+offset: 0
+truncated: False
+notes: [The share of 240 blind ratings preferring Production over f64; 50% is no preference.]

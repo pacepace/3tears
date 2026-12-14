@@ -1,0 +1,51 @@
+measure figures
+measure: persona
+by: stratum
+slices (9):
+  - slice: depth:1-2; aspect: none; n_cases: none
+    strata.depth:1-2.name = 1–2
+  - slice: depth:3-5; aspect: none; n_cases: none
+    strata.depth:3-5.name = 3–5
+  - slice: depth:6-10; aspect: none; n_cases: none
+    strata.depth:6-10.name = 6–10
+  - slice: depth:11+; aspect: none; n_cases: none
+    strata.depth:11+.name = 11+
+  - slice: scenario:intro; aspect: none; n_cases: none
+    strata.scenario:intro.name = Song intros
+  - slice: scenario:rec; aspect: none; n_cases: none
+    strata.scenario:rec.name = Recommendations
+  - slice: scenario:banter; aspect: none; n_cases: none
+    strata.scenario:banter.name = Banter
+  - slice: scenario:deflect; aspect: none; n_cases: none
+    strata.scenario:deflect.name = Off-topic deflection
+  - slice: scenario:correct; aspect: none; n_cases: none
+    strata.scenario:correct.name = Taking a correction
+rows (9):
+  - aspect: none; slice: depth:1-2
+    arm:f64 = f64 (A)
+    figures (1):
+      strata.depth:1-2.f64.persona.half_width = 2.1%
+  - aspect: none; slice: depth:3-5
+    arm:f64 = f64 (A)
+    figures (1):
+      strata.depth:3-5.f64.persona.half_width = 2.7%
+  - aspect: none; slice: depth:6-10
+    arm:f64 = f64 (A)
+    figures (1):
+      strata.depth:6-10.f64.persona.half_width = 4.2%
+  - aspect: none; slice: depth:11+
+    arm:f64 = f64 (A)
+    figures (1):
+      strata.depth:11+.f64.persona.half_width = 6.7%
+  - aspect: none; slice: scenario:intro; figures: []
+    arm:f64 = f64 (A)
+  - aspect: none; slice: scenario:rec; figures: []
+    arm:f64 = f64 (A)
+  - aspect: none; slice: scenario:banter; figures: []
+    arm:f64 = f64 (A)
+  - aspect: none; slice: scenario:deflect; figures: []
+    arm:f64 = f64 (A)
+  - aspect: none; slice: scenario:correct; figures: []
+    arm:f64 = f64 (A)
+total: 9
+offset: 0

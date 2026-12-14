@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:ac0237fb689233be
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:ac0237fb689233be: Pricing or bounding a depth-routed mix (f64 for early turns, Production from a turn threshold) from the measured strata. Go on with the workaround: Name the mix as a next step, unpriced, with the seam that suggests it.

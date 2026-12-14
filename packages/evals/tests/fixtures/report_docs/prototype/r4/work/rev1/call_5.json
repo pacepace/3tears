@@ -1,0 +1,1 @@
+{"action":"block_render","block_kind":"bars","query":{"source":"measures","measures":["cost_per_1k"]},"title":"C {price.f16.prod.persona.monthly_per_point} D {strata.depth:11+.share|pct} E {n_candidates|int}","snapshot_id":"report-snapshot:c78a35f7e57f5995f09fe15697b36304"}

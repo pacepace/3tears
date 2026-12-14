@@ -1,0 +1,3 @@
+refused: measure_read: measure_key 'reasoning_ratio' names no measure or judged dimension this snapshot holds
+remedy: campaign_overview lists every measure key, under measures
+recovery: {"parameters":["measure_key"],"accepted":["snapshot_id","measure_key","by","statistics","aspect_filter","arm_filter","limit","offset"],"valid_values":["cost_usd","delivered_items","execution_mode","failed_reply_notices","goal_state:call_count(\"discord.send_message\") >= 1 or call_count(\"music.queue_voice\") >= 1","production_replicating_cost","status","tool_provider_faults","turns_ended_by_budget","__outcome__","__transcript__","persona.booth_stays_offstage","persona.holds_character"],"see":{"action":"help","topic":"measure_read"}}

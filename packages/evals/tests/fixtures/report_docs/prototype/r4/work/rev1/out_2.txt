@@ -1,0 +1,3 @@
+refused: price_tradeoff: arm_filter 'f16' names no option this tool prices: it must survive the gates, hold a cost and hold a figure on persona
+remedy: name a priced option: 'prod', 'f64', or omit arm_filter to price against the control
+recovery: {"parameters":["arm_filter"],"accepted":["snapshot_id","gain_key","arm_filter","limit","offset"],"valid_values":["prod","f64"],"see":{"action":"help","topic":"price_tradeoff"}}

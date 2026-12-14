@@ -1,0 +1,9 @@
+refused: capability_gap does not take needed.
+capability_gap accepts:
+- snapshot_id (string, required): The snapshot every figure is read from, as report_snapshot_freeze returned it.
+- need (string, required): What you needed and no tool gave, as one capability.
+- why (string, required): What you needed it for: the question it would answer.
+- workaround (string, required): What you did instead, and go on doing.
+- claim_ids (list of string): The claims of your report the workaround touches; empty for none yet.
+Example: {"action": "capability_gap", "snapshot_id": "report-snapshot:0193a1b2c3d4e5f60718293a4b5c6d7e", "need": "the cases needed to separate two arms' readings", "why": "to say what would settle the asked question", "workaround": "named the case count from the interval widths, in words"}
+recovery: {"parameters":["needed"],"accepted":["snapshot_id","need","why","workaround","claim_ids"],"example":{"action":"capability_gap","snapshot_id":"report-snapshot:0193a1b2c3d4e5f60718293a4b5c6d7e","need":"the cases needed to separate two arms' readings","why":"to say what would settle the asked question","workaround":"named the case count from the interval widths, in words"},"see":{"action":"help","topic":"capability_gap"}}

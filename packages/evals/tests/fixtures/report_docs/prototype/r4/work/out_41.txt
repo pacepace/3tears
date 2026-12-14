@@ -1,0 +1,27 @@
+rendered block
+block_kind: dot_interval
+query:
+  source: judged
+  aspect: 
+  measures: [facts]
+  arms: []
+  strata: []
+  limit: 0
+  transform: none
+  small_multiples_by: none
+title: 
+level: 
+unit: percent
+domain: 
+criteria.facts.threshold = 90%
+columns: [Row, Value]
+rows (5):
+  - cells: [P · Production, 93%]
+  - cells: [A · f64, 92.1%]
+  - cells: [B · f16, 89.4%]
+  - cells: [C · cor, 94%]
+  - cells: [floor 90%, 90%]
+total: 5
+offset: 0
+truncated: False
+notes: []

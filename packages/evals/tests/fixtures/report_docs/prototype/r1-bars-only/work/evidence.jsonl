@@ -1,0 +1,6 @@
+{"hdr": "### c1 / 1", "call": {"action": "block_render", "block_kind": "scatter_frontier", "query": {"source": "tasks", "measures": ["cost_per_1k", "overall"], "small_multiples_by": "task"}, "limit": 200}}
+{"hdr": "### c1 / 2", "call": {"action": "block_render", "block_kind": "dot_interval", "query": {"source": "tasks", "measures": ["overall"]}, "limit": 200}}
+{"hdr": "### c2 / 1", "call": {"action": "block_render", "block_kind": "dot_interval", "query": {"source": "tasks", "measures": ["declines", "confirms"]}, "limit": 200}}
+{"hdr": "### c2 / 2", "call": {"action": "block_render", "block_kind": "dot_interval", "query": {"source": "tasks", "measures": ["resolves", "steps", "escalates", "character", "toolcall", "cites", "unsupported"]}, "limit": 200}}
+{"hdr": "### c3 / 1", "call": {"action": "block_render", "block_kind": "dot_interval", "query": {"source": "tasks", "strata": ["persona"], "measures": ["overall", "character"]}, "limit": 200}}
+{"hdr": "### c4 / 1", "call": {"action": "block_render", "block_kind": "range_bars", "query": {"source": "tasks", "measures": ["latency_s"]}, "limit": 200}}

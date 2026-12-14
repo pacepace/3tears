@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:1983ec91dc6e3463
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:1983ec91dc6e3463: A no_preference reference line on human_pref blocks. Go on with the workaround: Draw diverging_bars without a reference; the caption names the no-preference point in words. It touches c3.

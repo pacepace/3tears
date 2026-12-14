@@ -1,0 +1,19 @@
+# decision_sensitivity
+
+How code's call moves as one declared margin, floor or threshold moves over a range.
+
+parameter names one criterion: margin:<aspect> (every reading on the aspect read against that margin), floor:<aspect>/<floor> (that floor's margin, read on each candidate's interval) or threshold:<criterion> (a gate's or guardrail's threshold). The range is cut at every value an arm's status flips at, each a figure key (a flip margin, a floor's held_above or broken_at, a criterion's figure for an arm), and the call is read on each piece; segments join pieces with the same call, and holds says whether the declared call stands across the range. Flips are paged with limit and offset. A weighting is not a parameter: the input carries none. Code's call here (modes, the dominant option) is code's reading of the declared criteria: weigh it, never take it as a constraint on the report.
+
+Class: read (tool evals_analyst).
+
+Parameters:
+- snapshot_id (string, required): The snapshot every figure is read from, as report_snapshot_freeze returned it.
+- parameter (string, required): The criterion to sweep: margin:<aspect>, floor:<aspect>/<floor> or threshold:<criterion>, by the ids the snapshot holds.
+- range_low (optional number, default null): Where the sweep starts, in the criterion's units; omitted, zero for a margin or a floor and no lower end for a threshold.
+- range_high (optional number, default null): Where the sweep ends, in the criterion's units; omitted, no upper end.
+- limit (integer, default 50): The most rows to return, up to 200.
+- offset (integer, default 0): Skip this many rows; the previous page's next_offset.
+
+Returns Sensitivity: parameter, swept, declared, boundary_belongs_to, declared_call, reads_as, segments, holds, flips, total, offset, next_offset, notes.
+
+Example: {"action": "decision_sensitivity", "snapshot_id": "report-snapshot:0193a1b2c3d4e5f60718293a4b5c6d7e", "parameter": "margin:answers"}

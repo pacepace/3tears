@@ -1,0 +1,7 @@
+## Figure keys: cost
+Paths of cost per reply and per month, cost uplift, and a move between options priced per point:
+- `cost_per_1k.<arm>`: an arm's cost per 1,000 replies.
+- `cost.uplift.<candidate>`: how much more a candidate costs per reply than the control. Derived: descriptive, no interval.
+- `cost.uplift_range`: the least and the most any candidate's cost uplift is. Derived: descriptive, no interval.
+- `price.<from>.<to>.<measure>.<field>`: a move from one option to another priced on one gain axis (a measure with a direction, or a judged dimension): `gain` is how much better the second reads, toward better; `cost_gap` what it costs more per 1,000 replies; `per_point` the cost gap per point gained (per unit off a points scale), its `_low` and `_high` ends read off `gain_interval`, the contrast's interval where the move is between the control and a candidate; an end the interval leaves open is refused as unbounded; `monthly_` fields at the declared monthly volume. Cost is read as exact (<field>: gain, gain_interval, cost_gap, per_point, per_point_low, per_point_high, monthly_cost_gap, monthly_per_point, monthly_per_point_low, monthly_per_point_high). Derived: descriptive, no interval. `{price.base.fast.v2.latency_ms.monthly_per_point}` reads "$3.24".
+- `cost_per_month.<arm>`: an arm's cost per month at the declared monthly volume. Derived: descriptive, no interval. `{cost_per_month.base}` reads "$1,892.00".

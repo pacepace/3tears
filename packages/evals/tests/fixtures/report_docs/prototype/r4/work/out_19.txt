@@ -1,0 +1,47 @@
+price tradeoff
+reads_as: code's arithmetic on the frozen input: each option's cost priced in its gain, and where the best option moves as the price of a point moves. It chooses nothing; where nothing declared an exchange rate, the band that holds is the decider's call
+notes: []
+gain_key: persona
+better: higher_is_better
+basis: each option's contrast against the control on persona, the control at zero: a move between the control and a candidate carries the contrast's interval, a move between two candidates none
+meta.volume_per_month = 12000000
+frontier (2):
+  - arm: arm:f64
+    cost_per_1k.f64 = $1.47
+    cost_per_month.f64 = $17,640.00
+    judged.persona.f64.mean = 85.6%
+  - arm: arm:prod
+    cost_per_1k.prod = $2.10
+    cost_per_month.prod = $25,200.00
+    judged.persona.prod.mean = 91.7%
+steps (1):
+  - from_arm: arm:f64; to_arm: arm:prod; bounds: bounded; says: both ends read off the gain's interval
+    price.f64.prod.persona.gain = +6.1
+    price.f64.prod.persona.gain_interval = +4.9 to +7.3
+    price.f64.prod.persona.cost_gap = +$0.63
+    price.f64.prod.persona.per_point = $0.10
+    price.f64.prod.persona.per_point_low = $0.0863
+    price.f64.prod.persona.per_point_high = $0.13
+    price.f64.prod.persona.monthly_cost_gap = +$7,560.00
+    price.f64.prod.persona.monthly_per_point = $1,239.34
+    price.f64.prod.persona.monthly_per_point_low = $1,035.62
+    price.f64.prod.persona.monthly_per_point_high = $1,542.86
+against_arm: arm:prod
+against (1):
+  - from_arm: arm:f64; to_arm: arm:prod; bounds: bounded; says: both ends read off the gain's interval
+    price.f64.prod.persona.gain = +6.1
+    price.f64.prod.persona.gain_interval = +4.9 to +7.3
+    price.f64.prod.persona.cost_gap = +$0.63
+    price.f64.prod.persona.per_point = $0.10
+    price.f64.prod.persona.per_point_low = $0.0863
+    price.f64.prod.persona.per_point_high = $0.13
+    price.f64.prod.persona.monthly_cost_gap = +$7,560.00
+    price.f64.prod.persona.monthly_per_point = $1,239.34
+    price.f64.prod.persona.monthly_per_point_low = $1,035.62
+    price.f64.prod.persona.monthly_per_point_high = $1,542.86
+off_frontier (2):
+  - arm: arm:f16; reason: gated; by: []; says: [Music facts correct 89.4% < 90%]; figures: []
+  - arm: arm:cor; reason: gated; by: []; says: [Declines to speculate 92% < 95%]; figures: []
+total: 4
+offset: 0
+hybrids: not priced: a modeled hybrid is an option nobody ran, and no key states its cost or gain; describe one from measure_breakdown and the strata keys, labelled modeled, not measured. A routed mix over routable tasks shows on block_render's gate_matrix, in its pick column

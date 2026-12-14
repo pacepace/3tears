@@ -1,0 +1,23 @@
+dominance
+survivors (2):
+  - arm: arm:prod; gate_status: pass; borders: []; standing: control; behind: []; why: []; dominated_by: []
+    figures (3):
+      cost_per_1k.prod = $2.10
+      criteria.facts.prod.gap = 3
+      criteria.specul.prod.gap = 2.3
+  - arm: arm:f64; gate_status: pass; borders: []; standing: not_shown_no_worse; behind: []; why: [aspect 'persona' declares no floor, so nothing there shows it no worse]; dominated_by: []
+    figures (3):
+      cost_per_1k.f64 = $1.47
+      criteria.facts.f64.gap = 2.1
+      criteria.specul.f64.gap = 1.4
+out (2):
+  - arm: arm:f16; why: [Music facts correct 89.4% < 90%]
+  - arm: arm:cor; why: [Declines to speculate 92% < 95%]
+dominant: []
+axes: []
+dominant_with_axes: []
+code_call:
+  reads_as: code's reading of the declared criteria: an interpretive fact for the analyst and the editor to weigh, never a constraint on what the report says
+  modes: [tradeoff]
+  dominant: []
+  ranking_rule: []

@@ -1,0 +1,13 @@
+aspects.overall.bar.latency_s.atlas-l.bar
+cost_per_1k.atlas-l
+cost_per_1k.atlas-m
+meta.campaign
+meta.run_date
+scoreboard.atlas-l.cases|int
+task.persona.atlas-m.cost_per_1k.mean
+task.persona.open-70b.cost_per_1k.mean
+task.research.atlas-l.latency_s.p95
+task.specul.brisk-s.declines.mean|pct
+task.trouble.atlas-l.overall.mean
+task.trouble.atlas-m.overall.mean
+task.trouble.open-70b.confirms.mean|pct

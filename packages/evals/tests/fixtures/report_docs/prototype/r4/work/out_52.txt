@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:abca529a8fb03d15
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:abca529a8fb03d15: Failure examples for the judged persona loss in long conversations. Go on with the workaround: No examples block; noted in omitted.

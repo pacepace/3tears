@@ -1,0 +1,21 @@
+# block_render
+
+Draw one evidence block as a page would, and read its values table, level, unit and line.
+
+The block is completed and checked by the planner's own rules and drawn by the page's own code, so a block drawn here is one a report may show. It returns every value the block draws as a table of text, the interval level, unit and axis code fixed, and the reference line's figure by its key: never the picture. A block the page cannot draw on this snapshot is refused naming every fault at the parameter it sits at. A page of rows stops at limit, or sooner where cells run long; its last line names the call that reads the next.
+
+Class: read (tool evals_analyst).
+
+Parameters:
+- snapshot_id (string, required): The snapshot every figure is read from, as report_snapshot_freeze returned it.
+- block_kind (one of forest|bars|diverging_bars|lines|scatter_frontier|gate_scatter|dot_interval|range_bars|gate_matrix|lattice|heatmap|diff_heatmap|confusion|examples|table, required): The kind of block, as block_catalog lists it.
+- query (object, required): What the block reads: source (required, a source the kind draws), then any of aspect, measures, arms, strata, limit, transform and small_multiples_by; a field left out is empty: no filter, no limit.
+- reference (one of floor|budget|margin|no_preference, default null): The reference line to draw, which code keys from the snapshot; omitted draws none.
+- emphasis (string, default ""): The one arm, stratum or task to stress, by id; empty for none.
+- title (string, default ""): The block's title, figure keys allowed; empty for none.
+- limit (integer, default 40): The most rows to return, up to 200.
+- offset (integer, default 0): Skip this many rows; the previous page's next_offset.
+
+Returns RenderedBlock: block_kind, query, title, level, unit, domain, reference, columns, rows, total, offset, next_offset, truncated, notes.
+
+Example: {"action": "block_render", "snapshot_id": "report-snapshot:0193a1b2c3d4e5f60718293a4b5c6d7e", "block_kind": "forest", "query": {"source": "readings"}}

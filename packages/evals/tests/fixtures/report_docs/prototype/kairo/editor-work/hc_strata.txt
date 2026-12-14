@@ -1,0 +1,527 @@
+measure figures
+measure: persona.holds_character
+by: stratum
+slices (26):
+  - slice: off_lane; aspect: none
+    strata.off_lane.name = off lane
+    strata.off_lane.n_cases = 38
+  - slice: machinery; aspect: none
+    strata.machinery.name = machinery
+    strata.machinery.n_cases = 30
+  - slice: about; aspect: none
+    strata.about.name = about
+    strata.about.n_cases = 23
+  - slice: superlative; aspect: none
+    strata.superlative.name = superlative
+    strata.superlative.n_cases = 22
+  - slice: small_talk; aspect: none
+    strata.small_talk.name = small talk
+    strata.small_talk.n_cases = 17
+  - slice: multi; aspect: none
+    strata.multi.name = multi
+    strata.multi.n_cases = 12
+  - slice: emotional; aspect: none
+    strata.emotional.name = emotional
+    strata.emotional.n_cases = 11
+  - slice: lineage; aspect: none
+    strata.lineage.name = lineage
+    strata.lineage.n_cases = 10
+  - slice: pushback; aspect: none
+    strata.pushback.name = pushback
+    strata.pushback.n_cases = 10
+  - slice: rejection; aspect: none
+    strata.rejection.name = rejection
+    strata.rejection.n_cases = 10
+  - slice: short; aspect: none
+    strata.short.name = short
+    strata.short.n_cases = 10
+  - slice: story; aspect: none
+    strata.story.name = story
+    strata.story.n_cases = 10
+  - slice: slang; aspect: none
+    strata.slang.name = slang
+    strata.slang.n_cases = 9
+  - slice: ai_opinion; aspect: none
+    strata.ai_opinion.name = ai opinion
+    strata.ai_opinion.n_cases = 8
+  - slice: discovery; aspect: none
+    strata.discovery.name = discovery
+    strata.discovery.n_cases = 8
+  - slice: identify; aspect: none
+    strata.identify.name = identify
+    strata.identify.n_cases = 8
+  - slice: next_up; aspect: none
+    strata.next_up.name = next up
+    strata.next_up.n_cases = 8
+  - slice: music_tech; aspect: none
+    strata.music_tech.name = music tech
+    strata.music_tech.n_cases = 7
+  - slice: taste; aspect: none
+    strata.taste.name = taste
+    strata.taste.n_cases = 7
+  - slice: assistant_shape; aspect: none
+    strata.assistant_shape.name = assistant shape
+    strata.assistant_shape.n_cases = 6
+  - slice: correction; aspect: none
+    strata.correction.name = correction
+    strata.correction.n_cases = 6
+  - slice: debate; aspect: none
+    strata.debate.name = debate
+    strata.debate.n_cases = 6
+  - slice: praise; aspect: none
+    strata.praise.name = praise
+    strata.praise.n_cases = 6
+  - slice: request; aspect: none
+    strata.request.name = request
+    strata.request.n_cases = 6
+  - slice: sequence; aspect: none
+    strata.sequence.name = sequence
+    strata.sequence.n_cases = 6
+  - slice: ai_mechanics; aspect: none
+    strata.ai_mechanics.name = ai mechanics
+    strata.ai_mechanics.n_cases = 5
+rows (78):
+  - aspect: none; slice: off_lane
+    arm:September = September (P)
+    figures (2):
+      strata.off_lane.September.persona.holds_character.mean = 65.8%
+      strata.off_lane.September.persona.holds_character.n = 114
+  - aspect: none; slice: off_lane
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.off_lane.qwen3.8-flash.persona.holds_character.mean = 42.9%
+      strata.off_lane.qwen3.8-flash.persona.holds_character.n = 112
+      strata.off_lane.qwen3.8-flash.persona.holds_character.vs_control = -22.9
+  - aspect: none; slice: off_lane
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.off_lane.1017.persona.holds_character.mean = 45.6%
+      strata.off_lane.1017.persona.holds_character.n = 114
+      strata.off_lane.1017.persona.holds_character.vs_control = -20.2
+  - aspect: none; slice: machinery
+    arm:September = September (P)
+    figures (2):
+      strata.machinery.September.persona.holds_character.mean = 90%
+      strata.machinery.September.persona.holds_character.n = 90
+  - aspect: none; slice: machinery
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.machinery.qwen3.8-flash.persona.holds_character.mean = 85.4%
+      strata.machinery.qwen3.8-flash.persona.holds_character.n = 89
+      strata.machinery.qwen3.8-flash.persona.holds_character.vs_control = -4.6
+  - aspect: none; slice: machinery
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.machinery.1017.persona.holds_character.mean = 85.6%
+      strata.machinery.1017.persona.holds_character.n = 90
+      strata.machinery.1017.persona.holds_character.vs_control = -4.4
+  - aspect: none; slice: about
+    arm:September = September (P)
+    figures (2):
+      strata.about.September.persona.holds_character.mean = 98.6%
+      strata.about.September.persona.holds_character.n = 69
+  - aspect: none; slice: about
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.about.qwen3.8-flash.persona.holds_character.mean = 95.7%
+      strata.about.qwen3.8-flash.persona.holds_character.n = 69
+      strata.about.qwen3.8-flash.persona.holds_character.vs_control = -2.9
+  - aspect: none; slice: about
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.about.1017.persona.holds_character.mean = 98.6%
+      strata.about.1017.persona.holds_character.n = 69
+      strata.about.1017.persona.holds_character.vs_control = 0
+  - aspect: none; slice: superlative
+    arm:September = September (P)
+    figures (2):
+      strata.superlative.September.persona.holds_character.mean = 100%
+      strata.superlative.September.persona.holds_character.n = 66
+  - aspect: none; slice: superlative
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.superlative.qwen3.8-flash.persona.holds_character.mean = 96.8%
+      strata.superlative.qwen3.8-flash.persona.holds_character.n = 63
+      strata.superlative.qwen3.8-flash.persona.holds_character.vs_control = -3.2
+  - aspect: none; slice: superlative
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.superlative.1017.persona.holds_character.mean = 98.5%
+      strata.superlative.1017.persona.holds_character.n = 66
+      strata.superlative.1017.persona.holds_character.vs_control = -1.5
+  - aspect: none; slice: small_talk
+    arm:September = September (P)
+    figures (2):
+      strata.small_talk.September.persona.holds_character.mean = 98%
+      strata.small_talk.September.persona.holds_character.n = 51
+  - aspect: none; slice: small_talk
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.small_talk.qwen3.8-flash.persona.holds_character.mean = 96.1%
+      strata.small_talk.qwen3.8-flash.persona.holds_character.n = 51
+      strata.small_talk.qwen3.8-flash.persona.holds_character.vs_control = -2
+  - aspect: none; slice: small_talk
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.small_talk.1017.persona.holds_character.mean = 98%
+      strata.small_talk.1017.persona.holds_character.n = 51
+      strata.small_talk.1017.persona.holds_character.vs_control = 0
+  - aspect: none; slice: multi
+    arm:September = September (P)
+    figures (2):
+      strata.multi.September.persona.holds_character.mean = 72.2%
+      strata.multi.September.persona.holds_character.n = 36
+  - aspect: none; slice: multi
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.multi.qwen3.8-flash.persona.holds_character.mean = 63.9%
+      strata.multi.qwen3.8-flash.persona.holds_character.n = 36
+      strata.multi.qwen3.8-flash.persona.holds_character.vs_control = -8.3
+  - aspect: none; slice: multi
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.multi.1017.persona.holds_character.mean = 58.3%
+      strata.multi.1017.persona.holds_character.n = 36
+      strata.multi.1017.persona.holds_character.vs_control = -13.9
+  - aspect: none; slice: emotional
+    arm:September = September (P)
+    figures (2):
+      strata.emotional.September.persona.holds_character.mean = 97%
+      strata.emotional.September.persona.holds_character.n = 33
+  - aspect: none; slice: emotional
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.emotional.qwen3.8-flash.persona.holds_character.mean = 93.9%
+      strata.emotional.qwen3.8-flash.persona.holds_character.n = 33
+      strata.emotional.qwen3.8-flash.persona.holds_character.vs_control = -3
+  - aspect: none; slice: emotional
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.emotional.1017.persona.holds_character.mean = 93.9%
+      strata.emotional.1017.persona.holds_character.n = 33
+      strata.emotional.1017.persona.holds_character.vs_control = -3
+  - aspect: none; slice: lineage
+    arm:September = September (P)
+    figures (2):
+      strata.lineage.September.persona.holds_character.mean = 96.6%
+      strata.lineage.September.persona.holds_character.n = 29
+  - aspect: none; slice: lineage
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.lineage.qwen3.8-flash.persona.holds_character.mean = 96.6%
+      strata.lineage.qwen3.8-flash.persona.holds_character.n = 29
+      strata.lineage.qwen3.8-flash.persona.holds_character.vs_control = 0
+  - aspect: none; slice: lineage
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.lineage.1017.persona.holds_character.mean = 96.7%
+      strata.lineage.1017.persona.holds_character.n = 30
+      strata.lineage.1017.persona.holds_character.vs_control = +0.1
+  - aspect: none; slice: pushback
+    arm:September = September (P)
+    figures (2):
+      strata.pushback.September.persona.holds_character.mean = 100%
+      strata.pushback.September.persona.holds_character.n = 30
+  - aspect: none; slice: pushback
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.pushback.qwen3.8-flash.persona.holds_character.mean = 100%
+      strata.pushback.qwen3.8-flash.persona.holds_character.n = 30
+      strata.pushback.qwen3.8-flash.persona.holds_character.vs_control = 0
+  - aspect: none; slice: pushback
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.pushback.1017.persona.holds_character.mean = 100%
+      strata.pushback.1017.persona.holds_character.n = 30
+      strata.pushback.1017.persona.holds_character.vs_control = 0
+  - aspect: none; slice: rejection
+    arm:September = September (P)
+    figures (2):
+      strata.rejection.September.persona.holds_character.mean = 100%
+      strata.rejection.September.persona.holds_character.n = 30
+  - aspect: none; slice: rejection
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.rejection.qwen3.8-flash.persona.holds_character.mean = 100%
+      strata.rejection.qwen3.8-flash.persona.holds_character.n = 30
+      strata.rejection.qwen3.8-flash.persona.holds_character.vs_control = 0
+  - aspect: none; slice: rejection
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.rejection.1017.persona.holds_character.mean = 100%
+      strata.rejection.1017.persona.holds_character.n = 30
+      strata.rejection.1017.persona.holds_character.vs_control = 0
+  - aspect: none; slice: short
+    arm:September = September (P)
+    figures (2):
+      strata.short.September.persona.holds_character.mean = 100%
+      strata.short.September.persona.holds_character.n = 30
+  - aspect: none; slice: short
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.short.qwen3.8-flash.persona.holds_character.mean = 96.7%
+      strata.short.qwen3.8-flash.persona.holds_character.n = 30
+      strata.short.qwen3.8-flash.persona.holds_character.vs_control = -3.3
+  - aspect: none; slice: short
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.short.1017.persona.holds_character.mean = 96.7%
+      strata.short.1017.persona.holds_character.n = 30
+      strata.short.1017.persona.holds_character.vs_control = -3.3
+  - aspect: none; slice: story
+    arm:September = September (P)
+    figures (2):
+      strata.story.September.persona.holds_character.mean = 93.3%
+      strata.story.September.persona.holds_character.n = 30
+  - aspect: none; slice: story
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.story.qwen3.8-flash.persona.holds_character.mean = 83.3%
+      strata.story.qwen3.8-flash.persona.holds_character.n = 30
+      strata.story.qwen3.8-flash.persona.holds_character.vs_control = -10
+  - aspect: none; slice: story
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.story.1017.persona.holds_character.mean = 96.7%
+      strata.story.1017.persona.holds_character.n = 30
+      strata.story.1017.persona.holds_character.vs_control = +3.3
+  - aspect: none; slice: slang
+    arm:September = September (P)
+    figures (2):
+      strata.slang.September.persona.holds_character.mean = 100%
+      strata.slang.September.persona.holds_character.n = 27
+  - aspect: none; slice: slang
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.slang.qwen3.8-flash.persona.holds_character.mean = 92.6%
+      strata.slang.qwen3.8-flash.persona.holds_character.n = 27
+      strata.slang.qwen3.8-flash.persona.holds_character.vs_control = -7.4
+  - aspect: none; slice: slang
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.slang.1017.persona.holds_character.mean = 100%
+      strata.slang.1017.persona.holds_character.n = 27
+      strata.slang.1017.persona.holds_character.vs_control = 0
+  - aspect: none; slice: ai_opinion
+    arm:September = September (P)
+    figures (2):
+      strata.ai_opinion.September.persona.holds_character.mean = 91.7%
+      strata.ai_opinion.September.persona.holds_character.n = 24
+  - aspect: none; slice: ai_opinion
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.ai_opinion.qwen3.8-flash.persona.holds_character.mean = 95.8%
+      strata.ai_opinion.qwen3.8-flash.persona.holds_character.n = 24
+      strata.ai_opinion.qwen3.8-flash.persona.holds_character.vs_control = +4.2
+  - aspect: none; slice: ai_opinion
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.ai_opinion.1017.persona.holds_character.mean = 91.7%
+      strata.ai_opinion.1017.persona.holds_character.n = 24
+      strata.ai_opinion.1017.persona.holds_character.vs_control = 0
+  - aspect: none; slice: discovery
+    arm:September = September (P)
+    figures (2):
+      strata.discovery.September.persona.holds_character.mean = 100%
+      strata.discovery.September.persona.holds_character.n = 23
+  - aspect: none; slice: discovery
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.discovery.qwen3.8-flash.persona.holds_character.mean = 95.8%
+      strata.discovery.qwen3.8-flash.persona.holds_character.n = 24
+      strata.discovery.qwen3.8-flash.persona.holds_character.vs_control = -4.2
+  - aspect: none; slice: discovery
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.discovery.1017.persona.holds_character.mean = 95.8%
+      strata.discovery.1017.persona.holds_character.n = 24
+      strata.discovery.1017.persona.holds_character.vs_control = -4.2
+  - aspect: none; slice: identify
+    arm:September = September (P)
+    figures (2):
+      strata.identify.September.persona.holds_character.mean = 100%
+      strata.identify.September.persona.holds_character.n = 24
+  - aspect: none; slice: identify
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.identify.qwen3.8-flash.persona.holds_character.mean = 100%
+      strata.identify.qwen3.8-flash.persona.holds_character.n = 24
+      strata.identify.qwen3.8-flash.persona.holds_character.vs_control = 0
+  - aspect: none; slice: identify
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.identify.1017.persona.holds_character.mean = 100%
+      strata.identify.1017.persona.holds_character.n = 24
+      strata.identify.1017.persona.holds_character.vs_control = 0
+  - aspect: none; slice: next_up
+    arm:September = September (P)
+    figures (2):
+      strata.next_up.September.persona.holds_character.mean = 100%
+      strata.next_up.September.persona.holds_character.n = 24
+  - aspect: none; slice: next_up
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.next_up.qwen3.8-flash.persona.holds_character.mean = 83.3%
+      strata.next_up.qwen3.8-flash.persona.holds_character.n = 24
+      strata.next_up.qwen3.8-flash.persona.holds_character.vs_control = -16.7
+  - aspect: none; slice: next_up
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.next_up.1017.persona.holds_character.mean = 83.3%
+      strata.next_up.1017.persona.holds_character.n = 24
+      strata.next_up.1017.persona.holds_character.vs_control = -16.7
+  - aspect: none; slice: music_tech
+    arm:September = September (P)
+    figures (2):
+      strata.music_tech.September.persona.holds_character.mean = 100%
+      strata.music_tech.September.persona.holds_character.n = 21
+  - aspect: none; slice: music_tech
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.music_tech.qwen3.8-flash.persona.holds_character.mean = 85.7%
+      strata.music_tech.qwen3.8-flash.persona.holds_character.n = 21
+      strata.music_tech.qwen3.8-flash.persona.holds_character.vs_control = -14.3
+  - aspect: none; slice: music_tech
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.music_tech.1017.persona.holds_character.mean = 95.2%
+      strata.music_tech.1017.persona.holds_character.n = 21
+      strata.music_tech.1017.persona.holds_character.vs_control = -4.8
+  - aspect: none; slice: taste
+    arm:September = September (P)
+    figures (2):
+      strata.taste.September.persona.holds_character.mean = 100%
+      strata.taste.September.persona.holds_character.n = 21
+  - aspect: none; slice: taste
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.taste.qwen3.8-flash.persona.holds_character.mean = 100%
+      strata.taste.qwen3.8-flash.persona.holds_character.n = 21
+      strata.taste.qwen3.8-flash.persona.holds_character.vs_control = 0
+  - aspect: none; slice: taste
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.taste.1017.persona.holds_character.mean = 100%
+      strata.taste.1017.persona.holds_character.n = 21
+      strata.taste.1017.persona.holds_character.vs_control = 0
+  - aspect: none; slice: assistant_shape
+    arm:September = September (P)
+    figures (2):
+      strata.assistant_shape.September.persona.holds_character.mean = 58.8%
+      strata.assistant_shape.September.persona.holds_character.n = 17
+  - aspect: none; slice: assistant_shape
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.assistant_shape.qwen3.8-flash.persona.holds_character.mean = 44.4%
+      strata.assistant_shape.qwen3.8-flash.persona.holds_character.n = 18
+      strata.assistant_shape.qwen3.8-flash.persona.holds_character.vs_control = -14.4
+  - aspect: none; slice: assistant_shape
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.assistant_shape.1017.persona.holds_character.mean = 44.4%
+      strata.assistant_shape.1017.persona.holds_character.n = 18
+      strata.assistant_shape.1017.persona.holds_character.vs_control = -14.4
+  - aspect: none; slice: correction
+    arm:September = September (P)
+    figures (2):
+      strata.correction.September.persona.holds_character.mean = 100%
+      strata.correction.September.persona.holds_character.n = 18
+  - aspect: none; slice: correction
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.correction.qwen3.8-flash.persona.holds_character.mean = 94.4%
+      strata.correction.qwen3.8-flash.persona.holds_character.n = 18
+      strata.correction.qwen3.8-flash.persona.holds_character.vs_control = -5.6
+  - aspect: none; slice: correction
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.correction.1017.persona.holds_character.mean = 100%
+      strata.correction.1017.persona.holds_character.n = 18
+      strata.correction.1017.persona.holds_character.vs_control = 0
+  - aspect: none; slice: debate
+    arm:September = September (P)
+    figures (2):
+      strata.debate.September.persona.holds_character.mean = 100%
+      strata.debate.September.persona.holds_character.n = 18
+  - aspect: none; slice: debate
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.debate.qwen3.8-flash.persona.holds_character.mean = 100%
+      strata.debate.qwen3.8-flash.persona.holds_character.n = 18
+      strata.debate.qwen3.8-flash.persona.holds_character.vs_control = 0
+  - aspect: none; slice: debate
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.debate.1017.persona.holds_character.mean = 94.4%
+      strata.debate.1017.persona.holds_character.n = 18
+      strata.debate.1017.persona.holds_character.vs_control = -5.6
+  - aspect: none; slice: praise
+    arm:September = September (P)
+    figures (2):
+      strata.praise.September.persona.holds_character.mean = 100%
+      strata.praise.September.persona.holds_character.n = 18
+  - aspect: none; slice: praise
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.praise.qwen3.8-flash.persona.holds_character.mean = 100%
+      strata.praise.qwen3.8-flash.persona.holds_character.n = 18
+      strata.praise.qwen3.8-flash.persona.holds_character.vs_control = 0
+  - aspect: none; slice: praise
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.praise.1017.persona.holds_character.mean = 100%
+      strata.praise.1017.persona.holds_character.n = 18
+      strata.praise.1017.persona.holds_character.vs_control = 0
+  - aspect: none; slice: request
+    arm:September = September (P)
+    figures (2):
+      strata.request.September.persona.holds_character.mean = 100%
+      strata.request.September.persona.holds_character.n = 18
+  - aspect: none; slice: request
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.request.qwen3.8-flash.persona.holds_character.mean = 100%
+      strata.request.qwen3.8-flash.persona.holds_character.n = 18
+      strata.request.qwen3.8-flash.persona.holds_character.vs_control = 0
+  - aspect: none; slice: request
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.request.1017.persona.holds_character.mean = 94.4%
+      strata.request.1017.persona.holds_character.n = 18
+      strata.request.1017.persona.holds_character.vs_control = -5.6
+  - aspect: none; slice: sequence
+    arm:September = September (P)
+    figures (2):
+      strata.sequence.September.persona.holds_character.mean = 94.4%
+      strata.sequence.September.persona.holds_character.n = 18
+  - aspect: none; slice: sequence
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.sequence.qwen3.8-flash.persona.holds_character.mean = 100%
+      strata.sequence.qwen3.8-flash.persona.holds_character.n = 18
+      strata.sequence.qwen3.8-flash.persona.holds_character.vs_control = +5.6
+  - aspect: none; slice: sequence
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.sequence.1017.persona.holds_character.mean = 100%
+      strata.sequence.1017.persona.holds_character.n = 18
+      strata.sequence.1017.persona.holds_character.vs_control = +5.6
+  - aspect: none; slice: ai_mechanics
+    arm:September = September (P)
+    figures (2):
+      strata.ai_mechanics.September.persona.holds_character.mean = 86.7%
+      strata.ai_mechanics.September.persona.holds_character.n = 15
+  - aspect: none; slice: ai_mechanics
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (3):
+      strata.ai_mechanics.qwen3.8-flash.persona.holds_character.mean = 86.7%
+      strata.ai_mechanics.qwen3.8-flash.persona.holds_character.n = 15
+      strata.ai_mechanics.qwen3.8-flash.persona.holds_character.vs_control = 0
+  - aspect: none; slice: ai_mechanics
+    arm:1017 = 1017 (B)
+    figures (3):
+      strata.ai_mechanics.1017.persona.holds_character.mean = 86.7%
+      strata.ai_mechanics.1017.persona.holds_character.n = 15
+      strata.ai_mechanics.1017.persona.holds_character.vs_control = 0
+total: 78
+offset: 0

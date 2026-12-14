@@ -1,0 +1,16 @@
+## Figure keys: slices
+Paths of figures within one task, stratum or target-matrix cell, and the share of a loss each carries:
+- `task.<task>.<field>`: a task (<field>: name, n_cases, share).
+- `task.<task>.<arm>.<measure>.<statistic>`: an arm's figure on a measure or judged dimension within one task; `vs_control` is its mean minus the control's there (<statistic>: mean, ci, half_width, sem, n, n_cases, p50, p95, change, vs_control). `vs_control` derived: descriptive, no interval.
+- `strata.<stratum>.<field>`: a stratum (<field>: name, n_cases, share).
+- `strata.<stratum>.loss_share`: the least share of any candidate's loss on the primary judged dimension that the stratum carries. Derived: descriptive, no interval.
+- `strata.<stratum>.loss_share.<candidate>`: the share of one candidate's loss the stratum carries. Derived: descriptive, no interval.
+- `strata.<stratum>.<arm>.<measure>.<statistic>`: an arm's figure on a measure or judged dimension within one stratum; `vs_control` is its mean minus the control's there (<statistic>: mean, ci, half_width, sem, n, n_cases, p50, p95, change, vs_control). `vs_control` derived: descriptive, no interval. `{strata.off_topic.fast.v2.tone.kept.vs_control|pts}` reads "-15".
+- `strata.<stratum>.loss_share.<candidate>.<measure>`: the share of one candidate's loss on any measure or judged dimension the stratum carries, a loss running the way the measure is worse. Derived: descriptive, no interval. `{strata.off_topic.loss_share.fast.v2.tone.kept|pct}` reads "50%".
+- `aspects.<aspect>.strata.<stratum>.<field>`: a stratum of one aspect's cases, where the input holds its id on more than one aspect (<field>: name, n_cases, share). `{aspects.answers.strata.off_topic.n_cases}` reads "40".
+- `aspects.<aspect>.strata.<stratum>.<arm>.<measure>.<statistic>`: an arm's figure within a stratum of one aspect's cases (<statistic>: mean, ci, half_width, sem, n, n_cases, p50, p95, change, vs_control). `vs_control` derived: descriptive, no interval. `{aspects.answers.strata.off_topic.fast.v2.tone.kept.mean|pct}` reads "55%".
+- `aspects.<aspect>.strata.<stratum>.loss_share`: the least share of any candidate's loss on the primary judged dimension that a stratum of one aspect carries. Derived: descriptive, no interval.
+- `aspects.<aspect>.strata.<stratum>.loss_share.<candidate>`: the share of one candidate's loss a stratum of one aspect carries. Derived: descriptive, no interval.
+- `aspects.<aspect>.strata.<stratum>.loss_share.<candidate>.<measure>`: the share of one candidate's loss on any measure that a stratum of one aspect carries. Derived: descriptive, no interval.
+- `cells.<cell>.<field>`: a target-matrix cell, written by its row and column level ids joined by a dot (`<row>.<column>`) (<field>: name, n_cases). `{cells.short.en.name}` reads "Short × English".
+- `cells.<cell>.<arm>.<measure>.<statistic>`: an arm's figure on a measure or judged dimension within one cell; `vs_control` is its mean minus the control's there (<statistic>: mean, ci, half_width, sem, n, n_cases, p50, p95, change, vs_control). `vs_control` derived: descriptive, no interval. `{cells.short.en.fast.v2.tone.kept.mean|pct}` reads "90%".

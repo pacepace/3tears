@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:3e34367234fa83e8
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:3e34367234fa83e8: An interval on a priced move between two candidates (f16 to f64, f64 to cor). Go on with the workaround: Say the gap has no interval of its own wherever the what-if is stated. It touches c4.

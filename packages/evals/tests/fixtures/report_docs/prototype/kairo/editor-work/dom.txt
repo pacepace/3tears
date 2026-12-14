@@ -1,0 +1,31 @@
+dominance
+survivors (3):
+  - arm: arm:September; gate_status: pass; borders: []; standing: control; behind: []; why: []; dominated_by: []
+    figures (1):
+      cost_per_1k.September = $1.89
+  - arm: arm:qwen3.8-flash; gate_status: pass; borders: []; standing: shown_no_worse; behind: []; why: []; dominated_by: [arm:September, arm:1017]
+    figures (8):
+      cost_per_1k.qwen3.8-flash = $2.43
+      aspects.character adherence (v2).reading.qwen3.8-flash.change = -7.6
+      aspects.character adherence (v2).flip_margin.qwen3.8-flash = 10.8
+      aspects.character adherence (v2).contrast.qwen3.8-flash.production_replicating_cost.delta = +$0.000616
+      aspects.character adherence (v2).contrast.qwen3.8-flash.__outcome__.delta = -0.2129
+      aspects.character adherence (v2).contrast.qwen3.8-flash.passed.delta = -7.6
+      aspects.character adherence (v2).contrast.qwen3.8-flash.persona.holds_character.delta = -6
+      aspects.character adherence (v2).contrast.qwen3.8-flash.__transcript__.delta = -0.1321
+  - arm: arm:1017; gate_status: pass; borders: []; standing: shown_no_worse; behind: []; why: []; dominated_by: [arm:September]
+    figures (5):
+      cost_per_1k.1017 = $2.41
+      aspects.character adherence (v2).reading.1017.change = -3
+      aspects.character adherence (v2).flip_margin.1017 = 5.8
+      aspects.character adherence (v2).contrast.1017.production_replicating_cost.delta = +$0.000492
+      aspects.character adherence (v2).contrast.1017.persona.holds_character.delta = -4.7
+out: []
+dominant: [arm:September]
+axes: []
+dominant_with_axes: [arm:September]
+code_call:
+  reads_as: code's reading of the declared criteria: an interpretive fact for the analyst and the editor to weigh, never a constraint on what the report says
+  modes: [decide]
+  dominant: [arm:September]
+  ranking_rule: []

@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:2311e05fa838c9b8
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:2311e05fa838c9b8: A block source for price_tradeoff: the frontier, each step's per-point price with its band, monthly at declared volume. Go on with the workaround: State the monthly price per point and its band in prose by price keys, in the lead claim and in where_it_flips. It touches c1.

@@ -1,0 +1,24 @@
+rendered block
+block_kind: table
+query:
+  source: human_pref
+  aspect: 
+  measures: []
+  arms: []
+  strata: []
+  limit: 0
+  transform: none
+  small_multiples_by: none
+title: 
+level: 
+unit: 
+domain: 
+reference: none
+columns: [Slice, Prefers the control]
+rows (2):
+  - cells: [Conversations of 1–5 turns, 52%]
+  - cells: [Conversations of 6+ turns, 61%]
+total: 2
+offset: 0
+truncated: False
+notes: []

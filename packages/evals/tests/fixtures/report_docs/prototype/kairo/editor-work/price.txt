@@ -1,0 +1,34 @@
+price tradeoff
+reads_as: code's arithmetic on the frozen input: each option's cost priced in its gain, and where the best option moves as the price of a point moves. It chooses nothing; where nothing declared an exchange rate, the band that holds is the decider's call
+notes: [no monthly volume is declared (meta.volume_per_month): prices are per 1,000 replies, and no monthly figure is stated]
+gain_key: persona.holds_character
+better: higher_is_better
+basis: each option's contrast against the control on persona.holds_character, the control at zero: a move between the control and a candidate carries the contrast's interval, a move between two candidates none
+volume: none
+frontier (1):
+  - arm: arm:September; monthly_cost: none
+    cost_per_1k.September = $1.89
+    judged.persona.holds_character.September.mean = 91.5%
+steps: []
+against_arm: arm:September
+against (2):
+  - from_arm: arm:September; to_arm: arm:qwen3.8-flash; per_point: none; per_point_low: none; per_point_high: none; bounds: no_price; says: no price per point: arm:September is at least as good on both axes; monthly_cost_gap: none; monthly_per_point: none; monthly_per_point_low: none; monthly_per_point_high: none
+    price.September.qwen3.8-flash.persona.holds_character.gain = -6
+    price.September.qwen3.8-flash.persona.holds_character.gain_interval = -10.1 to -1.8
+    price.September.qwen3.8-flash.persona.holds_character.cost_gap = +$0.53
+  - from_arm: arm:September; to_arm: arm:1017; per_point: none; per_point_low: none; per_point_high: none; bounds: no_price; says: no price per point: arm:September is at least as good on both axes; monthly_cost_gap: none; monthly_per_point: none; monthly_per_point_low: none; monthly_per_point_high: none
+    price.September.1017.persona.holds_character.gain = -4.7
+    price.September.1017.persona.holds_character.gain_interval = -8.2 to -1.3
+    price.September.1017.persona.holds_character.cost_gap = +$0.51
+off_frontier (2):
+  - arm: arm:qwen3.8-flash; reason: dominated; by: [arm:September]; says: [arm:September costs no more and reads no worse on persona.holds_character]
+    figures (2):
+      price.September.qwen3.8-flash.persona.holds_character.gain = -6
+      price.September.qwen3.8-flash.persona.holds_character.cost_gap = +$0.53
+  - arm: arm:1017; reason: dominated; by: [arm:September]; says: [arm:September costs no more and reads no worse on persona.holds_character]
+    figures (2):
+      price.September.1017.persona.holds_character.gain = -4.7
+      price.September.1017.persona.holds_character.cost_gap = +$0.51
+total: 3
+offset: 0
+hybrids: not priced: a modeled hybrid is an option nobody ran, and no key states its cost or gain; describe one from measure_breakdown and the strata keys, labelled modeled, not measured. A routed mix over routable tasks shows on block_render's gate_matrix, in its pick column

@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:60ca7d956828e6c1
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:60ca7d956828e6c1: A figure key for human preference slices, with its interval and count. Go on with the workaround: The claim sentence states the direction in words with no number and the diverging_bars block carries the shares; separation stays unstated. It touches c3.

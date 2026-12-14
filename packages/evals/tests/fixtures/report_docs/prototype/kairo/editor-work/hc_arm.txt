@@ -1,0 +1,22 @@
+measure figures
+measure: persona.holds_character
+by: arm
+slices: []
+rows (3):
+  - aspect: none; slice: none
+    arm:September = September (P)
+    figures (2):
+      judged.persona.holds_character.September.mean = 91.5%
+      judged.persona.holds_character.September.n = 894
+  - aspect: none; slice: none
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (2):
+      judged.persona.holds_character.qwen3.8-flash.mean = 85.4%
+      judged.persona.holds_character.qwen3.8-flash.n = 890
+  - aspect: none; slice: none
+    arm:1017 = 1017 (B)
+    figures (2):
+      judged.persona.holds_character.1017.mean = 86.6%
+      judged.persona.holds_character.1017.n = 897
+total: 3
+offset: 0

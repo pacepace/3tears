@@ -1,0 +1,23 @@
+measure figures
+measure: task
+by: arm
+slices: []
+rows (4):
+  - aspect: none; slice: none
+    arm:prod = Production (P)
+    figures (1):
+      measure.task.prod.mean = 99.6%
+  - aspect: none; slice: none
+    arm:f64 = f64 (A)
+    figures (1):
+      measure.task.f64.mean = 99.8%
+  - aspect: none; slice: none
+    arm:f16 = f16 (B)
+    figures (1):
+      measure.task.f16.mean = 99.2%
+  - aspect: none; slice: none
+    arm:cor = cor (C)
+    figures (1):
+      measure.task.cor.mean = 98.6%
+total: 4
+offset: 0

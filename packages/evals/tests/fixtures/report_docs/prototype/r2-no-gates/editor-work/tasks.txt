@@ -1,0 +1,303 @@
+measure figures
+measure: pass_rate
+by: task
+slices (4):
+  - slice: single; aspect: none; n_cases: none
+    task.single.name = Single lookup
+  - slice: multihop; aspect: none; n_cases: none
+    task.multihop.name = Multi-hop (2 to 3 calls)
+  - slice: datemath; aspect: none; n_cases: none
+    task.datemath.name = Date and unit math
+  - slice: disamb; aspect: none; n_cases: none
+    task.disamb.name = Ambiguous entity
+rows (72):
+  - aspect: none; slice: single
+    arm:atlas-m.off.r0 = Atlas-M · reasoning off · no retry (A)
+    figures (1):
+      task.single.atlas-m.off.r0.pass_rate.mean = 97.2%
+  - aspect: none; slice: single
+    arm:atlas-m.off.r1 = Atlas-M · reasoning off · 1 retry (B)
+    figures (1):
+      task.single.atlas-m.off.r1.pass_rate.mean = 98.3%
+  - aspect: none; slice: single
+    arm:atlas-m.low.r0 = Atlas-M · reasoning low · no retry (C)
+    figures (1):
+      task.single.atlas-m.low.r0.pass_rate.mean = 98.6%
+  - aspect: none; slice: single
+    arm:atlas-m.low.r1 = Atlas-M · reasoning low · 1 retry (D)
+    figures (1):
+      task.single.atlas-m.low.r1.pass_rate.mean = 99.2%
+  - aspect: none; slice: single
+    arm:atlas-m.high.r0 = Atlas-M · reasoning high · no retry (E)
+    figures (1):
+      task.single.atlas-m.high.r0.pass_rate.mean = 98.7%
+  - aspect: none; slice: single
+    arm:atlas-m.high.r1 = Atlas-M · reasoning high · 1 retry (F)
+    figures (1):
+      task.single.atlas-m.high.r1.pass_rate.mean = 99.2%
+  - aspect: none; slice: single
+    arm:brisk-s.off.r0 = Brisk-S · reasoning off · no retry (G)
+    figures (1):
+      task.single.brisk-s.off.r0.pass_rate.mean = 94.3%
+  - aspect: none; slice: single
+    arm:brisk-s.off.r1 = Brisk-S · reasoning off · 1 retry (H)
+    figures (1):
+      task.single.brisk-s.off.r1.pass_rate.mean = 96.6%
+  - aspect: none; slice: single
+    arm:brisk-s.low.r0 = Brisk-S · reasoning low · no retry (I)
+    figures (1):
+      task.single.brisk-s.low.r0.pass_rate.mean = 97.4%
+  - aspect: none; slice: single
+    arm:brisk-s.low.r1 = Brisk-S · reasoning low · 1 retry (J)
+    figures (1):
+      task.single.brisk-s.low.r1.pass_rate.mean = 98.4%
+  - aspect: none; slice: single
+    arm:brisk-s.high.r0 = Brisk-S · reasoning high · no retry (K)
+    figures (1):
+      task.single.brisk-s.high.r0.pass_rate.mean = 97.6%
+  - aspect: none; slice: single
+    arm:brisk-s.high.r1 = Brisk-S · reasoning high · 1 retry (L)
+    figures (1):
+      task.single.brisk-s.high.r1.pass_rate.mean = 98.5%
+  - aspect: none; slice: single
+    arm:nano-xs.off.r0 = Nano-XS · reasoning off · no retry (M)
+    figures (1):
+      task.single.nano-xs.off.r0.pass_rate.mean = 86.8%
+  - aspect: none; slice: single
+    arm:nano-xs.off.r1 = Nano-XS · reasoning off · 1 retry (N)
+    figures (1):
+      task.single.nano-xs.off.r1.pass_rate.mean = 92%
+  - aspect: none; slice: single
+    arm:nano-xs.low.r0 = Nano-XS · reasoning low · no retry (O)
+    figures (1):
+      task.single.nano-xs.low.r0.pass_rate.mean = 91.7%
+  - aspect: none; slice: single
+    arm:nano-xs.low.r1 = Nano-XS · reasoning low · 1 retry (Q)
+    figures (1):
+      task.single.nano-xs.low.r1.pass_rate.mean = 95%
+  - aspect: none; slice: single
+    arm:nano-xs.high.r0 = Nano-XS · reasoning high · no retry (R)
+    figures (1):
+      task.single.nano-xs.high.r0.pass_rate.mean = 93%
+  - aspect: none; slice: single
+    arm:nano-xs.high.r1 = Nano-XS · reasoning high · 1 retry (S)
+    figures (1):
+      task.single.nano-xs.high.r1.pass_rate.mean = 95.8%
+  - aspect: none; slice: multihop
+    arm:atlas-m.off.r0 = Atlas-M · reasoning off · no retry (A)
+    figures (1):
+      task.multihop.atlas-m.off.r0.pass_rate.mean = 90.2%
+  - aspect: none; slice: multihop
+    arm:atlas-m.off.r1 = Atlas-M · reasoning off · 1 retry (B)
+    figures (1):
+      task.multihop.atlas-m.off.r1.pass_rate.mean = 94.1%
+  - aspect: none; slice: multihop
+    arm:atlas-m.low.r0 = Atlas-M · reasoning low · no retry (C)
+    figures (1):
+      task.multihop.atlas-m.low.r0.pass_rate.mean = 94.1%
+  - aspect: none; slice: multihop
+    arm:atlas-m.low.r1 = Atlas-M · reasoning low · 1 retry (D)
+    figures (1):
+      task.multihop.atlas-m.low.r1.pass_rate.mean = 96.4%
+  - aspect: none; slice: multihop
+    arm:atlas-m.high.r0 = Atlas-M · reasoning high · no retry (E)
+    figures (1):
+      task.multihop.atlas-m.high.r0.pass_rate.mean = 96.6%
+  - aspect: none; slice: multihop
+    arm:atlas-m.high.r1 = Atlas-M · reasoning high · 1 retry (F)
+    figures (1):
+      task.multihop.atlas-m.high.r1.pass_rate.mean = 97.9%
+  - aspect: none; slice: multihop
+    arm:brisk-s.off.r0 = Brisk-S · reasoning off · no retry (G)
+    figures (1):
+      task.multihop.brisk-s.off.r0.pass_rate.mean = 87.3%
+  - aspect: none; slice: multihop
+    arm:brisk-s.off.r1 = Brisk-S · reasoning off · 1 retry (H)
+    figures (1):
+      task.multihop.brisk-s.off.r1.pass_rate.mean = 92.3%
+  - aspect: none; slice: multihop
+    arm:brisk-s.low.r0 = Brisk-S · reasoning low · no retry (I)
+    figures (1):
+      task.multihop.brisk-s.low.r0.pass_rate.mean = 92.8%
+  - aspect: none; slice: multihop
+    arm:brisk-s.low.r1 = Brisk-S · reasoning low · 1 retry (J)
+    figures (1):
+      task.multihop.brisk-s.low.r1.pass_rate.mean = 95.6%
+  - aspect: none; slice: multihop
+    arm:brisk-s.high.r0 = Brisk-S · reasoning high · no retry (K)
+    figures (1):
+      task.multihop.brisk-s.high.r0.pass_rate.mean = 95.5%
+  - aspect: none; slice: multihop
+    arm:brisk-s.high.r1 = Brisk-S · reasoning high · 1 retry (L)
+    figures (1):
+      task.multihop.brisk-s.high.r1.pass_rate.mean = 97.3%
+  - aspect: none; slice: multihop
+    arm:nano-xs.off.r0 = Nano-XS · reasoning off · no retry (M)
+    figures (1):
+      task.multihop.nano-xs.off.r0.pass_rate.mean = 74.2%
+  - aspect: none; slice: multihop
+    arm:nano-xs.off.r1 = Nano-XS · reasoning off · 1 retry (N)
+    figures (1):
+      task.multihop.nano-xs.off.r1.pass_rate.mean = 84.4%
+  - aspect: none; slice: multihop
+    arm:nano-xs.low.r0 = Nano-XS · reasoning low · no retry (O)
+    figures (1):
+      task.multihop.nano-xs.low.r0.pass_rate.mean = 83.5%
+  - aspect: none; slice: multihop
+    arm:nano-xs.low.r1 = Nano-XS · reasoning low · 1 retry (Q)
+    figures (1):
+      task.multihop.nano-xs.low.r1.pass_rate.mean = 90%
+  - aspect: none; slice: multihop
+    arm:nano-xs.high.r0 = Nano-XS · reasoning high · no retry (R)
+    figures (1):
+      task.multihop.nano-xs.high.r0.pass_rate.mean = 89.3%
+  - aspect: none; slice: multihop
+    arm:nano-xs.high.r1 = Nano-XS · reasoning high · 1 retry (S)
+    figures (1):
+      task.multihop.nano-xs.high.r1.pass_rate.mean = 93.5%
+  - aspect: none; slice: datemath
+    arm:atlas-m.off.r0 = Atlas-M · reasoning off · no retry (A)
+    figures (1):
+      task.datemath.atlas-m.off.r0.pass_rate.mean = 93.7%
+  - aspect: none; slice: datemath
+    arm:atlas-m.off.r1 = Atlas-M · reasoning off · 1 retry (B)
+    figures (1):
+      task.datemath.atlas-m.off.r1.pass_rate.mean = 96.2%
+  - aspect: none; slice: datemath
+    arm:atlas-m.low.r0 = Atlas-M · reasoning low · no retry (C)
+    figures (1):
+      task.datemath.atlas-m.low.r0.pass_rate.mean = 96.4%
+  - aspect: none; slice: datemath
+    arm:atlas-m.low.r1 = Atlas-M · reasoning low · 1 retry (D)
+    figures (1):
+      task.datemath.atlas-m.low.r1.pass_rate.mean = 97.8%
+  - aspect: none; slice: datemath
+    arm:atlas-m.high.r0 = Atlas-M · reasoning high · no retry (E)
+    figures (1):
+      task.datemath.atlas-m.high.r0.pass_rate.mean = 97.7%
+  - aspect: none; slice: datemath
+    arm:atlas-m.high.r1 = Atlas-M · reasoning high · 1 retry (F)
+    figures (1):
+      task.datemath.atlas-m.high.r1.pass_rate.mean = 98.6%
+  - aspect: none; slice: datemath
+    arm:brisk-s.off.r0 = Brisk-S · reasoning off · no retry (G)
+    figures (1):
+      task.datemath.brisk-s.off.r0.pass_rate.mean = 90.8%
+  - aspect: none; slice: datemath
+    arm:brisk-s.off.r1 = Brisk-S · reasoning off · 1 retry (H)
+    figures (1):
+      task.datemath.brisk-s.off.r1.pass_rate.mean = 94.4%
+  - aspect: none; slice: datemath
+    arm:brisk-s.low.r0 = Brisk-S · reasoning low · no retry (I)
+    figures (1):
+      task.datemath.brisk-s.low.r0.pass_rate.mean = 95.1%
+  - aspect: none; slice: datemath
+    arm:brisk-s.low.r1 = Brisk-S · reasoning low · 1 retry (J)
+    figures (1):
+      task.datemath.brisk-s.low.r1.pass_rate.mean = 97%
+  - aspect: none; slice: datemath
+    arm:brisk-s.high.r0 = Brisk-S · reasoning high · no retry (K)
+    figures (1):
+      task.datemath.brisk-s.high.r0.pass_rate.mean = 96.6%
+  - aspect: none; slice: datemath
+    arm:brisk-s.high.r1 = Brisk-S · reasoning high · 1 retry (L)
+    figures (1):
+      task.datemath.brisk-s.high.r1.pass_rate.mean = 97.9%
+  - aspect: none; slice: datemath
+    arm:nano-xs.off.r0 = Nano-XS · reasoning off · no retry (M)
+    figures (1):
+      task.datemath.nano-xs.off.r0.pass_rate.mean = 80.5%
+  - aspect: none; slice: datemath
+    arm:nano-xs.off.r1 = Nano-XS · reasoning off · 1 retry (N)
+    figures (1):
+      task.datemath.nano-xs.off.r1.pass_rate.mean = 88.2%
+  - aspect: none; slice: datemath
+    arm:nano-xs.low.r0 = Nano-XS · reasoning low · no retry (O)
+    figures (1):
+      task.datemath.nano-xs.low.r0.pass_rate.mean = 87.6%
+  - aspect: none; slice: datemath
+    arm:nano-xs.low.r1 = Nano-XS · reasoning low · 1 retry (Q)
+    figures (1):
+      task.datemath.nano-xs.low.r1.pass_rate.mean = 92.5%
+  - aspect: none; slice: datemath
+    arm:nano-xs.high.r0 = Nano-XS · reasoning high · no retry (R)
+    figures (1):
+      task.datemath.nano-xs.high.r0.pass_rate.mean = 91.1%
+  - aspect: none; slice: datemath
+    arm:nano-xs.high.r1 = Nano-XS · reasoning high · 1 retry (S)
+    figures (1):
+      task.datemath.nano-xs.high.r1.pass_rate.mean = 94.7%
+  - aspect: none; slice: disamb
+    arm:atlas-m.off.r0 = Atlas-M · reasoning off · no retry (A)
+    figures (1):
+      task.disamb.atlas-m.off.r0.pass_rate.mean = 92.2%
+  - aspect: none; slice: disamb
+    arm:atlas-m.off.r1 = Atlas-M · reasoning off · 1 retry (B)
+    figures (1):
+      task.disamb.atlas-m.off.r1.pass_rate.mean = 95.3%
+  - aspect: none; slice: disamb
+    arm:atlas-m.low.r0 = Atlas-M · reasoning low · no retry (C)
+    figures (1):
+      task.disamb.atlas-m.low.r0.pass_rate.mean = 95.4%
+  - aspect: none; slice: disamb
+    arm:atlas-m.low.r1 = Atlas-M · reasoning low · 1 retry (D)
+    figures (1):
+      task.disamb.atlas-m.low.r1.pass_rate.mean = 97.2%
+  - aspect: none; slice: disamb
+    arm:atlas-m.high.r0 = Atlas-M · reasoning high · no retry (E)
+    figures (1):
+      task.disamb.atlas-m.high.r0.pass_rate.mean = 97.2%
+  - aspect: none; slice: disamb
+    arm:atlas-m.high.r1 = Atlas-M · reasoning high · 1 retry (F)
+    figures (1):
+      task.disamb.atlas-m.high.r1.pass_rate.mean = 98.3%
+  - aspect: none; slice: disamb
+    arm:brisk-s.off.r0 = Brisk-S · reasoning off · no retry (G)
+    figures (1):
+      task.disamb.brisk-s.off.r0.pass_rate.mean = 89.3%
+  - aspect: none; slice: disamb
+    arm:brisk-s.off.r1 = Brisk-S · reasoning off · 1 retry (H)
+    figures (1):
+      task.disamb.brisk-s.off.r1.pass_rate.mean = 93.5%
+  - aspect: none; slice: disamb
+    arm:brisk-s.low.r0 = Brisk-S · reasoning low · no retry (I)
+    figures (1):
+      task.disamb.brisk-s.low.r0.pass_rate.mean = 94.1%
+  - aspect: none; slice: disamb
+    arm:brisk-s.low.r1 = Brisk-S · reasoning low · 1 retry (J)
+    figures (1):
+      task.disamb.brisk-s.low.r1.pass_rate.mean = 96.4%
+  - aspect: none; slice: disamb
+    arm:brisk-s.high.r0 = Brisk-S · reasoning high · no retry (K)
+    figures (1):
+      task.disamb.brisk-s.high.r0.pass_rate.mean = 96.1%
+  - aspect: none; slice: disamb
+    arm:brisk-s.high.r1 = Brisk-S · reasoning high · 1 retry (L)
+    figures (1):
+      task.disamb.brisk-s.high.r1.pass_rate.mean = 97.6%
+  - aspect: none; slice: disamb
+    arm:nano-xs.off.r0 = Nano-XS · reasoning off · no retry (M)
+    figures (1):
+      task.disamb.nano-xs.off.r0.pass_rate.mean = 77.8%
+  - aspect: none; slice: disamb
+    arm:nano-xs.off.r1 = Nano-XS · reasoning off · 1 retry (N)
+    figures (1):
+      task.disamb.nano-xs.off.r1.pass_rate.mean = 86.6%
+  - aspect: none; slice: disamb
+    arm:nano-xs.low.r0 = Nano-XS · reasoning low · no retry (O)
+    figures (1):
+      task.disamb.nano-xs.low.r0.pass_rate.mean = 85.8%
+  - aspect: none; slice: disamb
+    arm:nano-xs.low.r1 = Nano-XS · reasoning low · 1 retry (Q)
+    figures (1):
+      task.disamb.nano-xs.low.r1.pass_rate.mean = 91.4%
+  - aspect: none; slice: disamb
+    arm:nano-xs.high.r0 = Nano-XS · reasoning high · no retry (R)
+    figures (1):
+      task.disamb.nano-xs.high.r0.pass_rate.mean = 90.3%
+  - aspect: none; slice: disamb
+    arm:nano-xs.high.r1 = Nano-XS · reasoning high · 1 retry (S)
+    figures (1):
+      task.disamb.nano-xs.high.r1.pass_rate.mean = 94.2%
+total: 72
+offset: 0

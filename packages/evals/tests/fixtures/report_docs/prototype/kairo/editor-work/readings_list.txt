@@ -1,0 +1,59 @@
+readings listing
+aspects (1):
+  - aspect: character adherence (v2); pairs: []; bars: []; note: none
+    aspects.character adherence (v2).margin = 15
+    family (5):
+      family.disclosure = 16 comparisons this question asks about carried a p and were corrected together by Holm's method at α=0.05; a separation stands only where the adjusted p is below it and the interval excludes zero. Each interval is at 99.69%, so the family's intervals hold together at 95%.
+      family.correction = holm
+      family.alpha = 0.05
+      family.family_size = 16
+      family.level = 99.69%
+    readings (2):
+      -
+        arm:qwen3.8-flash = qwen3.8-flash (A)
+        figures (8):
+          aspects.character adherence (v2).reading.qwen3.8-flash.change = -7.6
+          aspects.character adherence (v2).reading.qwen3.8-flash.interval = -10.8 to -3.4
+          aspects.character adherence (v2).reading.qwen3.8-flash.margin = 15
+          aspects.character adherence (v2).reading.qwen3.8-flash.level = 95%
+          aspects.character adherence (v2).reading.qwen3.8-flash.verdict = within_margin
+          aspects.character adherence (v2).reading.qwen3.8-flash.control_passed = 765 of 897
+          aspects.character adherence (v2).reading.qwen3.8-flash.arm_passed = 695 of 895
+          aspects.character adherence (v2).reading.qwen3.8-flash.why = qwen3.8-flash's drop is shown to stay within 15 points (it is at most 10.8)
+        aspects.character adherence (v2).flip_margin.qwen3.8-flash = 10.8
+      -
+        arm:1017 = 1017 (B)
+        figures (8):
+          aspects.character adherence (v2).reading.1017.change = -3
+          aspects.character adherence (v2).reading.1017.interval = -5.8 to +1.1
+          aspects.character adherence (v2).reading.1017.margin = 15
+          aspects.character adherence (v2).reading.1017.level = 95%
+          aspects.character adherence (v2).reading.1017.verdict = within_margin
+          aspects.character adherence (v2).reading.1017.control_passed = 765 of 897
+          aspects.character adherence (v2).reading.1017.arm_passed = 738 of 897
+          aspects.character adherence (v2).reading.1017.why = 1017's drop is shown to stay within 15 points (it is at most 5.8)
+        aspects.character adherence (v2).flip_margin.1017 = 5.8
+    floors (2):
+      - floor: character adherence (v2)/rate_drop/*; arm: qwen3.8-flash; status: held
+        figures (8):
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.qwen3.8-flash.status = held
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.qwen3.8-flash.speaks_for = the pass rate
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.qwen3.8-flash.interval = -10.8 to -3.4
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.qwen3.8-flash.worst_drop = 10.8
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.qwen3.8-flash.margin = 15
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.qwen3.8-flash.reason = qwen3.8-flash's drop is shown to stay within 15 points (it is at most 10.8)
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.qwen3.8-flash.held_above = 10.8
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.qwen3.8-flash.broken_at = 3.4
+      - floor: character adherence (v2)/rate_drop/*; arm: 1017; status: held
+        figures (9):
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.1017.status = held
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.1017.reading = persona.holds_character
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.1017.speaks_for = persona.holds_character
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.1017.interval = -7.1 to -1.7
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.1017.worst_drop = 7.1
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.1017.margin = 15
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.1017.reason = 1017's drop is shown to stay within 15 points (it is at most 7.1)
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.1017.held_above = 7.1
+          aspects.character adherence (v2).floor.character adherence (v2)/rate_drop/*.1017.broken_at = 1.7
+total: 4
+offset: 0

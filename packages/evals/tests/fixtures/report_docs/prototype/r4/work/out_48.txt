@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:cea5cce5c80f9f8b
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:cea5cce5c80f9f8b: settle: how many cases would separate f64's guardrail rates from their floors, and how many ratings would separate long-conversation preference from no preference. Go on with the workaround: Next steps name the re-run in words without a case count.

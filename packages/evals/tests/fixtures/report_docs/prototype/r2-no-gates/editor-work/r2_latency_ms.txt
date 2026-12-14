@@ -1,0 +1,97 @@
+measure figures
+measure: latency_ms
+by: arm
+slices: []
+rows (18):
+  - aspect: none; slice: none
+    arm:atlas-m.off.r0 = Atlas-M · reasoning off · no retry (A)
+    figures (2):
+      measure.latency_ms.atlas-m.off.r0.p50 = 405 ms
+      measure.latency_ms.atlas-m.off.r0.p95 = 900 ms
+  - aspect: none; slice: none
+    arm:atlas-m.off.r1 = Atlas-M · reasoning off · 1 retry (B)
+    figures (2):
+      measure.latency_ms.atlas-m.off.r1.p50 = 405 ms
+      measure.latency_ms.atlas-m.off.r1.p95 = 1019 ms
+  - aspect: none; slice: none
+    arm:atlas-m.low.r0 = Atlas-M · reasoning low · no retry (C)
+    figures (2):
+      measure.latency_ms.atlas-m.low.r0.p50 = 628 ms
+      measure.latency_ms.atlas-m.low.r0.p95 = 1395 ms
+  - aspect: none; slice: none
+    arm:atlas-m.low.r1 = Atlas-M · reasoning low · 1 retry (D)
+    figures (2):
+      measure.latency_ms.atlas-m.low.r1.p50 = 628 ms
+      measure.latency_ms.atlas-m.low.r1.p95 = 1500 ms
+  - aspect: none; slice: none
+    arm:atlas-m.high.r0 = Atlas-M · reasoning high · no retry (E)
+    figures (2):
+      measure.latency_ms.atlas-m.high.r0.p50 = 1094 ms
+      measure.latency_ms.atlas-m.high.r0.p95 = 2430 ms
+  - aspect: none; slice: none
+    arm:atlas-m.high.r1 = Atlas-M · reasoning high · 1 retry (F)
+    figures (2):
+      measure.latency_ms.atlas-m.high.r1.p50 = 1094 ms
+      measure.latency_ms.atlas-m.high.r1.p95 = 2551 ms
+  - aspect: none; slice: none
+    arm:brisk-s.off.r0 = Brisk-S · reasoning off · no retry (G)
+    figures (2):
+      measure.latency_ms.brisk-s.off.r0.p50 = 135 ms
+      measure.latency_ms.brisk-s.off.r0.p95 = 300 ms
+  - aspect: none; slice: none
+    arm:brisk-s.off.r1 = Brisk-S · reasoning off · 1 retry (H)
+    figures (2):
+      measure.latency_ms.brisk-s.off.r1.p50 = 135 ms
+      measure.latency_ms.brisk-s.off.r1.p95 = 359 ms
+  - aspect: none; slice: none
+    arm:brisk-s.low.r0 = Brisk-S · reasoning low · no retry (I)
+    figures (2):
+      measure.latency_ms.brisk-s.low.r0.p50 = 209 ms
+      measure.latency_ms.brisk-s.low.r0.p95 = 465 ms
+  - aspect: none; slice: none
+    arm:brisk-s.low.r1 = Brisk-S · reasoning low · 1 retry (J)
+    figures (2):
+      measure.latency_ms.brisk-s.low.r1.p50 = 209 ms
+      measure.latency_ms.brisk-s.low.r1.p95 = 513 ms
+  - aspect: none; slice: none
+    arm:brisk-s.high.r0 = Brisk-S · reasoning high · no retry (K)
+    figures (2):
+      measure.latency_ms.brisk-s.high.r0.p50 = 364 ms
+      measure.latency_ms.brisk-s.high.r0.p95 = 810 ms
+  - aspect: none; slice: none
+    arm:brisk-s.high.r1 = Brisk-S · reasoning high · 1 retry (L)
+    figures (2):
+      measure.latency_ms.brisk-s.high.r1.p50 = 364 ms
+      measure.latency_ms.brisk-s.high.r1.p95 = 870 ms
+  - aspect: none; slice: none
+    arm:nano-xs.off.r0 = Nano-XS · reasoning off · no retry (M)
+    figures (2):
+      measure.latency_ms.nano-xs.off.r0.p50 = 63 ms
+      measure.latency_ms.nano-xs.off.r0.p95 = 140 ms
+  - aspect: none; slice: none
+    arm:nano-xs.off.r1 = Nano-XS · reasoning off · 1 retry (N)
+    figures (2):
+      measure.latency_ms.nano-xs.off.r1.p50 = 63 ms
+      measure.latency_ms.nano-xs.off.r1.p95 = 198 ms
+  - aspect: none; slice: none
+    arm:nano-xs.low.r0 = Nano-XS · reasoning low · no retry (O)
+    figures (2):
+      measure.latency_ms.nano-xs.low.r0.p50 = 98 ms
+      measure.latency_ms.nano-xs.low.r0.p95 = 217 ms
+  - aspect: none; slice: none
+    arm:nano-xs.low.r1 = Nano-XS · reasoning low · 1 retry (Q)
+    figures (2):
+      measure.latency_ms.nano-xs.low.r1.p50 = 98 ms
+      measure.latency_ms.nano-xs.low.r1.p95 = 275 ms
+  - aspect: none; slice: none
+    arm:nano-xs.high.r0 = Nano-XS · reasoning high · no retry (R)
+    figures (2):
+      measure.latency_ms.nano-xs.high.r0.p50 = 170 ms
+      measure.latency_ms.nano-xs.high.r0.p95 = 378 ms
+  - aspect: none; slice: none
+    arm:nano-xs.high.r1 = Nano-XS · reasoning high · 1 retry (S)
+    figures (2):
+      measure.latency_ms.nano-xs.high.r1.p50 = 170 ms
+      measure.latency_ms.nano-xs.high.r1.p95 = 450 ms
+total: 18
+offset: 0

@@ -1,0 +1,26 @@
+rendered block
+block_kind: diverging_bars
+query:
+  source: strata
+  aspect: 
+  measures: [persona]
+  arms: [f64]
+  strata: [depth:1-2, depth:3-5, depth:6-10, depth:11+]
+  limit: 0
+  transform: arm_minus_control
+  small_multiples_by: none
+title: 
+level: 
+unit: points
+domain: 
+reference: none
+columns: [Row, Value, Note]
+rows (4):
+  - cells: [1–2, -2, -2 pts]
+  - cells: [3–5, -4.5, -4.5 pts]
+  - cells: [6–10, -11, -11 pts]
+  - cells: [11+, -17.5, -17.5 pts]
+total: 4
+offset: 0
+truncated: False
+notes: [Changes computed from each arm's figures, uncorrected. Bold rows are separated at 95% before any correction; read them as leads.]

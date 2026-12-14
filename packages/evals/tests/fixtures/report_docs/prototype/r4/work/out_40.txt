@@ -1,0 +1,27 @@
+rendered block
+block_kind: dot_interval
+query:
+  source: measures
+  aspect: 
+  measures: [specul]
+  arms: []
+  strata: []
+  limit: 0
+  transform: none
+  small_multiples_by: none
+title: 
+level: 
+unit: pct
+domain: 
+criteria.specul.threshold = 95%
+columns: [Row, Value]
+rows (5):
+  - cells: [P · Production, 97.3%]
+  - cells: [A · f64, 96.4%]
+  - cells: [B · f16, 96%]
+  - cells: [C · cor, 92%]
+  - cells: [floor 95%, 95%]
+total: 5
+offset: 0
+truncated: False
+notes: []

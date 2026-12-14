@@ -1,0 +1,33 @@
+dominance
+survivors (1):
+  - arm: arm:brisk-s.few; gate_status: pass; borders: []; standing: not_behind; behind: []; why: []; dominated_by: []
+    figures (12):
+      cost_per_1k.brisk-s.few = $0.0400
+      criteria.overall.brisk-s.few.gap = 0.7
+      criteria.cell_floor.brisk-s.few.simple.science.gap = 15.1
+      criteria.cell_floor.brisk-s.few.simple.conv.gap = 17.1
+      criteria.cell_floor.brisk-s.few.simple.news.gap = 14
+      criteria.cell_floor.brisk-s.few.medium.science.gap = 9.9
+      criteria.cell_floor.brisk-s.few.medium.conv.gap = 11.6
+      criteria.cell_floor.brisk-s.few.medium.news.gap = 7.5
+      criteria.cell_floor.brisk-s.few.complex.science.gap = 8.5
+      criteria.cell_floor.brisk-s.few.complex.conv.gap = 9.4
+      criteria.cell_floor.brisk-s.few.complex.news.gap = 2.9
+      criteria.p95.brisk-s.few.gap = 66 ms
+out (8):
+  - arm: arm:atlas-m.zero; why: [Overall accuracy 89.8% < 90%, p95 420 ms > 250 ms]
+  - arm: arm:atlas-m.few; why: [p95 483 ms > 250 ms]
+  - arm: arm:atlas-m.rubric; why: [p95 1302 ms > 250 ms]
+  - arm: arm:brisk-s.zero; why: [Overall accuracy 86% < 90%, Cell floor 77.9% < 80% in Complex × News]
+  - arm: arm:brisk-s.rubric; why: [p95 496 ms > 250 ms]
+  - arm: arm:nano-xs.zero; why: [Overall accuracy 78.2% < 90%, Cell floor 77.8% < 80% in Medium × Science, Cell floor 73.5% < 80% in Medium × News, Cell floor 76.1% < 80% in Complex × Science, Cell floor 77.6% < 80% in Complex × Conversational, Cell floor 65.1% < 80% in Complex × News]
+  - arm: arm:nano-xs.few; why: [Cell floor 76.7% < 80% in Complex × News]
+  - arm: arm:nano-xs.rubric; why: [Overall accuracy 83.9% < 90%, Cell floor 79.5% < 80% in Medium × News, Cell floor 70.9% < 80% in Complex × News]
+dominant: [arm:brisk-s.few]
+axes: []
+dominant_with_axes: [arm:brisk-s.few]
+code_call:
+  reads_as: code's reading of the declared criteria: an interpretive fact for the analyst and the editor to weigh, never a constraint on what the report says
+  modes: [decide]
+  dominant: [arm:brisk-s.few]
+  ranking_rule: []

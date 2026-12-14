@@ -1,0 +1,4 @@
+c1/1	{"action": "block_render", "snapshot_id": "report-snapshot:39c3e2b133f40336c8736373fa8f16d9", "block_kind": "gate_matrix", "query": {"source": "tasks"}}
+c2/1	{"action": "block_render", "snapshot_id": "report-snapshot:39c3e2b133f40336c8736373fa8f16d9", "block_kind": "dot_interval", "query": {"source": "tasks", "measures": ["declines"], "strata": ["specul"]}, "reference": "floor"}
+c3/1	{"action": "block_render", "snapshot_id": "report-snapshot:39c3e2b133f40336c8736373fa8f16d9", "block_kind": "range_bars", "query": {"source": "tasks", "measures": ["latency_s"]}, "reference": "budget"}
+c4/1	{"action": "block_render", "snapshot_id": "report-snapshot:39c3e2b133f40336c8736373fa8f16d9", "block_kind": "dot_interval", "query": {"source": "tasks", "measures": ["resolves"], "strata": ["trouble"]}, "reference": "floor", "emphasis": "atlas-m"}

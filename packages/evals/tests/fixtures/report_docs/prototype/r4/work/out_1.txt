@@ -1,0 +1,31 @@
+evals_analyst: Investigate a campaign for its report: freeze its evidence as a snapshot, then read every figure from it by the key that names it.
+
+## Investigate: facts
+- campaign_overview (read): Read what a snapshot holds first: its campaign, arms, aspects, measures, criteria and caveats.
+- readings_list (read): List each aspect's readings against the control, pair readings, floors and bars, by their keys.
+- contrasts_list (read): List the corrected contrasts of each arm against the control, and the families correcting them.
+- measure_read (read): Read one measure's or judged dimension's statistics, by arm or within each stratum, task or cell.
+- examples_list (read): List the failed trials the snapshot froze: each trial's reply, reason and stored result.
+- caveats_list (read): List every caveat: where it may land, whether code proved it immaterial, and what it touches.
+
+## Investigate: analyses
+- options_dominance (read): Which options survive the gates, which dominates on cost and the asked aspects, and why.
+- decision_sensitivity (read): How code's call moves as one declared margin, floor or threshold moves over a range.
+- measure_breakdown (read): A measure slice by slice: each candidate against the control in each stratum, task or cell.
+- price_tradeoff (read): Price the trade between the surviving options: cost per point gained on one axis, and where the best option flips as the price of a point moves.
+
+## Investigate: blocks
+- block_catalog (read): List every kind of evidence block, the sources each draws, and the sources this snapshot holds.
+- block_render (read): Draw one evidence block as a page would, and read its values table, level, unit and line.
+
+## Investigate: gaps
+- capability_gap (read): Note a capability you needed and no tool gave, and the workaround you go on with; stores nothing.
+
+## Rules
+- every call but the freeze names snapshot_id, the snapshot report_snapshot_freeze returned; the same id throughout.
+- every figure reads key = reads: cite its key in a report, never the number typed.
+
+## Reference
+- figure_keys: The figure-key grammar: how a figure is cited, its filters, and every path by group (block_catalog lists the paths alone). An index: its pages are topic='figure_keys.<page>'.
+
+For one action's parameters and an example, or a reference page: action='help', topic='<action or topic>'.

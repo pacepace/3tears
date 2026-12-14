@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:ae46dfd4d48656f8
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:ae46dfd4d48656f8: A strata block that carries each stratum's share of cases and of a candidate's loss, and interval bands from the stratum half-widths. Go on with the workaround: Lines show the two levels by depth; one loss-share figure goes in prose by its key; the rest stays in the appendix. It touches c2.

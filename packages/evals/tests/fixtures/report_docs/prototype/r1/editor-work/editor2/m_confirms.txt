@@ -1,0 +1,30 @@
+measure figures
+measure: confirms
+by: task
+slices (1):
+  - slice: trouble; aspect: none
+    task.trouble.name = Troubleshooting (multi-turn)
+    task.trouble.n_cases = 180
+rows (4):
+  - aspect: none; slice: trouble
+    arm:atlas-l = Atlas-L (A)
+    figures (2):
+      task.trouble.atlas-l.confirms.mean = 98%
+      task.trouble.atlas-l.confirms.half_width = 2%
+  - aspect: none; slice: trouble
+    arm:atlas-m = Atlas-M (B)
+    figures (2):
+      task.trouble.atlas-m.confirms.mean = 98%
+      task.trouble.atlas-m.confirms.half_width = 2%
+  - aspect: none; slice: trouble
+    arm:brisk-s = Brisk-S (C)
+    figures (2):
+      task.trouble.brisk-s.confirms.mean = 88%
+      task.trouble.brisk-s.confirms.half_width = 4.7%
+  - aspect: none; slice: trouble
+    arm:open-70b = Open-70B (D)
+    figures (2):
+      task.trouble.open-70b.confirms.mean = 81%
+      task.trouble.open-70b.confirms.half_width = 5.7%
+total: 4
+offset: 0

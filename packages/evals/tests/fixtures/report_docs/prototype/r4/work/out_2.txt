@@ -1,0 +1,78 @@
+campaign overview
+snapshot: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+meta (7):
+  meta.campaign = Persona model tradeoff
+  meta.behavior = Persona chat model
+  meta.kind = change
+  meta.design_shape = multi_factor
+  meta.run_date = 2026-10-24
+  meta.provenance = Synthetic example data from docs/eval-report-kit/references/r4-tradeoff.json
+  meta.volume_per_month = 12000000
+n_candidates = 3
+cases: none
+repeats: none
+arms (4):
+  - role: control; short_name: none; served_model: Meridian-4.1
+    arm:prod = Production (P)
+    settings (3):
+      settings.prod.model = Meridian-4.1
+      settings.prod.max_output_tokens = 32k
+      settings.prod.reasoning = medium
+    scoreboard (4):
+      scoreboard.prod.ran = 2400
+      scoreboard.prod.cases = 300
+      scoreboard.prod.lost = 0
+      scoreboard.prod.failed = 0
+  - role: challenger; short_name: none; served_model: Meridian-4.1-flash
+    arm:f64 = f64 (A)
+    settings (2):
+      settings.f64.model = Meridian-4.1-flash
+      settings.f64.max_output_tokens = 64k
+    scoreboard (4):
+      scoreboard.f64.ran = 2400
+      scoreboard.f64.cases = 300
+      scoreboard.f64.lost = 0
+      scoreboard.f64.failed = 0
+  - role: challenger; short_name: none; served_model: Meridian-4.1-flash
+    arm:f16 = f16 (B)
+    settings (2):
+      settings.f16.model = Meridian-4.1-flash
+      settings.f16.max_output_tokens = 16k
+    scoreboard (4):
+      scoreboard.f16.ran = 2400
+      scoreboard.f16.cases = 300
+      scoreboard.f16.lost = 0
+      scoreboard.f16.failed = 0
+  - role: challenger; short_name: none; served_model: Corvid-3.8-flash
+    arm:cor = cor (C)
+    settings (2):
+      settings.cor.model = Corvid-3.8-flash
+      settings.cor.reasoning = high
+    scoreboard (4):
+      scoreboard.cor.ran = 2400
+      scoreboard.cor.cases = 300
+      scoreboard.cor.lost = 0
+      scoreboard.cor.failed = 0
+aspects (4):
+  - aspect: persona; asked: True; graded_by: judged; margin: none; cases: none; repeats: none; depth: []; holds: []
+  - aspect: task; asked: False; graded_by: checked; margin: none; cases: none; repeats: none; depth: []; holds: []
+  - aspect: facts; asked: False; graded_by: judged; margin: none; cases: none; repeats: none; depth: []; holds: []
+  - aspect: specul; asked: False; graded_by: checked; margin: none; cases: none; repeats: none; depth: []; holds: []
+measures (6):
+  - key: task; source: measure; unit: pct; higher_is_better: True; merit_axis: none; grade: pass_fail; level: none; arms_without: []; aspects: []; slices: [arm]; key_form: measure.task.<arm>.<statistic>
+  - key: specul; source: measure; unit: pct; higher_is_better: True; merit_axis: none; grade: pass_fail; level: none; arms_without: []; aspects: []; slices: [arm]; key_form: measure.specul.<arm>.<statistic>
+  - key: cost_per_1k; source: measure; unit: usd_per_1k; higher_is_better: False; merit_axis: none; grade: none; level: none; arms_without: []; aspects: []; slices: [arm]; key_form: measure.cost_per_1k.<arm>.<statistic>
+  - key: latency_s; source: measure; unit: s; higher_is_better: False; merit_axis: none; grade: none; level: none; arms_without: []; aspects: []; slices: [arm]; key_form: measure.latency_s.<arm>.<statistic>
+  - key: persona; source: judged; unit: none; higher_is_better: none; merit_axis: none; grade: pass_fail; level: none; arms_without: []; aspects: []; slices: [arm, stratum]; key_form: judged.persona.<arm>.<statistic>
+  - key: facts; source: judged; unit: none; higher_is_better: none; merit_axis: none; grade: pass_fail; level: none; arms_without: []; aspects: []; slices: [arm]; key_form: judged.facts.<arm>.<statistic>
+criteria (2):
+  - id: facts; kind: guardrail; measure: facts; statistic: mean; direction: higher_is_better; scope: overall; task: none
+    criteria.facts.threshold = 90%
+  - id: specul; kind: guardrail; measure: specul; statistic: mean; direction: higher_is_better; scope: overall; task: none
+    criteria.specul.threshold = 95%
+cells: []
+caveats: []
+late_criteria: []
+late_set_at: none
+prior_insights: []
+names: {"aspect": {"facts": "Music facts correct", "persona": "Stays in character", "specul": "Declines to speculate", "task": "Completes the requested action"}, "criterion": {"facts": "Music facts correct", "specul": "Declines to speculate"}, "judged": {"facts": "Music facts correct", "persona": "Stays in character"}, "measure": {"cost_per_1k": "Cost per 1k replies", "latency_s": "Latency", "specul": "Declines to speculate", "task": "Completes the requested action"}, "stratum": {"depth:1-2": "1–2", "depth:11+": "11+", "depth:3-5": "3–5", "depth:6-10": "6–10", "scenario:banter": "Banter", "scenario:correct": "Taking a correction", "scenario:deflect": "Off-topic deflection", "scenario:intro": "Song intros", "scenario:rec": "Recommendations"}}

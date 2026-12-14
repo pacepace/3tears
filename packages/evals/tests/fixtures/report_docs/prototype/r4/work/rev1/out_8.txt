@@ -1,0 +1,26 @@
+rendered block
+block_kind: bars
+query:
+  source: measures
+  aspect: 
+  measures: [cost_per_1k]
+  arms: []
+  strata: []
+  limit: 0
+  transform: none
+  small_multiples_by: none
+title: P 0.6 Q -7.2 to -3.4 R $10,680.00 S 7.4 T -5.4 to -1.8 U 3
+level: 
+unit: usd_per_1k
+domain: 
+reference: none
+columns: [Row, Value, Note]
+rows (4):
+  - cells: [Production, $2.1, $2.1]
+  - cells: [f64, $1.47, $1.47]
+  - cells: [f16, $1.21, $1.21]
+  - cells: [cor, $1.62, $1.62]
+total: 4
+offset: 0
+truncated: False
+notes: []

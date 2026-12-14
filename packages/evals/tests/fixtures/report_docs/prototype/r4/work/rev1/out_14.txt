@@ -1,0 +1,26 @@
+rendered block
+block_kind: bars
+query:
+  source: measures
+  aspect: 
+  measures: [cost_per_1k]
+  arms: []
+  strata: []
+  limit: 0
+  transform: none
+  small_multiples_by: none
+title: 19=$2,400.00 20=$1,722.58 21=$1,241.86 22=$1,443.24 23=$461.54 24=6.1 25=$7,560.00 26=$1,542.86 27=$1,035.62 28=$1,239.34 29=300 30=2400 31=17.5 32=28% 33=10% 34=36% 35=20%
+level: 
+unit: usd_per_1k
+domain: 
+reference: none
+columns: [Row, Value, Note]
+rows (4):
+  - cells: [Production, $2.1, $2.1]
+  - cells: [f64, $1.47, $1.47]
+  - cells: [f16, $1.21, $1.21]
+  - cells: [cor, $1.62, $1.62]
+total: 4
+offset: 0
+truncated: False
+notes: []

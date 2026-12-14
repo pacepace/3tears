@@ -1,0 +1,123 @@
+price tradeoff
+reads_as: code's arithmetic on the frozen input: each option's cost priced in its gain, and where the best option moves as the price of a point moves. It chooses nothing; where nothing declared an exchange rate, the band that holds is the decider's call
+notes: [no control: name arm_filter to price every option against one]
+gain_key: pass_rate
+better: higher_is_better
+basis: each option's overall mean on pass_rate, which carries no paired interval
+meta.volume_per_month = 4000000
+frontier (7):
+  - arm: arm:nano-xs.off.r0
+    cost_per_1k.nano-xs.off.r0 = $0.0300
+    cost_per_month.nano-xs.off.r0 = $120.00
+    measure.pass_rate.nano-xs.off.r0.mean = 81%
+  - arm: arm:nano-xs.off.r1
+    cost_per_1k.nano-xs.off.r1 = $0.0360
+    cost_per_month.nano-xs.off.r1 = $144.00
+    measure.pass_rate.nano-xs.off.r1.mean = 88.5%
+  - arm: arm:nano-xs.low.r1
+    cost_per_1k.nano-xs.low.r1 = $0.0540
+    cost_per_month.nano-xs.low.r1 = $216.00
+    measure.pass_rate.nano-xs.low.r1.mean = 92.7%
+  - arm: arm:nano-xs.high.r1
+    cost_per_1k.nano-xs.high.r1 = $0.11
+    cost_per_month.nano-xs.high.r1 = $444.00
+    measure.pass_rate.nano-xs.high.r1.mean = 94.8%
+  - arm: arm:brisk-s.low.r1
+    cost_per_1k.brisk-s.low.r1 = $0.30
+    cost_per_month.brisk-s.low.r1 = $1,208.00
+    measure.pass_rate.brisk-s.low.r1.mean = 97.1%
+  - arm: arm:brisk-s.high.r1
+    cost_per_1k.brisk-s.high.r1 = $0.63
+    cost_per_month.brisk-s.high.r1 = $2,532.00
+    measure.pass_rate.brisk-s.high.r1.mean = 98%
+  - arm: arm:atlas-m.high.r1
+    cost_per_1k.atlas-m.high.r1 = $3.48
+    cost_per_month.atlas-m.high.r1 = $13,908.00
+    measure.pass_rate.atlas-m.high.r1.mean = 98.6%
+steps (6):
+  - from_arm: arm:nano-xs.off.r0; to_arm: arm:nano-xs.off.r1; gain_interval: none; per_point_low: none; per_point_high: none; bounds: unstated; says: no interval: the input states none on this gain; monthly_per_point_low: none; monthly_per_point_high: none
+    price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.gain = +7.5
+    price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.cost_gap = +$0.00600
+    price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.per_point = $0.000800
+    price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.monthly_cost_gap = +$24.00
+    price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.monthly_per_point = $3.20
+  - from_arm: arm:nano-xs.off.r1; to_arm: arm:nano-xs.low.r1; gain_interval: none; per_point_low: none; per_point_high: none; bounds: unstated; says: no interval: the input states none on this gain; monthly_per_point_low: none; monthly_per_point_high: none
+    price.nano-xs.off.r1.nano-xs.low.r1.pass_rate.gain = +4.2
+    price.nano-xs.off.r1.nano-xs.low.r1.pass_rate.cost_gap = +$0.0180
+    price.nano-xs.off.r1.nano-xs.low.r1.pass_rate.per_point = $0.00433
+    price.nano-xs.off.r1.nano-xs.low.r1.pass_rate.monthly_cost_gap = +$72.00
+    price.nano-xs.off.r1.nano-xs.low.r1.pass_rate.monthly_per_point = $17.31
+  - from_arm: arm:nano-xs.low.r1; to_arm: arm:nano-xs.high.r1; gain_interval: none; per_point_low: none; per_point_high: none; bounds: unstated; says: no interval: the input states none on this gain; monthly_per_point_low: none; monthly_per_point_high: none
+    price.nano-xs.low.r1.nano-xs.high.r1.pass_rate.gain = +2
+    price.nano-xs.low.r1.nano-xs.high.r1.pass_rate.cost_gap = +$0.0570
+    price.nano-xs.low.r1.nano-xs.high.r1.pass_rate.per_point = $0.0278
+    price.nano-xs.low.r1.nano-xs.high.r1.pass_rate.monthly_cost_gap = +$228.00
+    price.nano-xs.low.r1.nano-xs.high.r1.pass_rate.monthly_per_point = $111.22
+  - from_arm: arm:nano-xs.high.r1; to_arm: arm:brisk-s.low.r1; gain_interval: none; per_point_low: none; per_point_high: none; bounds: unstated; says: no interval: the input states none on this gain; monthly_per_point_low: none; monthly_per_point_high: none
+    price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.gain = +2.4
+    price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.cost_gap = +$0.19
+    price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.per_point = $0.0799
+    price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_cost_gap = +$764.00
+    price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point = $319.67
+  - from_arm: arm:brisk-s.low.r1; to_arm: arm:brisk-s.high.r1; gain_interval: none; per_point_low: none; per_point_high: none; bounds: unstated; says: no interval: the input states none on this gain; monthly_per_point_low: none; monthly_per_point_high: none
+    price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.gain = +0.8
+    price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.cost_gap = +$0.33
+    price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.per_point = $0.40
+    price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap = +$1,324.00
+    price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point = $1,595.18
+  - from_arm: arm:brisk-s.high.r1; to_arm: arm:atlas-m.high.r1; gain_interval: none; per_point_low: none; per_point_high: none; bounds: unstated; says: no interval: the input states none on this gain; monthly_per_point_low: none; monthly_per_point_high: none
+    price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.gain = +0.7
+    price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.cost_gap = +$2.84
+    price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.per_point = $4.31
+    price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_cost_gap = +$11,376.00
+    price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point = $17,236.36
+against_arm: none
+against: []
+off_frontier (11):
+  - arm: arm:atlas-m.off.r0; reason: dominated; by: [arm:brisk-s.off.r1]; says: [arm:brisk-s.off.r1 costs no more and reads no worse on pass_rate]
+    figures (2):
+      price.brisk-s.off.r1.atlas-m.off.r0.pass_rate.gain = -0.6
+      price.brisk-s.off.r1.atlas-m.off.r0.pass_rate.cost_gap = +$0.80
+  - arm: arm:atlas-m.off.r1; reason: dominated; by: [arm:brisk-s.low.r1]; says: [arm:brisk-s.low.r1 costs no more and reads no worse on pass_rate]
+    figures (2):
+      price.brisk-s.low.r1.atlas-m.off.r1.pass_rate.gain = -0.8
+      price.brisk-s.low.r1.atlas-m.off.r1.pass_rate.cost_gap = +$0.76
+  - arm: arm:atlas-m.low.r0; reason: dominated; by: [arm:brisk-s.low.r1]; says: [arm:brisk-s.low.r1 costs no more and reads no worse on pass_rate]
+    figures (2):
+      price.brisk-s.low.r1.atlas-m.low.r0.pass_rate.gain = -0.6
+      price.brisk-s.low.r1.atlas-m.low.r0.pass_rate.cost_gap = +$1.30
+  - arm: arm:atlas-m.low.r1; reason: dominated; by: [arm:brisk-s.high.r1]; says: [arm:brisk-s.high.r1 costs no more and reads no worse on pass_rate]
+    figures (2):
+      price.brisk-s.high.r1.atlas-m.low.r1.pass_rate.gain = -0.04
+      price.brisk-s.high.r1.atlas-m.low.r1.pass_rate.cost_gap = +$1.02
+  - arm: arm:atlas-m.high.r0; reason: dominated; by: [arm:atlas-m.low.r1]; says: [arm:atlas-m.low.r1 costs no more and reads no worse on pass_rate]
+    figures (2):
+      price.atlas-m.low.r1.atlas-m.high.r0.pass_rate.gain = -0.2
+      price.atlas-m.low.r1.atlas-m.high.r0.pass_rate.cost_gap = +$1.74
+  - arm: arm:brisk-s.off.r0; reason: dominated; by: [arm:nano-xs.low.r1]; says: [arm:nano-xs.low.r1 costs no more and reads no worse on pass_rate]
+    figures (2):
+      price.nano-xs.low.r1.brisk-s.off.r0.pass_rate.gain = -1.6
+      price.nano-xs.low.r1.brisk-s.off.r0.pass_rate.cost_gap = +$0.13
+  - arm: arm:brisk-s.off.r1; reason: dominated; by: [arm:nano-xs.high.r1]; says: [arm:nano-xs.high.r1 costs no more and reads no worse on pass_rate]
+    figures (2):
+      price.nano-xs.high.r1.brisk-s.off.r1.pass_rate.gain = -0.1
+      price.nano-xs.high.r1.brisk-s.off.r1.pass_rate.cost_gap = +$0.0850
+  - arm: arm:brisk-s.low.r0; reason: never_best; by: [arm:nano-xs.high.r1, arm:brisk-s.low.r1]; says: [a point bought from arm:nano-xs.high.r1 to it costs at least what one bought on to arm:brisk-s.low.r1 does, so the best option moves past it at every price]
+    figures (2):
+      price.nano-xs.high.r1.brisk-s.low.r0.pass_rate.per_point = $0.34
+      price.brisk-s.low.r0.brisk-s.low.r1.pass_rate.per_point = $0.00749
+  - arm: arm:brisk-s.high.r0; reason: dominated; by: [arm:brisk-s.low.r1]; says: [arm:brisk-s.low.r1 costs no more and reads no worse on pass_rate]
+    figures (2):
+      price.brisk-s.low.r1.brisk-s.high.r0.pass_rate.gain = -0.5
+      price.brisk-s.low.r1.brisk-s.high.r0.pass_rate.cost_gap = +$0.31
+  - arm: arm:nano-xs.low.r0; reason: dominated; by: [arm:nano-xs.off.r1]; says: [arm:nano-xs.off.r1 costs no more and reads no worse on pass_rate]
+    figures (2):
+      price.nano-xs.off.r1.nano-xs.low.r0.pass_rate.gain = -0.6
+      price.nano-xs.off.r1.nano-xs.low.r0.pass_rate.cost_gap = +$0.0120
+  - arm: arm:nano-xs.high.r0; reason: dominated; by: [arm:nano-xs.low.r1]; says: [arm:nano-xs.low.r1 costs no more and reads no worse on pass_rate]
+    figures (2):
+      price.nano-xs.low.r1.nano-xs.high.r0.pass_rate.gain = -1.4
+      price.nano-xs.low.r1.nano-xs.high.r0.pass_rate.cost_gap = +$0.0480
+total: 18
+offset: 0
+hybrids: not priced: a modeled hybrid is an option nobody ran, and no key states its cost or gain; describe one from measure_breakdown and the strata keys, labelled modeled, not measured. A routed mix over routable tasks shows on block_render's gate_matrix, in its pick column

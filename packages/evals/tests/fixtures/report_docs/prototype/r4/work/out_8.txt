@@ -1,0 +1,23 @@
+measure figures
+measure: cost_per_1k
+by: arm
+slices: []
+rows (4):
+  - aspect: none; slice: none
+    arm:prod = Production (P)
+    figures (1):
+      measure.cost_per_1k.prod.mean = $2.10
+  - aspect: none; slice: none
+    arm:f64 = f64 (A)
+    figures (1):
+      measure.cost_per_1k.f64.mean = $1.47
+  - aspect: none; slice: none
+    arm:f16 = f16 (B)
+    figures (1):
+      measure.cost_per_1k.f16.mean = $1.21
+  - aspect: none; slice: none
+    arm:cor = cor (C)
+    figures (1):
+      measure.cost_per_1k.cor.mean = $1.62
+total: 4
+offset: 0

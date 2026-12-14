@@ -1,0 +1,5 @@
+example listing
+examples: []
+pool: the failed trials frozen with the snapshot: at most one per aspect, arm and stratum, each reply's end and the judge's or the check's reason
+total: 0
+offset: 0

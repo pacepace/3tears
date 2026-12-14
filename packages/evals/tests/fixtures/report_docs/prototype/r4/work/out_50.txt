@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:0dcdda4842a21439
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:0dcdda4842a21439: A figure-key resolver: check a draft's prose keys against the snapshot before submission. Go on with the workaround: Cite only keys copied verbatim from tool output.

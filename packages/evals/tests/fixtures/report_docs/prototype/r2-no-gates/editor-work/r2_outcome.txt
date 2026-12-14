@@ -1,0 +1,43 @@
+measure figures
+measure: outcome
+by: arm
+slices: []
+rows (18):
+  - aspect: none; slice: none; figures: []
+    arm:atlas-m.off.r0 = Atlas-M · reasoning off · no retry (A)
+  - aspect: none; slice: none; figures: []
+    arm:atlas-m.off.r1 = Atlas-M · reasoning off · 1 retry (B)
+  - aspect: none; slice: none; figures: []
+    arm:atlas-m.low.r0 = Atlas-M · reasoning low · no retry (C)
+  - aspect: none; slice: none; figures: []
+    arm:atlas-m.low.r1 = Atlas-M · reasoning low · 1 retry (D)
+  - aspect: none; slice: none; figures: []
+    arm:atlas-m.high.r0 = Atlas-M · reasoning high · no retry (E)
+  - aspect: none; slice: none; figures: []
+    arm:atlas-m.high.r1 = Atlas-M · reasoning high · 1 retry (F)
+  - aspect: none; slice: none; figures: []
+    arm:brisk-s.off.r0 = Brisk-S · reasoning off · no retry (G)
+  - aspect: none; slice: none; figures: []
+    arm:brisk-s.off.r1 = Brisk-S · reasoning off · 1 retry (H)
+  - aspect: none; slice: none; figures: []
+    arm:brisk-s.low.r0 = Brisk-S · reasoning low · no retry (I)
+  - aspect: none; slice: none; figures: []
+    arm:brisk-s.low.r1 = Brisk-S · reasoning low · 1 retry (J)
+  - aspect: none; slice: none; figures: []
+    arm:brisk-s.high.r0 = Brisk-S · reasoning high · no retry (K)
+  - aspect: none; slice: none; figures: []
+    arm:brisk-s.high.r1 = Brisk-S · reasoning high · 1 retry (L)
+  - aspect: none; slice: none; figures: []
+    arm:nano-xs.off.r0 = Nano-XS · reasoning off · no retry (M)
+  - aspect: none; slice: none; figures: []
+    arm:nano-xs.off.r1 = Nano-XS · reasoning off · 1 retry (N)
+  - aspect: none; slice: none; figures: []
+    arm:nano-xs.low.r0 = Nano-XS · reasoning low · no retry (O)
+  - aspect: none; slice: none; figures: []
+    arm:nano-xs.low.r1 = Nano-XS · reasoning low · 1 retry (Q)
+  - aspect: none; slice: none; figures: []
+    arm:nano-xs.high.r0 = Nano-XS · reasoning high · no retry (R)
+  - aspect: none; slice: none; figures: []
+    arm:nano-xs.high.r1 = Nano-XS · reasoning high · 1 retry (S)
+total: 18
+offset: 0

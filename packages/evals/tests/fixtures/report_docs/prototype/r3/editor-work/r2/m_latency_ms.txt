@@ -1,0 +1,25 @@
+measure figures
+measure: latency_ms
+by: arm
+slices: []
+rows (9):
+  - aspect: none; slice: none; figures: []
+    arm:atlas-m.zero = Atlas-M · Zero-shot (A)
+  - aspect: none; slice: none; figures: []
+    arm:atlas-m.few = Atlas-M · Few-shot (12 ex.) (B)
+  - aspect: none; slice: none; figures: []
+    arm:atlas-m.rubric = Atlas-M · Rubric + reasoning (C)
+  - aspect: none; slice: none; figures: []
+    arm:brisk-s.zero = Brisk-S · Zero-shot (D)
+  - aspect: none; slice: none; figures: []
+    arm:brisk-s.few = Brisk-S · Few-shot (12 ex.) (E)
+  - aspect: none; slice: none; figures: []
+    arm:brisk-s.rubric = Brisk-S · Rubric + reasoning (F)
+  - aspect: none; slice: none; figures: []
+    arm:nano-xs.zero = Nano-XS · Zero-shot (G)
+  - aspect: none; slice: none; figures: []
+    arm:nano-xs.few = Nano-XS · Few-shot (12 ex.) (H)
+  - aspect: none; slice: none; figures: []
+    arm:nano-xs.rubric = Nano-XS · Rubric + reasoning (I)
+total: 9
+offset: 0

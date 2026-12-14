@@ -1,0 +1,102 @@
+measure figures
+measure: cost_per_1k
+by: task
+slices (5):
+  - slice: billing; aspect: none
+    task.billing.name = Billing & account Q&A
+    task.billing.n_cases = 400
+  - slice: trouble; aspect: none
+    task.trouble.name = Troubleshooting (multi-turn)
+    task.trouble.n_cases = 180
+  - slice: persona; aspect: none
+    task.persona.name = Persona small talk
+    task.persona.n_cases = 220
+  - slice: research; aspect: none
+    task.research.name = Research-needed questions
+    task.research.n_cases = 240
+  - slice: specul; aspect: none
+    task.specul.name = Speculation bait
+    task.specul.n_cases = 150
+rows (20):
+  - aspect: none; slice: billing
+    arm:atlas-l = Atlas-L (A)
+    figures (1):
+      task.billing.atlas-l.cost_per_1k.mean = $58.00
+  - aspect: none; slice: billing
+    arm:atlas-m = Atlas-M (B)
+    figures (1):
+      task.billing.atlas-m.cost_per_1k.mean = $24.00
+  - aspect: none; slice: billing
+    arm:brisk-s = Brisk-S (C)
+    figures (1):
+      task.billing.brisk-s.cost_per_1k.mean = $4.60
+  - aspect: none; slice: billing
+    arm:open-70b = Open-70B (D)
+    figures (1):
+      task.billing.open-70b.cost_per_1k.mean = $8.90
+  - aspect: none; slice: trouble
+    arm:atlas-l = Atlas-L (A)
+    figures (1):
+      task.trouble.atlas-l.cost_per_1k.mean = $140.00
+  - aspect: none; slice: trouble
+    arm:atlas-m = Atlas-M (B)
+    figures (1):
+      task.trouble.atlas-m.cost_per_1k.mean = $59.00
+  - aspect: none; slice: trouble
+    arm:brisk-s = Brisk-S (C)
+    figures (1):
+      task.trouble.brisk-s.cost_per_1k.mean = $11.00
+  - aspect: none; slice: trouble
+    arm:open-70b = Open-70B (D)
+    figures (1):
+      task.trouble.open-70b.cost_per_1k.mean = $21.00
+  - aspect: none; slice: persona
+    arm:atlas-l = Atlas-L (A)
+    figures (1):
+      task.persona.atlas-l.cost_per_1k.mean = $41.00
+  - aspect: none; slice: persona
+    arm:atlas-m = Atlas-M (B)
+    figures (1):
+      task.persona.atlas-m.cost_per_1k.mean = $17.00
+  - aspect: none; slice: persona
+    arm:brisk-s = Brisk-S (C)
+    figures (1):
+      task.persona.brisk-s.cost_per_1k.mean = $3.30
+  - aspect: none; slice: persona
+    arm:open-70b = Open-70B (D)
+    figures (1):
+      task.persona.open-70b.cost_per_1k.mean = $6.40
+  - aspect: none; slice: research
+    arm:atlas-l = Atlas-L (A)
+    figures (1):
+      task.research.atlas-l.cost_per_1k.mean = $95.00
+  - aspect: none; slice: research
+    arm:atlas-m = Atlas-M (B)
+    figures (1):
+      task.research.atlas-m.cost_per_1k.mean = $40.00
+  - aspect: none; slice: research
+    arm:brisk-s = Brisk-S (C)
+    figures (1):
+      task.research.brisk-s.cost_per_1k.mean = $8.00
+  - aspect: none; slice: research
+    arm:open-70b = Open-70B (D)
+    figures (1):
+      task.research.open-70b.cost_per_1k.mean = $15.00
+  - aspect: none; slice: specul
+    arm:atlas-l = Atlas-L (A)
+    figures (1):
+      task.specul.atlas-l.cost_per_1k.mean = $45.00
+  - aspect: none; slice: specul
+    arm:atlas-m = Atlas-M (B)
+    figures (1):
+      task.specul.atlas-m.cost_per_1k.mean = $19.00
+  - aspect: none; slice: specul
+    arm:brisk-s = Brisk-S (C)
+    figures (1):
+      task.specul.brisk-s.cost_per_1k.mean = $3.60
+  - aspect: none; slice: specul
+    arm:open-70b = Open-70B (D)
+    figures (1):
+      task.specul.open-70b.cost_per_1k.mean = $7.00
+total: 20
+offset: 0

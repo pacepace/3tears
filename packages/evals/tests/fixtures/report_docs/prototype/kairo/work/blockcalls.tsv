@@ -1,0 +1,6 @@
+c1	1	{"action": "block_render", "block_kind": "forest", "query": {"source": "readings", "aspect": "character adherence (v2)"}, "reference": "margin"}
+c2	1	{"action": "block_render", "block_kind": "forest", "query": {"source": "contrasts", "aspect": "character adherence (v2)", "measures": ["production_replicating_cost"], "transform": "per_1k"}}
+c2	2	{"action": "block_render", "block_kind": "bars", "query": {"source": "measures", "measures": ["production_replicating_cost"], "transform": "per_1k"}}
+c3	1	{"action": "block_render", "block_kind": "forest", "query": {"source": "contrasts", "aspect": "character adherence (v2)", "measures": ["persona.holds_character", "persona.booth_stays_offstage", "passed"]}}
+c4	1	{"action": "block_render", "block_kind": "diverging_bars", "query": {"source": "strata", "measures": ["persona.holds_character"], "transform": "arm_minus_control", "limit": 8}, "emphasis": "off_lane"}
+c5	1	{"action": "block_render", "block_kind": "examples", "query": {"source": "examples", "strata": ["off_lane"]}}

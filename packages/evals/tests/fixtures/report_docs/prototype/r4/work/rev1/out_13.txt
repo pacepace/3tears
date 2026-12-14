@@ -1,0 +1,26 @@
+rendered block
+block_kind: bars
+query:
+  source: measures
+  aspect: 
+  measures: [cost_per_1k]
+  arms: []
+  strata: []
+  limit: 0
+  transform: none
+  small_multiples_by: none
+title: 1=5.3 2=-5.4 to -1.8 3=6.1 4=-7.3 to -4.9 5=0.6 6=89.4% 7=+2.1 8=92.1% 9=90% 10=92% 11=+1.4 12=96.4% 13=95% 14=95% 15=1.6 s 16=12,000,000 17=3 18=$2,618.18
+level: 
+unit: usd_per_1k
+domain: 
+reference: none
+columns: [Row, Value, Note]
+rows (4):
+  - cells: [Production, $2.1, $2.1]
+  - cells: [f64, $1.47, $1.47]
+  - cells: [f16, $1.21, $1.21]
+  - cells: [cor, $1.62, $1.62]
+total: 4
+offset: 0
+truncated: False
+notes: []

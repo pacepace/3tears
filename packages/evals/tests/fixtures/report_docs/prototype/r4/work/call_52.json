@@ -1,0 +1,1 @@
+{"action":"capability_gap","need":"Failure examples for the judged persona loss in long conversations","why":"examples_list returns nothing for any arm, so the page cannot show what a lost character looks like at depth","workaround":"No examples block; noted in omitted","claim_ids":[],"snapshot_id":"report-snapshot:c78a35f7e57f5995f09fe15697b36304"}

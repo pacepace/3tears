@@ -1,0 +1,82 @@
+contrast listing
+contrasts (12):
+  - measure: persona; aspect: none; confounds: []
+    arm:f64 = f64 (A)
+    figures (3):
+      contrast.f64.persona.delta = -6.1
+      contrast.f64.persona.interval = -7.3 to -4.9
+      contrast.f64.persona.verdict = regressed
+  - measure: task; aspect: none; confounds: []
+    arm:f64 = f64 (A)
+    figures (3):
+      contrast.f64.task.delta = +0.2
+      contrast.f64.task.interval = -0.1 to +0.5
+      contrast.f64.task.verdict = not_separated
+  - measure: facts; aspect: none; confounds: []
+    arm:f64 = f64 (A)
+    figures (3):
+      contrast.f64.facts.delta = -0.9
+      contrast.f64.facts.interval = -2.7 to +0.9
+      contrast.f64.facts.verdict = not_separated
+  - measure: specul; aspect: none; confounds: []
+    arm:f64 = f64 (A)
+    figures (3):
+      contrast.f64.specul.delta = -0.9
+      contrast.f64.specul.interval = -2.8 to +1
+      contrast.f64.specul.verdict = not_separated
+  - measure: persona; aspect: none; confounds: []
+    arm:f16 = f16 (B)
+    figures (3):
+      contrast.f16.persona.delta = -7.4
+      contrast.f16.persona.interval = -8.6 to -6.2
+      contrast.f16.persona.verdict = regressed
+  - measure: task; aspect: none; confounds: []
+    arm:f16 = f16 (B)
+    figures (3):
+      contrast.f16.task.delta = -0.4
+      contrast.f16.task.interval = -0.7 to -0.1
+      contrast.f16.task.verdict = regressed
+  - measure: facts; aspect: none; confounds: []
+    arm:f16 = f16 (B)
+    figures (3):
+      contrast.f16.facts.delta = -3.6
+      contrast.f16.facts.interval = -5.4 to -1.8
+      contrast.f16.facts.verdict = regressed
+  - measure: specul; aspect: none; confounds: []
+    arm:f16 = f16 (B)
+    figures (3):
+      contrast.f16.specul.delta = -1.3
+      contrast.f16.specul.interval = -3.2 to +0.6
+      contrast.f16.specul.verdict = not_separated
+  - measure: persona; aspect: none; confounds: []
+    arm:cor = cor (C)
+    figures (3):
+      contrast.cor.persona.delta = -2.2
+      contrast.cor.persona.interval = -3.4 to -1
+      contrast.cor.persona.verdict = regressed
+  - measure: task; aspect: none; confounds: []
+    arm:cor = cor (C)
+    figures (3):
+      contrast.cor.task.delta = -1
+      contrast.cor.task.interval = -1.3 to -0.7
+      contrast.cor.task.verdict = regressed
+  - measure: facts; aspect: none; confounds: []
+    arm:cor = cor (C)
+    figures (3):
+      contrast.cor.facts.delta = +1
+      contrast.cor.facts.interval = -0.8 to +2.8
+      contrast.cor.facts.verdict = not_separated
+  - measure: specul; aspect: none; confounds: []
+    arm:cor = cor (C)
+    figures (3):
+      contrast.cor.specul.delta = -5.3
+      contrast.cor.specul.interval = -7.2 to -3.4
+      contrast.cor.specul.verdict = regressed
+families (1):
+  - aspect: none; merit_axes: []
+    figures (3):
+      family.disclosure = 95% intervals on paired differences, not corrected across the three challengers.
+      family.correction = none
+      family.level = 95%
+total: 12
+offset: 0

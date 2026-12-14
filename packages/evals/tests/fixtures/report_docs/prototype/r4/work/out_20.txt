@@ -1,0 +1,34 @@
+sensitivity
+parameter: threshold:specul
+swept: every threshold from range_low to range_high, on criterion specul
+criteria.specul.threshold = 95%
+boundary_belongs_to: below
+declared_call:
+  modes: [tradeoff]
+  dominant: []
+reads_as: code's reading of the declared criteria: an interpretive fact for the analyst and the editor to weigh, never a constraint on what the report says
+segments (3):
+  - low: none; modes: [tradeoff]; dominant: []
+    high:
+      criteria.specul.f64.value = 96.4%
+  - modes: [decide]; dominant: [arm:prod]
+    low:
+      criteria.specul.f64.value = 96.4%
+    high:
+      criteria.specul.prod.value = 97.3%
+  - high: none; modes: [no_call]; dominant: []
+    low:
+      criteria.specul.prod.value = 97.3%
+holds: False
+flips (4):
+  - arm: arm:cor; where: none; call_changes: False
+    criteria.specul.cor.value = 92%
+  - arm: arm:f16; where: none; call_changes: False
+    criteria.specul.f16.value = 96%
+  - arm: arm:f64; where: none; call_changes: True
+    criteria.specul.f64.value = 96.4%
+  - arm: arm:prod; where: none; call_changes: True
+    criteria.specul.prod.value = 97.3%
+total: 4
+offset: 0
+notes: []

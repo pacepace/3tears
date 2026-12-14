@@ -1,0 +1,13 @@
+example listing
+examples (4):
+  - trial: none; case: TQ-0418; stratum: multihop; aspect: none; repeat: none; outcome: missing_call; reason: Collapsed two hops into one query; returned the budget author, not the chair.; excerpt: search(grid budget 2019 chair); input: Who chaired the committee that approved the 2019 grid budget?; expected: search(committee, grid budget 2019) → lookup(chair); result_id: none
+    arm:brisk-s.low.r1 = Brisk-S · reasoning low · 1 retry (J)
+  - trial: none; case: TQ-0772; stratum: datemath; aspect: none; repeat: none; outcome: wrong_args; reason: Off-by-one on the window start. The most common wrong-args pattern (9 of 17).; excerpt: date_from=2026-12-04, date_to=2027-03-03; input: Filings in the 90 days before the March 3 hearing; expected: date_from=2026-12-03, date_to=2027-03-03; result_id: none
+    arm:brisk-s.low.r1 = Brisk-S · reasoning low · 1 retry (J)
+  - trial: none; case: TQ-1103; stratum: disamb; aspect: none; repeat: none; outcome: wrong_tool; reason: Picked the company without asking. Scored wrong because the gold answer requires clarification.; excerpt: search(Mercury pricing); input: Latest on Mercury's pricing; expected: ask_clarify(company or planet?); result_id: none
+    arm:brisk-s.low.r1 = Brisk-S · reasoning low · 1 retry (J)
+  - trial: none; case: TQ-0051; stratum: single; aspect: none; repeat: none; outcome: malformed; reason: Truncated JSON. Retry recovers 70% of these.; excerpt: {"tool":"lookup","entity":"Bozeman, MT"; input: Population of Bozeman; expected: {"tool":"lookup","entity":"Bozeman, MT"}; result_id: none
+    arm:nano-xs.low.r1 = Nano-XS · reasoning low · 1 retry (Q)
+pool: the failed trials frozen with the snapshot: at most one per aspect, arm and stratum, each reply's end and the judge's or the check's reason
+total: 4
+offset: 0

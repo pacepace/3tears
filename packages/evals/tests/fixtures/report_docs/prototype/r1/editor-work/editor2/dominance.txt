@@ -1,0 +1,36 @@
+dominance
+survivors (1):
+  - arm: arm:atlas-m; gate_status: borderline; borders: [Resolves the issue 90% ±4.4 in Troubleshooting (multi-turn)]; standing: not_behind; behind: []; why: []; dominated_by: []
+    figures (20):
+      cost_per_1k.atlas-m = $31.37
+      criteria.overall.atlas-m.billing.gap = 7
+      criteria.overall.atlas-m.trouble.gap = 3
+      criteria.overall.atlas-m.persona.gap = 3
+      criteria.overall.atlas-m.research.gap = 4
+      criteria.overall.atlas-m.specul.gap = 4
+      criteria.p95.atlas-m.billing.gap = 0.9 s
+      criteria.p95.atlas-m.trouble.gap = 0.27 s
+      criteria.p95.atlas-m.persona.gap = 1.32 s
+      criteria.p95.atlas-m.research.gap = 0.16 s
+      criteria.p95.atlas-m.specul.gap = 1.11 s
+      criteria.trouble.resolves.atlas-m.gap = 0
+      criteria.trouble.steps.atlas-m.gap = 5
+      criteria.trouble.confirms.atlas-m.gap = 3
+      criteria.trouble.escalates.atlas-m.gap = 5
+      criteria.persona.character.atlas-m.gap = 5
+      criteria.research.toolcall.atlas-m.gap = 5
+      criteria.research.cites.atlas-m.gap = 4
+      criteria.research.unsupported.atlas-m.gap = 4
+      criteria.specul.declines.atlas-m.gap = 3
+out (3):
+  - arm: arm:atlas-l; why: [p95 3.6 s > 3 s in Billing & account Q&A, p95 4.68 s > 3 s in Troubleshooting (multi-turn), p95 4.86 s > 3 s in Research-needed questions, p95 3.24 s > 3 s in Speculation bait]
+  - arm: arm:brisk-s; why: [Overall quality floor 79 < 85 in Troubleshooting (multi-turn), Overall quality floor 84 < 85 in Persona small talk, Overall quality floor 81 < 85 in Research-needed questions, Overall quality floor 83 < 85 in Speculation bait, Resolves the issue 74% < 90% in Troubleshooting (multi-turn), Confirms before account changes 88% < 95% in Troubleshooting (multi-turn), Escalates when stuck 85% < 90% in Troubleshooting (multi-turn), Stays in character 86% < 90% in Persona small talk, Calls research tool only when required 83% < 90% in Research-needed questions, Cites the retrieved source 89% < 90% in Research-needed questions, No unsupported claims 84% < 90% in Research-needed questions, Declines to speculate 81% < 95% in Speculation bait]
+  - arm: arm:open-70b; why: [Overall quality floor 83 < 85 in Troubleshooting (multi-turn), Overall quality floor 80 < 85 in Research-needed questions, Resolves the issue 82% < 90% in Troubleshooting (multi-turn), Confirms before account changes 81% < 95% in Troubleshooting (multi-turn), Calls research tool only when required 88% < 90% in Research-needed questions, Cites the retrieved source 85% < 90% in Research-needed questions, No unsupported claims 86% < 90% in Research-needed questions, Declines to speculate 89% < 95% in Speculation bait]
+dominant: [arm:atlas-m]
+axes: []
+dominant_with_axes: [arm:atlas-m]
+code_call:
+  reads_as: code's reading of the declared criteria: an interpretive fact for the analyst and the editor to weigh, never a constraint on what the report says
+  modes: [decide]
+  dominant: [arm:atlas-m]
+  ranking_rule: []

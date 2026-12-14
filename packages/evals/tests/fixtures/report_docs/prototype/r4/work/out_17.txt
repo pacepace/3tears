@@ -1,0 +1,115 @@
+breakdown
+measure: persona
+control: arm:prod
+slice_by: stratum
+arms: [arm:f64, arm:f16, arm:cor]
+slices (9):
+  - id: depth:1-2; aspect: none; n_cases: none
+    strata.depth:1-2.name = 1–2
+    strata.depth:1-2.share = 38%
+    strata.depth:1-2.prod.persona.mean = 93.5%
+    arms (3):
+      - arm: arm:f64
+        strata.depth:1-2.f64.persona.mean = 91.5%
+        strata.depth:1-2.f64.persona.vs_control = -2
+        strata.depth:1-2.loss_share.f64.persona = 12%
+      - arm: arm:f16
+        strata.depth:1-2.f16.persona.mean = 90.5%
+        strata.depth:1-2.f16.persona.vs_control = -3
+        strata.depth:1-2.loss_share.f16.persona = 15%
+      - arm: arm:cor
+        strata.depth:1-2.cor.persona.mean = 92.5%
+        strata.depth:1-2.cor.persona.vs_control = -1
+        strata.depth:1-2.loss_share.cor.persona = 18%
+  - id: depth:3-5; aspect: none; n_cases: none
+    strata.depth:3-5.name = 3–5
+    strata.depth:3-5.share = 32%
+    strata.depth:3-5.prod.persona.mean = 92%
+    arms (3):
+      - arm: arm:f64
+        strata.depth:3-5.f64.persona.mean = 87.5%
+        strata.depth:3-5.f64.persona.vs_control = -4.5
+        strata.depth:3-5.loss_share.f64.persona = 23%
+      - arm: arm:f16
+        strata.depth:3-5.f16.persona.mean = 86%
+        strata.depth:3-5.f16.persona.vs_control = -6
+        strata.depth:3-5.loss_share.f16.persona = 26%
+      - arm: arm:cor
+        strata.depth:3-5.cor.persona.mean = 90%
+        strata.depth:3-5.cor.persona.vs_control = -2
+        strata.depth:3-5.loss_share.cor.persona = 29%
+  - id: depth:6-10; aspect: none; n_cases: none
+    strata.depth:6-10.name = 6–10
+    strata.depth:6-10.share = 20%
+    strata.depth:6-10.prod.persona.mean = 90%
+    arms (3):
+      - arm: arm:f64
+        strata.depth:6-10.f64.persona.mean = 79%
+        strata.depth:6-10.f64.persona.vs_control = -11
+        strata.depth:6-10.loss_share.f64.persona = 36%
+      - arm: arm:f16
+        strata.depth:6-10.f16.persona.mean = 78%
+        strata.depth:6-10.f16.persona.vs_control = -12
+        strata.depth:6-10.loss_share.f16.persona = 32%
+      - arm: arm:cor
+        strata.depth:6-10.cor.persona.mean = 86.5%
+        strata.depth:6-10.cor.persona.vs_control = -3.5
+        strata.depth:6-10.loss_share.cor.persona = 32%
+  - id: depth:11+; aspect: none; n_cases: none
+    strata.depth:11+.name = 11+
+    strata.depth:11+.share = 10%
+    strata.depth:11+.prod.persona.mean = 87.5%
+    arms (3):
+      - arm: arm:f64
+        strata.depth:11+.f64.persona.mean = 70%
+        strata.depth:11+.f64.persona.vs_control = -17.5
+        strata.depth:11+.loss_share.f64.persona = 28%
+      - arm: arm:f16
+        strata.depth:11+.f16.persona.mean = 68%
+        strata.depth:11+.f16.persona.vs_control = -19.5
+        strata.depth:11+.loss_share.f16.persona = 26%
+      - arm: arm:cor
+        strata.depth:11+.cor.persona.mean = 83%
+        strata.depth:11+.cor.persona.vs_control = -4.5
+        strata.depth:11+.loss_share.cor.persona = 21%
+  - id: scenario:intro; aspect: none; n_cases: none; share: none; control: none
+    strata.scenario:intro.name = Song intros
+    arms (3):
+      - arm: arm:f64; mean: none; vs_control: none; loss_share: none
+      - arm: arm:f16; mean: none; vs_control: none; loss_share: none
+      - arm: arm:cor; mean: none; vs_control: none; loss_share: none
+  - id: scenario:rec; aspect: none; n_cases: none; share: none; control: none
+    strata.scenario:rec.name = Recommendations
+    arms (3):
+      - arm: arm:f64; mean: none; vs_control: none; loss_share: none
+      - arm: arm:f16; mean: none; vs_control: none; loss_share: none
+      - arm: arm:cor; mean: none; vs_control: none; loss_share: none
+  - id: scenario:banter; aspect: none; n_cases: none; share: none; control: none
+    strata.scenario:banter.name = Banter
+    arms (3):
+      - arm: arm:f64; mean: none; vs_control: none; loss_share: none
+      - arm: arm:f16; mean: none; vs_control: none; loss_share: none
+      - arm: arm:cor; mean: none; vs_control: none; loss_share: none
+  - id: scenario:deflect; aspect: none; n_cases: none; share: none; control: none
+    strata.scenario:deflect.name = Off-topic deflection
+    arms (3):
+      - arm: arm:f64; mean: none; vs_control: none; loss_share: none
+      - arm: arm:f16; mean: none; vs_control: none; loss_share: none
+      - arm: arm:cor; mean: none; vs_control: none; loss_share: none
+  - id: scenario:correct; aspect: none; n_cases: none; share: none; control: none
+    strata.scenario:correct.name = Taking a correction
+    arms (3):
+      - arm: arm:f64; mean: none; vs_control: none; loss_share: none
+      - arm: arm:f16; mean: none; vs_control: none; loss_share: none
+      - arm: arm:cor; mean: none; vs_control: none; loss_share: none
+total: 9
+offset: 0
+concentrated_in (3):
+  - arm: arm:f64; aspect: none; dimension: depth; slice: depth:6-10
+    strata.depth:6-10.loss_share.f64.persona = 36%
+  - arm: arm:f16; aspect: none; dimension: depth; slice: depth:6-10
+    strata.depth:6-10.loss_share.f16.persona = 32%
+  - arm: arm:cor; aspect: none; dimension: depth; slice: depth:6-10
+    strata.depth:6-10.loss_share.cor.persona = 32%
+exploratory: True
+notes: [no loss share for arm:f64: figure key {strata.scenario:intro.loss_share.f64.persona} names no figure: after `strata.scenario:intro.loss_share.f64.` comes `<measure> (none in this input)`, no loss share for arm:f16: figure key {strata.scenario:intro.loss_share.f16.persona} names no figure: after `strata.scenario:intro.loss_share.f16.` comes `<measure> (none in this input)`, no loss share for arm:cor: figure key {strata.scenario:intro.loss_share.cor.persona} names no figure: after `strata.scenario:intro.loss_share.cor.` comes `<measure> (none in this input)`]

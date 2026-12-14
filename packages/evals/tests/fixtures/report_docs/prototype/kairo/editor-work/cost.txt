@@ -1,0 +1,28 @@
+measure figures
+measure: production_replicating_cost
+by: arm
+slices: []
+rows (3):
+  - aspect: none; slice: none
+    arm:September = September (P)
+    figures (4):
+      measure.production_replicating_cost.September.mean = $0.00189
+      measure.production_replicating_cost.September.ci = $0.00176–$0.00203
+      measure.production_replicating_cost.September.n = 864
+      measure.production_replicating_cost.September.n_cases = 294
+  - aspect: none; slice: none
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+    figures (4):
+      measure.production_replicating_cost.qwen3.8-flash.mean = $0.00243
+      measure.production_replicating_cost.qwen3.8-flash.ci = $0.00226–$0.00259
+      measure.production_replicating_cost.qwen3.8-flash.n = 828
+      measure.production_replicating_cost.qwen3.8-flash.n_cases = 285
+  - aspect: none; slice: none
+    arm:1017 = 1017 (B)
+    figures (4):
+      measure.production_replicating_cost.1017.mean = $0.00241
+      measure.production_replicating_cost.1017.ci = $0.00221–$0.00261
+      measure.production_replicating_cost.1017.n = 879
+      measure.production_replicating_cost.1017.n_cases = 295
+total: 3
+offset: 0

@@ -1,0 +1,26 @@
+caveat listing
+caveats (14):
+  - id: late:aspect; kind: late; reach: report; immaterial: False; checked: none; touches_arms: []; touches_aspects: [character adherence (v2)]; touches_measures: []; says: the aspect was set after the results
+    figures (1):
+      late_criteria.aspect.set_at = 25 Oct 2026
+  - id: late:control; kind: late; reach: report; immaterial: False; checked: none; touches_arms: [September]; touches_aspects: []; touches_measures: []; says: the control was set after the results
+    figures (1):
+      late_criteria.control.set_at = 25 Oct 2026
+  - id: late:margin; kind: late; reach: report; immaterial: True; checked: The late margin was checked: the call holds at every margin.; touches_arms: []; touches_aspects: [character adherence (v2)]; touches_measures: []; says: the margin was set after the results
+    figures (1):
+      late_criteria.margin.set_at = 25 Oct 2026
+  - id: late:floor:character adherence (v2)/rate_drop/*; kind: late; reach: report; immaterial: True; checked: The late floor was checked: the call holds at every margin the floor could take.; touches_arms: [qwen3.8-flash, 1017]; touches_aspects: [character adherence (v2)]; touches_measures: []; says: the floor character adherence (v2)/rate_drop/* was set after the results
+    figures (1):
+      late_criteria.floor:character adherence (v2)/rate_drop/*.set_at = 25 Oct 2026
+  - id: judge_uncalibrated; kind: judge_uncalibrated; reach: report; immaterial: False; checked: none; touches_arms: []; touches_aspects: []; touches_measures: [__outcome__, __transcript__, persona.booth_stays_offstage, persona.holds_character]; says: none; figures: []
+  - id: confound:observed:reasoning_ratio; kind: confound; reach: scoped; immaterial: False; checked: none; touches_arms: [1017]; touches_aspects: [character adherence (v2)]; touches_measures: [production_replicating_cost, persona.holds_character, passed, goal_state:call_count("discord.send_message") >= 1 or call_count("music.queue_voice") >= 1, failed_reply_notices, __outcome__, __transcript__, persona.booth_stays_offstage]; says: the share of the candidate's output spent reasoning differed between these levels by at least the stated threshold. A reasoning effort is sent as a word that each vendor maps to its own budget, so a comparison of models at one effort setting does not hold reasoning constant: the level that reasons more can spend its output cap reasoning and truncate, and that cost is then charged to the level rather than to the budget it was given; figures: []
+  - id: confound:model; kind: confound; reach: scoped; immaterial: False; checked: none; touches_arms: []; touches_aspects: []; touches_measures: []; says: another lever this campaign swept, which also took more than one value across these runs, so part of the movement may belong to it; figures: []
+  - id: apparatus:simulator_sent_settings; kind: apparatus; reach: method; immaterial: False; checked: none; touches_arms: []; touches_aspects: []; touches_measures: []; says: not recorded on every run in this campaign, so whether it varied cannot be established; if it did, the simulated user's calls were sent with different request settings, so the same simulator model may have played the conversation differently; figures: []
+  - id: short_run:01a170ab-d2da-750d-a1e3-f4b43716844d; kind: short_run; reach: scoped; immaterial: False; checked: none; touches_arms: [qwen3.8-flash]; touches_aspects: []; touches_measures: []; says: DEGRADED: 298 of 299 cells produced a usable measurement (1 excluded as a harness failure rather than a candidate outcome). Every rate on this run is computed over that shorter denominator, so reading it beside a complete run compares two different populations.; figures: []
+  - id: short_run:01a17121-6e85-732d-ab3a-cf86aed8cdc6; kind: short_run; reach: scoped; immaterial: False; checked: none; touches_arms: [qwen3.8-flash]; touches_aspects: []; touches_measures: []; says: DEGRADED: 597 of 598 cells produced a usable measurement (1 excluded as a harness failure rather than a candidate outcome). Every rate on this run is computed over that shorter denominator, so reading it beside a complete run compares two different populations.; figures: []
+  - id: latency; kind: latency; reach: method; immaterial: False; checked: none; touches_arms: []; touches_aspects: []; touches_measures: []; says: none
+    figures (1):
+      caveats.latency = Latency is not compared here: every result's latency was read while other cells or runs executed beside it (execution_mode `concurrent`), so it is left out of every comparison, bar and ranking. Launch with measure_latency=True to read latency clean.
+  - id: unreported:input_tokens; kind: unreported; reach: method; immaterial: False; checked: none; touches_arms: []; touches_aspects: []; touches_measures: []; says: none; figures: []
+  - id: unreported:llm_calls; kind: unreported; reach: method; immaterial: False; checked: none; touches_arms: []; touches_aspects: []; touches_measures: []; says: none; figures: []
+  - id: unreported:output_tokens; kind: unreported; reach: method; immaterial: False; checked: none; touches_arms: []; touches_aspects: []; touches_measures: []; says: none; figures: []

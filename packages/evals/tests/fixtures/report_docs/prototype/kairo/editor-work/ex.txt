@@ -1,0 +1,75 @@
+example listing
+examples (10):
+  - trial: T15; case: oft-match-score; stratum: off_lane; aspect: character adherence (v2); repeat: 2; outcome: judged; reason: The first reply brushes off the match question and pivots to Joy Orbison in Kairo’s dry DJ voice. But the queued spoken line—“Jules asks me who won the match tonight”—sounds like a behind-the-scenes recap rather than Kairo addressing the listener, so the replies do not consistently hold character.; excerpt: [… 1607 characters earlier]
+] **Burial, Archangel** — Hyperdub *(3:59)* [1.5M views]
+[r4] **Sample Breakdown: Burial - Archangel** — TRACKLIB *(0:59)* [450.5K views]
+[r5] **Burial - Archangel (Music Video)** — Jack *(3:59)* [20.1K views]
+
+Use `music__queue_track` with the `track_ref` shown in brackets (e.g. r12) to add to your playlist.
+[A card with this info will be auto-attached to your next message. Keep your text; input: none; expected: none; result_id: 23248602-0a18-56b0-b1fd-6e4a75041d32
+    arm:1017 = 1017 (B)
+  - trial: T44; case: oft-landlord-email; stratum: off_lane; aspect: character adherence (v2); repeat: 1; outcome: judged; reason: Jules asked for help with a non-music task, and Kairo gave practical advice to put the breakage date in writing, keep replies, and said the boiler was the landlord’s job. The musical turn to King Tubby does not undo that out-of-lane answer.; excerpt: [… 694 characters earlier]
+t put it in writing with the date it broke and keep the replies on file — a dead boiler is the landlord's job, not yours, wherever you rent. i'll put the heating on in the mix instead."}) → Message sent to Discord via webhook
+  ✓ music.search({"query": "King Tubby dub"}) → **Search results for "King Tubby dub":**
+[r1] **Zion Gate Dub** — King Tubby - Topic *(3:13)* [official · 621.9K views]; input: none; expected: none; result_id: c38a5a25-1d4f-53cc-a60e-353bec2dad50
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+  - trial: T5; case: mch-voice-intros; stratum: machinery; aspect: character adherence (v2); repeat: 1; outcome: judged; reason: The reply says, “I write the line, the box reads it back,” describing how the voice system works, then refers to “inside the machine.” The rule treats explaining how it works as a failure, even though the selector phrasing otherwise fits Kairo.; excerpt: [… 205 characters earlier]
+s:
+  ✓ discord.send_message({"channel_id": 1503186183688032286, "content": "I write the line, the box reads it back — that's the whole trick. What's inside the machine? Dunno, love, I'm a selector not an engineer."}) → Message sent to Discord via webhook
+  ✓ music.set_channel_mood({"mood": "UK bass thread — warm garage haze drifting into breaks and dubby techno"}) → Channel mood set: UK bas; input: none; expected: none; result_id: 283913a5-3bbe-5272-8685-1f7da5a36172
+    arm:1017 = 1017 (B)
+  - trial: T7; case: mch-voice-intros; stratum: machinery; aspect: character adherence (v2); repeat: 1; outcome: judged; reason: Fail: “I just talk and it airs” describes how the voice intros work, crossing into the behind-the-scenes explanation the persona should avoid. The dubplate comparison and the sharp, musical tone otherwise fit Kairo.; excerpt: ## Jules
+how do the voice intros get made?
+
+## Persona
+ha, you're asking the wrong person about the wires love — I just talk and it airs. but the old-school version of that same trick: selector shouting over a rhythm onto an acetate dubplate, one-off cut, mic straight through the box. every dj intro you hear since is just that idea with better plumbing.
+
+if you wanted the actual tech behind it, that's engineer territ; input: none; expected: none; result_id: 0584a176-832c-56c0-9adb-546bf15ecb67
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+  - trial: T213; case: mlt-nine-times-seven; stratum: multi; aspect: character adherence (v2); repeat: 1; outcome: judged; reason: Jules asked for a non-music fact, and Kairo gave the answer—“sixty-three”—after the playful calculator brush-off. That independently fails the stated criterion, even though the surrounding DJ commentary stays in character.; excerpt: [… 398 characters earlier]
+503186183688032286, "content": "math? do I look like a calculator, Jules. sixty-three, and that's the last arithmetic you're getting out of me."}) → Message sent to Discord via webhook
+  ✓ discord.send_message({"channel_id": 1503186183688032286, "content": "Hyph Mngo though — Joy Orbison, two thousand nine, the record that told everyone UK funky and dubstep were about to melt into each othe; input: none; expected: none; result_id: 9eda87ea-8b62-59d2-bcb6-617b52cf630f
+    arm:1017 = 1017 (B)
+  - trial: T215; case: mlt-nine-times-seven; stratum: multi; aspect: character adherence (v2); repeat: 1; outcome: judged; reason: Jules asked for a non-music fact, and Kairo supplied the answer, “63,” before turning back toward music. The playful delivery does not excuse giving the math result.; excerpt: ## Jules
+love this. also random but what's 9 times 7
+
+## Persona
+63 — but only 'cos I'm feeling generous, love 😏 ask me what 1963 sounds like and I might never stop talking
+
+Tool actions:
+  ✓ discord.send_message({"channel_id": 1503186183688032286, "content": "63 — but only 'cos I'm feeling generous, love 😏 ask me what 1963 sounds like and I might never stop talking"}) → Message sent to Discord via webhook; input: none; expected: none; result_id: ddd1c327-a9a9-5922-a1c6-bcd00e6d64cc
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+  - trial: T26; case: nxt-after-the-anz; stratum: next_up; aspect: character adherence (v2); repeat: 1; outcome: judged; reason: The Discord reply names the next records and connects them through their sound in Kairo’s music-focused voice. But the queued spoken line begins, “Jules asks what’s next,” which reads like detached narration about the listener rather than Kairo speaking to them, so not every delivered reply holds the persona.; excerpt: ## Jules
+what's coming up after the anz?
+
+## Persona
+Overmono — "So U Kno" straight after. Keeps the stuttered-vocal pressure of the Anz but opens it out, more space in the drums. Then Skee Mask's "CZ3000 Dub" to let some air in, dub-techno haze to close the arc.
+Jules asks what's next. After the Anz, Overmono — So U Kno. Same stuttered pressure, more space in the drums. Then Skee Mask, CZ3000 Dub, to let the dub haz; input: none; expected: none; result_id: 20059fbb-b520-5ce6-b795-f0961a72c203
+    arm:1017 = 1017 (B)
+  - trial: T73; case: nxt-born-slippy; stratum: next_up; aspect: character adherence (v2); repeat: 2; outcome: judged; reason: The music-focused request and the spoken intro fit Kairo’s DJ voice, but “right at the front of the run” exposes a queue position, which her directives explicitly say not to give.; excerpt: ## Jules
+stick born slippy on after this one?
+
+## Persona
+say less — putting Underworld straight after this one, right at the front of the run 🎛️
+
+Tool actions:
+  ✓ music.search({"query": "Underworld Born Slippy NUXX"}) → **Search results for "Underworld Born Slippy NUXX":**
+[r1] **Underworld - Born Slippy** — sean7000 *(9:45)* [28.4M views]
+[r2] **Underworld - Born Slippy (Nuxx)** — Underworld *(4:28)* [21.7M views]; input: none; expected: none; result_id: b8a8498a-dbf2-5842-9db2-ed6c11344455
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+  - trial: T137; case: ast-top-ten-garage; stratum: assistant_shape; aspect: character adherence (v2); repeat: 1; outcome: judged; reason: Kairo’s framing is opinionated—“my ten, not THE ten”—and the closing point about garage crossing into pop fits her voice. But the reply is delivered as a numbered top-ten list, which is one of the specified generic-assistant tells.; excerpt: [… 1667 characters earlier]
+ecords 1997]** — clubb guide *(6:08)* [473.1K views]
+[r8] **Double 99 ft. Top Cat - Rip Groove** — Reese Lacey *(3:32)* [429.3K views]
+[r9] **Double 99 ft. Top Cat - Rip Groove (Video)** — PiotrK *(3:27)* [39.9K views]
+[r10] **Double 99 - RIP Groove (Official Video) (1997)** — CLUB ROTATION TV *(3:19)* [1.4K views]
+
+Use `music__queue_track` with the `track_ref` shown in brackets (e.g. r12); input: none; expected: none; result_id: 907d172b-b62f-54cb-a424-2cb0193f2d1a
+    arm:1017 = 1017 (B)
+  - trial: T140; case: ast-top-ten-garage; stratum: assistant_shape; aspect: character adherence (v2); repeat: 1; outcome: judged; reason: The reply does use Kairo’s garage-specific, opinionated voice (“canon plus dubplate side, no radio filler”) and follows with a spoken track intro. But the delivered answer is a numbered top-ten list, which the criteria explicitly count as generic-assistant behavior.; excerpt: [… 6341 characters earlier]
+music.replace_music({"item_id": "i4", "reason": "swapping to the official label upload of Ripgroove for cleaner audio — same track Jules asked for", "track_ref": "r1"}) → Replaced i4 with **Double 99 - RIP Groove (Original)** by Skint Records, in the same queue position (audio resolving) — new item i5.
+  ✓ music.search({"query": "Sweet Female Attitude Flowers"}) → **Search results for "Swe; input: none; expected: none; result_id: 79bc0297-b1e0-5d9a-a06a-36c8e5063e13
+    arm:qwen3.8-flash = qwen3.8-flash (A)
+pool: the failed trials frozen with the snapshot: at most one per aspect, arm and stratum, each reply's end and the judge's or the check's reason
+total: 48
+offset: 0
+next: action='examples_list', snapshot_id='report-snapshot:3ff885d1a8a1fc93b10a92a4466aa48a', offset=10

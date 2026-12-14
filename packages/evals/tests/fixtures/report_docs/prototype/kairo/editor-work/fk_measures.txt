@@ -1,0 +1,13 @@
+## Figure keys: measures
+Paths of an arm's figures on a measure or judged dimension, its pass rate and scoreboard, and the judge:
+- `judged.<dimension>.<arm>`: an arm's mean on a judged dimension.
+- `judged.<dimension>.<field>`: a judged dimension's judge (<field>: label, model, tier, calibration, calibration_ratings, agreement).
+- `pass_rate.<arm>`: an arm's pass rate: trials passed over trials usable.
+- `measure.<measure>.<arm>.<statistic>`: an arm's figure on a measure (<statistic>: mean, ci, half_width, sem, n, n_cases, p50, p95, change).
+- `scoreboard.<arm>.<statistic>`: how an arm's trials came out (<statistic>: ran, usable, passed, cases, lost, failed, reply_cost_usd, test_cost_usd).
+- `reasoning_ratio.<arm>`: the share of an arm's output spent reasoning.
+- `judge.<field>`: the judge, where every judged dimension shares it (<field>: model, tier, calibration, calibration_ratings, agreement).
+- `aspects.<aspect>.measure.<measure>.<arm>.<statistic>`: an arm's figure on a measure on one aspect (<statistic>: mean, ci, half_width, sem, n, n_cases, p50, p95, change). `{aspects.speed.measure.latency_ms.fast.v2.mean}` reads "640 ms".
+- `judged.<dimension>.<arm>.<statistic>`: one statistic of an arm's figure on a judged dimension (<statistic>: mean, ci, half_width, sem, n, n_cases, p50, p95, change). `{judged.tone.kept.base.n}` reads "897".
+- `aspects.<aspect>.judged.<dimension>.<arm>.<statistic>`: an arm's figure on a judged dimension on one aspect (<statistic>: mean, ci, half_width, sem, n, n_cases, p50, p95, change). `{aspects.answers.judged.tone.kept.fast.v2.mean|pct}` reads "87.4%".
+- `aspects.<aspect>.scoreboard.<arm>.<statistic>`: how an arm's trials came out on one aspect (<statistic>: ran, usable, passed, cases, lost, failed, reply_cost_usd, test_cost_usd). `{aspects.speed.scoreboard.fast.v2.passed}` reads "262".

@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:1e64ebb01aea6321
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:1e64ebb01aea6321: An interval on each arm's guardrail rate (facts, speculation) against its floor. Go on with the workaround: Say each clearance is a point estimate with no interval in the snapshot; carry f64's clearance as an open caveat and f16's miss as thin in why_not. It touches c4, c5.

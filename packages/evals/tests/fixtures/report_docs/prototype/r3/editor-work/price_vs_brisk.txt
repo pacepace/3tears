@@ -1,0 +1,27 @@
+price tradeoff
+reads_as: code's arithmetic on the frozen input: each option's cost priced in its gain, and where the best option moves as the price of a point moves. It chooses nothing; where nothing declared an exchange rate, the band that holds is the decider's call
+notes: [one option is priced: there is no trade to price]
+gain_key: balanced_accuracy
+better: higher_is_better
+basis: each option's overall mean on balanced_accuracy, which carries no paired interval
+meta.volume_per_month = 30000000
+frontier (1):
+  - arm: arm:brisk-s.few
+    cost_per_1k.brisk-s.few = $0.0400
+    cost_per_month.brisk-s.few = $1,200.00
+    measure.balanced_accuracy.brisk-s.few.mean = 90.7%
+steps: []
+against_arm: arm:brisk-s.few
+against: []
+off_frontier (8):
+  - arm: arm:atlas-m.zero; reason: gated; by: []; says: [Overall accuracy 89.8% < 90%, p95 420 ms > 250 ms]; figures: []
+  - arm: arm:atlas-m.few; reason: gated; by: []; says: [p95 483 ms > 250 ms]; figures: []
+  - arm: arm:atlas-m.rubric; reason: gated; by: []; says: [p95 1302 ms > 250 ms]; figures: []
+  - arm: arm:brisk-s.zero; reason: gated; by: []; says: [Overall accuracy 86% < 90%, Cell floor 77.9% < 80% in Complex × News]; figures: []
+  - arm: arm:brisk-s.rubric; reason: gated; by: []; says: [p95 496 ms > 250 ms]; figures: []
+  - arm: arm:nano-xs.zero; reason: gated; by: []; says: [Overall accuracy 78.2% < 90%, Cell floor 77.8% < 80% in Medium × Science, Cell floor 73.5% < 80% in Medium × News, Cell floor 76.1% < 80% in Complex × Science, Cell floor 77.6% < 80% in Complex × Conversational, Cell floor 65.1% < 80% in Complex × News]; figures: []
+  - arm: arm:nano-xs.few; reason: gated; by: []; says: [Cell floor 76.7% < 80% in Complex × News]; figures: []
+  - arm: arm:nano-xs.rubric; reason: gated; by: []; says: [Overall accuracy 83.9% < 90%, Cell floor 79.5% < 80% in Medium × News, Cell floor 70.9% < 80% in Complex × News]; figures: []
+total: 9
+offset: 0
+hybrids: not priced: a modeled hybrid is an option nobody ran, and no key states its cost or gain; describe one from measure_breakdown and the strata keys, labelled modeled, not measured. A routed mix over routable tasks shows on block_render's gate_matrix, in its pick column

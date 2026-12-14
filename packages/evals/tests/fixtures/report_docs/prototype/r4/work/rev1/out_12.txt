@@ -1,0 +1,5 @@
+gap noted
+gap_id: gap:02a143a645935a99
+snapshot_id: report-snapshot:c78a35f7e57f5995f09fe15697b36304
+recorded_in: transcript
+text: Noted gap:02a143a645935a99: Per-band counts for the blind human ratings. Go on with the workaround: Claim calls the pattern a lead and says the per-band count is not stored; the block note carries the total. It touches c3.

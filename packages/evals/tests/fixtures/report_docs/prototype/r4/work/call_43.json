@@ -1,0 +1,1 @@
+{"action":"block_render","block_kind":"range_bars","query":{"source":"measures","measures":["latency_s"]},"snapshot_id":"report-snapshot:c78a35f7e57f5995f09fe15697b36304"}

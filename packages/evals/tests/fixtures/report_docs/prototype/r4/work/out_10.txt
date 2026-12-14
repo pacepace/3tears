@@ -1,0 +1,23 @@
+measure figures
+measure: facts
+by: arm
+slices: []
+rows (4):
+  - aspect: none; slice: none
+    arm:prod = Production (P)
+    figures (1):
+      judged.facts.prod.mean = 93%
+  - aspect: none; slice: none
+    arm:f64 = f64 (A)
+    figures (1):
+      judged.facts.f64.mean = 92.1%
+  - aspect: none; slice: none
+    arm:f16 = f16 (B)
+    figures (1):
+      judged.facts.f16.mean = 89.4%
+  - aspect: none; slice: none
+    arm:cor = cor (C)
+    figures (1):
+      judged.facts.cor.mean = 94%
+total: 4
+offset: 0

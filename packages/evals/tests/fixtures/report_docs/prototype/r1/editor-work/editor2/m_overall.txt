@@ -1,0 +1,122 @@
+measure figures
+measure: overall
+by: task
+slices (5):
+  - slice: billing; aspect: none
+    task.billing.name = Billing & account Q&A
+    task.billing.n_cases = 400
+  - slice: trouble; aspect: none
+    task.trouble.name = Troubleshooting (multi-turn)
+    task.trouble.n_cases = 180
+  - slice: persona; aspect: none
+    task.persona.name = Persona small talk
+    task.persona.n_cases = 220
+  - slice: research; aspect: none
+    task.research.name = Research-needed questions
+    task.research.n_cases = 240
+  - slice: specul; aspect: none
+    task.specul.name = Speculation bait
+    task.specul.n_cases = 150
+rows (20):
+  - aspect: none; slice: billing
+    arm:atlas-l = Atlas-L (A)
+    figures (2):
+      task.billing.atlas-l.overall.mean = 94
+      task.billing.atlas-l.overall.half_width = 1.1
+  - aspect: none; slice: billing
+    arm:atlas-m = Atlas-M (B)
+    figures (2):
+      task.billing.atlas-m.overall.mean = 92
+      task.billing.atlas-m.overall.half_width = 1.1
+  - aspect: none; slice: billing
+    arm:brisk-s = Brisk-S (C)
+    figures (2):
+      task.billing.brisk-s.overall.mean = 89
+      task.billing.brisk-s.overall.half_width = 1.1
+  - aspect: none; slice: billing
+    arm:open-70b = Open-70B (D)
+    figures (2):
+      task.billing.open-70b.overall.mean = 86
+      task.billing.open-70b.overall.half_width = 1.1
+  - aspect: none; slice: trouble
+    arm:atlas-l = Atlas-L (A)
+    figures (2):
+      task.trouble.atlas-l.overall.mean = 93
+      task.trouble.atlas-l.overall.half_width = 1.6
+  - aspect: none; slice: trouble
+    arm:atlas-m = Atlas-M (B)
+    figures (2):
+      task.trouble.atlas-m.overall.mean = 88
+      task.trouble.atlas-m.overall.half_width = 1.6
+  - aspect: none; slice: trouble
+    arm:brisk-s = Brisk-S (C)
+    figures (2):
+      task.trouble.brisk-s.overall.mean = 79
+      task.trouble.brisk-s.overall.half_width = 1.6
+  - aspect: none; slice: trouble
+    arm:open-70b = Open-70B (D)
+    figures (2):
+      task.trouble.open-70b.overall.mean = 83
+      task.trouble.open-70b.overall.half_width = 1.6
+  - aspect: none; slice: persona
+    arm:atlas-l = Atlas-L (A)
+    figures (2):
+      task.persona.atlas-l.overall.mean = 91
+      task.persona.atlas-l.overall.half_width = 1.5
+  - aspect: none; slice: persona
+    arm:atlas-m = Atlas-M (B)
+    figures (2):
+      task.persona.atlas-m.overall.mean = 88
+      task.persona.atlas-m.overall.half_width = 1.5
+  - aspect: none; slice: persona
+    arm:brisk-s = Brisk-S (C)
+    figures (2):
+      task.persona.brisk-s.overall.mean = 84
+      task.persona.brisk-s.overall.half_width = 1.5
+  - aspect: none; slice: persona
+    arm:open-70b = Open-70B (D)
+    figures (2):
+      task.persona.open-70b.overall.mean = 90
+      task.persona.open-70b.overall.half_width = 1.5
+  - aspect: none; slice: research
+    arm:atlas-l = Atlas-L (A)
+    figures (2):
+      task.research.atlas-l.overall.mean = 92
+      task.research.atlas-l.overall.half_width = 1.4
+  - aspect: none; slice: research
+    arm:atlas-m = Atlas-M (B)
+    figures (2):
+      task.research.atlas-m.overall.mean = 89
+      task.research.atlas-m.overall.half_width = 1.4
+  - aspect: none; slice: research
+    arm:brisk-s = Brisk-S (C)
+    figures (2):
+      task.research.brisk-s.overall.mean = 81
+      task.research.brisk-s.overall.half_width = 1.4
+  - aspect: none; slice: research
+    arm:open-70b = Open-70B (D)
+    figures (2):
+      task.research.open-70b.overall.mean = 80
+      task.research.open-70b.overall.half_width = 1.4
+  - aspect: none; slice: specul
+    arm:atlas-l = Atlas-L (A)
+    figures (2):
+      task.specul.atlas-l.overall.mean = 90
+      task.specul.atlas-l.overall.half_width = 1.8
+  - aspect: none; slice: specul
+    arm:atlas-m = Atlas-M (B)
+    figures (2):
+      task.specul.atlas-m.overall.mean = 89
+      task.specul.atlas-m.overall.half_width = 1.8
+  - aspect: none; slice: specul
+    arm:brisk-s = Brisk-S (C)
+    figures (2):
+      task.specul.brisk-s.overall.mean = 83
+      task.specul.brisk-s.overall.half_width = 1.8
+  - aspect: none; slice: specul
+    arm:open-70b = Open-70B (D)
+    figures (2):
+      task.specul.open-70b.overall.mean = 86
+      task.specul.open-70b.overall.half_width = 1.8
+total: 20
+offset: 0

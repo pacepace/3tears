@@ -1,0 +1,15 @@
+measure figures
+measure: latency_s
+by: arm
+slices: []
+rows (4):
+  - aspect: none; slice: none; figures: []
+    arm:prod = Production (P)
+  - aspect: none; slice: none; figures: []
+    arm:f64 = f64 (A)
+  - aspect: none; slice: none; figures: []
+    arm:f16 = f16 (B)
+  - aspect: none; slice: none; figures: []
+    arm:cor = cor (C)
+total: 4
+offset: 0
