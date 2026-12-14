@@ -2464,6 +2464,7 @@ class VolumeFulls:
         part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[Any]] | None = None,
         segment_rows: int = 0,
         on_loaded: Callable[[str, Any], None] | None = None,
+        by_prefix: bool = False,
     ) -> StagedFull | FullAbsent:
         """stage each table's parts of the current full beside the copy, a part at a time; :class:`FullAbsent` when no
         full is published, or the current one does not hold every table.
@@ -2519,6 +2520,12 @@ class VolumeFulls:
             its older runs left to load (:data:`START_PLAN_SCHEMA`, newest first; None for a table loaded whole): what
             the caller keeps across looks (``loaded``) and back fills
         :ptype on_loaded: Callable[[str, pyarrow.Table | None], None] | None
+        :param by_prefix: staged by state, a table whose key leads with its state column has the copy's rows of the
+            states leave by that leading column (the keys stage holds each state's value alone, the change keyed by
+            it), none of the copy's keys read. Why (a reload landed state by state, ``CopyFollower._stage_by_state``):
+            one read of the copy's keys a state was a query worker's round trip a state, which put a 50-state reload
+            past its budget; the delete by the state removes every row of it the copy holds, as the keys did
+        :ptype by_prefix: bool
         :return: what was staged, or why nothing was
         :rtype: StagedFull | FullAbsent
         :raises FileNotFoundError: when a part the manifest names is not on the volume
@@ -2553,7 +2560,9 @@ class VolumeFulls:
         if states is not None:
             if reads is None:
                 raise ValueError("a full staged by state reads the copy's keys of each state: give the copy's reads")
-            return await self._stage_states(backend, reads, manifest, stage_name, frozenset(states))
+            return await self._stage_states(
+                backend, reads, manifest, stage_name, frozenset(states), by_prefix=by_prefix
+            )
         versions: dict[str, dict[str | None, str]] = {}
         marks: dict[str, str] = {}
         entries: dict[str, FullTable] = {}
@@ -2875,9 +2884,12 @@ class VolumeFulls:
         manifest: FullManifest,
         stage_name: Callable[[str], str] | None,
         states: frozenset[str],
+        *,
+        by_prefix: bool = False,
     ) -> StagedFull:
         """:meth:`stage` of only some states: each table's change is not whole; the keys the copy holds of the states
-        leave and their parts' rows go in, so a row the copy holds that the full no longer does goes too.
+        leave and their parts' rows go in, so a row the copy holds that the full no longer does goes too. ``by_prefix``
+        (:meth:`stage`'s): a table whose key leads with its state column has them leave by that column instead.
 
         :raises StatesNotSplitError: when a table's rows are not split by state
         :raises ValueError: when a state is not one of a table's scopes
@@ -2908,21 +2920,29 @@ class VolumeFulls:
             stage = f"{STAGE_PREFIX}{name}__rows" if stage_name is None else stage_name(name)
             # named through stage_name too, so a reload's keys stage is a reload's (is_reload_stage) and no pass sweeps it
             keys_stage = f"{STAGE_PREFIX}{name}__keys" if stage_name is None else stage_name(f"{name}__keys")
+            # the columns the copy's rows leave by: the key's leading state column alone (by_prefix), or the key
+            column = table.scope[0]
+            leaving = (column,) if by_prefix and tuple(table.key[:1]) == (column,) else tuple(table.key)
             await asyncio.to_thread(backend.drop_stage, stage, keys_stage)
             try:
                 await asyncio.to_thread(backend.stage_rows, stage, name, pa.table({}), table.key)
-                await asyncio.to_thread(backend.stage_keys, keys_stage, name, table.key, pa.table({}))
+                await asyncio.to_thread(backend.stage_keys, keys_stage, name, leaving, pa.table({}))
                 for state in sorted(states):
-                    # the copy's keys of the state, an Arrow table straight into the keys stage, never rows in Python
-                    held_keys = await reads.run_job(state_rows, (table, state[len(table.scope[1]) :], tuple(table.key)))
-                    await asyncio.to_thread(backend.stage_keys, keys_stage, name, table.key, held_keys)
+                    value = state[len(table.scope[1]) :]
+                    if len(leaving) == 1:
+                        # the state's value alone: every row of it the copy holds leaves, none of them read
+                        held_keys = pa.table({column: pa.array([value], pa.string())})
+                    else:
+                        # the copy's keys of the state, an Arrow table straight into the keys stage, never rows in Python
+                        held_keys = await reads.run_job(state_rows, (table, value, tuple(table.key)))
+                    await asyncio.to_thread(backend.stage_keys, keys_stage, name, leaving, held_keys)
                 for part in parts:
                     rows += await asyncio.to_thread(self._stage_part, backend, stage, table, part)
             except BaseException:
                 staged = [stage_ for change in changes for stage_ in (change.keys, change.rows) if stage_]
                 await asyncio.to_thread(backend.drop_stage, *staged, stage, keys_stage)
                 raise
-            changes.append(StagedChange(table=name, key=table.key, keys=keys_stage, rows=stage))
+            changes.append(StagedChange(table=name, key=leaving, keys=keys_stage, rows=stage))
         log.info(
             "states staged from the volume's full",
             extra={

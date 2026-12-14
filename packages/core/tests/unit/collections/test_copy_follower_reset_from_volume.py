@@ -1934,9 +1934,10 @@ async def test_a_backend_that_prepares_a_reload_does_it_outside_the_pass_lock_on
                 break
             await asyncio.sleep(0.01)
         assert entered.is_set(), "the backend was never asked to prepare the reload"
-        assert len(prepared) == 1 and len(prepared[0]) == 1, "one reload, one stage"
-        (stage,) = prepared[0]
-        assert stage is not None and is_reload_stage(stage) and _RESET in stage
+        # one reload, its every stage its own (a stage a state: it lands state by state, the owner's ruling of
+        # 2026-12-14)
+        assert len(prepared) == 1 and prepared[0], "one reload, staged"
+        assert all(stage is not None and is_reload_stage(stage) and _RESET in stage for stage in prepared[0])
         # TX: a state the reset table held no row of, so not held for its reload (the owner's ruling of 2026-12-14)
         world.write(_OTHER, [("TX", 3, 3131)])
         assert await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
@@ -2665,19 +2666,24 @@ async def test_a_reload_from_the_volume_is_reached_only_while_a_table_waits_for_
 ) -> None:
     """the reload from the volume (CopyFollower._reload_when_published's looked, calling ``_reload_from_volume``: a
     reset, a schema change, or a recovery from a lost epoch log or delta file) is reached only while a table waits for
-    the writer's full, never on a normal pass, however many changes apply from their files; and its whole apply
-    (DuckDBBackend.apply_staged, emptying the copy's table under kind recovery) is the reload's alone. Flips if a pass
-    reloads a table that waits for nothing, a wait is not answered by a reload, or a whole change of kind recovery is
-    applied by anything but the reload."""
+    the writer's full, never on a normal pass, however many changes apply from their files; and its changes (each
+    state's, staged under the reload's own stages, is_reload_stage) are applied only once it staged, by the pass that
+    lands them (the owner's ruling of 2026-12-14: a reload lands state by state, in a pass's version; before it, one
+    whole apply of kind recovery swapped it in alone), and nothing is applied whole. Flips if a pass reloads a table
+    that waits for nothing, a wait is not answered by a reload, or anything is applied whole."""
     world = _World(_volume)
     await world.started()
-    # each whole change the copy's apply_staged is handed from here on, as its table and kind: a reload's whole apply
-    # is the one of kind recovery, the front door the reload ends at
-    applied: list[tuple[str, str | None]] = []
+    # each change the copy's apply_staged is handed from here on that is whole or a reload's, as its table and
+    # whether it is whole: the reload's states are applied by the pass that lands them, never whole
+    applied: list[tuple[str, bool]] = []
     real_apply = world.backend.apply_staged
 
     def apply_staged(changes: Sequence[StagedChange], *, mark: int | None = None) -> Any:
-        applied.extend((change.table, change.whole_kind) for change in changes if change.whole)
+        applied.extend(
+            (change.table, change.whole)
+            for change in changes
+            if change.whole or (change.rows is not None and is_reload_stage(change.rows))
+        )
         return real_apply(changes, mark=mark)
 
     monkeypatch.setattr(world.backend, "apply_staged", apply_staged)
@@ -2701,7 +2707,10 @@ async def test_a_reload_from_the_volume_is_reached_only_while_a_table_waits_for_
         },
     )
     await world.reloaded(_RESET)
-    assert applied == [(_RESET, "recovery")], applied  # the reload's whole apply, and nothing else whole
+    assert await world.follower.catch_up()
+    # the reload's states (VA and TX of the full, IL the copy held), each its own change, and nothing whole
+    assert applied == [(_RESET, False)] * 3, applied
+    assert world.same()
     world.follower.stop()
 
 
@@ -2731,6 +2740,8 @@ async def test_a_reload_from_the_volume_keeps_its_budget(_volume: Path) -> None:
         began = time.perf_counter()
         publish_full_manifest(_volume, term=term, tables=tables)
         await world.reloaded(_RESET)
+        # the reload is shown by the pass that lands it (the owner's ruling of 2026-12-14): its time is the reload's
+        assert await world.follower.catch_up()
         return time.perf_counter() - began
 
     async def bare() -> float:
@@ -3004,6 +3015,263 @@ async def test_a_reset_tables_states_keep_their_label_from_before_the_reset_unti
     assert not isinstance(stamp, PartialStamp) or not stamp.held, f"still held after the reload: {stamp!r}"
     assert world.same()
     assert world.l3.statements[_RESET] == 0
+
+
+def _judging(world: _World, before: dict[str, list[tuple[Any, ...]]]) -> tuple[list[Any], list[str]]:
+    """every copy version published from here, with the copy's rows of each table as it was published, and each
+    version judged against the label it carries (:func:`_untrue_under_the_label`)."""
+    published: list[Any] = []
+    wrong: list[str] = []
+
+    def judged(stamp: Any) -> None:
+        published.append((stamp, {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}))
+        wrong.extend(_untrue_under_the_label(world, before, stamp))
+
+    world.follower.on_change(judged)
+    return published, wrong
+
+
+def _moves_between_reads(world: _World, state: str) -> None:
+    """``state`` commits between the next pass's two reads of the stamp: it is mid-change in that pass."""
+    world.lock.on_read = (world.lock.reads + 2, lambda: world.lock.commit(f"state:{state}"))
+
+
+@pytest.mark.parametrize("shared", [False], ids=["duckdb"])
+async def test_a_staged_full_is_shown_only_in_the_version_that_lands_it_with_its_later_changes_and_every_tables_keys(
+    _volume: Path, shared: bool
+) -> None:
+    """Flips if a reset table's full is shown before the version that lands it, or lands without the changes its
+    table heard after the full, or without the other tables' keys of its states held while it waited, or under a label
+    that keeps those states back (the owner's rulings of 2026-12-14: a staged reload is not shown alone; it lands in
+    one version with its kept changes folded on, every other table's held keys of the state and the state's label
+    moved). Every version published is judged against the label it carries."""
+    world = _World(_volume, shared=shared)
+    await world.started()
+    before = {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}
+    published, wrong = _judging(world, before)
+    await _waiting_for_full(world)
+    world.write(_OTHER, [("VA", 1, 111), ("IL", 2, 212)])
+    world.write(_PLAIN, [("VA", 1, 112), ("IL", 2, 213)])
+    await world.follower.catch_up()
+    assert [row for row in world.copy(_OTHER) if row[0] == "VA"] == [row for row in before[_OTHER] if row[0] == "VA"]
+    _publish_reset_full(world, term=2)
+    # after the full: kept, folded onto it before it is shown
+    world.write(_RESET, [("VA", 2, 902), ("VA", 7, 907)])
+    await world.reloaded(_RESET)
+    shown = len(published)
+    assert world.copy(_RESET) == before[_RESET], "the staged full was readable before its landing"
+    assert await world.follower.catch_up()
+    landed = [copies for _, copies in published[shown:] if copies[_RESET] != before[_RESET]]
+    assert landed, "no version landed the full"
+    first = landed[0]
+    assert first[_RESET] == world.l3.held(_RESET), "the full landed without its later changes folded on"
+    assert ("VA", 7, 907) in first[_RESET] and ("TX", 1, 500) in first[_RESET]
+    assert first[_OTHER] == world.l3.held(_OTHER) and first[_PLAIN] == world.l3.held(_PLAIN), (
+        "another table's keys held for the reload's states did not land with it"
+    )
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, stamp
+    assert not wrong, "a published version misstated its rows:\n" + "\n".join(wrong)
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+@pytest.mark.parametrize("shared", [False], ids=["duckdb"])
+async def test_a_state_mid_change_stays_staged_under_its_old_label_while_quiet_states_land_then_lands_next_pass(
+    _volume: Path, shared: bool
+) -> None:
+    """Flips if a state that moves in the pass that lands a reload (between the pass's two stamp reads) lands in it,
+    or holds back the reload's quiet states, or if any version published meanwhile labels a state over rows of two
+    moments (the owner's ruling of 2026-12-14, (b) state by state): VA and TX land; IL, mid-change, keeps the copy's
+    rows from before the full in every table under its old label, and lands on the next pass."""
+    world = _World(_volume, shared=shared)
+    await world.started()
+    before = {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}
+    published, wrong = _judging(world, before)
+    await _waiting_for_full(world)
+    world.write(_OTHER, [("VA", 1, 711), ("IL", 1, 811)])
+    await world.follower.catch_up()
+    _publish_reset_full(world, term=2)
+    await world.reloaded(_RESET)
+    _moves_between_reads(world, "IL")
+    assert await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and "state:IL" in stamp.held, stamp
+    assert not {"state:VA", "state:TX"} & stamp.held, f"a quiet state was held back by a busy one: {stamp!r}"
+    for name in (_RESET, _OTHER):
+        copy, now = world.copy(name), world.l3.held(name)
+        assert _of_state(copy, "IL") == _of_state(before[name], "IL"), f"{name}'s IL moved under its held label"
+        assert _of_state(copy, "VA") == _of_state(now, "VA") and _of_state(copy, "TX") == _of_state(now, "TX")
+    assert await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, stamp
+    assert world.same()
+    assert len(published) >= 2
+    assert not wrong, "a published version misstated its rows:\n" + "\n".join(wrong)
+    world.follower.stop()
+
+
+@pytest.mark.parametrize("shared", [False], ids=["duckdb"])
+async def test_a_table_changing_every_pass_lands_each_state_at_its_first_quiet_pass(
+    _volume: Path, shared: bool
+) -> None:
+    """Flips if a reload whose table keeps changing never lands, or waits for the whole table to be quiet: one busy
+    state (VA, written in every table and moving under every pass's stamp for three passes) never holds back the
+    others, which land at the first pass, and VA lands at the first pass it is quiet, with every change heard folded
+    on. At every version published no label covers rows of two moments (no timer, no wait for the table)."""
+    world = _World(_volume, shared=shared)
+    await world.started()
+    before = {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}
+    published, wrong = _judging(world, before)
+    await _waiting_for_full(world)
+    _publish_reset_full(world, term=2)
+    await world.reloaded(_RESET)
+    for round_ in range(3):
+        world.write(_RESET, [("VA", 10 + round_, 1000 + round_)])
+        world.write(_OTHER, [("VA", 10 + round_, 2000 + round_), ("IL", 10 + round_, 3000 + round_)])
+        _moves_between_reads(world, "VA")
+        await world.follower.catch_up()
+        stamp = world.follower.status().stamp
+        assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held, stamp
+        assert not {"state:IL", "state:TX"} & stamp.held, f"pass {round_}: a busy state held back the others"
+    world.write(_RESET, [("VA", 20, 1020)])
+    # the first pass VA is quiet in lands it
+    assert await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, stamp
+    assert world.same()
+    assert not wrong, "a published version misstated its rows:\n" + "\n".join(wrong)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+#: the rows of the reloaded table's biggest state in its full: the table's bulk at night size, which another state's
+#: landing never reads (a reports pod's lsf_projections, about 9.5M rows over 50 states, its biggest states about 1M)
+_BIG_STATE_ROWS = 1_000_000
+
+
+def _big_part(volume: Path, version: str) -> FullPart:
+    """the writer's part of CA in the reset table's full (:data:`_BIG_STATE_ROWS` rows), written off the loop."""
+    with duckdb.connect(":memory:") as db:
+        rows = db.execute(
+            f"SELECT 'CA' AS state, geo AS geo_id, geo % 1000 AS votes FROM range({_BIG_STATE_ROWS}) AS r(geo)"  # noqa: S608
+        ).fetch_arrow_table()
+    return write_full_part(volume, _RESET, "state:CA", rows.cast(_part_rows([]).schema), version)
+
+
+def _count(world: _World, table: str) -> int:
+    """the copy's rows of ``table``, counted where they are (never fetched)."""
+    with world.backend.read_snapshot() as cursor:
+        return int(cursor.execute(f"SELECT count(*) FROM {table}").fetchone()[0])  # noqa: S608
+
+
+async def test_the_landing_of_one_state_costs_its_own_part_and_keys_never_another_state_or_the_table(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the landing of one state of a reload does work sized to another state or to the table: with
+    1,000,000 rows of CA in the reset table's full (mid-change in the landing pass, so it stays staged), the pass that
+    lands VA, TX and IL reads no part, writes their parts' rows, VA's five kept keys folded on and the other tables'
+    ten held keys of VA, and reads the staged full by key for VA's kept keys alone (never CA's stage, never the
+    table); CA then lands on the next pass at the cost of its own part once. Counted at the copy's front doors: the
+    pass's own line (``rows``), the staged full's keyed read, the copy's keyed read, and each part read off the
+    volume."""
+    world = _World(_volume)
+    await world.started()
+    await _waiting_for_full(world)
+    # the reset's load put CA's rows in L3 too (no record of its own: part of the reset); on a thread, as the
+    # writer's own work, never the copy's
+    await asyncio.to_thread(
+        world.l3.db.execute,
+        f"INSERT INTO {_RESET} SELECT 'CA', geo, geo % 1000 FROM range({_BIG_STATE_ROWS}) AS r(geo)",  # noqa: S608
+    )
+    for name in (_OTHER, _PLAIN):
+        world.write(name, [("VA", geo, 300 + geo) for geo in range(5)] + [("CA", geo, 400 + geo) for geo in range(5)])
+    await world.follower.catch_up()
+    small = _AFTER_RESET
+    reset_at = f"inc:{world.log.count[_RESET]}"
+    parts = (
+        *_entry(_volume, _RESET, small, reset_at).parts,
+        await asyncio.to_thread(_big_part, _volume, reset_at),
+    )
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: FullTable(version=reset_at, parts=parts),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    read = _parts_read(monkeypatch, world)
+    # after the full: kept, folded onto it as each state lands
+    world.write(_RESET, [("VA", geo, 900 + geo) for geo in range(5)] + [("CA", 7, 907)])
+    await world.reloaded(_RESET)
+    assert sorted(str(scope) for scope in read) == ["state:CA", "state:TX", "state:VA"], (
+        f"each part read once at the stage: {read}"
+    )
+    read.clear()
+
+    staged_reads: list[Any] = []
+    staged_asked: list[int] = []
+    stage_rows_of_keys = world.published.stage_rows_of_keys
+
+    def reading_stage(stage: str, table: str, columns: Any, keys: Any, out: Any) -> Any:
+        rows = stage_rows_of_keys(stage, table, columns, keys, out)
+        staged_asked.append(keys.num_rows)
+        staged_reads.append(rows)
+        return rows
+
+    monkeypatch.setattr(world.published, "stage_rows_of_keys", reading_stage)
+    copy_reads_asked: list[int] = []
+    rows_of_keys = copy_reads.QueriedReads.rows_of_keys
+
+    async def reading_copy(self: Any, table: Any, columns: Any, keys: Any, out: Any) -> Any:
+        if table.name == _RESET:
+            copy_reads_asked.append(keys.num_rows)
+        return await rows_of_keys(self, table, columns, keys, out)
+
+    monkeypatch.setattr(copy_reads.QueriedReads, "rows_of_keys", reading_copy)
+
+    def applied_rows() -> list[int]:
+        return [
+            record.extra_data["rows"]  # type: ignore[attr-defined]
+            for record in caplog.records
+            if record.getMessage() == "copy follower pass applied"
+        ]
+
+    _moves_between_reads(world, "CA")
+    caplog.clear()
+    with caplog.at_level("INFO", logger=copy_follower.__name__):
+        assert await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and "state:CA" in stamp.held and "state:VA" not in stamp.held, stamp
+    # VA's part (3 rows) and TX's (1), VA's 5 kept keys folded on, and 5 held keys of VA in each other table
+    assert applied_rows() == [3 + 1 + 5 + 5 + 5], f"the landing of VA, TX and IL wrote {applied_rows()} rows"
+    assert not read, f"the landing read parts off the volume again: {read}"
+    # the staged full read by key for the kept keys alone: VA's five, and CA's one (staged, then left out with CA)
+    assert sum(staged_asked) == 6, f"the staged full was read past its kept keys: {staged_asked}"
+    answered = pa.concat_tables(staged_reads)
+    assert answered.num_rows <= 6 and set(answered.column("state").to_pylist()) <= {"CA", "VA"}, answered
+    assert sum(copy_reads_asked) <= 5, f"the landing read the copy's rows of the table: {copy_reads_asked}"
+    # VA (geos 0-4: the part's three under the five kept) and TX's one; CA not landed, IL gone
+    assert _count(world, _RESET) == 6
+
+    staged_reads.clear()
+    caplog.clear()
+    with caplog.at_level("INFO", logger=copy_follower.__name__):
+        assert await world.follower.catch_up()
+    # CA's part once, with at most its kept key and the other tables' 5 held keys of CA each (a stage kept whole
+    # from the pass that left CA out is applied as it was staged)
+    (rows,) = applied_rows()
+    assert _BIG_STATE_ROWS <= rows <= _BIG_STATE_ROWS + 1 + 5 + 5, rows
+    assert not read, f"CA's landing read its part off the volume again: {read}"
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, stamp
+    held_count = world.l3.db.execute(f"SELECT count(*) FROM {_RESET}").fetchone()  # noqa: S608
+    assert held_count is not None and _count(world, _RESET) == int(held_count[0])
+    assert world.same(_OTHER, _PLAIN)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
 
 
 #: the keys of the held state written while a table waits: a night's backlog behind one wait, the change-cost bar's
