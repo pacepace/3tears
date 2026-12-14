@@ -3598,6 +3598,9 @@ class _Landing:
         standing, narrowed to the states left (None once none is left): while the table waits for it, the landing is
         this wait's own and stands; a table that waits for any other full lets the landing go
         (:meth:`CopyFollower._let_landings_go`)
+    :ivar recovered: for a lost log's recovered full of which only the parts it moved were staged (decision 28,
+        :meth:`CopyFollower._recovered_parts_moved`), those states: once the last lands, every other state is at the
+        full's version as the copy holds it, and the table's mark is the full's. None otherwise
     """
 
     after: FullWait
@@ -3608,6 +3611,7 @@ class _Landing:
     versions: Mapping[str | None, str]
     of_states: bool = False
     standing: FullWait | None = None
+    recovered: frozenset[str] | None = None
 
 
 def _widened_wait(waiting: FullWait | None, landing: _Landing) -> FullWait:
@@ -6084,6 +6088,13 @@ class CopyFollower:
         if entry is None and states is not None and self._lands_states_by_pass(table):
             # some states' parts: staged a group at a time, each state landed by the passes (_stand_states)
             return await self._reload_states_to_land(table, one, manifest, after, groups)
+        if entry is not None and states is None and self._lands_by_pass():
+            # a lost log's recovered full, every part moved: landed as a whole table's full, its mark the full's
+            return await self._reload_to_land(table, one, manifest, after, recovered=entry)
+        if entry is not None and states is not None and self._lands_states_by_pass(table):
+            # a lost log's recovered full, the parts it moved alone: each state landed by the passes, the table's mark
+            # and every state's version the full's once the last lands (_stand_landing's recovered)
+            return await self._reload_states_to_land(table, one, manifest, after, (states,), recovered=entry)
         for states in groups:
             # outside the lock: the parts read off the volume and staged, and the backend's heavy work done
             try:
@@ -6355,9 +6366,12 @@ class CopyFollower:
         manifest: FullManifest | None,
         after: FullWait,
         groups: Sequence[frozenset[str] | None],
+        *,
+        recovered: FullTable | None = None,
     ) -> bool:
         """stage ``table``'s parts of some states a group at a time outside the pass lock (:meth:`_stage_states`, a
-        stage a state), and take each group as a landing under it (:meth:`_stand_states`): nothing is applied here.
+        stage a state), and take each group as a landing under it (:meth:`_stand_states`; a lost log's recovered full,
+        :meth:`_stand_some`): nothing is applied here.
         Between groups the wait stands narrowed to the states left, so a group that fails leaves it so and the next look
         stages only the states left; the next group goes on only under the wait the last stand put. A full not split by
         state sends the table waiting for its whole full, which lands as a whole table's does (:meth:`_reload_to_land`).
@@ -6372,13 +6386,18 @@ class CopyFollower:
         :ptype after: FullWait
         :param groups: the states, a group each (:func:`state_groups`)
         :ptype groups: Sequence[frozenset[str] | None]
+        :param recovered: a lost log's recovered full's entry of the table, whose moved parts these are (one group);
+            None for a reload of some states
+        :ptype recovered: FullTable | None
         :return: whether the table no longer waits for a full (False: look again)
         :rtype: bool
         """
         backend = self._backend
         if _reads_staged_parts(backend) and _prepares_landing(backend):
             every = frozenset(chain.from_iterable(group for group in groups if group is not None))
-            return await self._reload_states_to_land_in_worker(table, one, manifest, after, backend, every)
+            return await self._reload_states_to_land_in_worker(
+                table, one, manifest, after, backend, every, recovered=recovered
+            )
         done = False
         for states in groups:
             assert states is not None  # noqa: S101 -- a reload of some states names them (_reload_from_volume)
@@ -6398,7 +6417,7 @@ class CopyFollower:
                         return waiting is None
                     after = replace(after, scopes=None)
                     self._set_full_after(table, after)
-                return await self._reload_to_land(table, one, manifest, after)
+                return await self._reload_to_land(table, one, manifest, after, recovered=recovered)
             except FileNotFoundError as exc:
                 # NOSILENT: a newer full swept a part this one names; said in the status, looked for again
                 async with self._lock:
@@ -6416,7 +6435,7 @@ class CopyFollower:
                 if isinstance(self._backend, PreparesStaged):
                     await self._backend.prepare_staged(found.changes)
                 async with self._lock:
-                    swapped, done, put = await self._stand_states(table, found, after, states, staged)
+                    swapped, done, put = await self._stand_some(table, found, after, states, staged, recovered)
                     # the next group goes on only under the wait this stand put (a message its drain took may have
                     # replaced it): that wait is left for the next look to judge with its own full
                     standing = put if self._states[table].full_after is put else None
@@ -6440,6 +6459,8 @@ class CopyFollower:
         after: FullWait,
         backend: _PreparesLanding,
         states: frozenset[str],
+        *,
+        recovered: FullTable | None = None,
     ) -> bool:
         """:meth:`_reload_states_to_land` on the copy's worker backend: the full's parts of ``states`` alone staged
         (each read once, by file), and given to the reload worker held, cut a part a state
@@ -6465,6 +6486,9 @@ class CopyFollower:
         :ptype backend: _PreparesLanding
         :param states: the states
         :ptype states: frozenset[str]
+        :param recovered: a lost log's recovered full's entry of the table, whose moved parts these are; None for a
+            reload of some states
+        :ptype recovered: FullTable | None
         :return: whether the table no longer waits for a full (False: look again)
         :rtype: bool
         """
@@ -6496,7 +6520,7 @@ class CopyFollower:
                     return waiting is None
                 after = replace(after, scopes=None)
                 self._set_full_after(table, after)
-            return await self._reload_to_land(table, one, manifest, after)
+            return await self._reload_to_land(table, one, manifest, after, recovered=recovered)
         except FileNotFoundError as exc:
             # NOSILENT: a newer full swept a part this one names; said in the status, looked for again
             async with self._lock:
@@ -6529,7 +6553,7 @@ class CopyFollower:
                 (scope, StagedChange(table=table, key=followed.key, rows=stage)) for stage, scope in names.items()
             )
             async with self._lock:
-                swapped, done, _ = await self._stand_states(table, found, after, states, groups)
+                swapped, done, _ = await self._stand_some(table, found, after, states, groups, recovered)
         finally:
             if not swapped:
                 # a stale full, or a failed prepare or stand: its stages are never applied
@@ -6540,7 +6564,13 @@ class CopyFollower:
         return done
 
     async def _reload_to_land(
-        self, table: str, one: VolumeFulls, manifest: FullManifest | None, after: FullWait
+        self,
+        table: str,
+        one: VolumeFulls,
+        manifest: FullManifest | None,
+        after: FullWait,
+        *,
+        recovered: FullTable | None = None,
     ) -> bool:
         """stage ``table``'s full outside the pass lock, then take it as a landing under it (:meth:`_stand_landing`):
         nothing is applied here. A table whose key names its state and whose copy knows its states
@@ -6556,6 +6586,9 @@ class CopyFollower:
         :ptype manifest: FullManifest | None
         :param after: the wait the full is judged against
         :ptype after: FullWait
+        :param recovered: a lost log's recovered full's entry of the table, every part moved: counted as its reload
+            once taken (:meth:`_count_recovered`); None for a reset's full
+        :ptype recovered: FullTable | None
         :return: whether the table no longer waits for a full (False: look again)
         :rtype: bool
         """
@@ -6582,7 +6615,9 @@ class CopyFollower:
                 states = sorted(
                     {part.scope for part in entry.parts if part.scope is not None} | {s for s in held if s is not None}
                 )
-            return await self._reload_to_land_in_worker(table, one, manifest, after, backend, states)
+            return await self._reload_to_land_in_worker(
+                table, one, manifest, after, backend, states, recovered=recovered
+            )
         try:
             if by_state:
                 assert manifest is not None and entry is not None and held is not None  # noqa: S101 -- by_state's
@@ -6619,6 +6654,8 @@ class CopyFollower:
                 )
         if swapped:
             self._reloaded_let_go(table, None)
+            if recovered is not None:
+                self._count_recovered(table, recovered, None, after)
         self._poked.set()
         return done
 
@@ -6630,6 +6667,8 @@ class CopyFollower:
         after: FullWait,
         backend: _PreparesLanding,
         states: Sequence[str] | None,
+        *,
+        recovered: FullTable | None = None,
     ) -> bool:
         """:meth:`_reload_to_land` on the copy's worker backend: the full staged whole (each part read once, by file)
         and given to the reload worker held, cut a part a state (:meth:`_PreparesLanding.prepare_landing`); each state
@@ -6651,6 +6690,8 @@ class CopyFollower:
         :param states: the states the reload lands one at a time (the full's parts' and those the copy holds rows
             of); None for the table whole
         :ptype states: Sequence[str] | None
+        :param recovered: as :meth:`_reload_to_land`'s
+        :ptype recovered: FullTable | None
         :return: whether the table no longer waits for a full (False: look again)
         :rtype: bool
         """
@@ -6694,6 +6735,8 @@ class CopyFollower:
                 await asyncio.to_thread(backend.drop_stage, *stages)
         if swapped:
             self._reloaded_let_go(table, None)
+            if recovered is not None:
+                self._count_recovered(table, recovered, None, after)
         self._poked.set()
         return done
 
@@ -8281,7 +8324,13 @@ class CopyFollower:
         self._say_waiting_for_full(table, None)
 
     async def _stand_landing(
-        self, table: str, found: StagedFull, after: FullWait, groups: Mapping[str | None, StagedChange]
+        self,
+        table: str,
+        found: StagedFull,
+        after: FullWait,
+        groups: Mapping[str | None, StagedChange],
+        *,
+        recovered: frozenset[str] | None = None,
     ) -> tuple[bool, bool]:
         """as the owner (under the pass lock), take the full staged for ``table`` as a landing (:class:`_Landing`):
         judged as :meth:`_swap_in_full` judges it, the table's wait ends, but nothing is applied and no version shows
@@ -8304,6 +8353,9 @@ class CopyFollower:
         :ptype after: FullWait
         :param groups: each state's change, or the whole table's (None)
         :ptype groups: Mapping[str | None, StagedChange]
+        :param recovered: a lost log's recovered full of which only these states' parts were staged (the groups'):
+            ``found`` names every state's version and the floor of the full's entry (:attr:`_Landing.recovered`)
+        :ptype recovered: frozenset[str] | None
         :return: whether it was taken, and whether the table no longer waits for a full
         :rtype: tuple[bool, bool]
         """
@@ -8325,7 +8377,9 @@ class CopyFollower:
         # state of it, so its stages are let go, never applied
         await self._drop_landing(table)
         self._landings = with_entry(
-            self._landings, table, _Landing(after, found, floor, frozen(groups), scopes, found.versions[table])
+            self._landings,
+            table,
+            _Landing(after, found, floor, frozen(groups), scopes, found.versions[table], recovered=recovered),
         )
         for scope, change in groups.items():
             assert change.rows is not None  # noqa: S101 -- a landing's group always stages the full's rows
@@ -8563,8 +8617,15 @@ class CopyFollower:
             else:
                 # the states landed before keep what their passes applied over the full (_hold_state_versions)
                 last = {None: versions[None], **{scope: versions.get(scope, versions[None]) for scope in states}}
+                if landing.recovered is not None:
+                    # a recovered full's parts not moved: the copy holds them as the full does, at its versions
+                    last.update(
+                        (scope, version)
+                        for scope, version in versions.items()
+                        if scope is not None and scope not in landing.recovered
+                    )
                 self._state_versions = with_entry(self._state_versions, table, with_entries(held, last))
-            self._drift_rows_written(table, None)
+            self._drift_rows_written(table, None if landing.recovered is None else frozenset(states))
             entry = landing.found.entries.get(table)
             if entry is not None:
                 self._loaded_entries = with_entry(self._loaded_entries, table, entry)
@@ -8769,6 +8830,52 @@ class CopyFollower:
             rows=rows,
         )
         return found, frozen(groups)
+
+    async def _stand_some(
+        self,
+        table: str,
+        found: StagedFull,
+        after: FullWait,
+        states: frozenset[str],
+        groups: Mapping[str | None, StagedChange],
+        recovered: FullTable | None,
+    ) -> tuple[bool, bool, FullWait | None]:
+        """as the owner (under the pass lock), take some states' parts staged for ``table`` as a landing: a reload of
+        some states (:meth:`_stand_states`), or the parts a lost log's recovered full moved (``recovered``): judged as
+        the whole recovered full, its mark and every state's version the full's once the last lands, as the swap took
+        them (:meth:`_stand_landing`, counted as the reload it is, :meth:`_count_recovered`).
+
+        :param table: the table
+        :ptype table: str
+        :param found: the states staged (:meth:`_stage_states`, or one stage of them on the worker backend)
+        :ptype found: StagedFull
+        :param after: the wait the full was judged against
+        :ptype after: FullWait
+        :param states: the states staged
+        :ptype states: frozenset[str]
+        :param groups: each state's change
+        :ptype groups: Mapping[str | None, StagedChange]
+        :param recovered: the recovered full's entry of the table; None for a reload of some states
+        :ptype recovered: FullTable | None
+        :return: as :meth:`_stand_states`
+        :rtype: tuple[bool, bool, FullWait | None]
+        """
+        if recovered is None:
+            return await self._stand_states(table, found, after, states, groups)
+        versions: dict[str | None, str] = {None: recovered.version}  # function-local, read-only once frozen
+        versions.update((part.scope, part.version) for part in recovered.parts)
+        whole = StagedFull(
+            manifest=found.manifest,
+            versions={table: frozen(versions)},
+            marks={table: full_table_floor(table, recovered)},
+            changes=found.changes,
+            rows=found.rows,
+            entries=frozen({table: recovered}),
+        )
+        taken, done = await self._stand_landing(table, whole, after, groups, recovered=states)
+        if taken:
+            self._count_recovered(table, recovered, states, after)
+        return taken, done, None
 
     async def _stand_states(
         self,

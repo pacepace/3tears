@@ -1174,6 +1174,57 @@ async def test_a_copy_whose_log_was_lost_reloads_only_the_states_the_recovered_f
     world.follower.stop()
 
 
+@pytest.mark.parametrize("shared", [False, True], ids=["duckdb", "worker_backend"])
+async def test_a_recovered_fulls_moved_state_lands_in_a_pass_with_its_later_change_folded_on_never_alone(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, shared: bool
+) -> None:
+    """Flips if the part a lost log's recovered full moved (VA) is shown before the version of a pass that lands it,
+    or lands without the change its table heard after the full (order 5 of the label fix: the recovered full swapped
+    in alone, under the label as it stood). Staged and judged, VA is held in the label and in every table until the
+    pass lands it with its later change folded on and its label in one version; every version published is judged
+    against its label; the table's mark is the recovered full's under the new log, nothing read from L3. Its cost: VA's
+    part alone read off the volume, once; the landing pass writes VA's part (4 rows) and its one kept key."""
+    world = _World(_volume, shared=shared)
+    read = _parts_read(monkeypatch, world)
+    await world.started()
+    read.clear()
+    world.write(_RESET, [("VA", 1, 111)])
+    assert await world.follower.catch_up()
+    # the log is lost while a VA commit lands: L3 changed, no record of it anywhere
+    world.l3.put(_RESET, [("VA", 2, 222)])
+    world.lock.commit("state:VA")
+    recovered_at = world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    world.write(_OTHER, [("VA", 0, 77), ("IL", 9, 9)])
+    assert await world.follower.catch_up()
+    before = {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}
+    published, wrong = _judging(world, before)
+    _recovered(world, recovered_at, ("state:VA",))
+    # after the recovery: kept, folded onto VA's part before it is shown
+    world.write(_RESET, [("VA", 3, 333)])
+    await world.reloaded(_RESET)
+    shown = len(published)
+    assert world.copy(_RESET) == before[_RESET], "the recovered full's moved part was readable before its landing"
+    assert read == ["state:VA"], f"only the moved part is read off the volume: {read}"
+    caplog.clear()
+    with caplog.at_level("INFO", logger=copy_follower.__name__):
+        assert await world.follower.catch_up()
+    rows = [r.extra_data["rows"] for r in caplog.records if r.getMessage() == "copy follower pass applied"]  # type: ignore[attr-defined]
+    assert rows == [4 + 1], f"the landing pass wrote {rows} rows"
+    assert read == ["state:VA"], f"the landing read a part off the volume again: {read}"
+    landed = [copies for _, copies in published[shown:] if copies[_RESET] != before[_RESET]]
+    assert landed, "no version landed VA"
+    assert landed[0][_RESET] == world.l3.held(_RESET), "VA landed without its later change folded on"
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, stamp
+    assert not wrong, "a published version misstated its rows:\n" + "\n".join(wrong)
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    assert world.registry.generation_marks.recorded(_RESET) == f"new:{world.log.count[_RESET]}"
+    world.follower.stop()
+
+
 async def test_a_copy_whose_log_was_lost_with_no_change_since_reads_no_part_and_follows_the_new_log(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
