@@ -295,6 +295,7 @@ from threetears.core.collections.moved_keys import (
     KeysVerdict,
     MovedKeys,
     MovedSource,
+    RangeWalks,
     UnknownReason,
     moved_keys,
 )
@@ -509,6 +510,8 @@ class UpdatePass:
     :ivar wanted: that position, per source table (the copy's tokens)
     :ivar data_time: the time of the copy's data at it, aware: each version's ``data_time``
     :ivar every: each cut takes every key of every table (a set cut whole: its one cut); False for a set cut by scope
+    :ivar walks: the caller's pass's range walks, shared by every set's read in it (``moved_keys.RangeWalks``: a range
+        walked once a pass, whatever the number of sets reading it); None walks each read's ranges for it alone
     """
 
     pool: JobPool
@@ -521,6 +524,7 @@ class UpdatePass:
     wanted: CutPosition
     data_time: datetime
     every: bool = False
+    walks: RangeWalks | None = None
 
 
 def _sources(at: UpdatePass) -> list[MovedSource]:
@@ -776,6 +780,7 @@ async def _read_and_write(
             at.delta_root,
             list_workers=at.list_workers,
             asks=at.asks,
+            walks=at.walks,
         )
     counted = moved if owned else _unread(moved)
     chosen = VersionChoice() if choice is None else choice
@@ -879,7 +884,7 @@ async def _read_and_write(
             if rows is not None:
                 await rows.aclose()
         finally:
-            if owned and moved.segment is not None:
+            if owned and moved.segment is not None and not moved.kept:
                 await moved.segment.aclose()
     return answer
 
@@ -2553,6 +2558,7 @@ async def update_set(
             at.delta_root,
             list_workers=at.list_workers,
             asks=at.asks,
+            walks=at.walks,
         )
     try:
         read_costs = made.costs(moved, [])
@@ -2641,7 +2647,8 @@ async def update_set(
     finally:
         # awaited, freed off the loop: the set's one read closed on the loop thread was part of the stalls measured at
         # :func:`_read_and_write`'s close
-        if moved.segment is not None:
+        if moved.segment is not None and not moved.kept:
+            # a result holding the pass's walk is the walks' to close (``moved_keys.RangeWalks``), after every set
             await moved.segment.aclose()
     updates = tuple(CutUpdate(outcome, done.get(outcome.cut), failed.get(outcome.cut)) for outcome in outcomes)
     reached: CutPosition | None = None

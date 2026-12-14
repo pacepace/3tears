@@ -60,11 +60,37 @@ unknown.
 never pickled; a cut's keys are a table of their own there, so the next job is lent one cut's keys where they are. The
 list's blocks are read in ``ProcessWorkers``, the log's tail by the serving process (an async read of L2). What the
 list's jobs cost is kept on :attr:`MovedKeys.list_costs`.
+
+**One walk a pass, shared by every set** (:class:`RangeWalks`). A walk of a table's range depends on the table, its key,
+its scope column and the range the list gave (its records, where it starts and ends), never on the set reading it:
+the cut each key is filed under is a step of its own (:func:`_filed_walk`). A caller passing several sets over the same
+copy position in one pass (the reports product's browser files: 13 report sets, one after the other) hands every set's
+read the pass's one :class:`RangeWalks` (``moved_keys(walks=)``, ``cut_updates.UpdatePass.walks``): the first read of
+a range walks it, its distinct keys kept in that job's result; every later read of the same range is lent them where
+they are, reading no file. Each set's read is still one job (:func:`walked_keys_job`: the ranges no set walked yet
+walked there, then every read's keys filed by the set's own cuts); a result holding a walk is the walks' to close, at
+the pass's end (:attr:`MovedKeys.kept`), never the set's.
+A walk is shared only when the range is the same to the record (a set standing elsewhere walks its own), and never
+when it stopped at a file it could not read (the next read asks for it, and may find it rebuilt).
+WHY (reports, dev history reload 2026-12-14, ``diagnosis-dev-history-reload-2026-12-14.md`` items 2 and 4): each of
+the 13 report sets walked the same range for itself, one pass read 0.72 to 1.06 billion key rows to write 6.2 to 8.6
+million and took 1,914 to 1,970 s, so every pass covered more than the last and the files fell further behind.
+
+**Memory: a walk holds the range's distinct keys, never its rows or its files.** A delta file's key rows are read
+zero-copy from its mapping, every column of the file (``read_delta_key_rows``), so a read kept keeps the whole file
+mapped. Each file taken is copied out at once as its own distinct keys, the key columns alone (:func:`_last_of_keys`),
+and its read kept as its flags alone for 3tears' rule (``delta_range_keys`` reads no row): one file is mapped at a
+time. Those keys are folded into the distinct keys taken so far once the rows waiting reach :data:`_FOLD_ROWS` or the
+keys held, whichever is more, so a walk holds at most about twice its distinct keys and one fold's worth of rows
+(:attr:`TableWalk.key_rows_held`), whatever the range's length. WHY (same diagnosis, item 4): the walk kept every
+file's read, so every file of its range stayed mapped until its end, and the job grew 1.0 to 3.5 GiB a run (Linux's
+resident high water, which counts a mapped file's pages) against the worker's 2 GiB as the range grew.
 """
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -97,7 +123,7 @@ from threetears.core.collections.epoch_change import (
 )
 from threetears.core.collections.recreate_answers import RecreateAnswer, RecreateOutcome, recreate_answer
 from threetears.core.process_workers import JobCost, ProcessWorkers
-from threetears.core.shared_arrow import JobContext, JobResult, MappedSegment, in_pieces
+from threetears.core.shared_arrow import JobContext, JobResult, MappedSegment, SegmentTables, in_pieces
 from threetears.interfaces.errors import PicklesWhole
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter
@@ -120,12 +146,14 @@ __all__ = [
     "MovedKeys",
     "MovedSource",
     "MovedTable",
+    "RangeWalks",
     "UnknownReason",
     "WaitReason",
     "clears_of_cut",
     "moved_keys",
     "moved_keys_job",
     "position_text",
+    "walked_keys_job",
 ]
 
 log = get_logger(__name__)
@@ -325,6 +353,14 @@ _WAITS = counter(
 #: thousand rows of a few columns; a night's catch-up across every table is more pieces, not a bigger one
 _RESULT_PIECE_BYTES: Final = 16 << 20
 
+#: the key rows a walk lets wait before folding them into the distinct keys it holds (:func:`_walk_range`): it folds
+#: once the rows waiting reach this or the keys held, whichever is more, so each fold costs at most about twice the
+#: rows it takes in (the work stays the range's rows, never rows x folds) and the walk holds at most about twice its
+#: distinct keys and this many rows. *Assumed* a million rows: a key row is a few columns (about 40 to 80 bytes), so
+#: tens of MB waiting at most, against the 0.7 to 3.5 GiB a walk holding its whole range reached on dev (2026-12-14);
+#: one LSF version's file is a few hundred thousand rows, so a fold every few files of a history reload
+_FOLD_ROWS: Final = 1 << 20
+
 
 class KeysVerdict(StrEnum):
     """whether a table's moved keys are known from its delta files: known, the keys below are every key that moved
@@ -476,6 +512,8 @@ class TableWalk:
         or when the range itself decided it
     :ivar detail: the list's read as text for the log, where it decided the range unknown with one (3tears
         ``DeltaListRange.detail`` / ``DeltaListAt.detail``: the log's walk, from where to where); None otherwise
+    :ivar key_rows_held: the most key rows the walk held at once (its distinct keys so far and the rows waiting to be
+        folded into them, :data:`_FOLD_ROWS`): what bounds its memory, never the range's rows; 0 for no file walked
     """
 
     reached: str
@@ -495,6 +533,7 @@ class TableWalk:
     word: str | None = None
     decided_by: str | None = None
     detail: str | None = None
+    key_rows_held: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -908,11 +947,14 @@ class MovedKeys:
     :ivar list_costs: what each worker job reading the durable delta lists cost (3tears ``DeltaListAt.costs`` of each
         full's token placed, then ``DeltaListRange.costs`` of each range read), as 3tears measured it in the list
         worker; empty when no list was read
+    :ivar kept: the segment is the pass's walks' (:class:`RangeWalks`: it holds a range's walk the pass's later reads
+        are lent) and is closed with them, never by the caller; False (the default) leaves it the caller's to close
     """
 
     tables: Mapping[str, MovedTable]
     segment: MappedSegment | None
     list_costs: tuple[JobCost, ...] = ()
+    kept: bool = False
 
     @property
     def files_read(self) -> int:
@@ -1218,30 +1260,41 @@ def _with_cuts(rows: pa.Table, source: MovedSource) -> pa.Table:
     return rows.append_column(pa.field(CUT_COLUMN, pa.string(), nullable=False), cut)
 
 
-def _distinct(rows: pa.Table, source: MovedSource) -> pa.Table:
-    """one row a moved key and scope, its delete flag the key's last in the range (files in commit order, a file's
-    rows in the order written), sorted by cut then key. Arrow compute over the key rows read, nothing else."""
+def _grouped(source: MovedSource) -> list[str]:
+    """the columns a moved key is one of: the key, and the scope column when it is not a key column."""
     grouped = list(source.key)
     if source.scope_column is not None and source.scope_column not in grouped:
         grouped.append(source.scope_column)
+    return grouped
+
+
+def _last_of_keys(rows: pa.Table, source: MovedSource) -> pa.Table:
+    """one row a moved key and scope, in the order each first appears, its delete flag the key's last in ``rows``
+    (files in commit order, a file's rows in the order written) and :data:`_SCOPE_UNKNOWN` (when read) whether any of
+    its rows said so: the shape the rows came in, so it folds again with later rows to the same answer as all the rows
+    at once ("last" and "any" are both kept by folding in order). Arrow compute over the key rows given, nothing else."""
+    grouped = _grouped(source)
     carried = [DELETED_COLUMN, *([_SCOPE_UNKNOWN] if _SCOPE_UNKNOWN in rows.column_names else [])]
     # ordered: "last" needs the rows' order kept, so the group-by runs on one thread (the rows are the move's keys); a
     # key of unknown scope in any file of the range is of every scope
     last = pa.TableGroupBy(rows, grouped, use_threads=False).aggregate(
         [(DELETED_COLUMN, "last"), *((_SCOPE_UNKNOWN, "any") for _ in carried[1:])]
     )
-    last = last.rename_columns([*grouped, *carried]).select([*grouped, *carried])
-    cut = _with_cuts(last, source).select([*grouped, DELETED_COLUMN, CUT_COLUMN])
+    held: pa.Table = last.rename_columns([*grouped, *carried]).select([*grouped, *carried])
+    return held
+
+
+def _distinct(rows: pa.Table, source: MovedSource) -> pa.Table:
+    """one row a moved key and scope, its delete flag the key's last in the range (files in commit order, a file's
+    rows in the order written), sorted by cut then key. Arrow compute over the key rows read (or the keys a walk
+    folded them to, :func:`_last_of_keys`: the same answer), nothing else."""
+    cut = _with_cuts(_last_of_keys(rows, source), source).select([*_grouped(source), DELETED_COLUMN, CUT_COLUMN])
     return cut.sort_by([(CUT_COLUMN, "ascending"), *((column, "ascending") for column in source.key)])
 
 
 def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk, dict[str, pa.Table]]:
-    """one table's range walked oldest first: each record's file read for its keys alone (once, however many records
-    name it), then the record judged by 3tears' rule (``delta_range_keys`` over that record alone: the rule's answer
-    for a record depends on that record and its file's read, nothing before it), the first not known deciding. Known:
-    the record's file is taken and the position reached is its. Wait: the range stops there (the design's partial
-    progress, which the rule over the whole range cannot express). Unknown: the table's keys are unknown. A range the
-    list cut short by a passing reason (:attr:`TableRead.waits`) that no record stopped stops at its end, the same way.
+    """one table's range walked (:func:`_walk_range`) and its keys filed by its source's cuts (:func:`_filed_walk`):
+    what one set's read of the range answers.
 
     :param root: the delta files' root
     :ptype root: Path
@@ -1252,10 +1305,50 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
     :rtype: tuple[pyarrow.Table | None, TableWalk, dict[str, pyarrow.Table]]
     :raises DeltaKeyMismatchError: (a ``ValueError``) when a file's key is not the table's declared key
     """
+    folded, walk = _walk_range(root, read)
+    return _filed_walk(folded, walk, read.source)
+
+
+def _stripped(found: DeltaKeyRows) -> DeltaKeyRows:
+    """a file's read as 3tears' rule reads it (``delta_range_keys``: its flags and prefixes, never a row), its rows let
+    go: what a walk keeps of a file once its rows are taken, so a later record naming the same file is judged as it
+    was, and the walk holds no row of it."""
+    return replace(found, rows=found.rows.schema.empty_table(), state_unknown=None)
+
+
+def _walk_range(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk]:
+    """one table's range walked oldest first: each record's file read for its keys alone (once, however many records
+    name it), then the record judged by 3tears' rule (``delta_range_keys`` over that record alone: the rule's answer
+    for a record depends on that record and its file's read, nothing before it), the first not known deciding. Known:
+    the record's file is taken and the position reached is its. Wait: the range stops there (the design's partial
+    progress, which the rule over the whole range cannot express). Unknown: the table's keys are unknown. A range the
+    list cut short by a passing reason (:attr:`TableRead.waits`) that no record stopped stops at its end, the same way.
+
+    The keys taken are folded as the walk goes (:func:`_last_of_keys`, module doc "Memory"): the rows waiting are
+    folded into the distinct keys held once they reach :data:`_FOLD_ROWS` or the keys held, whichever is more. What
+    this answers depends on the table, its key and scope column and the range alone, never on the set reading it, so
+    one walk serves every set reading the same range (:class:`RangeWalks`); the cuts are :func:`_filed_walk`'s.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param read: the table and its range
+    :ptype read: TableRead
+    :return: the distinct keys taken, in the order each first appears, unsorted and filed under no cut
+        (:func:`_last_of_keys`' shape; None when the keys are unknown or no file was taken), and the walk (its cleared
+        prefixes, no cut, clear or count of a set's)
+    :rtype: tuple[pyarrow.Table | None, TableWalk]
+    :raises DeltaKeyMismatchError: (a ``ValueError``) when a file's key is not the table's declared key
+    """
     source, span = read.source, read.span
     reads: dict[str, DeltaKeyRows] = {}
     tried: set[str] = set()
     taken: dict[str, None] = {}
+    cleared: list[pa.Table] = []
+    # the keys taken so far, folded, and the rows waiting to be folded into them (function-local, Arrow)
+    held: pa.Table | None = None
+    waiting: list[pa.Table] = []
+    waiting_rows = 0
+    held_most = 0
     key_rows = 0
     reached = span.after
     reached_at = read.start_at
@@ -1266,11 +1359,12 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
     decided_by: str | None = None
     for record in span.records:
         skipped = record.superseded or record.cleanup
+        found: DeltaKeyRows | None = None
         if record.file is not None and not skipped and record.file not in tried:
             tried.add(record.file)
             found = _read_file(root, record.file, source)
             if found is not None:
-                reads[record.file] = found
+                reads[record.file] = _stripped(found)
                 key_rows += found.rows.num_rows
         answer = delta_range_keys(replace(span, records=(record,)), reads)
         if answer.outcome == "wait":
@@ -1285,8 +1379,22 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
         if answer.outcome == "unknown":
             why, decided_by = answer.why, answer.token
             break
-        if record.file is not None and not skipped:
+        if record.file is not None and not skipped and record.file not in taken:
+            # a file is taken at the record that read it: a known answer needs its read, and any other ends the walk
+            assert found is not None, "a file is taken at the record that read it"
             taken[record.file] = None
+            # the file's keys copied out as its distinct keys (the key columns alone), so its mapping, every column
+            # of the file, is let go before the next file is read: a walk maps one file at a time
+            piece = _last_of_keys(_with_unknown(found), source)
+            waiting.append(piece)
+            waiting_rows += piece.num_rows
+            if found.prefixes.num_rows:
+                cleared.append(found.prefixes)
+            kept = 0 if held is None else held.num_rows
+            held_most = max(held_most, kept + waiting_rows)
+            if waiting_rows >= max(_FOLD_ROWS, kept):
+                held = _folded(held, waiting, source)
+                waiting, waiting_rows = [], 0
         reached = record.token
         assert record.position is not None, "a record read from the durable list carries its position"
         reached_at = DeltaListPosition(token=record.token, position=record.position)
@@ -1296,18 +1404,11 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
             # the range was cut short at the list's last position by a passing reason: the cut reaches that far and
             # the next pass reads on from it
             stopped_by, stopped_why = read.waits_at, read.waits
-    pieces: list[pa.Table] = []
-    cleared: list[pa.Table] = []
+    folded: pa.Table | None = None
+    prefixes: pa.Table | None = None
     if why is None:
-        for file in taken:
-            pieces.append(_with_unknown(reads[file]))
-            if reads[file].prefixes.num_rows:
-                cleared.append(reads[file].prefixes)
-    distinct = None
-    if pieces:
-        distinct = _distinct(pa.concat_tables(pieces, promote_options="default"), source)
-    prefixes = _distinct_prefixes(cleared)
-    filed = _filed_clears(prefixes, source, distinct)
+        folded = _folded(held, waiting, source) if taken else None
+        prefixes = _distinct_prefixes(cleared)
     walk = TableWalk(
         reached=reached,
         stopped_by=stopped_by,
@@ -1315,18 +1416,53 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
         key_rows_read=key_rows,
         prefixes=prefixes,
         why=None if why is None else _unknown_reason(why),
-        cuts=None if distinct is None else _cut_counts(distinct),
         reached_at=reached_at if why is None else None,
         list_blocks_read=read.blocks_read,
         stopped_why=stopped_why,
         unread=unread,
+        word=why,
+        decided_by=decided_by,
+        key_rows_held=held_most,
+    )
+    return folded, walk
+
+
+def _folded(held: pa.Table | None, waiting: Sequence[pa.Table], source: MovedSource) -> pa.Table:
+    """the keys held and the rows waiting after them folded into one row a key and scope (:func:`_last_of_keys`); the
+    keys held as they are when nothing waits."""
+    if not waiting and held is not None:
+        return held
+    pieces = [*([] if held is None else [held]), *waiting]
+    return _last_of_keys(pa.concat_tables(pieces, promote_options="default"), source)
+
+
+def _filed_walk(
+    folded: pa.Table | None, walk: TableWalk, source: MovedSource
+) -> tuple[pa.Table | None, TableWalk, dict[str, pa.Table]]:
+    """a range's walk (:func:`_walk_range`) filed by one set's source: its distinct keys under their cuts, sorted by
+    cut then key, each cut's count, and its cleared prefixes filed by cut and width. Work over the range's distinct
+    keys and prefixes alone, no file read: what each set sharing a walk does for itself (:func:`walked_keys_job`).
+
+    :param folded: the walk's distinct keys (None when unknown or none were taken)
+    :ptype folded: pyarrow.Table | None
+    :param walk: the walk
+    :ptype walk: TableWalk
+    :param source: the set's source table
+    :ptype source: MovedSource
+    :return: its moved keys, its walk with its cuts and clears, and its cleared prefixes' tables by their names in the
+        walk (:attr:`TableWalk.clears`)
+    :rtype: tuple[pyarrow.Table | None, TableWalk, dict[str, pyarrow.Table]]
+    """
+    distinct = None if folded is None else _distinct(folded, source)
+    filed = _filed_clears(walk.prefixes, source, distinct)
+    made = replace(
+        walk,
+        cuts=None if distinct is None else _cut_counts(distinct),
         clears=filed.clears,
         prefix_cuts=filed.cuts,
         clears_unplaced=filed.unplaced,
-        word=why,
-        decided_by=decided_by,
     )
-    return distinct, walk, filed.tables
+    return distinct, made, filed.tables
 
 
 def _distinct_prefixes(cleared: Sequence[pa.Table]) -> pa.Table | None:
@@ -1380,11 +1516,7 @@ def moved_keys_job(context: JobContext, root: str, reads: tuple[TableRead, ...])
     result = context.result
     assert result is not None, "the job is always run with a result to write"
     made = read_moved_keys(root, reads)
-    written: dict[str, pa.Table] = {}
-    for index, (rows, walk, clears) in enumerate(made):
-        if rows is not None and walk.cuts is not None:
-            written.update(_cut_tables(f"t{index}", rows, walk.cuts))
-        written.update((f"t{index}{name}", prefixes) for name, prefixes in clears.items())
+    written = _written(made)
     if written:
         # each table within a piece (``shared_arrow.in_pieces``: why, dev replay 17's 17,314,809-byte cut): a long
         # range is more pieces, never a file past one; read back, each is the one table it was
@@ -1408,6 +1540,272 @@ def _cut_names(named: str, counts: pa.Table | None) -> tuple[str, ...]:
     return () if counts is None else tuple(f"{named}{_CUT_KEYS}{at}" for at in range(counts.num_rows))
 
 
+def _written(made: Sequence[tuple[pa.Table | None, TableWalk, dict[str, pa.Table]]]) -> dict[str, pa.Table]:
+    """each read's filed keys as a table a cut (``t<i>k<n>``) and its cleared prefixes beside them (``t<i>c<n>``): what
+    a set's read writes to its job's result."""
+    written: dict[str, pa.Table] = {}
+    for index, (rows, walk, clears) in enumerate(made):
+        if rows is not None and walk.cuts is not None:
+            written.update(_cut_tables(f"t{index}", rows, walk.cuts))
+        written.update((f"t{index}{name}", prefixes) for name, prefixes in clears.items())
+    return written
+
+
+# -- one walk a pass, shared by every set's read (module doc, "One walk a pass") ---------------------------------------
+
+#: a walked range's distinct keys' table in :func:`walked_keys_job`'s result: ``w<i>``, the walk's place
+_WALKED: Final = "w"
+
+
+@dataclass(frozen=True, slots=True)
+class _WalkedRead:
+    """one read of a set's in :func:`walked_keys_job` (pickled: names and the walk, no row): its range walked in the
+    job, or already walked in the pass and its keys lent.
+
+    :ivar walked: its place among the job's ranges to walk; -1 when its range was walked already in the pass
+    :ivar lent: the place among the job's lent results of the one holding its range's distinct keys; -1 for none
+    :ivar name: the keys' table there (``w<i>``); None when the walk took none, its keys are unknown, or it is walked
+        in the job
+    :ivar walk: the range's walk as this read counts it (a walk kept read nothing for it); None when walked in the job
+    :ivar source: the set's source table: what the keys are filed by
+    """
+
+    walked: int
+    lent: int
+    name: str | None
+    walk: TableWalk | None
+    source: MovedSource
+
+
+def walked_keys_job(
+    context: JobContext,
+    root: str,
+    walking: tuple[TableRead, ...],
+    lent: tuple[SegmentTables, ...],
+    reads: tuple[_WalkedRead, ...],
+) -> tuple[tuple[TableWalk, ...], tuple[TableWalk, ...]]:
+    """one set's moved keys in one job, its ranges walked once a pass (:class:`RangeWalks`): each range in
+    ``walking`` (none of the pass's sets walked it yet) walked (:func:`_walk_range`) and its distinct keys written to
+    the result (``w<i>``, unsorted and filed under no cut) for the pass's later reads; then every read's keys, walked
+    here or lent from an earlier walk where it wrote them, filed by the set's own source (:func:`_filed_walk`) and
+    written as :func:`moved_keys_job` writes them (a table a cut, ``t<i>k<n>``, the cleared prefixes ``t<i>c<n>``).
+    Never pickled: the keys are Arrow in the result; what comes back is each walk.
+
+    WHY one job, not a walk and a filing (measured, the reports product's ``test_browser_files``' move line): two
+    jobs for a set that walks paid one more pool round trip a move than the one job it replaces.
+
+    :param context: the job's context, a result to write (no version mapped: only delta files are read)
+    :ptype context: JobContext
+    :param root: the delta files' root
+    :ptype root: str
+    :param walking: the ranges to walk here
+    :ptype walking: tuple[TableRead, ...]
+    :param lent: earlier walks' results' tables, lent (``MappedSegment.lend``)
+    :ptype lent: tuple[SegmentTables, ...]
+    :param reads: each of the set's reads: where its range is walked, the walk and the set's source
+    :ptype reads: tuple[_WalkedRead, ...]
+    :return: each range walked here, its walk (no set's cuts); and per read, its walk with its cuts and clears
+    :rtype: tuple[tuple[TableWalk, ...], tuple[TableWalk, ...]]
+    :raises DeltaKeyMismatchError: (a ``ValueError``) when a file's key is not the table's declared key
+    :raises SegmentGoneError: when an earlier walk's result was closed before the worker mapped it
+    """
+    result = context.result
+    assert result is not None, "the job is always run with a result to write"
+    base = Path(root)
+    done = [_walk_range(base, read) for read in walking]
+    written = {f"{_WALKED}{index}": folded for index, (folded, _walk) in enumerate(done) if folded is not None}
+    with ExitStack() as held:
+        mapped = [held.enter_context(each.mapped()) for each in lent]
+        made: list[tuple[pa.Table | None, TableWalk, dict[str, pa.Table]]] = []
+        for read in reads:
+            if read.walked >= 0:
+                folded, walk = done[read.walked]
+            else:
+                assert read.walk is not None, "a read not walked here carries its walk"
+                folded = None if read.name is None else mapped[read.lent].tables[read.name]
+                walk = read.walk
+            made.append(_filed_walk(folded, walk, read.source))
+        written.update(_written(made))
+        if written:
+            # written while the earlier walks' tables are mapped: every table written is made here
+            result.write({name: in_pieces(rows, result) for name, rows in written.items()})
+    return tuple(walk for _folded, walk in done), tuple(walk for _rows, walk, _clears in made)
+
+
+@dataclass(frozen=True, slots=True)
+class _WalkKey:
+    """what a range's walk depends on (:func:`_walk_range`): the table, its key and scope column, and the range as the
+    list gave it, to the record. Two reads equal here walk the same files to the same answer."""
+
+    table: str
+    key: tuple[str, ...]
+    scope_column: str | None
+    span: DeltaFileRange
+    start_at: DeltaListPosition
+    upto_at: DeltaListPosition
+    waits: WaitReason | None
+    waits_at: str | None
+
+    @classmethod
+    def of(cls, read: TableRead) -> _WalkKey:
+        """the key of a read's walk."""
+        source = read.source
+        return cls(
+            source.table,
+            source.key,
+            source.scope_column,
+            read.span,
+            read.start_at,
+            read.upto_at,
+            read.waits,
+            read.waits_at,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Walked:
+    """one range walked in a pass: where its distinct keys are, and its walk."""
+
+    key: _WalkKey
+    segment: MappedSegment | None
+    name: str | None
+    walk: TableWalk
+
+
+class RangeWalks:
+    """one pass's walks of delta-file ranges, shared by every set's read in it (module doc, "One walk a pass"): a range
+    is walked once (:func:`walked_keys_job`) and every read of the same range is lent its distinct keys where the walk
+    wrote them. The caller makes one a pass, hands it to each set's read (``moved_keys(walks=)``,
+    ``cut_updates.UpdatePass.walks``) and closes it once the pass's reads are done (:meth:`aclose`): it holds the
+    walks' results (the ranges' distinct keys, in the shared store) until then, and nothing past the pass.
+
+    A walk that stopped at a file it could not read is never shared: the next read asks for the file again, and the
+    writer may have rebuilt it meanwhile. Use from the serving loop; its state is replaced whole, never changed in
+    place.
+
+    :ivar walked: ranges walked in a worker job
+    :ivar shared: reads answered from a range already walked, reading no file
+    """
+
+    def __init__(self) -> None:
+        self._walked: tuple[_Walked, ...] = ()
+        self._segments: tuple[MappedSegment, ...] = ()
+        self._closed = False
+        self.walked = 0
+        self.shared = 0
+
+    def _found(self, key: _WalkKey) -> _Walked | None:
+        """the walk of the same range kept in this pass; None for none (a row a table walked: a few)."""
+        return next((walked for walked in self._walked if walked.key == key), None)
+
+    async def keys(
+        self, pool: JobPool, root: Path | str, reads: Sequence[TableRead]
+    ) -> tuple[tuple[TableWalk, ...], MappedSegment | None, bool]:
+        """one set's reads answered in one job (:func:`walked_keys_job`): the ranges not walked yet in this pass walked
+        there and kept for the pass's later reads, every read's keys filed by its set's sources, those of a range kept
+        lent where its walk wrote them. A read answered from a walk kept counts no file, key row or row held (it read
+        none); its list blocks are its own.
+
+        :param pool: the pod's worker pool
+        :ptype pool: JobPool
+        :param root: the delta files' root
+        :ptype root: Path | str
+        :param reads: the set's ranges to walk, each with its source
+        :ptype reads: Sequence[TableRead]
+        :return: per read, its walk; the set's result (its keys a table a cut, as :func:`moved_keys_job` writes them),
+            None when it wrote nothing; and whether that result is kept by these walks (it holds a walk the pass's
+            later reads are lent: closed by :meth:`aclose`, never by the caller)
+        :rtype: tuple[tuple[TableWalk, ...], MappedSegment | None, bool]
+        :raises ValueError: when the walks are closed
+        :raises SharedArrowFullError: when the store has no room for the keys
+        """
+        if self._closed:
+            raise ValueError("a pass's range walks were closed: no read can be answered from them")
+        found = [self._found(_WalkKey.of(read)) for read in reads]
+        walking = tuple(read for read, walked in zip(reads, found, strict=True) if walked is None)
+        segments: list[MappedSegment] = []
+        names: list[set[str]] = []
+        specs: list[_WalkedRead] = []
+        walked_at = 0
+        for read, entry in zip(reads, found, strict=True):
+            if entry is None:
+                specs.append(_WalkedRead(walked_at, -1, None, None, read.source))
+                walked_at += 1
+                continue
+            self.shared += 1
+            walk = replace(
+                entry.walk, list_blocks_read=read.blocks_read, files_read=0, key_rows_read=0, key_rows_held=0
+            )
+            place = -1
+            if entry.segment is not None and entry.name is not None:
+                place = next((n for n, kept in enumerate(segments) if kept is entry.segment), len(segments))
+                if place == len(segments):
+                    segments.append(entry.segment)
+                    names.append(set())
+                names[place].add(entry.name)
+            specs.append(_WalkedRead(-1, place, entry.name if place >= 0 else None, walk, read.source))
+        lent = tuple(segment.lend(held) for segment, held in zip(segments, names, strict=True))
+        done = await pool.run(
+            walked_keys_job, str(root), walking, lent, tuple(specs), read=False, result_pieces=_RESULT_PIECE_BYTES
+        )
+        walked, filed = done.value
+        kept = bool(walking) and done.segment is not None
+        if walking:
+            self._kept(walking, walked, done.segment)
+        # a walked read's list blocks are its own read's, as every read's
+        return (
+            tuple(replace(walk, list_blocks_read=read.blocks_read) for walk, read in zip(filed, reads, strict=True)),
+            done.segment,
+            kept,
+        )
+
+    def _kept(self, reads: Sequence[TableRead], walks: Sequence[TableWalk], segment: MappedSegment | None) -> None:
+        """the walks a job made kept for the pass's later reads, its result held until :meth:`aclose`; each but one
+        stopped at a file it could not read, and one of a range kept already (a read beside walked it meanwhile)."""
+        if segment is not None:
+            self._segments = (*self._segments, segment)
+        held = {} if segment is None else segment.tables
+        made = tuple(
+            _Walked(_WalkKey.of(read), segment, name if (name := f"{_WALKED}{index}") in held else None, walk)
+            for index, (read, walk) in enumerate(zip(reads, walks, strict=True))
+        )
+        self.walked += len(made)
+        shareable = tuple(
+            walked
+            for walked in made
+            if walked.walk.stopped_why is not WaitReason.FILE_UNREAD and self._found(walked.key) is None
+        )
+        self._walked = (*self._walked, *shareable)
+
+    async def aclose(self) -> None:
+        """let every walk's result go (on a thread, as every result is closed); no read is answered after. Harmless
+        twice.
+
+        :return: nothing
+        :rtype: None
+        """
+        self._closed = True
+        segments, self._segments, self._walked = self._segments, (), ()
+        for segment in segments:
+            await segment.aclose()
+
+    async def __aenter__(self) -> RangeWalks:
+        """the walks, closed on exit.
+
+        :return: these walks
+        :rtype: RangeWalks
+        """
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        """close the walks (:meth:`aclose`).
+
+        :return: nothing
+        :rtype: None
+        """
+        await self.aclose()
+
+
 # -- the thin async caller ---------------------------------------------------------------------------------------------
 
 
@@ -1421,10 +1819,13 @@ async def moved_keys(
     *,
     list_workers: ProcessWorkers,
     asks: FileAsk,
+    walks: RangeWalks | None = None,
 ) -> MovedKeys:
     """what moved for a cut from ``start`` to ``upto``, per source table: the range read from the durable delta list by
     the cut's list position (:func:`plan_reads`), the ranges walked in one worker job (:func:`moved_keys_job`), the
-    keys mapped back as the worker wrote them.
+    keys mapped back as the worker wrote them. Given the pass's ``walks``, a range already walked in the pass is not
+    walked again: its distinct keys are lent to one job that files them by this read's sources, and a range not walked
+    yet is walked once and kept for the pass's later reads (:class:`RangeWalks`).
 
     :param pool: the pod's worker pool
     :ptype pool: JobPool
@@ -1443,6 +1844,8 @@ async def moved_keys(
     :ptype list_workers: ProcessWorkers
     :param asks: what asks the writer for a file that could not be read (3tears ``DeltaRecreateRequester``)
     :ptype asks: FileAsk
+    :param walks: the pass's walks, shared by every set's read in it; None walks this read's ranges for it alone
+    :ptype walks: RangeWalks | None
     :return: each table's moves, the result segment (the caller's to close), and what reading the lists cost
     :rtype: MovedKeys
     :raises GenerationUnavailableError: when the log cannot be read
@@ -1453,14 +1856,17 @@ async def moved_keys(
     """
     planned, list_costs = await plan_reads(reader, sources, start, upto, root, workers=list_workers)
     reads = tuple(read for source in sources if isinstance(read := planned[source.table], TableRead))
-    walks: tuple[TableWalk, ...] = ()
+    walked: tuple[TableWalk, ...] = ()
     segment: MappedSegment | None = None
-    if reads:
+    kept = False
+    if reads and walks is not None:
+        walked, segment, kept = await walks.keys(pool, root, reads)
+    elif reads:
         result = await pool.run(moved_keys_job, str(root), reads, read=False, result_pieces=_RESULT_PIECE_BYTES)
-        walks, segment = result.value, result.segment
+        walked, segment = result.value, result.segment
     tables = segment.tables if segment is not None else {}
-    asked = await _asked(asks, reads, walks)
-    placed = {read.source.table: (index, walks[index]) for index, read in enumerate(reads)}
+    asked = await _asked(asks, reads, walked)
+    placed = {read.source.table: (index, walked[index]) for index, read in enumerate(reads)}
     moved: dict[str, MovedTable] = {}
     for source in sources:
         decided = planned[source.table]
@@ -1507,7 +1913,7 @@ async def moved_keys(
             decided_by=decided_by if reason is not None else None,
             detail=walk.detail if reason is not None else None,
         )
-    return MovedKeys(tables=moved, segment=segment, list_costs=list_costs)
+    return MovedKeys(tables=moved, segment=segment, list_costs=list_costs, kept=kept)
 
 
 async def _asked(
