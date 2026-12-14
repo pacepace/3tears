@@ -138,6 +138,10 @@ async def test_a_store_started_on_a_copy_published_before_rules_records_every_ta
     old = SharedArrowStore(root, max_bytes=1 << 28)
     # as the code before the rules published: each table's columns with no rule
     old.publish("c-0", {"runs": Parts(_SCHEMA, {}), "seats": Parts(_SEATS, {})})
+    # the old process is done before the restart's store starts: the sweep its publish left to its thread has run.
+    # Left running, that sweep takes the root as its own and retires the new store's lookup hand-off before the worker
+    # maps it ("shared Arrow 'h-...' is gone", CI on a loaded runner 2026-12-14)
+    old.settle()
     with pytest.raises(LookupError):
         recorded_rule(version_files(root, "c-0"), "seats")
 

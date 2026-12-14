@@ -48,14 +48,22 @@ func tokenRefs(t *testing.T) (caller, operator string) {
 	return "file://" + filepath.Join(dir, "caller"), "file://" + filepath.Join(dir, "operator")
 }
 
-func freePort(t *testing.T) int {
+// freePorts picks n distinct loopback ports. Every listener is held until
+// all n are picked: a port closed at once can be handed out again by the next
+// pick, and two copies then share a peer URL (CI 2026-12-14: "initial cluster
+// c0=https://127.0.0.1:44417,...,c2=https://127.0.0.1:44417 has duplicate url").
+func freePorts(t *testing.T, n int) []int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	ports := make([]int, n)
+	for i := range n {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		ports[i] = l.Addr().(*net.TCPAddr).Port
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	return ports
 }
 
 // newCluster starts n copies on loopback with temporary data directories.
@@ -70,8 +78,9 @@ func newCluster(t *testing.T, n int, tls *testPKI, edit ...func(*Config)) *testC
 	c := &testCluster{t: t}
 	urls := make([]string, n)
 	members := make([]string, n)
+	ports := freePorts(t, n)
 	for i := range n {
-		urls[i] = fmt.Sprintf("%s://127.0.0.1:%d", scheme, freePort(t))
+		urls[i] = fmt.Sprintf("%s://127.0.0.1:%d", scheme, ports[i])
 		members[i] = fmt.Sprintf("c%d=%s", i, urls[i])
 	}
 	callerRef, operatorRef := tokenRefs(t)

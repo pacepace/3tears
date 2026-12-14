@@ -284,6 +284,8 @@ class TestThePodReadsTheChangeLogUnderItsOwnTenants:
             _OWN_TABLE, [ChangedRow(ids=["r1"], tenant=schema_tenant(_SPACE_SCHEMA))]
         )
         access = await source.advance_with_change(_ACCESS_TABLE, None)
+        # the writer reads each key's last record to name it in the next (plan 2 T7b): its reads, not the pod's
+        bus.change_log(EPOCH_CHANGES_BUCKET).read_keys.clear()
         return own, access
 
     async def test_a_pod_with_a_space_reads_its_schema_key_and_the_access_tables_all_key(self) -> None:
