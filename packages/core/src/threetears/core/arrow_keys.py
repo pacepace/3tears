@@ -406,9 +406,10 @@ _ISO_INSTANT: Final = (
 )
 _OFFSET: Final = r"^(?P<sign>[+-])(?P<hours>\d{2}):?(?P<minutes>\d{2})?$"
 
-#: an instant's stored text (``threetears.core.cache.base.stored_instant``): a zoned one in UTC with its offset, a
-#: naive one its wall clock; ``%S`` carries the microseconds of a ``us`` timestamp
+#: an instant's stored text (``threetears.core.cache.base.stored_instant`` of a zoned one, ``key_text``'s): in UTC with
+#: its offset; ``%S`` carries the microseconds of a ``us`` timestamp
 _STORED_ZONED: Final = "%Y-%m-%dT%H:%M:%S+00:00"
+#: a text's date and wall clock to the second, as the general reading checks it is a real one
 _STORED_NAIVE: Final = "%Y-%m-%dT%H:%M:%S"
 _SECOND: Final = 1_000_000
 #: a zoned instant's stored text, as RE2 reads it
@@ -430,10 +431,17 @@ def _or(values: pa.Array, default: str) -> pa.Array:
 
 
 def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
-    """a column of instants as text in any ISO 8601 spelling, each as
-    :func:`~threetears.core.cache.base.stored_instant_text` keeps it: a zoned instant in UTC to the microsecond
-    (``2026-11-03T23:59:00.000000+00:00``), a naive one its wall clock to the microsecond, and text that is no instant
-    as it is. In Arrow's kernels alone, never a Python object a value.
+    """a ``timestamptz`` column's instants as text in any ISO 8601 spelling, each as
+    :func:`~threetears.core.collections.epoch_change.key_text` names it with ``instant``: in UTC to the microsecond
+    (``2026-11-03T23:59:00.000000+00:00``), one with no offset read as UTC, and text that is no instant as it is. In
+    Arrow's kernels alone, never a Python object a value.
+
+    **Why one spelling for a naive text** (2026-12-14). It was spelled as its wall clock, as an L1 keeps a naive
+    ``datetime`` (``cache.base.stored_instant_text``), while the writer's fold and its epoch records read a
+    ``timestamptz`` with no offset as UTC (``key_text(..., instant=True)``). A row a warehouse export loaded
+    (``2026-11-03T23:59:00``, zone-less) and the rail's row of the same key (``...Z``) were then two rows in a pod's
+    copy, and a delete marker of an Arrow timestamp key (``2026-11-03 23:59:00.000000``) missed the rail's row. Every
+    caller is a ``timestamptz`` key column (the copy's ``instants``, ``_compared``'s ``timestamptz``).
 
     **Why** (moved from reports' ``follower_parts.stored_instants``). The rail answers a ``timestamptz`` as the hub's
     JSON writes it (``2026-11-03T23:59:00Z``) and a change record names a key's instant as ``key_text`` does: matched
@@ -462,7 +470,17 @@ def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
         pass  # NOSILENT: a value with no offset, or no instant: the general reading below takes each
     else:
         return zoned_only
-    extended = text
+    try:
+        # every value an instant with no offset (a warehouse export's rows), read as UTC: Arrow's cast to a naive
+        # instant takes the column whole or not at all, and takes no text with an offset; 4x faster than the general
+        # reading below (200k values: 103 ms against 421 ms, Apple M4)
+        naive_only = zoned_instant_texts(pc.cast(text, pa.timestamp("us")))
+    except pa.ArrowInvalid, pa.ArrowNotImplementedError:
+        pass  # NOSILENT: a value with an offset, or no instant: the general reading below takes each
+    else:
+        return naive_only
+    # read as ``key_text`` reads it, past any space around it; a text that is no instant is kept as written
+    extended = pc.utf8_trim_whitespace(text)
     for pattern, replacement in _ISO_EXTENDED:
         extended = pc.replace_substring_regex(extended, pattern=pattern, replacement=replacement)
     found = pc.extract_regex(extended, pattern=_ISO_INSTANT)
@@ -484,12 +502,9 @@ def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
     real = pc.and_kleene(real, pc.or_kleene(pc.invert(zoned), pc.and_kleene(pc.less(off_h, 24), pc.less(off_m, 60))))
     # a date alone takes no offset (``fromisoformat`` refuses "2026-11-03+00:00")
     real = pc.and_kleene(real, pc.or_kleene(pc.invert(zoned), pc.not_equal(hour, "")))
+    # a text with no offset names UTC (its shift is none), spelled as a zoned one is
     utc = pc.cast(pc.subtract(at, pc.fill_null(shift, 0)), pa.timestamp("us", tz="UTC"))
-    spelled = pc.if_else(
-        zoned,
-        pc.strftime(utc, format=_STORED_ZONED),
-        pc.strftime(pc.cast(at, pa.timestamp("us")), format=_STORED_NAIVE),
-    )
+    spelled = pc.strftime(utc, format=_STORED_ZONED)
     stored: pa.Array = pc.if_else(pc.fill_null(real, False), spelled, text)
     return stored
 
@@ -512,9 +527,8 @@ def zoned_instant_texts(values: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray |
 
 #: Arrow's text of a decimal below ``1E-6`` (or a zero past six places): its unscaled digits in exponent form
 #: (``-1.5E-9``, ``0E-10``), the form :func:`decimal_texts` rewrites as plain digits
-#: an instant as :func:`~threetears.core.arrow_keys.stored_instants` spells it: zoned in UTC, or naive (read as UTC)
+#: an instant as :func:`~threetears.core.arrow_keys.stored_instants` spells it: in UTC (one with no offset read so)
 _SECONDS_ZONED_RE2: Final = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$"
-_SECONDS_NAIVE_RE2: Final = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}$"
 
 
 def instant_seconds(values: pa.ChunkedArray | pa.Array) -> pa.Array:
@@ -530,8 +544,6 @@ def instant_seconds(values: pa.ChunkedArray | pa.Array) -> pa.Array:
         return numbers
     else:
         text = stored_instants(column)
-        naive = pc.fill_null(pc.match_substring_regex(text, _SECONDS_NAIVE_RE2), False)
-        text = pc.if_else(naive, pc.binary_join_element_wise(text, "+00:00", ""), text)
         zoned = pc.fill_null(pc.match_substring_regex(text, _SECONDS_ZONED_RE2), False)
         text = pc.if_else(zoned, text, pa.nulls(len(text), pa.string()))
         stamps = pc.cast(text, pa.timestamp("us", tz="UTC"))

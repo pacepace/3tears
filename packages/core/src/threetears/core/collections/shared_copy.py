@@ -2719,6 +2719,7 @@ def _settled(
     instants: Collection[str] = frozenset(),
     canonical: Mapping[str, str] = EMPTY,
     unread: Collection[str] = (),
+    whole: bool = False,
 ) -> _Settled:
     """a table's pages, in order, as the rows they leave upserted and the keys deleted: each key's last page wins, and
     a key whose last page is a leave page (:data:`LEAVE`) is neither: the change leaves it as held. A key whose last
@@ -2726,7 +2727,11 @@ def _settled(
 
     An instant in the key (``instants``) is kept in one spelling, of the rows and of the keys alike, so a key a change
     record names (``key_text``: ``2026-11-03T23:59:00.000000+00:00``) finds the row the rail wrote
-    (``2026-11-03T23:59:00Z``).
+    (``2026-11-03T23:59:00Z``), and a row a warehouse export loaded (``2026-11-03T23:59:00``, read as UTC) is the
+    rail's row of that key.
+
+    A whole change of such a table (``whole``) whose rows name one key more than once keeps the newest by the row
+    epoch (:func:`_newest_first`), not by where the row sits: see there for why.
 
     :param schema: the table's columns
     :ptype schema: pa.Schema
@@ -2740,12 +2745,16 @@ def _settled(
     :ptype canonical: Mapping[str, str]
     :param unread: its columns computed in the worker (:class:`ColumnHooks`): a rows page lacking one holds it null
     :ptype unread: Collection[str]
+    :param whole: the change replaces the table whole (a checkpoint's load, a whole read)
+    :ptype whole: bool
     :return: the change settled
     :rtype: _Settled
     """
     key_schema = pa.schema([schema.field(column) for column in key])
+    by_epoch = whole and bool(instants) and EPOCH_COLUMN in schema.names
     rows: list[pa.Table] = []
     events: list[pa.Table] = []
+    epochs: list[pa.Array | pa.ChunkedArray] = []  # function-local: each event's row epoch, null for a key's
     offset = 0
     for kind, page in pages:
         if not page.num_rows:
@@ -2759,8 +2768,12 @@ def _settled(
             rows.append(page.select(schema.names).cast(schema))
             at = pa.array(np.arange(offset, offset + page.num_rows, dtype=np.int64))
             offset += page.num_rows
+            if by_epoch:
+                epochs.append(rows[-1].column(EPOCH_COLUMN))
         else:
             at = pa.nulls(page.num_rows, pa.int64())
+            if by_epoch:
+                epochs.append(pa.nulls(page.num_rows, schema.field(EPOCH_COLUMN).type))
         left = pa.array(np.full(page.num_rows, kind == LEAVE, dtype=np.bool_))
         dropped = pa.array(np.full(page.num_rows, kind == DROPS, dtype=np.bool_))
         events.append(keys.append_column(_ROW, at).append_column(_LEFT, left).append_column(_DROPPED, dropped))
@@ -2773,6 +2786,8 @@ def _settled(
         written = pa.concat_tables(rows)
         return _Settled(rows=written, deleted=key_schema.empty_table(), named=written.select(list(key)))
     happened = pa.concat_tables(events).combine_chunks()
+    if by_epoch:
+        happened = happened.take(_newest_first(happened, key, epochs))
     final = happened.take(pa.array(last_rows(happened, key)))
     final = final.filter(pc.invert(final[_LEFT])).drop_columns([_LEFT])
     upserted = pc.is_valid(final[_ROW])
@@ -2785,6 +2800,42 @@ def _settled(
         named=final.select(list(key)),
         dropped=dropped if dropped.num_rows else None,
     )
+
+
+def _newest_first(happened: pa.Table, key: Sequence[str], epochs: Sequence[pa.Array | pa.ChunkedArray]) -> pa.Array:
+    """the order a whole change's events are settled in so that each key's last is its newest by the row epoch: a key
+    whose every event carries a known epoch has those below its greatest put first (each group's order otherwise kept,
+    a stable sort), so its last is the latest of its greatest epoch; a key with any event of unknown epoch (null: a
+    full's row, a key page's) is left in its order, as the copy settles any row of unknown version. Arrow and numpy
+    over the events, never a Python object a row.
+
+    **Why** (2026-12-14). A copy kept a ``timestamptz`` key's naive text (a warehouse export's row) as its wall clock
+    and the rail's text of it in UTC: two rows for the one instant, a live row and the tombstone written over it among
+    them, and a checkpoint written then holds both. A start loading that checkpoint spells both as one key; where its
+    rows sit in a part says nothing of which was written last (a part is in key order, and the two may be in two
+    parts), so the row epoch, the copy's own newest-wins rule (:class:`_Newer`), chooses. A change that is not whole
+    keeps its pages' order: that is the order its writes were made in.
+
+    :param happened: the change's events (each page's keys, in order)
+    :ptype happened: pa.Table
+    :param key: the key's columns
+    :ptype key: Sequence[str]
+    :param epochs: each page's events' row epochs, in order, null where unknown
+    :ptype epochs: Sequence[pa.Array | pa.ChunkedArray]
+    :return: the events' order
+    :rtype: pa.Array
+    """
+    (codes,) = key_codes([happened.select(list(key))], key)
+    epoch = pa.chunked_array(epochs).combine_chunks() if epochs else pa.array([], pa.int64())
+    unknown = np.asarray(pc.is_null(epoch).to_numpy(zero_copy_only=False), dtype=bool)
+    values = np.asarray(pc.fill_null(pc.cast(epoch, pa.int64()), 0).to_numpy(zero_copy_only=False), dtype=np.int64)
+    groups = int(codes.max()) + 1 if len(codes) else 0
+    any_unknown = np.zeros(groups, dtype=bool)
+    any_unknown[codes[unknown]] = True
+    greatest = np.full(groups, np.iinfo(np.int64).min, dtype=np.int64)
+    np.maximum.at(greatest, codes[~unknown], values[~unknown])
+    last = any_unknown[codes] | (values == greatest[codes])
+    return pa.array(np.argsort(last, kind="stable"))
 
 
 def _keys_distinct(events: Sequence[pa.Table], key: Sequence[str]) -> bool:
@@ -2835,9 +2886,9 @@ def _settled_by_scope(
         for value, rows in _by_value(page, column, values):
             by_scope.setdefault(value, []).append((kind, rows))
     if not by_scope:
-        return _settled(schema, key, (), instants, canonical, unread)
+        return _settled(schema, key, (), instants, canonical, unread, whole=True)
     each = [
-        _settled(schema, key, scope_pages, instants, canonical, unread)
+        _settled(schema, key, scope_pages, instants, canonical, unread, whole=True)
         for _, scope_pages in sorted(by_scope.items(), key=lambda item: (item[0] is None, str(item[0])))
     ]
     drops = [one.dropped for one in each if one.dropped is not None]
@@ -5185,7 +5236,7 @@ def _settled_table(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Ta
     instants, canonical = tables.instants.get(table, frozenset()), tables.canonical.get(table, EMPTY)
     if whole and rule.scope_column is not None and rule.scope_column in key:
         return _settled_by_scope(schema, key, rule.scope_column, pages, instants, canonical, tables.unread(table))
-    return _settled(schema, key, pages, instants, canonical, tables.unread(table))
+    return _settled(schema, key, pages, instants, canonical, tables.unread(table), whole=whole)
 
 
 def _apply_pages(

@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: one instant in a pod's copy is one key, whichever path spelled it
+
+**Fixed** (wrong data: reports' `result_snapshots_by_id`, `source_timestamp` in its key). A pod's copy kept a
+`timestamptz` key's zone-less text (rows loaded from the warehouse's export files, `2026-11-03T23:59:00`) as its wall
+clock and the rail's `...Z` in UTC: an upsert in the other spelling added a second row, a tombstone sat beside the live
+row it replaced, and a key delete (an epoch record's `key_text`, or a delete marker's `2026-11-03 23:59:00.000000`)
+missed. `arrow_keys.stored_instants` now reads a zone-less text as UTC and spells every instant as
+`key_text(..., instant=True)` does (`...000000+00:00`), in Arrow (a column wholly zone-less by Arrow's own cast, 4x the
+general reading). A whole change (a start's checkpoint load) that holds one instant twice, an older pod's two
+spellings, keeps the newest by the row `epoch`; a row of unknown epoch is settled by its order, as before. Files on the
+volume are unchanged; a start loads an older pod's checkpoint and re-spells it, reading no L3.
+
 ### core: the writer's drift sample compares a timestamp's instant, not its text
 
 **Fixed** (cobalt dev and prod: 287-300 of 300 sampled keys "differ" on every table loaded from export files).
