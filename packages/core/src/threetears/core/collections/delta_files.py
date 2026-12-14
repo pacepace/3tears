@@ -113,7 +113,7 @@ import os
 import uuid
 import re
 from itertools import chain
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -181,6 +181,7 @@ __all__ = [
     "packed_entity_keys",
     "part_rows_of",
     "part_epochs_unknown",
+    "read_delta_file_facts",
     "read_delta_file_key_scopes",
     "read_delta_file_keys",
     "read_delta_file_states",
@@ -2619,11 +2620,86 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         keys_only=keys_only,
         clears_table=bool(prefixes.num_rows) and bool(pc.any(pc.equal(prefixes.column(PREFIX_WIDTH), 0)).as_py()),
         load=metadata.get(_LOAD_METADATA) == b"1",
-        load_form=_load_form(metadata, schema, rows, prefixes.num_rows),
+        load_form=_load_form(metadata, schema, lambda: rows.column(_DELETED_COLUMN), prefixes.num_rows),
     )
 
 
-def _load_form(metadata: Mapping[bytes, bytes], schema: Any, rows: Any, cleared: int) -> bool:
+def read_delta_file_facts(path: Path, *, state_column: str | None, table: str | None = None) -> DeltaKeyRows:
+    """what :func:`read_delta_key_rows` answers of a delta file but its rows: every word a range's verdict reads
+    (:func:`~threetears.core.collections.epoch_change.delta_range_keys`: confirmed, recreated, partial, the prefixes it
+    clears and :attr:`DeltaKeyRows.clears_table`, a load's word and form) and its prefixes, typed as that read types
+    them; :attr:`DeltaKeyRows.rows` holds no row (its columns as that read's) and :attr:`DeltaKeyRows.state_unknown`
+    none. The same checks refuse the same files: the checksum over the whole file, the format, table and write, the
+    key and state columns present. No key column is decoded; the delete flags alone, and only for a file whose form
+    could be a load's (:func:`_load_form`). Blocking: a worker process.
+
+    WHY (dev replay, 2026-12-12): after a data reset each report set's one read decoded every key of the range (15 to
+    17 million key rows, about 45 s a pod a reset, for each of 21 sets), then answered every cut "a table was reset:
+    the caller writes the cut whole" and threw the keys away. A range whose reset a caller writes whole needs each
+    record's verdict and the reset's clear, never a key: this read gives those (``moved_keys``, ``whole_on_reset``).
+
+    :param path: the file
+    :ptype path: Path
+    :param state_column: as :func:`read_delta_key_rows`'s
+    :ptype state_column: str | None
+    :param table: the table whose file it must be; None checks none
+    :ptype table: str | None
+    :return: its words and prefixes, no row
+    :rtype: DeltaKeyRows
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: as :func:`read_delta_key_rows` raises it for the file's bytes, metadata or columns
+    :raises OSError: when the volume cannot read it (an errno)
+    :raises ImportError: without pyarrow
+    """
+    if not _PYARROW:
+        raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    with _decoding(path):
+        body = _checked_ipc(path)[0]
+        schema = pa_ipc.open_file(pa.BufferReader(body)).schema
+        metadata = schema.metadata or {}
+        named, write = _checked_metadata(path, metadata, table)
+        key = tuple(json.loads(metadata[_KEY_METADATA]))
+        prefixes = file_prefixes(schema, state_column)
+        keys_only = is_keys_only(metadata)
+        stateless = keys_only and state_column is not None and state_column not in key
+        wanted = [
+            *key,
+            *(() if state_column is None or state_column in key or stateless else (state_column,)),
+            _DELETED_COLUMN,
+        ]
+        missing = [column for column in wanted if schema.get_field_index(column) < 0]
+        if missing:
+            raise KeyError(f"the file has no column {missing[0]!r}")
+        fields = [schema.field(column) for column in wanted]
+        if stateless:
+            assert state_column is not None  # noqa: S101 -- stateless says so
+            fields.insert(len(key), pa.field(state_column, pa.string()))
+        flags = pa_ipc.IpcReadOptions(included_fields=[schema.get_field_index(_DELETED_COLUMN)])
+        load_form = _load_form(
+            metadata,
+            schema,
+            lambda: pa_ipc.open_file(pa.BufferReader(body), options=flags).read_all().column(_DELETED_COLUMN),
+            prefixes.num_rows,
+        )
+    return DeltaKeyRows(
+        table=named,
+        write=write,
+        key=key,
+        state_column=state_column,
+        rows=pa.schema(fields).empty_table(),
+        prefixes=prefixes,
+        confirmed=metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3,
+        recreated=_RECREATED_METADATA in metadata,
+        recreated_partial=_RECREATED_PARTIAL_METADATA in metadata,
+        state_unknown=None if state_column is None else pa.array([], pa.bool_()),
+        keys_only=keys_only,
+        clears_table=bool(prefixes.num_rows) and bool(pc.any(pc.equal(prefixes.column(PREFIX_WIDTH), 0)).as_py()),
+        load=metadata.get(_LOAD_METADATA) == b"1",
+        load_form=load_form,
+    )
+
+
+def _load_form(metadata: Mapping[bytes, bytes], schema: Any, deleted: Callable[[], Any], cleared: int) -> bool:
     """whether a file has the form only a load request's file takes (:attr:`DeltaKeyRows.load_form`): read off its
     metadata and the delete flags already read, no other column. Blocking, beside the read.
 
@@ -2637,8 +2713,9 @@ def _load_form(metadata: Mapping[bytes, bytes], schema: Any, rows: Any, cleared:
     :ptype metadata: Mapping[bytes, bytes]
     :param schema: the file's schema
     :ptype schema: pyarrow.Schema
-    :param rows: the rows read (the delete flag among them)
-    :ptype rows: pyarrow.Table
+    :param deleted: the file's delete flags as read, asked only for a file whose other words leave the load's form
+        open (a facts read decodes that one column then, :func:`read_delta_file_facts`)
+    :ptype deleted: Callable[[], pyarrow.ChunkedArray]
     :param cleared: how many prefixes it clears
     :ptype cleared: int
     :return: whether it has the form
@@ -2653,7 +2730,7 @@ def _load_form(metadata: Mapping[bytes, bytes], schema: Any, rows: Any, cleared:
         written = (
             len(sets) <= 1
             and all(not named or list(named) == columns for named in sets)
-            and not pc.any(pc.fill_null(rows.column(_DELETED_COLUMN), False)).as_py()
+            and not pc.any(pc.fill_null(deleted(), False)).as_py()
         )
     return (plain and confirmed) or written
 

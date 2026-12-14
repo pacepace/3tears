@@ -63,7 +63,7 @@ from threetears.core.collections.file_sets import (
     FileSetVersion,
     FileSetWriter,
 )
-from threetears.core.collections.moved_keys import STOPPED_FILE_UNREAD, FileAsk, UnknownReason
+from threetears.core.collections.moved_keys import STOPPED_FILE_UNREAD, FileAsk, RangeWalks, UnknownReason
 from threetears.core.collections.moved_rows import RowsReason
 from threetears.core.coordination import KVLease
 from threetears.core.collections.cut_update_costs import CutUpdateCosts, StageCosts
@@ -1616,11 +1616,13 @@ async def _set_pass(
     specs: Mapping[str, FileSetSpec] = _NO_SPECS,
     claims: CutClaims | None = None,
     writer: FileSetWriter | None = None,
+    walks: RangeWalks | None = None,
 ) -> SetUpdate:
     """a set's pass over ``cuts`` (each ``_spec(cut)`` unless ``specs`` gives its own), each cut's choice ``choices``';
     under the caller's ``claims`` when given (``pod`` then names nothing), else under claims the pass builds over
-    ``pod``'s lease; through ``writer`` when given, else a new one."""
-    at = _at(pool, lists, volume, copy)
+    ``pod``'s lease; through ``writer`` when given, else a new one; its reads sharing the caller's pass's ``walks``
+    when given (``UpdatePass.walks``)."""
+    at = replace(_at(pool, lists, volume, copy), walks=walks)
     with copy.store.lease(at.copy.version):
         return await update_set(
             cast(KvBucketLike, positions),
@@ -2016,6 +2018,122 @@ async def test_a_cut_choosing_resets_whole_is_answered_reset_unread_and_holds_th
     assert {update.outcome.outcome for update in after.updates} == {Outcome.CURRENT}
     assert after.advanced and after.reached is not None
     assert reaches(Recorded(reached=after.reached), dict.fromkeys(SOURCES, volume.log.head()))
+
+
+def _reset(volume: _Volume, rows: Sequence[tuple[str, int]]) -> str:
+    """an operator's reset as a writer from 0.97 records it: a whole-table record of the reset's reason naming its
+    file (the empty prefix, every row of the table, then the rows written after it), folded into the lists, whose
+    entry then says reset."""
+    reset = results_delta(rows)
+    reset.prefixes = ({},)
+    volume.written += 1
+    token = volume.log.add(
+        RESULTS_TABLE,
+        whole_table=True,
+        reason=RESET_REASON,
+        delta_file=written_file(volume.root, reset, f"u{volume.written}"),
+    )
+    volume.log.fold(volume.root, list(SOURCES))
+    return token
+
+
+#: keyed commits of the reset table on each side of its reset, and of the other table, in a reset's range
+_AROUND_RESET: Final = 5
+
+
+def _reset_range(volume: _Volume, night_parts: dict[str, pa.Table]) -> None:
+    """a range holding a reset of the results (three rows written back after its clear) between keyed commits of
+    the results, and keyed commits of the LSF table: one key each."""
+    va = night_parts["VA"]["geo_id"].to_numpy()
+    for at in range(_AROUND_RESET):
+        volume.commit(RESULTS_TABLE, results_delta([("VA", int(va[10 + at]))]))
+    _reset(volume, [("VA", int(geo)) for geo in va[:3]])
+    for _at in range(_AROUND_RESET):
+        volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    for at in range(_AROUND_RESET):
+        volume.commit(LSF_TABLE, lsf_delta([("VA", at, f"VA-G{at}")]))
+
+
+async def test_a_set_whose_cuts_write_a_reset_whole_reads_no_key_of_the_reset_table(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a set's one read, for cuts that all write a reset whole, decodes a key of the table the range reset,
+    or answers any cut otherwise than a read of every key did: both cuts named, each answered ``Wrote.RESET`` with the
+    positions the range reached, nothing written, the set held where it was. The other table's keys are still read.
+    WHY (dev replay, 2026-12-12): after a data reset each set's read decoded 15 to 17 million key rows (about 45 s a pod
+    a reset, each of 21 sets), then answered every cut the reset and threw the keys away."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    _reset_range(volume, night_parts)
+
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        return VersionChoice(whole_on_reset=True)
+
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices)
+    assert done.named == ("VA", "S07")
+    by_cut = _by_cut(done)
+    for cut in ("VA", "S07"):
+        write = by_cut[cut].write
+        assert write is not None and write.wrote is Wrote.RESET and write.version is None, cut
+        assert by_cut[cut].outcome.outcome is Outcome.UNCHANGED, cut
+        assert write.costs.parts_read == 0 and write.costs.rows_read == 0, cut
+        assert write.reached is not None, cut
+        assert {table: at.partition("@")[0] for table, at in write.reached.items()} == dict.fromkeys(
+            SOURCES, volume.log.head()
+        ), cut
+        assert _files(volume, cut, "d") == [] and _files(volume, cut, "md") == [], cut
+    assert by_cut["VA"].write is not None and by_cut["S07"].write is not None
+    assert by_cut["VA"].write.reached == by_cut["S07"].write.reached
+    assert not done.advanced and done.reached == done.start
+    assert done.keys_unknown == {}
+    # the LSF table's keys alone: one a commit; none of the results' 2 x 5 keyed commits and the reset's 3 rows
+    assert done.read_costs.rows_read == _AROUND_RESET, "a key of the reset table was decoded"
+    assert done.read_costs.delta_files_read == 3 * _AROUND_RESET + 1, "every record's file judged, by its words"
+
+
+@pytest.mark.parametrize("shared_walks", [False, True], ids=["own-walks", "pass-walks"])
+async def test_a_cut_writing_a_reset_as_a_delta_beside_one_writing_it_whole_gets_every_key_of_the_range(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    shared_walks: bool,
+) -> None:
+    """Flips if a cut whose choice writes a reset as a delta (``whole_on_reset`` False) beside one writing it whole is
+    written anything but the clear and the rows a read of every key gives it, because the set's one read left the
+    reset table's keys unread: S07 writes the empty prefix and its one key written after the reset, VA is answered
+    the reset. With the pass's shared walks (``UpdatePass.walks``) the read again for S07 is never lent the set's walk
+    that left the keys unread, and takes the other table's walk lent: the reset table walked twice (its words, then
+    its keys), the other once."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    _reset_range(volume, night_parts)
+
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        return VersionChoice(whole_on_reset=cut.cut == "VA")
+
+    if shared_walks:
+        async with RangeWalks() as walks:
+            done = await _set_pass(
+                pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices, walks=walks
+            )
+            assert (walks.walked, walks.shared) == (3, 1)
+    else:
+        done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices)
+    by_cut = _by_cut(done)
+    va, s07 = by_cut["VA"].write, by_cut["S07"].write
+    assert va is not None and va.wrote is Wrote.RESET and va.costs.parts_read == 0
+    assert s07 is not None and s07.wrote is Wrote.WRITTEN and s07.costs.prefixes_written == 1
+    assert len(_files(volume, "S07", "md")) == 1 and s07.costs.rows_written == 1
+    assert _files(volume, "VA", "d") == []
+    assert not done.advanced and done.reached == done.start
 
 
 async def test_a_cuts_computed_tables_reach_that_cut_alone_on_a_set_pass(
