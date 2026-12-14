@@ -1528,8 +1528,10 @@ def _newest_reset(resets: str, read_as: str, named: str, counted: str) -> str:
 
 def reset_floor_read(table: VersionedTable, read_as: str) -> str | None:
     """the statement reading ``table``'s reset floor once, before a paged read's first statement (:class:`KnownFloor`):
-    one row, its column ``floor`` the newest reset marker's epoch (NULL for none), the table's name bound as ``$1``
-    (:attr:`VersionedTable.name`). None when the read has no one floor to know before: a table with no reset markers,
+    its column ``floor`` the newest reset marker's epoch, one row, or no row for a table never reset, the table's name
+    bound as ``$1`` (:attr:`VersionedTable.name`). ONE keyed read of the run-marker table, its key's leading
+    ``(table_name, scope, prefix)`` all bound, the newest epoch first (:func:`_newest_reset`'s read, as a statement of
+    its own so the whole-read rule sees its key). None when the read has no one floor to know before: a table with no reset markers,
     or one read under a count cut, whose floor is each row's state's (:meth:`CountCut.reset_epoch`), judged in each
     statement as before.
 
@@ -1542,7 +1544,13 @@ def reset_floor_read(table: VersionedTable, read_as: str) -> str | None:
     """
     if table.resets is None or table.counts is not None:
         return None
-    return f"SELECT {_newest_reset(table.resets, read_as, '$1', '')} AS floor"
+    schema = read_as.rsplit(".", 1)[0] + "." if "." in read_as else ""
+    marks = quoted_table(schema + table.resets)
+    return (
+        f"SELECT reset_mark.epoch AS floor FROM {marks} AS reset_mark "
+        f"WHERE reset_mark.table_name = $1 AND reset_mark.scope = chr({_TABLE_RESET_SCOPE_CODE}) "
+        f"AND reset_mark.prefix = '' ORDER BY reset_mark.epoch DESC LIMIT 1"
+    )
 
 
 def reset_cut(table: VersionedTable, row: str, read_as: str, *, floor: KnownFloor | None = None) -> str | None:

@@ -1541,7 +1541,7 @@ def _ascending_stretches(columns: Sequence[_Column], starts: np.ndarray) -> tupl
     row by row into the pair (a binary search a row, each probe a take of the key columns across the parts' chunks). A
     newest-first start back fills each state's older runs as tiers below the held ones, and its tier merges' groups are
     such neighbours: :func:`merged_order` took 40.4 s of the copy's 56.9 s of merge jobs over 108 merges (profiled),
-    the start 19.9x its bare work against its 17x bound, where the merge before the merge by key (668b43a4d) streamed
+    the start 19.9x its bare work against its 17x bound, where the merge before the merge by key (2026-12-02) streamed
     the tiers one after another. A group in run order is now one stretch, merged in ``len(parts) - 1`` compares a key
     column; parts whose keys interleave are merged as before.
 

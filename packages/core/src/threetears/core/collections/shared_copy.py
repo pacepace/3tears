@@ -3940,7 +3940,7 @@ def _sliced_batches(
     stretch a slice of the mapped parts, a record batch a part it spans, its columns the parts' own (no copy until the
     merge's file is written). A Python object a stretch and a part, never a row.
 
-    **Why** (2026-12-14, ``test_copy_start_newest_first_budget``): the merge by key (668b43a4d) gathered every merged
+    **Why** (2026-12-14, ``test_copy_start_newest_first_budget``): the merge by key (2026-12-02) gathered every merged
     row with ``arrow_keys.rows_taken`` over the group's parts, two takes of every column (a take a part, then one back
     into order), where the merge before it streamed the parts as they were. A newest-first start back fills older runs
     as tiers below the held ones, so its tier merges' orders are the identity. Measured on ``lsf_projections``' 12
