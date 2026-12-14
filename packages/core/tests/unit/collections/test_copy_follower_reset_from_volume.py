@@ -3017,6 +3017,73 @@ async def test_a_table_past_its_held_cap_waits_for_and_asks_for_only_the_states_
     assert world.l3.statements[_RESET] == 0
 
 
+async def test_keys_held_back_for_a_waiting_tables_scope_past_the_cap_wait_for_a_full_of_just_their_states(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if another table's keys held back for a scope a waiting table holds whole (the owner's ruling of
+    2026-12-14) grow past HELD_WHILE_WAITING_CAP with no end, are dropped, or send that table to reload whole or to
+    read L3: while results waits for a lost VA file, tallies' VA keys are held with it and its IL keys apply; past the
+    cap tallies waits for and asks for the full of VA alone, through the held cap's own path, and once the full is
+    published and the file is back every table equals L3, nothing read from L3."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    asks = _StatesAsks()
+    world = _World(_volume, recreate=asks)
+    await world.started()
+    world.write(_RESET, [("VA", 0, 900)])
+    lost = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
+    assert lost is not None
+    saved = (_volume / lost).read_bytes()
+    (_volume / lost).unlink()
+    await world.follower.catch_up()
+    assert lost in world.follower.status().waiting_for_file[_RESET]
+
+    # three of tallies' VA keys fit the cap: held with results' VA; its IL key applies
+    world.write(_OTHER, [("VA", geo, 700 + geo) for geo in range(3)])
+    world.write(_OTHER, [("IL", 1, 711)])
+    await world.follower.catch_up()
+    assert _OTHER not in world.follower.status().waiting_for_full
+    assert ("IL", 1, 711) in world.copy(_OTHER)
+    assert ("VA", 0, 700) not in world.copy(_OTHER)
+
+    # a fourth passes it: tallies waits for the full of VA alone, and asks the writer to fold it
+    world.write(_OTHER, [("VA", 9, 709)])
+    await world.follower.catch_up()
+    assert "held_past_cap" in world.follower.status().waiting_for_full.get(_OTHER, ""), world.follower.status()
+    for _ in range(500):
+        if world.follower.status().full_reach.get(_OTHER) == ("state:VA",) and asks.states:
+            break
+        await asyncio.sleep(0.01)
+    assert world.follower.status().full_reach.get(_OTHER) == ("state:VA",), world.follower.status().full_reach
+    assert {(table, states) for table, states, _ in asks.states} == {(_OTHER, frozenset({"state:VA"}))}, asks.states
+
+    # the writer folds tallies' VA past the newest change heard; its IL part stays at the version it was folded at
+    newest = f"inc:{world.log.count[_OTHER]}"
+    held = world.l3.held(_OTHER)
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _OTHER: FullTable(
+                version=newest,
+                parts=(
+                    write_full_part(_volume, _OTHER, "state:VA", _part_rows([r for r in held if r[0] == "VA"]), newest),
+                    write_full_part(
+                        _volume, _OTHER, "state:IL", _part_rows([("IL", i, 20 + i) for i in range(4)]), "inc:1"
+                    ),
+                ),
+            )
+        },
+    )
+    await world.reloaded(_OTHER)
+    (_volume / lost).write_bytes(saved)
+    async with asyncio.timeout(10):
+        while _RESET in world.follower.status().waiting_for_file:
+            await asyncio.sleep(0.01)
+    assert await world.follower.catch_up()
+    assert world.same(), "a key held back for the wait was lost"
+    assert world.l3.statements[_RESET] == world.l3.statements[_OTHER] == 0
+
+
 async def test_a_lost_file_merged_into_a_held_past_cap_wait_whose_states_are_not_yet_named_reloads_only_their_states(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1375,6 +1375,19 @@ def _write_parked(state: _TableState, held: frozenset[str] | None) -> Any:
     return parked if any(batch is parked for batch in state.heard) else None
 
 
+def _forgotten(state: _TableState) -> tuple[Any, ...]:
+    """the keys a table's wait past the held cap forgot, until the worker names their states (:attr:`FullWait.judge`):
+    the copy lacks their changes until the full of those states reloads, so they hold their states as keys heard do.
+
+    :param state: the table's state
+    :ptype state: _TableState
+    :return: the batches, read-only; empty for none
+    :rtype: tuple[pyarrow.Table, ...]
+    """
+    after = state.full_after
+    return after.judge if after is not None and after.judge else ()
+
+
 def _unparked(state: _TableState, held: frozenset[str] | None) -> tuple[Any, ...]:
     """a table's batches heard, less the one parked behind a write while it holds ``held`` (:func:`_write_parked`).
 
@@ -3922,6 +3935,9 @@ class CopyFollower:
         #: the tables whose loads' waits hold only their own states as this pass took its keys, onto those states
         #: (:meth:`_light_holds`): read-only, replaced whole by the pass, the owner's
         self._wait_held: Mapping[str, frozenset[str]] = frozen()
+        #: by table not waiting, the keys it holds back for scopes a waiting table holds whole, as the last pass counted
+        #: them (:meth:`_held_for_waits`): read-only, replaced whole by the pass, the owner's
+        self._held_for_waits_counts: Mapping[str, int] = frozen()
         #: by table, the writer's last answer to the ask for the states a wait past the held cap reloads
         #: (:meth:`_ask_for_states`): read-only, replaced whole, logged only when it changes
         self._states_asked: Mapping[str, str] = frozen()
@@ -4837,6 +4853,53 @@ class CopyFollower:
             table, "held_past_cap", self._registry.generation_marks.highest_heard(table), name_states=True
         )
         self._end_held_count(table)
+
+    async def _held_for_waits(self, waits: frozenset[str]) -> bool:
+        """count, for each table on delta files that does not wait, the keys it holds back for ``waits`` (the scopes a
+        waiting table holds whole, :meth:`_frozen_scopes`) against :data:`HELD_WHILE_WAITING_CAP`, as a waiting table's
+        own held changes count; past it the table stops holding them and waits for the writer's full of the states the
+        keys it forgets name, through the same loud path (:meth:`_held_past_cap`: said at WARNING, the writer asked to
+        fold those states, nothing read from L3), never a silent drop and never a whole table's reload when its keys
+        name their states. Without fulls for it, it keeps holding, said at WARNING once a cap's worth.
+
+        **Why** (the owner's ruling of 2026-12-14): a scope held whole holds every table's keys of it while one table
+        waits, and the wait may be long (a writer recreating a file, a full not yet published); with no bound the other
+        tables' held keys grew with no end. Counted one count a state over the table's keys heard, Arrow on a thread
+        (:func:`~threetears.core.collections.copy_key_work.heard_scope_counts`), never one a key, and one count an epoch
+        over its changes held by file name. Only while some scope is held whole: a pass with no wait counts nothing.
+
+        :param waits: the scopes waiting tables hold whole
+        :ptype waits: frozenset[str]
+        :return: whether a table began to wait for its full
+        :rtype: bool
+        """
+        counts: dict[str, int] = {}  # function-local: one a table
+        went = False
+        for name, table in sorted(self._tables.items()):
+            state = self._states[name]
+            if not table.delta_files or table.scope is None or table.scope_in_key is None or state.waiting:
+                continue
+            column = table.key[table.scope_in_key]
+            prefix = table.scope[1]
+            named = await asyncio.to_thread(
+                heard_scope_counts, [(prefix, batch.column(column)) for batch in state.heard if batch.num_rows]
+            )
+            # the keys heard as keys of those scopes, and the changes held by file name that may name one of them (left
+            # in their files while the wait holds them, _take_held_files), each by its keys, as a load's wait counts
+            # them (_parked)
+            held = sum(count for scope, count in named if scope in waits) + sum(
+                entry.keys for entry in state.files_heard.values() if entry.states is None or entry.states & waits
+            )
+            if not held:
+                continue
+            counts[name] = held
+            if held > HELD_WHILE_WAITING_CAP:
+                before = self._held_for_waits_counts.get(name, 0)
+                cap = HELD_WHILE_WAITING_CAP
+                self._held_past_cap(name, held, crossed=before <= cap or (held - 1) // cap != (before - 1) // cap)
+                went = went or self._states[name].waiting
+        self._held_for_waits_counts = frozen(counts)
+        return went
 
     def _parked(self, table: str, keys: int) -> None:
         """a pass put back the keys of the states ``table``'s loads' waits hold (:meth:`_light_holds`), just now as its
@@ -9453,6 +9516,12 @@ class CopyFollower:
             step = time.monotonic()
             known = await self._heard_scopes(first, drain=False)
             waits = self._frozen_scopes(known) if scoped is not None else frozenset()
+            if waits and await self._held_for_waits(waits):
+                # a table past the cap for what it held back now waits for its full: what it forgot holds its states
+                known = await self._heard_scopes(first, known, drain=False)
+                waits = self._frozen_scopes(known)
+            elif not waits:
+                self._held_for_waits_counts = frozen()
             steps["frozen_scopes"] = time.monotonic() - step
             # the oldest changes held by file name (decision 58), a pass's bound of keys, read and judged in the worker:
             # after the stamp, so the states a write or a wait holds are left in their files, never read to be put back
@@ -10573,8 +10642,14 @@ class CopyFollower:
             if table.scope is None or table.scope_in_key is None:
                 continue
             judged = known.tables.get(name, (frozenset(), frozenset()))[0]
-            # a batch parked for a load's wait names only the states the wait holds already (_take)
-            batches = [batch for batch in state.heard if id(batch) not in judged and batch is not state.parked]
+            # a batch parked for a load's wait names only the states the wait holds already (_take); the keys a wait
+            # past the held cap forgot hold their states until the worker names them for the reload
+            # (_judge_held_states)
+            batches = [
+                batch
+                for batch in (*state.heard, *_forgotten(state))
+                if id(batch) not in judged and batch is not state.parked
+            ]
             if batches:
                 due.append((table, batches))
         return due
@@ -10675,8 +10750,10 @@ class CopyFollower:
             )
             at = table.scope_in_key
             column = table.scope[0]
-            # a batch parked for a load's wait names only the states the wait holds (_take)
-            batches = tuple(batch for batch in state.heard if batch is not state.parked)
+            # a batch parked for a load's wait names only the states the wait holds (_take); the keys a wait past the
+            # held cap forgot name the states it reloads, held until the worker names them (_judge_held_states): until
+            # then the copy lacks those changes, so their states are not labelled current
+            batches = tuple(batch for batch in (*state.heard, *_forgotten(state)) if batch is not state.parked)
             if at is not None:
                 judged, named = known.tables.get(name, (frozenset(), frozenset()))
                 scopes.update(named)
