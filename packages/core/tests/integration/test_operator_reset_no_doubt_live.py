@@ -3,7 +3,7 @@
 The owner's ruling of 2026-12-14 (``diagnosis-reset-leaves-states-withheld``, option B): an operator's ``TRUNCATE`` (or
 a table the hub created or recreated) writes its reset marker stamped ``OPERATOR_RESET_VERSION`` where the run-marker
 table holds the write-version column, unstamped where it does not, through the catalog read
-``record_table_reset`` makes; and the writer's read of a withheld state's markers (``delta_fold._newest_unstamped``)
+``record_table_reset`` makes; and the writer's read of a withheld state's markers (``run_markers.newest_unstamped_clear``)
 leaves out every unstamped clear older than that reset. On PostgreSQL and YugabyteDB alike: the catalog read answers,
 the marker is written as the ruling says, and the markers' read is one statement planned through the run-marker
 table's key, seeded past where the planner would rather scan.
@@ -20,8 +20,7 @@ from typing import Any
 import asyncpg
 import pytest
 
-from threetears.core.collections.delta_fold import _newest_unstamped
-from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
+from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA, newest_unstamped_clear
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import row_versions
 from threetears.core.ddl.run_markers import (
@@ -155,14 +154,14 @@ async def test_an_operator_s_reset_is_stamped_and_ends_the_doubt_of_older_clears
     await conn.execute("ANALYZE " + RUN_MARKERS_TABLE)
 
     reader = _Reader(conn, yugabyte)
-    assert await _newest_unstamped(reader, _NAME, None, "IL") == _BASE + 5, "the clear before any reset"
+    assert await newest_unstamped_clear(reader, _NAME, None, "IL") == _BASE + 5, "the clear before any reset"
 
     assert await record_table_reset(conn, f"{schema}.{_NAME}", _BASE + 1_000)
     await conn.execute(f"TRUNCATE TABLE {schema}.{_NAME}")
     assert await _markers(conn) == [(TABLE_RESET_SCOPE, _BASE + 1_000, OPERATOR_RESET_VERSION)]
 
     reader = _Reader(conn, yugabyte)
-    assert await _newest_unstamped(reader, _NAME, None, "IL") is None, "a clear older than the reset still doubts"
+    assert await newest_unstamped_clear(reader, _NAME, None, "IL") is None, "a clear older than the reset still doubts"
     assert len(reader.sent) == 1, "the markers' read is more than one statement"
     sql, params = reader.sent[0]
     plan = await explain_statement(conn, sql, *params)
@@ -171,7 +170,7 @@ async def test_an_operator_s_reset_is_stamped_and_ends_the_doubt_of_older_clears
     # a dead write's clear with no write version after the reset doubts as ever
     await conn.execute(marker, _NAME, _BASE + 2_000, "IL")
     await conn.execute(table_reset_marker_sql(), _NAME, _BASE + 1_500)
-    assert await _newest_unstamped(_Reader(conn, yugabyte), _NAME, None, "IL") == _BASE + 2_000
+    assert await newest_unstamped_clear(_Reader(conn, yugabyte), _NAME, None, "IL") == _BASE + 2_000
 
 
 async def test_an_operator_s_reset_is_unstamped_where_the_expand_step_has_not_run(schemas: _Schemas) -> None:

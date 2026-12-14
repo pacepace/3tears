@@ -845,7 +845,7 @@ RUN_MARKER_VERSION: Final[str] = "source_version"
 #: a ``TRUNCATE``, or a table the hub created or recreated), no write's. WHY 0: every scope's committed bound is at
 #: least 0, so :class:`CountCut` counts it for every scope exactly as it counts NULL, and a read that judges no cut never
 #: reads the column; what it adds is that it is stamped, so :meth:`CountCut.doubts` never takes it for a dead write's
-#: clear, and it ends the doubt of every unstamped clear older than it (``delta_fold._newest_unstamped``)
+#: clear, and it ends the doubt of every unstamped clear older than it (``run_markers.newest_unstamped_clear``)
 OPERATOR_RESET_VERSION: Final[int] = 0
 
 

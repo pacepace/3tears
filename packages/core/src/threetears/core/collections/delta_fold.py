@@ -303,11 +303,11 @@ from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE, Unsettl
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.retry_waits import RETRY_WAITS
+from threetears.core.collections.run_markers import newest_unstamped_clear
 from threetears.core.collections.volume_lookup import directory_on_volume, file_on_volume, files_on_volume
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks, computed_reach
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN
-from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
 from threetears.core.collections.delta_keep import (
     DeltaKeepRule,
     KeepNewestUnits,
@@ -354,15 +354,13 @@ from threetears.core.collections.scope_epochs import EpochSnapshot, _held_scope
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError
-from threetears.core.keyed import AnyOf, KeyBatch, Sort, keyset_rows, read_keyed_arrow
+from threetears.core.keyed import KeyBatch, read_keyed_arrow
 from threetears.core.keyed.prefix_pages import read_prefix_pages_arrow
 from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, keyset_scope_values
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.protocol import ArrowL3Reader
 from threetears.core.sql_fragments import quote_identifier
 from threetears.interfaces.keyed.keys import (
-    OPERATOR_RESET_VERSION,
-    RUN_MARKER_VERSION,
     CountCut,
     counting,
     versioned_table,
@@ -6549,53 +6547,6 @@ _UNSTAMPED_EXIT: Final = (
 )
 
 
-async def _newest_unstamped(l3: Any, name: str, schema: str | None, text: str) -> int | None:
-    """the epoch of the newest marker no write version names that applies to the state ``text`` of the table its
-    markers name ``name``: its run markers and the table's resets, read by the run markers' key ``(table_name,
-    scope)``; the rows read are the state's markers and the table's resets alone, never another state's. None of
-    them older than the table's newest operator's reset (:data:`OPERATOR_RESET_VERSION`), which that same read holds."""
-    # the markers are in the table's own schema: named as the table is read (bare, by the session's search path)
-    if schema is None:
-        rows = await keyset_rows(
-            l3,
-            RUN_MARKERS_TABLE,
-            columns=("scope", "prefix", "epoch", RUN_MARKER_VERSION),
-            by={"table_name": name, "scope": AnyOf([text, TABLE_RESET_SCOPE])},
-            order=[Sort("scope"), Sort("prefix"), Sort("epoch", cast="bigint")],
-        )
-    else:
-        rows = await keyset_rows(
-            l3,
-            f"{schema}.{RUN_MARKERS_TABLE}",
-            columns=("scope", "prefix", "epoch", RUN_MARKER_VERSION),
-            by={"table_name": name, "scope": AnyOf([text, TABLE_RESET_SCOPE])},
-            order=[Sort("scope"), Sort("prefix"), Sort("epoch", cast="bigint")],
-        )
-    # function-local: one state's markers, each a scalar compared once. An operator's reset (stamped
-    # OPERATOR_RESET_VERSION, a TRUNCATE or a table the hub created or recreated) counts for every state, so every read
-    # hides each version older than it: an unstamped clear older than the newest one hid nothing a read still reads, and
-    # is no doubt (CountCut's "a clear no write version names"). Strictly older: one at the same stamp is still doubted
-    operator = max(
-        (
-            int(row["epoch"])
-            for row in rows
-            if row["scope"] == TABLE_RESET_SCOPE
-            and row["prefix"] == ""
-            and row[RUN_MARKER_VERSION] is not None
-            and int(row[RUN_MARKER_VERSION]) == OPERATOR_RESET_VERSION
-        ),
-        default=None,
-    )
-    epochs = [
-        int(row["epoch"])
-        for row in rows
-        if row[RUN_MARKER_VERSION] is None
-        and (row["scope"] == text or row["prefix"] == "")
-        and (operator is None or int(row["epoch"]) >= operator)
-    ]
-    return max(epochs) if epochs else None
-
-
 async def _committed_since(
     reader: _Reader, table: FoldedTable, cut: CountCut, scope: str, unstamped: int
 ) -> int | None:
@@ -6633,8 +6584,9 @@ async def _unstamped_doubts(
     """of ``scopes`` (a table's withheld states, as the writer's record names them), those whose parts a read under
     ``cut`` would build on a guess: a clear no write version names may have hidden their committed rows for a write
     that never committed them (:meth:`~threetears.interfaces.keyed.keys.CountCut.doubts`). Each state: one keyed read
-    of its markers (:func:`_newest_unstamped`) and, only when one no version names is found, the state's versions
-    from it up (:func:`_committed_since`). A state with no such marker costs one read of its own markers.
+    of its markers (:func:`~threetears.core.collections.run_markers.newest_unstamped_clear`) and, only when one no
+    version names is found, the state's versions from it up (:func:`_committed_since`). A state with no such marker
+    costs one read of its own markers.
 
     :param reader: how L3 is read
     :ptype reader: _Reader
@@ -6658,7 +6610,7 @@ async def _unstamped_doubts(
     doubted: set[str] = set()
     for scope in sorted(scopes):
         text = scope.removeprefix(prefix)
-        unstamped = await _newest_unstamped(reader.l3, declared.name, schema, text)
+        unstamped = await newest_unstamped_clear(reader.l3, declared.name, schema, text)
         since = None if unstamped is None else await _committed_since(reader, table, cut, scope, unstamped)
         if cut.doubts(unstamped, since, moved_past=epochs.get(scope, 0) > cut.committed_bound(text)):
             doubted.add(scope)

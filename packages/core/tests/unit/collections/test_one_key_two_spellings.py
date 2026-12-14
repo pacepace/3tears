@@ -31,7 +31,7 @@ import pytest
 
 pa = pytest.importorskip("pyarrow")
 
-from threetears.core.backends.arrow_reply import _rail_value  # noqa: E402
+from threetears.core.backends.arrow_reply import l3_fetch_arrow  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, read_delta_table, write_delta_file  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.epoch_change import key_text  # noqa: E402
@@ -83,12 +83,24 @@ def _export_rows(root: Path, votes: int, deleted: bool = False) -> Any:
     return _saved(root, delta, f"export-{votes}").select(_SCHEMA.names)
 
 
-def _rail_rows(votes: int, deleted: bool = False) -> Any:
+class _DirectPool:
+    """an L3 answering its rows as Python objects, as a direct pool does: ``l3_fetch_arrow`` spells them as the rail's
+    reply carries them."""
+
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        """the one instant, as asyncpg answers a ``timestamptz``: an aware ``datetime``."""
+        return [{"source_timestamp": _AT}]
+
+
+async def _rail_rows(votes: int, deleted: bool = False) -> Any:
     """one row as L3 answers it through the rail (its JSON's text of a ``timestamptz``: UTC as ``Z``)."""
+    spelled = await l3_fetch_arrow(
+        _DirectPool(), "SELECT source_timestamp FROM snaps", types={"source_timestamp": pa.string()}
+    )
     return pa.table(
         {
             "state": ["VA"],
-            "source_timestamp": [_rail_value(_AT, pa.string())],
+            "source_timestamp": spelled.column("source_timestamp"),
             "candidate_id": pa.array([1], pa.int64()),
             "votes": pa.array([votes], pa.int64()),
             "is_deleted": [deleted],
@@ -121,10 +133,10 @@ async def backend(store: SharedArrowStore) -> AsyncIterator[SharedCopyBackend]:
         await made.close()
 
 
-def test_the_production_spellings_are_the_ones_suspected(tmp_path: Path) -> None:
+async def test_the_production_spellings_are_the_ones_suspected(tmp_path: Path) -> None:
     """The texts each path makes, pinned so the tests below are of the real spellings (not a finding by itself)."""
     assert _export_rows(tmp_path, 1)["source_timestamp"].to_pylist() == ["2026-11-03T23:59:00"]
-    assert _rail_rows(1)["source_timestamp"].to_pylist() == ["2026-11-03T23:59:00Z"]
+    assert (await _rail_rows(1))["source_timestamp"].to_pylist() == ["2026-11-03T23:59:00Z"]
     assert key_text(_AT, instant=True) == key_text("2026-11-03T23:59:00", instant=True)
 
 
@@ -134,9 +146,9 @@ async def test_an_upsert_of_one_instant_in_the_other_spelling_leaves_one_row(
 ) -> None:
     """Flips if the copy holds an export-file row and a rail row of one key as two rows. A tombstone (``is_deleted``)
     is such an upsert: two rows leave the old one counted live."""
-    rows = (_export_rows(tmp_path, 10), _rail_rows(11, deleted=True))
+    rows = (_export_rows(tmp_path, 10), await _rail_rows(11, deleted=True))
     if first == "rail":
-        rows = (_rail_rows(10), _export_rows(tmp_path, 11, deleted=True))
+        rows = (await _rail_rows(10), _export_rows(tmp_path, 11, deleted=True))
     await backend.apply([ChangePage(ROWS, "snaps", rows[0])])
     await backend.apply([ChangePage(ROWS, "snaps", rows[1])])
     held = _held(store)
@@ -163,7 +175,7 @@ async def test_a_delete_marker_of_an_arrow_timestamp_key_removes_a_rail_row(
     """Flips if a delete marker a delta file holds of a key table with a zone-less Arrow timestamp
     (``TableDelta.deletes`` -> ``delta_files._marker_table``: Arrow's own cast to text, ``2026-11-03 23:59:00.000000``)
     misses the row the rail wrote (``...Z``)."""
-    await backend.apply([ChangePage(ROWS, "snaps", _rail_rows(10))])
+    await backend.apply([ChangePage(ROWS, "snaps", await _rail_rows(10))])
     keys = pa.table(
         {
             "state": ["VA"],
