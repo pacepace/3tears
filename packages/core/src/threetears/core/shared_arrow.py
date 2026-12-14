@@ -141,7 +141,7 @@ from threetears.core.process_memory import (
     start_memory_report,
     unregister_holders,
 )
-from threetears.core.processes import exit_with_parent, name_process, start_worker_server
+from threetears.core.processes import exit_with_parent, freeze_start_heap, name_process, start_worker_server
 from threetears.interfaces.errors import PicklesWhole, sendable_error
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
 from threetears.observe.metrics import counter, gauge, histogram
@@ -6186,7 +6186,8 @@ def _worker_start(
     a killed serving process while any worker lives), names itself, reports its memory under its pool's role
     (:func:`~threetears.core.process_memory.start_memory_report`), traces its jobs' allocations where the pool asks
     (:func:`~threetears.core.process_workers.trace_job_allocations`), runs the pool's own initializer, then waits for
-    the rest of its generation and keeps one lifeline of its own.
+    the rest of its generation and keeps one lifeline of its own; last, it freezes what it holds out of the collector
+    (:func:`~threetears.core.processes.freeze_start_heap`).
 
     Waiting at ``together`` (a barrier of the generation's workers) holds every worker in its start until all are
     up, so no worker answers a job before the last is forked: the executor forks a process per submission while none
@@ -6232,6 +6233,9 @@ def _worker_start(
                 lifeline.close()
         kept = _LIFELINE.get(None, lambda: lifelines[place])
         atexit.register(_say_goodbye, kept)
+    # last, after the initializer: the release in place after a job (_release_private) then walks only what jobs made,
+    # never the start heap (115-146 ms a release on a hub broker worker's 755,000 objects; freeze_start_heap's why)
+    freeze_start_heap()
 
 
 def _said_goodbye(reader: multiprocessing.connection.Connection) -> bool:
