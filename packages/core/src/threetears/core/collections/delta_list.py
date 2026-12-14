@@ -421,7 +421,7 @@ def delta_list_entry(position: int, change: EpochChange) -> _Entry:
         change.whole_table,
         reset,
         change.keys_unknown,
-        change.cleanup_floor is not None,
+        change.cleanup,
         change.s_min,
         change.s_max,
         None,

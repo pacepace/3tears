@@ -374,8 +374,7 @@ class _ChangeLogFeed:
         # WHY the anchor too: heard as a load it would pause cleanup for quiet_after at every anchor, for no write at
         # all
         if record and all(
-            isinstance(each, EpochChange) and (each.cleanup_floor is not None or each.table == LOG_ANCHOR_TABLE)
-            for each in record
+            isinstance(each, EpochChange) and (each.cleanup or each.table == LOG_ANCHOR_TABLE) for each in record
         ):
             return
         self._stir()

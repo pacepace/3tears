@@ -1448,7 +1448,7 @@ class CollectionRegistry:
                 # record is bounded (256 KiB, about 4,000 keys), a walk of them is not (150 records of a 600,000-key
                 # commit held the loop seconds in one turn, the loop-stall guard, 2026-11-25)
                 await asyncio.sleep(0)
-            if change.cleanup_floor is not None and not marks.heard_in_full(table_name, change.token):
+            if change.cleanup and not marks.heard_in_full(table_name, change.token):
                 # quiet-time cleanup's own commit costs a copy nothing: every row it removed is stamped below its floor
                 # F, so no reader of this registry loses anything, and its notes are never walked (one l3.noted_keys
                 # read a batch on every pod, and a load overlapping the batch would name its keys in the bracket with

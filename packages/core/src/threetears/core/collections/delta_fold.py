@@ -2300,7 +2300,9 @@ class DeltaFolds:
                 # start fails, nothing folded past the record, nothing read. A reset naming its file (the clear, then
                 # its rows; or the hub's owed clear) is re-learned below as any commit's and folded over the old parts
                 raise self._met_fileless(name, fileless)
-            unnamed = [change.token for change in walk.changes if change.delta_file is None]
+            # a write naming no file (EpochChange.fileless_write): quiet-time cleanup's own delete is none, as the copies'
+            # catch-up reads it, so a start after a quiet stretch with cleanup owes no recovery for it
+            unnamed = [change.token for change in walk.changes if change.fileless_write]
             # THE RULE THIS RELIES ON (as _recover_table's): the recovery owed here vouches past every record naming no
             # file, from the delta files the full does not cover alone, ONLY because every committed row of a
             # delta-file table has its delta file saved before its commit (decision 11), or arrived by a reset (owed a
@@ -2338,6 +2340,10 @@ class DeltaFolds:
             files: dict[str, str] = {}
             newest: dict[str, EpochChange] = {}
             for change in walk.changes:
+                if change.cleanup:
+                    # quiet-time cleanup's own delete: it names no file and moves no row the full holds, so nothing of
+                    # it is re-learned (EpochChange.cleanup)
+                    continue
                 assert change.delta_file is not None  # noqa: S101 -- refused above
                 files[change.delta_file] = change.token  # a commit of several records: its newest
                 newest[change.delta_file] = change
@@ -3825,8 +3831,9 @@ class DeltaFolds:
         restored record (:attr:`~threetears.core.collections.epoch_change.EpochChange.restored`) owes the table a
         recovery by key from its unfolded delta files, which publishes every part at the table's newest epoch, so at or
         past that record; a reset owes it a fresh start, as the writer's start does (:meth:`_relearn`). A record naming
-        no file that is neither (a lost write's, a broker's) keeps today's reading: the full is never moved past it,
-        and no recovery is owed for a restored record beside it (the guard below).
+        no file that is neither, nor quiet-time cleanup's own delete (a lost write's, a broker's:
+        ``EpochChange.fileless_write``), keeps today's reading: the full is never moved past it, and no recovery is
+        owed for a restored record beside it (the guard below).
 
         WHY: a copy hearing a restored record reads nothing from L3, so no pod pays bracket-sized L3 reads for one
         fault; it waits for the writer's full at or past it, and asks for it once (:meth:`full_owed`, which runs this
@@ -8499,8 +8506,9 @@ def _stale_scopes(entry: FullTable, incarnation: str, first_seq: int, last_seq: 
 
 def _held_back(table: str, walk: EpochWalk, where: Mapping[str, Any]) -> bool:
     """whether a restored record's recovery of ``table`` is held back: ``walk`` holds a record naming no delta file that
-    no restore wrote, a write the delta files may not hold, so the full is never vouched past it. Said at WARNING and
-    counted (``delta_fold_restored_held_total``) when it is; the one place both guards judge and say it.
+    no restore wrote and that is not quiet-time cleanup's own delete (``EpochChange.fileless_write``), a write the
+    delta files may not hold, so the full is never vouched past it. Said at WARNING and counted
+    (``delta_fold_restored_held_total``) when it is; the one place both guards judge and say it.
 
     :param table: the table
     :ptype table: str
@@ -8511,7 +8519,9 @@ def _held_back(table: str, walk: EpochWalk, where: Mapping[str, Any]) -> bool:
     :return: whether it is held back
     :rtype: bool
     """
-    unmarked = [change.token for change in walk.changes if change.delta_file is None and not change.restored]
+    # a write naming no file (EpochChange.fileless_write, which leaves quiet-time cleanup's own delete out) that no
+    # restore wrote
+    unmarked = [change.token for change in walk.changes if change.fileless_write and not change.restored]
     if not unmarked:
         return False
     _RESTORED_HELD.labels(table=table).inc()

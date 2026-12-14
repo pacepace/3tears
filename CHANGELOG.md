@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: quiet-time cleanup's own records are no lost log to the writer
+
+**Fixed** (cobalt dev 2026-12-14: a writer started after a frozen, quiet stretch with cleanup running said "a folded
+table's epoch log was lost" for `lsf_projections`, counted `delta_fold_recoveries_total{why="log_lost"}`, and ran a
+recovery that read 0 keys and republished the same full). Cleanup's delete commits name no delta file by design
+(`EpochChange.cleanup_floor`) and move no row any reader sees; the copies' catch-up already marked them applied
+reading nothing, but the writer's start (`DeltaFolds._relearn`) and the restored record's guard (`_held_back`, asked
+by `_restored_past` and `_held_past`) counted any record naming no file as a write the delta files may not hold. One
+test now serves every reader: `EpochChange.cleanup` (the copies' catch-up, `DeltaFileRecord.cleanup`, the durable
+list's entry, the cleanup timer's stir) and `EpochChange.fileless_write` (a record naming no file that is not
+cleanup's: the writer's start and the restored guard). A real write naming no file still owes the `log_lost` recovery,
+said at WARNING with its token, as before.
+
 ### core: a cut's full reserves its own parts' bytes and grows as it writes; the piece server queues workers
 
 **Fixed** (reports' dev pods, 2026-12-14, after the 2026.11.03 history load: every cut of race detail was refused
