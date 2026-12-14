@@ -49,6 +49,7 @@ from threetears.enforcement.dict_state_detection.mutation import (
     is_non_serving,
     without_call_scoped,
 )
+from threetears.enforcement.dict_state_detection.walked import WalkedTrees
 from threetears.enforcement.dict_state_detection.walkers import (
     filter_against_allowlist,
     find_dict_state_violations,
@@ -86,9 +87,13 @@ def run_dict_state_enforcement(
 
     src_roots = _resolve_src_roots(config)
     aggregated: list[Violation] = []
+    # one parse of each root set, and one call-scope proof, shared by every walk of this run: each walk parsing
+    # and proving on its own took the repo's own check past 600 s on a slow host (2026-12-14)
+    walked = WalkedTrees(src_roots)
+    immutable = walked if config.immutable_roots == src_roots else WalkedTrees(config.immutable_roots)
 
     if walker in {"detect", "all"}:
-        detection = find_dict_state_violations(src_roots, config.repo_root)
+        detection = find_dict_state_violations(src_roots, config.repo_root, walked)
         detection = [
             violation for violation in detection if not is_non_serving(violation.file, config.non_serving_roots)
         ]
@@ -100,7 +105,7 @@ def run_dict_state_enforcement(
         )
         if config.immutable_widened:
             # decision 46: an object that lives and dies inside one call is no persistent state
-            true_violations = without_call_scoped(true_violations, src_roots)
+            true_violations = without_call_scoped(true_violations, src_roots, walked)
         aggregated.extend(true_violations)
         if config.immutable_roots:
             mutated = find_mutated_state_violations(
@@ -108,6 +113,7 @@ def run_dict_state_enforcement(
                 config.repo_root,
                 widened=config.immutable_widened,
                 non_serving=config.non_serving_roots,
+                walked=immutable,
             )
             changed, _tracked = filter_against_allowlist(
                 mutated, (), config.immutable_known_violations, config.repo_root
@@ -122,6 +128,7 @@ def run_dict_state_enforcement(
                 config.repo_root,
                 widened=config.immutable_widened,
                 non_serving=config.non_serving_roots,
+                walked=immutable,
             )
         )
         aggregated.extend(
@@ -130,6 +137,8 @@ def run_dict_state_enforcement(
                 config.allowlist,
                 config.known_violations,
                 config.repo_root,
+                # the detect walk's parse when it made one; alone, this walk streams the modules instead
+                walked if walker == "all" else None,
             )
         )
 

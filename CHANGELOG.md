@@ -17,6 +17,21 @@ never matched, never passed over. Every other column compares as before. New `ar
 instants as int64 microseconds in UTC, in Arrow's kernels). A full's fingerprint and the writer's drift sample read an
 instant through `utc_micros` too: one reading, not two; a fingerprint is unchanged (format `f2`).
 
+### enforcement: the dict-state check parses each module once a run and indexes each module once, same findings
+
+**Fixed** (2026-12-14). 3tears' own `test_no_unexplained_raw_dict_state` took 262-369 s on the pool and passed its
+600 s cap on two hosts. The call-scope proof re-walked a whole module for every reference to a class or function (its
+imports, its top-level bindings) and a whole function for every local it followed; each walk of a run also parsed its
+roots again (the shared parse cache holds the first 8 MiB of source) and the proof ran twice over the same trees. Now
+each module's imports and top-level bindings and each function's reads and bindings are indexed once a run, and one
+`WalkedTrees` (new, `threetears.enforcement.dict_state_detection`) holds a run's parse of its roots and its call-scoped
+classes for every walk that shares them. The walker's raw output over 3tears (every candidate, every class verdict,
+every finding) is byte-identical before and after. The test now takes about 21 s locally (196 s before, measured the same way) and 27-69 s on the pool.
+**Added:** an optional `walked` argument to `find_dict_state_violations`, `find_stale_allowlist_entries`,
+`find_mutated_state_violations`, `find_stale_immutable_debts` and `without_call_scoped`. Handed a parse of other
+roots, each raises `ValueError`. Counted guards in `packages/enforcement/tests/dict_state_detection/test_walk_cost.py`:
+one parse request a module a run, and as many whole-module walks for twenty uses of a class as for two.
+
 ### core: a load of a delta-file table past the broker's prefix bound is refused before anything is sent
 
 **Fixed** (lost-log diagnosis, 2026-12-14; owner ruling the same day). The hub's broker records an `l3.load_files`
