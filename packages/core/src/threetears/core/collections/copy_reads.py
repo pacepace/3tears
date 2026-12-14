@@ -27,7 +27,7 @@ publish retires it meanwhile).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol
 
@@ -618,7 +618,13 @@ class ClearedRead:
 
 
 async def cleared_rows(
-    reads: CopyReads, table: FollowedTable, prefixes: Sequence[Mapping[str, str]], out: Sequence[str]
+    reads: CopyReads,
+    table: FollowedTable,
+    prefixes: Sequence[Mapping[str, str]],
+    out: Sequence[str],
+    *,
+    read: Callable[[FollowedTable, Sequence[str], Any, Sequence[str]], Awaitable[tuple[Any, tuple[str, ...]]]]
+    | None = None,
 ) -> ClearedRead:
     """the copy's ``out`` columns of its rows under some cleared prefixes of ``table``, read by those prefixes of the
     key in query workers (``CopyReads.searched_rows_of_keys``), never L3: one job a shape of
@@ -633,15 +639,20 @@ async def cleared_rows(
     :ptype prefixes: Sequence[Mapping[str, str]]
     :param out: the columns read
     :ptype out: Sequence[str]
+    :param read: what reads one shape's prefixes in place of ``reads.searched_rows_of_keys`` (a copy follower's read
+        of a table whose full is staged and not yet landed: the staged full's rows of its states not yet landed,
+        ``CopyFollower._folded_rows_of_keys``); None for the copy's
+    :ptype read: Callable | None
     :return: the rows, the jobs made and the parts searched
     :rtype: ClearedRead
     """
+    searched_rows = reads.searched_rows_of_keys if read is None else read
     found: list[Any] = []
     parts = 0
     # the prefixes as Arrow for the worker, built in one hop for the whole epoch (14 us for 50 prefixes, 224 us for
     # 1,000, macOS arm64, 2026-12-11), where the read a state made a hop a state
     for columns, keys in await asyncio.to_thread(_prefix_reads, table.key, prefixes):
-        rows, searched = await reads.searched_rows_of_keys(table, columns, keys, out)
+        rows, searched = await searched_rows(table, columns, keys, out)
         found.append(rows)
         parts += len(searched)
     return ClearedRead(tuple(found), len(found), parts)

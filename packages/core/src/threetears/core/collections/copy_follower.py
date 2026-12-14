@@ -169,6 +169,7 @@ from threetears.core.collections.copy_key_work import (
     merged_drops_and_record,
     merged_flags,
     merged_job,
+    staged_prefix_rows_job,
     merged_rows_files,
     MERGED_KEYS,
     MERGED_SCOPES,
@@ -1626,9 +1627,9 @@ class _ReadsStagedParts(Protocol):
     SharedCopyStages``): what a merge's held rows of a table come from, read by key in the merge's worker, while its
     full is staged and not yet published (:attr:`CopyFollower._held_from_full`)."""
 
-    async def staged_full_parts(self, stage: str, table: str) -> StagedFullParts:
-        """``table``'s full staged from ``stage``, once staged, as plain data for the worker; ``LookupError`` when no
-        such reload waits to publish. On the event loop."""
+    async def staged_full_parts(self, stage: str, table: str, values: Collection[str] | None = None) -> StagedFullParts:
+        """``table``'s full staged from ``stage``, once staged, as plain data for the worker (only ``values``' parts,
+        for a full landed state by state); ``LookupError`` when no such reload waits to publish. On the event loop."""
         ...
 
 
@@ -3652,6 +3653,27 @@ def is_reload_stage(stage: str) -> bool:
     :rtype: bool
     """
     return stage.startswith(STAGE_PREFIX) and stage.endswith(_RELOAD_STAGE_SUFFIX)
+
+
+class _PreparesLanding(Protocol):
+    """a :class:`FollowerBackend` whose reload worker stages a whole table's full and publishes it a state at a time,
+    each state with the change of the pass that lands it, in one version (``copy_stages.SharedCopyStages``): what a
+    landing on the copy's worker backend is built on (:meth:`CopyFollower._reload_to_land_in_worker`)."""
+
+    async def prepare_landing(self, change: StagedChange, column: str, states: Mapping[str, str]) -> bool:
+        """give ``change`` (a whole reload's) to the reload worker held, each of ``states`` (a stage named and the
+        scope value it publishes) a change of its own; whether it was taken by state (else it is published whole)."""
+        ...
+
+    def drop_stage(self, *stages: str) -> None:
+        """drop these stages, cancelling a reload prepared from them."""
+        ...
+
+
+def _prepares_landing(backend: object) -> TypeGuard[_PreparesLanding]:
+    """whether a copy's backend publishes a reload a state at a time (:class:`_PreparesLanding`), asked afresh at each
+    call (:func:`_stages_merged_rows` says why not ``isinstance``)."""
+    return callable(getattr(backend, "prepare_landing", None))
 
 
 @runtime_checkable
@@ -6225,13 +6247,17 @@ class CopyFollower:
 
     def _lands_by_pass(self) -> bool:
         """whether a whole table's reload lands through the passes (:meth:`_stand_landing`): on a backend that reads a
-        staged full by key in this process (the in-process copy). The copy's worker backend publishes its reload
-        through its reload lane, as before.
+        staged full by key in this process (the in-process copy), or one whose reload worker stages it for the merge's
+        worker to read by key and publishes it a state at a time with a pass's change (the copy's worker backend,
+        :class:`_PreparesLanding`).
 
         :return: whether it does
         :rtype: bool
         """
-        return _reads_staged_rows(self._backend) and not _reads_staged_parts(self._backend)
+        backend = self._backend
+        if _reads_staged_parts(backend):
+            return _prepares_landing(backend)
+        return _reads_staged_rows(backend)
 
     async def _reload_to_land(
         self, table: str, one: VolumeFulls, manifest: FullManifest | None, after: FullWait
@@ -6266,6 +6292,15 @@ class CopyFollower:
             and all(part.scope is not None for part in entry.parts)
         )
         groups: Mapping[str | None, StagedChange] = frozen()
+        backend = self._backend
+        if _reads_staged_parts(backend) and _prepares_landing(backend):
+            states = None
+            if by_state:
+                assert entry is not None and held is not None  # noqa: S101 -- by_state's
+                states = sorted(
+                    {part.scope for part in entry.parts if part.scope is not None} | {s for s in held if s is not None}
+                )
+            return await self._reload_to_land_in_worker(table, one, manifest, after, backend, states)
         try:
             if by_state:
                 assert manifest is not None and entry is not None and held is not None  # noqa: S101 -- by_state's
@@ -6300,6 +6335,81 @@ class CopyFollower:
                     self._backend.drop_stage,
                     *(stage for change in found.changes for stage in (change.rows, change.keys) if stage),
                 )
+        if swapped:
+            self._reloaded_let_go(table, None)
+        self._poked.set()
+        return done
+
+    async def _reload_to_land_in_worker(
+        self,
+        table: str,
+        one: VolumeFulls,
+        manifest: FullManifest | None,
+        after: FullWait,
+        backend: _PreparesLanding,
+        states: Sequence[str] | None,
+    ) -> bool:
+        """:meth:`_reload_to_land` on the copy's worker backend: the full staged whole (each part read once, by file)
+        and given to the reload worker held, cut a part a state (:meth:`_PreparesLanding.prepare_landing`); each state
+        of ``states`` then names a stage of its own (:func:`_state_stage_name`), a change that publishes that state's
+        staged parts alone, so each lands at the cost of its own part in the pass that finds it quiet. A table the
+        backend cannot publish by state (or ``states`` None) is one whole group. The merge's worker reads the staged
+        parts of the states not yet landed by key (:meth:`_stage_merged`).
+
+        :param table: the table
+        :ptype table: str
+        :param one: the volume's fulls, of this table alone
+        :ptype one: VolumeFulls
+        :param manifest: the manifest found
+        :ptype manifest: FullManifest | None
+        :param after: the wait the full is judged against
+        :ptype after: FullWait
+        :param backend: the backend
+        :ptype backend: _PreparesLanding
+        :param states: the states the reload lands one at a time (the full's parts' and those the copy holds rows
+            of); None for the table whole
+        :ptype states: Sequence[str] | None
+        :return: whether the table no longer waits for a full (False: look again)
+        :rtype: bool
+        """
+        followed = self._tables[table]
+        try:
+            found = await one.stage(self._backend, manifest=manifest, stage_name=_reload_stage, whole_kind="recovery")
+        except FileNotFoundError as exc:
+            # NOSILENT: a newer full swept a part this one names; said in the status, looked for again
+            async with self._lock:
+                self._say_short_of_full(
+                    table, f"a part of the current full is not on the volume ({exc.filename}); looking again"
+                )
+            return False
+        if isinstance(found, FullAbsent):
+            async with self._lock:
+                self._say_short_of_full(table, found.reason)
+            return False
+        (change,) = found.changes
+        names: Mapping[str, str] = frozen()
+        if states is not None and followed.scope is not None:
+            prefix = followed.scope[1]
+            names = frozen((_state_stage_name(index)(table), scope) for index, scope in enumerate(states))
+        stages = [*_change_stages(found.changes), *names]
+        swapped = done = False
+        try:
+            column = followed.scope[0] if followed.scope is not None else ""
+            values = frozen((stage, scope[len(prefix) :]) for stage, scope in names.items()) if names else frozen()
+            by_state = await backend.prepare_landing(change, column, values)
+            groups: Mapping[str | None, StagedChange] = (
+                frozen(
+                    (scope, StagedChange(table=table, key=followed.key, rows=stage)) for stage, scope in names.items()
+                )
+                if by_state
+                else frozen([(None, change)])
+            )
+            async with self._lock:
+                swapped, done = await self._stand_landing(table, found, after, groups)
+        finally:
+            if not swapped:
+                # a stale full (reset again meanwhile), or a failed prepare or stand: its stages are never applied
+                await asyncio.to_thread(backend.drop_stage, *stages)
         if swapped:
             self._reloaded_let_go(table, None)
         self._poked.set()
@@ -12920,6 +13030,62 @@ class CopyFollower:
             return await self._full_rows_of_keys(table, full, columns, keys, self._copy_columns(table))
         return await self._copy.rows_of_keys(table, columns, keys, self._copy_columns(table))
 
+    async def _folded_rows_of_keys(
+        self, table: FollowedTable, columns: Sequence[str], keys: Any, out: Sequence[str]
+    ) -> tuple[Any, tuple[str, ...]]:
+        """the ``out`` columns of the rows some keys or key prefixes name in a table whose full is staged and not yet
+        landed (:attr:`_held_from_full`): a key of a state not yet landed off the staged full, every other off the
+        copy, by key, never the table; and the copy's parts searched. In process, off the full's stages
+        (:meth:`_full_rows_of_keys`); on the worker backend, off the reload's staged parts of the keys' states alone, in
+        a copy worker (``copy_key_work.staged_prefix_rows_job``), keys split by the key's state column.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param columns: the key columns named, a leading part of the key in key order
+        :ptype columns: Sequence[str]
+        :param keys: the keys or prefixes, ``columns`` as text
+        :ptype keys: pyarrow.Table
+        :param out: the columns read
+        :ptype out: Sequence[str]
+        :return: the rows, and the copy's parts searched
+        :rtype: tuple[pyarrow.Table, tuple[str, ...]]
+        :raises LookupError: when the backend reads no staged full by key, or a key of a full staged by state does not
+            name its state
+        """
+        full = self._held_from_full[table.name]
+        backend = self._backend
+        if not _reads_staged_parts(backend):
+            return await self._full_rows_of_keys(table, full, columns, keys, out), ()
+        whole = full.get(None)
+        staged_keys, rest = keys, keys.slice(0, 0)
+        values: tuple[str, ...] | None = None
+        if whole is None:
+            if table.scope is None or table.scope[0] not in columns:
+                raise LookupError(f"{table.name}: a key of a full staged by state names its state")
+            column, prefix = table.scope
+            values = tuple(sorted(scope[len(prefix) :] for scope in full if scope is not None))
+            mine = pc.fill_null(pc.is_in(keys.column(column), value_set=pa.array(values, pa.string())), False)
+            staged_keys, rest = keys.filter(mine), keys.filter(pc.invert(mine))
+            # only the states the keys name: never another state's parts
+            # (a value a state, never one a key)
+            values = tuple(sorted(pc.unique(staged_keys.column(column)).to_pylist())) if staged_keys.num_rows else ()
+        found: list[Any] = []  # function-local: the staged rows and the copy's
+        searched: tuple[str, ...] = ()
+        if rest.num_rows:
+            rows, searched = await self._copy.searched_rows_of_keys(table, columns, rest, out)
+            found.append(rows)
+        if staged_keys.num_rows:
+            parts = await backend.staged_full_parts(whole or next(iter(full.values())), table.name, values)
+            answer = await self._workers.run(
+                staged_prefix_rows_job, parts, table.name, tuple(columns), ipc_bytes(staged_keys), tuple(out)
+            )
+            staged = from_ipc(answer)
+            if staged.num_rows or not found:
+                found.append(staged)
+        if len(found) == 1:
+            return found[0], searched
+        return pa.concat_tables(found, promote_options="permissive"), searched
+
     def fold_onto_staged_full(self, table: str, stage: str | None, *, scope: str | None = None) -> None:
         """while ``table``'s full is staged under ``stage`` and not yet applied, take every merge's held rows of it
         (and the keys of it a pass reads by key) from that full, read by key, never from the copy's rows from before
@@ -13088,8 +13254,17 @@ class CopyFollower:
                 continue  # the whole read to come covers it
             table = self._tables[name]
             for epoch, prefixes in queued:
-                # the copy's keyed lookup (a query worker over a shared copy); its keys spelled in the worker below
-                read: ClearedRead = await cleared_rows(self._copy, table, prefixes, self._copy_columns(table))
+                # the copy's keyed lookup (a query worker over a shared copy); its keys spelled in the worker below. A
+                # table whose full is staged and not yet landed reaches the full's rows of its states not yet landed
+                # (_folded_rows_of_keys): a clear it heard after the full folds onto the full, a key the copy never
+                # held among them
+                read: ClearedRead = await cleared_rows(
+                    self._copy,
+                    table,
+                    prefixes,
+                    self._copy_columns(table),
+                    read=self._folded_rows_of_keys if name in self._held_from_full else None,
+                )
                 reads += read.reads
                 parts += read.parts
                 known = (*self._states[name].heard, *self._staged_heard.get(name, ()))
@@ -13630,15 +13805,23 @@ class CopyFollower:
         # parts, by key, never the leased version's rows from before it (_held_from_full)
         full = self._held_from_full.get(table.name)
         staged_full = None
+        staged_states: tuple[str, tuple[str, ...]] | None = None
         if full is not None:
             hands = self._backend
             if not _reads_staged_parts(hands):
                 raise LookupError(f"{table.name}: the copy's backend hands no staged full to the merge")
             whole = full.get(None)
-            if whole is None:
-                # a full staged by state is read by state only in the serving process (_full_rows_of_keys)
-                raise LookupError(f"{table.name}: the worker's merge reads a staged full whole, never by state")
-            staged_full = await hands.staged_full_parts(whole, table.name)
+            if whole is not None:
+                staged_full = await hands.staged_full_parts(whole, table.name)
+            else:
+                # landed state by state: the parts of the states not yet landed alone, and each key read where its
+                # state is (copy_key_work._held_in_version's staged_states)
+                if table.scope is None or table.scope_in_key is None:
+                    raise LookupError(f"{table.name}: a full staged by state is read by its key's state column")
+                column, prefix = table.scope
+                values = tuple(sorted(scope[len(prefix) :] for scope in full if scope is not None))
+                staged_full = await hands.staged_full_parts(next(iter(full.values())), table.name, values)
+                staged_states = (column, values)
         keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(
             _merge_ipc, take.keys, pa.schema(list(types.items())).empty_table(), plan
         )
@@ -13694,6 +13877,7 @@ class CopyFollower:
                         table.name in self._staged_emptied,
                     ),
                     staged_full,
+                    staged_states,
                 )
             finally:
                 # the job answered, failed, its worker died, or the pass no longer awaits it (cancelled): the version

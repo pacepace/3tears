@@ -304,10 +304,10 @@ class _World:
         staged = getattr(self.published, "stage_rows_of_keys", None)
         handed = getattr(self.published, "staged_full_parts", None)
 
-        async def staged_full_parts(stage: str, table: str) -> Any:
+        async def staged_full_parts(stage: str, table: str, values: Any = None) -> Any:
             assert handed is not None
             self.parts_asked += 1
-            return await handed(stage, table)
+            return await handed(stage, table, values)
 
         # raising=False: on a copy with no such read the spy is never called, and the test fails on what it holds.
         # Each backend's own read alone is spied on: a spy names a read the follower then takes the backend to have
@@ -559,4 +559,47 @@ async def test_a_kept_change_of_a_key_absent_from_the_full_inserts_it(
     assert await world.follower.catch_up()
     votes, note, _born, epoch = world.held()[("VA", 4)]
     assert (votes, note, epoch) == (9, None, _KEPT_EPOCH)
+    await world.close()
+
+
+@_BACKENDS
+async def test_a_full_landed_by_state_folds_a_state_not_landed_onto_the_full_and_a_landed_one_onto_the_copy(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    """A full landed state by state (the owner's ruling of 2026-12-14): while VA is staged and not landed and IL has
+    landed, a kept write of votes alone to each merges VA's onto the full's row (its note and date_created) and IL's
+    onto the copy's. On the worker backend the merge's worker reads VA's key off the reload's staged part of VA alone
+    and IL's off the leased version, each by binary search: two parts searched, none probed whole. Flips if a state
+    not landed merges onto the copy's row from before the full, or a landed one onto the staged full."""
+    world = _World(monkeypatch, shared=shared)
+    await world.warmed()
+    full = _full([("VA", 1, 501, _FULL_EPOCH), ("IL", 1, 601, _FULL_EPOCH)])
+    va, il = (f"{STAGE_PREFIX}{_TABLE}__s{index}__full" for index in range(2))
+    if shared:
+        # the worker backend's reload, staged whole and published a state at a time
+        await asyncio.to_thread(world.published.stage_rows, _STAGE, _TABLE, full, _KEY)
+        whole = StagedChange(table=_TABLE, key=_KEY, rows=_STAGE, whole=True, whole_kind="recovery")
+        assert await world.published.prepare_landing(whole, "state", {va: "VA", il: "IL"})
+    else:
+        await asyncio.to_thread(
+            world.published.stage_rows, va, _TABLE, full.filter(pa.compute.equal(full.column("state"), "VA")), _KEY
+        )
+    world.follower.fold_onto_staged_full(_TABLE, va, scope="state:VA")
+    world.kept(
+        "w1",
+        [{**_row(state, 1, votes, None), "epoch": _KEPT_EPOCH} for state, votes in (("VA", 8), ("IL", 9))],
+        ["state", "geo_id", "votes"],
+        _volume,
+    )
+    assert await world.follower.catch_up()
+    held = world.held()
+    assert held[("VA", 1)] == (8, "full", _FULL_BORN, _KEPT_EPOCH), held
+    assert held[("IL", 1)] == (9, "first", _BORN, _KEPT_EPOCH), held
+    if shared:
+        read = world.lines.held_reads[-1]
+        assert read["parts"] == 2 and read["unordered_parts"] == 0, world.lines.held_reads
+        assert 0 < read["rows_probed"] <= 2 * (math.ceil(math.log2(5 + 1)) + 1), world.lines.held_reads
+    else:
+        assert world.reads.asked == [1], world.reads.asked
+    assert world.l3.statements == 0
     await world.close()
