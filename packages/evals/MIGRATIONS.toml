@@ -67,6 +67,15 @@ of 3tears-evals moved or was removed, and no judge wording changed.
 notes = []
 
 [[release]]
+version = "0.96.7"
+since = "v0.96.6"
+summary = """
+A nats hotfix only: reply routes leave for requests this process will never answer, and an unanswered request's route
+leaves once its time is up. No public name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
 version = "0.96.6"
 since = "v0.96.5"
 summary = """
