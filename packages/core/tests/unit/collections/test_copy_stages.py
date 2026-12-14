@@ -455,6 +455,28 @@ async def test_a_reload_landed_by_state_publishes_each_states_parts_alone_and_ke
         await copy.staged_full_parts(il, _TABLE, ["IL"])
 
 
+async def test_a_reload_of_some_states_publishes_only_its_states_and_is_never_prepared_whole() -> None:
+    """Order 5 of the label fix (owner's rulings of 2026-12-14): a reload of some states (a covered or lost file's)
+    stages the full's parts of those states alone, never the table, and lands a state at a time
+    (``prepare_landing``'s ``states_only``): VA's stage publishes VA's staged rows alone, and IL, never reloaded,
+    stays as the copy holds it. A table that cannot be landed by state (here a column it is not split by) is refused
+    and nothing is given to the reload lane: published whole, the reload would replace the table with VA alone. Flips
+    if a states-only reload is published whole, or prepared whole."""
+    shared = await _copy()
+    copy = shared.copy
+    whole = await _prepared_reload(shared, _rows(("VA", 1, 10), ("VA", 4, 40)))
+    change = StagedChange(table=_TABLE, key=_KEY, rows=whole.rows)
+    va = f"{STAGE_PREFIX}{_TABLE}__r1__full"
+    with pytest.raises(ValueError, match="never published whole"):
+        await copy.prepare_landing(change, "geo", {va: "VA"}, states_only=True)
+    assert whole.rows in copy.staged_stages(), "a refused reload's stage was let go"
+    assert await copy.prepare_landing(change, "state", {va: "VA"}, states_only=True)
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=va)], mark=2)
+    assert shared.rows(_TABLE) == [("IL", 2, 2), ("VA", 1, 10), ("VA", 4, 40)]
+    assert copy.reloads.status().reloads == 1
+    assert copy.staged_stages() == []
+
+
 # --- a follower on it, end to end ------------------------------------------------------------------------------------
 
 

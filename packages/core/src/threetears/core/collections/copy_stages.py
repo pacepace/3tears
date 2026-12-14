@@ -785,15 +785,36 @@ class SharedCopyStages:
             self._stages = _let_pages_go(self._stages, names)
             self._prepared = (*self._prepared, _Prepared(names, reload, asyncio.get_running_loop()))
 
-    async def prepare_landing(self, change: StagedChange, column: str, states: Mapping[str, str]) -> bool:
+    def lands_by_state(self, table: str, column: str) -> bool:
+        """whether a reload of ``table`` can be published a state at a time (:meth:`prepare_landing`): this copy splits
+        it by ``column`` with no locator, a part a scope value, so one value's parts swap in alone.
+
+        :param table: the table
+        :ptype table: str
+        :param column: the table's scope column
+        :ptype column: str
+        :return: whether it can
+        :rtype: bool
+        """
+        rule = self._backend.rules.get(table)
+        return rule is not None and rule.scope_column == column and rule.locator is None
+
+    async def prepare_landing(
+        self, change: StagedChange, column: str, states: Mapping[str, str], *, states_only: bool = False
+    ) -> bool:
         """give a whole table's reload (one whole change, staged under a reload stage, rows pages alone) to the reload
         lane held, to be published a state at a time: each state's stage (``states``, the stage named and the scope
         value it lands) is a change of its own to :meth:`apply_staged`, which publishes that state's staged parts with
         the rest of its call in one version (:meth:`_published`). Staged unpacked, a part a scope value. Taken by state
-        only for a table this copy splits by ``column`` with no locator (a part a value, so one value's parts swap in
-        alone); any other is prepared whole (:meth:`prepare_staged`) and ``False`` is answered: its change is the
-        reload's own stage. Why (the owner's ruling of 2026-12-14): a copy follower lands each state of a reload in
-        the pass that finds it quiet.
+        only for a table this copy splits by ``column`` with no locator (:meth:`lands_by_state`); any other is prepared
+        whole (:meth:`prepare_staged`) and ``False`` is answered: its change is the reload's own stage. Why (the owner's
+        ruling of 2026-12-14): a copy follower lands each state of a reload in the pass that finds it quiet.
+
+        ``states_only``: ``change`` holds the full's parts of ``states``' values alone (a reload of some states: a
+        covered or lost file's, one held past the cap; order 5 of the label fix), staged under a reload stage with the
+        copy's keys of them, which this does not take (the parts of a value published replace the version's parts of
+        it whole). Only ever published by state: a table that cannot be is refused, never published whole (that would
+        replace the table with those states alone).
 
         :param change: the reload's change
         :ptype change: StagedChange
@@ -801,18 +822,25 @@ class SharedCopyStages:
         :ptype column: str
         :param states: each state's stage and the scope value it publishes
         :ptype states: Mapping[str, str]
+        :param states_only: the change holds those states' parts alone
+        :ptype states_only: bool
         :return: whether it is published state by state
         :rtype: bool
         :raises LookupError: when a stage is not held
+        :raises ValueError: for a reload of some states of a table not landed by state, or naming none
         """
-        rule = self._backend.rules.get(change.table)
-        by_state = bool(states) and rule is not None and rule.scope_column == column and rule.locator is None
+        by_state = bool(states) and self.lands_by_state(change.table, column)
         if not by_state:
+            if states_only:
+                raise ValueError(
+                    f"the reload of some states of {change.table!r} cannot be published a state at a time: it is "
+                    "never published whole"
+                )
             await self.prepare_staged([change])
             return False
         ((_, _keys, rows),) = self._held([change])
         if not (
-            change.whole
+            (change.whole or states_only)
             and change.rows is not None
             and is_reload_stage(change.rows)
             and rows is not None

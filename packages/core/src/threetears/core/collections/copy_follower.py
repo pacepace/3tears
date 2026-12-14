@@ -3711,9 +3711,16 @@ class _PreparesLanding(Protocol):
     each state with the change of the pass that lands it, in one version (``copy_stages.SharedCopyStages``): what a
     landing on the copy's worker backend is built on (:meth:`CopyFollower._reload_to_land_in_worker`)."""
 
-    async def prepare_landing(self, change: StagedChange, column: str, states: Mapping[str, str]) -> bool:
-        """give ``change`` (a whole reload's) to the reload worker held, each of ``states`` (a stage named and the
-        scope value it publishes) a change of its own; whether it was taken by state (else it is published whole)."""
+    async def prepare_landing(
+        self, change: StagedChange, column: str, states: Mapping[str, str], *, states_only: bool = False
+    ) -> bool:
+        """give ``change`` (a whole reload's, or with ``states_only`` the parts of some states alone) to the reload
+        worker held, each of ``states`` (a stage named and the scope value it publishes) a change of its own; whether
+        it was taken by state (else it is published whole; a reload of some states is then refused)."""
+        ...
+
+    def lands_by_state(self, table: str, column: str) -> bool:
+        """whether a reload of ``table`` can be published a state at a time, split by ``column``."""
         ...
 
     def drop_stage(self, *stages: str) -> None:
@@ -6318,7 +6325,12 @@ class CopyFollower:
 
     def _lands_states_by_pass(self, table: str) -> bool:
         """whether a reload of some states of ``table`` lands through the passes (:meth:`_stand_states`): on a backend
-        that reads a staged state's rows by key in this process (the in-process copy).
+        that reads a staged state's rows by key in this process (the in-process copy), or one whose reload worker
+        stages them for the merge's worker to read by key and publishes them a state at a time
+        (:class:`_PreparesLanding`) for a table whose key leads with its state column (every key and cleared prefix of
+        it names its state) and that it splits by that column. Any other applies the states alone as before
+        (:meth:`_swap_in_states`): never published whole, and with no keyed read of the staged parts no later change
+        could fold onto them.
 
         :param table: the table
         :ptype table: str
@@ -6326,7 +6338,15 @@ class CopyFollower:
         :rtype: bool
         """
         backend = self._backend
-        return not _reads_staged_parts(backend) and _reads_staged_rows(backend)
+        if not _reads_staged_parts(backend):
+            return _reads_staged_rows(backend)
+        followed = self._tables[table]
+        return (
+            _prepares_landing(backend)
+            and followed.scope is not None
+            and tuple(followed.key[:1]) == (followed.scope[0],)
+            and backend.lands_by_state(table, followed.scope[0])
+        )
 
     async def _reload_states_to_land(
         self,
@@ -6355,6 +6375,10 @@ class CopyFollower:
         :return: whether the table no longer waits for a full (False: look again)
         :rtype: bool
         """
+        backend = self._backend
+        if _reads_staged_parts(backend) and _prepares_landing(backend):
+            every = frozenset(chain.from_iterable(group for group in groups if group is not None))
+            return await self._reload_states_to_land_in_worker(table, one, manifest, after, backend, every)
         done = False
         for states in groups:
             assert states is not None  # noqa: S101 -- a reload of some states names them (_reload_from_volume)
@@ -6405,6 +6429,113 @@ class CopyFollower:
             if not swapped or standing is None:
                 break
             after = standing
+        self._poked.set()
+        return done
+
+    async def _reload_states_to_land_in_worker(
+        self,
+        table: str,
+        one: VolumeFulls,
+        manifest: FullManifest | None,
+        after: FullWait,
+        backend: _PreparesLanding,
+        states: frozenset[str],
+    ) -> bool:
+        """:meth:`_reload_states_to_land` on the copy's worker backend: the full's parts of ``states`` alone staged
+        (each read once, by file), and given to the reload worker held, cut a part a state
+        (:meth:`_PreparesLanding.prepare_landing`'s ``states_only``); each state then names a stage of its own
+        (:func:`_states_stage_name`), a change that publishes that state's staged parts alone, in the version of the
+        pass that finds it quiet. The merge's worker reads the staged parts of the states not yet landed by key
+        (:meth:`_stage_merged`). The copy's keys of the states, staged beside the parts, are let go: a state's parts
+        published replace the version's parts of it whole.
+
+        Every state in one reload, never in groups: the merge reads a landing's staged parts off one reload, and the
+        reload worker links the parts it cuts into the version, never one apply of their rows (the groups bound the
+        apply worker's memory: 2026-12-05, 51 states as one apply passed 5.0 GiB). So the wait ends at its stand.
+
+        :param table: the table
+        :ptype table: str
+        :param one: the volume's fulls, of this table alone
+        :ptype one: VolumeFulls
+        :param manifest: the manifest found
+        :ptype manifest: FullManifest | None
+        :param after: the wait the full is judged against
+        :ptype after: FullWait
+        :param backend: the backend
+        :ptype backend: _PreparesLanding
+        :param states: the states
+        :ptype states: frozenset[str]
+        :return: whether the table no longer waits for a full (False: look again)
+        :rtype: bool
+        """
+        followed = self._tables[table]
+        assert followed.scope is not None  # noqa: S101 -- _lands_states_by_pass's
+        column, prefix = followed.scope
+        self._states_staged += 1
+        try:
+            found = await one.stage(
+                self._backend,
+                manifest=manifest,
+                stage_name=_states_stage_name(self._states_staged),
+                states=states,
+                reads=self._copy,
+                whole_kind="recovery",
+                by_prefix=True,
+            )
+        except StatesNotSplitError as exc:
+            # NOSILENT: a full whose parts are not split by state is loaded whole, said in the log
+            log.warning(
+                "a copy's table waiting for a covered or lost delta file is reloaded whole: its full is not split by "
+                "state",
+                extra={"extra_data": {"table": table, "states": len(states), "why": str(exc)}},
+            )
+            async with self._lock:
+                await self._drained()
+                waiting = self._states[table].full_after
+                if waiting is not after:
+                    return waiting is None
+                after = replace(after, scopes=None)
+                self._set_full_after(table, after)
+            return await self._reload_to_land(table, one, manifest, after)
+        except FileNotFoundError as exc:
+            # NOSILENT: a newer full swept a part this one names; said in the status, looked for again
+            async with self._lock:
+                self._say_short_of_full(
+                    table, f"a part of the current full is not on the volume ({exc.filename}); looking again"
+                )
+            return False
+        if isinstance(found, FullAbsent):
+            async with self._lock:
+                self._say_short_of_full(table, found.reason)
+            return False
+        (change,) = found.changes
+        names: dict[str, str] = {}  # function-local, read-only once built: each state's stage and its scope
+        for scope in sorted(states):
+            self._states_staged += 1
+            names[_states_stage_name(self._states_staged)(table)] = scope
+        stages = [*_change_stages(found.changes), *names]
+        swapped = done = False
+        try:
+            await backend.prepare_landing(
+                change,
+                column,
+                frozen((stage, scope[len(prefix) :]) for stage, scope in names.items()),
+                states_only=True,
+            )
+            if change.keys is not None:
+                # the copy's keys of the states: not the landing's (each state's parts replace the version's whole)
+                await asyncio.to_thread(backend.drop_stage, change.keys)
+            groups: Mapping[str | None, StagedChange] = frozen(
+                (scope, StagedChange(table=table, key=followed.key, rows=stage)) for stage, scope in names.items()
+            )
+            async with self._lock:
+                swapped, done, _ = await self._stand_states(table, found, after, states, groups)
+        finally:
+            if not swapped:
+                # a stale full, or a failed prepare or stand: its stages are never applied
+                await asyncio.to_thread(backend.drop_stage, *stages)
+        if swapped:
+            self._reloaded_let_go(table, states)
         self._poked.set()
         return done
 
