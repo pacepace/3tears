@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import uuid
 from functools import partial
+from hashlib import sha256
 from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any, Literal, get_args
 
@@ -24,6 +25,9 @@ from pydantic.fields import FieldInfo
 from threetears.evals.kernel.remedies import FIND_JUDGE_CONFIG, SCHEMA_REMEDY
 from threetears.evals.actions import render
 from threetears.evals.actions.analyst import analyst_actions
+from threetears.evals.actions.blind_reads import blind_read_actions
+from threetears.evals.actions.label_queue import label_queue_actions
+from threetears.evals.actions.claim_reads import claim_read_actions
 from threetears.evals.actions.catalogue import Action, ActionCatalogue, Caller, ConformanceStage
 from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, Offset
 from threetears.evals.actions.report_writing import campaign_report_writer
@@ -34,7 +38,8 @@ from threetears.evals.schema import EvalRunStatus
 from threetears.evals.kernel import EvalStorage, ResultOutcome, ValidationFailedError
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema import KnownOutOfRunPurpose
-from threetears.evals.ops.analysis import CAMPAIGN_NAME_CHARS
+from threetears.evals.schema.reading_states import AttestableCoordinate
+from threetears.evals.ops.analysis import CAMPAIGN_DISPOSITION_ACTION, CAMPAIGN_NAME_CHARS, CAMPAIGN_RECORD_ACTION
 from threetears.evals.ops import (
     EXPORT_PAGE_RESULTS,
     CampaignExport,
@@ -54,6 +59,7 @@ from threetears.evals.ops import (
     BarProposals,
     CampaignChanges,
     CampaignDefinition,
+    ArmDispositionLine,
     CampaignCallLine,
     CampaignLine,
     CampaignListing,
@@ -67,6 +73,7 @@ from threetears.evals.ops import (
     InsightListing,
     JobsStarted,
     JobStatus,
+    JudgeRepeatAgreement,
     LaunchArguments,
     OpsHost,
     OutOfRunSpendReport,
@@ -94,13 +101,11 @@ from threetears.evals.ops import (
     UndescribableArmsListing,
     analyses_list,
     analyses_undescribable,
-    analysis_archive,
-    analysis_delete,
     analysis_estimate,
     analysis_generate,
     bars_propose,
-    campaign_archive,
     campaign_create,
+    campaign_disposition,
     campaign_record,
     campaign_runs_add,
     campaign_runs_remove,
@@ -114,6 +119,9 @@ from threetears.evals.ops import (
     job_resume,
     run_job_id,
     judge_drift_check,
+    judge_repeat,
+    judge_repeat_agreement,
+    judge_repeat_estimate,
     judge_second,
     judge_second_estimate,
     judge_temperature,
@@ -130,12 +138,10 @@ from threetears.evals.ops import (
     result_rate,
     result_rate_person,
     results_list,
-    run_archive,
     run_label,
     run_delete,
     run_get,
     run_launch,
-    runs_bisect,
     runs_compare,
     runs_list,
     runs_unreadable,
@@ -145,19 +151,24 @@ from threetears.evals.ops import (
     scope_out_of_run_spend,
     scope_pivot,
     templates_list,
-    bar_proposals_text,
-    estimate_text,
     frontier_text,
-    history_text,
     out_of_run_spend_text,
-    pivot_text,
-    runs_bisected_text,
-    runs_compared_text,
 )
-from threetears.evals.kernel.declaration import Margin, OverriddenBar
+from threetears.evals.ops.analysis import analysis_archive
+from threetears.evals.ops.analysis import analysis_delete
+from threetears.evals.ops.analysis import campaign_archive
+from threetears.evals.ops.runs import run_archive
+from threetears.evals.ops.lenses import runs_bisect
+from threetears.evals.ops.analysis import bar_proposals_text
+from threetears.evals.ops.lenses import estimate_text
+from threetears.evals.ops.lenses import history_text
+from threetears.evals.ops.lenses import pivot_text
+from threetears.evals.ops.lenses import runs_bisected_text
+from threetears.evals.ops.lenses import runs_compared_text
+from threetears.evals.kernel.declaration import Disposition, Margin, OverriddenBar
 from threetears.evals.ops.analysis import MEMBERSHIP_ASPECT_DESCRIPTION
 from threetears.evals.ops.cases import CaseRenamed, case_rename
-from threetears.evals.ops.judge_cases import JudgeCaseListing, judge_cases_list
+from threetears.evals.ops.judge_cases import JUDGE_CASE_AUTHOR_ACTION, JudgeCaseListing, judge_cases_list
 from threetears.evals.ops.report_writer.writer_bank import (
     MintedWriterCase,
     WriterCaseMint,
@@ -170,28 +181,48 @@ from threetears.evals.ops.report_writer.writer_bank import (
 )
 from threetears.evals.ops.report_writer.writer_pairwise import writer_pairwise
 from threetears.evals.ops.report_writer.writer_promotion import WriterPromotion, writer_promotion
-from threetears.evals.ops.runs import PERSON_DESCRIPTION
+from threetears.evals.ops.runs import PERSON_DESCRIPTION, RESULT_RATE_PERSON_ACTION
 from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.identity import resolve_variant_identity
 from threetears.evals.schema.models import (
     RUN_LABELS_MAX,
+    ClaimCriterion,
+    ClaimEvidence,
     EvalTrace,
     JudgedArtifact,
     JudgeEvidence,
+    PageBudget,
+    RepairBudget,
     SecondJudge,
+    SpendMode,
     eval_trace_doc_id,
 )
+from threetears.evals.schema import Segment
+from threetears.evals.kernel.claims.cuts import cut_of
+from threetears.evals.ops.jobs import AdmittedJob, start_job
+from threetears.evals.run.ceilings import CeilingRaisedError, refuse_raised_ceiling
+from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
 from threetears.evals.kernel.judge_temperature import DEFAULT_TEMPERATURE_REPEATS, TemperatureSelection
+from threetears.evals.run.remeasure import attest_served_model
 from threetears.evals.run import (
+    Attested,
+    ClaimsDefinition,
     JudgeCaseFreezeReport,
+    JudgeRepeatEstimate,
     JudgeTemperatureEstimate,
     Regrade,
+    Remeasure,
     ResumableJobs,
     SecondJudgeEstimate,
+    attest_measure_definitions,
     regrade,
+    remeasure_run,
     resumable_jobs,
     run_blocking,
 )
+
+#: The name the claims re-grade's action, and its job record, go by.
+_REGRADE_CLAIMS_ACTION = "result_regrade_claims"
 
 # --- the parameters, each declared once ---------------------------------------------------------------
 
@@ -382,6 +413,13 @@ class RunsListParams(EvalBaseModel):
     label: Annotated[
         str | None, Field(description="List only runs carrying this label (run_label sets them); every run if unset.")
     ] = None
+    spend_mode_filter: Annotated[
+        SpendMode | Literal["not_stated"] | None,
+        Field(
+            description="List only runs whose launch stated this spend mode; not_stated lists the runs stored before "
+            "a launch recorded one. Every run if unset."
+        ),
+    ] = None
     cursor: PageCursor = None
     limit: Limit = LIST_PAGE_SIZE
 
@@ -543,6 +581,7 @@ class CampaignUpdateParams(EvalBaseModel):
     floors: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["floors"]] = None
     short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["short_names"]] = None
     arm_short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["arm_short_names"]] = None
+    campaign_arms: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["arms"]] = None
     exploratory: Annotated[bool, CampaignChanges.model_fields["exploratory"]] = False
     control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"]] = None
 
@@ -555,17 +594,44 @@ class CampaignRunsParams(EvalBaseModel):
     aspect: Annotated[str | None, Field(min_length=1, description=MEMBERSHIP_ASPECT_DESCRIPTION)] = None
 
 
+#: An arm of a campaign a decision is about, as ``campaign_record`` and ``campaign_disposition`` both name it: one
+#: name, one meaning across the tool.
+CampaignArmName = Annotated[
+    str,
+    Field(
+        min_length=1,
+        description="The arm decided about, by the label the campaign's page shows it under or by its variant key.",
+    ),
+]
+
+
+#: Who made a decision on a campaign (a call, or an arm's disposition), as both actions name it.
+DecisionMaker = Annotated[
+    Literal["person", "model"] | None,
+    Field(
+        description=(
+            "Who decided: a person (name them in person; the host must vouch that you relay their decision) or a "
+            "model (name it in call_model). Omitted records neither, and the decision never reads as a person's."
+        )
+    ),
+]
+
+#: The model that made a decision on a campaign, as both actions name it.
+DecisionModel = Annotated[
+    str | None, Field(min_length=1, description="The model that decided, by id; a model's decision only.")
+]
+
+#: Whom a model made a decision on a campaign for, as both actions name it.
+DecidedFor = Annotated[
+    str | None, Field(min_length=1, description="Who the model decided for; a model's decision only.")
+]
+
+
 class CampaignRecordParams(EvalBaseModel):
     """``campaign_record``."""
 
     campaign_id: CampaignId
-    arm: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description="The decided arm, by the label the campaign's page shows it under or by its variant key.",
-        ),
-    ]
+    arm: CampaignArmName
     call_reason: Annotated[str, Field(description="Why the call was made, in the decider's words.")] = ""
     floors_overridden: Annotated[
         list[str],
@@ -585,6 +651,42 @@ class CampaignRecordParams(EvalBaseModel):
     analysis_id: Annotated[
         str | None, Field(min_length=1, description="A stored analysis's id, as analyses_list names it.")
     ] = None
+    made_by: DecisionMaker = None
+    person: Annotated[str | None, Field(min_length=1, description=PERSON_DESCRIPTION)] = None
+    call_model: DecisionModel = None
+    on_behalf_of: DecidedFor = None
+
+
+class CampaignDispositionParams(EvalBaseModel):
+    """``campaign_disposition``."""
+
+    campaign_id: CampaignId
+    arm: CampaignArmName
+    disposition: Annotated[
+        Disposition,
+        Field(
+            description=(
+                "What was decided: advanced (it goes on), not_advanced (no further spend; its readings stay), or "
+                "stopped (halted). An arm adopted is the campaign's call (campaign_record)."
+            )
+        ),
+    ]
+    disposition_reason: Annotated[
+        str,
+        Field(
+            min_length=1,
+            description="Why the arm was decided so, in the decider's words, with the figure it was decided on.",
+        ),
+    ]
+    # The analysis whose report the decision was made over; omitted for one on code's readings alone. One name, one
+    # meaning across the tool: described as every other action's analysis_id is.
+    analysis_id: Annotated[
+        str | None, Field(min_length=1, description="A stored analysis's id, as analyses_list names it.")
+    ] = None
+    made_by: DecisionMaker = None
+    person: Annotated[str | None, Field(min_length=1, description=PERSON_DESCRIPTION)] = None
+    call_model: DecisionModel = None
+    on_behalf_of: DecidedFor = None
 
 
 class JudgeConfigsListParams(EvalBaseModel):
@@ -606,6 +708,20 @@ class CampaignParams(EvalBaseModel):
     """An action over one campaign."""
 
     campaign_id: CampaignId
+
+
+class BarsProposeParams(EvalBaseModel):
+    """``bars_propose``: one baseline, a campaign or a schedule's window."""
+
+    campaign_id: CampaignId | None = Field(
+        default=None, description="The baseline campaign, as campaigns_list names it; or name schedule instead."
+    )
+    schedule: str | None = Field(
+        default=None,
+        min_length=1,
+        description="A schedule whose latest window of completed runs is the baseline, by its name; or name "
+        "campaign_id instead.",
+    )
 
 
 class AnalysisArchiveParams(EvalBaseModel):
@@ -744,7 +860,6 @@ class WriterCaseMintParams(EvalBaseModel):
         """The operation's arguments, refused as the operation refuses them (one source; two set names).
 
         :return: The mint.
-        :rtype: WriterCaseMint
         :raises ValidationFailedError: No source or several are named, or one name is given for both sets.
         """
         try:
@@ -957,11 +1072,95 @@ class ResultRegradeParams(EvalBaseModel):
     result_id: ResultId
     checks: Annotated[bool, Field(description="Re-grade the result's check dims (goal checks) from its trace.")] = True
     judges: Annotated[
-        bool, Field(description="Name its judged dims whose judging failed; this action never asks a judge.")
+        bool,
+        Field(
+            description="Name its judged dims whose judging failed and the claim criteria it lost; this action never "
+            "asks a judge."
+        ),
     ] = True
     apply: Annotated[
-        bool, Field(description="Store the re-graded check verdicts; false (the default) reports and writes nothing.")
+        bool,
+        Field(
+            description="Store the re-graded check verdicts, and settle claim criteria still pending from their stored "
+            "grade at no cost; false (the default) reports and writes nothing. A result with judged dims whose judging "
+            "failed or claim criteria it lost is refused, since grading them again spends and this action makes no "
+            "model call: apply with judges=false to store the checks alone."
+        ),
     ] = False
+    claims_definition: Annotated[
+        ClaimsDefinition,
+        Field(
+            description="Which definition its claim criteria are graded again under: `recorded` (the default), the one "
+            "the cell recorded, naming only the criteria it lost; or `current`, today's, naming every criterion "
+            "graded under another definition than today's, completed or lost, with its recorded and today's "
+            "fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), its web step priced on the web "
+            "checks the cell stored, since it searches nothing. Reading today's fingerprints and prices makes no model "
+            "call; grading them again spends, and is applied through result_regrade_claims under a "
+            "max_regrade_cost_usd cap."
+        ),
+    ] = "recorded"
+
+
+class ResultRegradeClaimsParams(EvalBaseModel):
+    """``result_regrade_claims``."""
+
+    result_id: ResultId
+    max_regrade_cost_usd: Annotated[
+        float,
+        Field(
+            gt=0,
+            allow_inf_nan=False,
+            description="The cap: the most grading the result's claim criteria again may spend, in dollars. Refused, "
+            "with nothing spent, when their price ceilings together (result_regrade with claims_definition=current "
+            "reports them as claim_ceiling_usd) pass it or one cannot be priced; each criterion is held to its own "
+            "ceiling while it is graded. At or below the host's run cost ceiling, as a launch's max_cost_usd is.",
+        ),
+    ]
+
+
+class RunRemeasureParams(EvalBaseModel):
+    """``run_remeasure``."""
+
+    run_id: RunId
+    store: Annotated[
+        bool,
+        Field(
+            description="Store the values read again and mark the run; false (the default) reports and writes nothing."
+        ),
+    ] = False
+
+
+class RunsAttestParams(EvalBaseModel):
+    """``runs_attest``."""
+
+    run_ids: RunIds
+    coordinate: Annotated[
+        AttestableCoordinate,
+        Field(
+            description="Which coordinate of the runs' identity is stated: measure_definition (what each host "
+            "measure counted when the runs' values were read) or served_model (the model that answered their "
+            "candidate calls). No other coordinate is stated after the fact."
+        ),
+    ]
+    measure_definitions: Annotated[
+        dict[str, str] | None,
+        Field(
+            description="For measure_definition: measure key -> the definition digest those runs ran under, as the "
+            "host computes it from the measure descriptors as they were. Omitted: the host's current definitions, "
+            "for runs made since its last definition change."
+        ),
+    ] = None
+    served_model: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            description="For served_model: the model that answered those runs' candidate calls, as a provider's "
+            "response would name it: the dated version, never a floating alias.",
+        ),
+    ] = None
+    attestation_note: Annotated[
+        str | None, Field(description="Why the host knows what it states of the runs, in its own words.")
+    ] = None
 
 
 SecondJudgeModel = Annotated[
@@ -986,6 +1185,13 @@ ResultIds = Annotated[
     list[str] | None,
     Field(description="A run's result ids, as results_list names them; omitted for every result of the run."),
 ]
+
+
+class JudgeRepeatParams(EvalBaseModel):
+    """``judge_repeat``, ``judge_repeat_estimate`` and ``judge_repeat_agreement``."""
+
+    run_id: RunId
+    result_ids: ResultIds = None
 
 
 class JudgeDriftParams(EvalBaseModel):
@@ -1102,6 +1308,7 @@ async def _runs_list(host: OpsHost, caller: Caller, params: RunsListParams) -> R
         status=params.status,
         include_archived=params.include_archived,
         label=params.label,
+        spend_mode=params.spend_mode_filter,
         cursor=params.cursor,
         limit=params.limit,
     )
@@ -1232,7 +1439,11 @@ async def _campaign_create(host: OpsHost, caller: Caller, params: CampaignCreate
 async def _campaign_update(host: OpsHost, caller: Caller, params: CampaignUpdateParams) -> CampaignLine:
     eval_host = host.eval_host
     # Only what the caller sent: an omitted declared_design leaves the declaration alone, a null one withdraws it.
-    changes = CampaignChanges.model_validate(params.model_dump(include=params.model_fields_set - {"campaign_id"}))
+    # `campaign_arms` on the tool, as campaign_create's, since a sweep's `arms` are launch specs.
+    sent = params.model_dump(include=params.model_fields_set - {"campaign_id"})
+    if "campaign_arms" in sent:
+        sent["arms"] = sent.pop("campaign_arms")
+    changes = CampaignChanges.model_validate(sent)
     return await run_blocking(
         eval_host.blocking_executor,
         campaign_update,
@@ -1289,6 +1500,32 @@ async def _campaign_record(host: OpsHost, caller: Caller, params: CampaignRecord
             floors_overridden=params.floors_overridden,
             bars_overridden=bars,
             analysis_id=params.analysis_id,
+            made_by=params.made_by,
+            person=params.person,
+            model=params.call_model,
+            on_behalf_of=params.on_behalf_of,
+        ),
+        eval_host,
+        params.campaign_id,
+        caller.scope_id,
+    )
+
+
+async def _campaign_disposition(host: OpsHost, caller: Caller, params: CampaignDispositionParams) -> ArmDispositionLine:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(
+            campaign_disposition,
+            arm=params.arm,
+            disposition=params.disposition,
+            reason=params.disposition_reason,
+            decided_by=caller.identity,
+            analysis_id=params.analysis_id,
+            made_by=params.made_by,
+            person=params.person,
+            model=params.call_model,
+            on_behalf_of=params.on_behalf_of,
         ),
         eval_host,
         params.campaign_id,
@@ -1376,9 +1613,15 @@ async def _analyst_gaps_list(host: OpsHost, caller: Caller, params: AnalystGapsL
     return await analyst_gaps_list(host, caller.scope_id, since=since)
 
 
-async def _bars_propose(host: OpsHost, caller: Caller, params: CampaignParams) -> BarProposals:
+async def _bars_propose(host: OpsHost, caller: Caller, params: BarsProposeParams) -> BarProposals:
     eval_host = host.eval_host
-    return await run_blocking(eval_host.blocking_executor, bars_propose, eval_host, params.campaign_id, caller.scope_id)
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(bars_propose, schedule=params.schedule),
+        eval_host,
+        params.campaign_id,
+        caller.scope_id,
+    )
 
 
 async def _judge_template_create(host: OpsHost, caller: Caller, params: JudgeTemplateCreateParams) -> TemplateLine:
@@ -1606,18 +1849,139 @@ async def _launch_estimate(host: OpsHost, caller: Caller, params: LaunchEstimate
 
 async def _result_regrade(host: OpsHost, caller: Caller, params: ResultRegradeParams) -> Regrade:
     eval_host = host.eval_host
-    options = {"checks": params.checks, "judges": params.judges}
-    reported = await regrade(eval_host, params.result_id, caller.scope_id, **options, apply=False)
+    checks, judges, definition = params.checks, params.judges, params.claims_definition
+    reported = await regrade(
+        eval_host,
+        params.result_id,
+        caller.scope_id,
+        checks=checks,
+        judges=judges,
+        apply=False,
+        claims_definition=definition,
+    )
     if not params.apply:
         return reported
-    if reported.judge_dims:
+    if reported.judge_dims or reported.claim_criteria:
+        asked = ", ".join([*reported.judge_dims, *reported.claim_criteria])
         raise ValidationFailedError(
-            f"result '{params.result_id}' has judged dims whose judging failed ({', '.join(reported.judge_dims)}); "
+            f"result '{params.result_id}' has judged dims or claim criteria to grade again ({asked}); "
             "asking its judge again spends, and this action makes no model call",
-            remedy="apply with judges=false to store the re-graded checks; the host asks the judged dims again "
-            "through regrade(..., apply=True)",
+            remedy="apply with judges=false to store the re-graded checks; grade the claim criteria again under "
+            "today's definition through result_regrade_claims with a max_regrade_cost_usd cap; the host asks the judged dims "
+            "and lost claim criteria again through regrade(..., apply=True), with its web search for a criterion that "
+            "searches",
         )
-    return await regrade(eval_host, params.result_id, caller.scope_id, **options, apply=True)
+    return await regrade(
+        eval_host,
+        params.result_id,
+        caller.scope_id,
+        checks=checks,
+        judges=judges,
+        apply=True,
+        claims_definition=definition,
+    )
+
+
+async def _result_regrade_claims(host: OpsHost, caller: Caller, params: ResultRegradeClaimsParams) -> JobsStarted:
+    """Admit grading one stored result's claim criteria again under today's definition on its price, then start it.
+
+    Every refusal is made here, with nothing spent or written: a cap above the host's run ceiling, nothing to grade
+    again, a criterion that cannot be graded from what the cell stored, a ceiling that passes the cap or cannot be
+    priced. It touches the claim criteria alone (``claims_only``): the result's check and judged dims are left as
+    stored, a failed judged dim included, which has a re-judge of its own. A criterion with a web budget searches
+    nothing: its web step reads the web checks the cell stored, so no web search is needed. The job grades them
+    through :func:`~threetears.evals.run.regrade`, which admits them on the same cap again and holds each criterion to
+    its ceiling; its result is the :class:`~threetears.evals.run.Regrade`, with the actual cost.
+    """
+    eval_host = host.eval_host
+    settings = host.launch.settings()
+    result_id, scope_id, cap = params.result_id, caller.scope_id, params.max_regrade_cost_usd
+    try:
+        refuse_raised_ceiling(
+            cap,
+            configured=settings.max_cost_usd,
+            name="max_regrade_cost_usd",
+            configured_name=settings.name_of("max_cost_usd"),
+        )
+    except CeilingRaisedError as refused:
+        raise ValidationFailedError(refused.fault, remedy=refused.remedy) from refused
+    reported = await regrade(
+        eval_host, result_id, scope_id, claims_only=True, claims_definition="current", max_cost_usd=cap
+    )
+    if not reported.claim_criteria:
+        raise ValidationFailedError(
+            f"result '{result_id}' holds no claim criterion graded under another definition than today's, nor one "
+            "an earlier re-grade under today's lost: there is nothing to grade again",
+            remedy="read its claim readings as they are",
+        )
+
+    async def work() -> Regrade:
+        return await regrade(
+            eval_host, result_id, scope_id, claims_only=True, apply=True, claims_definition="current", max_cost_usd=cap
+        )
+
+    label = f"result {result_id}"
+    admitted = action_job_work(
+        scope_id, action=_REGRADE_CLAIMS_ACTION, run=work, label=label, budget_s=DEFAULT_ACTION_JOB_BUDGET_S
+    )
+    # One re-grade of a result at a time: two would each write the trace and the result, and the second's trace
+    # write could land between the first's two writes.
+    return await start_job(
+        host,
+        AdmittedJob(
+            work=admitted,
+            kind="action",
+            target_id=_REGRADE_CLAIMS_ACTION,
+            label=label,
+            key=f"{_REGRADE_CLAIMS_ACTION}:{scope_id}:{result_id}",
+        ),
+    )
+
+
+async def _run_remeasure(host: OpsHost, caller: Caller, params: RunRemeasureParams) -> Remeasure:
+    return await remeasure_run(host.eval_host, params.run_id, caller.scope_id, apply=params.store)
+
+
+async def _runs_attest(host: OpsHost, caller: Caller, params: RunsAttestParams) -> Attested:
+    eval_host = host.eval_host
+    # The parameter each attestable coordinate is stated in: one entry per value of AttestableCoordinate.
+    stated_for: dict[AttestableCoordinate, str] = {
+        "measure_definition": "measure_definitions",
+        "served_model": "served_model",
+    }
+    if misplaced := sorted(
+        name
+        for coordinate, name in stated_for.items()
+        if coordinate != params.coordinate and getattr(params, name) is not None
+    ):
+        raise ValidationFailedError(
+            f"{', '.join(misplaced)} states another coordinate than {params.coordinate}",
+            remedy=f"pass {stated_for[params.coordinate]} alone, or attest the other coordinate in a call of its own",
+        )
+    if params.coordinate == "served_model":
+        if params.served_model is None:
+            raise ValidationFailedError("a statement of the served model names the model", remedy="pass served_model")
+        return await attest_served_model(
+            eval_host,
+            params.run_ids,
+            caller.scope_id,
+            params.served_model,
+            attested_by=caller.identity,
+            note=params.attestation_note,
+        )
+    definitions = (
+        params.measure_definitions
+        if params.measure_definitions is not None
+        else eval_host.profile.measures.definition_digests()
+    )
+    return await attest_measure_definitions(
+        eval_host,
+        params.run_ids,
+        caller.scope_id,
+        definitions,
+        attested_by=caller.identity,
+        note=params.attestation_note,
+    )
 
 
 async def _result_rate(host: OpsHost, caller: Caller, params: ResultRateParams) -> ResultRated:
@@ -1678,6 +2042,25 @@ async def _judge_second_estimate(host: OpsHost, caller: Caller, params: JudgeSec
         sample_fraction=params.sample_fraction,
         seed=params.sample_seed,
         result_ids=params.result_ids,
+    )
+
+
+async def _judge_repeat(host: OpsHost, caller: Caller, params: JudgeRepeatParams) -> JobsStarted:
+    return await judge_repeat(host, params.run_id, caller.scope_id, result_ids=params.result_ids)
+
+
+async def _judge_repeat_estimate(host: OpsHost, caller: Caller, params: JudgeRepeatParams) -> JudgeRepeatEstimate:
+    return await judge_repeat_estimate(host, params.run_id, caller.scope_id, result_ids=params.result_ids)
+
+
+async def _judge_repeat_agreement(host: OpsHost, caller: Caller, params: JudgeRepeatParams) -> JudgeRepeatAgreement:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(judge_repeat_agreement, result_ids=params.result_ids),
+        eval_host,
+        params.run_id,
+        caller.scope_id,
     )
 
 
@@ -1799,6 +2182,69 @@ async def _analysis_generate_path(stage: ConformanceStage) -> Mapping[str, Any]:
         ),
     )
     return {"campaign_id": campaign.id}
+
+
+#: The claim criterion a conformance re-grade grades again, and the definition its copy says it was graded under:
+#: invented, and never today's.
+_REGRADE_CRITERION = ClaimCriterion(
+    name="conformance.regraded",
+    judge="builtin",
+    pages=PageBudget(per_document_chars=2000, total_chars=4000, window_chars=1000),
+    repairs=RepairBudget(rounds=1, max_items_per_cell=2),
+)
+_EARLIER_DEFINITION = sha256(b"conformance: an earlier claim definition").hexdigest()
+
+
+def _lost_under_an_earlier_definition(eval_host: EvalHost, run_id: str, scope_id: str) -> str:
+    """Store a copy of the run, its template declaring the conformance criterion and one result that lost it under an
+    earlier definition, its trace holding the claim evidence to grade it again from; that result's id. Blocking."""
+    storage = eval_host.storage
+    run = storage.load_eval_run(run_id, scope_id)
+    assert run is not None and run.template_id is not None
+    template = storage.load_template(run.template_id, scope_id)
+    assert template is not None
+    copied = template.model_copy(
+        update={"id": str(uuid.uuid7()), "claim_criteria": [*template.claim_criteria, _REGRADE_CRITERION]}
+    )
+    storage.save_template(copied)
+    copy = run.model_copy(update={"id": str(uuid.uuid7()), "template_id": copied.id})
+    storage.save_eval_run(copy)
+    evidence = ClaimEvidence(
+        segmentation="conformance", segments=(Segment(text="The reading room opened in 1921.", unit=0),), documents=()
+    )
+    result = storage.query_eval_results(scope_id, run_id=run_id)[0]
+    name = _REGRADE_CRITERION.name
+    stored = result.model_copy(
+        update={
+            "id": str(uuid.uuid7()),
+            "eval_run_id": copy.id,
+            "claim_failures": {name: "provider_error"},
+            "claim_fingerprints": {name: _EARLIER_DEFINITION},
+            "claim_cut": cut_of(evidence),
+            "has_trace": True,
+        }
+    )
+    trace = EvalTrace(
+        id=eval_trace_doc_id(stored.id),
+        scope_id=scope_id,
+        result_id=stored.id,
+        eval_run_id=copy.id,
+        claim_evidence=evidence,
+    )
+    storage.save_eval_result(stored, trace)
+    return stored.id
+
+
+async def _regrade_claims_path(stage: ConformanceStage) -> Mapping[str, Any]:
+    """A result of a copy of the sample's finished run that lost a claim criterion under an earlier definition:
+    grading it again under today's asks the judge, whatever the host's kind renders. Arranged in the stage host's own
+    store, under the host's own run ceiling."""
+    run_id = await stage.finished_run()
+    eval_host = stage.host.eval_host
+    result_id = await run_blocking(
+        eval_host.blocking_executor, _lost_under_an_earlier_definition, eval_host, run_id, stage.caller.scope_id
+    )
+    return {"result_id": result_id, "max_regrade_cost_usd": stage.host.launch.settings().max_cost_usd}
 
 
 async def _second_judge_path(stage: ConformanceStage) -> Mapping[str, Any]:
@@ -1931,6 +2377,10 @@ def _paired_campaign(
     return campaign.id
 
 
+async def _judge_repeat_path(stage: ConformanceStage) -> Mapping[str, Any]:
+    return {"run_id": await stage.finished_run()}
+
+
 async def _judge_temperature_path(stage: ConformanceStage) -> Mapping[str, Any]:
     return {"run_id": await stage.finished_run(), "selection": "all", "repeats": 2}
 
@@ -1975,11 +2425,10 @@ ANALYSE = "Analyse and report"
 CURATE = "Curate"
 
 
-def engine_actions() -> tuple[Action, ...]:
+def _engine_actions() -> tuple[Action, ...]:
     """The engine's actions, in the order help lists them.
 
     :return: The actions.
-    :rtype: tuple[Action, ...]
     """
     run_id, campaign_id, analysis_id = "0193a1b2-run", "0193a1b2-campaign", "0193a1b2-analysis"
     insight_id = "0193a1b2-insight"
@@ -2025,11 +2474,13 @@ def engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Paged: each call reads limit stored runs (100 unless named) and returns next, the cursor for the "
                 "page after; call again with cursor=next, and the same filters, until next is None to read every "
-                "run. The status and archive filters are part of the read; the label filter runs over the page, so a "
-                "labelled page can list fewer runs than limit while next is set, and filtered says how many it left "
-                "out. A stored run this build cannot read is left out and counted in unreadable rather than failing "
-                "the listing; runs_unreadable names each with why. Its labels cannot be read, so the count is not "
-                "narrowed by label."
+                "run. The status and archive filters are part of the read; label and spend_mode_filter run over "
+                "the page, so a narrowed page can list fewer runs than limit while next is set, and filtered says "
+                "how many it left out. spend_mode_filter lists the runs launched for one purpose (apparatus, "
+                "decision, monitoring), or not_stated for the runs stored before a launch recorded one. A stored run "
+                "this build cannot read is left out and counted in unreadable rather than failing the listing; "
+                "runs_unreadable names each with why. Its labels and mode cannot be read, so the count is not "
+                "narrowed by either."
             ),
         ),
         Action(
@@ -2341,7 +2792,9 @@ def engine_actions() -> tuple[Action, ...]:
                 "other campaigns' aspects whole, each keeping when its design was declared; what is added at "
                 "adoption is dated now. A campaign with no settled question says exploratory: true instead of "
                 "declaring any design — exactly one of the two, never neither, never both — and its report and "
-                "analysis say once that its readings confirm nothing."
+                "analysis say once that its readings confirm nothing. An exploratory campaign still names its arms "
+                "if it likes (labels, short names), and marks one as its reference (reference: true) rather than a "
+                "control: listed first and drawn against by a blind pair read, with nothing tested against it."
             ),
         ),
         Action(
@@ -2359,7 +2812,8 @@ def engine_actions() -> tuple[Action, ...]:
                 "no runs), floors, short_names (what a page prints for each aspect) and arm_short_names (for each named arm). A declaration it writes is validated and gated as campaign_create's is, and "
                 "dated now. Aspects none of which declares a design withdraw the declaration, only beside "
                 "exploratory: true, which clears the question, floors and arms too; exploratory: true beside a "
-                "design is refused. control_from_run_id names one of the campaign's runs whose variant becomes the "
+                "design is refused. On an exploratory campaign, campaign_arms names its arms, replacing them whole, "
+                "at any time (labels, short names, one reference, no control); refused on a declared one. control_from_run_id names one of the campaign's runs whose variant becomes the "
                 "control arm, resolved for you; null clears it. Once any aspect holds a run the declaration is "
                 "frozen: question, aspects and floors are refused in any form, and so is re-pointing or clearing a "
                 "control, which may be named once while none is; name, description, short_names and arm_short_names stay editable, and an "
@@ -2401,15 +2855,22 @@ def engine_actions() -> tuple[Action, ...]:
             ),
         ),
         Action(
-            name="campaign_record",
-            summary="Record a person's call on a campaign: the arm decided, why, and each warning it overrides.",
+            name=CAMPAIGN_RECORD_ACTION,
+            summary="Record a call on a campaign: the arm decided, why, who made it, and each warning it overrides.",
             workflow=ANALYSE,
             permission="write",
             params=CampaignRecordParams,
             result=CampaignCallLine,
             handler=_campaign_record,
             render=render.render_model,
-            example={"campaign_id": campaign_id, "arm": "v2", "call_reason": "Tone matters more this quarter."},
+            example={
+                "campaign_id": campaign_id,
+                "arm": "v2",
+                "call_reason": "Tone matters more this quarter.",
+                "made_by": "model",
+                "call_model": "anthropic/claude-opus",
+                "on_behalf_of": "ana@example.com",
+            },
             detail=(
                 "Code reports, the writer recommends, a person decides: this records the decision, beside code's "
                 "readings, never in place of them. The arm is matched by its variant key, which is what is recorded. "
@@ -2421,7 +2882,43 @@ def engine_actions() -> tuple[Action, ...]:
                 "so it is refused. In a choice, an arm shown behind another is never refused: the page warns of each "
                 "such pair beside the call. A new call replaces the earlier one; the campaign's page states the call, "
                 "who made it and when, every warning it overrides, and how many runs joined since. call_reason is "
-                "recorded as the call's reason."
+                "recorded as the call's reason. made_by says whether a person or a model decided: a person's call "
+                "names them in person and is recorded only when the host vouches that you relay their call (refused, "
+                "403, otherwise, and nothing is written); a model's names call_model, and on_behalf_of where it "
+                "decided for someone. A call that says neither is never read as a person's."
+            ),
+        ),
+        Action(
+            name=CAMPAIGN_DISPOSITION_ACTION,
+            summary="Record what was decided about one arm: advanced, not advanced or stopped, why, and who decided.",
+            workflow=ANALYSE,
+            permission="write",
+            params=CampaignDispositionParams,
+            result=ArmDispositionLine,
+            handler=_campaign_disposition,
+            render=render.render_model,
+            example={
+                "campaign_id": campaign_id,
+                "arm": "v2",
+                "disposition": "not_advanced",
+                "disposition_reason": "Behind v1 on tone (0.42 against 0.61); no further spend.",
+                "made_by": "model",
+                "call_model": "anthropic/claude-opus",
+                "on_behalf_of": "ana@example.com",
+            },
+            detail=(
+                "A screen ends with a decision about each arm, not one winner: this records one, on a declared or an "
+                "exploratory campaign. It never removes the arm: its readings stay in every table, and the campaign's "
+                "page prints each arm's decision beside them, who made it, when and why. The decision is recorded "
+                "with the campaign's runs and its evidence's fingerprint, so the page flags it once a run joins or "
+                "the evidence changes after it: how a wrong stop is caught. With analysis_id it is read against that "
+                "analysis's readings (it must be the one the campaign's page reports), else the evidence as it "
+                "stands. A new disposition on an arm replaces that arm's earlier one and leaves the others'. An arm "
+                "the campaign does not have is refused, and so is a blank disposition_reason. An arm adopted is the "
+                "campaign's call (campaign_record). made_by says whether a person or a model decided: a person's "
+                "names them in person and is recorded only when the host vouches that you relay their decision "
+                "(refused, 403, otherwise, and nothing is written); a model's names call_model, and on_behalf_of "
+                "where it decided for someone. One that says neither is never read as a person's."
             ),
         ),
         Action(
@@ -2498,6 +2995,62 @@ def engine_actions() -> tuple[Action, ...]:
             render=render.render_model,
             example={"run_id": run_id, "second_judge_model": "judge/other", "sample_fraction": 0.5},
             detail="The pass's own collection, sample and admission, so would_start is judge_second's answer.",
+        ),
+        Action(
+            name="judge_repeat",
+            summary="Ask a finished run's own judge to score its results again, as a job, to measure its self-agreement.",
+            workflow=ANALYSE,
+            permission="spend",
+            params=JudgeRepeatParams,
+            result=JobsStarted,
+            handler=_judge_repeat,
+            long_running=True,
+            happy_path=_judge_repeat_path,
+            example={"run_id": run_id},
+            detail=(
+                "The same judge, prompt and request the run recorded, sent the evidence each result's judge first "
+                "read: every scored dim is asked again and the answer recorded beside the first score, which is "
+                "never changed. A judge that takes no temperature is asked as it was first, at its own default. "
+                "Every call, parse retries included, is priced and admitted against the host's out-of-run cap before "
+                "the first is sent, and ledgered under purpose judge. job_poll's result, once the job completes, is "
+                "the JudgeRepeatReport: the results repeated, the scores answered and unanswered, what was left out "
+                "and why, and the spend. result_get shows each result's repeats beside its scores, and the "
+                "separation tier reads the judge's self-agreement from them. Refused in the call, with nothing spent, "
+                "when the run cannot be repeated (still running, its judging not recorded or asked differently "
+                "today) or the cap refuses. judge_repeat_estimate prices it first without spending."
+            ),
+        ),
+        Action(
+            name="judge_repeat_estimate",
+            summary="Price repeating a run's judge scores against the host's out-of-run cap, without spending.",
+            workflow=ANALYSE,
+            permission="read",
+            params=JudgeRepeatParams,
+            result=JudgeRepeatEstimate,
+            handler=_judge_repeat_estimate,
+            render=render.render_model,
+            example={"run_id": run_id},
+            detail="The repeat's own collection and admission, so would_start is judge_repeat's answer.",
+        ),
+        Action(
+            name="judge_repeat_agreement",
+            summary="Read how a run's judge agreed with itself over its recorded repeats, per dimension; no call.",
+            workflow=ANALYSE,
+            permission="read",
+            params=JudgeRepeatParams,
+            result=JudgeRepeatAgreement,
+            handler=_judge_repeat_agreement,
+            render=render.render_model,
+            example={"run_id": run_id},
+            detail=(
+                "Reads the repeats judge_repeat recorded on the run's results (every result, or those named) and "
+                "returns, per dimension and judge, n, exact agreement and kappa (quadratic-weighted too on 1-5) — "
+                "the figures the separation tier reads — with the can't-tell repeats counted as disagreements, and "
+                "on a pass/fail dimension how many paired scores passed and failed on each side. A repeat whose "
+                "judge, config, temperature or request settings differ from its first score's is not paired and is "
+                "listed with why. No dimension means nothing was repeated: the judge's consistency is unmeasured, "
+                "not zero. Makes no model call."
+            ),
         ),
         Action(
             name="judge_drift_check",
@@ -2665,20 +3218,25 @@ def engine_actions() -> tuple[Action, ...]:
         ),
         Action(
             name="bars_propose",
-            summary="Propose bars from a single-cell baseline campaign's measured incumbent; registers nothing.",
+            summary="Propose bars from a single-cell baseline campaign's or a schedule's measured incumbent; registers "
+            "nothing.",
             workflow=ANALYSE,
             permission="read",
-            params=CampaignParams,
+            params=BarsProposeParams,
             result=BarProposals,
             handler=_bars_propose,
             render=bar_proposals_text,
             example={"campaign_id": campaign_id},
             detail=(
                 "Measures the baseline campaign's one cell and proposes a bar on each host-declared measure with a "
-                "better end, seeded from the incumbent's measured interval. A proposal nothing could fail is flagged "
+                "better end and on each judged dimension (marked judged, on the dimension's 1-5 or pass/fail scale), "
+                "seeded from the incumbent's measured interval. A proposal nothing could fail is flagged "
                 "vacuous with why; every reading nothing could be proposed on is named with why. Nothing is "
                 "registered: a person adopts a bar by writing it into the host's registrations. A campaign of more "
-                "than one cell is refused, since which arm is the incumbent is a person's choice."
+                "than one cell is refused, since which arm is the incumbent is a person's choice. Name schedule "
+                "instead of campaign_id to seed bars that gate that schedule: its latest window of completed runs is "
+                "read on its frozen cases, each result its own case, as its bars are read, and the proposals go under "
+                "the behaviour its bars name; a window of more than one arm is refused the same way."
             ),
         ),
         Action(
@@ -2817,6 +3375,9 @@ def engine_actions() -> tuple[Action, ...]:
                 "rebuilt from what its run recorded and the person ratings given on it as labels. One case per judged "
                 "dim of each result; a result whose run did not record its judging, or whose template was edited "
                 "since, is skipped with why. With into_case_set, the next version of that set lists exactly these cases. "
+                "A case added to a template that already holds cases is a case of the template's next revision, which "
+                "carries the earlier cases: the result's template_id is the one to launch and to freeze into next, and "
+                "runs of the two revisions never pool. "
                 "Then run_launch the judge template, one arm per judge (its model, and its overlays config_ids and "
                 "temperature); the trials call only the judge. Calls no model."
             ),
@@ -2859,7 +3420,7 @@ def engine_actions() -> tuple[Action, ...]:
             ),
         ),
         Action(
-            name="judge_case_author",
+            name=JUDGE_CASE_AUTHOR_ACTION,
             summary="Write a judge case by hand: an output, the rubric dimension it is judged on, and its verdict.",
             workflow=ANALYSE,
             permission="write",
@@ -2887,8 +3448,10 @@ def engine_actions() -> tuple[Action, ...]:
                 "itself. The host must vouch that the caller authors for that person, or the call is refused and "
                 "nothing is written. The case is stored under "
                 "the host's name for that person and records the caller that relayed it. Authoring the same case "
-                "again names the stored one. It mints no case set: case_set_mint lists the cases a launch runs. "
-                "Calls no model."
+                "again names the stored one. A new case written into a template that already holds cases is a case "
+                "of the template's next revision, which carries the earlier cases: the result's template_id is the one "
+                "to launch and to author the next case into, and runs of the two revisions never pool. It mints no "
+                "case set: case_set_mint lists the cases a launch runs. Calls no model."
             ),
         ),
         Action(
@@ -3145,7 +3708,102 @@ def engine_actions() -> tuple[Action, ...]:
                 "what was stored is kept as stored, with why. Judged dims whose judging failed are named, never "
                 "asked: asking a judge spends, so applying while any is named is refused, and the host asks them "
                 "through regrade. Without apply nothing is written; with it the moved check verdicts are stored, "
-                "refused if the result changed since it was read. A run still being written is refused."
+                "refused if the result changed since it was read. A run still being written is refused. "
+                "claims_definition=current reports, first, each claim criterion the cell was graded under another "
+                "definition than today's (completed, a step lost, or lost whole), with its recorded and today's "
+                "fingerprints and its price ceiling: the most grading it again can cost, priced per step under its "
+                "repair budget as the judge phase prices a criterion, the web step on the windows the cell stored, "
+                "since a re-grade under today's definition searches nothing. It reads the run's recorded judge and "
+                "spends nothing; a criterion whose stored evidence or documents today's definition cannot grade from "
+                "is refused by name. Applying it is result_regrade_claims, under a max_regrade_cost_usd cap."
+            ),
+        ),
+        Action(
+            name="result_regrade_claims",
+            summary="Grade one stored result's claim criteria again under today's definition, under a cap, as a job.",
+            workflow=CURATE,
+            permission="spend",
+            params=ResultRegradeClaimsParams,
+            result=JobsStarted,
+            handler=_result_regrade_claims,
+            long_running=True,
+            happy_path=_regrade_claims_path,
+            example={"result_id": "result-1", "max_regrade_cost_usd": 2.0},
+            detail=(
+                "Price it first with result_regrade (claims_definition=current): each criterion the cell was graded "
+                "under another definition than today's, its two fingerprints and its price ceiling, the most grading "
+                "it again can cost, with nothing spent. This admits the re-grade on that price: refused in the call, "
+                "with nothing spent or written, when max_regrade_cost_usd is above the host's run cost ceiling, the "
+                "ceilings together pass it or one cannot be priced, there is nothing to grade again, or a criterion "
+                "cannot be graded from what its cell stored. It touches the claim criteria alone: the result's check "
+                "and judged dims are left as stored, a failed judged dim included (re-judge it apart). The job grades "
+                "each criterion again whole from what its cell stored, on the run's recorded judge, each held to its "
+                "own ceiling: a call that would take it past is refused and the criterion lost as hold_exceeded. It "
+                "searches nothing: a criterion with a web budget re-reads, under today's prompts, the web checks the "
+                "cell stored, and a claim it nominates that no stored check is of reads skipped_cap with "
+                "web_unstored, counted under web_skipped and apart as web_unstored. Its web readings so rest on the "
+                "original run's searches and windows, cut for the wording then, a known input difference: they pool "
+                "with other re-graded cells, never with cells that searched live (web_stored marks the tally, and the "
+                "definitions coordinate reads it). Its new grade, tally and fingerprint replace the "
+                "old; the old fingerprint and tally are kept on the result's claim_regrades and the old grade on its "
+                "trace (claim_grades_replaced), never read as current, never pooled. job_poll's result, once the job "
+                "completes, is the Regrade, its claim_cost_usd what the re-grade actually cost, paid on top of the "
+                "cell's own. A second call finds nothing to grade again, unless the re-grade lost a criterion or a "
+                "step of it (a provider error, a reply cut short, a hold its calls outgrew): a second call grades "
+                "that again. A run pools again with runs graded under today's definition once every cell holding the "
+                "criterion is graded again; one graded in part is a cell of its own."
+            ),
+        ),
+        Action(
+            name="run_remeasure",
+            summary="Read one stored run's host measures again under the host's current definitions: report, or store.",
+            workflow=CURATE,
+            permission="write",
+            params=RunRemeasureParams,
+            result=Remeasure,
+            handler=_run_remeasure,
+            render=render.render_model,
+            example={"run_id": run_id, "store": False},
+            detail=(
+                "For a run whose host measures were read under another definition than the host's current one, or "
+                "that recorded none. The host's reader (HostProfile.measure_rereader) reads each stored result "
+                "again from what its cell stored; no model is called and nothing is guessed. A stored value the "
+                "reader does not answer, a host with no reader, or a moved measure that shaped the run refuses it "
+                "before anything is written. A cell whose claims were counted under a cut the host no longer "
+                "declares current (HostProfile.claim_cuts) is cut again through HostProfile.claim_recut and counted "
+                "again from its stored grade, or the run is refused naming both cuts; a cell stored before cuts were "
+                "recorded has its cut recorded from its trace. With store, each result keeps the value it held, the "
+                "run is marked re-measured and pools with the runs of the current definitions."
+            ),
+        ),
+        Action(
+            name="runs_attest",
+            summary="State one coordinate of stored runs that they did not record: their measure definitions or served model.",
+            workflow=CURATE,
+            permission="write",
+            params=RunsAttestParams,
+            result=Attested,
+            handler=_runs_attest,
+            render=render.render_model,
+            example={
+                "run_ids": [run_id],
+                "coordinate": "measure_definition",
+                "attestation_note": "made after the last definition change",
+            },
+            detail=(
+                "An upgrade step for runs stored before a coordinate was recorded, never something a run launched "
+                "now needs. A run whose results hold a host measure and that recorded no measure definitions, and a "
+                "run whose candidate responses named no model, each pools and is compared with nothing, in pass^k "
+                "and in a campaign's cells, since nothing says what it was read under or what answered it. The "
+                "host's statement is recorded as one, alike for either coordinate: who stated it (the caller), when "
+                "and what, on each run (measure_attestation, served_model_attestation), and the run then pools only "
+                "with runs that match. measure_definition: pass measure_definitions, or omit it for the host's "
+                "current ones; no result is touched. served_model: pass served_model; it is recorded on the run "
+                "with the results whose candidate usage rows named no model, and those rows are read through it; "
+                "no row is rewritten, and a run none of whose candidate rows is silent is refused. Takes many "
+                "runs in one call. Stating the same value twice changes nothing; a run that already records the "
+                "coordinate (its launch's, a re-measure's, a response's, another statement's) is refused, and "
+                "nothing is written."
             ),
         ),
         Action(
@@ -3166,7 +3824,7 @@ def engine_actions() -> tuple[Action, ...]:
             ),
         ),
         Action(
-            name="result_rate_person",
+            name=RESULT_RATE_PERSON_ACTION,
             summary="Record a person's rating of one judged dimension, relayed by a caller the host attests for them.",
             workflow=CURATE,
             permission="write",
@@ -3193,6 +3851,9 @@ def engine_actions() -> tuple[Action, ...]:
                 "written. An agent's own opinion goes through result_rate."
             ),
         ),
+        *blind_read_actions(CURATE),
+        *label_queue_actions(CURATE),
+        *claim_read_actions(CURATE),
         Action(
             name="analysis_archive",
             summary="Archive a stored analysis (or restore it): marked, its insights retracted, nothing destroyed.",
@@ -3283,12 +3944,10 @@ def eval_catalogue(host_actions: tuple[Action, ...] = ()) -> ActionCatalogue:
 
     :param host_actions: Actions the host contributes — its kinds' own, its curation — each named, classed and
         rendered like the engine's.
-    :ptype host_actions: tuple[Action, ...]
     :return: The catalogue.
-    :rtype: ActionCatalogue
     :raises ValueError: A host action takes a name the engine's catalogue already has.
     """
-    return ActionCatalogue((*engine_actions(), *analyst_actions())).extended(host_actions)
+    return ActionCatalogue((*_engine_actions(), *analyst_actions())).extended(host_actions)
 
 
-__all__ = ["ANALYSE", "CURATE", "DISCOVER", "RUN", "engine_actions", "eval_catalogue"]
+__all__ = ["ANALYSE", "CURATE", "DISCOVER", "RUN", "eval_catalogue"]

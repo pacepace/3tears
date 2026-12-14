@@ -46,7 +46,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from threetears.evals.kernel.errors import RefusedInput
 
@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from threetears.evals.kernel.host.profile import HostProfile
     from threetears.evals.kernel.host.timeouts import CellTimeoutFactory
     from threetears.evals.schema.traces import TraceSink
-    from threetears.evals.schema.completion import BoundCompletionClient, ProviderFailureDescriber
+    from threetears.evals.schema.completion import BoundCompletionClient, ModelListing, ProviderFailureDescriber
     from threetears.evals.schema.models import EvalTemplate
     from threetears.evals.kernel.storage import EvalStorage
 
@@ -84,6 +84,12 @@ class CompletionClients(Protocol):
     The engine never builds a client and never names a provider. It asks the host for one bound to
     a model, uses it, and releases it (:meth:`~threetears.evals.schema.completion.CompletionClient.aclose`)
     — so a client is built per unit of work, never cached here.
+
+    **Optional: ``async model_listing(model, *, role)``.** A factory that can read its providers' lists of the models
+    they serve also offers this method, declared by :class:`ModelListingReader`, and launch admission asks it of every
+    model an arm names. It is not a member of this protocol, so a factory without it still is one: the engine checks
+    ``isinstance(factory, ModelListingReader)`` and, when that is false, makes no served check; the method must be
+    defined on the factory's class, since one reached only through ``__getattr__`` is not found.
     """
 
     def __call__(
@@ -92,18 +98,41 @@ class CompletionClients(Protocol):
         """Build a client for ``role`` bound to ``model``.
 
         :param role: Which apparatus role the client serves.
-        :ptype role: CompletionRole
         :param model: The model to bind, or ``None`` for the role's default as the host resolves it.
             The built client names what it resolved to (``model_name``).
-        :ptype model: str | None
         :param temperature: The sampling temperature, or ``None`` for the provider default. The judge always
             names one (:data:`~threetears.evals.schema.models.DEFAULT_JUDGE_TEMPERATURE` unless a config
             says otherwise); a client whose model refuses a temperature sends none and says so on each
             completion (``CompletionResult.temperature`` is ``None``), because the score records what was
             sent, never what was asked.
-        :ptype temperature: float | None
         :return: The client, owned by the caller.
-        :rtype: BoundCompletionClient
+        """
+        ...  # pragma: no cover — protocol
+
+
+@runtime_checkable
+class ModelListingReader(Protocol):
+    """A completion-client factory that also reads its providers' lists of the models they serve: the optional half of
+    :class:`CompletionClients`.
+
+    Launch admission asks it of each model an arm names (its candidate, every judge, its simulator) before the arm is
+    priced, and refuses an arm naming a model its provider no longer lists. The engine finds it by
+    ``isinstance(factory, ModelListingReader)`` on :attr:`EvalHost.clients`, so a host opts in by defining the method
+    and declares nothing else. The method must be defined on the factory's class (or set on the instance): since Python
+    3.12 that check looks it up statically, so a ``model_listing`` reached only through ``__getattr__``, as a wrapper
+    forwarding to another factory serves it, is not found, and that factory's models go unchecked. A factory without
+    it is not asked, and its models are not checked. The shipped ``threetears.evals.providers.Clients`` is one.
+    """
+
+    async def model_listing(self, model: str, *, role: CompletionRole | None) -> ModelListing | None:
+        """What the provider ``model`` goes to in ``role`` lists of it, read now.
+
+        :param model: The model an arm names.
+        :param role: The factory role it is called in, or ``None`` for a candidate the host calls through its own route,
+            where only the factory can say which provider it goes to.
+        :return: The listing (:class:`~threetears.evals.schema.ModelListing`), whose ``listed`` is ``None`` when no
+            current list could be read; ``None`` for a model whose provider the factory reads no list of, which is not
+            checked. Any other answer refuses the launch as a defect in the factory.
         """
         ...  # pragma: no cover — protocol
 
@@ -154,6 +183,20 @@ class TemplateCaseFields(Protocol):
         ...  # pragma: no cover — protocol
 
 
+#: The operations a host's person check is asked about: each is the catalogue action the caller called, by its name. The
+#: one list of them; whatever names an operation is typed with it.
+PersonOperation = Literal[
+    "result_rate_person",
+    "label_queue_rate",
+    "blind_read_answer",
+    "blind_read_sitting_answer",
+    "claim_read_answer",
+    "campaign_record",
+    "campaign_disposition",
+    "judge_case_author",
+]
+
+
 class AttestsPerson(Protocol):
     """The host's word that a rating relayed to it is a person's: the one thing the engine never decides itself.
 
@@ -167,21 +210,23 @@ class AttestsPerson(Protocol):
     author's rating, so a caller authors one only for a person the host attests it for, itself included. Attest a
     caller as itself only when its identity is a person's own account: a check that attests every caller as itself
     makes an agent's verdict a person's.
+
+    Every call names the operation asking, one of :data:`PersonOperation`: the catalogue action the caller called. So a
+    host vouches a person differently per operation: the label queue's ratings only for a person's own
+    authenticated session, say, while it relays other person-tier writes in good faith.
     """
 
-    def __call__(self, *, scope_id: str, caller: str, person: str) -> str | None:
+    def __call__(self, *, scope_id: str, caller: str, person: str, operation: PersonOperation) -> str | None:
         """The person's name as the host knows them, when it vouches that ``caller`` relays that person's rating.
 
         :param scope_id: The scope the rating is written in, as the host resolved it for the call.
-        :ptype scope_id: str
         :param caller: The calling identity, as the host resolved it for the call (``Caller.identity``).
-        :ptype caller: str
         :param person: Who the caller says gave the rating (or the judge case's verdict), in the caller's spelling.
-        :ptype person: str
+        :param operation: The catalogue action asking. A check names those it vouches for and refuses any other, so an
+            operation added later is refused until the host decides on it.
         :return: The host's own name for that person (one name however the caller spells them: the rating is stored
             under it, so an alias or a case-folded email is the same rater); ``None`` refuses, and nothing is written.
             A check that raises is a defect in the host: it propagates, and nothing is written.
-        :rtype: str | None
         """
         ...  # pragma: no cover — protocol
 
@@ -260,9 +305,9 @@ class EvalHost:
     :ivar template_checks: The host's checks on a template (:class:`TemplateChecks`), which every path that admits a
         template reads from here. ``None`` for a product that authors no template through the engine (a quick
         ``Eval`` stores its own), and an entrypoint that admits one refuses rather than admitting it unchecked.
-    :ivar attests_person: The host's check that a caller relays a person's rating (:class:`AttestsPerson`), read by
-        the two operations that record a person's verdict for a caller (``result_rate_person``, and
-        ``judge_case_author``, whose case's verdict is its author's label). ``None`` for a host that vouches for no
+    :ivar attests_person: The host's check that a caller relays a person's rating (:class:`AttestsPerson`), asked by
+        every operation that records a person's verdict for a caller, which it names (:data:`PersonOperation`; an
+        authored judge case's verdict is its author's label). ``None`` for a host that vouches for no
         one, and those operations then refuse every call: the engine never takes a verdict as a person's on a
         caller's word.
     """
@@ -281,9 +326,7 @@ class EvalHost:
         """The host's client factory, or a refusal naming what needed one.
 
         :param purpose: What is asking, for the refusal — e.g. ``"a re-judge"``.
-        :ptype purpose: str
         :return: The factory.
-        :rtype: CompletionClients
         :raises RefusedInput: This host supplies no completion clients — a :class:`ValueError`, as every caller
             documents, that a surface reports as a refusal rather than as an unanticipated error.
         """
@@ -298,9 +341,7 @@ class EvalHost:
         """The host's template checks, or a refusal naming what needed them.
 
         :param purpose: What is admitting a template, for the refusal — e.g. ``"create_template"``.
-        :ptype purpose: str
         :return: The checks.
-        :rtype: TemplateChecks
         :raises RefusedInput: This host supplies no template checks — a :class:`ValueError`, as every caller documents,
             that a surface reports as a refusal rather than as an unanticipated error.
         """
@@ -314,6 +355,7 @@ class EvalHost:
 
 __all__ = [
     "AttestsPerson",
+    "PersonOperation",
     "CompletionClients",
     "CompletionRole",
     "EvalHost",

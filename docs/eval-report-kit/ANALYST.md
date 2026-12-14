@@ -6,10 +6,10 @@ Every campaign report is written this way. [GENERATOR.md](GENERATOR.md) holds th
 
 ## 1. The decision
 
-A campaign report is written by an **expert analyst**: an agent on the host's analyst model (Opus or Sonnet so far) with tools, a skill and a feedback loop. It reads the whole campaign, works out what it means, and writes the report as one story.
+A campaign report is written by an **expert analyst**: an agent on the host's analyst model (Opus or Sonnet so far) with tools, a skill and a feedback loop. It reads the whole campaign, works out what it means, and writes the report as one story, led by the single most important takeaway for the reader's decision (`.prawduct/artifacts/information-architecture.md` §3.4; owner, 2026-12-10).
 
-- When the evidence supports a call, the story ends in a decision or a priced tradeoff.
-- When it doesn't, the report explains what is tangled and what would untangle it.
+- The analyst chooses that takeaway and its words by judgment: a call, a trade, a gain with its price, "no difference" when that is the news, or what is unresolved. Cost leads when it is the takeaway.
+- Five truth lines bind every takeaway (`writing.md`, What must hold): every figure through a figure key; nothing stronger than its evidence; words agree with their figures; a caveat that could reverse the takeaway travels with it; arms named as the reader knows them. Every other writing rule is a consideration with its reason.
 - What doesn't matter is left out of the body; the appendix still has everything.
 
 Code is the analyst's toolbox and its editor's checklist. **Code computes and verifies. It never chooses structure, emphasis or framing.**
@@ -37,11 +37,11 @@ A skill made of modular prompt files, loaded together. They carry expertise, not
 ```
 packages/evals/src/threetears/evals/analysis/analyst/skill/
   SKILL.md            role, the workflow (§4), the output format (§5), tool overview
-  principles.md       what a report is for, honest emphasis, elision, confounds, confidence, next steps
+  principles.md       what a report is for (the takeaway), honest emphasis, elision, confounds, confidence, next steps
   stories.md          story forms: decision, tradeoff, diagnosis, status, exploratory, and mixing them
   charts.md           the block catalog: each kind, what question it answers, when it misleads
   statistics.md       reading intervals, margins, corrected vs. uncorrected, small strata, zero counts
-  writing.md          headlines as findings, reader names, one caveat in one place, short sentences
+  writing.md          the truth lines T1 to T5, the considerations with their reasons, the takeaway, reader names
   exemplars/
     INDEX.md          one line per exemplar: the eval, the story, the trap, and its structure
     kairo-round2.md   reasoning note for Kairo round 2 (Appendix A points at it)
@@ -64,7 +64,7 @@ The page rules' judgment lives in these files, written as judgment ("lead with t
 - **Status.** A single arm against its thresholds, or against its own history.
 - **Exploratory.** No question was asked. Here is what we learned, and the question worth asking next.
 
-Reports can mix forms: for example, a decision on cost with a diagnosis on the judged aspect. The headline carries the dominant form.
+Reports can mix forms: for example, a decision on cost with a diagnosis on the judged aspect. The headline carries the takeaway the reader acts on; the form never writes it.
 
 ## 4. Workflow
 
@@ -75,7 +75,7 @@ Reports can mix forms: for example, a decision on cost with a diagnosis on the j
    - What do the failures look like?
    - Is a confound large enough to matter?
    - What would settle an open question?
-3. **Outline.** The headline, then the claims in reading order, each with the evidence it needs. Decide what to omit and why.
+3. **Outline.** The takeaway, then the claims in reading order, each with the evidence it needs. Decide what to omit and why.
 4. **Draft.** Write the report document (§5) with figure keys, never typed numbers.
 5. **Render and check.** Draw each claim's block with `block_render` and read its values table. Then send the whole draft to `report_check`: it returns every mechanical verdict the store would refuse it for, then the page as a reader and the editor will read it, as text. Fix every verdict, reread the page as a reader and fix what's unclear, crowded or misleading, and check again. No browser runs at storage time; `check.py` holds the rendered pages in the package's browser tests.
 6. **Submit.** A submission that fails a mechanical check comes straight back with each fault and its remedy (a bounce), and costs no review. One that passes goes to the editor. If the editor returns findings, address them and resubmit, at most two revisions. Unresolved findings are stored with the report and shown in Method.
@@ -177,7 +177,7 @@ This list is fixed. It doesn't grow with new eval types.
 
 ### Editor rubric (each item scored 0–2 with a reason)
 
-1. **First screen.** From the headline, decision block and first claim alone, a reader can say what to do (or what's unresolved), why, and the main risk.
+1. **Most important takeaway.** Does the page lead with what matters most to this reader, and is that takeaway true? From the headline, decision block and first claim alone, a reader can say what it is, why, and the main risk.
 2. **Coherent story.** The claims follow from one another, and nothing important contradicts the headline unaddressed.
 3. **Honest emphasis.** The recommended option's weak axes are visible, and nothing is framed stronger than its interval supports.
 4. **Sound elision.** Nothing omitted would change a reader's decision.

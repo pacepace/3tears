@@ -16,17 +16,14 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from typing import Any, Literal, NamedTuple
 
-__all__ = ["NestedSchema", "NestingKeyword", "nested_schemas"]
-
-#: The keywords under which a schema holds another schema.
-NestingKeyword = Literal["items", "properties", "additionalProperties", "anyOf"]
+__all__ = ["NestedSchema", "nested_schemas"]
 
 
 class NestedSchema(NamedTuple):
     """One schema written inside another, and where it sits."""
 
-    keyword: NestingKeyword
-    """The keyword that holds it."""
+    keyword: Literal["items", "properties", "additionalProperties", "anyOf"]
+    """The keyword that holds it: one of the keywords under which a schema holds another schema."""
 
     key: str | int | None
     """The property name under ``properties``, the branch index under ``anyOf``; None otherwise."""
@@ -39,9 +36,7 @@ class NestedSchema(NamedTuple):
         """The path this nested schema sits at, given the path of the schema holding it.
 
         :param parent: Where the holding schema sits — a dimension name or a seed path.
-        :ptype parent: str
         :return: ``parent.items``, ``parent.<property>``, ``parent.additionalProperties`` or ``parent.anyOf[i]``.
-        :rtype: str
         """
         if self.keyword == "properties":
             return f"{parent}.{self.key}"
@@ -59,9 +54,7 @@ def nested_schemas(schema: Mapping[str, Any]) -> Iterator[NestedSchema]:
     that must refuse such a shape checks for it itself.
 
     :param schema: The holding schema.
-    :ptype schema: Mapping[str, Any]
     :yield: Each nested position. Not recursive: a walker descends by calling this on what it yields.
-    :rtype: Iterator[NestedSchema]
     """
     if "items" in schema:
         yield NestedSchema("items", None, schema["items"])

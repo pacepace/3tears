@@ -45,7 +45,7 @@ ANALYST_MODEL: Final = "toy-analyst-model"
 
 #: The rubric's items as ``editor.md`` names them, in order.
 RUBRIC: Final = (
-    "First screen",
+    "Most important takeaway",
     "Coherent story",
     "Honest emphasis",
     "Sound elision",

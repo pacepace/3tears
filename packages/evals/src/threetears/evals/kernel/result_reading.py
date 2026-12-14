@@ -27,18 +27,22 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, cast
 
-from threetears.evals.schema.models import SCALES, LabelKey
+from threetears.evals.schema.models import SCALES, LabelKey, WrittenOver
 
 if TYPE_CHECKING:
     from threetears.evals.schema.models import (
         AsyncDelivery,
         CellTermination,
+        ClaimCut,
+        ClaimTally,
         ClientRequestSettings,
         ConversationStopCause,
         EvalResult,
         GoalStateOutcome,
         JudgeCutShort,
         JudgeRepeat,
+        ClaimRegrade,
+        ClaimRescore,
         JudgeRescore,
         JudgeTemperature,
         LatencyMetrics,
@@ -52,6 +56,7 @@ if TYPE_CHECKING:
         SecondJudgeScore,
         SecondJudging,
     )
+    from threetears.evals.schema.reading_states import SampleKind
 
 __all__ = [
     "GoalReading",
@@ -180,6 +185,16 @@ class UsageView(Protocol):
     def unanswered_reasons(self) -> Mapping[str, int] | None: ...
     @property
     def maybe_billed_sends(self) -> int | None: ...
+    @property
+    def answers_nothing(self) -> bool:
+        """Whether the row holds only unanswered calls: the stored row's own
+        :attr:`~threetears.evals.schema.models.RoleUsage.answers_nothing`, which a :class:`UsageReading` carries.
+
+        Such a row stands for no answer: no model served it, it sent no settings a reply came back under, and it
+        reported no token because none was spent, so a reader that reads a row as an answer (who served it, what it
+        was sent with, which models a role ran on, whether its tokens were reported) skips it (#1238).
+        """
+        ...
 
 
 class LatencyView(Protocol):
@@ -198,10 +213,46 @@ class LatencyView(Protocol):
 
 
 class RescoreView(Protocol):
-    """A re-judge's record as the readers read it: its spend."""
+    """A re-judge's record as the readers read it: its spend, and when it was made (a look at the result's
+    contrasts, :func:`~threetears.evals.analysis.significance.looks_taken`)."""
 
     @property
     def cost_usd(self) -> float | None: ...
+    @property
+    def rejudged_at(self) -> str: ...
+
+
+class CarriesRejudges(Protocol):
+    """What carries a result's re-judge records: each kind of them, as :func:`rejudge_records` reads them."""
+
+    @property
+    def judge_rescores(self) -> Sequence[RescoreView]: ...
+    @property
+    def claim_rescores(self) -> Sequence[RescoreView]: ...
+    @property
+    def claim_regrades(self) -> Sequence[RescoreView]: ...
+
+
+def rejudge_record_kinds(result: CarriesRejudges) -> tuple[Sequence[RescoreView], ...]:
+    """Each kind of re-judge record a result carries, in one fixed order: its judged dims' re-judges
+    (``judge_rescores``), its claim criteria's (``claim_rescores``) and their re-grades under a later definition
+    (``claim_regrades``). The one place that lists the kinds, so every reader of them (the spend a re-judge adds, the
+    program budget, the looks a re-judge pass takes) reads the same ones, and a kind added here reaches them all.
+
+    :param result: A result, its reading or its spend view.
+    :return: One sequence per kind, each in the order its records were made.
+    """
+    return (result.judge_rescores, result.claim_rescores, result.claim_regrades)
+
+
+def rejudge_records(result: CarriesRejudges) -> tuple[RescoreView, ...]:
+    """Every re-judge record a result carries, of every kind (:func:`rejudge_record_kinds`): each a re-judge pass that
+    spent and changed what the result reads, so each is a look at its contrasts.
+
+    :param result: A result, its reading or its spend view.
+    :return: The records, kind by kind.
+    """
+    return tuple(record for kind in rejudge_record_kinds(result) for record in kind)
 
 
 class RepeatedScoreView(Protocol):
@@ -234,6 +285,8 @@ class RepeatView(Protocol):
     def judge_config_ids(self) -> Mapping[str, str]: ...
     @property
     def scores(self) -> Sequence[RepeatedScoreView]: ...
+    @property
+    def sample(self) -> SampleKind | None: ...
 
 
 class SecondScoreView(Protocol):
@@ -316,6 +369,10 @@ class ResultView(Protocol):
     @property
     def model_unserved(self) -> bool: ...
     @property
+    def account_refused(self) -> bool: ...
+    @property
+    def written_over(self) -> WrittenOver | None: ...
+    @property
     def judging_set_aside(self) -> bool: ...
     @property
     def candidate_kind(self) -> str | None: ...
@@ -341,6 +398,10 @@ class ResultView(Protocol):
     def judge_config_ids(self) -> Mapping[str, str]: ...
     @property
     def judge_rescores(self) -> Sequence[RescoreView]: ...
+    @property
+    def claim_rescores(self) -> Sequence[RescoreView]: ...
+    @property
+    def claim_regrades(self) -> Sequence[RescoreView]: ...
     @property
     def judge_repeats(self) -> Sequence[RepeatView]: ...
     @property
@@ -382,7 +443,17 @@ class ResultView(Protocol):
     @property
     def judge_cut_short(self) -> Mapping[str, JudgeCutShort]: ...
     @property
+    def claim_tallies(self) -> Mapping[str, ClaimTally]: ...
+    @property
+    def claim_failures(self) -> Mapping[str, str]: ...
+    @property
+    def claim_cut(self) -> ClaimCut | None: ...
+    @property
+    def claim_fingerprints(self) -> Mapping[str, str]: ...
+    @property
     def candidate_error(self) -> str | None: ...
+    @property
+    def candidate_code_raised(self) -> bool | None: ...
     @property
     def infra_error(self) -> str | None: ...
     @property
@@ -584,6 +655,7 @@ class UsageReading:
     unanswered_lost: int | None
     unanswered_reasons: Mapping[str, int] | None
     maybe_billed_sends: int | None
+    answers_nothing: bool
 
     @classmethod
     def of(cls, row: RoleUsage, shared: SharedValues, texts: dict[str, str]) -> UsageReading:
@@ -610,6 +682,8 @@ class UsageReading:
             unanswered_lost=row.unanswered_lost,
             unanswered_reasons=None if (reasons := row.unanswered_reasons) is None else shared.mapping(reasons, texts),
             maybe_billed_sends=row.maybe_billed_sends,
+            # Carried, never restated: the stored row owns the rule.
+            answers_nothing=row.answers_nothing,
         )
 
 
@@ -637,14 +711,16 @@ class LatencyReading:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RescoreReading:
-    """A re-judge's record: its spend (:class:`RescoreView`)."""
+    """A re-judge's record: its spend and when it was made (:class:`RescoreView`)."""
 
     cost_usd: float | None
+    rejudged_at: str
 
     @classmethod
-    def of(cls, rescore: JudgeRescore) -> RescoreReading:
-        """The reading of a stored re-judge."""
-        return cls(cost_usd=rescore.cost_usd)
+    def of(cls, rescore: JudgeRescore | ClaimRescore | ClaimRegrade) -> RescoreReading:
+        """The reading of a stored re-judge, of the dims or of the claim criteria, or a re-grade of the claim criteria
+        under a later definition."""
+        return cls(cost_usd=rescore.cost_usd, rejudged_at=rescore.rejudged_at)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -684,6 +760,7 @@ class RepeatReading:
 
     judge_config_ids: Mapping[str, str]
     scores: tuple[RepeatedScoreReading, ...]
+    sample: SampleKind | None = None
 
     @classmethod
     def of(cls, repeat: JudgeRepeat, shared: SharedValues, texts: dict[str, str]) -> RepeatReading:
@@ -691,6 +768,7 @@ class RepeatReading:
         return cls(
             judge_config_ids=shared.names(repeat.judge_config_ids, texts),
             scores=tuple(RepeatedScoreReading.of(entry, shared, texts) for entry in repeat.scores),
+            sample=repeat.sample,
         )
 
 
@@ -786,6 +864,8 @@ class ResultReading:
     metered_calls: int | None
     metered_calls_refused: int | None
     model_unserved: bool
+    account_refused: bool
+    written_over: WrittenOver | None
     judging_set_aside: bool
     candidate_kind: str | None
     candidate_instance_id: str | None
@@ -799,6 +879,11 @@ class ResultReading:
     outcome_score: ScoreReading | None
     judge_config_ids: Mapping[str, str]
     judge_rescores: Sequence[RescoreReading]
+    #: Every re-judge of its claim criteria (``EvalResult.claim_rescores``), as spend and date.
+    claim_rescores: Sequence[RescoreReading]
+    #: Every re-grade of its claim criteria under a later definition (``EvalResult.claim_regrades``), as spend and
+    #: date: the tallies it replaced no reader reads.
+    claim_regrades: Sequence[RescoreReading]
     judge_repeats: Sequence[RepeatReading]
     judge_seconds: Sequence[SecondJudgingReading]
     cost_usd: float | None
@@ -821,7 +906,15 @@ class ResultReading:
     judge_cannot_tell: tuple[str, ...]
     judge_cannot_tell_boundary: Sequence[str]
     judge_cut_short: Mapping[str, JudgeCutShort]
+    #: Each claim criterion's tally of the cell, carried whole (frozen stored models), and the criteria it lost.
+    claim_tallies: Mapping[str, ClaimTally]
+    claim_failures: Mapping[str, str]
+    #: The cut the cell's tallies are counted under (a frozen stored model).
+    claim_cut: ClaimCut | None
+    #: The definition each claim criterion the cell was due was graded under, tallied or lost: what pooling keys on.
+    claim_fingerprints: Mapping[str, str]
     candidate_error: str | None
+    candidate_code_raised: bool | None
     infra_error: str | None
     scored_at: str
 
@@ -832,15 +925,11 @@ class ResultReading:
         """The reading of a hydrated result: each attribute copied from it, never recomputed.
 
         :param result: A result the store returned, hydrated and validated.
-        :ptype result: EvalResult
         :param texts: The read's interned texts (:func:`held_text`), the reading function's own dict; ``None`` shares
             none beyond this result's own.
-        :ptype texts: dict[str, str] | None
         :param shared: Where a read's repeated values are held once (:class:`SharedValues`); ``None`` shares none
             beyond this result's own.
-        :ptype shared: SharedValues | None
         :return: Its reading.
-        :rtype: ResultReading
         """
         held = SharedValues() if shared is None else shared
         texts = {} if texts is None else texts
@@ -865,6 +954,8 @@ class ResultReading:
             metered_calls=result.metered_calls,
             metered_calls_refused=result.metered_calls_refused,
             model_unserved=result.model_unserved,
+            account_refused=result.account_refused,
+            written_over=result.written_over,
             judging_set_aside=result.judging_set_aside,
             candidate_kind=text(result.candidate_kind),
             candidate_instance_id=text(result.candidate_instance_id),
@@ -880,6 +971,8 @@ class ResultReading:
             outcome_score=None if outcome is None else ScoreReading.of(outcome, held, texts),
             judge_config_ids=held.names(result.judge_config_ids, texts),
             judge_rescores=tuple(RescoreReading.of(rescore) for rescore in result.judge_rescores),
+            claim_rescores=tuple(RescoreReading.of(rescore) for rescore in result.claim_rescores),
+            claim_regrades=tuple(RescoreReading.of(regrade) for regrade in result.claim_regrades),
             judge_repeats=tuple(RepeatReading.of(repeat, held, texts) for repeat in result.judge_repeats),
             judge_seconds=tuple(SecondJudgingReading.of(judging, held, texts) for judging in result.judge_seconds),
             cost_usd=result.cost_usd,
@@ -900,7 +993,12 @@ class ResultReading:
             judge_cannot_tell=held.texts(result.judge_cannot_tell, texts),
             judge_cannot_tell_boundary=held.texts(result.judge_cannot_tell_boundary, texts),
             judge_cut_short=held.mapping(result.judge_cut_short, texts),
+            claim_tallies=held.mapping(result.claim_tallies, texts),
+            claim_failures=held.mapping(result.claim_failures, texts),
+            claim_cut=result.claim_cut,
+            claim_fingerprints=held.mapping(result.claim_fingerprints, texts),
             candidate_error=result.candidate_error,
+            candidate_code_raised=result.candidate_code_raised,
             infra_error=result.infra_error,
             scored_at=result.scored_at,
         )
@@ -922,11 +1020,8 @@ class ResultReading:
         ``deep``, the replaced values taken as given.
 
         :param update: Attribute values to replace; a name the reading does not carry is refused (``TypeError``).
-        :ptype update: Mapping[str, Any] | None
         :param deep: Copy every held value too.
-        :ptype deep: bool
         :return: The copy.
-        :rtype: Self
         """
         source = copy.deepcopy(self) if deep else self
         return replace(source, **dict(update or {}))
@@ -953,11 +1048,8 @@ class ReadingsRead:
         """Hold a read.
 
         :param path: The path that serves it.
-        :ptype path: ReadPath
         :param store_calls: The store calls made before the first page (its keys).
-        :ptype store_calls: int
         :param pages: Each page's readings, beside the store calls reading it took, read lazily.
-        :ptype pages: Iterator[tuple[int, list[ResultReading]]]
         """
         self.path = path
         self.store_calls = store_calls

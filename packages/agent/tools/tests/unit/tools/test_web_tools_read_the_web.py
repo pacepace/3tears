@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,16 @@ import pytest
 from threetears.agent.tools.builtin.web_fetch import WebFetchTool, create_web_fetch_tool, pdf_reader
 from threetears.agent.tools.builtin.web_search import WebSearchTool, create_web_search_tool
 from threetears.search.bind import DISPLAY_ZONE_METADATA_KEY
-from threetears.search.contracts import SEARCH_RESULTS_METADATA_KEY, Spend, TimedOut
+from threetears.search.contracts import (
+    SEARCH_RESULTS_METADATA_KEY,
+    Converter,
+    SearchResultsMetadata,
+    Spend,
+    TextCoverage,
+    TimedOut,
+    sha1_base32,
+    sha256_hex,
+)
 from threetears.search.extract import CarrierUnreadable
 from threetears.search.testing import RecordedFetchTransport, RecordedPage, ScriptedTransport, TransportScript
 
@@ -358,6 +368,49 @@ class TestPdfs:
         assert "Page 3." not in result.content
 
     @pytest.mark.asyncio
+    async def test_the_pdf_s_record_reaches_the_host_in_the_tool_s_metadata(self) -> None:
+        """What a host receives names the PDF's bytes, the reader that read them and the pages it covered."""
+        body = _fixture("otter-survey.pdf")
+        tool, _ = _fetch_tool(
+            {_ROBOTS: _ALLOW, f"{_SITE}/survey.pdf": RecordedPage(body=body, content_type="application/pdf")},
+            pdf_max_pages=2,
+        )
+
+        result = await tool.execute(url=f"{_SITE}/survey.pdf")
+
+        assert result.metadata is not None
+        candidate = SearchResultsMetadata.from_metadata(result.metadata[SEARCH_RESULTS_METADATA_KEY]).candidates[0]
+        (record,) = candidate.fetches
+        assert candidate.content is not None and candidate.content.fetch == record
+        assert (record.body_sha256, record.body_length) == (sha256_hex(body), len(body))
+        assert (record.received_sha1_base32, record.received_length, record.content_encoding) == (
+            sha1_base32(body),
+            len(body),
+            (),
+        ), "a recorded PDF with no content coding was received as its body"
+        assert record.converter == Converter(
+            name="threetears.agent.tools.document.parse_document",
+            version=version("3tears-agent-tools"),
+            settings={"max_pages": 2, "ocr": False, "pymupdf": version("pymupdf")},
+        )
+        assert record.coverage is not None
+        assert (record.coverage.pages_read, record.coverage.pages_total, record.coverage.whole) == (2, 5, False)
+
+    @pytest.mark.asyncio
+    async def test_a_pdf_of_which_no_page_was_read_says_none_was(self) -> None:
+        read = await pdf_reader(max_pages=0).read(_fixture("otter-survey.pdf"))
+
+        assert (read.whole, read.pages_read, read.pages_total) == (False, 0, 5)
+        assert read.notes[0] == "A PDF of 5 pages: none of its pages was read (this reader reads none)."
+
+    @pytest.mark.asyncio
+    async def test_a_pdf_read_to_its_last_page_is_whole(self) -> None:
+        read = await pdf_reader().read(_fixture("otter-survey.pdf"))
+
+        assert (read.whole, read.pages_read, read.pages_total) == (True, 5, 5)
+        TextCoverage(characters=len(read.text), whole=read.whole, pages_read=read.pages_read, pages_total=5)
+
+    @pytest.mark.asyncio
     async def test_a_pdf_past_its_cap_says_its_own_cap(self) -> None:
         body = _fixture("otter-survey.pdf")
         tool, _ = _fetch_tool(
@@ -443,6 +496,8 @@ class TestPdfs:
             for note in read.notes
         ), read.notes
         assert not any("PLANTED-5b2a" in note for note in read.notes)
+        assert read.whole is False, "a part the parser could not read is not covered"
+        assert (read.pages_read, read.pages_total) == (5, 5)
 
     def test_the_fixture_is_the_recording_it_claims_to_be(self) -> None:
         assert _fixture("otter-survey.pdf").startswith(b"%PDF-")

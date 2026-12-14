@@ -233,9 +233,7 @@ def _kit_format(spec: str) -> Callable[[float], str]:
     value in it, as the kit's ``namedFmt`` does, so a drawn tick or note reads as the kit draws it.
 
     :param spec: The format, as a chart's data names it.
-    :ptype spec: str
     :return: The value's text.
-    :rtype: Callable[[float], str]
     :raises ValueError: ``spec`` is not a format the kit names.
     """
     match = _FORMAT_SPEC.fullmatch(spec)
@@ -561,12 +559,12 @@ def _texture(name: str, x: float, y: float, w: float, h: float, color: str, opac
             while k < w:
                 diagonal(x + k, y, 1)
                 k += step
-        if name == "rows":
+        if name in ("rows", "grid"):
             v = y + step / 2
             while v < y + h:
                 path.append(f"M{_n(x)},{_n(v)}H{_n(x + w)}")
                 v += step
-        if name == "cols":
+        if name in ("cols", "grid"):
             v = x + step / 2
             while v < x + w:
                 path.append(f"M{_n(v)},{_n(y)}V{_n(y + h)}")
@@ -2072,9 +2070,7 @@ def chart_drawing(block: ChartBlock) -> str | None:
     static drawing and the kit's pick each shade and bucket from the same values.
 
     :param block: The chart.
-    :ptype block: ChartBlock
     :return: The drawing's markup, or None.
-    :rtype: str | None
     """
     kit = block.kit_chart()
     if kit is None or kit[0] not in DRAWERS:

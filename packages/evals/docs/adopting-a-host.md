@@ -26,7 +26,7 @@ engine's. The sections after "Launching" cover what you need only if your subjec
 converses, does background work, or calls tools you want to record and replay.
 
 Quick's pieces build some of these as ordinary contract objects you mix with your own: `@measure(...)`
-(`threetears.evals.quick`) declares a `MetricDescriptor` on the function that computes it, so you register its
+(`threetears.evals.quick`, provisional) declares a `MetricDescriptor` on the function that computes it, so you register its
 `.descriptor` and grade with the function; `as_host([evals], store=...)` (`threetears.evals.quick`) is the host an
 `Eval` runs on, its kind over a plain function; and a `World`'s (`threetears.evals.World`) `registry` and
 `bindings(state)` are a simple world's declaration and its handles. The toy host's kind computes its measures
@@ -175,10 +175,15 @@ pass it to every entrypoint. It holds:
   call `admit_template(template, profile=, checks=, active_judge_config=)` (from `threetears.evals.run`), the one list
   of create-time gates `create_template` and the seed both admit through, with your `TemplateChecks`: it takes no
   store, and returns the admitted template or raises the refusal;
-- if callers relay people's ratings (an agent carrying a person's blind-read verdicts), your word on who may:
-  `attests_person=<check>`, called as `check(scope_id=, caller=, person=)` (`AttestsPerson`, from
+- if callers relay people's ratings, blind-read answers or campaign calls (an agent carrying a person's verdicts),
+  your word on who may (it is the one check every such action asks; see "Blind reads through your host" below):
+  `attests_person=<check>`, called as `check(scope_id=, caller=, person=, operation=)` (`AttestsPerson`, from
   `threetears.evals.kernel.host`). It returns your own name for that person when that caller relays their ratings,
-  and `None` otherwise. The `result_rate_person` action asks it before it reads anything, and stores the rating under
+  and `None` otherwise. `operation` is the catalogue action asking, a `PersonOperation` (`threetears.evals.kernel.host`,
+  the one list of them), so you may vouch a person for one
+  and not another ("Labels through your host" below); name those you vouch for and refuse the rest, so one added later
+  is refused until you decide on it. It is required, so a check written without it raises
+  `TypeError` on the first call, and nothing is written. The `result_rate_person` action asks it before it reads anything, and stores the rating under
   the name you return, so two spellings you know as one person are one rater. On `None`, or with no check (`None`, the
   default), the call is refused (`refused`, 403), a warning names the caller, the person and the scope, and nothing
   is written. A check that raises propagates as your defect, and nothing is written. The `judge_case_author` action
@@ -260,7 +265,7 @@ reasoning_effort='high'`), so moving your judge's reasoning effort or output cap
 replaying answers the new configuration never asked for. Each line also keeps what the call's request was actually
 SENT with, when your completion reports it (`sent_settings`, below), and a replayed completion reports the same, so
 a replay records what the recorded call was sent with, never the settings it was asked under. A recording made by a
-build before `.25` (recording format 1; `RecordedCompletions.FORMAT_VERSION` is 3) kept none, and is refused by name:
+build before `.25` (recording format 1; `RecordedCompletions.FORMAT_VERSION` is 4) kept none, and is refused by name:
 re-record it.
 
 A call is matched on its prompt (`system`, `user`, `response_format`), the model and temperature its completion
@@ -268,7 +273,14 @@ reported, the settings the client was built with, and how many times that prompt
 replay as the `k` answers they were. Inside an eval's cell, each call is also recorded with the cell it was made for
 (the arm, the case, the repeat), and a replay serves each cell the call recorded for it, so two arms sending a judge
 one prompt get back what each got, whatever order the cells run in. A recording made before format 3 noted no cell
-and is still read: repeat `i` is served the call of index `i`, and otherwise the first call left. A prompt the recording does not hold, or one asked once more than it was, is
+and is still read: repeat `i` is served the call of index `i`, and otherwise the first call left.
+
+A judge call over evidence whose kind names what its text was rendered from (`JudgeEvidence.inputs`: the report
+writer's page names its stored document, its snapshot and its open findings) is matched on those inputs and the
+criterion asked, in place of its prompt (format 4): a word the package prints differently on the page replays every
+call as recorded, and a miss names each input that differs from the nearest recorded call. A recording made before
+format 4 keyed such a call by its prompt, and still replays it that way. Your own kind's evidence names no inputs
+unless it sets them, and its calls are matched on their prompts as before. A prompt the recording does not hold, or one asked once more than it was, is
 refused (`RecordingRefused`) with the prompt's first 80 characters and the re-record command, never sent live; it is
 a `ReplayMiss` ([rig failures](#rig-failures-a-broken-rig-costs-one-cell-a-recording-that-cannot-serve-costs-the-run)),
 so a candidate that meets one never has its cell scored: the cell is recorded `apparatus_failed`, naming the call, and
@@ -345,7 +357,10 @@ billed; a resend cut at the time bound may already have been, and its spend is n
 back to carry it.
 `describe_failure` reads the client's one error type, `ProviderError` (the provider, the status and its own message,
 never the body, `after 3 attempts` when it was sent again, and its `owner`: `account` for a refused key or spent
-credit, which stops a run, and `unserved` for a model the provider does not serve: OpenRouter's 404 for a model it
+credit, which stops a run, OpenRouter's 403 among them unless its body says a guardrail or moderation blocked the
+request's content (`error.metadata` with `patterns`, `reasons` or `flagged_input`, or an `error_type` of
+`content_policy_violation` or `refusal`), which is the candidate's; a spent OpenRouter budget's 403 also says when it
+resets (`ProviderError.resets_at`); and `unserved` for a model the provider does not serve: OpenRouter's 404 for a model it
 has retired and its 400 for a model id it does not know, Anthropic's 404 `not_found_error`, OpenAI's
 `model_not_found`; OpenRouter's other 404s, no endpoint taking the request, stay the candidate's), and an `httpx`
 transport error by the host it was sending to.
@@ -418,9 +433,13 @@ LaunchableKind(
 The report writer's entry takes the same as an argument (`launchable_report_writer_kind(..., candidate_role="analyst")`)
 when your `models` factory builds the writer on your factory's analyst client; the judge kind declares its own. When
 your candidate goes somewhere your factory does not build, answer for it instead: a factory of your own may offer
-`async model_listing(model, *, role) -> ModelListing | None` (`ModelListing` from `threetears.evals.schema`),
-answering for `role=None` with the list of the provider your candidates go to, and `None` for a model whose provider
-keeps no list it reads. A factory without `model_listing` is not checked. A long-lived process is not priced from its first
+`async model_listing(model, *, role) -> ModelListing | None`, the port `ModelListingReader` declares
+(`threetears.evals.kernel.host`; `ModelListing` from `threetears.evals.schema`; both host-contract), answering for
+`role=None` with the list of the provider your candidates go to, and `None` for a model whose provider keeps no list
+it reads. The engine finds it by `isinstance(factory, ModelListingReader)`, so defining the method is all it takes,
+but define it on the factory's class: since Python 3.12 that check looks the method up statically, so a wrapper that
+forwards to another factory through `__getattr__` is not found and its models go unchecked; define `model_listing` on
+the wrapper and forward it by name. A factory without it is still a `CompletionClients`, and its models are not checked. A long-lived process is not priced from its first
 fetch forever: the catalogue refreshes on the first live call after `refresh_after` (`Catalogue(refresh_after=...)`,
 six hours by default). A refresh that fails keeps the last rates rather than failing the call, logs it, and marks the
 completions they price: `Completion.pricing_stale_since` is when those rates expired (`None` while fresh, and on an
@@ -519,7 +538,9 @@ ANTHROPIC_API_KEY_FALLBACKS=ANTHROPIC_API_KEY_LUMENS,ANTHROPIC_API_KEY_3
 
 On a spent key's refusal the model sends the same request again on the next key; the refused call was not billed.
 A spent key is never sent again in the process, by any model reading that variable, and each switch is logged once at
-WARNING naming the two variables, never a key. Only that refusal fails over: a refused key (401, 403), a bad request,
+WARNING naming the two variables, never a key. OpenRouter's 403 for the key's own spent limit (`limit_source` `openrouter_key_limit`) fails over the same
+way; its 403 for a guardrail's or a workspace's spent budget does not, since every key shares it. Only those refusals
+fail over: a refused key (401, any other 403), a bad request,
 a 5xx and a timeout keep their behaviour. When every key's credit is spent, the account failure is raised as before,
 naming every variable it tried. A name in the list the environment does not set is refused when the model is built.
 Any provider's variable takes a list; OpenAI's own spent quota (a 429 `insufficient_quota`) is not read as spent
@@ -552,7 +573,7 @@ calls were sent with, the simulator's included) and on each out-of-run spend row
 - **`None`, or no attribute at all, is "my client does not say".** Nothing fails: the engine records the call as
   unverified and says so, and never refuses a call, a score or a run for it. It is not a `CompletionResult` property,
   so a completion without it still passes `check_completion_conformance`; a value of any other type is refused
-  (`CompletionProtocolDefect`, from `sent_settings_of` in `threetears.evals.schema`, the engine's one reader of it).
+  (`CompletionProtocolDefect`, from the engine's one reader of it).
   A client built with no output cap cannot report one, since `max_tokens` is required, and reports `None`.
 
 **Never fail a call for a setting, and drop enforcement last.** A client of your own keeps the rule the shipped
@@ -799,9 +820,10 @@ above it, an ordered read with a `limit` included.
 
 **Reading every page of a listing.** `runs_list` and `campaigns_list` (and their actions) return `next`, the cursor
 for the page after, and take it back as `cursor`: call again with `cursor=next` until `next` is `None`. The page is
-100 rows unless `limit` names another (1 to 1000 from Python, 1 to 200 through an action). The cursor is the
-package's own opaque string, bound to the filters it was read with; hand it through unchanged, beside the same
-filters. A `runs_list` page read with a `label` can list fewer runs than `limit` while `next` is set: the label filter
+100 rows unless `limit` names another (1 to 1000 from Python, 1 to 200 through an action); a REST route of your own
+states its limits from `LIST_PAGE_SIZE` and `LIST_PAGE_MAX` (`threetears.evals.ops`), the 100 and the 1000. The
+cursor is the package's own opaque string, bound to the filters it was read with; hand it through unchanged, beside
+the same filters. A `runs_list` page read with a `label` can list fewer runs than `limit` while `next` is set: the label filter
 runs after the read (the status and archive filters are in it), and `filtered` counts the runs it left out.
 
 **Narrowed and grouped reads are optional** (`ResultReadings`, provisional; `RESULT_READINGS_CONFORMANCE_CASES`
@@ -887,9 +909,9 @@ def test_my_async_store_conforms(case: StoreConformanceCase) -> None:
 ```
 
 The engine reads and writes through `EvalStorage`, built over that one store. Its consumers name the
-area they touch rather than the whole of it — `RunStore`, `ResultStore`, `RunRecordStore`,
-`DefinitionStore`, `CassetteStore` and `JobStore` (in `threetears.evals.kernel`) — so a function
-typed `DefinitionStore` cannot reach a run, and a test of one hands it only that area.
+area they touch rather than the whole of it — `RunStore`, `ResultStore` and `JobStore` among them
+(in `threetears.evals.kernel`) — so a function typed `ResultStore` cannot reach a template, and a
+test of one hands it only that area.
 
 **Watch the read tier's size.** The lenses that read a whole scope — `pivot` and `export_results` (and the
 `scope_pivot` / `scope_export` operations over them) — project and aggregate every result in Python on each
@@ -992,7 +1014,8 @@ types the engine stores, and says three things about each:
   documents: analyses, insights, judge profiles).
 - **lifecycle**: `kept` (the evidence core: read from the core baseline on, and deleted by a core baseline reset),
   `durable` (what people author: templates, rubric dims, judge configs and their tombstones, case sets, test cases,
-  calibration ratings and campaigns, and the analyst's capability gaps; never wiped by a core baseline, read forever
+  calibration ratings, blind reads and campaigns, and the analyst's capability gaps; never wiped by a core baseline,
+  read forever
   from durable v15, changed only additively or through an upgrader) or `regenerable` (refused after a format change,
   and made again: an analysis, insight or judge profile is regenerated, a cassette re-captured).
 - **suppresses**: for a tombstone, the type it suppresses (`rubric_dim_tombstone` holds a `rubric_dim`'s
@@ -1011,8 +1034,8 @@ a host action's job (its result). `CORE_DOC_TYPES` lists them. The core is basel
 and deleted with `reset_core` (below).
 
 **What people author is durable, and no core baseline ever touches it.** Templates, rubric dims, judge configs
-(with their tombstones), case sets, test cases, calibration ratings and campaigns, and the analyst's capability gaps
-(`DURABLE_DOC_TYPES`), have a version space
+(with their tombstones), case sets, test cases, calibration ratings, blind reads and campaigns, and the analyst's
+capability gaps (`DURABLE_DOC_TYPES`), have a version space
 of their own, forked from core v15 at `.26` (`DURABLE_SCHEMA_VERSION`, `DURABLE_SCHEMA_MINOR`). Its baseline,
 `DURABLE_BASELINE_VERSION`, is 15 forever, and a durable shape changes only additively (a minor) or with an
 upgrader (`DURABLE_UPGRADERS`); a durable major never resets. No durable document needs a core one to be read: a
@@ -1083,6 +1106,19 @@ operator wipe does not sweep it, and its deletes (`run_delete` and the cascades 
 document of the new type can be left orphaned for the upgraded build. Wipe and delete from the newest build
 while a fleet is mixed.
 
+**A delete your host composes is gated as the engine's are.** Every hard delete the engine runs asks the caller to
+echo the id it destroys, so a confirmation typed against the wrong id cannot destroy the wrong object. A host that
+composes a delete of its own from the catalogue's actions (an analysis and its insights, say) checks that once,
+before its first write, with the engine's own rule rather than a copy of it:
+
+```python
+from threetears.evals.run import require_delete_confirmation
+
+# insights: the analysis's insights, listed first (insights_list), so the refusal can say how many go with it
+require_delete_confirmation("analysis", analysis_id, confirm, cascade=f"and its {len(insights)} insights")
+# then insight_delete for each, and analysis_delete with the same confirm
+```
+
 **Some vocabularies are open.** A usage role, a simulator purpose, a ceiling's or a role model's origin, a
 reasoning effort, an out-of-run purpose and a stored refusal kind are strings, with the values this build knows
 registered beside each (`USAGE_ROLES`, `COST_CAP_ORIGINS`, …). A newer minor can add a value; this build reads it
@@ -1117,6 +1153,38 @@ cassette is not touched by either bump: its format has its own `CASSETTE_SCHEMA_
 when the cassette itself changes, because re-capturing a corpus calls your third-party tools again. A cassette
 written under another cassette version is refused, by name, and you re-capture it (a new capture run, so a new
 corpus); a replay that asks for a refused recording stops its cell with a `CassetteCorrupt` naming both versions.
+
+**A large analysis or report snapshot is stored in parts.** An analysis holds each aspect's frozen bundle, and a
+report snapshot holds its campaign's bundle and report input, so both grow with the campaign: a real one runs to
+several megabytes, nearly all of it the bundle's trials. One that fits a row of 256 KiB (characters of canonical JSON,
+which is ASCII) is stored whole, as before. A larger one is stored as several documents, none larger than that:
+
+- **a head**, of its own type and under its own id, holding what listings read (its campaign, times, archive flag,
+  generation record and digests) and `stored_parts`, a manifest: how many parts, and the sha256 of their joined text;
+- **parts**, of type `eval_analysis_part` or `eval_report_snapshot_part`, under the id `<head id>:part:<digest>:<n>`,
+  each naming its head in `head_id` and carrying its place in `ordinal` and a slice of the rest of the document, as
+  one JSON object, in `text`.
+
+The engine writes the parts before the head and reads them back by id through `get_many`, a page at a time, so your
+adapter needs nothing new: it holds more, smaller documents of two more types. Both are derived and regenerable, so a
+`RoutedDocumentStore` places them with their heads. To your store, `text` is an opaque string: if you index fields,
+index `head_id`, never `text`. A head whose parts do not join (one deleted by hand, say) is refused with
+`UnreadableRecordError`, never read short; generating the analysis or freezing the snapshot again replaces it.
+
+**Every delete removes the parts with their head**: `analysis_delete`, the freeze replacing a snapshot that no longer
+reads, `drop_all_analyses`, `drop_derived`, `reset_core` and `nuke_all_eval_data`. A head is deleted before its
+parts, so a delete that fails part way leaves only parts no head names, which `drop_derived` clears.
+
+**A document stored whole before parts existed still reads**, so deploying needs no migration. To shrink the large rows
+already stored, split them once, with the engine running or stopped: each document is replaced only if nothing wrote
+it since it was read, and running it again splits nothing.
+
+```python
+split = storage.split_stored_documents(["support"])  # {"eval_analysis": 12, "eval_report_snapshot": 9}
+```
+
+A build from before parts refuses a head (it does not know `stored_parts`), as it refuses any regenerable document it
+cannot read, and its deletes leave the parts behind; `drop_derived` from a newer build clears them.
 
 **Each version space moves on its own.** Core documents (`CORE_SCHEMA_VERSION`.`CORE_SCHEMA_MINOR`), durable documents (v16.9), regenerable documents
 (v13), cassettes (`CASSETTE_SCHEMA_VERSION`, 1), the bundle shape (the bundle's `schema_version`), the cell model
@@ -1285,6 +1353,12 @@ launch (a witnessed session, a run your host assembles) is validated as strictly
 - a judge identity in `EvalResult.judge_config_ids` is `builtin:<sha12>` or `<config id>@<sha12>`, as the judge
   service writes it; a bare config id is refused.
 
+**A run your host keeps open is held under a lease.** Every read of a run through the storage writes an open run
+with no live lease lost, from any process, while your host is still recording its cells. So a run your host records
+over time, a witnessed session's say, carries a lease from your `JobLeases` on its first write, keeps it renewed until
+its ending, and writes that ending through a `JobRecorder`, which raises `JobFenced` where the run already ended
+elsewhere instead of writing over it. [Operations and jobs](serving.md#operations-and-jobs) shows it in code.
+
 ## Stability tiers
 
 **Every public name has a tier, and the tier is what a release promises about it.** From 0.70.0, the first tagged
@@ -1295,9 +1369,9 @@ release, on:
   stores, the refusals, the version constants, the `Known*` vocabularies a declared signature takes and the value
   tuples a page names (`USAGE_ROLES`, …), the quick path and what it returns, and every name this guide, the [ladder](ladder.md), the README or an
   example imports. Such a name moves only with
-  a `MIGRATIONS.toml` record and a deprecation cycle: the release that moves it exports the new name beside the old
-  one, which keeps working for that minor release and is named in its notes, and the next minor release removes the
-  old name, recorded as any removal is.
+  a `MIGRATIONS.toml` record that names what replaces it, in a single cut-over (owner ruling, 2026-11-15): the
+  release that moves or removes it exports no shim beside it, its notes print the old name with its replacement, and
+  a host changes its imports once, against that map.
 - **`stable`** is the rest of the declared surface: what a topic guide, the agent and MCP guides or the courier host
   imports, the quick path's whole root, and what the one production host binds beyond the contract. Such a name may
   move in any release, recorded in `MIGRATIONS.toml` and printed in that release's notes, never shimmed.
@@ -1306,20 +1380,29 @@ release, on:
   below a root. Such a name is promised nothing: it may change or move in any release, and the
   [reference](reference.md#public-api) does not list it.
 
-The first two tiers are the declared surface, about 500 names, mapped by rung in [the surface](surface.md). A declared
-name stays declared while something outside the package imports it, a shipped page teaches it or a declared
-signature reaches it, or while it is a port you implement, a version constant or a one-minor shim, or a stable name
-only a known host's tests import, until that host accepts that it may move (the rules, in full:
-[the surface](surface.md)). Otherwise it is provisional; a name that goes provisional still imports, nothing warns,
-and `MIGRATIONS.toml` names it.
+The first two tiers are the declared surface, mapped by role and rung in [the surface](surface.md), and each is one
+kind: typed in an eval, bound by a host, the function behind an action, invoked by a host's code, received, or for
+tests. A name is declared by criteria, never to meet
+a count. Someone outside the package needs it: you type it, a host implements, passes or calls it, an agent invokes
+it, or it is a shape one of those is handed. Production code or a shipped example uses it, and a test alone does not
+count. It is the one way to do its thing. A name you type is taught on a rung or a page. Its meaning can be promised;
+otherwise it is provisional. A name that fails one is demoted, and the totals by kind are reported on the surface
+page as a trend, not a budget. Use is read from code alone: another package's source, the shipped completion client,
+a shipped example, a code block on a page that imports, calls or names the name as code, or a host's production code
+as its generated import list records it. A page's prose does not count, and neither does a host's test, except
+that a host's tests running a kit of the `tests` kind are that kit's use. A port you implement and a shape you are
+handed need no caller of their own: what names them is used. A function behind an action needs one like any other;
+the catalogue running it is not one, and such a function awaits demotion (issue #1199).
+`tests/test_declared_holdbacks.py` holds this.
 `packages/evals/api/surface.json` records each name's tier beside its kind (and, for a declared name, its
 signature), and `HOST_CONTRACT` and `STABLE` in `packages/evals/scripts/public_surface.py` declare the first two
 tiers, with the reason for each group of names. The [reference](reference.md#public-api) lists the declared names
 and marks each host-contract one *host contract*. Nothing a host's production code imports is provisional: each
-adopting host's import list sits in `packages/evals/tests/fixtures/host_imports/`, and a test fails while a name on
-one is provisional, unless the host accepted that a name only its tests import may move. If your host binds to a
-provisional name, send your list to be added: promoting a name costs nothing, and demoting one withdraws a promise,
-so it is recorded.
+adopting host's import list sits in `packages/evals/tests/fixtures/host_imports/`, generated from a checkout of the
+host by `packages/evals/scripts/record_host_imports.py` (never edited by hand; the script states what counts as the
+host's production code, and its tests never do), and a test fails while a name on one is provisional. If your host's
+production code binds to a provisional name, record your list with the script and send it: promoting a name costs
+nothing, and demoting one withdraws a promise, so it is recorded.
 
 **The installed build ships its tiers**, so your suite can gate its own imports against the version it runs
 (`surface_tier` raises `KeyError` for a name no root exports, so a reach below a root fails too):
@@ -1334,10 +1417,11 @@ def test_we_bind_only_declared_names() -> None:
 
 ## Upgrading: names that move
 
-**Every name that leaves a public root is written down, and only a host-contract name is kept for compatibility.**
+**Every name that leaves a public root is written down with what replaces it, and none is kept for compatibility.**
 When a release moves a public name to another root, renames it, or removes it, `packages/evals/MIGRATIONS.toml`
-records it under that release: the old name, its new home or `removed`, and why. A `stable` or `provisional` name
-has no shim at the old name; a `host-contract` one keeps working for a minor release first (above). The record starts
+records it under that release: the old name, its new home or `removed`, and why. No name keeps a shim at the old
+name, whatever its tier: the release cuts every move over at once, and its notes print each old name beside its
+replacement, so a host changes its imports once, against that map (above). The record starts
 at 0.70.0, the package's first release, which moved nothing. Pre-release tags are not releases and are not in it.
 The file is
 in the repository, not the installed package: read it at the tag you are moving to, on GitHub
@@ -1366,7 +1450,8 @@ snapshot:
   change shows up as a diff in review. A signature change needs no record in `MIGRATIONS.toml`. When it breaks
   callers, add it to the newest section's `notes`. A tier changes only by editing `HOST_CONTRACT`, and every name
   the README, this guide, the ladder or an example imports must be on it (`tests/test_api_tiers.py`); no name this
-  guide's prose teaches may be provisional (`tests/test_guide_names_are_declared.py`).
+  guide's prose teaches may be provisional unless the guide marks it so where it names it, and no page may name a
+  removed one as code (`tests/test_guide_names_are_declared.py`).
 - **A name moved, renamed or removed.** The test fails until `MIGRATIONS.toml`'s first section (the release being
   prepared) records it. The snapshot script refuses to write a snapshot that drops an unrecorded name. A name the last
   final release did not export never reached a porter, so it needs only a regeneration, and a record of it is
@@ -1649,14 +1734,255 @@ and the two runs of the step, and carries the history's flag whole: the verdict,
 thresholds. It also states whether code or a judge graded the measure, and the judges' evidence tier.
 
 A judged measure fires only when every judge behind the step's scores is `calibrated` (see
-[Judges and calibration](judges-and-calibration.md)). A run that ended any other way than `completed` is
+[Judges and calibration](judges-and-calibration.md)). For the composite that is the judge of every dimension it
+averages, so one uncalibrated dimension withholds it. To watch one behaviour, name its rubric dimension instead
+(`"dj.greeting"`, as the template declares it): a dimension's step is tiered by its own judges alone. Pass the
+template's rubric as `rubric_dimensions={dim.name: dim.scale for dim in template.rubric}`, so a dimension no run is
+scored on yet is admitted and a misspelt one is refused when the watch is built; a schedule's watch does this from
+its template. `watch.watch_run` also returns each measure it did not check, with why (`WatchReading.unchecked`),
+and logs it. A run that ended any other way than `completed` is
 not a point on the history, so it is never checked. The engine ships no delivery: with no watch, nothing
 is checked. A sink that raises is logged, the next alert is still delivered, and the run's status never
 changes. The watch reads the history of the run's own subject, so a scope past `READING_BUDGET` is still
 checked wherever that subject fits; a judged alert then carries `narrowed_read_disclosure`, saying its judges were
 tiered on that subject's results alone. When the subject alone is past the budget, the watch checks nothing on the
-run and logs it at ERROR (`eval.regression watch checked nothing on run=...`), saying nothing narrower exists
+run and logs it at ERROR (`eval.regression watch of measures=[...] checked nothing on run=...`), saying nothing narrower exists
 (#996). Called directly, `watch.check` raises the refusal.
+
+### Running a schedule unattended
+
+A schedule is one launch over a pinned case-set version that your trigger re-runs with nobody watching. Its launches
+run in `monitoring` mode. The engine decides when a schedule is due, launches it through `run_launch` with every
+cap a launch has, holds a cap per day, stops a stuck schedule, and hands you every outcome other than `completed`.
+You own three things: when the trigger runs, the monitoring figures in your `LaunchSettings`, and the sinks.
+
+Declare the schedule once with `schedule_create`. Build one `ScheduleTicker` per environment at boot, once your host
+can launch, and call `tick` from your own loop. Call it once with `deploy=` when a new build is serving (each
+`deploy` schedule fires once per distinct build), and about once a minute after that:
+
+```python
+from threetears.evals.ops import ScheduleOutcome, ScheduleTicker, schedule_create
+from threetears.evals.schema import (
+    ScheduleCadence, ScheduleDeclaration, MeasureThreshold, ScheduledLaunch, ScheduleWatch,
+)
+
+
+async def post_outcome(outcome: ScheduleOutcome) -> None:  # a ScheduleSink: your channel, your pager
+    await channel.send(f"{outcome.schedule_name or outcome.scope_id} {outcome.slot}: {outcome.outcome}: {outcome.reason}")
+
+
+await schedule_create(
+    ops_host,
+    ScheduleDeclaration(
+        name="persona-nightly",
+        launch=ScheduledLaunch(
+            template_id=template_id, subject_id=subject_id, models=[incumbent_model],
+            case_set_name="persona-monitor", case_set_version=1,   # frozen, 10 cases or fewer
+            max_cost_usd=1.0, max_metered_calls=50,                # both caps stated, never inherited
+        ),
+        cadence=ScheduleCadence(kind="daily", at="06:00", time_zone="Europe/London"),
+        environment="prod",
+        suspend_after=3,
+        watch=ScheduleWatch(
+            thresholds={
+                "composite": MeasureThreshold(min_absolute_change=0.05),  # a score: an absolute move
+                "cost_usd": MeasureThreshold(min_relative_change=0.25),  # dollars: a relative move
+                "total_ms": MeasureThreshold(min_relative_change=0.25),  # milliseconds: a relative move
+            },
+        ),
+    ),
+    scope_id,
+    created_by=operator,
+)
+
+ticker = ScheduleTicker(
+    host=ops_host, environment="prod", scope_ids=[scope_id], outcomes=post_outcome, regressions=page_the_owner
+)
+
+
+async def trigger() -> None:  # started once your eval host has booted
+    await ticker.tick(deploy=build_stamp)  # a new build is serving
+    while True:
+        await asyncio.sleep(60)
+        await ticker.tick()
+```
+
+Measures share no unit, so `ScheduleWatch.thresholds` names each measure with its own `min_absolute_change` and
+`min_relative_change` (0.0 unless set). Measures that do share figures go in `measures`, checked at the pair on
+`ScheduleWatch` itself. A measure goes in one of them: `schedule_create` and `schedule_update` refuse a watch that
+names one in both, names one twice in `measures`, states a figure below 0 or watches a measure your host does not
+declare. A stored schedule naming one in both (an older build's edit) still reads, and checks it at the pair. A process running a build from before `thresholds` does not check the measures in it, and a slot
+it settles is not read again, so declare them once every process that ticks runs this build.
+
+**In your tests.** Build the ticker with `launcher=RecordingLauncher()` from `threetears.evals.testing`. A due slot is
+then claimed, recorded `launched` and handed its launch id as in production, but nothing is admitted or run, and no
+model is called. The launcher records each launch a tick asked for, so your test reads what would have launched:
+
+```python
+from threetears.evals.ops import ScheduleTicker
+from threetears.evals.testing import RecordedLaunch, RecordingLauncher
+
+
+async def test_a_due_slot_launches_the_stored_launch(ops_host, scope_id, template_id) -> None:
+    launches = RecordingLauncher()
+    ticker = ScheduleTicker(host=ops_host, environment="test", scope_ids=[scope_id], launcher=launches)
+    tick = await ticker.tick()  # your store's clock past the schedule's due time
+    [launch] = launches.launches
+    assert isinstance(launch, RecordedLaunch)
+    assert launch.arguments.template_id == template_id and launch.arguments.spend_mode == "monitoring"
+    assert [fire.launch_id for fire in tick.decided] == [launch.launch_id]
+```
+
+A recorded launch never starts, and no launch record is written under its id. A later tick over the same store cannot
+settle that slot: it logs the failed read at ERROR and leaves the slot `launched`. Assert on the tick that launched
+it. In production leave `launcher` unset: it is `run_launch`.
+
+A tick raises nothing a store or a schedule does, so the loop needs no `try`. A scope whose schedules cannot be read is
+listed in the tick's `unread` and reaches your sink as `unread`, and the other scopes are still ticked. A schedule
+whose tick fails is logged at ERROR, and the others are still ticked.
+
+**The figures are yours.** `LaunchSettings.monitoring_max_cost_usd` and `monitoring_day_cap_usd` are required
+before anything launches unattended: a tick under a host that sets neither refuses every slot and says which setting
+is missing. `monitoring_max_cases`, `monitoring_max_k_runs` and `monitoring_max_arms` bound the rest. A schedule states its
+own `max_metered_calls`: on a host with metered tools one stating none is refused when it is declared, and only a host
+that declares no metered tools (`LaunchSettings.max_metered_calls` None) takes a schedule stating none. Name each
+setting in `setting_names`, so a refusal names the setting an operator changes. The day cap is held over every scope
+the ticker names: the UTC day's recorded spend of scheduled runs, plus every unfinished one at its full cap, plus the
+new launch's runs at theirs.
+
+**Ticking is safe from anywhere.** A slot (a local day, or a deploy) is decided by one record written create-only, so
+two processes ticking at once launch it once. A restart launches nothing twice and skips nothing silently.
+Each slot ends as one of these:
+
+- A day that passed with no tick is recorded `missed`, and no later slot catches it up. A miss is recorded only where
+  the store shows the day passed undecided. A schedule whose slot records are gone (a core reset) records no backlog
+  of misses: your sink hears one `records_reset`, and the schedule is decided again from its latest due day.
+- A slot that falls due while the previous launch is still running launches nothing and is recorded `skipped`.
+- A slot over a monitoring figure or over the day's cap is `refused` before anything is spent.
+
+After `suspend_after` outcomes in a row other than `completed` (refusals included, skips and misses not), the
+schedule suspends itself. It launches nothing until `schedule_resume`, and your sink hears the suspension once. A
+completed run is checked by a `RegressionWatch` built from the schedule's `watch`, against the schedule's previous
+completed run alone (never a hand launch or another schedule's run between them), so its alerts reach your
+`regressions` sink. A run whose judge, simulator, model, case set, template or rig moved since the schedule's last
+completed run is reported to your outcome sink as a `boundary` instead, and no regression is read across it.
+
+A watched measure that could not be checked on a completed run reaches your outcome sink as one `unwatched`
+outcome, each measure in its `unchecked` with why. There are three reasons:
+
+- Its judges are not calibrated. A person's ratings of its scores calibrate them, and `judge_profiles_list` shows
+  each judge's tier. This is reported whether or not the score moved.
+- Its latency was read under concurrency and withheld. Declare `launch.measure_latency` on a schedule that watches
+  `total_ms`; creating or editing one without it logs a warning.
+- Its check failed. Each group of measures held to one pair of figures is checked on its own, so the others are
+  still checked. A settled slot is not checked again.
+
+An empty regressions sink with no `unwatched` outcome means the watch looked and found nothing.
+
+**By hand.** `schedule_run_now` launches the stored arguments as an `apparatus` launch. That launch is no slot, and it
+counts toward no day cap and no suspension. Every launch records its mode on its record and its runs
+(`EvalRun.spend_mode`: `apparatus`, `decision` or `monitoring`; `apparatus` when the launch states none). A hand launch
+stating `monitoring` is refused. The `runs_list` action lists one mode's runs (`spend_mode_filter`, or `not_stated`
+for the runs stored before a launch recorded one), and `spend_by_mode` totals a scope's recorded spend by mode. A
+report does not yet filter by spend mode: its bundle reads every run its campaign holds, whatever mode launched it.
+
+```python
+from threetears.evals.ops import (
+    schedule_fires,
+    schedule_pause,
+    schedule_resume,
+    schedule_run_now,
+    schedule_update,
+    schedules_list,
+    spend_by_mode,
+)
+
+[schedule] = [each for each in await schedules_list(ops_host, scope_id) if each.declaration.name == "persona-nightly"]
+slots = await schedule_fires(ops_host, "persona-nightly", scope_id, limit=10)  # the latest due first: what each decided
+await schedule_pause(ops_host, "persona-nightly", scope_id)  # ticks launch nothing until it is resumed
+await schedule_update(ops_host, declaration, scope_id, version=schedule.version)  # an edit, refused if it moved since
+await schedule_resume(ops_host, "persona-nightly", scope_id)  # after a suspension, once the cause is fixed
+started = await schedule_run_now(ops_host, "persona-nightly", scope_id)  # an apparatus launch: a JobsStarted
+week = await spend_by_mode(ops_host, scope_id, since=week_ago)  # week.usd["monitoring"], week.usd["apparatus"], ...
+```
+
+### Holding a scheduled run to its bars
+
+A schedule can fail a completed run on your registered bars, not only on a regression. Name the behaviour whose bars
+its runs are held to, and the verdicts that fail a run, in `ScheduleDeclaration.bars`:
+
+```python
+from threetears.evals.schema import ScheduleBars
+
+declaration = declaration.model_copy(
+    update={"bars": ScheduleBars(behavior="persona_reply", fail_on=["missed"])}
+)
+await schedule_update(ops_host, declaration, scope_id, version=schedule.version)
+```
+
+A template names no behaviour, so the schedule names it (`bars.behavior`). After each completed slot's boundary is
+decided, every bar you registered for that behaviour is read on the schedule's **window**: its own completed runs since
+its latest boundary (the boundary run starts it), the newest `bars.window` of them, this one included. Left unset, the
+window is `ceil(14 / launch.k_runs)` runs: 14 at one repeat of each case, 5 at three. Each arm is read on its own.
+
+**The window is read on your frozen cases.** Every pooled result counts as its own case, so a bar's interval is the
+engine's certified one with no case clustering: Wilson on a rate, the mean interval on a value. That answers "has this
+behaviour moved on this suite?", not "how would it do on other cases?", which is a campaign's question. It is why ten
+cases are enough. On a pass rate of 0.8 over ten cases with spread case rates, a bar seeded from one default window
+reads `missed` on a later window after a 15-point drop about 80% of the time, and on a steady behaviour under 5% of the
+time (`tests/test_schedule_bars.py` pins both). Faults, a classifier's refusals as misses and latency read side by side
+are treated as a campaign treats them, and each bar is decided by the same rule a campaign's bar is.
+
+The reading **assumes** each run's draws are independent of every other run's. A shock to one whole run (a provider
+slow or degraded for its hour, a judge drifting, contention on the rig) moves its results together: the interval is
+then narrower than the data supports, and a steady behaviour is missed more often than 5%. It bites hardest on a bar
+on latency or cost, and least on a rate a deterministic check decides.
+
+**`missed` is the gate; `undecided` is not.** A seeded bar sits under the seeding window's mean by about two fifths of
+its half-width, so a steady behaviour's next window straddles it most of the time: it reads `undecided` about 80% of
+the time (pinned with the rates above). Put `undecided-bar` in `fail_on` only to hear "not shown cleared", never to
+fail a run on it.
+
+**Detection takes a window.** The 80% holds once the whole window was played after the drop. A change that moves no
+pinned input is no boundary, so the window still pools runs from before it, and a drop can take up to `bars.window`
+slots to read `missed`. For a fast catch on each deploy, watch the judged dimension or measure with the schedule's
+`watch`: it compares each run with the one before it.
+
+Each verdict is a `ScheduleBarVerdict`: the bar (behaviour, measure, threshold, direction, margin), the arm, the value,
+the interval, `n`, what it came to and why, and the window's run ids and size. What it came to is in the package's
+shared words, a campaign's bar `decision` and the reading's `state` (a `StateOf`, None where the reading is counted):
+
+- `cleared`, `missed` or `undecided`, by the bar's three-valued rule; the reading is counted.
+- `undecided` for every bar while the window is short of its size, so for every run after a boundary until the
+  window fills again. Its reason says "n of W runs since <slot>".
+- `no_data` (not available, `not_recorded`) for a bar no result of the window carries, and `no_interval` (not
+  available, `too_few`) for one observed too few times for an interval. A bar on a measure this schedule's template
+  never records reads `no_data` on every run, saying no verdict can be read on it, and is handed on every run whatever
+  `fail_on` names: register bars for the behaviour this template measures.
+- No decision, set aside (`instrument_unchecked`), for a judged bar whose judges are not calibrated: it is never
+  delivered as missed or undecided. Its judges are tiered as a campaign over the window's runs tiers them, their
+  stored profiles included, so a judge `judge_profiles_list` shows calibrated decides its bar here too.
+- No decision, withheld (`split`, naming the coordinate), for an arm whose window was answered by more than one model
+  or read under more than one definition of a host measure. Neither moves a pinned input, so no boundary marks it, and
+  a campaign's cells would keep those results apart: no one figure is read until the window holds one, which takes up
+  to `bars.window` runs after the change.
+
+Your outcome sink hears one `bars` outcome per slot, its `bars` holding each verdict whose decision `fail_on` names,
+as a campaign's gate maps them (`missed`; `undecided-bar` for `undecided`, `no_interval` and `no_data`), and every one
+not counted (set aside, withheld, or not available), whatever `fail_on` names. A slot whose bars all cleared, or whose verdicts `fail_on` does not name,
+sends nothing. A slot whose behaviour no longer has a registered bar (you dropped it after writing the schedule) sends
+one `bars` outcome saying so. `schedule_create` and `schedule_update` refuse a token other than those two, a window
+under 2, a `fail_on` with no `behavior`, and a behaviour you registered no bar for. A process running a build from
+before `bars` reads no bar, and a slot it settles is not read again, so declare them once every process that ticks runs
+this build.
+
+**Seed the bar from the window.** A bar meant to gate a schedule should be seeded on the reading it will be read by.
+The `bars_propose` action takes `schedule` (the schedule's name) in place of `campaign_id`. It reads the schedule's
+latest window the same way and seeds each bar at `bar_seed` on its interval, registered under `bars.behavior`. It
+refuses a window short of its size: seed once the window is full. A bar seeded from a ten-case campaign's
+case-clustered interval sits low enough that the window catches a 15-point drop only 7% to 40% of the time, by how
+alike the cases are (pinned beside the rates above). Nothing is registered: write the proposals you adopt into your
+bar registry.
 
 ### Generating cases at launch
 
@@ -1742,6 +2068,20 @@ definition = {
   declared before them. A `margins` entry (`{label: points}`) gives an adopted aspect its margin, an upgraded one
   that never declared one included. Whatever the new campaign adds is dated now and named on the page where that is
   later than its aspect's first result.
+
+**A form offers the axes the gate admits.** A campaign whose design sweeps an axis names a lever this host declares;
+`declarable_axes` reads them off the same registry the gate decides with, so a form never offers one it refuses:
+
+```python
+from threetears.evals.analysis import declarable_axes
+
+axes = declarable_axes(profile)                 # your HostProfile
+choices = axes.levers                           # each fixed lever, admitted as it stands
+free_text = [family.name for family in axes.open_families]  # open families: a member is any name the family claims
+```
+
+An open family's members cannot be listed, since the family recognises them rather than declaring them, so a form
+keeps a free-text field for those, and a refused name comes back with `axes.remedy`, the sentence the refusal ends with.
 ### Recording the call
 
 **Code reports, the writer recommends, a person decides, and the decision is recorded.** `campaign_record` (the
@@ -1776,6 +2116,200 @@ its label or its variant key and recorded by key, since a derived arm's label ca
 call replaces the earlier one, and the page's last line states whichever the campaign holds, with how many runs
 joined since it was made. In a choice, an arm shown behind another on some aspect is never refused: the page warns
 beside the call.
+
+**Who made the call.** A call says whether a person or a model decided (`made_by`, the same word a rating's maker
+uses). A model's call names its model, and whom it acted for where it did (`made_by="model"`, `model=`,
+`on_behalf_of=`; the action's parameters are `made_by`, `call_model` and `on_behalf_of`); it needs no attestation. A
+person's call (`made_by="person"`, `person=`) is recorded only when your `attests_person` vouches that the caller
+relays that person's call, under the name you return, and is refused (403) with nothing written otherwise. A call
+that says neither is stored as every call before the field was, and reads as made by nobody recorded: never as a
+person's. The call, a campaign's listing (`CampaignLineCall`) and the command line's JSON carry all three.
+
+### Recording what was decided about each arm
+
+A screen ends with a decision about each arm, not one winner. `campaign_disposition` (the operation, and the action of
+the same name, which needs write permission) records one: an arm `advanced`, `not_advanced` (no further spend; its
+readings stay) or `stopped`, with a reason, on a declared or an exploratory campaign.
+
+```python
+from threetears.evals.ops import campaign_disposition
+
+campaign_disposition(
+    host, campaign_id, scope_id,
+    arm="careful", disposition="stopped", decided_by="brooks",
+    reason="Leaked a field in 3 of 40 cases (0.075).",
+)
+```
+
+It is stored on the campaign (`ArmDisposition`, `EvalCampaign.dispositions`) with who decided, attested exactly as a
+call's maker is (the action's `made_by`, `person`, `call_model` and `on_behalf_of`), and with the evidence it was read
+against: the campaign's runs and its bundle's fingerprint, read as a call reads them (over `analysis_id` where given,
+which must be the campaign's report). One per arm: a new one on an arm replaces that arm's earlier one and leaves the
+others'. It removes nothing: every arm stays in every table, and the campaign page prints a table of what was decided
+about each arm, flagged `evidence moved since` once a run joins or the evidence changes after the decision, which is how
+a wrong stop is caught. An arm the campaign does not have, and a blank reason, are refused. An arm adopted is the
+campaign's call (`campaign_record`), never a disposition; where the call is the later decision on an arm, the table
+reads it as adopted.
+
+### Blind reads through your host
+
+A blind read is a seeded random order of a campaign's judged outputs that a person (or a declared model) answers
+without knowing which arm wrote what. Your host runs one through ten actions, each the door onto the same core the
+quick path's `blind_read.html` uses:
+
+| Action | Who | What |
+|---|---|---|
+| `blind_read_create` | a writer | Draw a read over a campaign's control and one `candidate` (pairs), or `run_ids` of one arm (singles); optional `read_aspect` (one aspect of the campaign, so one template), `criteria`, `planned_items`, `reviewer`. No seed: it is derived from the outputs, the arms and `earlier_reads`, the reads drawn over them before |
+| `blind_read_sheet` | a reader | What a rater sees: content, criteria and slots, from `next`. No arm, run, result or case id, no judge score, no label key, no count of answers |
+| `blind_read_answer` | a writer you attest | One person's answer to one item: `verdicts` keyed `<slot>/<criterion>`, `prefer`, or `skip`. Refused (403) unless your `attests_person` vouches for the caller relaying that person |
+| `blind_read_sitting_create` | a writer | Draw a sitting over a campaign's control and two or more `candidates`: one pair read per candidate, each over its own share of the cases, dealt at random, so each case is shown once in the sitting. Optional `read_aspect`, `criteria`, `planned_items` (per candidate), `reviewer` |
+| `blind_read_sitting` | a reader | One sheet over a sitting's reads (`read_ids`): their items interleaved, so a person answering from the top answers the first items of every read's own order. It names no read per item, and a closed read's items leave it. Reads that show one case are refused |
+| `blind_read_sitting_answer` | a writer you attest | One person's answer to one item of a sitting, recorded on the read that holds it, under this action's own name for your `attests_person`. It returns the person's progress through the sitting, not a read's line |
+| `blind_read_review` | a writer | The declared reviewer model answers what it has not, priced against your out-of-run cap first, as a job; its answers enter the read only from inside that job |
+| `blind_read_close` | a writer | Every answer becomes a rating (a person's as theirs, naming the read and the caller who relayed it; a model's as an agent's), and later answers are refused. A close whose ratings were not all written (the store refused one, a 503 naming this remedy) is completed by closing again, which writes the ones missing |
+| `blind_read_get`, `blind_reads_list` | a reader | A read's line: who answered how far (each with their `sample`: random or not); once closed, the judge's checks (counts, below) and the preferences |
+
+**Several candidates in one sitting.** A pair read is the control against one candidate. For a campaign with several,
+`blind_read_sitting_create` draws one pair read per candidate (on one aspect, `read_aspect`, where its aspects ran
+different templates), and `blind_read_sitting` serves them together: one person reads every candidate in one sitting,
+and each read keeps its own planned length, preference and close, so each candidate is still read against the
+control. The reads share no case. Sat together, reads over one population would show a case once per candidate
+beside the same control output, and a rater who recognised the repeated text would know which slot is the control.
+So the cases are dealt at random into one share per candidate, and each candidate is read on about 1/k of them. Where
+every candidate needs every case, draw separate pair reads and answer them in separate sittings. A sitting is
+stateless, named by its reads. Each round of its order holds the next item of every read, in a seeded order per
+round, so no read sits at a fixed place a rater could learn.
+
+**A check is counts.** Each of a closed read's `checks` is one criterion against one reader (the people together, or
+the reviewer as one served model): `agreed` of `pairs`, the `table` of every pair by the reader's score (rows) and the
+judge's (columns), and on a pass/fail criterion `catch` (of the answers the reader failed, how many the judge failed
+too) and `false_fail` (of those the reader passed, how many the judge failed), each a count with its exact 95%
+interval and a sentence, `caught 0 of the 2 the reader failed (exact 95% interval 0 to 84%)`. `said` states plainly
+where one side gave every answer one verdict, and where the reader failed (or passed) nothing, so that rate does not
+exist. No kappa, bar or tier is served: where one side gives a single verdict, kappa is 0 or undefined at any agreement. A result judged on
+other wording of a criterion than the read shows (a template edited since) is left out of the draw and counted in
+`excluded`; a read with none left is refused, naming the edit.
+
+A read closed before anyone answered every planned item is closed early, and its preference is read by the anytime
+test, which holds its level wherever the read stopped; while a read is open no preference is shown at all. A model
+reviewer's preference is read once per model that served its answers, and each names that model in `served_model`
+(people's names none): two served models under one reviewer are never pooled into one preference. A reviewer
+is declared when the read is drawn, never after, and one that is the judge's own model is refused there. A closed
+read stores each preference as its counts (#1236): its `p` and `verdict` are computed off them each time the
+door loads the read, so a response serves them as before and the stored document holds neither.
+
+**For hosts.** To take a person's answers through an action, supply `attests_person`; without it every answer is
+refused. If you show the sheet on a page of your own, keep its four rules: the items in the drawn order, `next`
+first; nothing but what the sheet carries; the slots A and B as given, never re-sorted; a skip is an answer. The
+courier host's `courier_sheet_page` and `courier_attests` (in `packages/evals/tests/fixtures/courierhost`) are the
+smallest example of both, and the engine's own sheet check proves that page and the quick path's. The reads are
+durable documents (`blind_read`), carried by a campaign's export.
+
+### Labels through your host
+
+People's labels are what every judge is calibrated against, and they are scarce, so the label queue spends them where
+the judges disagree. Two actions serve one blind page: `label_queue_list` serves the items to label, and
+`label_queue_rate` records what the person answered. Your host supplies an authenticated route and the page; the
+package supplies the order, the blinding and the rules on who may label.
+
+| Action | Who | What |
+|---|---|---|
+| `label_queue_list` | a reader | A page of items from one source: `campaign_id` or `run_ids` (judged outputs, ranked by judge disagreement), or `read_id` (an open blind read, in its drawn order). Paged with `limit` and `offset`; `criteria` narrows judged outputs |
+| `label_queue_rate` | a writer you attest | One person's label of one item, by the item's `handle`, naming the same source: `verdicts` keyed `<slot>/<criterion>`, and on a pair `prefer` (or `skip`). `draft_by` names the model whose draft the person confirmed. Refused (403) unless your `attests_person` vouches for the caller relaying that person, before anything is read |
+
+**An item is one output on one criterion**, or a blind read's item: a single output, or a pair in slots A and B that
+also asks which is better. Each carries a `kind` (`single`, `pair`), the case material, the output or outputs as the
+judge read them, the criteria as worded with the answers each admits, what it asks, and an opaque `handle`. It carries
+no judge score and nothing that names an arm, run, result or case. Hand the handle back unread.
+
+**Judged outputs come most disputed first.** An output's disagreement is the cost Cohen's kappa charges, averaged over
+every pair of judge readings the store holds of it: a second judge against the first, a judge's repeat against its
+first score, and two results' scores of a byte-identical output. On a 1-5 criterion a 4 against a 5 costs 1/16 and a 1
+against a 5 costs 1; on pass/fail a disagreement costs 1; "can't tell" costs 1. An output read once has no pair, so it
+comes after every output read twice or more, and `measured` says how many were. A blind read keeps its drawn order,
+whose every prefix is a random sample. An item a person labelled leaves the queue, so read the first page again after
+each label rather than walking offsets; `labelled` counts what left and who labelled it.
+
+**Three kinds of label, kept apart.** A person's own label is a rating of `person` kind and counts in the judge's
+agreement with people. A model's drafted label the person confirmed (`draft_by`) is a `confirmed_draft`: stored as an
+agent's rating under the person's name with who drafted it, and never counted as a person's. An agent's own rating
+(`result_rate`) is a third kind, and leaves its item in the queue. A blind read takes no confirmed draft. Its answers
+become ratings when it closes, as any blind read's do. The result's `labelled_by` names which kind was recorded.
+
+The same page serves a pairwise read: draw a blind read over a campaign's control and a `candidate`
+(`blind_read_create`), and list it by `read_id`. Your route resolves the person from its own session and calls the
+two operations from `threetears.evals.ops`, the ones the actions call. Each reads and writes your store, so run it on
+your blocking executor. A refusal is an `EvalServiceError` carrying its `status_code`: `label_queue_rate` raises one with
+status 403 when your `attests_person` does not vouch, before anything is read.
+
+```python
+from functools import partial
+
+from threetears.evals.kernel import EvalServiceError
+from threetears.evals.ops import LabelQueue, LabelRecorded, label_queue_list, label_queue_rate
+from threetears.evals.run import run_blocking
+
+
+def _source(params) -> dict[str, str]:  # the page's source, which the page hands back with each label
+    return {"read_id": params["read"]} if "read" in params else {"campaign_id": params["campaign"]}
+
+
+async def label_page(request) -> LabelQueue:
+    host = ops_host.eval_host
+    list_page = partial(label_queue_list, limit=12, **_source(request.query))
+    return await run_blocking(host.blocking_executor, list_page, host, request.scope_id)
+
+
+async def label_submit(request):
+    host = ops_host.eval_host
+    form = await request.json()
+    rate = partial(
+        label_queue_rate,
+        collected_by=f"web-session:{request.user.login}",  # the caller relaying the label, as your session resolved it
+        person=request.user.login,                         # the session's own login: attests_person vouches for it alone
+        handle=form["handle"],
+        verdicts=form.get("verdicts", {}),
+        prefer=form.get("prefer"),
+        reason=form.get("note", ""),
+        **form["source"],                                  # the source the page was listed from
+    )
+    try:
+        recorded: LabelRecorded = await run_blocking(host.blocking_executor, rate, host, request.scope_id)
+    except EvalServiceError as refused:
+        return json_response({"refused": str(refused)}, status=refused.status_code)
+    return json_response(recorded.model_dump(mode="json"))
+```
+
+A page renders `page.items` (each a `LabelItem`) under `page.instructions`. An agent reaches the same two operations
+through the catalogue's `label_queue_list` and `label_queue_rate` actions, as the caller your transport resolved.
+
+**Vouch per operation.** Your check is told which action asks (`operation`), so it can hold the queue's labels to
+a stricter word than your other person-tier writes: a label only from an owner's own authenticated web session, while
+an agent you trust still relays a person's rating, blind-read answer or campaign call in good faith. A refusal names
+the operation refused, and nothing is written for it:
+
+```python
+from threetears.evals.kernel.host import PersonOperation
+
+RELAYED: frozenset[PersonOperation] = frozenset(
+    {"result_rate_person", "blind_read_answer", "blind_read_sitting_answer", "campaign_record"}
+)
+
+
+def attests_person(*, scope_id: str, caller: str, person: str, operation: PersonOperation) -> str | None:
+    if operation == "label_queue_rate":
+        # a label is vouched only for an owner's own authenticated session, never relayed
+        own_session = caller == f"web-session:{person}"
+        return person if own_session and accounts.owns(scope_id, person) else None
+    if operation in RELAYED:
+        # relayed in good faith by an agent you trust, under your name for the person
+        return accounts.canonical(person) if caller in trusted_relays else None
+    return None  # every other operation, one added later included
+```
+
+`PersonOperation` is every operation that asks, and a type checker refuses a misspelt one. A check that ends by vouching
+vouches for every operation added later; end it by refusing. A check that vouches for every caller makes any caller's
+opinion a person's label.
 
 
 ## Campaign reports: what your host supplies
@@ -1940,6 +2474,17 @@ on the profile (`WorldRegistry`), and each cell's `prepare` is handed a `WorldSe
   is not established there — no seed armed the session — and `record_witnessed_cell` refuses any world
   event claiming `armed=True` or `caused_by="rig"`.
 
+**A grader of your own reads the same ledger.** The engine's deliberate-pass entry sits on it beside the calls the
+candidate made; leave it out the way the goal checks do, with `is_pass`, rather than matching its tool and action
+yourself:
+
+```python
+from threetears.evals.schema import CallLedger, is_pass
+
+def calls_made(ledger: CallLedger) -> list[str]:
+    return [f"{call.tool}.{call.action}" for call in ledger.calls if not is_pass(call)]
+```
+
 ## What the judge reads, and conversations
 
 **Every judged dimension your templates carry declares its judge.** `RubricDim.judge` is `"builtin"` (the engine's
@@ -1967,7 +2512,9 @@ negatives in place and no authoring tool of its own over `judge_case_author`. **
 into a judge template holding no cases yet** (one it creates in the same pass, or an empty one): a new case, or one
 whose words or verdict changed, for a template that already holds cases would change what its runs were measured
 against under the same id. It is no longer written beside the old ones. It is withheld and reported under
-`needs_reset` on every boot, with any case set listing it, until you reset the template (below).
+`needs_reset` on every boot, with any case set listing it, until you reset the template (below). An operator's own
+`judge_case_author` or `judge_cases_freeze` into such a template holds to the same rule: it writes the template's next
+revision and the case into that ([freezing cases](judges-and-calibration.md)).
 
 **A template's own cases seed with it.** A template whose stimuli you author as cases rather than variation axes (a
 scenario to play out, a set of inputs to classify) carries them in the corpus too: `load_seed_corpus` reads
@@ -2040,6 +2587,23 @@ scope holds no version of is minted over their stored ids through `mint_case_set
 and reported under `case_set` as `<name> v1`; a scope holding any version keeps it (the next version is
 `case_set_mint`'s), so a host's own minting script over `case_set_mint` can be dropped.
 
+**A set over a template's own cases seeds the same way.** A standing suite over a template's own cases (a monitoring
+suite a schedule launches by name and version) lists them under `template_cases` instead of `judge_cases`, by the
+template's corpus name and the cases' names (a case file's name without `.json`, or its own `name`):
+
+```json
+{"name": "persona-monitor", "template": "support-persona", "template_cases": ["calm-buyer", "hurried-buyer"]}
+```
+
+The list a set fills names its source, and a file listing only `judge_cases` reads as it always has. A set listing
+both, a name the template's corpus cases do not hold, or a name twice refuses the whole corpus when it is built,
+naming each. The seed resolves each name to the case's stored id on the template's current revision, a case it
+writes in the same pass or one already present, and mints `<name> v1` over them in order under the same slot rule:
+a scope holding any version keeps it, and a set listing a case the seed withholds under `needs_reset` is withheld
+with it. `definitions_drift` reads it as `case_set/<name>`, as it reads a set over judge cases, so an edited list
+reads stale, and a definitions reset mints its next version: alone when its cases are current, or over the
+template's new revision when the template resets.
+
 **The seed, and a reset, give a stored template the corpus's presentation names it lacks.** The template digest a
 reset reads leaves `goal_check_names` and `stratum_names` out, so a name your corpus later declares for a template the
 store already holds never makes it stale, and a reset never writes it a new revision for one. The seed fills it
@@ -2053,13 +2617,18 @@ where it was, so no run reads the template as edited. Each template filled is re
 boot writes nothing. The template write is not conditional, so a name an operator gives through `update_template`
 between the seed's read and its write can be lost, the same race two `update_template` calls have. A host pass at
 boot that fills these names through `update_template` can be dropped; `update_template` stays the seam for an
-operator's own names, which the seed then leaves alone. `reset_definitions` runs the same pass after its writes, on
+operator's own names, which the seed then leaves alone, and for archiving a template outright: the courier host's
+operator steps ([`tests/fixtures/courierhost/`](../tests/fixtures/courierhost/__init__.py), section 8) rename a
+stratum that already has a name and retire a scenario through it. Archiving a template this way stamps its
+`updated_at`, so today no run launched before it can be re-judged, its run summary drops the template's intent and its
+judges' criteria read as unknown; renaming a stratum leaves `updated_at` where it was and does none of this.
+`reset_definitions` runs the same pass after its writes, on
 every corpus template reading `current` after the reset (named in the call or not), so a release step's reset leaves
 no template waiting for the next boot for its names; it reports them under `DefinitionReset.presentation_named` and
 `DefinitionReset.presentation_fill_failed`, the same shapes as the seed's, and `DefinitionReset.render()` prints a
-line for each. A name holds at most `DECLARED_NAME_CHARS` characters, and
-`check_names(checks, {})` over the host's seeded checks shows which the namer leaves `GOAL_CHECK`, the ones worth a
-declared name.
+line for each. A name holds at most `DECLARED_NAME_CHARS` characters. A
+check a run summary's or a report's line prints as `GOAL_CHECK` is one worth a declared name: declare it on the
+template (`goal_check_names`) and read it back on that line.
 
 **A corpus edit reaches a seeded scope only through a reset.** The seed fills empty slots and never updates, so a
 template whose cases grew in git stays as first seeded. Every definition the seed writes records the digest of what it
@@ -2241,7 +2810,7 @@ cut lands while the cell is being judged, the evidence and the scores that came 
 unfinished dims are the cell's judge errors, which a re-judge can repair. A re-judge re-asks only dims
 that errored: a judge's "can't tell" is an answer. Every dim the judge phase asked records the prompt that asked
 it in `EvalResult.judge_config_ids`, an unfinished one included: a config's id with the reply format's
-fingerprint (`<config id>@<sha12>`; `judge_config_of` reads the id back), or the built-in prompt's `builtin:`
+fingerprint (`<config id>@<sha12>`; the config's id is the part before the `@`), or the built-in prompt's `builtin:`
 identity. A re-judge refuses a dim whose recorded identity is not the prompt it would send today.
 
 ## Provisional mechanisms
@@ -2253,7 +2822,7 @@ may be removed in a later release, and that release's `MIGRATIONS.toml` notes sa
 with a core major and an upgrader). None is deprecated, and nothing here changes what is stored. Two of them hang
 off [`host-contract`](#stability-tiers) names: `KnownUsageRole` carries `inner_agent` and `external`, and
 `WorldDimension` reaches `Triggered` through its `when`. Removing either is a signature change to a contract name,
-so it goes through the deprecation cycle, never straight out in one release's notes.
+so it is recorded in `MIGRATIONS.toml` with what replaces it, as a single cut-over.
 
 - **`AsyncDelivery` and `AsyncExternalSpend`** (on `EvalResult.async_deliveries`, a core document). They cover
   background work a candidate hands off and gets back turns later, with its own model spend and the paid

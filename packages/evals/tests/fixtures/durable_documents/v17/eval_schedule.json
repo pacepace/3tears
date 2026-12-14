@@ -1,0 +1,51 @@
+{
+  "active_since": "2026-07-20T00:00:00+00:00",
+  "created_at": "2026-07-20T00:00:00+00:00",
+  "created_by": "ops",
+  "declaration": {
+    "cadence": {
+      "at": "06:00",
+      "kind": "daily",
+      "time_zone": "Europe/Lisbon"
+    },
+    "environment": "prod",
+    "launch": {
+      "apparatus_settings": null,
+      "arm_schedule": null,
+      "case_set_name": "monitor",
+      "case_set_version": 1,
+      "cell_timeout_s": null,
+      "judge_model": null,
+      "k_runs": 1,
+      "max_cost_usd": 1.0,
+      "max_metered_calls": 10,
+      "measure_latency": false,
+      "models": [
+        "m"
+      ],
+      "overlays": null,
+      "simulator_model": null,
+      "subject_id": "s-1",
+      "template_id": "t-1"
+    },
+    "name": "nightly",
+    "suspend_after": 3,
+    "watch": {
+      "measures": [
+        "cost_usd"
+      ],
+      "min_absolute_change": 0.01,
+      "min_relative_change": 0.0
+    }
+  },
+  "doc_type": "eval_schedule",
+  "id": "schedule:nightly",
+  "paused": false,
+  "schema_minor": 12,
+  "schema_version": 17,
+  "scope_id": "uni-1",
+  "spend_mode": "monitoring",
+  "suspended": null,
+  "updated_at": "2026-07-21T00:00:00+00:00",
+  "version": 2
+}

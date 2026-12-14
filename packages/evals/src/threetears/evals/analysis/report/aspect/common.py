@@ -12,12 +12,12 @@ from types import MappingProxyType
 from typing import Protocol
 
 from threetears.evals.analysis.arms import arm_names, multi_rig_variants, short_digest
-from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
+from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, JudgedArm
 from threetears.evals.analysis.cells import cell_ref
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import PERCENT, is_money
 from threetears.evals.analysis.references import resolve_reading
-from threetears.evals.analysis.report.decision import FloorVerdict, floor_readings, read_floor
+from threetears.evals.analysis.floors import FloorVerdict, floor_readings, read_floor
 from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, reply_cost_ruler
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import (
@@ -200,6 +200,47 @@ def _readings_table(name: str, title: str, rows: list[dict[str, CellValue]]) -> 
     )
 
 
+#: What the bracket's upper end on a grounded share is said as, after the share: the share of the claims the grader's
+#: reply placed (every claim but the unresolved ones) that it reads grounded.
+PLACED_CLAIMS = "of placed claims"
+
+#: Said once in the methods' fold where a figure carries a grounded share's bracket (:func:`_placed_text`).
+BRACKET_NOTE = (
+    "A grounded share counts a claim the grader's reply could not place as not grounded, so it is a lower bound, and "
+    "it leads; where some were left so, the share of placed claims after it leaves them out, the upper bound."
+)
+
+
+def _claim_arms(bundle: AnalysisContextBundle) -> dict[tuple[str, str, str], JudgedArm]:
+    """Each claim reading's arms, by ``(reading, variant_key, apparatus_class_id)``: what a row reads a grounded
+    share's bracket and a reading's lost cells off."""
+    return {
+        (measure.name, held.variant_key, held.apparatus_class_id): held
+        for measure in bundle.judged_measures
+        if measure.instrument is not None
+        for held in measure.arms
+    }
+
+
+def _placed_text(
+    held: JudgedArm | None,
+    ruler: MeasureRuler,
+    forms: PageForms,
+    places: ContrastPlaces | None = None,
+    *,
+    measure: str,
+    kind: str | None,
+) -> str:
+    """A grounded share's bracket, its upper end as detail after the arm's figure (``; 92% of placed claims``): the
+    share with the claims the grader's reply could not place left out rather than counted as not grounded. The figure
+    before it leads, the lower bound; nothing where the arm carries no bracket (no claim left unresolved moves it) and
+    on any other reading."""
+    if held is None or held.resolved_mean is None:
+        return ""
+    level = forms.ruled_level(ruler, held.resolved_mean, places, measure=measure, kind=kind, role="share")
+    return f"; {_unit_on(level.text, ruler)} {PLACED_CLAIMS}"
+
+
 def _note(text: str, source: DisclosureSource = "comparisons") -> DisclosureBlock:
     """Engine text for the methods' closed ``Disclosures`` fold."""
     return DisclosureBlock(section="methods", source=source, text=text, fold="Disclosures")
@@ -336,17 +377,71 @@ def _unit_on(text: str, ruler: MeasureRuler) -> str:
     return unit_spaced(text, ruler.unit)
 
 
-def _case_numbers(bundle: AnalysisContextBundle) -> dict[str, int]:
-    """Each case's number, as the cases table orders it: by label, from 1."""
-    labels = {trial.case_id: trial.case_label for trial in bundle.trials}
-    return {case: index for index, case in enumerate(sorted(labels, key=lambda case: (labels[case], case)), start=1)}
+#: What a page says where it numbers its cases by their place among the cases it holds: its bundle carries no case's
+#: place in its runs' case lists (it was frozen with an analysis before places were carried, or a case is in no member
+#: run's list), so a case's number is not its place in the list it was given (:func:`case_numbering_note`).
+_NUMBERED_AS_HELD = (
+    "A case without a name is numbered here by its place among the cases this report lists, not by its place in the "
+    "list its runs were given, which this report's evidence does not hold."
+)
+
+#: What a page says where its runs held different case lists, so a case's number is the order the campaign first
+#: launched its cases in, which no one run's list need hold at that line (:func:`case_numbering_note`).
+_NUMBERED_AS_LAUNCHED = (
+    "A case without a name is numbered here in the order the campaign first launched its cases; its runs held "
+    "different case lists, so a case's number need not be its line in any one run's list."
+)
 
 
-def _case_namer(bundle: AnalysisContextBundle) -> Callable[[str], str]:
-    """Name a case as every table does: by the name its author gave it where its label reads as one
-    (``double-charge``), else ``case N`` — never its first input."""
+def case_numbers(bundle: AnalysisContextBundle) -> dict[str, int]:
+    """Each case's number, by case id, as its runs stored it
+    (:attr:`~threetears.evals.analysis.bundle.schema.TrialRow.case_place`): where it first stands in the member runs'
+    frozen case lists (``EvalRun.test_case_ids``), chained in the bundle's run order (created, then id), from 1. Where
+    every run holds one list (an ``Eval``'s every arm, the usual host campaign), that is its line in the list, the
+    first line of a cases file ``case 1``, on the page, on its first line and on its console alike, however many of
+    the run's trials the bundle holds past its cap. Where the runs' lists differ, it is the order the campaign first
+    launched its cases in: no two cases share a number, but no one run's list need hold the case at that line (a
+    second run over the next 38 cases numbers its first case 39), and the page says so (:func:`case_numbering_note`).
+    No number is read off a case's id.
+
+    Where any case the bundle holds carries no place (a bundle frozen with an analysis before places were carried),
+    every case is numbered by its place among the cases the bundle holds, in the Trials table's order, so one page
+    holds one numbering, and the page says so (:func:`case_numbering_note`).
+
+    :param bundle: The aspect's evidence.
+    :return: Each held case's number.
+    """
+    places = {trial.case_id: trial.case_place for trial in bundle.trials}
+    stored = {case: place for case, place in places.items() if place is not None}
+    if len(stored) == len(places):
+        return stored
+    return {case: number for number, case in enumerate(places, start=1)}
+
+
+def case_numbering_note(bundle: AnalysisContextBundle) -> str | None:
+    """The sentence a page says of how it numbers a case it names by no label, where that number is not the case's
+    line in the one list its runs were given (:func:`case_numbers`): numbered among the cases it holds, where a case
+    carries no place; else numbered in the order the campaign first launched its cases, where its runs' case lists
+    differ. None where every case carries its place and the runs held one list, or where every case reads by its
+    label, so no number is printed.
+
+    :param bundle: The aspect's evidence.
+    :return: The sentence, or None.
+    """
+    if all(humanize("case", trial.case_label) for trial in bundle.trials):
+        return None
+    if any(trial.case_place is None for trial in bundle.trials):
+        return _NUMBERED_AS_HELD
+    return _NUMBERED_AS_LAUNCHED if bundle.case_lists_differ else None
+
+
+def case_namer(bundle: AnalysisContextBundle) -> Callable[[str], str]:
+    """Name a case as every table, the verdict and the console do: by the name its author gave it where its label
+    reads as one (``double-charge``), else ``case N``, N its place from 1 in its runs' stored case lists, chained in
+    run order: its line in the one list where they agree, the order the campaign first launched its cases in where
+    they differ (:func:`case_numbers`) — never its first input, never a number in its id."""
     labels = {trial.case_id: trial.case_label for trial in bundle.trials}
-    numbers = _case_numbers(bundle)
+    numbers = case_numbers(bundle)
 
     def name(case: str) -> str:
         if case not in numbers:
@@ -363,4 +458,7 @@ def _listed(ids: Sequence[str]) -> str:
 
 __all__ = [
     "NO_STRATUM",
+    "case_namer",
+    "case_numbers",
+    "case_numbering_note",
 ]

@@ -41,10 +41,8 @@ from threetears.evals.kernel.host.bars import (
     DEFAULT_PASS_THRESHOLD,
     Bar,
     BarRegistry,
-    PassCriterion,
     PassThreshold,
     load_bar_registry,
-    pass_threshold_label,
     BarProposal,
     BarRegistrationError,
 )
@@ -54,6 +52,8 @@ from threetears.evals.kernel.host.eval_host import (
     CompletionRole,
     EvalHost,
     IgnoresTemplateFields,
+    ModelListingReader,
+    PersonOperation,
     TemplateCaseFields,
     TemplateChecks,
 )
@@ -67,7 +67,19 @@ from threetears.evals.kernel.host.kinds import (
     ResolvesInto,
     freeze,
 )
-from threetears.evals.kernel.host.measures import MeasureRegistrationError, MeasureRegistry
+from threetears.evals.kernel.host.measures import (
+    ClaimReader,
+    ClaimReaderDefect,
+    ClaimRecutRequest,
+    ClaimRecutter,
+    ClaimView,
+    MeasureRegistrationError,
+    MeasureRegistry,
+    MeasureRereader,
+    MeasureRereadRequest,
+    ViewedClaim,
+    ViewedSegment,
+)
 from threetears.evals.kernel.host.profile import (
     Coverage,
     HostProfile,
@@ -79,13 +91,11 @@ from threetears.evals.kernel.host.profile import (
     VariantLeverReader,
 )
 from threetears.evals.kernel.host.sweepables import (
-    CANDIDATE_KIND_LEVER,
     CANDIDATE_MODEL_LEVER,
     SHARED_CORE,
     RolePins,
     Sweepable,
     SweepableRegistry,
-    served_models_by_score,
     Comparability,
     FamilyMemberTest,
     ProductionDepartureReader,
@@ -100,7 +110,6 @@ from threetears.evals.kernel.host.world import (
     Triggered,
     WorldDimension,
     WorldRegistry,
-    resolve_preconditions,
     Evidence,
     TriggerKind,
     When,
@@ -117,11 +126,10 @@ from threetears.evals.kernel.host.world_conformance import (
     check_world_conformance,
     obligations,
 )
-from threetears.evals.kernel.host.world_schema import UnsupportedSchemaError, schema_violations
+from threetears.evals.kernel.host.world_schema import UnsupportedSchemaError
 from threetears.evals.kernel.host.world_seed import SeedRefused, SeedWrite, check_seed, SeedRefusalKind
 
 __all__ = [
-    "CANDIDATE_KIND_LEVER",
     "CANDIDATE_MODEL_LEVER",
     "SHARED_CORE",
     "UNSEATED_LEVEL",
@@ -131,16 +139,20 @@ __all__ = [
     "ReplayMiss",
     "Bar",
     "DEFAULT_PASS_THRESHOLD",
-    "PassCriterion",
+    "PersonOperation",
     "PassThreshold",
     "load_bar_registry",
-    "pass_threshold_label",
     "AttestsPerson",
     "BarProposal",
     "BarRegistrationError",
     "BarRegistry",
     "CellTimeoutFactory",
     "CheckName",
+    "ClaimReader",
+    "ClaimReaderDefect",
+    "ClaimRecutRequest",
+    "ClaimRecutter",
+    "ClaimView",
     "Comparability",
     "CompletionClients",
     "CompletionRole",
@@ -159,7 +171,10 @@ __all__ = [
     "KindContractError",
     "MeasureRegistrationError",
     "MeasureRegistry",
+    "MeasureRereadRequest",
+    "MeasureRereader",
     "MemberActsOn",
+    "ModelListingReader",
     "Ordinal",
     "Outcome",
     "ProductionDepartureReader",
@@ -183,6 +198,8 @@ __all__ = [
     "Triggered",
     "UnsupportedSchemaError",
     "VariantLeverReader",
+    "ViewedClaim",
+    "ViewedSegment",
     "When",
     "WorldCapability",
     "WorldConformanceError",
@@ -190,12 +207,9 @@ __all__ = [
     "WorldDimension",
     "WorldRegistrationError",
     "WorldRegistry",
-    "resolve_preconditions",
     "check_seed",
     "check_world_conformance",
     "default_cell_timeout",
     "freeze",
     "obligations",
-    "schema_violations",
-    "served_models_by_score",
 ]

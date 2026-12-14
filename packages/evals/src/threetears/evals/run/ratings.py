@@ -37,6 +37,12 @@ attested for that person, and ``source``, where the person gave it. An agent rel
 records them as the person's through :func:`~threetears.evals.ops.result_rate_person`, which asks the host
 (``EvalHost.attests_person``) before it writes; the engine never decides on its own that a rating is a person's.
 
+**A person-confirmed model draft is its own kind of label** (durable v17.11): a model drafted it, a person confirmed
+it, and the draft anchored what the person gave. It is written as an agent's rating under the confirming person's name,
+carrying :class:`~threetears.evals.schema.ConfirmedDraft`, so every read that counts a person's labels reads it apart
+(``CalibrationRating.labelled_by`` names it ``confirmed_draft``). An agent's own rating under that name never replaces
+it: the person's confirmation is not regenerable.
+
 **Deleting a result does not delete its ratings.** They stay, and every agreement read lists them as
 ``result_unresolved`` — a person's judgement is not regenerable, and a rating that silently
 disappeared would shrink a dimension's n with nothing saying why.
@@ -55,6 +61,7 @@ from threetears.evals.run.rejudge import JudgeInputStore, reproducible_judge_inp
 from threetears.evals.schema.models import (
     RESERVED_DIM_IDS,
     CalibrationRating,
+    ConfirmedDraft,
     EvalResult,
     EvalRun,
     RatedOutput,
@@ -107,52 +114,47 @@ def rate_result(
     source: str | None = None,
     collected_by: str | None = None,
     rated_at: str | None = None,
+    confirmed_draft: ConfirmedDraft | None = None,
 ) -> CalibrationRating:
     """Record one rater's score for one judged dimension of one result — a person's, or an agent's.
 
     :param storage: Where the result is read and the rating written.
-    :ptype storage: RatingStore
     :param result_id: The result rated.
-    :ptype result_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param rubric_dim: The judged dimension, spelled as the result's score spells it (a template
         dimension's ``<context>.<dim>``, or a reserved dual-score axis id).
-    :ptype rubric_dim: str
     :param rater: Who rated, as the host names them: a person's account, or an agent's identity.
-    :ptype rater: str
     :param rater_kind: ``person`` or ``agent``. Required, and the caller's to state from what it knows of who is
         calling — an agent writing through a tool is an ``agent`` whatever account it acts for — because only
         a person's rating is read as judge-versus-human agreement.
-    :ptype rater_kind: RaterKind
     :param score: The score, on the dimension's scale: 1-5, or 1 (pass) / 0 (fail).
-    :ptype score: int
     :param reason: The rater's own words for the score.
-    :ptype reason: str
     :param source: Where the person gave the rating, when someone else relays it for them (a blind read's id);
         ``None`` for a rating its rater, or the host for its person, records directly. Set with ``collected_by``.
-    :ptype source: str | None
     :param collected_by: Who relayed the person's rating: the caller the host attested for that person. The caller
         vouches here, not this function: a host's own code is the host, and an action caller reaches this only through
         :func:`~threetears.evals.ops.result_rate_person`, which asks the host first. Set with ``source``.
-    :ptype collected_by: str | None
     :param rated_at: When the rater gave the rating, ISO-8601 with an offset and no later than now; stored in UTC.
         ``None`` is now. A relay names the person's own time, because a dated write decides which of the rater's
         ratings stands (below).
-    :ptype rated_at: str | None
+    :param confirmed_draft: Set when the rating is a model's drafted label the person named in ``rater`` confirmed:
+        the drafting model, and who relayed the confirmation and where. Only on an agent's rating (``rater_kind``
+        ``agent``), which it stays, so it is never counted as a person's. The caller vouches for the person, as for
+        ``collected_by``.
     :return: The rating as written, carrying the judge score's label key (the fingerprints of the output read
         and of the criterion) when the score has one, and what was rated (``rated``) or why it could not be
         rebuilt (``rated_withheld``). A rater holds one rating of one dimension of one result, of one kind. An
         undated write replaces the stored one. A dated write replaces a stored rating given at the same time or
         earlier, and is refused when the stored one was given later, which then stands unchanged.
-    :rtype: CalibrationRating
     :raises ConflictError: ``rated_at`` is named, and the rater's stored rating of the same dimension of the same
-        result was given later; the refusal names its time and source, and nothing is written.
+        result was given later; the refusal names its time and source, and nothing is written. Or an agent's own
+        rating would replace a confirmed draft stored under the same name.
     :raises NotFoundError: No such result in the scope.
     :raises ValidationFailedError: The judge scored no such dimension on the result; or the score is
         not on its scale, the dimension name is not namespaced, the rater or reason is blank, ``rater_kind``
         is neither ``person`` nor ``agent``, or ``source`` and ``collected_by`` are not both set on a person's rating
-        or both ``None``, or ``rated_at`` is not an ISO-8601 time with an offset at or before now.
+        or both ``None``, or ``rated_at`` is not an ISO-8601 time with an offset at or before now, or
+        ``confirmed_draft`` is set on a person's rating.
     :raises StorageError: The write failed.
     """
     result = storage.load_eval_result(result_id, scope_id)
@@ -171,6 +173,8 @@ def rate_result(
             details={"result_id": result_id, "rubric_dim": rubric_dim, "judged_dimensions": scored},
             remedy=f"rate a dimension the result was judged on: {scored or 'it was judged on none'}",
         )
+    if rater_kind == "agent" and confirmed_draft is None:
+        _refuse_replacing_a_confirmed_draft(storage, result, rubric_dim, rater)
     rated = _rated_content(storage, result, judged)
     if rated_at is None:
         given_at = utc_now_iso()
@@ -197,6 +201,7 @@ def rate_result(
             criterion_fingerprint=judged.criterion_fingerprint,
             rated=rated if isinstance(rated, RatedOutput) else None,
             rated_withheld=rated if isinstance(rated, str) else None,
+            confirmed_draft=confirmed_draft,
         )
     except ValidationError as e:
         raise ValidationFailedError(
@@ -213,17 +218,45 @@ def rate_result(
             rating.rated_withheld,
         )
     log.info(
-        "eval.rate_result result=%s run=%s scope=%s dim=%s rater=%s rater_kind=%s score=%s collected_by=%s",
+        "eval.rate_result result=%s run=%s scope=%s dim=%s rater=%s rater_kind=%s labelled_by=%s score=%s "
+        "collected_by=%s",
         result.id,
         result.eval_run_id,
         result.scope_id,
         rubric_dim,
         rater,
         rater_kind,
+        rating.labelled_by,
         score,
-        collected_by,
+        collected_by if confirmed_draft is None else confirmed_draft.collected_by,
     )
     return rating
+
+
+def _refuse_replacing_a_confirmed_draft(storage: RatingStore, result: EvalResult, rubric_dim: str, rater: str) -> None:
+    """Refuse an agent's own rating that would replace a confirmed draft stored under the same name.
+
+    The two share a rating's id (an agent's rating of one dimension of one result, under one name), and the stored
+    one records a person's confirmation, which an agent's opinion does not stand in for.
+
+    :raises ConflictError: Such a confirmed draft is stored; nothing is written.
+    """
+    stored = next(
+        (
+            rating
+            for rating in storage.query_calibration_ratings(result.scope_id, result_id=result.id)
+            if (rating.rubric_dim, rating.rater, rating.rater_kind) == (rubric_dim, rater, "agent")
+        ),
+        None,
+    )
+    if stored is None or stored.confirmed_draft is None:
+        return
+    raise ConflictError(
+        f"{rater}'s stored rating of {rubric_dim!r} on result {result.id!r} is a draft by "
+        f"{stored.confirmed_draft.drafted_by} that {rater} confirmed, so an agent's own rating under that name does "
+        "not replace it",
+        remedy="rate under the agent's own identity, or have the person rate it again",
+    )
 
 
 def _refuse_an_older_than_the_stored(
@@ -280,7 +313,6 @@ def _rated_at(stamp: str) -> str:
     reading of the reply it records.
 
     :param stamp: When the rater says they rated.
-    :ptype stamp: str
     :raises ValidationFailedError: It is not ISO-8601 with an offset, or it is after now.
     """
     try:
@@ -303,14 +335,10 @@ def _rated_content(storage: RatingStore, result: EvalResult, judged: RubricScore
     """What the rater read on ``judged``, rebuilt from what the result's run recorded, or why it cannot be.
 
     :param storage: Where the run, template, test case and trace are read.
-    :ptype storage: RatingStore
     :param result: The rated result.
-    :ptype result: EvalResult
     :param judged: Its judge score on the rated dimension.
-    :ptype judged: RubricScore
     :return: The content, its fingerprints the score's label key; or the reason it is withheld, in words a reader of the
         rating is shown.
-    :rtype: RatedOutput | str
     :raises StorageError: A read failed: that is not a reason to withhold, and is raised as every read raises it.
     """
     if judged.output_fingerprint is None or judged.criterion_fingerprint is None:

@@ -1,6 +1,6 @@
 """What each stored document type is: where it comes from, whether it is kept, and what it suppresses.
 
-The engine stores twenty-nine document types through one :class:`~threetears.evals.schema.store_port.DocumentStore`,
+The engine stores every document type it keeps through one :class:`~threetears.evals.schema.store_port.DocumentStore`,
 and three questions about each one decide how it may be kept: **where it comes from** (an input a run reads as given,
 a record of what happened, or a document computed from other stored documents), **whether a later release reads it**
 (kept, until a core baseline reset deletes it; durable, read forever and upgraded across durable versions; or
@@ -108,11 +108,17 @@ DOC_TYPE_FACTS: Final[Mapping[str, DocTypeFacts]] = MappingProxyType(
         "case_set": DocTypeFacts(origin="input", lifecycle="durable"),
         "eval_test_case": DocTypeFacts(origin="input", lifecycle="durable"),
         "eval_campaign": DocTypeFacts(origin="input", lifecycle="durable"),
+        # A schedule: the launch a host's trigger re-runs, which a person declared and versions.
+        "eval_schedule": DocTypeFacts(origin="input", lifecycle="durable"),
         # What happened.
         "eval_run": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_result": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_trace": DocTypeFacts(origin="record", lifecycle="kept"),
         "calibration_rating": DocTypeFacts(origin="record", lifecycle="durable"),
+        # A blind read: the drawn order and what people (and a declared model) answered of it. Authored, like a rating.
+        "blind_read": DocTypeFacts(origin="record", lifecycle="durable"),
+        # A claim read: one claim criterion's graded claims drawn by stratum, and what people answered of them.
+        "claim_read": DocTypeFacts(origin="record", lifecycle="durable"),
         "eval_out_of_run_spend": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_sweep": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_analysis_attempt": DocTypeFacts(origin="record", lifecycle="kept"),
@@ -123,14 +129,20 @@ DOC_TYPE_FACTS: Final[Mapping[str, DocTypeFacts]] = MappingProxyType(
         "eval_second_judge_pass": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_judge_temperature_check": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_action_job": DocTypeFacts(origin="record", lifecycle="kept"),
+        # What one tick decided for one slot of a schedule, and how its launch ended.
+        "eval_schedule_fire": DocTypeFacts(origin="record", lifecycle="kept"),
         # What an analyst said it lacked, or code noticed, while a report was written: nothing makes it again, so it
         # outlives every reset and drop_derived never sweeps it.
         "eval_analyst_gap": DocTypeFacts(origin="record", lifecycle="durable"),
         # Computed from the documents above.
         "eval_analysis": DocTypeFacts(origin="derived", lifecycle="regenerable"),
+        # An analysis larger than one stored row holds, in parts beside its head (kernel/stored_parts.py).
+        "eval_analysis_part": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         "eval_insight": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         "eval_report_plan": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         "eval_report_snapshot": DocTypeFacts(origin="derived", lifecycle="regenerable"),
+        # A snapshot larger than one stored row holds, in parts beside its head, as an analysis's are.
+        "eval_report_snapshot_part": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         # Written from a snapshot by the analyst loop; writing the report again makes another.
         "eval_report_doc": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         # One session of the loop that wrote a report document, stored beside it and swept with it.

@@ -13,14 +13,14 @@ work), :mod:`~threetears.evals.actions` (the action catalogue every transport mo
 completion client: :mod:`~threetears.evals.negotiation` (sending the closest request settings a model
 takes, and answering a provider's refusal of one, on the base install) and :mod:`~threetears.evals.providers` (the
 shipped client over each provider's HTTP API, which uses it, and whose :class:`~threetears.evals.providers.Model`
-this package also exports, loaded on first use); nothing in the engine imports either. Runs are launched on demand;
-there is no scheduled-run surface.
+this package also exports, loaded on first use); nothing in the engine imports either. Runs are launched on demand,
+or re-run unattended by a stored schedule a host's trigger ticks (:class:`~threetears.evals.ops.ScheduleTicker`).
 
 **Start here: an eval is three slots.** ``Eval(cases, runner, grader)`` says what is evaluated — the cases, the thing
 under test (a function, or a mapping of them whose first key is the control) and what counts as right (functions,
 field names, a :class:`Judge`) — and ``await ev.run()`` runs it, returning a :class:`Result` that prints quietly and
 writes its report. ``python -m threetears.evals FILE`` runs every eval a ``.py`` or ``.toml`` file declares. The
-names that take it further are this module's own: :class:`World` and :class:`Log` (two more shapes of runner),
+names that take it further are this module's own: :class:`World` (another shape of runner),
 :func:`grader` (what a reading declares beside its grade), :class:`Example`, :class:`Model` and :class:`Answer`. Each
 is loaded on first use, so importing this package loads none of the engine.
 
@@ -92,22 +92,26 @@ _LAZY_EXPORTS: Mapping[str, str] = MappingProxyType(
 )
 
 
-def __getattr__(name: str) -> Any:  # Any: __version__ is a str, and a lazy export is whatever its module defines
-    """Resolve :data:`__version__` from the distribution's metadata, and each name of ``_LAZY_EXPORTS``, on first read.
+# Under ``not TYPE_CHECKING``: a checker that saw a module ``__getattr__`` would type every name a host imports from
+# here as its return, ``Any``, so a misspelt or removed name would check. It sees the imports above and the
+# ``__version__: str`` declaration instead (``tests/test_root_names_are_typed.py``).
+if not TYPE_CHECKING:
 
-    :param name: The attribute asked for: ``__version__``, or one of the exported names (``Eval``, ``Model``, ...).
-    :ptype name: str
-    :return: The installed distribution's version string, or the exported object.
-    :rtype: Any
-    :raises AttributeError: For any other name, as a module normally would.
-    :raises importlib.metadata.PackageNotFoundError: When no ``3tears-evals`` distribution is installed, so the
-        version cannot be stated; a host records the version only from an installed build.
-    """
-    if name == "__version__":
-        return _distribution_version("3tears-evals")
-    if (defined_in := _LAZY_EXPORTS.get(name)) is not None:
-        return getattr(import_module(defined_in), name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    def __getattr__(name: str) -> Any:  # Any: __version__ is a str, and a lazy export is whatever its module defines
+        """Resolve :data:`__version__` from the distribution's metadata, and each name of ``_LAZY_EXPORTS``, on first
+        read.
+
+        :param name: The attribute asked for: ``__version__``, or one of the exported names (``Eval``, ``Model``, ...).
+        :return: The installed distribution's version string, or the exported object.
+        :raises AttributeError: For any other name, as a module normally would.
+        :raises importlib.metadata.PackageNotFoundError: When no ``3tears-evals`` distribution is installed, so the
+            version cannot be stated; a host records the version only from an installed build.
+        """
+        if name == "__version__":
+            return _distribution_version("3tears-evals")
+        if (defined_in := _LAZY_EXPORTS.get(name)) is not None:
+            return getattr(import_module(defined_in), name)
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
@@ -199,9 +203,7 @@ def surface_tier(qualified_name: str) -> Literal["host-contract", "stable", "pro
 
     :param qualified_name: The name as its root exports it: ``threetears.evals.kernel.host.EvalHost``, or
         ``threetears.evals.Eval`` for the package's own.
-    :ptype qualified_name: str
     :return: Its tier.
-    :rtype: Literal['host-contract', 'stable', 'provisional']
     :raises KeyError: No public root of this build exports that name: it is below a root, misspelled, or gone.
     """
     tier = _tier_map().get(qualified_name)
@@ -214,7 +216,6 @@ def declared_names() -> frozenset[str]:
     """Every declared public name of the installed build (``host-contract`` and ``stable``), by ``root.name``.
 
     :return: The names a release promises something about; every other public name is ``provisional``.
-    :rtype: frozenset[str]
     """
     return frozenset(name for name, tier in _tier_map().items() if tier != "provisional")
 
