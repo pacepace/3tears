@@ -655,6 +655,11 @@ class WantedFile:
         reaches, so a copy holds only the states they name while it waits, never every state (0.96.1: a load's intent
         record held all 1,261 scopes of the reports site through back-to-back LSF loads, cobalt prod 2026-12-01).
         Empty when the record names none
+    :ivar intent: the record is a load's intent record (``EpochChange.unconfirmed_writer`` set) whose file reads: its
+        load may still be running, so nothing has failed. Said only, never judged on: the wait, the ask and the drop
+        are a failed load's exactly (ruling C of 2026-11-23), and only the writer knows when the load failed
+        (``DeltaRecreator._intent_held``). Why (dev, 2026-12-14): every healthy load's intent heard before its confirm
+        logged "a failed load request" at WARNING, 27 times in 15 minutes with no load failed
     """
 
     table: str
@@ -664,6 +669,7 @@ class WantedFile:
     keys_unknown: bool
     scopes: tuple[str, ...] | None = None
     prefixes: tuple[Mapping[str, str], ...] = ()
+    intent: bool = False
 
 
 def _write_generation_kind(collection: Any) -> str:
@@ -2063,11 +2069,24 @@ class CollectionRegistry:
             return await self._apply_file_prefixes(change, known=reach)
         why = reach if isinstance(reach, str) else UNCONFIRMED_FILE_WAIT
         _unconfirmed_files_waited().labels(table=change.table).inc()
-        log.warning(
-            "a failed load request's epoch names its file unconfirmed: copies wait for the writer to write it again "
-            "from L3, reading nothing from L3 themselves",
-            extra={"extra_data": {"table": change.table, "epoch": change.token, "file": change.delta_file, "why": why}},
-        )
+        said = {"table": change.table, "epoch": change.token, "file": change.delta_file, "why": why}
+        if change.unconfirmed_writer is not None:
+            # a load's intent record, written before its first commit: its load may still run, so it is said as that,
+            # at INFO. Handled exactly as a failed load's (a copy cannot tell a running load from a crashed one; the
+            # writer answers pending while the loading writer's beat is kept). Why (dev, 2026-12-14): 27 healthy loads
+            # in 15 minutes each logged "a failed load request" here, every wait ended by the load's own confirming
+            # record (median 0.21 s, longest 5.8 s)
+            log.info(
+                "a load's intent record names its file unconfirmed while its load may still run: copies hold its "
+                "states until the load's confirming record or the writer's answer, reading nothing from L3",
+                extra={"extra_data": {**said, "writer": change.unconfirmed_writer}},
+            )
+        else:
+            log.warning(
+                "a failed load request's epoch names its file unconfirmed: copies wait for the writer to write it again "
+                "from L3, reading nothing from L3 themselves",
+                extra={"extra_data": said},
+            )
         return await self._file_wanted(change, why, keys_unknown=False)
 
     async def _apply_file_prefixes(self, change: EpochChange, *, known: DeltaKeys | None = None) -> bool:
@@ -2420,12 +2439,22 @@ class CollectionRegistry:
             # a load's or a clear's reach, so a copy holds only the states it names (read-only, as told); with the
             # prefixes the file drops from the copy only (EpochChange.copy_prefixes): their states wait on it too
             prefixes=tuple(frozen(prefix) for prefix in (*(change.prefixes or ()), *(change.copy_prefixes or ()))),
+            # a load's intent record whose file reads: said as a running load's wait, never a failure (WantedFile.intent)
+            intent=why == UNCONFIRMED_FILE_WAIT and change.unconfirmed_writer is not None,
         )
-        log.warning(
-            "an epoch's delta file cannot be had: each copy of the table waits for the writer to recreate it, reading "
-            "nothing from L3",
-            extra={"extra_data": {"table": change.table, "epoch": change.token, "file": change.delta_file, "why": why}},
-        )
+        said = {"table": change.table, "epoch": change.token, "file": change.delta_file, "why": why}
+        if wanted.intent:
+            log.info(
+                "a load's intent record's delta file is not confirmed yet: each copy of the table waits for the load's "
+                "confirming record or the writer's answer, reading nothing from L3",
+                extra={"extra_data": said},
+            )
+        else:
+            log.warning(
+                "an epoch's delta file cannot be had: each copy of the table waits for the writer to recreate it, "
+                "reading nothing from L3",
+                extra={"extra_data": said},
+            )
         await self._drop_reach(
             change.table,
             change.prefixes or [],
@@ -2874,7 +2903,16 @@ class CollectionRegistry:
                 for prefix in prefixes:
                     registration.on_partition(dict(prefix))
         log.info(
-            "a load's partition reached this process: its rows under the reach left L1, derived copies read it again",
+            # a copy told to wait for the file (wanted) reads nothing again: it holds the reach's states until the file
+            # reads (dev, 2026-12-14: every intent wait said "derived copies read it again" while reading nothing).
+            # Said so only when every derived cache here waits: one that takes no file is told the prefixes and reads
+            (
+                "a load's partition reached this process: its rows under the reach left L1, derived copies wait for "
+                "its delta file"
+                if wanted is not None and all(registration.on_file_wanted is not None for registration in derived)
+                else "a load's partition reached this process: its rows under the reach left L1, derived copies read "
+                "it again"
+            ),
             extra={
                 "extra_data": {
                     "table": table_name,

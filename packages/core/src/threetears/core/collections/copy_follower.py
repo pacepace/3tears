@@ -591,6 +591,10 @@ _READ_ONCE_ANSWERED: Final = frozenset({"key_not_in_file", "file_unconfirmed"})
 #: the wait ends with nothing heard, and that later record alone applies the file, once (``delta_recreate``)
 _SUPERSEDED: Final = "superseded"
 
+#: the writer's answer while a load's intent record's loading writer keeps its beat: the load may still run
+#: (``delta_recreate``, ``DeltaRecreator._intent_held``); said at INFO for an intent wait (:meth:`CopyFollower._ask`)
+_PENDING: Final = "pending"
+
 #: the answers that say no writer confirmed anything: after one, a copy waiting for a load's unconfirmed file judges it
 #: itself from what it already has (:meth:`CopyFollower._confirmed_here`). Why (0.96.2, cobalt prod 2026-12-01): with
 #: data updates frozen no writer holds the lease, and a start waited for 1,627 such files, 6,761 asks all answered
@@ -2072,6 +2076,9 @@ class _FileWait:
     answer: str | None = None
     scopes: frozenset[str] | None = None
     prefixes: tuple[Mapping[str, str], ...] = ()
+    #: the wait is on a load's intent record (:attr:`~threetears.core.collections.registry.WantedFile.intent`): its load
+    #: may still run. Said only (the wait's lines at INFO), never judged on
+    intent: bool = False
     #: for a load's unconfirmed file judged here with no writer (:meth:`CopyFollower._confirmed_here`), the head of the
     #: table's log it was judged to: walked again only once the head moves
     judged_to: str | None = None
@@ -5121,6 +5128,7 @@ class CopyFollower:
             reach="keys_unknown" if file.keys_unknown else "prefixes",
             scopes=scopes,
             prefixes=file.prefixes,
+            intent=file.intent,
         )
 
     def _wait_for_reload(
@@ -7687,6 +7695,7 @@ class CopyFollower:
         watch: bool = True,
         scopes: frozenset[str] | None = None,
         prefixes: tuple[Mapping[str, str], ...] = (),
+        intent: bool = False,
     ) -> None:
         """hold ``table`` until ``file`` reads (the owner's): nothing of it is staged or applied meanwhile, and nothing
         read from L3 (decision 29). A load's wait whose record names the states it writes holds only those states'
@@ -7709,6 +7718,9 @@ class CopyFollower:
         :ptype scopes: frozenset[str] | None
         :param prefixes: the key prefixes a load's or a clear's record names (:attr:`_FileWait.prefixes`)
         :ptype prefixes: tuple[Mapping[str, str], ...]
+        :param intent: the wait is on a load's intent record (:attr:`_FileWait.intent`): said at INFO as a running
+            load's, never a failure; handled exactly as any wait
+        :ptype intent: bool
         :return: nothing
         :rtype: None
         """
@@ -7719,15 +7731,34 @@ class CopyFollower:
             return
         # a later record naming the same file unconfirmed (the hub's own record of a load it answered failed, after
         # its intent record) supersedes the wait: the file is waited for, and asked after, at that record's epoch
-        wait = _FileWait(epoch=epoch, file=file, why=why, reach=reach, watch=watch, scopes=scopes, prefixes=prefixes)
+        wait = _FileWait(
+            epoch=epoch,
+            file=file,
+            why=why,
+            reach=reach,
+            watch=watch,
+            scopes=scopes,
+            prefixes=prefixes,
+            intent=intent,
+        )
         # what the table holds back changed: the keys parked for the waits before are judged again (_take)
         self._put(table, replace(state, file_waits=with_entry(waits, file, wait), parked=None))
         _FILE_WAITS.labels(table=table, why=why).inc()
-        log.warning(
-            "a copy follower's table waits for a delta file: its changes are held, nothing is read from L3, and the "
-            "writer is asked to recreate it; every other table is followed meanwhile",
-            extra={"extra_data": {"table": table, "file": file, "epoch": epoch, "why": why, "reach": reach}},
-        )
+        said = {"table": table, "file": file, "epoch": epoch, "why": why, "reach": reach}
+        if intent:
+            # a load's intent record: its load may still run, and its own confirming record ends this wait (dev,
+            # 2026-12-14: 54 such waits, each ended by that record, median 0.21 s, longest 5.8 s, all at WARNING)
+            log.info(
+                "a copy follower's table holds a running load's states until its confirming record or the writer's "
+                "answer: nothing is read from L3; every other table is followed meanwhile",
+                extra={"extra_data": said},
+            )
+        else:
+            log.warning(
+                "a copy follower's table waits for a delta file: its changes are held, nothing is read from L3, and the "
+                "writer is asked to recreate it; every other table is followed meanwhile",
+                extra={"extra_data": said},
+            )
         self._say_file_waits(table)
         task = self._file_tasks.get(table)
         if task is None or task.done():
@@ -8051,10 +8082,13 @@ class CopyFollower:
             contain(exc, log=log, what="a copy follower's request to recreate a delta file failed; it asks again")
             answer = "failed"
         _RECREATE_ASKS.labels(table=table, outcome=recreate_answer(answer).outcome.value).inc()
-        log.warning(
-            "a copy follower asked the writer to recreate a delta file",
-            extra={"extra_data": {"table": table, "file": wait.file, "epoch": wait.epoch, "answer": answer}},
-        )
+        said = {"table": table, "file": wait.file, "epoch": wait.epoch, "answer": answer}
+        if wait.intent and answer in (_PENDING, _SUPERSEDED):
+            # a load's intent: the writer says its load still runs (pending) or its own record names the file
+            # (superseded); nothing failed. Every other answer, and every other wait's, keeps the WARNING
+            log.info("a copy follower asked the writer about a running load's delta file", extra={"extra_data": said})
+        else:
+            log.warning("a copy follower asked the writer to recreate a delta file", extra={"extra_data": said})
         return answer
 
     def _hear_file(self, table: str, wait: _FileWait, reach: _WaitedReach) -> None:
