@@ -285,13 +285,16 @@ class TestAPieceThatGrows:
                 failed.append(error)
 
         threads = [threading.Thread(target=ask) for _ in range(asking)]
-        # the store's book held here: the server takes one connection and waits on it, the rest connect meanwhile
-        with store._state:  # noqa: SLF001 -- the server made busy, as a long answer makes it
+        # one asker connects and says nothing yet: the server takes that connection and waits on it, as it does
+        # through a long answer, and the rest connect meanwhile
+        with multiprocessing.connection.Client(slot.address, family="AF_UNIX", authkey=slot.authkey) as slow:
             for thread in threads:
                 thread.start()
             begun.wait()
             # let every connect land while the server is busy (a refused one fails at once; a queued one waits)
             threading.Event().wait(0.5)
+            slow.send({"slot": "s-none", "piece": 0, "grow": 1})
+            assert "refused" in slow.recv()
         for thread in threads:
             thread.join(timeout=30)
         assert failed == []
