@@ -235,6 +235,7 @@ __all__ = [
     "WRITTEN_GZIP_BYTES_KEY",
     "FileSetGroups",
     "FileSetPositions",
+    "FullSchemaUnfitError",
     "LentRows",
     "ListedDefinitions",
     "LiveGroup",
@@ -253,6 +254,7 @@ __all__ = [
     "read_file_set_full",
     "read_file_set_groups",
     "read_live_positions",
+    "read_live_full_schemas",
     "read_live_record",
     "read_live_group",
     "read_live_merged",
@@ -2027,6 +2029,95 @@ def read_live_merged(root: Path, set_name: str, cut: str, plans: Sequence[TableP
     return version, _merged_full(directory, full, steps, _rules(plans))
 
 
+def _stream_schemas(path: Path) -> Iterator[tuple[str, Any]]:
+    """a file's rows streams' schemas, each with its table, in order: each stream's schema message read and its batch
+    messages stepped over, never decoded or decompressed (``MessageReader`` hands each body as a slice of the mapped
+    file). A cleared prefix's stream is left out (it says nothing of the columns). Blocking.
+
+    :raises FileNotFoundError: when the file is not there
+    :raises DeltaFileUnreadableError: when its bytes are not IPC streams, or a stream names no table
+    """
+    _require_arrow()
+    with pa.memory_map(str(path)) as source:
+        whole = source.read_buffer()
+    reader = pa.BufferReader(whole)
+    while reader.tell() < whole.size:
+        with _unreadable(path):
+            messages = pa_ipc.MessageReader.open_stream(reader)
+            schema = pa_ipc.read_schema(messages.read_next_message())
+            for _message in messages:
+                pass
+        named = _stream_table(path, schema)
+        if (schema.metadata or {}).get(_CLEARS_METADATA.encode()) is None:
+            yield named, schema
+
+
+def read_live_full_schemas(
+    root: Path, set_name: str, cut: str, keys: Mapping[str, Sequence[str]]
+) -> tuple[int, dict[str, Any]]:
+    """the columns of each of ``keys``' tables as the cut's live full holds them, each held to the definition its
+    ``live.json`` entry records (:data:`_DEFINED_KEY`): what a reader that never wrote a table needs to declare it to
+    :func:`read_live_merged`. ``live.json`` read by the set and cut, then the full it names: one ``stat`` against its
+    listed size, the file memory-mapped and each stream's schema read, no row decoded (:func:`_stream_schemas`). No
+    directory listed, no other file opened. Blocking, IO.
+
+    Each schema is compared to the digest the full's entry records, in the form it was recorded in (:func:`_fits`: a
+    keyed digest against the schema and the key given, a columns-only one against the schema alone), so a schema read
+    is the one the writer declared, never a guess: a full whose entry records no definition, that holds none of a
+    table asked, or whose stream's columns are not the recorded ones is refused.
+
+    WHY (reports' file check after a pod roll, 2026-12-14 on dev: 969 of 1,075 cuts not checked): a replica learns a
+    derived table's columns only when it recomputes it, and a finished set recomputes nothing, so its files could not
+    be merged. The columns are in the files; read once a report, they declare every cut's merge.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param keys: each table asked, and its key columns in key order
+    :ptype keys: Mapping[str, Sequence[str]]
+    :return: the live version, and table -> its columns as the full's stream holds them (no metadata)
+    :rtype: tuple[int, dict[str, pyarrow.Schema]]
+    :raises LookupError: when the cut has no ``live.json`` yet (no full written)
+    :raises FileNotFoundError: when the full is not there
+    :raises ~threetears.core.collections.delta_files.DeltaFileUnreadableError: when the full is not its listed size,
+        or its bytes are not this format's
+    :raises FullSchemaUnfitError: when the full's entry records no definition, the full holds no stream of a table
+        asked or its entry no digest of it, or a stream's columns are not the recorded ones
+    :raises ValueError: when the chain does not start with a full, or the set's name or the cut is not well formed
+    """
+    _require_arrow()
+    directory = file_set_dir(root, set_name, cut)
+    body = _read_json(directory / _LIVE)
+    if body is None:
+        raise LookupError(f"file set {set_name}/{cut} has no live chain: no full is written yet")
+    live = body["live"]
+    files = list(live["files"])
+    if not files or files[0]["kind"] != "full":
+        raise ValueError(f"file set {set_name}/{cut}: the live chain does not start with a full")
+    full = files[0]
+    defined = full.get(_DEFINED_KEY)
+    if not isinstance(defined, Mapping):
+        raise FullSchemaUnfitError(set_name, cut, "its full's entry records no definition to hold its columns to")
+    path = directory / full["name"]
+    _checked_size(path, full)
+    held = dict(_stream_schemas(path))
+    found: dict[str, Any] = {}
+    for name in sorted(keys):
+        schema, recorded = held.get(name), defined.get(name)
+        if schema is None or not isinstance(recorded, str):
+            raise FullSchemaUnfitError(set_name, cut, f"its full holds no {name} with a recorded definition")
+        wanted = _definition_digest(schema, keys[name]) if recorded.startswith(_KEYED_FORM) else _columns_digest(schema)
+        if recorded != wanted:
+            raise FullSchemaUnfitError(
+                set_name, cut, f"its full's {name} stream is not the definition its entry records"
+            )
+        found[name] = schema.remove_metadata()
+    return int(live["version"]), found
+
+
 def _singles_back(files: Sequence[Mapping[str, Any]], version: int, where: str) -> list[Mapping[str, Any]]:
     """the live chain's singles (each one version's delta, marked or not), newest first, from ``version`` back to its
     full, then the full: the walk :func:`read_live_group` takes. Bundles are left out: each folds singles the chain
@@ -2454,6 +2545,22 @@ class VersionListedOtherwiseError(VersionOvertakenError):
         )
         self.listed = None if listed is None else dict(listed)
         self.offered = None if offered is None else dict(offered)
+        self.why = why
+
+
+class FullSchemaUnfitError(PicklesWhole, ValueError):
+    """a cut's live full whose columns cannot be held to the definition its ``live.json`` entry records
+    (:func:`read_live_full_schemas`): none recorded, a table asked not held, or a stream's columns other than recorded.
+
+    :ivar set_name: the set
+    :ivar cut: the cut
+    :ivar why: what does not fit (names only)
+    """
+
+    def __init__(self, set_name: str, cut: str, why: str) -> None:
+        super().__init__(f"file set {set_name}/{cut}: {why}")
+        self.set_name = set_name
+        self.cut = cut
         self.why = why
 
 
