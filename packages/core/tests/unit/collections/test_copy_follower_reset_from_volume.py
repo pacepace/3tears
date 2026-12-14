@@ -3006,6 +3006,60 @@ async def test_a_reset_tables_states_keep_their_label_from_before_the_reset_unti
     assert world.l3.statements[_RESET] == 0
 
 
+#: the keys of the held state written while a table waits: a night's backlog behind one wait, the change-cost bar's
+#: size (a reports pod, 2026-12-06, held 14.8M rows over 18 minutes; one table's share of a pass's bound here)
+_HELD_BACKLOG = 100_000
+
+
+async def test_a_pass_during_a_hold_costs_the_change_not_the_backlog_held_behind_the_wait(
+    _volume: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a pass while a scope is held whole for a waiting table does work sized to what is held back rather than
+    to the change: with 100,000 keys of VA held behind results' wait in each of tallies (on delta files: left in their
+    files, never read) and plain (read from L3 by key: put back once and parked behind the wait), a pass for five IL
+    keys of each takes those ten keys, reads plain's five from L3 in one keyed statement, and none of VA's; VA stays
+    as the label names it. Counted at the pass's own line (``taken``)."""
+    world = _World(_volume, recreate=_pending)
+    await world.started()
+    world.write(_RESET, [("VA", 0, 900)])
+    lost = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
+    assert lost is not None
+    (_volume / lost).unlink()
+    await world.follower.catch_up()
+    assert lost in world.follower.status().waiting_for_file[_RESET]
+    va_before = {name: [row for row in world.copy(name) if row[0] == "VA"] for name in (_OTHER, _PLAIN)}
+
+    backlog = [("VA", 1_000 + geo, geo) for geo in range(_HELD_BACKLOG)]
+    # on a thread: the writer's file and L3's rows of a night's backlog, never on the loop
+    await asyncio.to_thread(world.write, _OTHER, backlog)
+    await asyncio.to_thread(world.write, _PLAIN, backlog)
+    await world.follower.catch_up()
+    for name in (_OTHER, _PLAIN):
+        assert [row for row in world.copy(name) if row[0] == "VA"] == va_before[name], f"{name}'s VA applied"
+
+    world.write(_OTHER, [("IL", geo, 600 + geo) for geo in range(5)])
+    world.write(_PLAIN, [("IL", geo, 700 + geo) for geo in range(5)])
+    statements = world.l3.statements[_PLAIN]
+    caplog.clear()
+    with caplog.at_level("INFO", logger=copy_follower.__name__):
+        assert await world.follower.catch_up()
+    lines = [
+        record.extra_data  # type: ignore[attr-defined]
+        for record in caplog.records
+        if record.getMessage() == "copy follower pass applied"
+    ]
+    assert len(lines) == 1, lines
+    assert lines[0]["taken"]["keys"] == 10, f"the pass took what is held back, not the change: {lines[0]['taken']}"
+    assert world.l3.statements[_PLAIN] - statements == 1, "plain's held keys were read again"
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held
+    for name in (_OTHER, _PLAIN):
+        copy = world.copy(name)
+        assert [row for row in copy if row[0] == "VA"] == va_before[name]
+        assert [row for row in copy if row[0] == "IL"] == [row for row in world.l3.held(name) if row[0] == "IL"]
+    world.follower.stop()
+
+
 class _StatesAsks:
     """the writer's side as a copy asks it: a load's intent answered ``pending`` (its loader alive), and each ask for
     some states of a table's full recorded and answered ``recovering``."""
