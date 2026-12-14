@@ -740,6 +740,52 @@ async def test_an_entry_the_copy_has_not_applied_is_kept_whatever_its_scopes_are
     assert writer.noted == ("inc:4", "inc:5"), "an entry the copy has not applied was let go"
 
 
+async def test_a_dead_writes_commits_the_copy_holds_back_are_held_then_let_go_once_only_withheld(world: _World) -> None:
+    """Reports' dev, 2026-12-14 03:13Z: a backfill's commits landed and were noted, the write died and was abandoned
+    withheld, and the copy holds a dead write's changes back until a later write of the scope commits, so its mark
+    never reached them (``CopyFollower._marks_current``). Noted as behind, the loader waited for an apply only its own
+    next load could bring. Flips if, once the caller names those commits dead (``abandoned``), they are said behind,
+    are let go while a write in progress still holds their scope (the copy not yet showing the close), stay noted once
+    the scope is only withheld with the mark short of them, or if the rescue replacing what the write left is refused
+    then. A commit not named dead, past the mark beside the same label, is kept as before."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    ga, ca = writer.scope_of("GA"), writer.scope_of("CA")
+    for state, token in (("GA", "inc:4"), ("CA", "inc:5")):
+        with world.at("inc:3") as copy:
+            scope = writer.scope_of(state)
+            assert await writer.ready(copy, {scope}) == {scope}
+            named = await writer.name(_rows((state, 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), copy)
+        writer.committed(named, token)
+    # GA's commit is the dead write's; CA's is a commit of a write that committed, not applied yet
+    writer.abandoned(["inc:4", "inc:99"])
+    # the copy has not shown the close: GA is held for a write in progress, its mark short of the dead commit
+    with world.at("inc:3", held=frozenset({ga, ca})) as copy:
+        why = writer.noted_why(copy)
+    assert why.held == {ga} and why.behind == {ca}, why
+    assert writer.noted == ("inc:4", "inc:5"), "a dead write's commit was let go while its scope is held for it"
+    # the copy shows the close: GA only withheld, the mark still short of the dead commit
+    with world.at("inc:3", withheld=frozenset({ga, ca})) as copy:
+        assert writer.noted_why(copy).scopes == {ca}, "a dead write's commit stayed noted beside a scope only withheld"
+        assert list(writer.noted) == ["inc:5"], "a commit not named dead was let go"
+        assert await writer.ready(copy, {ga}, replacing={ga}) == {ga}, "the rescue was refused"
+
+
+async def test_a_dead_removal_of_every_scope_waits_for_no_write_in_progress(world: _World) -> None:
+    """The every-scope form. Flips if a dead write's removal of every scope (the empty prefix) is let go while a write in
+    progress holds any scope, or kept once every held scope is only withheld."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    writer.removed("inc:4", prefixes=[{}])
+    writer.abandoned(["inc:4"])
+    with world.at("inc:3", held=frozenset({"state:CA"}), withheld=frozenset({"state:GA"})) as copy:
+        assert await writer.ready(copy, ()) == frozenset()
+    assert writer.noted == ("inc:4",)
+    with world.at("inc:3", withheld=frozenset({"state:GA", "state:CA"})) as copy:
+        assert await writer.ready(copy, ()) == frozenset()
+    assert not writer.noted
+
+
 async def test_the_note_says_why_each_scope_is_still_noted_from_memory(world: _World) -> None:
     """Reports' dev, 2026-12-13 05:41Z: the loader waited for its copy whenever a state was noted, never asking whether
     the wait could end. Flips if ``noted_why`` does not tell a scope the copy's next apply releases (``behind``: the

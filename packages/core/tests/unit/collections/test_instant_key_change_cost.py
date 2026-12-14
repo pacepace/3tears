@@ -18,6 +18,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
 
+from threetears.core import arrow_keys  # noqa: E402
 from threetears.core.collections import shared_copy  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.epoch_change import key_text  # noqa: E402
@@ -95,7 +96,7 @@ async def test_a_five_row_change_beside_the_night_spells_five_keys(
         await backend.close()
     pages = _change(held)
     spelled: list[int] = []  # the values each call to the copy's respelling was given
-    real = shared_copy.stored_instants
+    real = arrow_keys.stored_instants  # what shared_copy binds, read from its own module
 
     def counted(values: Any) -> Any:
         spelled.append(len(values))

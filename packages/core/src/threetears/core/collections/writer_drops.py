@@ -94,7 +94,11 @@ update died on an L3 statement timeout, the process stayed up, and its landed co
 each touched a withheld scope; the loader leaves a noted state out of its loads, so it waited on itself). Such an entry
 stands for rows the copy shows only after a later commit touches the scope: the rescue above, which replaces what the
 dead write left, or another write, after which the copy is the truth. So a scope only withheld no longer keeps an
-applied entry; an entry the copy has not applied is kept, and the refusal above still holds for it.
+applied entry; an entry the copy has not applied is kept, and the refusal above still holds for it. Except the dead
+write's own (reports' dev, 2026-12-14 03:13Z): the copy holds its changes back until a later write releases the scope,
+so its mark never reaches them, and they stayed noted as behind the copy for good. The caller names a dead write's
+tokens (:meth:`WriterDrops.abandoned`); those go once every scope they touched is only withheld, applied or not, and
+until then are ``held``, never ``behind``.
 
 **Tied to the writer's own holdings by its caller** (the owner's ruling, 2026-12-03). The object holds and checks no
 lease. The caller keeps one :class:`WriterDrops` across its own takes of the table's write lease, and makes a new one
@@ -639,6 +643,10 @@ class WriterDrops:
         #: the scopes the last :meth:`ready` answered only because the load replaces what a dead write left there (the
         #: module's "A scope a dead write withheld"): for the load named next alone, replaced whole by each call
         self._replacing: frozenset[str] = frozenset()
+        #: the noted tokens the caller said are of a write that died (:meth:`abandoned`): never to commit, so the copy
+        #: holds their changes back until a later write releases each scope they touched. Replaced whole; pruned with
+        #: the note
+        self._dead: frozenset[str] = frozenset()
 
     @property
     def table(self) -> str:
@@ -695,6 +703,7 @@ class WriterDrops:
             self._incarnation = incarnation
         if incarnation != self._incarnation:
             self._note = EMPTY
+            self._dead = frozenset()
             self._ready = frozenset()
             self._takeover = None
             self._incarnation = incarnation
@@ -729,8 +738,27 @@ class WriterDrops:
             and not noted.scopes & live
             and not (noted.every_scope and live)
         ]
-        if applied_tokens:
-            self._note = without_entries(self._note, applied_tokens)
+        # a dead write's own commits (:meth:`abandoned`) once the label says every scope they touched is only withheld,
+        # applied or not. WHY (reports' dev, 2026-12-14 03:13Z: the forecast loader waited on itself for good): a
+        # table's mark passes a commit only once nothing of it is left pending (``CopyFollower._marks_current``), and
+        # the copy holds a dead write's changes pending until a later write of each scope commits, so its mark never
+        # reached those commits; they stayed noted as behind the copy, and the loader waited for an apply that only its
+        # own next load could bring. The rule above lets an applied entry of such scopes go; these never apply until
+        # that load, which replaces what the dead write left (``ready``'s ``replacing``), so they go now on the same
+        # ground. Only the caller's word makes an entry dead: a commit of a write that did commit, not heard by the copy
+        # yet, may sit beside a label not updated since, and is kept
+        dead = [
+            token
+            for token in sorted(self._dead)
+            if token not in applied_tokens
+            and token in self._note
+            and self._note[token].scopes <= copy.withheld
+            and not (self._note[token].every_scope and live)
+        ]
+        gone = [*applied_tokens, *dead]
+        if gone:
+            self._note = without_entries(self._note, gone)
+            self._dead = self._dead - frozenset(gone)
             self._noted_changed()
 
     def noted_why(self, copy: WriterCopy) -> NotedWhy:
@@ -757,8 +785,31 @@ class WriterDrops:
         for token, noted in self._note.items():
             at = split_generation_token(token)
             applied = mark is not None and at is not None and at[0] == mark[0] and at[1] <= mark[1]
-            (held if applied else behind).update(noted.scopes)
+            # a dead write's commit still here (:meth:`abandoned`): the label does not yet say its scopes are only
+            # withheld (the copy has not shown the write closed). No apply of its change ends it, the copy holds that
+            # back until a later write commits the scope; only the copy showing the close does (reports' dev,
+            # 2026-12-14 03:13Z: counted behind, it was waited on for good)
+            (held if applied or token in self._dead else behind).update(noted.scopes)
         return NotedWhy(behind=frozenset(behind), held=frozenset(held - behind))
+
+    def abandoned(self, tokens: Iterable[str]) -> None:
+        """the commits ``tokens`` of this writer's (each a token :meth:`committed` or :meth:`removed` was given) are of a
+        write that died and will never commit: abandoned by its writer, or superseded. Their entries are let go once
+        the copy's label says every scope they touched is only withheld (:meth:`_prune`), whether or not the copy's
+        mark has reached them; until then :meth:`noted_why` says them ``held``, never ``behind``. A token not noted
+        (applied already) is ignored. Memory only, nothing read.
+
+        **The caller's duty**: name only tokens of a write that will never commit; a commit of a write that did commit
+        is the copy's to apply, and is kept until it has.
+
+        :param tokens: the dead write's commit tokens of this table
+        :ptype tokens: Iterable[str]
+        :return: nothing
+        :rtype: None
+        """
+        dead = frozenset(tokens) & frozenset(self._note)
+        if dead:
+            self._dead = self._dead | dead
 
     def _noted_changed(self) -> None:
         """the note's size gauge, after the note changed (a sum over its few entries: no rows read)."""
