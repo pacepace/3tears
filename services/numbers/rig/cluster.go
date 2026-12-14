@@ -41,13 +41,21 @@ type copyProc struct {
 	exited     chan struct{}
 }
 
-func freePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+// freePorts picks n distinct loopback ports. Every listener is held until
+// all n are picked: a port closed at once can be handed out again by the next
+// pick, and two copies then share a URL ("initial cluster ... has duplicate
+// url", CI 2026-12-14).
+func freePorts(n int) ([]int, error) {
+	ports := make([]int, n)
+	for i := range n {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		defer l.Close()
+		ports[i] = l.Addr().(*net.TCPAddr).Port
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
+	return ports, nil
 }
 
 // buildBinary builds the real service binary from src into dir.
@@ -89,15 +97,13 @@ func newCopies(dir string, n int) ([]*copyProc, string, error) {
 	}
 	copies := make([]*copyProc, n)
 	members := make([]string, n)
+	// a peer port and an HTTP port a copy, all distinct
+	ports, err := freePorts(2 * n)
+	if err != nil {
+		return nil, "", err
+	}
 	for i := range n {
-		pp, err := freePort()
-		if err != nil {
-			return nil, "", err
-		}
-		hp, err := freePort()
-		if err != nil {
-			return nil, "", err
-		}
+		pp, hp := ports[2*i], ports[2*i+1]
 		c := &copyProc{
 			i: i, name: fmt.Sprintf("c%d", i),
 			peerURL:  fmt.Sprintf("https://127.0.0.1:%d", pp),
