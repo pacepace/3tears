@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a match told its instant columns compares instants, never their text
+
+**Added** (cobalt dev 2026-12-14: reports' files check counted 104 tables as differing, every one
+`lsf_projections.data_time`, whose rows held one instant spelt with no zone in the files and with `Z` in the copy).
+`arrow_keys.key_codes`, `rows_named` and `rows_not_named` take `instants=` (keyword, default none): each named
+`timestamptz` column is matched by its instant, so `2026-11-03T21:49:00`, `...Z` and `...+00:00`, with or without a
+fraction, are one value, a microsecond apart two, a null a null. A text no reading takes raises `pyarrow.ArrowInvalid`;
+never matched, never passed over. Every other column compares as before. New `arrow_keys.utc_micros` (a column's
+instants as int64 microseconds in UTC, in Arrow's kernels). A full's fingerprint and the writer's drift sample read an
+instant through `utc_micros` too: one reading, not two; a fingerprint is unchanged (format `f2`).
+
 ### core: a load of a delta-file table past the broker's prefix bound is refused before anything is sent
 
 **Fixed** (lost-log diagnosis, 2026-12-14; owner ruling the same day). The hub's broker records an `l3.load_files`
