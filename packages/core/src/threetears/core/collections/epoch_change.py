@@ -612,8 +612,9 @@ class EpochChange(BaseModel):
     @property
     def fileless_write(self) -> bool:
         """whether the record is a write naming no delta file: no file named, and not quiet-time cleanup's own delete
-        (:attr:`cleanup`). The writer's start (``DeltaFolds._relearn``) owes the table a ``log_lost`` recovery for one,
-        and a restored record's recovery is held back by one (``delta_fold._held_back``).
+        (:attr:`cleanup`). One no restore wrote (not :attr:`restored`) holds the writer's full where it is, at its start
+        and while it runs, and holds a restored record's recovery back (``delta_fold._unread_writes``); a restored one
+        owes the writer's start a ``log_lost`` recovery, which vouches for the restore's window.
 
         WHY cleanup is left out: cleanup's commits name no file by design and change no row any reader sees, so
         counting one called the log lost at every writer start after a quiet stretch with cleanup (cobalt dev
