@@ -85,7 +85,11 @@ async def pool(db_container: str) -> AsyncIterator[asyncpg.Pool]:
         await made.execute(
             "INSERT INTO threetears_run_markers (table_name, scope, prefix, epoch) VALUES ($1, chr(30), '', 0)", _TABLE
         )
-        await made.execute(f"ANALYZE {_TABLE}")
+        # every row sampled (300 rows a point of the target): ANALYZE's default 30,000 of these 48,000 rows varies the
+        # estimates run to run, and with them the page at which the planner reads the last two pages in one
+        async with made.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL default_statistics_target = 1000")
+            await conn.execute(f"ANALYZE {_TABLE}")
         register_versioned_table(VersionedTable(_TABLE, _KEY, "epoch", "gone", resets="threetears_run_markers"))
         yield made
     finally:

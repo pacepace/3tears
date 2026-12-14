@@ -33,20 +33,22 @@ Success:
 
 Decisions (mine, for the boundary review):
 
-- **The floor is read once per read**, not per page: one small read per read instead of one per page (a rail round
-  trip each). A reset written mid-read no longer hides older versions on the read's later pages; they answer as if
-  read before the reset, as its earlier pages already did. Alternative: re-read it every page, which keeps today's
-  behaviour exactly.
+- **The floor is read just before each page** (one seek of the run markers' key), named in the page as that number.
+  First built once a read; review showed a copy or refill streaming across a reset would then take, on its later
+  pages, keys whose only versions the reset hides, beside rows written after it (YugabyteDB, reading it in each
+  page, hides them). Per page keeps today's behaviour exactly, for one extra statement a page on Postgres.
+- **Listing pages are out of scope** (`keyset_page` / `newest_page_statement`: already the row comparison alone, the
+  floor still a subquery, about 1.5x the versions by the measurement here): filed as a follow-up.
 - **Only versioned reads change.** Plain pages already order by the full index and plan well; their three-form
   cursor stays as it is.
 - **No planner setting**: the hub's broker admits only `work_mem` and `yb_fetch_row_limit`.
 
 ## Chunk 01: Postgres page statement
 
-- `interfaces/keyed/keys.py`: `newest_relation(..., floor=None)`: a given floor names the reset cut as
+- `packages/interfaces/src/threetears/interfaces/keyed/keys.py`: `newest_relation(..., floor=None)`: a given floor names the reset cut as
   `epoch >= <int>`; `reset_floor(table, read_as)`: the statement reading the newest reset marker's epoch (no row: never
   reset).
-- `core/keyset.py`: a versioned read on Postgres reads the floor once and names its cursor by the row comparison alone
-  (`_Newest` carries both); YugabyteDB unchanged.
+- `packages/core/src/threetears/core/keyset.py`: a versioned read on Postgres reads the floor before each page and
+  names its cursor by the row comparison alone; YugabyteDB unchanged.
 - Tests as above. Verify: the touched unit test files, the new integration test, `test_newest_reads_cost_live.py`,
   `test_reset_marker_reads_live.py`, `test_keyset_*_live.py`, then the pool suite and integration at the boundary.

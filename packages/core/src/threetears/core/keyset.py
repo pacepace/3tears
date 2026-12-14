@@ -618,9 +618,8 @@ class _Newest:
     :ivar projection: ``select_from``'s select list
     :ivar alias: the alias the relation is read by: the table's own bare name, so a projection naming its columns by
         the table still reads them
-    :ivar row_seek: name a page's cursor by the row comparison alone (PostgreSQL: :func:`_planned`)
-    :ivar floor: the table's reset floor, read once for the read and named in each page as a number (PostgreSQL:
-        :func:`_planned`); read in each page's statement when None
+    :ivar row_seek: name a page's cursor by the row comparison alone, and the table's reset floor as the number read
+        just before the page (:func:`_page_floor`) in place of its subquery (PostgreSQL: :func:`_planned`)
     """
 
     table: VersionedTable
@@ -628,7 +627,6 @@ class _Newest:
     projection: str
     alias: str
     row_seek: bool = False
-    floor: int | None = None
 
 
 def _source(select_from: str) -> str:
@@ -710,7 +708,8 @@ def _newest(l3: Any, table: str | None, select_from: str) -> _Newest | None:
 
 async def _planned(l3: Any, newest: _Newest | None) -> _Newest | None:
     """a versioned read's newest form, as PostgreSQL pages it: its cursor named by the row comparison alone and its
-    reset floor read once for the read and named in each page as a number; YugabyteDB's as it came.
+    reset floor read just before each page and named in it as a number (:func:`_page_floor`); YugabyteDB's as it
+    came.
 
     WHY (#1502, PostgreSQL 16): PostgreSQL's primary key cannot hold ``epoch DESC``, so a page is an ordered index scan
     with an incremental sort that stops at its ``LIMIT``, or a bitmap scan that reads and sorts every row left in the
@@ -720,9 +719,10 @@ async def _planned(l3: Any, newest: _Newest | None) -> _Newest | None:
     (97,437 rows for 24,000 versions; ``test_keyset_newest_pages_plan_live.py``). Either alone still read about three
     times the versions; both, about once. YugabyteDB seeks by the other two forms, and its key holds ``epoch DESC``.
 
-    WHY once a read and not a page: one small read for the read, not one each page (a rail round trip each). A reset
-    written while the read runs leaves its later pages answering the versions it hides, as if read before it, as its
-    earlier pages already were.
+    WHY read before each page and not once a read: a page judges the floor as it stands when the page is read, as the
+    subquery did. A copy or refill streaming a table across a reset would otherwise answer, on its later pages, keys
+    whose only versions the reset hides, beside the rows written after it. The read is one seek of the run markers'
+    key.
 
     :param l3: the reader
     :ptype l3: Any
@@ -733,9 +733,24 @@ async def _planned(l3: Any, newest: _Newest | None) -> _Newest | None:
     """
     if newest is None or await known_on_yugabyte(l3):
         return newest
-    statement = reset_floor(newest.table, newest.read_as)
-    floor = None if statement is None else int((await l3.fetch(statement))[0][RESET_FLOOR])
-    return replace(newest, row_seek=True, floor=floor)
+    return replace(newest, row_seek=True)
+
+
+async def _page_floor(l3: Any, newest: _Newest) -> int | None:
+    """the reset floor a versioned page names as a number, read now (:func:`_planned`); None for a page that reads it
+    in its own statement (YugabyteDB) or a table with no reset markers.
+
+    :param l3: the reader
+    :ptype l3: Any
+    :param newest: the page's newest form
+    :ptype newest: _Newest
+    :return: the floor, or None
+    :rtype: int | None
+    """
+    statement = reset_floor(newest.table, newest.read_as) if newest.row_seek else None
+    if statement is None:
+        return None
+    return int((await l3.fetch(statement))[0][RESET_FLOOR])
 
 
 @dataclass(frozen=True)
@@ -894,13 +909,16 @@ class _DictReads:
 
     async def _newest_page(self, statement: _KeysetStatement, cursor: Sequence[Any] | None, rows: int) -> _Read:
         """a versioned page: every key it read, the kept ones handed over without the page's own columns."""
+        assert statement.newest is not None
+        floor = await _page_floor(self._l3, statement.newest)
         if self._paged:
             with bounded_read(await _page_bounds(self._l3)):
-                answered = await self._l3.fetch_page(*statement.page(cursor, rows=rows))
+                answered = await self._l3.fetch_page(*statement.page(cursor, rows=rows, floor=floor))
             page, fits = answered.rows, _next_rows(answered, len(answered.rows), rows)
             cut = answered.truncated
         else:
-            page = await (await _sender(self._l3, statement)).fetch(*statement.page(cursor, rows=rows))
+            sender = await _sender(self._l3, statement)
+            page = await sender.fetch(*statement.page(cursor, rows=rows, floor=floor))
             fits, cut = rows, False
         read = page[:rows]
         more = (cut or len(page) > rows) and bool(read)
@@ -983,13 +1001,15 @@ class _ArrowReads:
         """a versioned page: every key it read, the kept ones handed over without the page's own columns (Arrow's
         own filter and sum, no row made a Python object)."""
         types = {**self._types, _KEPT: flag_type(), NEWEST_VERSIONS: counted_type()}
+        assert statement.newest is not None
+        floor = await _page_floor(self._l3, statement.newest)
         if self._paged:
             with bounded_read(await _page_bounds(self._l3)):
-                answered = await self._l3.fetch_arrow_page(*statement.page(cursor, rows=rows), types=types)
+                answered = await self._l3.fetch_arrow_page(*statement.page(cursor, rows=rows, floor=floor), types=types)
             page, fits, cut = answered.rows, _next_rows(answered, answered.rows.num_rows, rows), answered.truncated
         else:
             sender = await _sender(self._l3, statement)
-            page = await l3_fetch_arrow(sender, *statement.page(cursor, rows=rows), types=types)
+            page = await l3_fetch_arrow(sender, *statement.page(cursor, rows=rows, floor=floor), types=types)
             fits, cut = rows, False
         read = page.slice(0, rows)
         more = (cut or page.num_rows > rows) and read.num_rows > 0
@@ -1568,19 +1588,24 @@ class _KeysetStatement:
         where_sql = f" WHERE {self._filters}" if self._filters else ""
         return f"{self._select_from}{where_sql}", list(self._values)
 
-    def page(self, cursor: Sequence[Any] | None, *, rows: int | None = None) -> tuple[Any, ...]:
+    def page(
+        self, cursor: Sequence[Any] | None, *, rows: int | None = None, floor: int | None = None
+    ) -> tuple[Any, ...]:
         """the statement and parameters of the page after ``cursor`` (the first page for None).
 
         :param cursor: the last kept row's key, or None
         :ptype cursor: Sequence[Any] | None
         :param rows: the rows the page keeps; its ``page_size`` when None. It asks for one more
         :ptype rows: int | None
+        :param floor: a versioned page's reset floor as read just before it (:func:`_page_floor`), named as that
+            number; read in the statement when None
+        :ptype floor: int | None
         :return: the statement, then its parameters
         :rtype: tuple[Any, ...]
         """
         limit = (self._page_size if rows is None else rows) + 1
         if self._newest is not None:
-            return self._newest_page(self._newest, cursor, limit)
+            return self._newest_page(self._newest, cursor, limit, floor)
         conditions = [self._filters] if self._filters else []
         params = list(self._values)
         if cursor is not None:
@@ -1589,7 +1614,9 @@ class _KeysetStatement:
         where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
         return (f"{self._select_from}{where_sql} ORDER BY {self._order} LIMIT {limit}", *params)
 
-    def _newest_page(self, newest: _Newest, cursor: Sequence[Any] | None, limit: int) -> tuple[Any, ...]:
+    def _newest_page(
+        self, newest: _Newest, cursor: Sequence[Any] | None, limit: int, floor: int | None = None
+    ) -> tuple[Any, ...]:
         """a versioned table's page: ``DISTINCT ON (key...) ... ORDER BY key..., epoch DESC LIMIT <limit>`` over the
         page's key range (the filters on the key alone and the cursor inside, so each version of the range is read
         once and the read stops at its ``limit``-th key), every key read answered with whether the page keeps it
@@ -1603,6 +1630,8 @@ class _KeysetStatement:
         :ptype cursor: Sequence[Any] | None
         :param limit: the keys it reads (one past the page)
         :ptype limit: int
+        :param floor: the reset floor as read just before the page; read in the statement when None
+        :ptype floor: int | None
         :return: the statement, then its parameters
         :rtype: tuple[Any, ...]
         """
@@ -1626,7 +1655,7 @@ class _KeysetStatement:
             counted=True,
             flagged=True,
             order=self._newest_order,
-            floor=newest.floor,
+            floor=floor,
         )
         kept = " AND ".join([quote_identifier(NEWEST_LIVE), *outside])
         return (
