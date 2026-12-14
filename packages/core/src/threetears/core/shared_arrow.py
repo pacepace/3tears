@@ -213,7 +213,6 @@ __all__ = [
     "TableParts",
     "VersionFile",
     "WriteStep",
-    "atables_bytes",
     "column_print",
     "epochs_version",
     "serving_fallback_counted",
@@ -1322,56 +1321,6 @@ def version_parts(root: Path | str, version: str) -> dict[str, TablePartFiles]:
     :raises FileNotFoundError: when the version is gone
     """
     return table_parts(version_files(root, version))
-
-
-def _tables_bytes(root: Path | str, version: str, tables: Collection[str]) -> int:
-    """the bytes of the files holding ``tables``' rows in a version (:func:`atables_bytes`). Blocking: reads the
-    version's manifest (:func:`version_parts`).
-
-    :param root: the store's directory
-    :ptype root: Path | str
-    :param version: the version
-    :ptype version: str
-    :param tables: the tables
-    :ptype tables: Collection[str]
-    :return: bytes
-    :rtype: int
-    :raises FileNotFoundError: when the version is gone
-    """
-    parts = version_parts(root, version)
-    return sum(
-        held.nbytes
-        for table in set(tables)
-        if (files := parts.get(table)) is not None
-        for held in ((() if files.whole is None else (files.whole,)) + tuple(files.parts.values()))
-    )
-
-
-async def atables_bytes(root: Path | str, version: str, tables: Collection[str]) -> int:
-    """the bytes of the files holding ``tables``' rows in a version: each table's whole file, or each of its parts
-    (its columns-only file holds no rows and is left out); 0 for a table the version does not hold. What a job reading
-    every row of them reads, and so what its result slot is sized from. Read from the version's manifest
-    (:func:`version_parts`, by the version's name: no file opened, no directory listed) on a thread
-    (:func:`_off_loop_awaited`), the loop running meanwhile. Hold the version while asking, as :func:`version_files`
-    says.
-
-    WHY here (2026-12-11, the owner's ruling): reports sized its result slots by summing ``version_files`` itself, on a
-    thread its serving process handed the read to; the read of the store's own manifest is the store's.
-
-    :param root: the store's directory
-    :ptype root: Path | str
-    :param version: the version
-    :ptype version: str
-    :param tables: the tables
-    :ptype tables: Collection[str]
-    :return: bytes
-    :rtype: int
-    :raises FileNotFoundError: when the version is gone
-    """
-    return await _off_loop_awaited(
-        functools.partial(_tables_bytes, root, version, tables),
-        what="a cancelled shared Arrow version's byte count failed",
-    )
 
 
 def parts_apart(now: TablePartFiles | None, before: TablePartFiles | None) -> tuple[TablePartFiles, TablePartFiles]:

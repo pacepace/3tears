@@ -243,7 +243,7 @@ def cut_own_bytes(store_root: str, version: str, tables: Sequence[tuple[str, str
     once read, and the result grows for it as it is written (:class:`~threetears.core.shared_arrow.PiecedSlot`).
 
     **Why** (reports, dev 2026-12-14, after the 2026.11.03 history load): the read's result was reserved at every
-    file of its tables (``atables_bytes``), every scope's, though it writes one scope's rows. Race detail's cut asked a
+    file of its tables, every scope's, though it writes one scope's rows. Race detail's cut asked a
     4,152,008,156-byte slot of an 8,589,934,592-byte store holding two versions (about 4.6 GB), and every one of its
     102 cuts was refused every move. This is the first piece's size; the read writes about it, and grows past it only
     by what it writes.

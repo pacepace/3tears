@@ -1,5 +1,5 @@
 """Each awaitable store call is its blocking twin run off the event loop: :meth:`SharedArrowStore.areserve`,
-``aclaim``, ``adiscard``, ``ahand``, ``arelease`` and ``alease``, and :func:`atables_bytes`. Each gives its twin's answer
+``aclaim``, ``adiscard``, ``ahand``, ``arelease`` and ``alease``. Each gives its twin's answer
 and raises its twin's error, runs its twin on a thread while the loop runs, and, its caller cancelled, leaves its twin to
 finish there and lets go of what it made (the slot discarded, the result closed, the hand-off or the lease released);
 a twin that fails once nobody awaits it is logged and counted, never lost.
@@ -30,7 +30,6 @@ from threetears.core.shared_arrow import (
     SharedArrowFullError,
     SharedArrowStore,
     SharedLease,
-    atables_bytes,
     version_files,
 )
 
@@ -118,21 +117,6 @@ def _both_none(a: Any, b: Any) -> bool:
     return a is None and b is None
 
 
-def _reports_sum(store: SharedArrowStore) -> int:
-    """what reports' ``_slot_bytes`` summed: each table's whole file or parts, its columns-only file left out."""
-    files = version_files(store.root, "v1")
-    return sum(
-        held.nbytes
-        for name, held in files.items()
-        if name in (f"{TABLE}.arrow", f"{OTHER}.arrow")
-        or (name.startswith(f"{TABLE}@") and name.endswith(".arrow") and name != f"{TABLE}@.arrow")
-    )
-
-
-def _same_bytes_as_reports(store: SharedArrowStore) -> Callable[[int, int], bool]:
-    return lambda a, b: a == b == _reports_sum(store) and a > 0
-
-
 CASES = (
     Case(
         name="reserve",
@@ -194,17 +178,6 @@ CASES = (
         let_go=(SharedLease, "release"),
         gone=lambda store, guard: (guard.release(), store.versions())[1] == ("v2",),
     ),
-    Case(
-        name="tables_bytes",
-        setup=_held_past_its_time,
-        # its blocking twin is the store's own (private); held to what reports summed itself, which it replaces
-        blocking=lambda store, _: _reports_sum(store),
-        awaited=lambda store, _: atables_bytes(store.root, "v1", (TABLE, OTHER, "absent")),
-        same=lambda a, b: a == b and a > 0,
-        target=(shared_arrow, "_tables_bytes"),
-        let_go=None,
-        gone=lambda store, _: True,
-    ),
 )
 
 
@@ -220,17 +193,6 @@ async def test_it_answers_as_its_blocking_twin(store: SharedArrowStore, case: Ca
     plain = case.blocking(store, given)
     awaited = await case.awaited(store, given)
     assert case.same(plain, awaited), (case.name, plain, awaited)
-
-
-async def test_the_byte_count_is_what_reports_summed(store: SharedArrowStore) -> None:
-    """Flips if the byte count differs from reports' own sum over ``version_files`` (the parts and whole files of the
-    tables named, the columns-only file left out), which it replaces."""
-    guard = _held_past_its_time(store)
-    try:
-        assert await atables_bytes(store.root, "v1", (TABLE, OTHER)) == _reports_sum(store)
-        assert await atables_bytes(store.root, "v1", ("absent",)) == 0
-    finally:
-        guard.release()
 
 
 async def test_it_runs_its_twin_off_the_loop_which_runs_meanwhile(
@@ -295,8 +257,6 @@ async def test_the_store_s_own_refusals_are_the_twins(store: SharedArrowStore) -
         await store.ahand({"a/b": _rows()})
     with pytest.raises(FileNotFoundError):
         version_files(store.root, "v9")
-    with pytest.raises(FileNotFoundError):
-        await atables_bytes(store.root, "v9", (TABLE,))
     assert store.status()["slots_open"] == 0 and store.status()["handoffs_open"] == 0
 
 

@@ -11,7 +11,7 @@ packages (bumped in lock-step).
 **Fixed** (reports' dev pods, 2026-12-14, after the 2026.11.03 history load: every cut of race detail was refused
 every move, `SharedArrowFullError: no room for a 4152008156-byte result in 8589934592 bytes`, beside about 4.6 GB of
 versions). `FileSetWriter.write_cut_full` reserved one slot at every file of the cut's tables, every scope's
-(`atables_bytes`), then wrote one scope's rows. Its read's result is now a slot in pieces
+(`atables_bytes`, removed here: nothing else called it), then wrote one scope's rows. Its read's result is now a slot in pieces
 (`SharedArrowStore.areserve_pieces`, new): the first sized by the cut's own parts (`cut_fulls.cut_own_bytes`: the
 scope's parts of each split table, every file of a table shipped whole) and the 1 MiB spare, grown as the read writes
 up to `result_grow_to` (a quarter of the store, unchanged). At night size (1,000,000 rows over 51 scopes) VA's full
@@ -972,7 +972,6 @@ loudly. No read on any other settle.
 | `SharedArrowStore.ahand(tables, *, max_bytes=None)` | `hand` |
 | `SharedArrowStore.arelease(handed)` | `release` |
 | `SharedArrowStore.alease(version=None)` | `lease` |
-| `shared_arrow.atables_bytes(root, version, tables)` | none public: the sum a caller made over `version_files` (each table's whole file or parts, its columns-only file left out) |
 | `threetears.core.utils.aread_bytes(path)` | `Path.read_bytes` |
 
 Each takes its twin's arguments, answers its twin's answer and raises its twin's error, running the twin on a thread
@@ -981,8 +980,7 @@ cancelled mid-call leaves the call to finish there and lets go of what it made: 
 the hand-off or the lease released; a call that fails once nobody awaits it is logged and counted.
 
 **What to do** (reports): replace each `await asyncio.to_thread(store.reserve, n)` (and `claim`, `discard`, `hand`,
-`release`, `lease`) with `await store.areserve(n)` (and so on); size a result slot from `atables_bytes`; read a stored
-file with `aread_bytes`.
+`release`, `lease`) with `await store.areserve(n)` (and so on); read a stored file with `aread_bytes`.
 
 ### core: a cleared failed-cut record leaves nothing in the leases bucket, and a night's landed notes have a proven size
 

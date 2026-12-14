@@ -2,7 +2,7 @@
 (``FileSetWriter.write_cut_full``, ``cut_fulls.cut_own_bytes``), never every scope's files up front.
 
 WHY (reports, dev 2026-12-14, after the 2026.11.03 history load): the read's result slot was reserved at the bytes of
-every file of its tables (``atables_bytes``), every scope's, though it writes one scope's rows. Race detail's cut asked
+every file of its tables, every scope's, though it writes one scope's rows. Race detail's cut asked
 for 4,152,008,156 bytes of an 8,589,934,592-byte store holding about 4.6 GB of versions, and every one of its 102 cuts
 was refused every move. The owner's rulings (2026-12-14 17:01Z and 17:15Z): a first piece sized by the cut's own files,
 grown as it writes; the store's ceiling stays and still refuses, loudly, what truly does not fit.
@@ -32,11 +32,11 @@ from threetears.core.shared_arrow import (
     SegmentSlot,
     SharedArrowFullError,
     SharedArrowStore,
-    atables_bytes,
     version_parts,
 )
 
 from packages.core.tests.unit.collections.moved_keys_world import NIGHT_ROWS, RESULTS_TABLE, SCOPES, UNSCOPED
+from packages.core.tests.unit.collections.cut_full_world import TABLES, TIMES, Made, cut_spec
 from packages.core.tests.unit.collections.moved_rows_world import (
     PART_RULES,
     SCHEMAS,
@@ -44,7 +44,6 @@ from packages.core.tests.unit.collections.moved_rows_world import (
     key_ordered,
     results_part,
 )
-from packages.core.tests.unit.collections.test_cut_full_write import _TABLES, _TIMES, _Made, _spec
 
 #: the file schemas' spare the full's first piece is reserved with beside the cut's own parts (``file_sets``)
 _SPARE: Final = 1 << 20
@@ -101,7 +100,7 @@ def _va_own(store: SharedArrowStore, version: str) -> int:
     part of each table split by the scope, and every file of the table shipped whole."""
     parts = version_parts(store.root, version)
     own = 0
-    for name, scope_column in _TABLES:
+    for name, scope_column in TABLES:
         files = parts[name]
         if scope_column is None:
             own += sum(file.nbytes for file in files.parts.values())
@@ -111,6 +110,17 @@ def _va_own(store: SharedArrowStore, version: str) -> int:
     return own
 
 
+def _every_scopes(store: SharedArrowStore, version: str) -> int:
+    """every scope's bytes of the cut's tables, read off the version's manifest: each table's whole file and every one
+    of its parts. What the old read reserved for one scope's full."""
+    parts = version_parts(store.root, version)
+    return sum(
+        (0 if parts[name].whole is None else parts[name].whole.nbytes)
+        + sum(file.nbytes for file in parts[name].parts.values())
+        for name, _scope in TABLES
+    )
+
+
 def _live_version(root: Path, cut: str) -> int | None:
     listing = file_set_dir(root, "items", cut) / "live.json"
     return int(json.loads(listing.read_text())["live"]["version"]) if listing.exists() else None
@@ -118,7 +128,7 @@ def _live_version(root: Path, cut: str) -> int | None:
 
 async def _va_full(writer: FileSetWriter, copy: NightCopy) -> Any:
     return await writer.write_cut_full(
-        _spec("VA"), 1, copy.at(), _TABLES, scope="VA", time_columns=_TIMES, group_column="item_key", produce=_Made()
+        cut_spec("VA"), 1, copy.at(), TABLES, scope="VA", time_columns=TIMES, group_column="item_key", produce=Made()
     )
 
 
@@ -132,7 +142,7 @@ async def test_a_scopes_full_asks_for_its_own_bytes_never_every_scopes_files(
     copy = NightCopy(store, night_parts)
     writer = FileSetWriter(tmp_path / "files", workers=workers, handoff=store)
     with store.lease(copy.version):
-        whole = await atables_bytes(store.root, copy.version, [name for name, _scope in _TABLES])
+        whole = _every_scopes(store, copy.version)
         own = _va_own(store, copy.version)
         done = await _va_full(writer, copy)
     # the one room asked of the store up front: VA's own parts and the spare (the old read asked every scope's files)
@@ -155,7 +165,7 @@ async def test_a_store_more_than_half_full_writes_the_cut_its_old_reservation_wa
     copy = NightCopy(store, night_parts)
     writer = FileSetWriter(tmp_path / "files", workers=workers, handoff=store)
     with store.lease(copy.version):
-        whole = await atables_bytes(store.root, copy.version, [name for name, _scope in _TABLES])
+        whole = _every_scopes(store, copy.version)
         own = _va_own(store, copy.version)
         room = whole // 2
         assert 2 * (own + _SPARE) < room < whole + _SPARE, (own, room, whole)
@@ -206,15 +216,15 @@ async def test_a_result_grown_over_many_pieces_reads_back_as_the_rows_written_in
     store = SharedArrowStore(tmp_path / "shm", max_bytes=4 << 30)
     copy = NightCopy(store, night_parts)
     plain = tuple(
-        (name, read_columns(SCHEMAS[name].names, SCHEMAS[name], scope, _TIMES), tuple(SCHEMAS[name].names), scope)
-        for name, scope in _TABLES
+        (name, read_columns(SCHEMAS[name].names, SCHEMAS[name], scope, TIMES), tuple(SCHEMAS[name].names), scope)
+        for name, scope in TABLES
     )
     with store.lease(copy.version):
-        whole = await atables_bytes(store.root, copy.version, [name for name, _scope in _TABLES])
+        whole = _every_scopes(store, copy.version)
         grown_before = store.status()["pieces_grown"]
         pieced = store.reserve_pieces(64 << 10, grow_to=whole + _SPARE)
         answer = await workers.run(
-            cut_full_rows_job, str(store.root), copy.version, plain, "VA", _TIMES, None, pieced.plain()
+            cut_full_rows_job, str(store.root), copy.version, plain, "VA", TIMES, None, pieced.plain()
         )
         one = store.reserve(whole + _SPARE)
         again = await workers.run(
@@ -223,7 +233,7 @@ async def test_a_result_grown_over_many_pieces_reads_back_as_the_rows_written_in
             copy.version,
             plain,
             "VA",
-            _TIMES,
+            TIMES,
             None,
             (one.root, one.slot_id, one.max_bytes),
         )
