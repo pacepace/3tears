@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
-from threetears.interfaces.errors import PicklesWhole
+from threetears.interfaces import PicklesWhole
 
 __all__ = [
     "EXTRACTION_STATUS_COMPLETE",

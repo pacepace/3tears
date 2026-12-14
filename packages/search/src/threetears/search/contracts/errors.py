@@ -30,7 +30,7 @@ from pydantic import AwareDatetime
 
 from threetears.search.contracts._base import ContractModel
 from threetears.search.contracts.spend import Spend
-from threetears.interfaces.errors import PicklesWhole
+from threetears.interfaces import PicklesWhole
 
 __all__ = [
     "FAILURE_CLASSES",
