@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a pool worker freezes its start heap, so the release after a big job walks only what jobs made
+
+**Fixed** (hub broker, 2026-12-13: a 12 MB copy came back in 165-225 ms where its own work took 35-45 ms, 3.3-6.1x its
+bare copy against a 2x bar). A shared Arrow worker runs a full collection after a job that grew it more than 16 MiB
+(`_release_private`), before the job's value goes back; it walked the ~755,000 objects the worker held from its start,
+none frozen, 115-146 ms a time. Every pool worker's start (`SharedArrowPool`, `ProcessWorkers`, and the copy query
+workers on `SharedArrowPool`) now ends, after the pool's own initializer, with a young collection and `gc.freeze()`.
+Measured with a 755,000-object start heap: a job with a release 114-116 ms against 14-16 ms without (7.5-7.9x) before,
+13.8-14.9 ms against 13.9-15.4 ms (1.0x) after. The collection stays before the answer, as it was.
+
+**Added.** `threetears.core.processes.freeze_start_heap`.
+
+**Consumers.** None required. The hub's own freeze in its broker initializer (`offload._worker_started`) is now done
+by 3tears after it and can be dropped; left in, it does no harm.
+
 ### core: a running load's intent record is no longer logged as a failed load
 
 **Fixed** (dev, 2026-12-14: 27 healthy loads in 15 minutes each logged "a failed load request" with its wait, its ask

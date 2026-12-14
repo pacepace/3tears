@@ -113,7 +113,7 @@ from typing import Any, Final
 
 from threetears.core.arrow_pool import JobArrowPool
 from threetears.core.process_memory import REPORT_SECONDS, HolderSize, job_name, job_running, register_holder
-from threetears.core.processes import start_pool_worker, start_worker_server
+from threetears.core.processes import freeze_start_heap, start_pool_worker, start_worker_server
 from threetears.core.utils.cpu_quota import arrow_io_threads, effective_cpu_count
 from threetears.interfaces.errors import sendable_error
 from threetears.observe import contain, get_logger
@@ -713,7 +713,8 @@ def _worker_start(
     report_seconds: float = REPORT_SECONDS,
 ) -> None:
     """a worker's start: :func:`~threetears.core.processes.start_pool_worker`, then allocation tracing where the pool
-    asks for it (:func:`trace_job_allocations`), then the pool's own initializer.
+    asks for it (:func:`trace_job_allocations`), then the pool's own initializer, then what it holds frozen out of the
+    collector (:func:`~threetears.core.processes.freeze_start_heap`), so a collection walks only what its jobs made.
 
     :param serving: the serving process's pid
     :ptype serving: int
@@ -741,6 +742,7 @@ def _worker_start(
         trace_job_allocations()
     if initializer is not None:
         initializer(*initargs)
+    freeze_start_heap()
 
 
 def _plain_call(job: Callable[..., Any], args: tuple[Any, ...]) -> Any:
