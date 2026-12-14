@@ -1609,6 +1609,23 @@ class _StagesRecords(Protocol):
         ...
 
 
+class _ReadsStagedRows(Protocol):
+    """a copy's backend that reads a stage's rows by key (the in-process copy's: ``DuckDBBackend.stage_rows_of_keys``
+    through ``testing.published_copy.PublishedCopy``): what a merge's held rows of a table come from while its full is
+    staged and not yet applied (:attr:`CopyFollower._held_from_full`). Blocking: on a thread."""
+
+    def stage_rows_of_keys(self, stage: str, table: str, columns: Sequence[str], keys: Any, out: Sequence[str]) -> Any:
+        """``stage``'s rows whose leading key ``columns`` equal a row of ``keys``, of ``out``; ``LookupError`` when the
+        stage is not held."""
+        ...
+
+
+def _reads_staged_rows(backend: object) -> TypeGuard[_ReadsStagedRows]:
+    """whether a copy's backend reads a stage's rows by key (:class:`_ReadsStagedRows`), asked afresh at each call
+    (:func:`_stages_merged_rows` says why not ``isinstance``)."""
+    return callable(getattr(backend, "stage_rows_of_keys", None))
+
+
 class _StagesMergedRows(Protocol):
     """a copy's backend whose stage holds tables of its store by reference (``copy_stages.SharedCopyStages``): a pass's
     merge and its pages are cut in the copy's worker and written to the store (``copy_key_work.merged_job`` with
@@ -3870,6 +3887,13 @@ class CopyFollower:
         #: keys are staged onto nothing (never the copy's old rows), and a forgotten stage puts the reset back due
         #: (:attr:`_TableState.emptied`), never a whole read
         self._staged_emptied: Mapping[str, str] = frozen()
+        #: the tables whose full is staged and not yet applied, each with the stage holding the full's rows: a merge's
+        #: held rows of such a table (and the copy's keys of it a pass reads by key) come from that full, read by key,
+        #: never from the copy's rows from before it. So the changes the table heard after its full are folded onto the
+        #: full before it is shown (owner's ruling of 2026-12-14: a reload lands in the one version that moves the
+        #: label, with its table's later changes applied onto it). Set and cleared by the landing, under the pass lock;
+        #: replaced whole
+        self._held_from_full: Mapping[str, str] = frozen()
         #: for a table whose record of recent deletes its stage trims, the highest row epoch the stage's changes name:
         #: its :attr:`_TableState.newest_applied` once the change applies, dropped with a forgotten stage
         self._staged_newest: Mapping[str, int] = frozen()
@@ -12346,7 +12370,38 @@ class CopyFollower:
         :return: the rows
         :rtype: pyarrow.Table
         """
+        full = self._held_from_full.get(table.name)
+        if full is not None:
+            # a table whose full is staged and not yet applied holds the full's keys, never the copy's from before it
+            # (_held_from_full); a backend that cannot read them refuses, loud
+            return await self._full_rows_of_keys(table, full, columns, keys, self._copy_columns(table))
         return await self._copy.rows_of_keys(table, columns, keys, self._copy_columns(table))
+
+    async def _full_rows_of_keys(
+        self, table: FollowedTable, stage: str, columns: Sequence[str], keys: Any, out: Sequence[str]
+    ) -> Any:
+        """a staged full's rows of some keys, or key prefixes, read by key off its stage (:attr:`_held_from_full`):
+        only the rows they name reach Arrow, on a thread (IO).
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param stage: the stage holding its full's rows
+        :ptype stage: str
+        :param columns: the key columns asked by, a leading part of the key in key order
+        :ptype columns: Sequence[str]
+        :param keys: the keys or prefixes, ``columns`` as text
+        :ptype keys: pyarrow.Table
+        :param out: the columns answered
+        :ptype out: Sequence[str]
+        :return: the rows
+        :rtype: pyarrow.Table
+        :raises LookupError: when the backend reads no stage by key, or the stage is not held: the pass fails, and
+            its change is read again (never the copy's old rows in its place)
+        """
+        backend = self._backend
+        if not _reads_staged_rows(backend):
+            raise LookupError(f"{table.name}: the copy's backend reads no staged full by key")
+        return await asyncio.to_thread(backend.stage_rows_of_keys, stage, table.name, columns, keys, out)
 
     async def _copy_rows_of_prefixes(
         self, table: FollowedTable, columns: Sequence[str], lead: Sequence[str], last: Sequence[str]
@@ -13730,6 +13785,14 @@ class CopyFollower:
         """
         types = self._reads[table.name].types
         schema = pa.schema(list(types.items()))
+        full = self._held_from_full.get(table.name)
+        if full is not None and keys.num_rows:
+            # a table whose full is staged and not yet applied: its keys merge onto the full's rows, never the copy's
+            # from before it (_held_from_full)
+            mine = await self._full_rows_of_keys(
+                table, full, table.key, keys, [column.name for column in table.columns]
+            )
+            return await asyncio.to_thread(rail_typed, mine, types, schema)
         if holds_no_row(keys.num_rows, table.name in self._staged_emptied):
             # a table this change empties for a reset (_emptied_heard) holds no row before it: its keys merge onto
             # nothing, as L3 inserted them after the reset's marker (the worker's read of the staged route asks the
