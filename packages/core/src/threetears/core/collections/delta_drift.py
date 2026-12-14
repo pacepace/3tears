@@ -22,10 +22,12 @@ or one that began or ended during the read, skips the round, so a commit whose g
 never read as drift. A log that may be missing a record skips the table.
 
 **Compared by the full's own row hash** (:func:`~threetears.core.collections.volume_fulls.row_digests`, the one rule
-the fingerprints sum), so a row L3 holds and the full's are equal exactly when their hashes are. A key L3 no longer
-holds differs too. ``delta_fold_drift_keys{table}`` is the keys of the last sample that differed (0 when none did),
-each sample is counted by outcome (``delta_fold_drift_samples_total``), and a difference is logged at WARNING with a
-few of its keys.
+the fingerprints sum), so a row L3 holds and the full's are equal exactly when their hashes are. A ``timestamptz``
+column, in the key or out of it, is compared as its instant, never its text (:func:`_sample_kinds`, :func:`_key_texts`):
+the rail and a delta file may spell one instant two ways. A key L3 no longer holds differs too.
+``delta_fold_drift_keys{table}`` is the keys of the last sample that differed (0 when none did), each sample is counted
+by outcome (``delta_fold_drift_samples_total``), and a difference is logged at WARNING with a few of its keys. Nothing
+else acts on a difference: no fold rebuilds a full for it.
 
 **The writer alone.** :class:`DeltaDriftSampler` asks ``holds_lease`` before each sample: a replica that is not the
 writer reads nothing, not the volume and not L3.
@@ -36,7 +38,7 @@ from __future__ import annotations
 import asyncio
 import os
 import secrets
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -46,10 +48,10 @@ from threetears.observe.metrics import counter, gauge
 
 from threetears.core.collections.complete_copy import Unsettled
 from threetears.core.collections.copy_follower import FollowedTable
-from threetears.core.collections.delta_files import read_volume_file, under_prefix
-from threetears.core.collections.epoch_change import EpochChangeReader, key_text
+from threetears.core.collections.delta_files import key_text_table, read_volume_file, under_prefix
+from threetears.core.collections.epoch_change import EpochChangeReader
 from threetears.core.collections.generation import split_generation_token
-from threetears.core.collections.schema_backed import rail_arrow_types
+from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, rail_arrow_types
 from threetears.core.collections.volume_fulls import (
     FullPart,
     FullPiece,
@@ -135,6 +137,43 @@ class _Drawn:
     digests: tuple[str, ...]
 
 
+def _sample_kinds(table: FollowedTable, types: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    """each column's kind as the sample hashes it (:func:`~threetears.core.collections.volume_fulls.row_digests`): its
+    fingerprint kind, but a ``timestamptz`` column's (``DATETIMETZ_TYPE``) an instant, whatever text spells it.
+
+    Why: the rail answers such a column as text (``...Z``) while a delta file of a warehouse export spelled a zone-less
+    timestamp with no zone, so the same instant hashed as two texts and every sampled row of the tables loaded from
+    export files read as drift (cobalt dev and prod: 287-300 of 300 keys a sample). Hashed as the instant, a row is
+    equal exactly when its values are. Only the sample's own two sides are hashed this way, never a full's fingerprint
+    (a copy's drift check sums that, at its own format).
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param types: its columns' Arrow types as the rail answers them
+    :ptype types: Mapping[str, pyarrow.DataType]
+    :return: ``(column, kind)`` pairs, sorted by column
+    :rtype: tuple[tuple[str, str], ...]
+    """
+    instants = {column.name for column in table.columns if column.column_type == DATETIMETZ_TYPE}
+    return tuple((name, "instant" if name in instants else kind) for name, kind in fingerprint_kinds(types))
+
+
+def _key_texts(table: FollowedTable, rows: Any) -> list[tuple[str, ...]]:
+    """each row's key as text, a ``timestamptz`` key column's in its instant's one canonical text (``key_text(...,
+    instant=True)``, as an epoch record names it), whichever spelling the rows hold: so the full's key, L3's key and
+    a record's key of one row are one text.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param rows: rows holding its key columns
+    :ptype rows: pyarrow.Table
+    :return: one key a row, in the rows' order
+    :rtype: list[tuple[str, ...]]
+    """
+    texts = key_text_table(rows, table.key, table.instant_keys)
+    return list(zip(*(texts.column(column).to_pylist() for column in table.key), strict=True))
+
+
 def _drawn_from(part: FullPart) -> tuple[FullPiece | None, ...]:
     """what a part's rows are drawn from: its whole file (None), or, for a part with none (``pieces-2``), each of its
     pieces, whose side file holds the piece's rows in the fold's columns.
@@ -182,7 +221,7 @@ def _draw(root: Path, table: FollowedTable, parts: Sequence[FullPart], count: in
             index += 1
         start = end
     types = rail_arrow_types(table.columns)
-    kinds = fingerprint_kinds(types)
+    kinds = _sample_kinds(table, types)
     keys: list[tuple[str, ...]] = []
     typed: list[tuple[Any, ...]] = []
     versions: list[str] = []
@@ -195,9 +234,8 @@ def _draw(root: Path, table: FollowedTable, parts: Sequence[FullPart], count: in
             # a side file is written by the writer alone: never a delta file, so no delete markers to leave out
             held = read_volume_file(root / str(piece.side), columns=list(types))
         drawn = held.take(rows_at)
-        values = list(zip(*(drawn.column(column).to_pylist() for column in table.key), strict=True))
-        keys += [tuple(key_text(value) for value in key) for key in values]
-        typed += values
+        typed += list(zip(*(drawn.column(column).to_pylist() for column in table.key), strict=True))
+        keys += _key_texts(table, drawn)
         versions += [part.version] * drawn.num_rows
         digests += row_digests(drawn, kinds).to_pylist()
     return _Drawn(keys=tuple(keys), typed=tuple(typed), versions=tuple(versions), digests=tuple(digests))
@@ -214,13 +252,11 @@ def _l3_digests(table: FollowedTable, pages: Sequence[Any]) -> dict[tuple[str, .
     :rtype: dict[tuple[str, ...], str]
     """
     types = rail_arrow_types(table.columns)
-    kinds = fingerprint_kinds(types)
+    kinds = _sample_kinds(table, types)
     held: dict[tuple[str, ...], str] = {}
     for page in pages:
         rows = page.select(list(types))
-        keys = zip(*(rows.column(column).to_pylist() for column in table.key), strict=True)
-        for key, digest in zip(keys, row_digests(rows, kinds).to_pylist(), strict=True):
-            held[tuple(key_text(value) for value in key)] = digest
+        held.update(zip(_key_texts(table, rows), row_digests(rows, kinds).to_pylist(), strict=True))
     return held
 
 
