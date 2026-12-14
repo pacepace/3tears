@@ -22,8 +22,8 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
-from threetears.core.collections import file_set_files
 from threetears.core.collections.file_set_files import (
+    FileSetGroups,
     LiveGroup,
     LiveGroupMissingError,
     LiveGroupUnfitError,
@@ -322,31 +322,21 @@ async def _five_rows_changed(writer: FileSetWriter, root: Path, cut: str, groups
     return name
 
 
-async def test_a_singles_groups_read_touches_its_change_alone_at_night_size(
-    writer: FileSetWriter, root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_singles_groups_read_touches_its_change_alone_at_night_size(writer: FileSetWriter, root: Path) -> None:
     """Rows read against rows changed: a five-row change to one group, read by its single's name, decodes those five
     rows and the one cleared group of the table asked, and no more, in a cut of 10 groups of 2 rows and in one of
     1,000 groups of 20 rows (20,000 rows, 4,000 times the change) alike; the other table's change in the same single
     (as many rows as the cut) is passed by its headers, never decoded. Flips if the read decodes the cut's rows, the
-    full's, or a table not asked."""
-    decoded: list[tuple[int, int]] = []
-    streams: Callable[..., Any] = file_set_files._tables_streams  # noqa: SLF001 - counted where the read decodes
-
-    def counted(path: Path, tables: frozenset[str]) -> Any:
-        found, streamed = streams(path, tables)
-        decoded.append((sum(rows.num_rows for held in found.values() for _w, rows in held), streamed))
-        return found, streamed
-
-    monkeypatch.setattr(file_set_files, "_tables_streams", counted)
-    answers = []
+    full's, or a table not asked: counted by what the read says it took (:class:`FileSetGroups`)."""
+    answers: list[FileSetGroups] = []
     for cut, groups, rows in (("SM", _SMALL_GROUPS, _SMALL_ROWS), ("NT", _NIGHT_GROUPS, _NIGHT_ROWS)):
         name = await _five_rows_changed(writer, root, cut, groups, rows)
         grouped = [plan for plan in _spec(cut).plans() if plan[0] == _GROUP]
         answers.append(read_file_set_groups(root, _SET, cut, name, grouped))
-    small, night = decoded
-    assert small[0] == night[0] == 5 + 1, (small, night)
-    assert small[1] == night[1], "the same bytes decoded whatever the cut's size"
+    small, night = answers
+    assert small.rows_decoded == night.rows_decoded == 5 + 1, (small.rows_decoded, night.rows_decoded)
+    assert small.streamed_bytes == night.streamed_bytes, "the same bytes decoded whatever the cut's size"
+    assert small.streams_passed == night.streams_passed == 1, "the other table's stream passed by its headers"
     for answer in answers:
         ((table, (changed, rows)),) = answer.items()
         assert table == _GROUP and changed.to_pylist() == ["G0003"] and rows.num_rows == 5
