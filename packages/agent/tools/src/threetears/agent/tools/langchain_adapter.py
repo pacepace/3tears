@@ -97,8 +97,7 @@ class _TearsStructuredTool(StructuredTool):
     pass it there, and LangChain's ``AgentExecutor`` calls them directly --
     and reaches nothing below them.
 
-    it also carries the wrapped tool's ``requires_confirmation`` and its
-    ``confirmation`` rule: a gate
+    it also carries the wrapped tool's ``requires_confirmation``: a gate
     reads the flag off the tool it is handed -- the aibots SDK's
     confirmation middleware with ``getattr`` -- and a ``StructuredTool``
     declares no such field, so without this every wrapped tool read as
@@ -106,8 +105,6 @@ class _TearsStructuredTool(StructuredTool):
     """
 
     requires_confirmation: bool = False
-    # the wrapped tool's gate rule (a ConfirmationRule), carried for the same reason as the flag
-    confirmation: Any = None
 
     def run(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
         """run the tool with the id of the call it answers visible to the wrapper.
@@ -417,5 +414,4 @@ def to_langchain_tool(
         response_format="content_and_artifact",
         handle_tool_error=True,
         requires_confirmation=bool(tool.requires_confirmation),
-        confirmation=tool.confirmation,
     )

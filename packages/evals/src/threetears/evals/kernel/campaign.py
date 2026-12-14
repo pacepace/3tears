@@ -113,9 +113,7 @@ def evidence_tier_of(rows: list[JudgedEvidenceTier | None]) -> EvidenceTier:
     """The tier a verdict resting on these evidence rows stands on: the weakest among them.
 
     :param rows: Per evidence row, in any order: ``None`` for a measure, the row's judged tier for a judged score.
-    :ptype rows: list[JudgedEvidenceTier | None]
     :return: ``none`` for no rows; the weakest judged tier when any row is judged; otherwise ``mechanical``.
-    :rtype: EvidenceTier
     """
     if not rows:
         return "none"
@@ -230,11 +228,33 @@ class EvalCampaign(DurableDocumentModel):
     declared_by: str = Field(
         default="", description="Who declared the question, as the declaring surface knows them; empty when unrecorded."
     )
+    volume_per_month: float | None = Field(
+        default=None,
+        ge=0,
+        # Written only when stated, so a campaign stating none is stored as it was before the field.
+        exclude_if=lambda value: value is None,
+        description=(
+            "How many of what the subject's cost counts it serves a month (replies, conversations), as its owner "
+            "states it, so a cost per one can be read as a cost per month. None = not stated."
+        ),
+    )
     call: CampaignCall | None = Field(
         default=None,
         description="What a person decided over the campaign's readings. None = no call recorded yet.",
     )
     archived: bool = Field(default=False)
+    # Written only when stamped, so a campaign created before looks were counted is stored as it was.
+    looks_rule: int | None = Field(
+        default=None,
+        ge=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Internal, never printed: 1 when the campaign was created once each contrast's looks were counted, so its "
+            "design could declare them (`AspectDesign.planned_looks`) and its looks past any plan qualify its report; "
+            "None for a campaign created before, whose stored verdicts do not move and whose looks qualify the method "
+            "only. Stamped by the engine at creation, never taken from a caller."
+        ),
+    )
     created_at: str = Field(default_factory=utc_now_iso)
     created_by: str = Field(
         min_length=1,
@@ -375,9 +395,7 @@ class EvalCampaign(DurableDocumentModel):
         """The aspect labelled ``label``, or None when the campaign has none.
 
         :param label: The aspect's label.
-        :ptype label: str
         :return: The aspect.
-        :rtype: Aspect | None
         """
         return next((aspect for aspect in self.aspects if aspect.label == label), None)
 
@@ -385,9 +403,7 @@ class EvalCampaign(DurableDocumentModel):
         """The aspect holding ``run_id``, or None when no aspect does.
 
         :param run_id: The run.
-        :ptype run_id: str
         :return: The aspect.
-        :rtype: Aspect | None
         """
         return next((aspect for aspect in self.aspects if run_id in aspect.run_ids), None)
 
@@ -401,10 +417,8 @@ def derive_window(run_created_ats: list[str]) -> CampaignWindow | None:
     lexicographic min/max is a chronological one.
 
     :param run_created_ats: The member runs' ``created_at`` values.
-    :ptype run_created_ats: list[str]
     :return: A :class:`CampaignWindow`, or ``None`` when the list is empty — a campaign
         with no (resolvable) runs has no window.
-    :rtype: CampaignWindow | None
     """
     if not run_created_ats:
         return None
@@ -732,7 +746,6 @@ class VariantIndexEntry(EvalDocumentModel):
         every arm of a one-key tool-config sweep reads alike.
 
         :return: Lever name → level, sorted by name.
-        :rtype: dict[str, SweepableValue]
         """
         named = {name: level for name, level in self.levers.items() if name not in self.folded}
         named.update(self.swept)
@@ -756,7 +769,6 @@ class VariantIndexEntry(EvalDocumentModel):
         either way.
 
         :return: The validated entry.
-        :rtype: VariantIndexEntry
         :raises ValueError: The levels digest to some other key, an entry declaring its levels
             unavailable carries levers anyway, or an entry folds a lever it does not carry.
         """
@@ -818,15 +830,19 @@ class CampaignDeclaration(EvalDocumentModel):
     arms: list[CampaignArm] = Field(description="The arms a person named, the control first.")
     aspects: list[Aspect] = Field(min_length=1, description="Every aspect, as declared, in the campaign's order.")
     floors: list[Floor] = Field(description="Every floor, on the aspect it names.")
+    volume_per_month: float | None = Field(
+        default=None,
+        # Left out when unset, so a declaration stating none dumps and fingerprints as it did before the field.
+        exclude_if=lambda value: value is None,
+        description="What the subject serves a month, as the campaign states it (`EvalCampaign.volume_per_month`).",
+    )
 
     @classmethod
     def of(cls, campaign: EvalCampaign) -> CampaignDeclaration:
         """Snapshot what ``campaign`` declares now.
 
         :param campaign: The campaign.
-        :ptype campaign: EvalCampaign
         :return: Its declaration.
-        :rtype: CampaignDeclaration
         """
         return cls(
             question=campaign.question,
@@ -835,6 +851,7 @@ class CampaignDeclaration(EvalDocumentModel):
             arms=list(campaign.arms),
             aspects=list(campaign.aspects),
             floors=list(campaign.floors),
+            volume_per_month=campaign.volume_per_month,
         )
 
 
@@ -878,786 +895,4 @@ class EvalAnalysis(EvalDocumentModel):
 
     Lives in its campaign's ``scope_id``, which is also the scope of every run it
     analyses. ``campaign_id`` is a *reference* to an :class:`EvalCampaign`: the model only
-    requires it be non-empty — that the campaign actually EXISTS is a service
-    concern checked at generate time, not a model validator.
-
-    **What wrote it.** An analysis ``analysis_generate`` writes is a report document: the analyst's ``report-doc/1``
-    (an ``eval_report_doc``, stored beside it), which ``report_doc_id`` names (:attr:`basis` is ``doc``). Two retired
-    writers stored the others, which every door reads as code's page with the retired writer's line: the report
-    planner's names its :class:`EvalReportPlan` in ``report_plan_id`` (``basis`` ``plan``), and the memo writer's keeps
-    its memo in ``document`` (``basis`` ``memo``), held as the JSON it was stored as and never read. Exactly one of
-    ``document``, ``report_plan_id`` and ``report_doc_id`` is set. Whatever wrote it, ``recommended_variant_key``,
-    ``aspects`` (each aspect's frozen bundle and what code read off it), ``campaign_bundle`` (what the campaign adds
-    over its aspects: its question, arms, floors and code's readings across aspects) and the insights it minted mean
-    the same thing.
-    """
-
-    id: str = Field(default_factory=lambda: str(uuid.uuid7()))
-    doc_type: Literal["eval_analysis"] = "eval_analysis"
-    schema_version: SchemaVersion = REGENERABLE_SCHEMA_VERSION
-    scope_id: str = Field(min_length=1)
-
-    campaign_id: str = Field(
-        min_length=1,
-        description="Reference → EvalCampaign.id — non-empty here; existence is checked by the service at generate.",
-    )
-    subject_id: str = Field(min_length=1, description="Reference to the analysed subject.")
-    subject_kind: str = Field(
-        description=(
-            "Discriminator; free string, data not a code branch. REQUIRED and un-defaulted: a default is a host "
-            "noun a second consumer would inherit without ever choosing it. '' is a real, reachable value meaning "
-            "the campaign declared no kind — which is why it cannot also be what an omission produces."
-        ),
-    )
-    behavior: str = Field(
-        min_length=1,
-        description="The behaviour under analysis, e.g. 'tool selection' — the spine's own word for it.",
-    )
-    observation_refs: list[str] = Field(
-        default_factory=list,
-        description="Observations this analysis summarises: every aspect's runs.",
-    )
-    model_versions: dict[str, str] = Field(default_factory=dict, description="Model ids in play at analysis time.")
-    generation: GenerationProvenance = Field(description="How the analysis was generated (provenance).")
-    design_snapshot: CampaignDeclaration = Field(
-        description=(
-            "What the campaign DECLARED, as of this generation: its question, arms, aspects and floors. A snapshot "
-            "rather than a reference because a declaration can change after an analysis was written, and an "
-            "analysis written against one declaration must not later read as written against another."
-        ),
-    )
-    document: VerbatimJsonObject | None = Field(
-        description=(
-            "The memo a retired memo writer stored, as the JSON it was stored as; no door reads it. None for an "
-            "analysis the report planner wrote (`report_plan_id`) and for a report document's (`report_doc_id`)."
-        )
-    )
-    report_plan_id: str | None = Field(
-        default=None,
-        description=(
-            "The id of the report plan this analysis was written as (`EvalReportPlan`, stored beside it; "
-            "`report_plan_id(<analysis id>)` when generated). None for an analysis the memo writer wrote, which every "
-            "analysis stored before the planner is, and for a report document's."
-        ),
-    )
-    report_doc_id: str | None = Field(
-        default=None,
-        description=(
-            "The id of the report document this analysis was written as (`EvalReportDoc`, stored beside it), which "
-            "`analysis_generate` writes with the analyst and the report editor. None for a memo's or a plan's."
-        ),
-    )
-    recommended_variant_key: str | None = Field(
-        description=(
-            "The variant key of the arm the memo, the plan or the report document recommends, resolved by code when the "
-            "analysis was saved (from the memo's recommendation label, the plan's recommended option, or the one arm "
-            "the document's `recommends` names), so a person's call is matched to the arm by its key whatever later "
-            "relabels it. None where it recommends nothing (a measurement, a choice with no clear winner, a plan's "
-            "trade-off or no call, a document recommending no arm or more than one)."
-        )
-    )
-    judged_tier_rule: JudgedTierRule = Field(
-        default="interval_lower_bound",
-        description=(
-            "The rule the judged evidence tiers in `resolutions` and each aspect's `decision_surface` were decided "
-            "by. `interval_lower_bound`: each criterion on confidence bounds for its agreement against the bar."
-        ),
-    )
-    resolutions: list[FindingResolution] = Field(
-        default_factory=list,
-        description=(
-            "What code filled for each finding of a retired memo, by position in `document`'s findings: its numbers. "
-            "Empty for a plan's and a report document's."
-        ),
-    )
-    aspects: list[AspectAnalysis] = Field(
-        min_length=1, description="Each aspect's frozen evidence and what code read off it, in the campaign's order."
-    )
-    campaign_bundle: VerbatimJsonObject = Field(
-        description=(
-            "What the campaign adds over its aspects' bundles, frozen at generation (`CampaignBundle.frame()`): its "
-            "question, arms, floors and code's readings across every aspect, and each aspect's bundle fingerprint. "
-            "Read back, with `aspects`' bundles, by `CampaignBundle.from_frame`. "
-            "`generation.bundle_fingerprint` is the fingerprint of the whole."
-        )
-    )
-    archived: bool = Field(default=False)
-    archived_reason: str | None = Field(
-        default=None,
-        description=(
-            "Why this analysis was archived, in the operator's own words — None when it is live, and "
-            "None again the moment it is un-archived, since a reason surviving the restore describes a "
-            "state the document is no longer in. An archive with no reason is still an archive: the "
-            "field is optional so a routine retirement (superseded, duplicated) is not forced to invent "
-            "prose, which would dilute the entries that carry real evidence. It exists because an "
-            "analysis is archived precisely when it was shown FALSE, and the record of that is the "
-            "evidence a closed loop counts — an `archived` flag alone says a human acted and refuses to "
-            "say why, which is the state that made a wrong analysis indistinguishable from a stale one."
-        ),
-    )
-    created_at: str = Field(default_factory=utc_now_iso)
-
-    @field_validator("doc_type")
-    @classmethod
-    def check_doc_type(cls, v: str) -> str:
-        """Reject documents loaded into the wrong model class."""
-        if v != "eval_analysis":
-            raise ValueError(f"doc_type must be 'eval_analysis', got '{v}'")
-        return v
-
-    @property
-    def basis(self) -> Literal["memo", "plan", "doc"]:
-        """What wrote this analysis: ``memo`` (the memo writer, ``document``), ``plan`` (the report planner, whose
-        plan ``report_plan_id`` names) or ``doc`` (the report writer, whose document ``report_doc_id`` names)."""
-        if self.document is not None:
-            return "memo"
-        return "doc" if self.report_doc_id is not None else "plan"
-
-    def aspect(self, label: str) -> AspectAnalysis:
-        """The aspect of this analysis with ``label``.
-
-        :param label: The aspect's label.
-        :ptype label: str
-        :return: The aspect.
-        :rtype: AspectAnalysis
-        :raises KeyError: No aspect of this analysis has that label.
-        """
-        for aspect in self.aspects:
-            if aspect.label == label:
-                return aspect
-        raise KeyError(f"analysis {self.id} has no aspect {label!r}; its aspects are {[a.label for a in self.aspects]}")
-
-    @model_validator(mode="after")
-    def check_positions(self) -> EvalAnalysis:
-        """Refuse aspects that are not one each, an analysis written as none or several of a memo, a plan and a report
-        document, and resolutions on one that holds no memo.
-
-        A retired memo is held as stored, never read, so nothing in it is checked against its resolutions.
-
-        :return: This analysis, unchanged.
-        :rtype: EvalAnalysis
-        :raises ValueError: An aspect appears twice, not exactly one of ``document``, ``report_plan_id`` and
-            ``report_doc_id`` is set, or an analysis with no memo holds resolutions.
-        """
-        labels = [aspect.label for aspect in self.aspects]
-        if repeated := sorted({label for label in labels if labels.count(label) > 1}):
-            raise ValueError(f"aspects {repeated} appear more than once; one entry per aspect")
-        written = [self.document is not None, self.report_plan_id is not None, self.report_doc_id is not None]
-        if sum(written) != 1:
-            raise ValueError(
-                "an analysis is written as a memo (`document`), a report plan (`report_plan_id`) or a report document "
-                "(`report_doc_id`): exactly one is set"
-            )
-        if self.document is None and self.resolutions:
-            raise ValueError("a planned analysis or a report document has no memo findings, so it holds no resolutions")
-        return self
-
-
-def report_plan_id(analysis_id: str) -> str:
-    """The id of the report plan an analysis was written as: one plan per analysis, found from the analysis alone.
-
-    :param analysis_id: The analysis.
-    :ptype analysis_id: str
-    :return: Its plan's id.
-    :rtype: str
-    """
-    return f"{analysis_id}:report-plan"
-
-
-class ReportPlanProvenance(EvalDocumentModel):
-    """How a report plan was generated: the planner's prompt, model, calls, repairs and cost.
-
-    The planner makes two calls, a structure and its prose, and each may buy one repair, so a plan took two to four
-    calls; a repaired call keeps the refusal it mended, so a repaired plan is never mistakable for one accepted first
-    time. Every field is required: the generation states each one.
-    """
-
-    prompt_id: str = Field(min_length=1, description="The registry key the planner prompt was resolved under.")
-    prompt_version: str = Field(
-        min_length=1, description="A short hash of both calls' system prompts and both contracts the planner was sent."
-    )
-    generator_model: str = Field(min_length=1, description="The model that wrote the prose, as its provider named it.")
-    calls: int = Field(ge=2, le=4, description="Provider calls the plan took: the structure, the prose, any repairs.")
-    repair_attempts: int = Field(ge=0, le=2, description="Calls repaired: at most one per call.")
-    structure_refusal: str | None = Field(description="The refusal the structure's repair mended; None for none.")
-    prose_refusal: str | None = Field(description="The refusal the prose's repair mended; None for none.")
-    token_cost: float = Field(ge=0.0, description="Dollars reported across every call, each repair's included.")
-    user_message_digest: str = Field(
-        min_length=1, description="sha256 of the structure call's first user message: the report input as sent."
-    )
-    generated_at: str = Field(description="When the plan was accepted (ISO-8601).")
-
-
-class EvalReportPlan(EvalDocumentModel):
-    """The report plan a planned analysis was written as: what its page says, in what order, with which charts.
-
-    Stored beside its :class:`EvalAnalysis`, under the id :func:`report_plan_id` derives from the analysis's, so the
-    analysis names it (``EvalAnalysis.report_plan_id``) and it names the analysis back. Derived and regenerable, like
-    the analysis: generating the campaign again writes a new analysis and a new plan, and
-    ``EvalStorage.drop_derived`` deletes it with the analyses. ``plan`` is the plan as the report planner stored it,
-    as its ``report-plan/1`` JSON; its prose names figures by key, resolved against the report input built from the
-    analysis's frozen bundle, whose digest at generation is ``report_input_digest``.
-
-    The report planner is retired, and so is its plan model: ``plan`` is held verbatim and never validated or rendered,
-    so a stored plan still reads, and the regenerable sweep (``drop_derived``, ``analysis_delete``) still clears it.
-    """
-
-    id: str = Field(min_length=1, description="`report_plan_id(analysis_id)`.")
-    doc_type: Literal["eval_report_plan"] = "eval_report_plan"
-    schema_version: SchemaVersion = REGENERABLE_SCHEMA_VERSION
-    scope_id: str = Field(min_length=1)
-
-    analysis_id: str = Field(min_length=1, description="Reference → EvalAnalysis.id: the analysis this plan wrote.")
-    campaign_id: str = Field(min_length=1, description="Reference → EvalCampaign.id.")
-    report_input_digest: str = Field(
-        min_length=1,
-        description="sha256 of the report input the plan was written against, as canonical JSON, at generation.",
-    )
-    plan: VerbatimJsonObject = Field(
-        description="The completed, checked plan the page renders, as `report-plan/1` JSON (its prose names figures by key)."
-    )
-    generation: ReportPlanProvenance = Field(description="How the plan was generated.")
-    created_at: str = Field(default_factory=utc_now_iso)
-
-    @field_validator("doc_type")
-    @classmethod
-    def check_doc_type(cls, v: str) -> str:
-        """Reject documents loaded into the wrong model class."""
-        if v != "eval_report_plan":
-            raise ValueError(f"doc_type must be 'eval_report_plan', got '{v}'")
-        return v
-
-    @model_validator(mode="after")
-    def check_id(self) -> EvalReportPlan:
-        """Refuse a plan whose id is not the one its analysis derives.
-
-        :return: This plan, unchanged.
-        :rtype: EvalReportPlan
-        :raises ValueError: ``id`` is not ``report_plan_id(analysis_id)``.
-        """
-        if self.id != report_plan_id(self.analysis_id):
-            raise ValueError(f"a report plan's id is {report_plan_id(self.analysis_id)!r}, not {self.id!r}")
-        return self
-
-
-#: Where one generation attempt stands. ``running``: started and not yet ended — the record a background
-#: generation writes as it starts, so its job is answerable from the store. How one ended: ``stored``: an
-#: analysis was produced and persisted.
-#: ``refused``: the writer finished and its output was refused, and so was the repair's.
-#: ``failed``: anything else that ended the attempt with an error — a call the provider cut short,
-#: a precondition refused before any call, a provider call that raised, a failed write.
-#: ``cancelled``: the attempt was cancelled mid-flight, by a caller's budget or disconnect, or by a shutdown —
-#: or it was lost (its ``lost`` says so: the process running it ended or shut down).
-AttemptOutcome = Literal["running", "stored", "refused", "failed", "cancelled", "timed_out"]
-
-
-class EvalAnalysisAttempt(CoreDocumentModel):
-    """One run of the analysis generator for a campaign, whatever it came to.
-
-    A stored :class:`EvalAnalysis` records only a SUCCESS, so a generation that was refused, cut
-    short or cancelled left nothing durable, and its spend was visible only in a log line. That made
-    the question a writer comparison asks — how often does each writer fail, and what does a failure
-    cost — unanswerable from stored data. One of these is written for every generation, success
-    included, so a campaign's attempts are the whole denominator in one listing: the stored ones
-    point at their analysis, the rest carry what they spent and why they ended.
-
-    Its own record rather than a field of :class:`EvalAnalysis`, because a failure has no analysis to
-    hang a field on, and rather than a failed-only record, because a failure rate needs the
-    successes counted in the same list.
-
-    A generation started as a background job writes its attempt as it starts (``running``, carrying the
-    job's lease) and again as it ends, so the job is answered from this record in any process; one run
-    inline writes it once, as it ends.
-
-    **Kept** (:mod:`threetears.evals.schema.versioning`): an attempt records what a generation spent and why it
-    ended, and no later generation can say what an earlier one did, so a later release reads it rather than
-    refusing it. The analysis a stored attempt points at is regenerable; the attempt outlives it.
-    """
-
-    id: str = Field(default_factory=lambda: str(uuid.uuid7()))
-    doc_type: Literal["eval_analysis_attempt"] = "eval_analysis_attempt"
-    schema_version: CoreSchemaVersion = CORE_SCHEMA_VERSION
-    scope_id: str = Field(min_length=1)
-
-    campaign_id: str = Field(
-        min_length=1, description="Reference → EvalCampaign.id — the campaign the generation was over."
-    )
-    outcome: AttemptOutcome = Field(
-        description=(
-            "Where the attempt stands: running (started, not ended), or how it ended: stored (an analysis was "
-            "persisted), refused (the output was refused and so was the repair's), failed (a call cut short, a "
-            "precondition, a provider error or a failed write), cancelled (a caller's disconnect or a shutdown ended "
-            "it mid-flight; or it was lost, which `lost` records), or timed_out (its own wall-clock budget ran out "
-            "mid-flight)."
-        ),
-    )
-    analysis_id: str | None = Field(
-        description=(
-            "The analysis this attempt stored — set exactly when the outcome is `stored`. Required though nullable: "
-            "its absence is not 'not recorded' but a disagreement with the outcome, so a stored attempt always "
-            "carries it."
-        ),
-    )
-    generator_model: str = Field(
-        min_length=1,
-        description=(
-            "The generator model the attempt was built for — the writer being compared. What the provider "
-            "reported each call ran on is `reported_models`."
-        ),
-    )
-    reported_models: list[str] = Field(
-        default_factory=list,
-        description="The model each call that returned reported, in call order; a provider may route calls differently.",
-    )
-    prompt_id: str = Field(min_length=1, description="The registry key the generator prompt was resolved under.")
-    prompt_version: str | None = Field(
-        default=None,
-        description=(
-            "Version of the assembled prompt, as a stored analysis records it. None only when the attempt ended "
-            "before the prompt was assembled — a precondition refused before any call."
-        ),
-    )
-    bundle_fingerprint: str = Field(
-        description=(
-            "The fingerprint of the campaign bundle the attempt ran over: `v2:` and the sha256 of its canonical JSON "
-            "with every float rounded to twelve significant figures; unprefixed, recorded before the rounding."
-        )
-    )
-    calls: int = Field(
-        default=0,
-        ge=0,
-        description=(
-            "Provider calls sent: 0 when a precondition refused first, 1 for the generation, 2 when a refusal "
-            "bought its one repair. Counted when a call is SENT, so a call that was cancelled or raised counts."
-        ),
-    )
-    unpriced_calls: int = Field(
-        default=0,
-        ge=0,
-        description=(
-            "Calls that returned with no reported cost, so `token_cost` is a floor whenever this is non-zero. A call "
-            "cancelled or raised before a result came back is not one: no reply reported its usage, so it adds "
-            "nothing to `token_cost` (counted in `calls` alone)."
-        ),
-    )
-    token_cost: float = Field(
-        default=0.0,
-        ge=0.0,
-        description="Dollars the provider reported across every call that returned — the total, not the last call's.",
-    )
-    refusals: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Every refusal of a finished call's output, as code raised it and in order: the first call's, then the "
-            "repair's. A cell is named by its full cell_ref, never by the short alias the writer was shown, because an "
-            "alias is minted per bundle and this record keeps only the bundle's fingerprint. Empty when no output was "
-            "refused."
-        ),
-    )
-    error: str | None = Field(
-        description=(
-            "What the caller was told ended the attempt — set exactly when it has ended other than `stored`. "
-            "Required though nullable, for the reason `analysis_id` is."
-        ),
-    )
-    started_at: str = Field(description="When the generation was started (ISO-8601).")
-    created_at: str = Field(
-        default_factory=utc_now_iso,
-        description="When the attempt was last recorded (ISO-8601): as it started while running, as it ended after.",
-    )
-    lease: LeaseField = None
-    cancel_requested_at: CancelRequestedAtField = None
-    cancel_request_reason: CancelRequestReasonField = None
-    lost: LostField = None
-    faults: FaultsField = Field(default_factory=list)
-    refusal: RefusalField = None
-
-    @field_validator("doc_type")
-    @classmethod
-    def check_doc_type(cls, v: str) -> str:
-        """Reject documents loaded into the wrong model class."""
-        if v != "eval_analysis_attempt":
-            raise ValueError(f"doc_type must be 'eval_analysis_attempt', got '{v}'")
-        return v
-
-    @model_validator(mode="after")
-    def check_outcome_fields(self) -> EvalAnalysisAttempt:
-        """Refuse an attempt whose analysis link or error disagrees with its outcome.
-
-        :return: This attempt, unchanged.
-        :rtype: EvalAnalysisAttempt
-        :raises ValueError: A stored attempt names no analysis or carries an error, an ended unstored one names an
-            analysis or carries no error, a running one names either, or a refused one records no refusal.
-        """
-        if self.outcome == "running":
-            if self.analysis_id is not None or self.error is not None:
-                raise ValueError("a running attempt names no analysis and carries no error: it has not ended")
-            return self
-        stored = self.outcome == "stored"
-        if stored != (self.analysis_id is not None):
-            raise ValueError(f"analysis_id is set exactly when the outcome is 'stored'; outcome={self.outcome!r}")
-        if stored == (self.error is not None):
-            raise ValueError(f"error is set exactly when the outcome is not 'stored'; outcome={self.outcome!r}")
-        if self.outcome == "refused" and not self.refusals:
-            raise ValueError("a refused attempt records the refusals that ended it")
-        return self
-
-
-def generation_slot_id(campaign_id: str) -> str:
-    """The id of a campaign's generation slot: one per campaign, so every process racing a start names one document."""
-    return f"generation-slot:{campaign_id}"
-
-
-class EvalGenerationSlot(CoreDocumentModel):
-    """Which analysis attempt holds a campaign's one generation: the document two starts race to claim.
-
-    One per campaign and scope, at :func:`generation_slot_id`, so a start in any process writes the same document:
-    created with a create-only write when the campaign has none, and taken over with ``if_match`` from an attempt
-    that has ended. Of two processes racing a start exactly one write lands; the other re-reads, finds the winner's
-    attempt live, and is refused naming it. Never released — the attempt's own record says whether it still runs
-    (its lease), so a process that dies holding the slot frees it when its lease lapses.
-
-    **Kept** (:mod:`threetears.evals.schema.versioning`): every build must read the slot. One a later build
-    refused would block every generation of its campaign, and one it read as free would let a second generation
-    start while an older process, mid rolling upgrade, still holds it live. So it is upgraded, never dropped.
-    """
-
-    id: str = Field(min_length=1, description="generation_slot_id(campaign_id): one slot per campaign.")
-    doc_type: Literal["eval_generation_slot"] = "eval_generation_slot"
-    schema_version: CoreSchemaVersion = CORE_SCHEMA_VERSION
-    scope_id: str = Field(min_length=1)
-
-    campaign_id: str = Field(min_length=1, description="The campaign whose generations the slot admits one at a time.")
-    attempt_id: str = Field(
-        min_length=1, description="The attempt that last claimed the slot (EvalAnalysisAttempt.id)."
-    )
-    claimed_at: str = Field(default_factory=utc_now_iso, description="When it claimed it (ISO-8601).")
-
-    @field_validator("doc_type")
-    @classmethod
-    def check_doc_type(cls, v: str) -> str:
-        """Reject documents loaded into the wrong model class."""
-        if v != "eval_generation_slot":
-            raise ValueError(f"doc_type must be 'eval_generation_slot', got '{v}'")
-        return v
-
-    @model_validator(mode="after")
-    def check_slot_id(self) -> EvalGenerationSlot:
-        """Refuse a slot stored anywhere but its campaign's one id.
-
-        :raises ValueError: ``id`` is not ``generation_slot_id(campaign_id)``.
-        """
-        if self.id != generation_slot_id(self.campaign_id):
-            raise ValueError(f"a generation slot's id is {generation_slot_id(self.campaign_id)!r}; got {self.id!r}")
-        return self
-
-
-#: Where a sweep stands: ``running`` while its arms are being launched and run; ``completed`` — every arm ran;
-#: ``failed`` — an arm was refused at launch, or its run ended ``failed``, so no further arm was launched;
-#: ``cancelled`` — a cancel stopped it, cancelling the arms in flight and launching none after; or it was lost
-#: (its ``lost`` says so), its process gone with no further arm launched; ``timed_out`` — its own wall-clock budget
-#: ran out, stopping the arms in flight and launching none after, as every job kind's budget reads.
-SweepOutcome = Literal["running", "completed", "failed", "cancelled", "timed_out"]
-
-
-class SweepArmArguments(EvalBaseModel, CoreShapeModel):
-    """What one arm of a sweep launches with beyond its model and what its siblings share: what an arm that never
-    launched is launched with when its sweep is taken up again, exactly as the sweep would have launched it.
-
-    :ivar overlays: The knobs the arm turns, by field, as the sweep named them.
-    :ivar apparatus_settings: The host-declared apparatus values its rig is set up with, as named.
-    :ivar judge_model: The arm's own judge, when it named one.
-    :ivar simulator_model: The arm's own simulated user's model, when it named one.
-    """
-
-    overlays: dict[str, Any] | None = Field(default=None, description="The knobs the arm turns, by field.")
-    apparatus_settings: dict[str, Any] | None = Field(
-        default=None, description="Host-declared apparatus values the arm's rig is set up with."
-    )
-    judge_model: str | None = Field(default=None, min_length=1, description="The arm's own judge, if it named one.")
-    simulator_model: str | None = Field(
-        default=None, min_length=1, description="The arm's own simulated user's model, if it named one."
-    )
-
-
-class SweepLaunchArguments(EvalBaseModel, CoreShapeModel):
-    """What a sweep launches every arm with: the settings its arms share, as it was asked for them.
-
-    With each arm's own (:class:`SweepArmArguments`), the launch of an arm is fully named here, so a sweep taken up
-    again launches an arm that never launched exactly as it would have. The judge and simulator are the sweep's
-    pins as asked; a sweep launching arm after arm still pins every later arm to what its first arm's run recorded.
-
-    :ivar k_runs: Repeats per case.
-    :ivar judge_model: The sweep's judge pin, or ``None`` for the role's default.
-    :ivar simulator_model: The sweep's simulator pin, or ``None`` for the role's default.
-    :ivar max_cost_usd: Each arm's cost cap, or ``None`` for the host's. A take-up that raised it records the raised
-        one here, and each holding of the sweep records the cap it ran under.
-    :ivar cell_timeout_s: Each cell's deadline, or ``None`` for the kind's.
-    :ivar case_set: The case set every arm runs, or ``None`` for the kind's own choice.
-    :ivar measure_latency: Whether latency is under test.
-    """
-
-    k_runs: int = Field(ge=1, description="Repeats per case.")
-    judge_model: str | None = Field(default=None, description="The sweep's judge pin; None for the role's default.")
-    simulator_model: str | None = Field(
-        default=None, description="The sweep's simulator pin; None for the role's default."
-    )
-    max_cost_usd: float | None = Field(
-        default=None, description="Each arm's cost cap, raised by a take-up that raised it; None for the host's."
-    )
-    cell_timeout_s: float | None = Field(default=None, description="Each cell's deadline; None for the kind's.")
-    case_set: CaseSetRef | None = Field(default=None, description="The case set every arm runs; None for the kind's.")
-    measure_latency: bool = Field(default=False, description="Whether latency is under test.")
-
-
-class SweepLifetime(EvalBaseModel, CoreShapeModel):
-    """One holding of a sweep by one process, from when it took the sweep up to how that holding ended.
-
-    A sweep taken up again after its holding ended (lost, cancelled or timed out) spans several holdings, each one
-    entry of ``EvalSweep.lifetimes``. A sibling of a run's lifetime rather than the same model, because a sweep ends
-    as a job does (``SweepOutcome``), never with a run's statuses, and holds no cells of its own.
-
-    :ivar holder: The process that held the sweep, or ``None`` when its record no longer named it.
-    :ivar epoch: The lease epoch of the holding (``JobLease.epoch``).
-    :ivar started_at: When the holding began: the sweep's creation for its first, the take-up for each later one.
-    :ivar outcome: ``running`` while the holding runs; the outcome it ended with once it ended.
-    :ivar ended_at: When it ended; ``None`` while it runs.
-    :ivar detail: Why it ended other than completed, as the sweep's detail said.
-    :ivar lost: The loss, for a holding that was lost.
-    :ivar max_cost_usd: The cost cap each arm ran under in the holding; ``None`` for the host's, or unrecorded.
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    holder: str | None = Field(
-        default=None, description="The process that held the sweep; None when its record no longer named it."
-    )
-    epoch: int = Field(default=0, ge=0, description="The lease epoch of the holding (JobLease.epoch).")
-    started_at: str = Field(min_length=1, description="When the holding began (ISO-8601, UTC).")
-    outcome: SweepOutcome = Field(
-        default="running", description="running while the holding runs; the outcome it ended with once it ended."
-    )
-    ended_at: str | None = Field(default=None, description="When the holding ended; None while it runs.")
-    detail: str | None = Field(default=None, description="Why it ended other than completed.")
-    lost: JobLoss | None = Field(default=None, description="The loss, for a holding that was lost.")
-    max_cost_usd: float | None = Field(
-        default=None, description="The cost cap each arm ran under in the holding; None for the host's."
-    )
-
-
-def ended_sweep_lifetimes(
-    lifetimes: list[SweepLifetime], *, outcome: SweepOutcome, at: str, detail: str | None, lost: JobLoss | None = None
-) -> list[SweepLifetime]:
-    """A sweep's lifetimes with its open holding closed as the sweep ended: for a take-up, which records the holding
-    that ended.
-
-    A sweep's current holding, while it is recorded, is closed from the sweep's own ending by its model
-    (``EvalSweep.lifetimes``); a take-up of a sweep never taken up before builds the entry of the holding that ended
-    and closes it here. Lifetimes whose last holding has already ended are returned as they are.
-
-    :param lifetimes: The sweep's lifetimes.
-    :ptype lifetimes: list[SweepLifetime]
-    :param outcome: How it ended.
-    :ptype outcome: SweepOutcome
-    :param at: When.
-    :ptype at: str
-    :param detail: Why, when it did not complete.
-    :ptype detail: str | None
-    :param lost: The loss, when it was lost.
-    :ptype lost: JobLoss | None
-    :return: The lifetimes, the last one closed when it was open.
-    :rtype: list[SweepLifetime]
-    """
-    if not lifetimes or lifetimes[-1].outcome != "running":
-        return list(lifetimes)
-    closed = lifetimes[-1].model_copy(update={"outcome": outcome, "ended_at": at, "detail": detail, "lost": lost})
-    return [*lifetimes[:-1], closed]
-
-
-class SweepArmRecord(EvalDocumentModel, CoreShapeModel):
-    """One arm of a sweep as its record carries it: what it is called, its model, what it launches with, and its run
-    once launched."""
-
-    label: str = Field(min_length=1, description="The arm's name, unique within the sweep.")
-    model: str = Field(min_length=1, description="The arm's candidate model.")
-    run_id: str | None = Field(default=None, description="The arm's run, once launched; None before, or never.")
-    arguments: SweepArmArguments | None = Field(
-        default=None,
-        description="What the arm launches with beyond its model; None for a sweep stored before arms recorded it, "
-        "whose arm that never launched cannot be launched when the sweep is taken up again.",
-    )
-
-
-class EvalSweep(CoreDocumentModel):
-    """A multi-arm launch run arm after arm: its arms, its campaign, and how it ended — the record its job reads.
-
-    Written when the sweep starts, again as each arm's run is created (the run is a member of :attr:`campaign_id`
-    from then), and when it ends — by the sweep's own task, conditionally, so a record another process has
-    written lost or asked to cancel is never overwritten. It carries the job's lease: a sweep whose record reads
-    ``running`` after its lease lapsed was ended by its process going away, and reads lost; its launched runs are
-    campaign members either way.
-
-    **Kept** (:mod:`threetears.evals.schema.versioning`): how a sweep ended — which arm failed, what cancelled
-    it — is recorded nowhere else, so a later release reads it rather than refusing it.
-    """
-
-    id: str = Field(default_factory=lambda: str(uuid.uuid7()))
-    doc_type: Literal["eval_sweep"] = "eval_sweep"
-    schema_version: CoreSchemaVersion = CORE_SCHEMA_VERSION
-    scope_id: str = Field(min_length=1)
-
-    campaign_id: str = Field(min_length=1, description="The campaign every arm's run joins as it is created.")
-    template_id: str = Field(min_length=1)
-    subject_id: str = Field(min_length=1)
-    arms: list[SweepArmRecord] = Field(min_length=1, description="Every arm, in launch order.")
-    max_concurrent_arms: int = Field(ge=1, description="How many arms run at once; 1 runs them one after another.")
-    arm_schedule: ArmSchedule | None = Field(
-        default=None,
-        description="How the sweep's arms shared time (`ArmSchedule`), as each arm's run records it too; None for a "
-        "sweep stored before the field existed.",
-    )
-    outcome: SweepOutcome = "running"
-    detail: str | None = Field(
-        default=None,
-        description=(
-            "Why it ended other than completed; on a completed sweep, each arm that measured nothing (its run failed "
-            "alone, and the sweep went on), or None."
-        ),
-    )
-    created_at: str = Field(default_factory=utc_now_iso)
-    ended_at: str | None = None
-    lease: LeaseField = None
-    cancel_requested_at: CancelRequestedAtField = None
-    cancel_request_reason: CancelRequestReasonField = None
-    lost: LostField = None
-    faults: FaultsField = Field(default_factory=list)
-    refusal: RefusalField = None
-    arguments: SweepLaunchArguments | None = Field(
-        default=None,
-        description="What every arm launches with beside its own arguments (SweepArmRecord.arguments); None for a "
-        "sweep stored before the field existed.",
-    )
-    launch_group_id: str | None = Field(
-        default=None,
-        description="The launch group an interleaved sweep's arms run in, whose id orders every arm's cells alike, so "
-        "a take-up runs its arms in one group under it; None for a sweep that launches arm by arm, or one stored "
-        "before the field existed (its arms' runs carry it).",
-    )
-    lifetimes: list[SweepLifetime] = Field(
-        default_factory=list,
-        description="Each holding of the sweep by a process, once it has been taken up again after its holding ended: "
-        "the first holding's entry, closed as it ended, then one per take-up, the last one open while it runs. Empty "
-        "on a sweep never taken up again, whose one holding the sweep itself describes.",
-    )
-
-    @field_validator("doc_type")
-    @classmethod
-    def check_doc_type(cls, v: str) -> str:
-        """Reject documents loaded into the wrong model class."""
-        if v != "eval_sweep":
-            raise ValueError(f"doc_type must be 'eval_sweep', got '{v}'")
-        return v
-
-    @model_validator(mode="after")
-    def _current_holding_ends_with_the_sweep(self) -> Self:
-        """Read a sweep taken up again that has ended with its current holding (its last lifetime) ended as it did.
-
-        The sweep's own fields — its outcome, when it ended, its detail and its loss — are the one record of how its
-        current holding ended, and the entry is derived from them each time the sweep is built or a field of it is
-        set, as a run's is (``EvalRun.lifetimes``). While the sweep has ended its last lifetime is its current
-        holding: a take-up appends a new one only as it reopens the sweep ``running``.
-        """
-        if self.outcome == "running" or not self.lifetimes:
-            return self
-        last = self.lifetimes[-1]
-        ended = last.model_copy(
-            update={
-                "outcome": self.outcome,
-                "ended_at": self.ended_at or last.ended_at,
-                "detail": self.detail,
-                "lost": self.lost,
-            }
-        )
-        if ended != last:
-            # Written past assignment validation, which would run this validator again for the same answer.
-            self.__dict__["lifetimes"] = [*self.lifetimes[:-1], ended]
-        return self
-
-
-class EvalInsight(EvalDocumentModel):
-    """A durable, subject-scoped insight extracted from an analysis.
-
-    Lives in the ``scope_id`` of the analysis that minted it. Traces back to the analysis that minted it
-    via ``source_campaign_id`` / ``source_analysis_id``; ``invalidation_trigger``
-    states the two rules that retire it — its analysis archived, or a later analysis restating it
-    (:func:`~threetears.evals.analysis.bundle.insights.superseding_insights`).
-    """
-
-    id: str = Field(default_factory=lambda: str(uuid.uuid7()))
-    doc_type: Literal["eval_insight"] = "eval_insight"
-    schema_version: SchemaVersion = REGENERABLE_SCHEMA_VERSION
-    scope_id: str = Field(min_length=1)
-
-    subject_id: str = Field(min_length=1, description="Reference to the subject the insight is about.")
-    subject_kind: str = Field(
-        description=(
-            "Discriminator; free string, data not a code branch. REQUIRED and un-defaulted for the reason "
-            "EvalAnalysis.subject_kind is: '' means the source campaign declared no kind, so an omission must not "
-            "be able to produce the same value."
-        ),
-    )
-    statement: ModelProse = Field(min_length=1, description="The insight itself.")
-    scope: ModelProse = Field(default="", description="Where the insight applies (free text).")
-    confidence: ConfidenceTier = Field(description=_CONFIDENCE_TIER_DESCRIPTION)
-    evidence_run_ids: list[str] = Field(default_factory=list, description="Run ids the insight rests on.")
-    evidence_result_ids: list[str] = Field(default_factory=list, description="Result ids the insight rests on.")
-    observed_at: str = Field(default_factory=utc_now_iso)
-    model_versions: dict[str, str] = Field(default_factory=dict, description="Model ids in play when observed.")
-    invalidation_trigger: ModelProse = Field(
-        min_length=1,
-        description=(
-            "What retires the insight, as the engine carries it out: written at mint, naming the analysis whose "
-            "archive retracts it and that a later analysis of the subject restating the claim replaces it in "
-            "place."
-        ),
-    )
-    source_campaign_id: str = Field(default="", description="Campaign that produced the analysis this came from.")
-    source_analysis_id: str = Field(default="", description="Analysis that minted this insight.")
-
-    @field_validator("doc_type")
-    @classmethod
-    def check_doc_type(cls, v: str) -> str:
-        """Reject documents loaded into the wrong model class."""
-        if v != "eval_insight":
-            raise ValueError(f"doc_type must be 'eval_insight', got '{v}'")
-        return v
-
-
-__all__ = [
-    "AttemptOutcome",
-    "CampaignWindow",
-    "CoverageLens",
-    "AspectAnalysis",
-    "CampaignDeclaration",
-    "EvalAnalysis",
-    "EvalAnalysisAttempt",
-    "EvalCampaign",
-    "EvalInsight",
-    "EvalSweep",
-    "EvidenceRow",
-    "EvidenceTier",
-    "FindingResolution",
-    "GenerationProvenance",
-    "LeverCoverage",
-    "RunIndexEntry",
-    "SweepArmArguments",
-    "SweepArmRecord",
-    "SweepLaunchArguments",
-    "SweepLifetime",
-    "SweepOutcome",
-    "VariantIndexEntry",
-    "derive_window",
-    "ended_sweep_lifetimes",
-    "evidence_tier_of",
-    "report_plan_id",
-]
+   

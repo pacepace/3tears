@@ -12,14 +12,15 @@ from collections.abc import Mapping
 
 from threetears.evals.analysis.campaign_readings import CampaignReadings, FloorStatus
 from threetears.evals.analysis.report.campaign.common import floor_of
-from threetears.evals.analysis.report.campaign.names import AspectNames, measure_name_of
-from threetears.evals.analysis.report.decision import floor_statement
+from threetears.evals.analysis.report.campaign.names import AspectNames
+from threetears.evals.analysis.floors import floor_statement
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import DisclosureBlock, Report, ReportBlock
 from threetears.evals.analysis.style import code
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignCall, Floor, aware_instant, resolve_control_arm
 from threetears.evals.kernel.metrics import goal_check_of
+from threetears.evals.analysis.style import measure_name_of
 
 __all__ = [
     "NO_LONGER_READS",
@@ -61,9 +62,7 @@ def retired_generation(basis: str) -> str | None:
     None for one a writer this version reads.
 
     :param basis: What wrote the analysis (``EvalAnalysis.basis``).
-    :ptype basis: str
     :return: The line, or None.
-    :rtype: str | None
     """
     writer = _RETIRED_WRITERS.get(basis)
     return _RETIRED_GENERATION.format(writer=writer) if writer is not None else None
@@ -78,13 +77,9 @@ def unread_analysis_blocks(
     other page.
 
     :param analysis_id: The analysis the code-only page stands in for, or None.
-    :ptype analysis_id: str | None
     :param report_doc_id: The report document it stands in for, read by its id, or None.
-    :ptype report_doc_id: str | None
     :param line: What the analysis was: :data:`NO_LONGER_READS`, or the retired writer's line.
-    :ptype line: str
     :return: The line, or nothing.
-    :rtype: list[ReportBlock]
     """
     if analysis_id is not None:
         text = _UNREAD_ANALYSIS.format(analysis_id=analysis_id, line=line)
@@ -123,19 +118,12 @@ def call_blocks(
     it, so a control stored under an older identity predicate is still found.
 
     :param campaign: The campaign.
-    :ptype campaign: EvalCampaign
     :param readings: What code read off it.
-    :ptype readings: CampaignReadings
     :param call: The person's call; None while none is recorded.
-    :ptype call: CampaignCall | None
     :param names: What the page calls each aspect.
-    :ptype names: AspectNames
     :param reports: Each aspect's own page, by its label, whose evidence names a bar's measure.
-    :ptype reports: Mapping[str, Report]
     :param forms: The page's forms, which state each floor's margin.
-    :ptype forms: PageForms
     :return: The call's lines; none while no call is recorded.
-    :rtype: list[ReportBlock]
     """
     if call is None:
         return []
