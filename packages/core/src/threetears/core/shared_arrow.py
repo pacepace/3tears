@@ -185,6 +185,7 @@ except ImportError as exc:  # NOSILENT: DuckDB over shared Arrow is optional; th
 __all__ = [
     "COLUMN_TOKENS_KEY",
     "FileTokens",
+    "FollowingPin",
     "HandedTables",
     "JobContext",
     "JobKind",
@@ -268,6 +269,19 @@ _CACHED_FILE: Final = ".cached"
 #: reader keeping it mapped runs a thread waiting for a shared lock on it, and moves its mapping onto the current
 #: version when it gets one: the store closes its lock once a sweep finds the version superseded and held only cached
 _REVOKE_FILE: Final = ".revoke"
+
+#: the file in each version's directory a publish that holds exactly its base's data writes, naming that base
+#: (:meth:`SharedArrowStore.publish`'s ``same_data``: a copy's tier merges and packings, ``SharedCopyBackend.merge``,
+#: and nothing else). Written in the version's own directory before it takes its name, so it is never carried into a
+#: later version as a base's table or part would be: a version holds it only when its own publish said so. What a
+#: :class:`FollowingPin` steps along. A version written by a build before this file existed has none, and is never
+#: followed: a pin on it stays where it is, as every pin did before
+_SAME_DATA_FILE: Final = ".same-data"
+
+#: the newest publishes whose same-data chain the store remembers (:class:`FollowingPin`, ``follow``): a pin asked for
+#: a version a publish or two old (the moment between a caller naming the current version and its follow) is moved at
+#: the take onto the current version when the two hold the same data. A fixed few, whatever the publishes or the pins
+_CHAIN_KEPT: Final = 16
 
 #: the file in the versions directory naming the current version
 _CURRENT_FILE: Final = "CURRENT"
@@ -3492,6 +3506,137 @@ class SharedLease:
         self.release()
 
 
+class FollowingPin:
+    """a version held for a promise about its data (an answer at an index value reads data consistent with it),
+    moved onto each newer version the store publishes as holding exactly the same data, and only those
+    (:meth:`SharedArrowStore.follow`).
+
+    **What "the same data" is.** A version whose own directory holds :data:`_SAME_DATA_FILE` naming its base: written
+    only by a publish with ``same_data`` (a copy's tier merges and packings, ``SharedCopyBackend.merge``, which rewrite
+    parts and change no row a read answers), read by key from that one version's directory, never inherited and never
+    a manifest read. Not the copy's mark: a version landing a whole change a state at a time, a let-go's and a whole
+    settle's each change rows and keep their base's mark. A pin steps from its version to the version just published
+    when that one names it as its base; a publish that is not a same-data one (a change, a let-go, a landing, a
+    settle) leaves the pin where it is, exactly as a plain lease, and a pin left so never moves again. A chain of
+    merges (one a second after a change on a busy night) is followed a step a publish: the work is one keyed read of
+    the record and, for each pin on the base (two at most in a pod), one lease taken and one let go.
+
+    **The move.** The newer version is leased first, then the older let go: never a moment with no pin. A reader that
+    took its version from the pin (:meth:`lease`) holds its own lease, so a move never takes a version from under a
+    read in flight; it keeps what it took until it lets it go.
+
+    **Why** (owner ruling 2026-12-14, "the tools' pin moves forward onto newer versions of the same data"): on cobalt
+    dev both reports pods refused every change from 10:46:10Z, "no room to grow a piece to 50,045,252 bytes in
+    8,589,934,592 bytes" (the store's bound). 1.9 GiB of it was one superseded version kept on each pod by the cache
+    tools' index pin, taken at an index move on the first tier merge after a change; the merges published after it
+    (about one a second) rewrote whole parts, and the pin kept every part they replaced. Following same-data versions,
+    the pin holds no superseded file once the merges are published, and the promise it keeps is unchanged.
+
+    :ivar steps: the moves made, each onto a newer version of the same data
+    """
+
+    def __init__(self, store: SharedArrowStore, lease: SharedLease, unfollow: Callable[[FollowingPin], None]) -> None:
+        self._store = store
+        #: the store's, called as the pin is let go: it is no longer moved
+        self._unfollow = unfollow
+        #: the lease held now; None once let go. Replaced with ``_name`` under ``_lock``
+        self._lease: SharedLease | None = lease
+        #: the version held, read without the lock by the store's publish (which alone moves it, one at a time)
+        self._name: str = lease.version.name
+        self._lock = threading.Lock()
+        self.steps = 0
+
+    @property
+    def version(self) -> str:
+        """the version held now.
+
+        :return: its name
+        :rtype: str
+        """
+        return self._name
+
+    def lease(self) -> SharedLease:
+        """a reader's own lease of the version held now: kept by the reader until it lets it go, however far the pin
+        moves meanwhile. Blocking (the store's lock): off the event loop, or :meth:`alease`.
+
+        :return: the lease
+        :rtype: SharedLease
+        :raises LookupError: when the pin was let go
+        """
+        with self._lock:
+            if self._lease is None:
+                raise LookupError("the following pin was let go")
+            # taken while the pin's own lease holds the version, so it cannot be retired in between
+            return self._store.lease(self._name)
+
+    async def alease(self) -> SharedLease:
+        """:meth:`lease` from the event loop, on a thread; a caller cancelled meanwhile has the lease, once taken,
+        released there.
+
+        :return: the lease
+        :rtype: SharedLease
+        :raises LookupError: when the pin was let go
+        """
+        return await _off_loop_awaited(
+            self.lease, what="a cancelled following pin's lease failed", let_go=SharedLease.release
+        )
+
+    def step_onto(self, newer: SharedLease) -> SharedLease:
+        """hold ``newer`` in place of the version held: what to let go is returned (the older lease, or ``newer``
+        itself when the pin was let go meanwhile), the caller releasing it after. The store's to call, as it publishes
+        a version holding the pinned one's data (:meth:`SharedArrowStore.publish`).
+
+        :param newer: a lease of the version just published
+        :ptype newer: SharedLease
+        :return: the lease to let go
+        :rtype: SharedLease
+        """
+        with self._lock:
+            older = self._lease
+            if older is None:
+                return newer
+            self._lease, self._name = newer, newer.version.name
+            self.steps += 1
+            return older
+
+    def release(self) -> None:
+        """let the pin go: no longer followed, its version retired once nothing else holds it. Harmless twice.
+        Blocking: off the event loop, or :meth:`arelease`.
+
+        :return: nothing
+        :rtype: None
+        """
+        with self._lock:
+            held, self._lease = self._lease, None
+        self._unfollow(self)
+        if held is not None:
+            held.release()
+
+    async def arelease(self) -> None:
+        """:meth:`release` from the event loop, on a thread.
+
+        :return: nothing
+        :rtype: None
+        """
+        await _off_loop_awaited(self.release, what="a cancelled following pin's release failed")
+
+
+def _same_data_of(directory: Path) -> str | None:
+    """the base a version's directory says it holds the data of (:data:`_SAME_DATA_FILE`); None when it says none
+    (any publish but a same-data one, or a version written before the file existed). One small read by key.
+
+    :param directory: the version's directory
+    :ptype directory: Path
+    :return: the base's name, or None
+    :rtype: str | None
+    """
+    try:
+        return (directory / _SAME_DATA_FILE).read_text().strip() or None
+    except FileNotFoundError:
+        # NOSILENT: a version that holds no same-data record is never followed
+        return None
+
+
 class MappedSegment(MappedTables):
     """a worker's result, claimed by the serving process and mapped here: its files are the store's until
     :meth:`close` and until the last buffer taken from them is freed (``pin``): a table kept past the close (a slice
@@ -3964,6 +4109,16 @@ class SharedArrowStore:
         #: their tables (a lent table costs none, :class:`SegmentTables`), read by :meth:`status`
         self._handoff_bytes_made = 0
         self._published = 0
+        #: the pins that follow same-data versions (:class:`FollowingPin`), replaced whole under ``_state``: two at
+        #: most in a reports pod, whatever its readers
+        self._following: tuple[FollowingPin, ...] = ()
+        #: the newest publishes, each with the first version of the same-data chain it is in (itself when its publish
+        #: was not a same-data one), :data:`_CHAIN_KEPT` at most, replaced whole under ``_state``
+        self._chain: tuple[tuple[str, str], ...] = ()
+        self._pins_moved = 0
+        #: the base the version being written holds the data of (``publish``'s ``same_data``), set under
+        #: ``_publishing`` for the one write; None for any other
+        self._same_data_of: str | None = None
         self._retired = 0
         self._refused = 0
         #: what the directories' files hold, kept by every write and removal so :meth:`status` never walks them
@@ -4223,11 +4378,16 @@ class SharedArrowStore:
             "evictions": self._evictions,
             "evicted_bytes": self._evicted_bytes,
             "published": self._published,
+            # the pins following same-data versions, and their moves so far (:class:`FollowingPin`)
+            "pins_following": len(self._following),
+            "pins_moved": self._pins_moved,
             "retired": self._retired,
             "refused": self._refused,
         }
 
-    def publish(self, version: str, tables: Mapping[str, Any], *, base: str | None = None) -> SharedVersion:
+    def publish(
+        self, version: str, tables: Mapping[str, Any], *, base: str | None = None, same_data: bool = False
+    ) -> SharedVersion:
         """write ``tables`` as ``version`` and make it current; a version already present is made current as it is.
 
         With ``base``, the new version starts as that version: every table of it not named in ``tables`` is kept, and
@@ -4248,11 +4408,15 @@ class SharedArrowStore:
         :param base: a version the store holds to keep what ``tables`` does not replace from; None to write every
             table whole
         :ptype base: str | None
+        :param same_data: the version holds exactly ``base``'s data (its parts rewritten, no row a read answers
+            changed: a copy's tier merge or packing). Recorded in the version's own directory (:data:`_SAME_DATA_FILE`),
+            and each pin following ``base`` (:meth:`follow`) moves onto it. Any other publish leaves pins where they are
+        :ptype same_data: bool
         :return: the version
         :rtype: SharedVersion
         :raises SharedArrowFullError: when it would pass ``max_bytes``; nothing of it is kept
         :raises ValueError: for a version, table or part name that is not one plain path segment, or a part whose
-            columns are not its table's
+            columns are not its table's; or a same-data publish with no base
         :raises LookupError: when ``base`` is not held
         """
         name = _valid_name(version, "version")
@@ -4261,29 +4425,44 @@ class SharedArrowStore:
             if isinstance(source, Parts):
                 for part in source.parts:
                     _valid_name(part, "part")
+        if same_data and base is None:
+            raise ValueError("a same-data publish names the base whose data it holds")
         target = self._versions / name
         with self._publishing, contextlib.ExitStack() as held:
             # named before the write, so no sweep (a lease released on another thread) retires the version between its
             # rename into place and its being made current
             with self._state:
                 self._pending = name
+            moving: tuple[FollowingPin, ...] = ()
             try:
                 if not (target / _LOCK_FILE).is_file():
                     # the base is held until the version is current, so no sweep retires it while it is named; let
                     # go, it leaves its sweep to the store's thread with the rest of the publish's
                     base_path = None if base is None else held.enter_context(self._lease(base, self._settle_soon)).path
-                    self._write_version(name, tables, base_path)
+                    # read by the write (under this lock, one publish at a time), so ``_write_version``'s call stays
+                    # the one a store's subclass overrides
+                    self._same_data_of = base if same_data else None
+                    try:
+                        self._write_version(name, tables, base_path)
+                    finally:
+                        self._same_data_of = None
+                # the version's own record, read by key: what a pin steps along, never the flag alone
+                same_as = _same_data_of(target)
                 with self._state:
                     published = self._described(target)
                     self._write_current(name)
-                    if self._current is not None and self._current.name != name:
+                    previous = self._current
+                    if previous is not None and previous.name != name:
                         # superseded now: the age a write short of room reports, should it wait for its let-go
-                        _stamp_superseded(self._current.path)
+                        _stamp_superseded(previous.path)
                     self._current = published
                     self._published += 1
+                    moving = self._chained(name, previous, same_as)
             finally:
                 with self._state:
                     self._pending = None
+            # under the publish lock: pins move in publish order, one publish at a time
+            self._move_pins(moving, name)
         self._settle_soon()
         log.info(
             "shared Arrow version published",
@@ -4354,23 +4533,133 @@ class SharedArrowStore:
         :raises LookupError: when nothing is current, or the version named is gone
         """
         with self._state:
-            if version is None:
-                if self._current is None:
-                    raise LookupError("no shared Arrow version is published yet")
-                held = self._current
-            else:
-                path = self._versions / _valid_name(version, "version")
-                if self._current is not None and self._current.name == version:
-                    held = self._current
-                elif (path / _LOCK_FILE).is_file():
-                    held = self._described(path)
-                else:
-                    raise LookupError(f"shared Arrow version {version!r} is not held")
-            # under the state lock, which every retirement takes: the version cannot go between the check and this
-            descriptor = _locked(held.path, fcntl.LOCK_SH, verify=False)
+            held, descriptor = self._read_locked(version)
         if descriptor is None:
             raise LookupError(f"shared Arrow version {held.name!r} is being retired")
         return SharedLease(held, descriptor, on_release)
+
+    def _read_locked(self, version: str | None) -> tuple[SharedVersion, int | None]:
+        """a version and its read lock's descriptor (None when it is being retired). Called under ``_state``, which
+        every retirement takes: the version cannot go between the check and the lock.
+
+        :param version: the version; None for the current one
+        :ptype version: str | None
+        :return: the version, and the descriptor or None
+        :rtype: tuple[SharedVersion, int | None]
+        :raises LookupError: when nothing is current, or the version named is gone
+        """
+        if version is None:
+            if self._current is None:
+                raise LookupError("no shared Arrow version is published yet")
+            held = self._current
+        else:
+            path = self._versions / _valid_name(version, "version")
+            if self._current is not None and self._current.name == version:
+                held = self._current
+            elif (path / _LOCK_FILE).is_file():
+                held = self._described(path)
+            else:
+                raise LookupError(f"shared Arrow version {version!r} is not held")
+        return held, _locked(held.path, fcntl.LOCK_SH, verify=False)
+
+    def follow(self, version: str | None = None) -> FollowingPin:
+        """hold a version for a promise about its data, moved onto each newer version published as holding the same
+        data (:class:`FollowingPin`). ``version`` a publish or two old whose data the current version holds (the
+        moment between a caller naming the current version and this call) is followed from the current one at once;
+        any other version named is held where it is, as a lease. Blocking: off the event loop, or :meth:`afollow`.
+
+        :param version: the version; None for the current one
+        :ptype version: str | None
+        :return: the pin; release it when the promise ends
+        :rtype: FollowingPin
+        :raises LookupError: when nothing is current, or the version named is gone
+        """
+        with self._state:
+            current = self._current
+            if version is not None and current is not None and version != current.name:
+                heads = dict(self._chain)  # function-local: the few newest publishes, never more
+                head = heads.get(version)
+                if head is not None and head == heads.get(current.name):
+                    version = None
+            held, descriptor = self._read_locked(version)
+            if descriptor is None:
+                raise LookupError(f"shared Arrow version {held.name!r} is being retired")
+            # registered under the lock the publish makes a version current under: no publish falls between
+            pin = FollowingPin(self, SharedLease(held, descriptor, self._settle_soon), self._unfollow)
+            self._following = (*self._following, pin)
+        return pin
+
+    async def afollow(self, version: str | None = None) -> FollowingPin:
+        """:meth:`follow` from the event loop, on a thread; a caller cancelled meanwhile has the pin, once taken,
+        released there.
+
+        :param version: the version; None for the current one
+        :ptype version: str | None
+        :return: the pin
+        :rtype: FollowingPin
+        :raises LookupError: as :meth:`follow`
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.follow, version),
+            what="a cancelled shared Arrow following pin failed",
+            let_go=FollowingPin.release,
+        )
+
+    def _unfollow(self, pin: FollowingPin) -> None:
+        """stop moving ``pin`` (:meth:`FollowingPin.release`).
+
+        :param pin: the pin
+        :ptype pin: FollowingPin
+        :return: nothing
+        :rtype: None
+        """
+        with self._state:
+            self._following = tuple(held for held in self._following if held is not pin)
+
+    def _chained(self, name: str, previous: SharedVersion | None, same_as: str | None) -> tuple[FollowingPin, ...]:
+        """record a publish in the same-data chain and name the pins it moves: those on the version it superseded,
+        when its own record says it holds that version's data. Called under ``_state`` as ``name`` is made current.
+        Constant work: the few newest publishes and the pins (two at most in a pod), never a version's files.
+
+        :param name: the version made current
+        :ptype name: str
+        :param previous: the version it superseded; None for none
+        :ptype previous: SharedVersion | None
+        :param same_as: the base its record names (:func:`_same_data_of`); None for none
+        :ptype same_as: str | None
+        :return: the pins to move onto it
+        :rtype: tuple[FollowingPin, ...]
+        """
+        follows = same_as is not None and previous is not None and previous.name == same_as
+        head = name
+        if follows and same_as is not None:
+            head = dict(self._chain).get(same_as, same_as)  # function-local: the few newest publishes
+        self._chain = (*self._chain, (name, head))[-_CHAIN_KEPT:]
+        if not follows:
+            return ()
+        return tuple(pin for pin in self._following if pin.version == same_as)
+
+    def _move_pins(self, moving: tuple[FollowingPin, ...], name: str) -> None:
+        """move each pin onto ``name``, just published as holding its version's data: the newer version leased first,
+        then the older let go (its sweep left to the store's thread). Under the publish lock.
+
+        :param moving: the pins
+        :ptype moving: tuple[FollowingPin, ...]
+        :param name: the version
+        :ptype name: str
+        :return: nothing
+        :rtype: None
+        """
+        for pin in moving:
+            try:
+                newer = self._lease(name, self._settle_soon)
+            except LookupError as exc:
+                # NOSILENT: not reached (the version is current under the publish lock); the pin stays where it is
+                contain(exc, log=log, what="a following pin could not take the version just published; it stays")
+                continue
+            pin.step_onto(newer).release()
+            with self._state:
+                self._pins_moved += 1
 
     def reserve(self, max_bytes: int) -> SegmentSlot:
         """reserve a slot for one worker's result, counted at ``max_bytes`` until it is claimed or discarded.
@@ -5658,6 +5947,9 @@ class SharedArrowStore:
             # made by one create each (a Path.touch is a failed utime first: about 5 us apiece on macOS, 2026-11-16)
             for marker in (_LOCK_FILE, _CACHED_FILE):
                 os.close(os.open(staging / marker, os.O_WRONLY | os.O_CREAT, 0o666))
+            if self._same_data_of is not None:
+                # in the version's own directory before it takes its name: counted with its files, never inherited
+                (staging / _SAME_DATA_FILE).write_text(self._same_data_of)
             # made and locked by one open; held from before the version has its name: no reader can keep it mapped
             # before the store can revoke it (nothing else knows the staging name, so the lock is never refused)
             revoker = os.open(staging / _REVOKE_FILE, os.O_RDONLY | os.O_CREAT, 0o666)
