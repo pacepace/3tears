@@ -5154,9 +5154,7 @@ class _ModuleWalk(ast.NodeVisitor):
         if not (isinstance(nearest, ast.Call) and _final(nearest) == "Nearest"):
             return False
         return any(
-            isinstance(node, ast.Call)
-            and _final(node) == _STORE_NEAREST_CHECK
-            and node.lineno < site.lineno
+            isinstance(node, ast.Call) and _final(node) == _STORE_NEAREST_CHECK and node.lineno < site.lineno
             for node in walk_tree(function)
         )
 

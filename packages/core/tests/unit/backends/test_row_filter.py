@@ -6,13 +6,22 @@ from datetime import UTC, datetime
 
 import pytest
 
-from threetears.core.backends.row_filter import Membership, PostgresSpelling, RowFilter, checked, conditions
+from threetears.core.backends.row_filter import (
+    Membership,
+    PostgresSpelling,
+    RowFilter,
+    checked,
+    conditions,
+    nearest_checked,
+)
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
     INT_TYPE,
     JSONB_TYPE,
     STRING_TYPE,
+    VECTOR_TYPE,
     Column,
+    Index,
     TableSchema,
 )
 
@@ -167,3 +176,94 @@ class TestAsPostgresReadsIt:
             '("seen_at" IS NULL OR "seen_at" < $6)',
         ]
         assert params == ["a", [1], _WHEN]
+
+
+_POINTS = TableSchema(
+    name="points",
+    primary_key="id",
+    columns=[
+        Column("id", STRING_TYPE),
+        Column("region", STRING_TYPE, nullable=True),
+        Column("place", VECTOR_TYPE, nullable=True, vector_dim=3),
+        Column("spare", VECTOR_TYPE, nullable=True, vector_dim=3),
+    ],
+    indexes=(
+        Index("points_region", "region", "id"),
+        Index("points_place", "place", using="hnsw", ops={"place": "vector_cosine_ops"}),
+    ),
+)
+_PINNED = RowFilter(equals={"region": "north"})
+
+
+def _nearest(
+    vector: list[float],
+    where: RowFilter = _PINNED,
+    *,
+    column: str = "place",
+    limit: int = 5,
+    distance: str = "cosine",
+) -> list[float]:
+    return nearest_checked(
+        _POINTS, {"points": _POINTS}.get, column, vector, where, limit=limit, distance=distance, most=10
+    )
+
+
+class TestANearestReadIsChecked:
+    def test_a_read_every_store_answers_gives_the_vector_as_floats(self) -> None:
+        answered = _nearest([1, 0, 2])
+        assert answered == [1.0, 0.0, 2.0]
+        assert all(type(value) is float for value in answered)
+
+    def test_the_most_rows_a_page_holds_may_be_asked_for(self) -> None:
+        assert _nearest([1.0, 0.0, 0.0], limit=10) == [1.0, 0.0, 0.0]
+
+    def test_a_filter_naming_a_column_the_table_does_not_hold_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="nope"):
+            _nearest([1.0, 0.0, 0.0], RowFilter(equals={"region": "north", "nope": 1}))
+
+    @pytest.mark.parametrize("column", ["region", "nope"])
+    def test_a_column_that_is_not_a_vector_column_of_the_table_is_refused(self, column: str) -> None:
+        with pytest.raises(ValueError, match="has no vector column"):
+            _nearest([1.0, 0.0, 0.0], column=column)
+
+    def test_a_vector_column_the_table_declares_no_vector_index_of_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="declares no vector index of 'spare'"):
+            _nearest([1.0, 0.0, 0.0], column="spare")
+
+    def test_a_distance_no_store_measures_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="distance is one of"):
+            _nearest([1.0, 0.0, 0.0], distance="manhattan")
+
+    @pytest.mark.parametrize("limit", [0, -1, 11])
+    def test_a_limit_under_one_or_past_a_page_is_refused(self, limit: int) -> None:
+        with pytest.raises(ValueError, match="asks for 1 to 10"):
+            _nearest([1.0, 0.0, 0.0], limit=limit)
+
+    @pytest.mark.parametrize(
+        "where",
+        [
+            RowFilter(),
+            RowFilter(equals={"region": None}),
+            RowFilter(among={"region": ["north"]}),
+            RowFilter(not_null=["region"]),
+        ],
+        ids=["no-condition", "equals-null", "among", "not-null"],
+    )
+    def test_a_filter_that_names_no_column_by_a_value_is_refused(self, where: RowFilter) -> None:
+        with pytest.raises(ValueError, match="is pinned"):
+            _nearest([1.0, 0.0, 0.0], where)
+
+    @pytest.mark.parametrize("vector", [[1.0, 0.0], [1.0, 0.0, 0.0, 0.0], []])
+    def test_a_vector_of_another_width_is_refused(self, vector: list[float]) -> None:
+        with pytest.raises(ValueError, match="3-wide"):
+            _nearest(vector)
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_a_value_that_is_not_a_finite_number_is_refused(self, value: float) -> None:
+        with pytest.raises(ValueError, match="finite"):
+            _nearest([1.0, value, 0.0])
+
+    def test_a_vector_of_zeros_is_refused_under_cosine_alone(self) -> None:
+        with pytest.raises(ValueError, match="no direction"):
+            _nearest([0.0, 0.0, 0.0])
+        assert _nearest([0.0, 0.0, 0.0], distance="euclidean") == [0.0, 0.0, 0.0]

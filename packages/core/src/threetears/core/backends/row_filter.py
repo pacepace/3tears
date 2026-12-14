@@ -649,8 +649,9 @@ def nearest_checked(
     :return: the query vector
     :rtype: list[float]
     :raises ValueError: when the filter is refused (:func:`checked`) or pins no column by a value; the column is not
-        a vector column of the table, or the table declares no vector index of it; the vector is not the column's width, holds a value that is not a finite
-        number, or is all zeros under cosine; the distance is unknown; or the limit is under one or past a page
+        a vector column of the table, or the table declares no vector index of it; the vector is not the column's
+        width, holds a value that is not a finite number, or is all zeros under cosine; the distance is unknown;
+        or the limit is under one or past a page
     """
     checked(where, schema, schema_of)
     held = schema.get_column(column)

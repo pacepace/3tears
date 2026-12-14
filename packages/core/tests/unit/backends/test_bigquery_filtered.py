@@ -6,9 +6,21 @@ from datetime import UTC, datetime
 
 import pytest
 
-from threetears.core.backends.bigquery.writes import delete_where_writes, where_statement
+from threetears.core.backends.bigquery.writes import (
+    NEAREST_DISTANCE,
+    delete_where_writes,
+    nearest_statement,
+    where_statement,
+)
 from threetears.core.backends.row_filter import Membership, RowFilter
-from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, INT_TYPE, STRING_TYPE, Column, TableSchema
+from threetears.core.collections.schema_backed import (
+    DATETIMETZ_TYPE,
+    INT_TYPE,
+    STRING_TYPE,
+    VECTOR_TYPE,
+    Column,
+    TableSchema,
+)
 
 _THINGS = TableSchema(
     name="things",
@@ -149,3 +161,51 @@ class TestADeleteByFilters:
             assert [parameter.name for parameter in write.parameters[:2]] == ["p1", "p2"]
             assert write.statements[0].count("@p") == len(write.parameters)
         assert _kinds(list(writes[0].parameters[:1])) == [("p1", "STRING", "0-0%")]
+
+
+_POINTS = TableSchema(
+    name="points",
+    primary_key="id",
+    columns=[
+        Column("id", STRING_TYPE),
+        Column("region", STRING_TYPE, nullable=True),
+        Column("place", VECTOR_TYPE, nullable=True, vector_dim=3),
+    ],
+)
+
+
+def _nearest(columns: list[str], distance: str) -> tuple[str, list]:  # type: ignore[type-arg]
+    return nearest_statement(
+        _POINTS,
+        {"points": _POINTS}.get,
+        RowFilter(equals={"region": "north"}),
+        columns,
+        column="place",
+        vector=[1.0, 0.0, 2.0],
+        limit=4,
+        distance=distance,
+    )
+
+
+class TestTheNearestRows:
+    def test_cosine_searches_the_rows_the_filter_names_that_hold_a_whole_vector_with_a_direction(self) -> None:
+        statement, parameters = _nearest(["id", "region"], "cosine")
+        # one empty, short or all-zero array among the rows searched fails the whole search, so each is left out
+        assert statement == (
+            "SELECT base.`id` AS `id`, base.`region` AS `region`, distance AS `" + NEAREST_DISTANCE + "` FROM "
+            "VECTOR_SEARCH((SELECT `id`, `region`, `place` FROM `points` WHERE `region` = @p1 AND "
+            "ARRAY_LENGTH(`place`) = 3 AND EXISTS (SELECT 1 FROM UNNEST(`place`) AS held WHERE held != 0)), "
+            "'place', (SELECT @p2 AS `place`), top_k => 4, distance_type => 'COSINE') ORDER BY distance"
+        )
+        assert _kinds(parameters) == [("p1", "STRING", "north"), ("p2", "ARRAY<FLOAT64>", [1.0, 0.0, 2.0])]
+
+    def test_euclidean_keeps_a_row_of_zeros(self) -> None:
+        statement, _ = _nearest(["id"], "euclidean")
+        assert "ARRAY_LENGTH(`place`) = 3" in statement
+        assert "UNNEST" not in statement
+        assert statement.endswith("distance_type => 'EUCLIDEAN') ORDER BY distance")
+
+    def test_the_vector_column_asked_for_is_searched_once_and_answered(self) -> None:
+        statement, _ = _nearest(["id", "place"], "euclidean")
+        assert "(SELECT `id`, `place` FROM `points` WHERE" in statement
+        assert statement.startswith("SELECT base.`id` AS `id`, base.`place` AS `place`, distance AS ")
