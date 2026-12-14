@@ -126,7 +126,8 @@ async def test_a_dead_holder_s_claim_expires_the_cut_is_handed_back_and_the_next
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-            note = await (await lease.bucket()).get(key=LandedCuts(lease).stored_key(cut))
+            # the note lives with the file sets' lasting state (pod-state, read through to leases while pods move over)
+            note = await (await lease.state_bucket()).get(key=LandedCuts(lease).stored_key(cut))
     finally:
         await workers.close()
     assert ended == ["held_elsewhere", "advanced"] and advanced == [cut] and reclaimed == [cut]
