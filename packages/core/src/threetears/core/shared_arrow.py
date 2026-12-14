@@ -198,6 +198,7 @@ __all__ = [
     "RUN_LIST_KEY",
     "RUN_LIST_SCHEMA",
     "PiecedSlot",
+    "PlainSlot",
     "ResultFileTooBigError",
     "SegmentGoneError",
     "SegmentSlot",
@@ -228,6 +229,7 @@ __all__ = [
     "read_version",
     "result_grow_to",
     "run_list_of",
+    "slot_of_plain",
     "stamped",
     "stamping",
     "table_parts",
@@ -3148,6 +3150,32 @@ class PiecedSlot:
         except BaseException:
             pieces.abandon()
             raise
+
+
+#: a result slot as plain data, what crosses to a ``process_workers`` job (it hands nothing else): one slot's root, id
+#: and bytes, or a slot in pieces' fields (:meth:`PiecedSlot.plain`)
+PlainSlot = tuple[str, str, int] | tuple[str, str, int, int, str, bytes, int]
+
+
+def slot_of_plain(plain: PlainSlot) -> SegmentSlot | PiecedSlot:
+    """a result slot again, in the worker, from its plain data: one slot's ``(root, id, bytes)``, or a slot in pieces'
+    :meth:`PiecedSlot.plain`. One helper for every job a caller's own workers run, so a job takes either.
+
+    WHY (reports' file cuts, 2026-12-14): the jobs took one slot reserved at their worst case; they now take a slot in
+    pieces sized to what they write (:meth:`SharedArrowStore.areserve_pieces`), and a test may still hand one slot.
+
+    :param plain: the slot's plain data
+    :ptype plain: PlainSlot
+    :return: the slot
+    :rtype: SegmentSlot | PiecedSlot
+    :raises ValueError: when it is neither shape
+    """
+    if len(plain) == 3:
+        root, slot_id, max_bytes = plain
+        return SegmentSlot(root=root, slot_id=slot_id, max_bytes=max_bytes)
+    if len(plain) == 7:
+        return PiecedSlot.of_plain(plain)
+    raise ValueError(f"a plain result slot has 3 or 7 fields, not {len(plain)}")
 
 
 class _Pieces(_Place):

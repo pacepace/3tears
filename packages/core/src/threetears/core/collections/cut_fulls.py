@@ -41,7 +41,7 @@ from threetears.core.arrow_keys import instant_seconds
 from threetears.core.collections.copy_parts import WHOLE_PART, part_scope, recorded_rule_of
 from threetears.core.few_values import few_values
 from threetears.core.process_workers import JobCost
-from threetears.core.shared_arrow import PiecedSlot, SegmentSlot, TablePartFiles, VersionFile, version_parts
+from threetears.core.shared_arrow import PlainSlot, TablePartFiles, VersionFile, slot_of_plain, version_parts
 
 if TYPE_CHECKING:
     # the record's type only: ``file_sets`` imports this module, so this names it for the checker alone
@@ -272,14 +272,6 @@ def cut_own_bytes(store_root: str, version: str, tables: Sequence[tuple[str, str
     return own
 
 
-def _slot_of(plain: tuple[str, str, int] | tuple[str, str, int, int, str, bytes, int]) -> SegmentSlot | PiecedSlot:
-    """the result's slot again, in the worker, from :func:`cut_full_rows_job`'s plain ``slot``."""
-    if len(plain) == 3:
-        root, slot_id, max_bytes = plain
-        return SegmentSlot(root=root, slot_id=slot_id, max_bytes=max_bytes)
-    return PiecedSlot.of_plain(plain)
-
-
 def cut_full_rows_job(
     store_root: str,
     version: str,
@@ -287,7 +279,7 @@ def cut_full_rows_job(
     scope: str | None,
     time_columns: tuple[str, ...],
     group_column: str | None,
-    slot: tuple[str, str, int] | tuple[str, str, int, int, str, bytes, int],
+    slot: PlainSlot,
 ) -> tuple[Any, ...]:
     """in a worker: a cut's every row of each table at ``version`` of the copy (a full), written into the slot a
     table at a time (the module's docstring).
@@ -312,7 +304,7 @@ def cut_full_rows_job(
     :param slot: the result's slot as plain data (``process_workers`` hands nothing else): a slot in pieces'
         (:meth:`~threetears.core.shared_arrow.PiecedSlot.plain`, as :meth:`~threetears.core.collections.file_sets.
         FileSetWriter.write_cut_full` reserves it), or one slot's root, id and bytes
-    :ptype slot: tuple
+    :ptype slot: PlainSlot
     :return: :class:`CutFullRead`'s fields as a plain tuple: the rows' names, the rows read, the rows written, the
         newest instant, the groups, and what it mapped and held
     :rtype: tuple
@@ -322,7 +314,7 @@ def cut_full_rows_job(
     seconds: list[pa.Array] = []
     groups: list[pa.Array] = []
     read = written_rows = mapped = most = 0
-    with _slot_of(slot).writing() as step:
+    with slot_of_plain(slot).writing() as step:
         for index, (name, columns, written, scope_column) in enumerate(tables):
             files = parts.get(name)
             if files is None:
