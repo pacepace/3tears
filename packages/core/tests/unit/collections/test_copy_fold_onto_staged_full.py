@@ -4,7 +4,7 @@ The owner's ruling of 2026-12-14 (``diagnosis-label-over-two-moments-2026-12-14.
 the one version that moves its scopes' label, with the changes its table heard after the full (its kept changes)
 applied onto the full before it is shown. Merged onto the copy's rows from before the full, those changes would keep
 columns and row epochs the full replaced. So while a table's full is staged and not yet applied
-(``CopyFollower._held_from_full``), a merge's held rows of that table are the full's, read by key off its stage; the
+(``CopyFollower.fold_onto_staged_full``), a merge's held rows of that table are the full's, read by key off its stage; the
 merge's own rules (newer wins by row epoch, a write keeps every column it left out, a delete removes the held row)
 then apply onto the full as they apply onto the copy.
 
@@ -14,7 +14,7 @@ read in the merge's worker by binary search, ``SharedCopyStages.staged_full_part
 
 The landing that applies the full and the folded keys in one version is built after this; here a pass applies the
 folded keys onto the copy, so the rows of the kept keys show what the fold made of them. The registry, the follower,
-the delta files and the merge are the real ones; L3 and the log are the delta-files tests' fakes.
+the delta files and the merge are the real ones; L3, the log and the writer's record are small fakes of their own.
 """
 
 from __future__ import annotations
@@ -23,9 +23,10 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -34,28 +35,42 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
-from threetears.core.cache.duckdb import DuckDBBackend, StagedChange  # noqa: E402
+from sqlalchemy import BigInteger, Column as SaColumn, DateTime, MetaData, String, Table  # noqa: E402
+from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChange  # noqa: E402
+from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
-from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, _reload_stage  # noqa: E402
+from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, is_reload_stage  # noqa: E402
+from threetears.core.collections.copy_queries import CopyQueries  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
-from threetears.core.frozen_state import frozen  # noqa: E402
+from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
+from threetears.core.collections.schema_backed import (  # noqa: E402
+    BIGINT_TYPE,
+    DATETIMETZ_TYPE,
+    STRING_TYPE,
+    Column,
+    rail_arrow_types,
+)
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy, SharedCopy, copy_rows  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
-from packages.core.tests.unit.collections.test_copy_follower_delta_files import (  # noqa: E402
-    _BORN,
-    _KEY,
-    _L3,
-    _STAMPED_COLUMNS,
-    _STAMPED_TYPES,
-    _TABLE,
-    _Log,
-    _metadata,
-    _row,
-    _save,
-    _Scopes,
+
+_TABLE = "results"
+_KEY = ("state", "geo_id")
+#: the table as every reports delta-file table holds it: its rows' L3 row epoch among its columns, what a merge
+#: compares a file row with its held row by
+_STAMPED_COLUMNS = (
+    Column(name="state", column_type=STRING_TYPE),
+    Column(name="geo_id", column_type=BIGINT_TYPE),
+    Column(name="votes", column_type=BIGINT_TYPE),
+    Column(name="note", column_type=STRING_TYPE),
+    Column(name="date_created", column_type=DATETIMETZ_TYPE),
+    Column(name="epoch", column_type=BIGINT_TYPE),
 )
+_STAMPED_TYPES = rail_arrow_types(_STAMPED_COLUMNS)
+#: when the copy's warmed rows were first inserted
+_BORN = datetime(2026, 11, 3, 21, 45, tzinfo=UTC)
 
 #: the full's rows were first inserted here: a row merged onto the full keeps it, one merged onto the copy's row
 #: keeps the copy's (:data:`_BORN`)
@@ -65,8 +80,9 @@ _FULL_EPOCH = 50
 _FULL_NEWER = 500
 #: the row epoch of the kept changes: after the full's rows, before its newer one
 _KEPT_EPOCH = 100
-#: the full's stage, as a reload from the volume stages it
-_STAGE = _reload_stage(_TABLE)
+#: the full's stage, named as a reload from the volume names its own
+_STAGE = f"{STAGE_PREFIX}{_TABLE}__full"
+assert is_reload_stage(_STAGE)
 _SCHEMA = pa.schema(list(_STAMPED_TYPES.items()))
 _STATES = ("VA", "IL")
 _COLUMNS = ("state", "geo_id", "votes", "note", "date_created", "epoch")
@@ -90,6 +106,121 @@ def _volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """the shared volume the delta files are saved on and read off."""
     monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
     return tmp_path
+
+
+def _metadata() -> MetaData:
+    metadata = MetaData()
+    Table(
+        _TABLE,
+        metadata,
+        SaColumn("state", String(8), primary_key=True),
+        SaColumn("geo_id", BigInteger, primary_key=True),
+        SaColumn("votes", BigInteger),
+        SaColumn("note", String(32)),
+        SaColumn("date_created", DateTime(timezone=True)),
+        SaColumn("epoch", BigInteger),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
+    )
+    return metadata
+
+
+def _dict_rows(result: Any) -> list[dict[str, Any]]:
+    names = [d[0] for d in result.description]
+    return [dict(zip(names, row, strict=True)) for row in result.fetchall()]
+
+
+class _L3:
+    """L3 as a DuckDB answering ``fetch`` (the warm's read alone), counting every statement after the warm."""
+
+    def __init__(self) -> None:
+        self.db = duckdb.connect(":memory:")
+        _OPENED.append(self.db.close)
+        self.db.execute("SET TimeZone = 'UTC'")
+        self.db.execute(
+            f"CREATE TABLE {_TABLE} (state VARCHAR, geo_id BIGINT, votes BIGINT, note VARCHAR, "
+            "date_created TIMESTAMPTZ, epoch BIGINT DEFAULT 1, PRIMARY KEY (state, geo_id))"
+        )
+        self.statements = 0
+
+    def insert(self, rows: Sequence[dict[str, Any]]) -> None:
+        # one statement over the rows as Arrow (a statement a row held the loop past the loop-stall guard's limit)
+        put = pa.Table.from_pylist(
+            [{name: row[name] for name in ("state", "geo_id", "votes", "note", "date_created")} for row in rows],
+            schema=pa.schema(
+                [
+                    ("state", pa.string()),
+                    ("geo_id", pa.int64()),
+                    ("votes", pa.int64()),
+                    ("note", pa.string()),
+                    ("date_created", pa.timestamp("us", tz="UTC")),
+                ]
+            ),
+        )
+        self.db.register("_put", put)
+        try:
+            self.db.execute(
+                f"INSERT INTO {_TABLE} (state, geo_id, votes, note, date_created) SELECT * FROM _put"  # noqa: S608
+            )
+        finally:
+            self.db.unregister("_put")
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        rows = await asyncio.to_thread(run_bound, self.db.cursor(), sql, params, _dict_rows)
+        if not sql.startswith("SELECT version()"):
+            self.statements += 1
+        return rows
+
+
+class _Log:
+    """the table's write generation and its change records, each naming its commit's delta file."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.records: dict[str, EpochChange] = {}
+
+    async def current(self, table: str) -> str:
+        return f"inc:{self.count}"
+
+    def commit(self, keys: Sequence[tuple[str, int]], delta_file: str | None = None) -> str:
+        self.count += 1
+        token = f"inc:{self.count}"
+        self.records[token] = EpochChange(
+            table=_TABLE, token=token, rows=[ChangedRow(ids=[s, str(g)]) for s, g in keys], delta_file=delta_file
+        )
+        return token
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        return self.records.get(token)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        return await walk_by_count(self, table_name, after, upto)
+
+
+class _Scopes:
+    """the writer's record, settled: each scope's epoch."""
+
+    def __init__(self) -> None:
+        self.version = 1
+        self.epochs: dict[str, int] = {"state:VA": 1, "state:IL": 1}
+
+    async def settled(self) -> Any:
+        return SimpleNamespace(version=self.version, epochs=dict(self.epochs), pending=frozenset())
+
+    def commit(self, *scopes: str) -> None:
+        self.version += 1
+        for scope in scopes:
+            self.epochs[scope] = self.version
+
+
+def _row(state: str, geo_id: int, votes: int, note: str | None = "first", born: datetime = _BORN) -> dict[str, Any]:
+    return {"state": state, "geo_id": geo_id, "votes": votes, "note": note, "date_created": born}
+
+
+def _save(volume: Path, write: str, rows: list[dict[str, Any]], written: list[str]) -> str:
+    """a commit's delta file of ``rows``, its write set ``written``, each row carrying its row epoch."""
+    delta = TableDelta(name=_TABLE, types=_STAMPED_TYPES, key=_KEY)
+    delta.rows(rows, written)
+    return write_delta_file(volume, delta, write)
 
 
 class _StageReads:
@@ -122,7 +253,7 @@ class _World:
     the table counted, and each pass line's held read kept."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *, shared: bool) -> None:
-        self.l3, self.log, self.lock = _L3(stamped=True), _Log(), _Scopes()
+        self.l3, self.log, self.lock = _L3(), _Log(), _Scopes()
         followed = FollowedTable(
             name=_TABLE, key=_KEY, columns=_STAMPED_COLUMNS, scope=("state", "state:"), delta_files=True
         )
@@ -139,7 +270,7 @@ class _World:
         else:
             self.backend = DuckDBBackend()
             _OPENED.append(self.backend.reset)
-            self.backend.initialize(_metadata(stamped=True))
+            self.backend.initialize(_metadata())
             self.published = PublishedCopy(self.backend, rules={_TABLE: PartRule(_TABLE, _KEY)})
             queries = self.published.queries
         self.follower = CopyFollower(
@@ -195,15 +326,15 @@ class _World:
 
         if not shared:
             monkeypatch.setattr(self.published, "stage_rows_of_keys", stage_read, raising=False)
-        reads = self.follower._copy  # noqa: SLF001 -- the copy's reads, spied on
-        held = reads.rows_of_keys
+        looked = CopyQueries.lookup
 
-        async def copy_read(table: FollowedTable, columns: Any, keys: Any, out: Any) -> Any:
-            if table.name == _TABLE:
+        async def lookup(queries: CopyQueries, table: str, keys: Any, key: Sequence[str], **kwargs: Any) -> Any:
+            # every keyed read of the copy's own rows goes through its query pool's lookup
+            if table == _TABLE:
                 self.copy_reads += 1
-            return await held(table, columns, keys, out)
+            return await looked(queries, table, keys, key, **kwargs)
 
-        monkeypatch.setattr(reads, "rows_of_keys", copy_read)
+        monkeypatch.setattr(CopyQueries, "lookup", lookup)
 
     async def warmed(self) -> None:
         if self.shared is not None:
@@ -224,11 +355,11 @@ class _World:
             # the worker backend's reload: its full cut into the store's parts in the reload worker, held unpublished
             whole = StagedChange(table=_TABLE, key=_KEY, rows=_STAGE, whole=True, whole_kind="recovery")
             await self.published.prepare_staged([whole])
-        self.follower._held_from_full = frozen({_TABLE: _STAGE})  # noqa: SLF001 -- the landing's switch, set here
+        self.follower.fold_onto_staged_full(_TABLE, _STAGE)
 
     def kept(self, write: str, rows: list[dict[str, Any]], written: list[str], volume: Path) -> None:
         """a change of the table heard after its full: its file, its record, its scopes' commit."""
-        name = _save(volume, write, ("rows", rows, written), types=_STAMPED_TYPES)
+        name = _save(volume, write, rows, written)
         self.log.commit([(row["state"], row["geo_id"]) for row in rows], delta_file=name)
         self.lock.commit(*{f"state:{row['state']}" for row in rows})
 

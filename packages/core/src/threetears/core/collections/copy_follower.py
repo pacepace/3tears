@@ -12395,6 +12395,29 @@ class CopyFollower:
             return await self._full_rows_of_keys(table, full, columns, keys, self._copy_columns(table))
         return await self._copy.rows_of_keys(table, columns, keys, self._copy_columns(table))
 
+    def fold_onto_staged_full(self, table: str, stage: str | None) -> None:
+        """while ``table``'s full is staged under ``stage`` and not yet applied, take every merge's held rows of it
+        (and the keys of it a pass reads by key) from that full, read by key, never from the copy's rows from before
+        it: the changes the table heard after its full then fold onto the full (:attr:`_held_from_full`). None lets
+        the full go: the table is read from the copy again. The landing of a reload sets and clears it under the pass
+        lock; a test of the fold sets it directly.
+
+        :param table: a followed table
+        :ptype table: str
+        :param stage: the stage holding the full's rows (the reload's own); None for none
+        :ptype stage: str | None
+        :return: nothing
+        :rtype: None
+        :raises ValueError: for a table this copy does not follow
+        """
+        if table not in self._tables:
+            raise ValueError(f"{table!r} is not a followed table")
+        self._held_from_full = (
+            without_entry(self._held_from_full, table)
+            if stage is None
+            else with_entry(self._held_from_full, table, stage)
+        )
+
     async def _full_rows_of_keys(
         self, table: FollowedTable, stage: str, columns: Sequence[str], keys: Any, out: Sequence[str]
     ) -> Any:
