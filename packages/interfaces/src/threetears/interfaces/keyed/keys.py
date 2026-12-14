@@ -85,7 +85,9 @@ __all__ = [
     "VersionedTable",
     "NEWEST_KEPT",
     "NEWEST_LIVE",
+    "NEWEST_READ",
     "NEWEST_VERSIONS",
+    "KnownFloor",
     "key_pins_within",
     "marker_seek",
     "newest_lateral",
@@ -96,6 +98,7 @@ __all__ = [
     "prefix_text",
     "register_versioned_table",
     "reset_cut",
+    "reset_floor_read",
     "registered_generation",
     "versioned_table",
     "counting",
@@ -1280,6 +1283,35 @@ NEWEST_LIVE: Final = "_newest_live"
 #: versions of the key it read (:func:`next_newest_keys`)
 NEWEST_VERSIONS: Final = "_newest_versions"
 
+#: the column a fill page's statement answers beside each key's newest version: how many versions the statement read
+#: up to and including that one, a running count in the page's own order (:func:`newest_relation`'s ``running``). The
+#: page's last key read holds the versions it read but that key's older ones, which is what sizes its next statement.
+#: WHY a running count and not :data:`NEWEST_VERSIONS`: a key's whole count is known only once the next key's first
+#: row is read, and that one row past the page's ``LIMIT`` made YugabyteDB fetch a storage request more (up to
+#: ``yb_fetch_row_limit`` rows) past the page; a running count needs no row past the page (measured 2026-12-13, one
+#: state's 1,800 decisions, keep_record.read_decisions: page one read 1,800 rows for 1,000 keys, running 1,000)
+NEWEST_READ: Final = "_newest_read"
+
+
+@dataclass(frozen=True, slots=True)
+class KnownFloor:
+    """a versioned table's reset floor read once before a paged read's first statement (:func:`reset_floor_read`):
+    the epoch of its newest reset marker, None when it has none. Every page then names it as a number.
+
+    WHY read before and not inside each statement (measured 2026-12-13, PostgreSQL 16, one state's 1,800 decisions
+    paged 999 keys a statement): inside, the floor is a value the planner cannot know (an InitPlan's), so it judges
+    ``epoch >= <floor>`` to keep a third of the prefix; 600 rows under the page's ``LIMIT 1000`` leave the limit
+    nothing to stop, and it read and sorted the whole prefix every page (1,800 + 801 rows for 1,800 keys). Named as a
+    number (or left out with no reset), the planner sees the prefix's own rows and walks the key in order, stopping at
+    the page (1,025 + 801). The floor a read began with holds for all its pages: a reset landing mid-read no longer
+    hides the older rows of the pages still to come. A paged read is no snapshot either way (rows written between its
+    statements land in the pages after them), and rows written after the reset are newer, so read all the same.
+
+    :ivar epoch: the newest reset marker's epoch, None for none
+    """
+
+    epoch: int | None
+
 
 def newest_settings(*, yugabyte: bool, batch: bool = True) -> tuple[tuple[str, int], ...]:
     """the settings each newest read sets for its own transaction (``SET LOCAL``): :data:`_NEWEST_WORK_MEM`, and for a
@@ -1481,17 +1513,51 @@ def marker_seek(table: VersionedTable, row: str, read_as: str) -> str:
     )
 
 
-def reset_cut(table: VersionedTable, row: str, read_as: str) -> str | None:
+def _newest_reset(resets: str, read_as: str, named: str, counted: str) -> str:
+    """the newest reset marker's epoch of the table ``named`` (SQL: a literal or a placeholder) passing ``counted`` (SQL
+    after an ``AND``, or empty), as a parenthesised scalar ``SELECT``: ONE keyed read of the run-marker table
+    ``resets`` in ``read_as``'s schema (:func:`reset_cut`)."""
+    schema = read_as.rsplit(".", 1)[0] + "." if "." in read_as else ""
+    marks = quoted_table(schema + resets)
+    return (
+        f"(SELECT reset_mark.epoch FROM {marks} AS reset_mark "
+        f"WHERE reset_mark.table_name = {named} AND reset_mark.scope = chr({_TABLE_RESET_SCOPE_CODE}) "
+        f"AND reset_mark.prefix = ''{counted} ORDER BY reset_mark.epoch DESC LIMIT 1)"
+    )
+
+
+def reset_floor_read(table: VersionedTable, read_as: str) -> str | None:
+    """the statement reading ``table``'s reset floor once, before a paged read's first statement (:class:`KnownFloor`):
+    one row, its column ``floor`` the newest reset marker's epoch (NULL for none), the table's name bound as ``$1``
+    (:attr:`VersionedTable.name`). None when the read has no one floor to know before: a table with no reset markers,
+    or one read under a count cut, whose floor is each row's state's (:meth:`CountCut.reset_epoch`), judged in each
+    statement as before.
+
+    :param table: the declaration
+    :ptype table: VersionedTable
+    :param read_as: the table as the read names it (``schema.table`` or bare): its reset markers are in its schema
+    :ptype read_as: str
+    :return: the statement, or None
+    :rtype: str | None
+    """
+    if table.resets is None or table.counts is not None:
+        return None
+    return f"SELECT {_newest_reset(table.resets, read_as, '$1', '')} AS floor"
+
+
+def reset_cut(table: VersionedTable, row: str, read_as: str, *, floor: KnownFloor | None = None) -> str | None:
     """the condition a version of ``table`` read as ``row`` passes when no reset marker of the table is newer than it:
     its epoch at or above the newest reset marker's (a marker hides only what is older than itself, as a run marker
     does, so rows a transaction appends after its reset, stamped newer, stay). None for a table read with no reset cut
-    (:attr:`VersionedTable.resets`).
+    (:attr:`VersionedTable.resets`), or read past a known floor of no reset.
 
     The newest marker is ONE keyed read of the run-marker table, its key's leading ``(table_name, scope, prefix)`` all
     bound, the newest epoch first (``ORDER BY epoch DESC LIMIT 1``, a backward seek of the primary key that stops at
     its first entry), uncorrelated, so read once a statement (PostgreSQL's and YugabyteDB's InitPlan), never a row at a
     time and never a scan. WHY a scalar and not a join as :func:`_marker_join`: the marker is the table's, not a row's
     prefix's, so one value cuts every row; a table never reset reads no row and cuts nothing (:data:`_NO_RESET`).
+    A paged read knows it before its first statement (``floor``, :func:`reset_floor_read`) and names it as a number:
+    the planner then sees the rows it keeps (:class:`KnownFloor`'s why).
 
     :param table: the declaration
     :ptype table: VersionedTable
@@ -1499,21 +1565,22 @@ def reset_cut(table: VersionedTable, row: str, read_as: str) -> str | None:
     :ptype row: str
     :param read_as: the table as the read names it (``schema.table`` or bare): its reset markers are in its schema
     :ptype read_as: str
+    :param floor: the floor the read already knows; read in the statement when None
+    :ptype floor: KnownFloor | None
     :return: the condition, or None
     :rtype: str | None
     """
-    if table.resets is None:
+    resets = table.resets
+    if resets is None:
         return None
-    schema = read_as.rsplit(".", 1)[0] + "." if "." in read_as else ""
+    if floor is not None and table.counts is None:
+        if floor.epoch is None:
+            return None
+        return f"{row}.{quote_identifier(table.epoch)} >= {int(floor.epoch)}"
     literal = "'" + table.name.replace("'", "''") + "'"
-    marks = quoted_table(schema + table.resets)
 
     def newest_of(counted: str) -> str:
-        return (
-            f"(SELECT reset_mark.epoch FROM {marks} AS reset_mark "
-            f"WHERE reset_mark.table_name = {literal} AND reset_mark.scope = chr({_TABLE_RESET_SCOPE_CODE}) "
-            f"AND reset_mark.prefix = ''{counted} ORDER BY reset_mark.epoch DESC LIMIT 1)"
-        )
+        return _newest_reset(resets, read_as, literal, counted)
 
     if table.counts is None:
         newest = newest_of("")
@@ -1561,8 +1628,10 @@ def newest_relation(
     alias: str = "t",
     limit: str | None = None,
     counted: bool = False,
+    running: bool = False,
     flagged: bool = False,
     order: Sequence[str] | None = None,
+    floor: KnownFloor | None = None,
 ) -> str:
     """the ``SELECT`` answering each key's newest live version of a versioned table, read in its place:
     ``DISTINCT ON (key...) ... ORDER BY key..., epoch DESC`` over the rows ``within`` names, then the gone flag and the
@@ -1592,6 +1661,9 @@ def newest_relation(
     :ptype limit: str | None
     :param counted: also answer :data:`NEWEST_VERSIONS`, the versions read of each key
     :ptype counted: bool
+    :param running: also answer :data:`NEWEST_READ`, the versions read up to and including each key's newest, in the
+        read's order: a fill page's count, which reads no row past its ``LIMIT`` (:data:`NEWEST_READ`'s why)
+    :ptype running: bool
     :param flagged: answer every key read, its :data:`NEWEST_LIVE` saying whether it is kept, never dropping one (a
         fill page steps past every key it read)
     :ptype flagged: bool
@@ -1602,10 +1674,16 @@ def newest_relation(
         a state ordered by its index then the key held 1,550 of 2,400 rows, 2026-11-26). The fixed columns hold alike
         of every version of a key, so naming them in ``DISTINCT ON`` keeps one row a key all the same
     :ptype order: Sequence[str] | None
+    :param floor: the reset floor the read knows already (a paged read's, :func:`reset_floor_read`), named as a
+        number; read in the statement when None
+    :ptype floor: KnownFloor | None
     :return: the ``SELECT``, its columns the table's (and those asked)
     :rtype: str
-    :raises ValueError: when ``order`` names a column past the key and the fixed ones, or not every key column
+    :raises ValueError: when ``order`` names a column past the key and the fixed ones, or not every key column, or
+        both counts are asked
     """
+    if counted and running:
+        raise ValueError(f"a newest read of {table.name!r} answers one count, a key's versions or the running one")
     if order is not None:
         unknown = set(order) - {*table.key, *table.fixed}
         if unknown or not set(table.key) <= set(order) or len(set(order)) != len(order):
@@ -1622,13 +1700,22 @@ def newest_relation(
         if counted
         else ""
     )
+    if running:
+        # each row's place in the read's own order, its frame ending at the row (ROWS: no peer read past it), known
+        # once that row is read, so the page's LIMIT stops the read at its last key's newest version (NEWEST_READ's
+        # why). WHY spelled so: the default frame (RANGE) and a running count(*) each read one row past the page on
+        # YugabyteDB 2026.1 (1,001 rows for a LIMIT of 1,000 keys, and the storage request that row cost)
+        versions = (
+            f", row_number() OVER (ORDER BY {distinct}, {epoch} DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
+            f"AS {quote_identifier(NEWEST_READ)}"
+        )
     # the reset floor judged inside as well as after: a version older than the table's newest reset marker is hidden
     # whatever its key's newer ones, so leaving it out of DISTINCT ON changes no answer (a key whose newest version is
     # older reads as hidden either way; one with a newer version keeps that one). WHY: judged only after, every version
     # from before a reset was read and sorted to be dropped, so a rebuild of a reset table read the whole hidden table
     # page by page (replay of 2026-11-03, run 2026-11-27: latest_results_candidates_by_id, pages of 4.5 s on YugabyteDB)
-    floor = reset_cut(table, alias, read_as)
-    inside = [*within, floor] if floor is not None else list(within)
+    cut_at = reset_cut(table, alias, read_as, floor=floor)
+    inside = [*within, cut_at] if cut_at is not None else list(within)
     if table.counts is not None:
         # judged before each key's newest is chosen: a version that does not count never stands for its key, so the key
         # reads the newest version that does (CountCut)
