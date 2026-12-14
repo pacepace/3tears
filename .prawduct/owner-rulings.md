@@ -566,3 +566,10 @@ three inherited v0.96.7 reds (as 2026-12-13 allowed for the timing guard), then 
 from e71cb845e to the evals line's head 66621e30a (#1399 landed), as granted for #1397, the owner said "yes, and tell
 discodon". Fast-forwarded and pushed. Not granted: merging #1163, a release.
 (Recovered 2026-12-14 from an uncommitted edit in the evals-1399 worktree; it had landed nowhere.)
+
+**2026-12-14 (worktrees and branches).** The owner: "this is the only 3tears session on this machine -- any local
+branch or worktree you're not using is either done, or abandoned (and we should try to avoid losing work)". Applied:
+48 clean worktrees whose HEAD a remote branch or tag holds were removed; 8 with uncommitted work were saved whole
+(untracked files included) as local `wip/<worktree>-20261214` branches, then removed; 2 clean ones with local-only
+commits were removed and their branches kept. Merged local branches are deleted with `git branch -d`; a branch
+whose commits no remote holds is kept. Remote branches are not deleted under this ruling.
