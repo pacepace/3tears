@@ -550,3 +550,14 @@ passed to every arm's launch and refusing `monitoring` as `run_launch` does, bui
 (the two `test_api_surface.py` release-section tests and `test_changelog_names_consumer_changes`' ledger test: v0.96.7
 is tagged and develop has no 0.96.7 section until #1447 lands), as the 2026-12-13 ruling allowed for test-cacheability
 phase 1. The branch touches none of the files those tests read.
+
+**2026-12-14 (#1478 for Discodon, #1502, tidy).** Asked four things; the owner said "yes approved on all -- do what you
+think is best. And develop is 0.97.0 or higher now I think". (1) #1478 (an unrepairable extracted claim is dropped and
+counted, not the criterion lost; a criterion loss records its step) is built on the evals line as
+`.prawduct/artifacts/build-plan-evals-extraction-drops-1478.md` lays it out (the design Discodon confirmed, with the
+upper bound it asked for), merged into `integrate/discodon-search-extract`, and tagged `discodon-search-extract.22`.
+This reverses the extractor's "a failing item is never dropped" rule; the bounds and the drop count carry the bias it
+guarded against. (2) #1478 goes ahead of the #1502 keyset fix. (3) The #1502 fix's verify pass is forced past develop's
+three inherited v0.96.7 reds (as 2026-12-13 allowed for the timing guard), then committed, opened as a PR into
+`develop` (0.97.0), and merged into #1447's branch. (4) The git-hygiene tidy runs. Not granted: merging a PR into
+`develop` or `main`, a release, a yank.
