@@ -243,6 +243,28 @@ class PublishedCopy:
         """
         return int(self.backend.copy_stage_keys(source, into, table, key, keys, others))
 
+    def stage_rows_of_keys(
+        self, stage: str, table: str, columns: Annotated[Sequence[str], DeclaredKey], keys: Any, out: Sequence[str]
+    ) -> Any:
+        """a DuckDB staging table's rows of some keys, as
+        :meth:`~threetears.core.cache.duckdb.DuckDBBackend.stage_rows_of_keys` (called as a follower calls it, so a
+        test that patches the copy's read patches this call).
+
+        :param stage: the staging table
+        :ptype stage: str
+        :param table: the table the stage is of
+        :ptype table: str
+        :param columns: the key columns asked by, a leading part of the key
+        :ptype columns: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys or prefixes
+        :ptype keys: Any
+        :param out: the columns answered
+        :ptype out: Sequence[str]
+        :return: the rows
+        :rtype: Any
+        """
+        return self.backend.stage_rows_of_keys(stage, table, columns, keys, out)
+
     def move_stage(self, source: str, into: str) -> None:
         """rename a DuckDB staging table, as :meth:`~threetears.core.cache.duckdb.DuckDBBackend.move_stage`.
 

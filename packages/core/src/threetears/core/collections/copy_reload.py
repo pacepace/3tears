@@ -35,6 +35,12 @@ reload from the volume, ``copy_stages``: staged outside its pass lock, judged an
 takes there) gives the reload held: it stages as any, then waits for :meth:`Reload.publish` before it takes its turn
 in the apply lane, its watch kept from the call that gave it. Never told, it is cancelled.
 
+**Published in pieces** (a held reload staged unpacked, ``unpacked``). A held reload of a split table may be told
+to publish some of its scope values at a time (:meth:`Reload.publish`'s ``states``): each such publish puts only their
+staged parts in, with the caller's change, in one version, and the reload stays staged, its other parts readable, until
+the publish told it is the last. Why (the owner's ruling of 2026-12-14, a reload lands state by state): a copy follower
+lands each state of a reload in the pass that finds it quiet; a state mid-change lands on a later pass.
+
 **Cancellable.** :meth:`Reload.cancel` before the publish's turn publishes nothing: a staging reload stops waiting for
 its worker (the job's result is thrown away), a staged one's turn passes with nothing published. Once its turn has
 started it is not cancelled.
@@ -48,7 +54,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from threetears.core.collections.copy_lane import (
@@ -139,12 +145,33 @@ class ReloadStatus:
     last_error: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class _Release:
+    """a held reload's word to publish (:meth:`Reload.publish`).
+
+    :ivar mark: its mark
+    :ivar pages: the change published with it
+    :ivar whole: the tables ``pages`` replace whole
+    :ivar states: each table published by scope and the values published; None for the whole reload
+    :ivar last: whether the reload is done once this publishes (its staged parts let go)
+    :ivar answer: what this publish published, or why it did not
+    """
+
+    mark: int | None
+    pages: tuple[ChangePage, ...] = ()
+    whole: frozenset[str] = frozenset()
+    states: Mapping[str, ReloadScope] | None = None
+    last: bool = True
+    answer: asyncio.Future[Applied] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
+
+
 class Reload:
     """one reload given to a :class:`ReloadLane`: its outcome, and its cancel.
 
     :ivar tables: the tables it reloads
-    :ivar done: what its publish published, or why it did not
-    :ivar released: for a held reload, set by :meth:`publish` with its mark; None for one that publishes once staged
+    :ivar done: what its last publish published, or why it did not
+    :ivar released: for a held reload, set by :meth:`publish` with its word; None for one that publishes once staged.
+        Replaced by a fresh one after each publish that is not the last
     """
 
     def __init__(
@@ -157,8 +184,10 @@ class Reload:
         watch: ChangeWatch,
         *,
         held: bool = False,
+        unpacked: frozenset[str] = frozenset(),
     ) -> None:
         self._on_cancel = on_cancel
+        self.unpacked = unpacked
         #: the reload's pages until they are handed to the worker; empty after
         self._pages = pages
         self.nbytes = sum(page.nbytes for page in pages)  # as each page was made: never measured on the loop
@@ -172,22 +201,53 @@ class Reload:
         self.task: asyncio.Task[None] | None = None
         self.step: ReloadStep | None = None
         loop = asyncio.get_running_loop()
-        self.released: asyncio.Future[int | None] | None = loop.create_future() if held else None
+        self.released: asyncio.Future[_Release] | None = loop.create_future() if held else None
+        #: the publish told and not yet answered (:meth:`publish`); None for none
+        self.release: _Release | None = None
+        #: what the reload staged, once staged (its parts in the store, held until it publishes or ends); None once
+        #: it ended without staging. A held reload's staged full is read by key before it publishes: the changes its
+        #: tables heard after the full fold onto it (``copy_stages.SharedCopyStages.staged_full_parts``). Never an
+        #: exception: nobody need await it
+        self.staged: asyncio.Future[StagedReload | None] = loop.create_future()
 
-    def publish(self, mark: int | None) -> asyncio.Future[Applied]:
-        """let a held reload publish, once staged, with ``mark`` (unless a change since published a newer one). On the
-        event loop.
+    def publish(
+        self,
+        mark: int | None,
+        *,
+        pages: Sequence[ChangePage] = (),
+        whole: Collection[str] = (),
+        states: Mapping[str, ReloadScope] | None = None,
+        last: bool = True,
+    ) -> asyncio.Future[Applied]:
+        """let a held reload publish, once staged, with ``mark`` (unless a change since published a newer one), and
+        ``pages`` (its caller's change) over it in the same version. With ``states``, only those scope values of each
+        table named are published, and unless ``last`` the reload stays staged for a later publish (the module's
+        docstring). On the event loop.
 
         :param mark: its mark
         :ptype mark: int | None
-        :return: what its publish published, or why it did not (:attr:`done`)
+        :param pages: the change published with it, applied after the changes the reload's watch kept
+        :ptype pages: Sequence[ChangePage]
+        :param whole: the tables ``pages`` replace whole
+        :ptype whole: Collection[str]
+        :param states: each table published by scope (a split table, staged unpacked) and the values published;
+            None publishes the reload whole
+        :ptype states: Mapping[str, ReloadScope] | None
+        :param last: whether this publish is the reload's last; only a publish by scope may not be
+        :ptype last: bool
+        :return: what this publish published, or why it did not
         :rtype: asyncio.Future[Applied]
-        :raises RuntimeError: for a reload not given held, or told twice
+        :raises RuntimeError: for a reload not given held, told again before its last publish answered, or told after
+            it; or a publish of the whole reload that is not its last
         """
-        if self.released is None or self.released.done():
-            raise RuntimeError("only a held reload is told to publish, and once")
-        self.released.set_result(mark)
-        return self.done
+        if self.released is None or self.released.done() or self.done.done():
+            raise RuntimeError("only a held reload is told to publish, once a publish")
+        if states is None and not last:
+            raise RuntimeError("a reload published whole is published once")
+        release = _Release(mark, tuple(pages), frozenset(whole), states, last)
+        self.release = release
+        self.released.set_result(release)
+        return release.answer
 
     def take_pages(self) -> tuple[ChangePage, ...]:
         """the pages, let go here: the staging holds them until the hand-off alone.
@@ -216,6 +276,18 @@ class Reload:
             self.task.cancel()
         self._on_cancel(self)
         return True
+
+
+def _unstaged(reload: Reload) -> None:
+    """a reload ended: one that never staged answers its :attr:`Reload.staged` None (once set, left as it is).
+
+    :param reload: the reload
+    :ptype reload: Reload
+    :return: nothing
+    :rtype: None
+    """
+    if not reload.staged.done():
+        reload.staged.set_result(None)
 
 
 class ReloadLane:
@@ -317,6 +389,7 @@ class ReloadLane:
         scopes: Mapping[str, ReloadScope] = EMPTY,
         mark: int | None = None,
         held: bool = False,
+        unpacked: Collection[str] = (),
     ) -> Reload:
         """give a reload: its place in the copy's order is now (changes given after this call to its tables apply over
         it); it stages in the reload worker and publishes through the apply lane. Waits for room while the lane is
@@ -332,6 +405,9 @@ class ReloadLane:
         :ptype mark: int | None
         :param held: once staged, wait for :meth:`Reload.publish` (its mark given there) before its publish
         :ptype held: bool
+        :param unpacked: tables reloaded whole but staged a part a scope value, so a held reload may publish some of
+            their values at a time (:meth:`Reload.publish`'s ``states``)
+        :ptype unpacked: Collection[str]
         :return: the reload: await :attr:`Reload.done` for what it published
         :rtype: Reload
         :raises RuntimeError: when the lane is closed
@@ -344,7 +420,16 @@ class ReloadLane:
             raise ValueError("a reload names the tables it reloads")
         # its place in the order: taken before any wait, so a change given after this call is kept for it
         watch = self._lane.watch(named, max_bytes=self._max_replay_bytes)
-        reload = Reload(self._said_cancelled, tuple(pages), named, frozen(scopes.items()), mark, watch, held=held)
+        reload = Reload(
+            self._said_cancelled,
+            tuple(pages),
+            named,
+            frozen(scopes.items()),
+            mark,
+            watch,
+            held=held,
+            unpacked=frozenset(unpacked),
+        )
         self._open = (*self._open, reload)
         try:
             async with self._changed:
@@ -363,6 +448,8 @@ class ReloadLane:
             self._open = tuple(held for held in self._open if held is not reload)
             raise
         reload.task = asyncio.create_task(self._run(reload), name="copy-reload")
+        # a task cancelled before it ran never reaches its own finally: its staged answer is given here then
+        reload.task.add_done_callback(lambda _done: _unstaged(reload))
         return reload
 
     async def _let_room_go(self, reload: Reload) -> None:
@@ -376,24 +463,38 @@ class ReloadLane:
             if reload.cancelled:
                 raise ReloadCancelled("the reload was cancelled before it staged")
             staged = await self._staged(reload)
+            if not reload.staged.done():
+                reload.staged.set_result(staged)
             await self._let_room_go(reload)
             if reload.cancelled:
                 raise ReloadCancelled("the reload was cancelled as it staged")
-            if reload.released is not None:
-                # held: staged, it waits for its caller's word (a cancel meanwhile cancels this task). The mark is
-                # given now, so it is newer than every change given before: only one given after it keeps its own
-                reload.mark = await reload.released
-                reload.watch.newer_mark = False
-            if reload.watch.overrun:
-                raise ReloadOverrun(
-                    f"the changes given during the reload of {sorted(reload.tables)} passed the "
-                    f"{reload.watch.max_bytes} bytes kept to apply over it; the reload is read again"
+            while True:
+                release = _Release(reload.mark)
+                if reload.released is not None:
+                    # held: staged, it waits for its caller's word (a cancel meanwhile cancels this task). The mark is
+                    # given now, so it is newer than every change given before: only one given after it keeps its own
+                    release = await reload.released
+                    reload.mark = release.mark
+                    reload.watch.newer_mark = False
+                if reload.watch.overrun and release.states is None:
+                    raise ReloadOverrun(
+                        f"the changes given during the reload of {sorted(reload.tables)} passed the "
+                        f"{reload.watch.max_bytes} bytes kept to apply over it; the reload is read again"
+                    )
+                reload.step = ReloadStep(
+                    staged, reload.watch, reload.mark, pages=release.pages, whole=release.whole, states=release.states
                 )
-            reload.step = ReloadStep(staged, reload.watch, reload.mark)
-            reload.state = _QUEUED
-            outcome = await self._lane.submit_reload(reload.step)
-            # its turn starting is seen here only once done; the step says it to a cancel meanwhile
-            applied = await asyncio.shield(outcome)
+                reload.state = _QUEUED
+                outcome = await self._lane.submit_reload(reload.step)
+                # its turn starting is seen here only once done; the step says it to a cancel meanwhile
+                applied = await asyncio.shield(outcome)
+                if release.last:
+                    break
+                # some states published: the rest stay staged, readable, for the caller's next word
+                reload.step, reload.release, reload.state = None, None, _STAGING
+                reload.released = asyncio.get_running_loop().create_future()
+                if not release.answer.done():
+                    release.answer.set_result(applied)
         except asyncio.CancelledError:
             self._ended(reload, ReloadCancelled("the reload was cancelled"))
             if not reload.cancelled:
@@ -411,8 +512,12 @@ class ReloadLane:
             self._reloads += 1
             if not reload.done.done():
                 reload.done.set_result(applied)
+            if reload.release is not None and not reload.release.answer.done():
+                reload.release.answer.set_result(applied)
             reload.state = _DONE
         finally:
+            # ended before it staged: nothing of it is held to read
+            _unstaged(reload)
             self._lane.unwatch(reload.watch)
             self._open = tuple(held for held in self._open if held is not reload)
             await asyncio.shield(self._let_room_go(reload))
@@ -424,7 +529,12 @@ class ReloadLane:
         """the reload staged in the reload worker, once it is free; its pages let go as they are handed over."""
         reload.state = _STAGING
         staging = self._backend.reload_run(
-            self._pool, reload.take_pages(), tables=reload.tables, scopes=reload.scopes, check=self._check
+            self._pool,
+            reload.take_pages(),
+            tables=reload.tables,
+            scopes=reload.scopes,
+            check=self._check,
+            unpacked=reload.unpacked,
         )
         try:
             return await staging
@@ -443,6 +553,8 @@ class ReloadLane:
             self._cancelled += 1
         if not reload.done.done():
             reload.done.set_exception(exc)
+        if reload.release is not None and not reload.release.answer.done():
+            reload.release.answer.set_exception(exc)
 
     def _said_cancelled(self, reload: Reload) -> None:
         """a cancel taken (:meth:`Reload.cancel`): counted once."""

@@ -17,7 +17,8 @@ and the flags as numpy ``bool`` bytes. Each ``*_job`` is the worker's entry; its
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, NamedTuple
@@ -42,7 +43,7 @@ from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, epoch_wall_ms
 from threetears.core.frozen_state import EMPTY
-from threetears.core.shared_arrow import PiecedSlot, read_version
+from threetears.core.shared_arrow import PiecedSlot, TableParts, read_version, run_list_of
 from threetears.core.utils.cpu_quota import bound_native_threads
 
 try:
@@ -65,6 +66,7 @@ try:
 
     # the copy's keyed read over a mapped version (Arrow's kernels too): the merge worker's read of its held rows
     from threetears.core.collections.keyed_parts import KeyedCounts, mapped_keyed_rows
+    from threetears.core.collections.copy_parts import LOCATED_PREFIX, PACKED_PREFIX, WHOLE_PART
 except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower says so when built
     pa = None
 
@@ -105,6 +107,7 @@ __all__ = [
     "held_scopes_job",
     "held_scopes_of",
     "ipc_bytes",
+    "staged_prefix_rows_job",
     "joined",
     "joined_ipc",
     "leaving_keys_job",
@@ -135,6 +138,7 @@ __all__ = [
     "stage_cut",
     "staged_of",
     "staged_scopes_job",
+    "StagedFullParts",
     "taken_answer",
     "taken_job",
     "taken_of",
@@ -1857,6 +1861,8 @@ def merged_job(
     beside: bytes = b"",
     staging: _Staging | None = None,
     held_at: _HeldAt | None = None,
+    staged_full: StagedFullParts | None = None,
+    staged_states: tuple[str, tuple[str, ...]] | None = None,
 ) -> tuple[
     tuple[str, str, str, str] | None,
     bytes,
@@ -1933,6 +1939,16 @@ def merged_job(
         empties the table for a reset (:data:`_HeldAt`, :func:`holds_no_row`); None when ``held`` and ``staging``
         carry those rows
     :ptype held_at: tuple | None
+    :param staged_full: with ``held_at``, the table's full staged by a reload and not yet published
+        (:data:`StagedFullParts`): the held rows (and the scoped rows) are read by key off its parts instead of the
+        leased version's, so the changes the table heard after its full fold onto the full (``CopyFollower.
+        _held_from_full``); None reads the leased version
+    :ptype staged_full: tuple | None
+    :param staged_states: with ``staged_full``, a full landed state by state: the table's scope column (a key column)
+        and the values whose parts ``staged_full`` holds, not yet landed. A key of those values is read off the staged
+        full, every other key off the leased version (its state landed already); None reads every key off the staged
+        full
+    :ptype staged_states: tuple[str, tuple[str, ...]] | None
     :return: the wait or None; the rows, IPC; their positions, int64 bytes; the keys read from L3, bool bytes; the
         fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes; the record's rows judged, IPC,
         empty for none; the record's rows of clears leading none of the keys merged, unjudged, IPC, empty for none
@@ -1949,7 +1965,9 @@ def merged_job(
     held_read = _NO_HELD_READ
     if held_at is not None:
         scoped = staging is not None and staging[2] is not None
-        held_rows, mine, held_read = _held_in_version(held_at, table, key, taken, skipped, held_rows.schema, scoped)
+        held_rows, mine, held_read = _held_in_version(
+            held_at, table, key, taken, skipped, held_rows.schema, scoped, staged_full, staged_states
+        )
     elif staging is not None and staging[2] is not None:
         mine = from_ipc(staging[3])
     wait, rows, at, from_l3, fell_back, applied, dropped, kept, unjudged = _merged_of(
@@ -2052,6 +2070,12 @@ _PlainSlot = tuple[str, str, int, int, str, bytes, int]
 #: its rows (else None), the copy's rows of the keys for it (IPC, else empty), the scopes a write holds (None for none)
 _Staging = tuple[_PlainSlot, int, tuple[str, str] | None, bytes, tuple[str, ...] | None]
 
+#: :func:`merged_job`'s ``staged_full``: a table's full staged by a reload and not yet published, as plain data
+#: (``copy_stages.SharedCopyStages.staged_full_parts``): each staged part's name and file in the store (held by the
+#: reload until it publishes), its locator's file and its packs index's file (None for none), and the table's columns
+#: with the rule its parts were cut by recorded (``shared_copy.ruled_schema``), serialized
+StagedFullParts = tuple[tuple[tuple[str, str], ...], str | None, str | None, bytes]
+
 #: :func:`merged_job`'s ``held_at``: the copy's store directory, the version the serving process leased for the pass,
 #: each key column a keyed read compares by value with its SQL type (``copy_reads.lookup_casts``), the columns of
 #: the copy's rows of the keys ``staging`` needs for a table whose scope is in its rows (its key and scope columns),
@@ -2079,7 +2103,15 @@ def holds_no_row(asked: int, emptied: bool) -> bool:
 
 
 def _held_in_version(
-    held_at: _HeldAt, table: str, key: Sequence[str], keys: Any, excluded: Any, schema: Any, scoped: bool
+    held_at: _HeldAt,
+    table: str,
+    key: Sequence[str],
+    keys: Any,
+    excluded: Any,
+    schema: Any,
+    scoped: bool,
+    staged_full: StagedFullParts | None = None,
+    staged_states: tuple[str, tuple[str, ...]] | None = None,
 ) -> tuple[Any, Any, _HeldRead]:
     """the copy's rows of a pass's keys, read here by key off the version the serving process leased for the pass, as
     its reads by key answer them: the rows of the keys not ``excluded``, typed as the rail answers them
@@ -2104,6 +2136,17 @@ def _held_in_version(
     The serving process holds the version's lease until this job is over (or no longer awaited); this worker holds the
     version's read lock while it reads, so it is never retired under the read.
 
+    **A staged full** (``staged_full``; owner's ruling of 2026-12-14: a table's changes heard after its full fold onto
+    that full before it is shown). While the table's full is staged by a reload and not yet published, the rows are
+    read the same way off the reload's staged parts instead (:func:`_staged_full_parts`): the same keyed read, the
+    parts the keys name alone, each by binary search. A staged part is freshly cut in key order, so one that does not
+    say so is refused (never probed whole); the change it holds is read again.
+
+    **Landed state by state** (``staged_states``; owner's ruling of 2026-12-14, a reload lands state by state): the
+    staged full holds only the states not yet landed. Each key is read where its state is: off the staged full for a
+    state not landed, off the leased version for one landed already. The keys are split by their state column (an
+    Arrow mask, no row in Python), and each side reads the parts its keys name alone.
+
     :param held_at: the store, the version, the key columns compared by value, the scoped read's columns, and whether
         the change empties the table for a reset (no held row read then; the scoped rows are read all the same)
     :ptype held_at: tuple[str, str, tuple[tuple[str, str], ...], tuple[str, ...], bool]
@@ -2119,33 +2162,221 @@ def _held_in_version(
     :ptype schema: pyarrow.Schema
     :param scoped: whether to read the key and scope columns of every key's rows too
     :ptype scoped: bool
+    :param staged_full: the table's full staged and not yet published (:data:`StagedFullParts`): read in place of the
+        version; None reads the version
+    :ptype staged_full: tuple | None
+    :param staged_states: with ``staged_full``, its scope column and the values it holds; None: it holds every key
+    :ptype staged_states: tuple[str, tuple[str, ...]] | None
     :return: the held rows, rail-typed; the scoped rows, or None; what the reads cost
     :rtype: tuple[pyarrow.Table, pyarrow.Table | None, tuple[int, int, int]]
     :raises LookupError: when the version is gone, or holds no such table in parts
+    :raises arrow_keys.PartNotInKeyOrderError: for a staged part that does not say it is in key order
     """
     root, version, compared, columns, emptied = held_at
     casts = dict(compared)
     asked = keys if excluded is None else keys.filter(pa.array(~excluded))
     counts: list[KeyedCounts] = []  # function-local: each read's cost, summed for the answer
-    with read_version(root, version) as mapped:
-        # a table the change empties for a reset holds no row before it (holds_no_row): the leased version's old rows
-        # are never merged onto
-        held = schema.empty_table()
-        if not holds_no_row(asked.num_rows, emptied):
-            found = mapped_keyed_rows(
-                mapped.parts, table, key, asked, columns=schema.names, casts=casts, by_hash_unordered=True
+    if staged_full is not None and staged_states is not None:
+        column, values = staged_states
+        among = pa.array(values, pa.string())
+
+        def staged(rows: Any) -> Any:
+            return pc.fill_null(pc.is_in(pc.cast(rows.column(column), pa.string()), value_set=among), False)
+
+        on_asked, on_keys = staged(asked), staged(keys)
+        with _staged_full_parts(staged_full, table) as parts:
+            held_s, mine_s = _held_of(
+                parts,
+                table,
+                key,
+                asked.filter(on_asked),
+                keys.filter(on_keys),
+                schema,
+                scoped,
+                columns,
+                casts,
+                False,
+                counts,
             )
-            counts.append(found.counts)
-            held = rail_typed(found.rows, dict(zip(schema.names, schema.types, strict=True)), schema)
-        mine = None
-        if scoped:
-            read = mapped_keyed_rows(
-                mapped.parts, table, key, keys, columns=list(columns), casts=casts, by_hash_unordered=True
+        with read_version(root, version) as mapped:
+            held_v, mine_v = _held_of(
+                mapped.parts,
+                table,
+                key,
+                asked.filter(pc.invert(on_asked)),
+                keys.filter(pc.invert(on_keys)),
+                schema,
+                scoped,
+                columns,
+                casts,
+                emptied,
+                counts,
+                by_hash=True,
             )
-            counts.append(read.counts)
-            mine = read.rows
+        held = pa.concat_tables([held_s, held_v])
+        mine = (
+            None
+            if mine_s is None or mine_v is None
+            else pa.concat_tables([mine_s, mine_v], promote_options="permissive")
+        )
+    elif staged_full is not None:
+        with _staged_full_parts(staged_full, table) as parts:
+            # the full replaces the table: what the copy held before it, emptied for a reset or not, is never read
+            held, mine = _held_of(parts, table, key, asked, keys, schema, scoped, columns, casts, False, counts)
+    else:
+        with read_version(root, version) as mapped:
+            # a table the change empties for a reset holds no row before it (holds_no_row): the leased version's old
+            # rows are never merged onto
+            held, mine = _held_of(
+                mapped.parts, table, key, asked, keys, schema, scoped, columns, casts, emptied, counts, by_hash=True
+            )
     probed = sum(each.compared // len(key) + each.located + each.unordered_rows for each in counts)
     return held, mine, (sum(each.parts_mapped for each in counts), probed, sum(each.unordered for each in counts))
+
+
+def _held_of(
+    parts: Mapping[str, Any],
+    table: str,
+    key: Sequence[str],
+    asked: Any,
+    keys: Any,
+    schema: Any,
+    scoped: bool,
+    columns: Sequence[str],
+    casts: Mapping[str, str],
+    emptied: bool,
+    counts: list[Any],
+    *,
+    by_hash: bool = False,
+) -> tuple[Any, Any]:
+    """:func:`_held_in_version`'s two reads over one mapping of the table's parts (a version's, or a staged full's):
+    the held rows of the keys ``asked``, rail-typed, and with ``scoped`` the key and scope columns of every key's rows.
+    Each read's cost is added to ``counts``.
+
+    :param parts: the mapping's tables held in parts (``MappedVersion.parts``' shape)
+    :ptype parts: Mapping[str, TableParts]
+    :param table: the table
+    :ptype table: str
+    :param key: its key columns
+    :ptype key: Sequence[str]
+    :param asked: the keys whose held rows are read
+    :ptype asked: pyarrow.Table
+    :param keys: every key of the pass (the scoped read's)
+    :ptype keys: pyarrow.Table
+    :param schema: the held rows' rail schema
+    :ptype schema: pyarrow.Schema
+    :param scoped: whether to read the scoped rows too
+    :ptype scoped: bool
+    :param columns: the scoped read's columns
+    :ptype columns: Sequence[str]
+    :param casts: each key column compared by value with its SQL type
+    :ptype casts: Mapping[str, str]
+    :param emptied: no held row is read (:func:`holds_no_row`)
+    :ptype emptied: bool
+    :param counts: each read's cost, appended to (the caller's function-local list)
+    :ptype counts: list[KeyedCounts]
+    :param by_hash: a part that does not say it is in key order is probed whole by hash, counted; False refuses it
+    :ptype by_hash: bool
+    :return: the held rows; the scoped rows, or None
+    :rtype: tuple[pyarrow.Table, pyarrow.Table | None]
+    """
+    held = schema.empty_table()
+    if not holds_no_row(asked.num_rows, emptied):
+        found = mapped_keyed_rows(
+            parts, table, key, asked, columns=schema.names, casts=casts, by_hash_unordered=by_hash
+        )
+        counts.append(found.counts)
+        held = rail_typed(found.rows, dict(zip(schema.names, schema.types, strict=True)), schema)
+    mine = None
+    if scoped:
+        read = mapped_keyed_rows(parts, table, key, keys, columns=list(columns), casts=casts, by_hash_unordered=by_hash)
+        counts.append(read.counts)
+        mine = read.rows
+    return held, mine
+
+
+def staged_prefix_rows_job(
+    staged: StagedFullParts, table: str, columns: tuple[str, ...], keys: bytes, out: tuple[str, ...]
+) -> bytes:
+    """the ``out`` columns of a staged full's rows under some key prefixes (``columns``, a leading part of the key, as
+    text): what a clear the table heard after its full reaches of the states not yet landed
+    (``CopyFollower._folded_rows_of_keys``). ``staged`` holds only the parts of the prefixes' states
+    (``SharedCopyStages.staged_full_parts``' ``values``), so the read is those states' own parts and no other: each
+    mapped, its prefix columns compared as text, the rows matched taken. Why the state's parts whole: a clear of a
+    state reaches every row of it, and its part is the landing's own cost (owner's ruling of 2026-12-14, a reload
+    lands state by state). A worker's job: plain data in, IPC out.
+
+    :param staged: the staged parts (:data:`StagedFullParts`), of the prefixes' states alone
+    :ptype staged: tuple
+    :param table: the table
+    :ptype table: str
+    :param columns: the prefix's key columns, in key order
+    :ptype columns: tuple[str, ...]
+    :param keys: the prefixes, ``columns`` as text, IPC
+    :ptype keys: bytes
+    :param out: the columns answered
+    :ptype out: tuple[str, ...]
+    :return: the rows, IPC
+    :rtype: bytes
+    """
+    _one_cpu()
+    asked = from_ipc(keys).select(list(columns))
+    found: list[Any] = []  # function-local: each part's rows matched
+    with _staged_full_parts(staged, table) as mapped:
+        held = mapped[table]
+        for name in held.names:
+            rows = held.rows[name]
+            probe = pa.table(
+                {
+                    **{column: pc.cast(rows.column(column), pa.string()) for column in columns},
+                    "_at": pa.array(np.arange(rows.num_rows, dtype=np.int64)),
+                }
+            )
+            hit = probe.join(asked, keys=list(columns), join_type="left semi")
+            found.append(rows.select(list(out)).take(hit.column("_at")))
+    if not found:
+        # no part of the states asked: no row (the caller adds none)
+        return ipc_bytes(pa.table({column: pa.array([], pa.string()) for column in out}))
+    return ipc_bytes(pa.concat_tables(found, promote_options="permissive"))
+
+
+@contextmanager
+def _staged_full_parts(staged: StagedFullParts, table: str) -> Iterator[Mapping[str, Any]]:
+    """a staged full's parts of ``table`` mapped as a version's mapping holds a table's (``MappedVersion.parts``):
+    the table's parts with their run lists and its columns recording its rule, its locator and its packs index, so
+    :func:`~threetears.core.collections.keyed_parts.mapped_keyed_rows` reads it as it reads a version. Each file is
+    mapped read-only, no row copied; the maps are let go on exit (a row read is a copy of its own,
+    ``keyed_parts.rows_taken``). The reload holds the files until it publishes; this worker reads them before.
+
+    :param staged: the staged full (:data:`StagedFullParts`)
+    :ptype staged: tuple
+    :param table: the table
+    :ptype table: str
+    :return: the mapping, by table name
+    :rtype: Iterator[Mapping[str, TableParts]]
+    """
+    parts, located, packed, columns = staged
+    maps: list[Any] = []  # function-local: every file mapped here, let go on exit
+
+    def mapped(path: str) -> Any:
+        source = pa.memory_map(path, "r")
+        maps.append(source)
+        return pa_ipc.open_file(source).read_all()
+
+    try:
+        rows = {name: mapped(path) for name, path in parts}
+        runs = {name: found for name, held in rows.items() if (found := run_list_of(held.schema.metadata)) is not None}
+        held: dict[str, Any] = {
+            table: TableParts(tuple(sorted(rows)), rows, runs, pa_ipc.read_schema(pa.py_buffer(columns)))
+        }
+        if located is not None:
+            held[f"{LOCATED_PREFIX}{table}"] = TableParts((WHOLE_PART,), {WHOLE_PART: mapped(located)}, {})
+        if packed is not None:
+            held[f"{PACKED_PREFIX}{table}"] = TableParts((WHOLE_PART,), {WHOLE_PART: mapped(packed)}, {})
+        yield held
+    finally:
+        for source in maps:
+            source.close()
 
 
 def merged_slot_plain(slot: PiecedSlot) -> _PlainSlot:

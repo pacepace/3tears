@@ -336,6 +336,7 @@ __all__ = [
     "record_version_above",
     "record_version_entries",
     "recorded_rule",
+    "reload_of_states",
     "ruled_schema",
 ]
 
@@ -8367,6 +8368,49 @@ class StagedReload:
             await asyncio.to_thread(self.segment.close)
 
 
+def reload_of_states(reload: Reloaded, scope: ReloadScope) -> Reloaded:
+    """a whole reload of a split table (staged unpacked, :meth:`SharedCopyBackend.reload_run`'s ``unpacked``) as a
+    per-scope reload of some of its scope values: their staged parts alone, swapped in for the version's parts of them
+    (:func:`_reloaded`); a value with no staged part has the version's parts of it taken out. Names, never rows.
+
+    :param reload: the whole reload of the table
+    :ptype reload: Reloaded
+    :param scope: the scope values published
+    :ptype scope: ReloadScope
+    :return: the per-scope reload
+    :rtype: Reloaded
+    :raises ValueError: for a reload that is not whole, or one staged with a locator or a packs index (its parts are
+        not a part a scope value, so none is published apart from the others)
+    """
+    if reload.scope is not None or reload.located is not None or reload.packed is not None:
+        raise ValueError(f"the reload of {reload.table} is not a whole reload staged a part a scope value")
+    names = {part_name(value) for value in scope.values}
+    return Reloaded(
+        table=reload.table,
+        parts=tuple(part for part in reload.parts if _scope_part(part[0]) in names),
+        located=None,
+        scope=scope,
+        rule=reload.rule,
+    )
+
+
+def _parts_rows(paths: Sequence[str]) -> int:
+    """the rows of some staged parts' files, each read off its file's footer and batch headers alone (memory mapped,
+    no column read). Blocking: on a thread.
+
+    :param paths: the files
+    :ptype paths: Sequence[str]
+    :return: their rows
+    :rtype: int
+    """
+    rows = 0
+    for path in paths:
+        with pa.memory_map(path, "r") as source:
+            reader = ipc.open_file(source)
+            rows += sum(reader.get_batch(at).num_rows for at in range(reader.num_record_batches))
+    return rows
+
+
 async def _staged(
     running: Coroutine[Any, Any, JobResult], rules: Mapping[str, PartRule], scopes: Mapping[str, ReloadScope]
 ) -> StagedReload:
@@ -8886,13 +8930,20 @@ class SharedCopyBackend:
         *,
         whole: Collection[str] = (),
         mark: int | None = None,
+        states: Mapping[str, ReloadScope] | None = None,
     ) -> Applied:
         """publish a reload the reload worker staged (:meth:`stage_reload`) on the version current now, in the apply
         worker: each reloaded table's staged parts in place of the version's (whole, or its scope values' parts),
-        ``pages`` (the changes to those tables applied since the reload was given) applied over them, then the
-        hooks, all in one version. A table in ``whole`` (a change since the reload replaced it whole) keeps that
-        change's rows, not the reload's. The staged parts are linked, never copied; ``staged`` stays its owner's to
-        close.
+        ``pages`` (the changes to those tables applied since the reload was given, and any change published with it)
+        applied over them, then the hooks, all in one version. A table in ``whole`` (a change since the reload replaced
+        it whole) keeps that change's rows, not the reload's. The staged parts are linked, never copied; ``staged``
+        stays its owner's to close.
+
+        With ``states``, only those scope values of each table named are published (:func:`reload_of_states`): their
+        staged parts in place of the version's parts of them, every other part of the table as the version holds it.
+        The staged reload's other parts stay staged, for a later publish. Why (the owner's ruling of 2026-12-14, a
+        reload lands state by state): a copy follower lands each state of a reload in the pass that finds it quiet,
+        with that pass's change, in one version; a state mid-change lands later.
 
         :param staged: the reload
         :ptype staged: StagedReload
@@ -8902,16 +8953,26 @@ class SharedCopyBackend:
         :ptype whole: Collection[str]
         :param mark: the mark published beside it; None keeps the version's
         :ptype mark: int | None
-        :return: what it published (its rows: the reload's and the changes')
+        :param states: each table of the reload published by scope, with the values published; None publishes every
+            table as staged
+        :ptype states: Mapping[str, ReloadScope] | None
+        :return: what it published (its rows: the reload's parts published and the changes')
         :rtype: Applied
-        :raises ValueError: as :func:`_reloaded`'s. Nothing is published on any failure; a per-scope reload staged under
-            a rule that is not its table's now is re-cut under it, never refused
+        :raises ValueError: as :func:`_reloaded`'s, or :func:`reload_of_states`'s. Nothing is published on any failure;
+            a per-scope reload staged under a rule that is not its table's now is re-cut under it, never refused
         """
         with self._measured():
             self._unknown(pages, whole)
             reloads = tuple(reload for reload in staged.reloads if reload.table not in set(whole))
+            rows = staged.rows
+            if states is not None:
+                reloads = tuple(
+                    reload_of_states(reload, states[reload.table]) for reload in reloads if reload.table in states
+                )
+                # the rows of the parts published, read off their files' footers (no row read), on a thread (IO)
+                rows = await asyncio.to_thread(_parts_rows, [path for reload in reloads for _, path in reload.parts])
             applied = await self._applied(pages, whole, mark, reloads)
-        return replace(applied, rows=applied.rows + staged.rows)
+        return replace(applied, rows=applied.rows + rows)
 
     @contextmanager
     def _measured(self) -> Iterator[None]:
@@ -9416,6 +9477,7 @@ class SharedCopyBackend:
         tables: Collection[str],
         scopes: Mapping[str, ReloadScope] = EMPTY,
         check: ApplyHooks | None = None,
+        unpacked: Collection[str] = (),
     ) -> Coroutine[Any, Any, StagedReload]:
         """a reload's staging in ``pool``'s worker (the reload lane's, never the apply worker): ``tables``' rows cut
         into parts by their rules now, written into the store and held there until :meth:`publish_reload`.
@@ -9433,6 +9495,9 @@ class SharedCopyBackend:
         :ptype scopes: Mapping[str, ReloadScope]
         :param check: hooks run in the reload worker over the staged tables (what they derive is dropped)
         :ptype check: ApplyHooks | None
+        :param unpacked: tables reloaded whole but staged a part a scope value, no packs index (as a per-scope
+            reload's are): published some scope values at a time (:meth:`publish_reload`'s ``states``)
+        :ptype unpacked: Collection[str]
         :return: the staging
         :rtype: Coroutine[Any, Any, StagedReload]
         :raises ValueError: for a table the copy does not hold, a keys page, a page of a table not reloaded, or a
@@ -9452,7 +9517,8 @@ class SharedCopyBackend:
             if scope.column not in self._schemas[table].names:
                 raise ValueError(f"{table} has no column {scope.column!r} to reload by")
         sent = [page for page in pages if page.rows.num_rows]
-        plan = replace(self._plan(sent, named), hooks=None)
+        plan = self._plan(sent, named)
+        plan = replace(plan, hooks=None, unpacked=plan.unpacked | (frozenset(unpacked) & named))
         rules = frozen((table, self._rules[table]) for table in sorted(named))
         running = pool.run(
             _reload_job,
