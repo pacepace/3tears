@@ -262,6 +262,43 @@ class TestAPieceThatGrows:
         assert store.refused == refused + 1
         assert store.status()["slots_open"] == 0
 
+    def test_workers_asking_at_once_while_the_server_answers_one_are_queued_never_refused(self, tmp_path: Path) -> None:
+        """Flips if workers asking the piece server at the same moment, while it answers another, are refused a
+        connection (reports, 2026-12-14: two process workers writing pieced results at once found the socket's queue
+        of one full, and macOS refused the connect: ``ConnectionRefusedError``, the cut's file failed). Every ask is
+        queued and answered once the server is free."""
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
+        slot = store.reserve_pieces(1 << 20, minimum=1 << 20)
+        asking = 16
+        begun = threading.Barrier(asking + 1)
+        answers: list[dict[str, Any]] = []
+        failed: list[BaseException] = []
+
+        def ask() -> None:
+            begun.wait()
+            try:
+                with multiprocessing.connection.Client(slot.address, family="AF_UNIX", authkey=slot.authkey) as asked:
+                    # a growth of a slot nobody holds: answered "refused" by the store, once it is free
+                    asked.send({"slot": "s-none", "piece": 0, "grow": 1})
+                    answers.append(asked.recv())
+            except OSError as error:
+                failed.append(error)
+
+        threads = [threading.Thread(target=ask) for _ in range(asking)]
+        # the store's book held here: the server takes one connection and waits on it, the rest connect meanwhile
+        with store._state:  # noqa: SLF001 -- the server made busy, as a long answer makes it
+            for thread in threads:
+                thread.start()
+            begun.wait()
+            # let every connect land while the server is busy (a refused one fails at once; a queued one waits)
+            threading.Event().wait(0.5)
+        for thread in threads:
+            thread.join(timeout=30)
+        assert failed == []
+        assert len(answers) == asking
+        assert all("refused" in answer for answer in answers)
+        store.discard(slot)
+
     def test_grow_to_under_the_piece_is_refused(self, tmp_path: Path) -> None:
         store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
         with pytest.raises(ValueError, match="grow_to"):

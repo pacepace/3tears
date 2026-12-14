@@ -361,6 +361,12 @@ _PIECE_MINIMUM_BYTES: Final = 64 << 20
 #: bytes the file then needs and this share more, so a file written in many batches asks again only as it passes that
 #: too. A copy's part is one batch (``shared_copy._Result.write``): it asks once
 _PIECE_GROWTH_DIVISOR: Final = 8
+#: the connections the piece server's socket queues while it answers one (``listen``'s backlog). WHY not
+#: ``multiprocessing.connection.Listener``'s default of 1 (reports, 2026-12-14): the server answers one worker at a
+#: time, and two process workers writing pieced results at once (a cold start's derived jobs, two a move) found the
+#: queue full; macOS refuses a connect to a full Unix socket queue at once (``ConnectionRefusedError``: the cut's file
+#: failed), where Linux blocks it. Each worker has at most one ask open, so this covers every worker of a pod's pools
+_PIECE_BACKLOG: Final = 128
 
 #: one pool job's result file may grow its piece to at most this share of the store's ``max_bytes``
 #: (:func:`result_grow_to`).
@@ -4001,7 +4007,7 @@ class _PieceServer:
         # the stopper starts here, with the server's own thread, never in the finalizer (:class:`_Stopper`)
         wakes = _stopper_wakes()
         self.authkey = os.urandom(32)
-        listener = multiprocessing.connection.Listener(family="AF_UNIX", authkey=self.authkey)
+        listener = multiprocessing.connection.Listener(family="AF_UNIX", backlog=_PIECE_BACKLOG, authkey=self.authkey)
         self.address: str = listener.address
         self._thread = threading.Thread(
             target=_serve_pieces, args=(weakref.WeakMethod(answer), listener), name="shared-arrow-pieces", daemon=True
