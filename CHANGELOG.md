@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cut's live full's table schemas, read without a row and held to `live.json`'s record
+
+**Added** (reports' file check after a pod roll, dev 2026-12-14: 969 of 1,075 cuts not checked). A replica learnt a
+derived table's columns only when it recomputed it, and a finished set recomputes nothing, so a fresh replica could
+not declare a merge of its files. `read_live_full_schemas(root, set_name, cut, keys)` (`file_set_files`) reads the
+cut's `live.json` by set and cut, then only the schemas of the full it names: one `stat` against the listed size, the
+file memory-mapped, each stream's schema message read and its batches stepped over, no row decoded. Each table asked
+is held to the digest the full's entry records (`defined`, in its recorded form: keyed against the schema and the
+key given, columns-only against the schema), and answered with the live version. A full whose entry records no
+definition, that holds no table asked, or whose stream is not its recorded definition raises `FullSchemaUnfitError`
+(new, a `ValueError`; crosses a worker whole). **Consumers:** reports' `enr.files_check` declares each report's
+derived tables from it, one read a report (its `plans/file-check-after-a-roll`).
+
 ### core: a cut's full reserves its own parts' bytes and grows as it writes; the piece server queues workers
 
 **Fixed** (reports' dev pods, 2026-12-14, after the 2026.11.03 history load: every cut of race detail was refused
