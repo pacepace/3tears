@@ -15,6 +15,7 @@ import asyncio
 import gc
 import multiprocessing.connection
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -235,6 +236,68 @@ class TestAPieceThatGrows:
         assert store.refused == refused + 1
         assert store.segments() == ()
         assert store.status()["slots_open"] == 0
+
+    def test_no_room_for_the_next_piece_names_the_bytes_needed_and_what_the_result_wrote_before(
+        self, tmp_path: Path
+    ) -> None:
+        """Flips if a result refused its next piece says only the store's answer: the refusal names the file's bytes
+        and the bytes the result's files held before it (reports, 2026-12-14: a refused cut must say what it needed,
+        never only the store's size)."""
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=12 << 20)
+        store.publish("v1", {TABLE: Parts(schema=_part(0).schema, parts={"p0": _part(0, rows=400_000)})})
+        refused = store.refused
+        # ~5.6 MB held of 12 MiB, and twelve parts of ~0.75 MB in pieces of 2 MiB: a piece finds no room part way
+        slot = store.reserve_pieces(2 << 20, minimum=2 << 20)
+        parts = {f"p{at}": _part(at) for at in range(12)}
+        with pytest.raises(SharedArrowFullError, match=r"needs \d+ bytes past the \d+ the result wrote") as full:
+            with slot.writing() as write:
+                write({TABLE: Parts(schema=_part(0).schema, parts=parts)})
+        store.discard(slot)
+        said = re.search(r"needs (\d+) bytes past the (\d+) ", str(full.value))
+        assert said is not None
+        needs, before = int(said.group(1)), int(said.group(2))
+        one_part = parts["p0"].nbytes // 2
+        assert needs > one_part
+        assert before > 2 * one_part
+        assert store.refused == refused + 1
+        assert store.status()["slots_open"] == 0
+
+    def test_workers_asking_at_once_while_the_server_answers_one_are_queued_never_refused(self, tmp_path: Path) -> None:
+        """Flips if workers asking the piece server at the same moment, while it answers another, are refused a
+        connection (reports, 2026-12-14: two process workers writing pieced results at once found the socket's queue
+        of one full, and macOS refused the connect: ``ConnectionRefusedError``, the cut's file failed). Every ask is
+        queued and answered once the server is free."""
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
+        slot = store.reserve_pieces(1 << 20, minimum=1 << 20)
+        asking = 16
+        begun = threading.Barrier(asking + 1)
+        answers: list[dict[str, Any]] = []
+        failed: list[BaseException] = []
+
+        def ask() -> None:
+            begun.wait()
+            try:
+                with multiprocessing.connection.Client(slot.address, family="AF_UNIX", authkey=slot.authkey) as asked:
+                    # a growth of a slot nobody holds: answered "refused" by the store, once it is free
+                    asked.send({"slot": "s-none", "piece": 0, "grow": 1})
+                    answers.append(asked.recv())
+            except OSError as error:
+                failed.append(error)
+
+        threads = [threading.Thread(target=ask) for _ in range(asking)]
+        # the store's book held here: the server takes one connection and waits on it, the rest connect meanwhile
+        with store._state:  # noqa: SLF001 -- the server made busy, as a long answer makes it
+            for thread in threads:
+                thread.start()
+            begun.wait()
+            # let every connect land while the server is busy (a refused one fails at once; a queued one waits)
+            threading.Event().wait(0.5)
+        for thread in threads:
+            thread.join(timeout=30)
+        assert failed == []
+        assert len(answers) == asking
+        assert all("refused" in answer for answer in answers)
+        store.discard(slot)
 
     def test_grow_to_under_the_piece_is_refused(self, tmp_path: Path) -> None:
         store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)

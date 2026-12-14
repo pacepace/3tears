@@ -601,9 +601,11 @@ class _SmallPieces:
         read: bool | str = True,
         result_pieces: int | None = None,
         tables: Mapping[str, Any] | None = None,
+        result_grow_to: int | None = None,
     ) -> JobResult:
         pieces = None if result_pieces is None else min(result_pieces, _SMALL_PIECE)
-        return await self._pool.run(job, *args, read=read, result_pieces=pieces, tables=tables)
+        grow_to = None if result_grow_to is None or pieces is None else max(pieces, result_grow_to)
+        return await self._pool.run(job, *args, read=read, result_pieces=pieces, tables=tables, result_grow_to=grow_to)
 
 
 async def test_a_cuts_keys_and_rows_past_one_piece_are_written_in_parts_and_read_back_as_the_same_rows(

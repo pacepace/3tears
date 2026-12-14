@@ -217,6 +217,7 @@ class MeasuringPool:
         read: bool | str = True,
         result_pieces: int | None = None,
         tables: Mapping[str, Any] | None = None,
+        result_grow_to: int | None = None,
     ) -> JobResult:
         """``job(context, *args)`` in a worker, as the pool runs it; its cost kept by its stage.
 
@@ -230,6 +231,8 @@ class MeasuringPool:
         :ptype result_pieces: int | None
         :param tables: tables handed to it, as the pool hands them; None for none
         :ptype tables: Mapping[str, Any] | None
+        :param result_grow_to: the most one piece may grow to, as the pool takes it; None for no growth
+        :ptype result_grow_to: int | None
         :return: its value and result, as the pool answered them
         :rtype: JobResult
         :raises LookupError: when the job is not a stage's of the update (``_JOB_STAGES``), before it runs
@@ -240,7 +243,9 @@ class MeasuringPool:
         if tables:
             self._handed += sum(int(getattr(table, "nbytes", 0)) for table in tables.values())
         try:
-            answered = await self._pool.run(job, *args, read=read, result_pieces=result_pieces, tables=tables)
+            answered = await self._pool.run(
+                job, *args, read=read, result_pieces=result_pieces, tables=tables, result_grow_to=result_grow_to
+            )
         except Exception as error:  # prawduct:allow prawduct/broad-except -- re-raised as itself; its cost kept first
             cost = job_cost(error)
             if cost is not None:
