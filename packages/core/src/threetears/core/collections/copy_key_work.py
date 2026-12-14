@@ -2156,7 +2156,7 @@ def merged_slot_plain(slot: PiecedSlot) -> _PlainSlot:
     :return: its fields
     :rtype: tuple[str, str, int, int, str, bytes, int]
     """
-    return (slot.root, slot.slot_id, slot.piece_bytes, slot.first_bytes, slot.address, slot.authkey, slot.grow_to)
+    return slot.plain()
 
 
 def merged_slot_of(plain: _PlainSlot) -> PiecedSlot:
@@ -2167,16 +2167,7 @@ def merged_slot_of(plain: _PlainSlot) -> PiecedSlot:
     :return: the slot
     :rtype: PiecedSlot
     """
-    root, slot_id, piece_bytes, first_bytes, address, authkey, grow_to = plain
-    return PiecedSlot(
-        root=root,
-        slot_id=slot_id,
-        piece_bytes=piece_bytes,
-        first_bytes=first_bytes,
-        address=address,
-        authkey=authkey,
-        grow_to=grow_to,
-    )
+    return PiecedSlot.of_plain(plain)
 
 
 @dataclass(frozen=True, slots=True)

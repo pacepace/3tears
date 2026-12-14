@@ -92,7 +92,7 @@ from threetears.core.collections.file_set_files import (
     written_totals,
 )
 from threetears.core.process_workers import JobCost, ProcessWorkers
-from threetears.core.shared_arrow import HandedTables, MappedSegment, SharedArrowStore, atables_bytes
+from threetears.core.shared_arrow import HandedTables, MappedSegment, SharedArrowStore, result_grow_to
 
 if TYPE_CHECKING:
     # the copy's type only: ``moved_rows`` imports this module, so this names it for the checker alone
@@ -107,6 +107,7 @@ try:
         CutFullRead,
         CutFullSpent,
         cut_full_rows_job,
+        cut_own_bytes,
         read_columns,
     )
 
@@ -601,8 +602,14 @@ class FileSetWriter:
                 (name, read_columns(columns, copy.schemas[name], scope_column, time_columns), columns, scope_column)
             )
         store = self._handoff
-        nbytes = await atables_bytes(copy.root, copy.version, [name for name, _scope in tables]) + _SLOT_SPARE_BYTES
-        slot = await store.areserve(nbytes)
+        # the read's result in pieces: the first sized to the cut's own parts, grown as the read writes past it (a
+        # table's rows of a pack or an unsplit table, ``cut_own_bytes``' why), never every scope's files reserved up
+        # front. A file past ``result_grow_to`` (a quarter of the store), or a store with no room for what is really
+        # written, is refused loudly, naming the bytes it needed; nothing is written and the caller's cut stays as it
+        # was
+        cut_bytes = await asyncio.to_thread(cut_own_bytes, copy.root, copy.version, list(tables), scope)
+        first = cut_bytes + _SLOT_SPARE_BYTES
+        slot = await store.areserve_pieces(first, grow_to=result_grow_to(store.max_bytes, first))
         try:
             answer, read_cost = await self._workers.run_costed(
                 cut_full_rows_job,
@@ -612,13 +619,15 @@ class FileSetWriter:
                 scope,
                 tuple(time_columns),
                 group_column,
-                (slot.root, slot.slot_id, slot.max_bytes),
+                slot.plain(),
             )
         except BaseException:
             await store.adiscard(slot)
             raise
         read = CutFullRead.of(answer)
         segment = await store.aclaim(slot)
+        reserved = 0 if segment is None else segment.reserved_bytes
+        written_bytes = 0 if segment is None else segment.nbytes
         try:
             rows: dict[str, Any] = {}
             if segment is not None:
@@ -642,7 +651,14 @@ class FileSetWriter:
         finally:
             if segment is not None:
                 await segment.aclose()
-        return CutFull(record=record, read=read, read_cost=read_cost, data_time=data_time)
+        return CutFull(
+            record=record,
+            read=read,
+            read_cost=read_cost,
+            data_time=data_time,
+            reserved_bytes=reserved,
+            written_bytes=written_bytes,
+        )
 
     async def write_version(
         self,

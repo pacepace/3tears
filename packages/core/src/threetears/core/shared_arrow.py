@@ -3085,6 +3085,35 @@ class PiecedSlot:
     authkey: bytes = field(repr=False)
     grow_to: int = 0
 
+    def plain(self) -> tuple[str, str, int, int, str, bytes, int]:
+        """the slot as plain data, what crosses to a ``process_workers`` job (it hands nothing else); :meth:`of_plain`
+        makes it again in the worker.
+
+        :return: its fields, in order
+        :rtype: tuple[str, str, int, int, str, bytes, int]
+        """
+        return (self.root, self.slot_id, self.piece_bytes, self.first_bytes, self.address, self.authkey, self.grow_to)
+
+    @classmethod
+    def of_plain(cls, plain: tuple[str, str, int, int, str, bytes, int]) -> PiecedSlot:
+        """:meth:`plain`'s slot again, in the worker.
+
+        :param plain: its fields, in order
+        :ptype plain: tuple[str, str, int, int, str, bytes, int]
+        :return: the slot
+        :rtype: PiecedSlot
+        """
+        root, slot_id, piece_bytes, first_bytes, address, authkey, grow_to = plain
+        return cls(
+            root=root,
+            slot_id=slot_id,
+            piece_bytes=piece_bytes,
+            first_bytes=first_bytes,
+            address=address,
+            authkey=authkey,
+            grow_to=grow_to,
+        )
+
     def write(self, tables: Mapping[str, Any]) -> int:
         """write the result's tables (in the worker), as :meth:`SegmentSlot.write` does, a piece at a time.
 
@@ -3134,6 +3163,8 @@ class _Pieces(_Place):
         self._segments = Path(slot.root) / _SEGMENTS_DIR
         self._index = 0
         self._bytes = slot.first_bytes
+        #: the bytes the result's earlier pieces' files hold: with :attr:`written`, what it wrote before a refusal
+        self._before = 0
         #: files begun in this piece (the one being written among them)
         self._begun = 0
         staging, descriptor = _locked_staging(self._segments, _piece_name(slot.slot_id, 0))
@@ -3185,7 +3216,11 @@ class _Pieces(_Place):
             {"slot": self._slot.slot_id, "piece": self._index, "staging": self._directory.name, "carried": path.name},
         )
         if "piece" not in answer:
-            raise SharedArrowFullError(f"{what}: {answer.get('refused', 'the slot is gone')}")
+            # the bytes really needed, beside the store's answer: the file's own, and what the result wrote before it
+            raise SharedArrowFullError(
+                f"{what} needs {needs} bytes past the {self._before + self.written} the result wrote before it: "
+                f"{answer.get('refused', 'the slot is gone')}"
+            )
         index = self._index + 1
         staging, descriptor = _locked_staging(self._segments, _piece_name(self._slot.slot_id, index))
         moved = staging / path.name
@@ -3199,6 +3234,7 @@ class _Pieces(_Place):
         self._unlock()
         self._directory, self._descriptor = staging, descriptor
         self._index, self._bytes, self._begun = index, int(answer["piece"]), 1
+        self._before += self.written
         self.written = 0
         return moved
 
@@ -3222,7 +3258,11 @@ class _Pieces(_Place):
             {"slot": self._slot.slot_id, "piece": self._index, "grow": needs},
         )
         if "piece" not in answer:
-            raise SharedArrowFullError(f"{what} needs {needs} bytes: {answer.get('refused', 'the slot is gone')}")
+            # the piece's only file: what the result wrote before it is its earlier pieces' files
+            raise SharedArrowFullError(
+                f"{what} needs {needs} bytes past the {self._before} the result wrote before it: "
+                f"{answer.get('refused', 'the slot is gone')}"
+            )
         self._bytes = int(answer["piece"])
         return path
 
@@ -3644,14 +3684,19 @@ class MappedSegment(MappedTables):
     store's files hold in memory however long a caller keeps a result. The first sweep after both removes them.
 
     :ivar nbytes: the bytes its files hold
+    :ivar reserved_bytes: the most bytes its slot held of the store's room while it was written: a slot's
+        ``max_bytes``, or a slot in pieces' pieces together at their peak (each reserved as the one before filled, or
+        grown for its file). Beside :attr:`nbytes`, what a caller logs to show its reservation is sized to what it
+        wrote, never its worst case
     :ivar files: table name -> its Arrow IPC file, for a publish that links it as a part (:class:`Parts`) while
         the segment is open: the version then holds the file after :meth:`close`
     """
 
-    def __init__(self, slot_id: str, path: Path, on_close: Callable[[str], object]) -> None:
+    def __init__(self, slot_id: str, path: Path, on_close: Callable[[str], object], *, reserved_bytes: int = 0) -> None:
         super().__init__(slot_id, path, lock=False, pin=True)
         self._on_close: Callable[[str], object] | None = on_close
         self.nbytes = directory_bytes(path)
+        self.reserved_bytes = reserved_bytes
         self.files: Mapping[str, Path] = MappingProxyType(
             {entry.name[: -len(_TABLE_SUFFIX)]: entry for entry in path.iterdir() if entry.name.endswith(_TABLE_SUFFIX)}
         )
@@ -3746,12 +3791,26 @@ class _OpenPieces:
     :ivar minimum: the least room a piece is reserved at
     :ivar names: its pieces so far, in order; replaced whole (under the store's lock) as a piece is added
     :ivar grow_to: the most one piece may grow to for a file of its own; ``piece_bytes`` or less for none
+    :ivar most_bytes: the most bytes its pieces were counted at together, at any one time (:meth:`note`): what the
+        result held of the store's room at its peak, said on the claimed result (``MappedSegment.reserved_bytes``)
     """
 
     piece_bytes: int
     minimum: int
     names: tuple[str, ...]
     grow_to: int = 0
+    most_bytes: int = 0
+
+    def note(self, slots: Mapping[str, int]) -> None:
+        """count the pieces' bytes now (``slots``, the store's open slots and pieces) toward :attr:`most_bytes`.
+        Called under the store's lock, after each change to a piece's count.
+
+        :param slots: the store's open slots and pieces, by name, at their counted bytes
+        :ptype slots: Mapping[str, int]
+        :return: nothing
+        :rtype: None
+        """
+        self.most_bytes = max(self.most_bytes, sum(slots.get(name, 0) for name in self.names))
 
 
 def _serve_pieces(answer: weakref.WeakMethod[Callable[[Mapping[str, Any]], dict[str, Any]]], listener: Any) -> None:
@@ -4752,6 +4811,7 @@ class SharedArrowStore:
                 piece = _piece_name(slot_id, 0)
                 self._slots = with_entries(self._slots, {piece: room})
                 opened = _OpenPieces(piece_bytes=piece_bytes, minimum=least, names=(piece,), grow_to=most)
+                opened.note(self._slots)
                 self._pieces = with_entries(self._pieces, {slot_id: opened})
             return room
 
@@ -4771,6 +4831,34 @@ class SharedArrowStore:
             address=server.address,
             authkey=server.authkey,
             grow_to=most,
+        )
+
+    async def areserve_pieces(
+        self, piece_bytes: int, *, minimum: int | None = None, grow_to: int | None = None
+    ) -> PiecedSlot:
+        """:meth:`reserve_pieces` from the event loop, on a thread (:func:`_off_loop_awaited`; a reserve sweeps the
+        store's directory first, and starts its piece server once): the same slot, the same errors. A caller cancelled
+        meanwhile has the slot, once reserved, discarded there.
+
+        WHY (reports' file cuts, 2026-12-14): a job run in the caller's own worker processes (not this store's pool,
+        whose ``run`` reserves pieces itself) reserved one slot at its worst case, and a cut whose whole read the
+        store could not hold beside its versions was refused every move. In pieces it holds what it writes.
+
+        :param piece_bytes: as :meth:`reserve_pieces`
+        :ptype piece_bytes: int
+        :param minimum: as :meth:`reserve_pieces`
+        :ptype minimum: int | None
+        :param grow_to: as :meth:`reserve_pieces`
+        :ptype grow_to: int | None
+        :return: the slot, to hand to the worker
+        :rtype: PiecedSlot
+        :raises SharedArrowFullError: when the store has less room than ``minimum``, after a sweep
+        :raises ValueError: as :meth:`reserve_pieces`
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.reserve_pieces, piece_bytes, minimum=minimum, grow_to=grow_to),
+            what="a cancelled shared Arrow result's pieces' reserve failed",
+            let_go=self.discard,
         )
 
     def _piece_room(self, piece_bytes: int, least: int) -> int | None:
@@ -4837,6 +4925,7 @@ class SharedArrowStore:
                 following = _piece_name(slot_id, index + 1)
                 self._slots = with_entries(self._slots, {following: room})
                 pieces.names = (*pieces.names, following)
+                pieces.note(self._slots)
             return room
 
         room = self._with_room(reserved)
@@ -4883,6 +4972,7 @@ class SharedArrowStore:
                 return None
             grown = min(pieces.grow_to, needs + needs // _PIECE_GROWTH_DIVISOR, room)
             self._slots = with_entries(self._slots, {name: grown})
+            pieces.note(self._slots)
             self._pieces_grown += 1
             return grown
 
@@ -4910,10 +5000,11 @@ class SharedArrowStore:
         """
         with self._state:
             if isinstance(slot, PiecedSlot):
-                self._join_pieces(slot.slot_id)
+                reserved = self._join_pieces(slot.slot_id)
             elif slot.slot_id not in self._slots:
                 raise KeyError(f"slot {slot.slot_id} is not open")
             else:
+                reserved = self._slots[slot.slot_id]
                 self._slots = without_entries(self._slots, (slot.slot_id,))
             path = self._segments / slot.slot_id
             written = path.is_dir()
@@ -4926,7 +5017,7 @@ class SharedArrowStore:
             self.sweep()
             return None
         try:
-            return MappedSegment(slot.slot_id, path, self._released)
+            return MappedSegment(slot.slot_id, path, self._released, reserved_bytes=reserved)
         except BaseException:
             self._released(slot.slot_id)
             raise
@@ -4948,14 +5039,14 @@ class SharedArrowStore:
             let_go=_closed_if_claimed,
         )
 
-    def _join_pieces(self, slot_id: str) -> None:
+    def _join_pieces(self, slot_id: str) -> int:
         """a slot in pieces is claimed: its pieces' files are joined under the slot's own name (renamed, never
         copied) and the pieces closed. Called under ``_state``, so no sweep sees a piece between.
 
         :param slot_id: the slot
         :ptype slot_id: str
-        :return: nothing
-        :rtype: None
+        :return: the most bytes its pieces were counted at together (:attr:`_OpenPieces.most_bytes`)
+        :rtype: int
         :raises KeyError: when the slot is not open
         """
         opened = self._pieces.get(slot_id)
@@ -4967,7 +5058,7 @@ class SharedArrowStore:
         target = self._segments / slot_id
         written = [self._segments / piece for piece in pieces if (self._segments / piece).is_dir()]
         if not written:
-            return
+            return opened.most_bytes
         os.rename(written[0], target)
         for joined in written[1:]:
             for entry in joined.iterdir():
@@ -4977,6 +5068,7 @@ class SharedArrowStore:
             joined.rmdir()
         self._pieces_used += len(pieces)
         _SLOT_PIECES.inc(len(pieces))
+        return opened.most_bytes
 
     def discard(self, slot: SegmentSlot | PiecedSlot) -> None:
         """close a slot nobody will claim (its job failed, was abandoned, or its worker died): whatever it holds goes,

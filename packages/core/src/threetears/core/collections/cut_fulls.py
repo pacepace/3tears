@@ -41,13 +41,13 @@ from threetears.core.arrow_keys import instant_seconds
 from threetears.core.collections.copy_parts import WHOLE_PART, part_scope, recorded_rule_of
 from threetears.core.few_values import few_values
 from threetears.core.process_workers import JobCost
-from threetears.core.shared_arrow import SegmentSlot, TablePartFiles, VersionFile, version_parts
+from threetears.core.shared_arrow import PiecedSlot, SegmentSlot, TablePartFiles, VersionFile, version_parts
 
 if TYPE_CHECKING:
     # the record's type only: ``file_sets`` imports this module, so this names it for the checker alone
     from threetears.core.collections.file_sets import FileSetVersion
 
-__all__ = ["CutFull", "CutFullRead", "CutFullSpent", "cut_full_rows_job", "read_columns"]
+__all__ = ["CutFull", "CutFullRead", "CutFullSpent", "cut_full_rows_job", "cut_own_bytes", "read_columns"]
 
 #: a cut table as it crosses to the worker: its name, the columns read (the copy's order), the columns written (the
 #: file set's order), and the column the cut slices it by (None: shipped whole in every cut)
@@ -113,12 +113,18 @@ class CutFull:
     :ivar read_cost: what the read job cost, measured in its worker (``process_workers.JobCost``)
     :ivar data_time: the version's data time as written: its rows' newest, never before the cut's last; the last with
         none; the write's own moment with neither
+    :ivar reserved_bytes: the most bytes the read's result held of the store's room as it was written (its first piece,
+        sized to the cut's own parts, :func:`cut_own_bytes`, and each piece it grew by: ``MappedSegment.
+        reserved_bytes``); 0 when the read wrote nothing
+    :ivar written_bytes: the bytes the read's result holds: the cut's rows as the full is written from them
     """
 
     record: FileSetVersion
     read: CutFullRead
     read_cost: JobCost
     data_time: datetime
+    reserved_bytes: int = 0
+    written_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +234,52 @@ def _newest_micros(seconds: Sequence[pa.Array]) -> int | None:
     return newest
 
 
+def cut_own_bytes(store_root: str, version: str, tables: Sequence[tuple[str, str | None]], scope: str | None) -> int:
+    """the bytes of the part files that hold the cut's rows alone, for the tables a full reads: what its read writes,
+    known before it reads (blocking: the version's manifest, and each split table's columns file's footer, one small
+    read). A table's parts of the cut's own scope (split by it, :func:`_split_by`); every file of a table shipped whole
+    in every cut (no scope column) and every file of a cut of every scope (``scope`` None), which are the cut's. A part
+    of many scopes (a pack), and a table not split by the scope, count nothing: the cut's share of them is known only
+    once read, and the result grows for it as it is written (:class:`~threetears.core.shared_arrow.PiecedSlot`).
+
+    **Why** (reports, dev 2026-12-14, after the 2026.11.03 history load): the read's result was reserved at every
+    file of its tables (``atables_bytes``), every scope's, though it writes one scope's rows. Race detail's cut asked a
+    4,152,008,156-byte slot of an 8,589,934,592-byte store holding two versions (about 4.6 GB), and every one of its
+    102 cuts was refused every move. This is the first piece's size; the read writes about it, and grows past it only
+    by what it writes.
+
+    :param store_root: the copy's store
+    :ptype store_root: str
+    :param version: the copy's version, held by the caller
+    :ptype version: str
+    :param tables: each table read and the column the cut slices it by (None: shipped whole)
+    :ptype tables: Sequence[tuple[str, str | None]]
+    :param scope: the cut's scope value; None for a cut of every scope
+    :ptype scope: str | None
+    :return: bytes
+    :rtype: int
+    :raises FileNotFoundError: when the version is gone
+    """
+    parts = version_parts(store_root, version)
+    own = 0
+    for name, scope_column in tables:
+        files = parts.get(name)
+        if files is None:
+            continue
+        whole = scope is None or scope_column is None
+        split = not whole and _split_by(files, scope_column)
+        own += sum(file.nbytes for file, alone in _wanted(files, scope, split) if whole or alone)
+    return own
+
+
+def _slot_of(plain: tuple[str, str, int] | tuple[str, str, int, int, str, bytes, int]) -> SegmentSlot | PiecedSlot:
+    """the result's slot again, in the worker, from :func:`cut_full_rows_job`'s plain ``slot``."""
+    if len(plain) == 3:
+        root, slot_id, max_bytes = plain
+        return SegmentSlot(root=root, slot_id=slot_id, max_bytes=max_bytes)
+    return PiecedSlot.of_plain(plain)
+
+
 def cut_full_rows_job(
     store_root: str,
     version: str,
@@ -235,7 +287,7 @@ def cut_full_rows_job(
     scope: str | None,
     time_columns: tuple[str, ...],
     group_column: str | None,
-    slot: tuple[str, str, int],
+    slot: tuple[str, str, int] | tuple[str, str, int, int, str, bytes, int],
 ) -> tuple[Any, ...]:
     """in a worker: a cut's every row of each table at ``version`` of the copy (a full), written into the slot a
     table at a time (the module's docstring).
@@ -257,8 +309,10 @@ def cut_full_rows_job(
     :ptype time_columns: tuple[str, ...]
     :param group_column: the column whose distinct values the answer names; None for none
     :ptype group_column: str | None
-    :param slot: the result's slot: the store's root, its id, its bytes
-    :ptype slot: tuple[str, str, int]
+    :param slot: the result's slot as plain data (``process_workers`` hands nothing else): a slot in pieces'
+        (:meth:`~threetears.core.shared_arrow.PiecedSlot.plain`, as :meth:`~threetears.core.collections.file_sets.
+        FileSetWriter.write_cut_full` reserves it), or one slot's root, id and bytes
+    :ptype slot: tuple
     :return: :class:`CutFullRead`'s fields as a plain tuple: the rows' names, the rows read, the rows written, the
         newest instant, the groups, and what it mapped and held
     :rtype: tuple
@@ -268,8 +322,7 @@ def cut_full_rows_job(
     seconds: list[pa.Array] = []
     groups: list[pa.Array] = []
     read = written_rows = mapped = most = 0
-    root, slot_id, max_bytes = slot
-    with SegmentSlot(root=root, slot_id=slot_id, max_bytes=max_bytes).writing() as step:
+    with _slot_of(slot).writing() as step:
         for index, (name, columns, written, scope_column) in enumerate(tables):
             files = parts.get(name)
             if files is None:

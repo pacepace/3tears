@@ -15,6 +15,7 @@ import asyncio
 import gc
 import multiprocessing.connection
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -234,6 +235,31 @@ class TestAPieceThatGrows:
         store.discard(slot)
         assert store.refused == refused + 1
         assert store.segments() == ()
+        assert store.status()["slots_open"] == 0
+
+    def test_no_room_for_the_next_piece_names_the_bytes_needed_and_what_the_result_wrote_before(
+        self, tmp_path: Path
+    ) -> None:
+        """Flips if a result refused its next piece says only the store's answer: the refusal names the file's bytes
+        and the bytes the result's files held before it (reports, 2026-12-14: a refused cut must say what it needed,
+        never only the store's size)."""
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=12 << 20)
+        store.publish("v1", {TABLE: Parts(schema=_part(0).schema, parts={"p0": _part(0, rows=400_000)})})
+        refused = store.refused
+        # ~5.6 MB held of 12 MiB, and twelve parts of ~0.75 MB in pieces of 2 MiB: a piece finds no room part way
+        slot = store.reserve_pieces(2 << 20, minimum=2 << 20)
+        parts = {f"p{at}": _part(at) for at in range(12)}
+        with pytest.raises(SharedArrowFullError, match=r"needs \d+ bytes past the \d+ the result wrote") as full:
+            with slot.writing() as write:
+                write({TABLE: Parts(schema=_part(0).schema, parts=parts)})
+        store.discard(slot)
+        said = re.search(r"needs (\d+) bytes past the (\d+) ", str(full.value))
+        assert said is not None
+        needs, before = int(said.group(1)), int(said.group(2))
+        one_part = parts["p0"].nbytes // 2
+        assert needs > one_part
+        assert before > 2 * one_part
+        assert store.refused == refused + 1
         assert store.status()["slots_open"] == 0
 
     def test_grow_to_under_the_piece_is_refused(self, tmp_path: Path) -> None:
