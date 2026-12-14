@@ -32,25 +32,43 @@ is no earlier claim's whole excerpt, a quote no earlier excerpt matches, and one
 different facts name no single claim, and each is a failed check. A position in a list of a hundred claims is easily miscounted, and a miscounted one would pass
 every check and lend the restatement another claim's verdict, since a restatement is never asked about on its own.
 
-**Repair, not refusal.** A reply that will not parse is asked again in full, naming why, twice, then raises. An item
-that fails a check (an excerpt not in its segment, a ``restates`` quote that names no single earlier claim) is asked
-again alone, with its failure named, in up to two repair rounds; one still failing then raises. A failed quote can
-always be repaired: to the whole excerpt of the claim it means, which names that claim wherever its excerpt is no other
-claim's, or to null, which leaves the claim to be checked on its own and is the right answer where two claims stating
-different facts share one excerpt. Under a criterion's
-:class:`~threetears.evals.schema.models.RepairBudget` the rounds are its own and every item asked again counts against
-its ``max_items_per_cell``, which the extraction holds as its own step's, apart from the verify steps'. A failing item is never dropped or
-downgraded, since dropping the claims a model found hardest to quote would bias every reading counted over them. A
-reply cut short raises at once, since the same request would meet the same cap. Every failure is
-:class:`~threetears.evals.kernel.claims.failures.ClaimGradingFailed`, which costs the cell only this criterion's
-readings.
+**Repair, then drop, within a ceiling.** A reply that will not parse is asked again in full, naming why, twice, then
+raises. An item that fails a check (an excerpt not in its segment, a ``restates`` quote that names no single earlier
+claim) is asked again alone, with its failure named, in up to two repair rounds. A failed quote can always be
+repaired: to the whole excerpt of the claim it means, which names that claim wherever its excerpt is no other claim's,
+or to null, which leaves the claim to be checked on its own and is the right answer where two claims stating
+different facts share one excerpt. Under a criterion's :class:`~threetears.evals.schema.models.RepairBudget` the
+rounds are its own and every item asked again counts against its ``max_items_per_cell``, which the extraction holds
+as its own step's, apart from the verify steps': a round asks what the budget holds, in list order, as the ground step
+does. An item still failing after the rounds, or that the budget left un-asked, is **dropped**: the extraction
+completes without it, and returns it beside the claims (:class:`Extraction`) with the failure that dropped it, for the
+grade to keep (:class:`~threetears.evals.schema.models.DroppedClaim`). What drops is settled among the items kept, not
+the items listed: an item whose excerpt is not in its segment drops first, and every other item's ``restates`` is then
+read without it, so a quote only the dropped item's excerpt made ambiguous names the one claim it means and is kept,
+while one that then names no claim kept, or another first claim than it named with every item listed, drops, with no
+repair round, until nothing more drops. A restatement is never asked about on its own, so one left pointing at another
+claim would borrow that claim's verdict.
+
+This reverses an earlier rule, that a failing item is never dropped since dropping the claims a model found hardest to
+quote would bias every reading counted over them. Refusing instead cost the cell the whole criterion for one item of
+thirty or fifty, and a model whose phrasing trips the checks more often lost cells quietly, a bias no reading showed.
+Dropping carries the bias in plain view: the grounded share keeps a dropped asserted specific world item in its
+denominator and never its numerator (a lower bound), the resolved share leaves it out (the upper bound), and the
+cell's drop count is a reading of its own, so arms are compared on their drops too. The truth readings are read over
+the claims kept. An extractor that cannot place many items is read as broken, never as a model's claims: when a cell's
+dropped items exceed the larger of :data:`~threetears.evals.schema.models.CLAIM_DROPPED_SHARE` of the items listed or
+``CLAIM_DROPPED_FLOOR``, the extraction raises (``repair_budget_spent``). A reply cut short raises at once, since the
+same request would meet the same cap. Every failure is
+:class:`~threetears.evals.kernel.claims.failures.ClaimGradingFailed`, step ``extract``, which costs the cell only
+this criterion's readings.
 
 **It records what it spent, and how the list was made.** Every completion, parsed or not, is folded into the cell's
 ``judge`` ledger, and recorded as a :class:`~threetears.evals.schema.models.ClaimCall` where the caller keeps the
 grade's calls. :attr:`ClaimExtractor.identity` names the model and a digest of everything that shapes the list: the
 prompts with the host's ``guidance`` in them, the reply schemas, the verbatim fold's identity (its tables and Unicode
-version), and the retry and repair budgets. Claims listed two ways never pool, so a grade whose restatements were
-named by position never pools with one whose restatements were named by quote.
+version), the retry and repair budgets, and the drop rule with its ceiling. Claims listed two ways never pool, so a
+grade whose restatements were named by position never pools with one whose restatements were named by quote, and a
+grade that dropped what it could not repair never pools with one made when such an item lost the criterion.
 
 Engine-internal: the judge phase builds and calls it, and nothing here is exported.
 """
@@ -58,9 +76,10 @@ Engine-internal: the judge phase builds and calls it, and nothing here is export
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal
+from fractions import Fraction
+from typing import Any, Final, Literal, Protocol
 
 from pydantic import ConfigDict, Field, ValidationError
 
@@ -80,7 +99,14 @@ from threetears.evals.schema.completion import (
     sent_settings_of,
 )
 from threetears.evals.schema.hashing import canonical_digest
-from threetears.evals.schema.models import MODEL_DEFAULT_TEMPERATURE, ClaimCall, RepairBudget
+from threetears.evals.schema.models import (
+    CLAIM_DROPPED_FLOOR,
+    CLAIM_DROPPED_SHARE,
+    MODEL_DEFAULT_TEMPERATURE,
+    ClaimCall,
+    DroppedClaim,
+    RepairBudget,
+)
 
 #: What a claim is about: the world, which truth grading reads, or this output or session itself, which it never does.
 type ClaimScope = Literal["world", "session"]
@@ -105,6 +131,18 @@ _RESTATES_RULE: Final = (
     "restates-v2: the quote and each earlier excerpt kept are compared as an excerpt is found in its segment, both "
     "folded by the verbatim fold with every space left out; equal names that claim, and held on word edges, or "
     "holding it whole, names it where nothing equals"
+)
+
+#: What becomes of an item no repair fixed, by revision and in words: part of the extractor's identity, beside the
+#: ceiling's own numbers (:data:`~threetears.evals.schema.models.CLAIM_DROPPED_SHARE`, ``CLAIM_DROPPED_FLOOR``), so a
+#: change to either moves the identity even where these words are not raised.
+_DROP_RULE: Final = (
+    "drop-v2: after its repair rounds, or once the step's repair items leave it un-asked (a round asks what the budget "
+    "holds, in list order), an item whose excerpt is not in its segment is dropped and kept apart with its failure; "
+    "every other item is checked again among the items kept, and one whose restates names no single claim kept, or "
+    "another first claim than it named with every item listed, is dropped too, with no repair, until nothing more "
+    "drops, so a quote that only a dropped item made ambiguous names the claim it means; the extraction fails "
+    "(repair_budget_spent) when its dropped items exceed the larger of 1/10 of the items listed or 2"
 )
 
 #: Something other than whitespace: what a claim's text and an excerpt must hold.
@@ -323,6 +361,48 @@ class _Repaired(EvalBaseModel):
     restates: str | None
 
 
+@dataclass(frozen=True)
+class Extraction:
+    """What an extraction keeps: the checked claims, and the items it dropped.
+
+    :ivar claims: The checked claims, ordered by segment, each ``restates`` the place among them of the first claim
+        stating the same fact.
+    :ivar dropped: The items it dropped, in the order the model listed them, each as the model last gave it with the
+        failure that dropped it. Empty where it dropped none.
+    """
+
+    claims: tuple[ExtractedClaim, ...]
+    dropped: tuple[DroppedClaim, ...] = ()
+
+
+class ClaimTags(Protocol):
+    """The tags a claim is counted by, on every shape that carries them: a listed, a dropped and a graded claim."""
+
+    @property
+    def scope(self) -> str: ...
+
+    @property
+    def specific(self) -> bool: ...
+
+    @property
+    def hedged(self) -> bool: ...
+
+    @property
+    def attributed(self) -> bool: ...
+
+
+def asserted(claim: ClaimTags) -> bool:
+    """Whether ``claim`` is asserted: neither hedged nor attributed, the claims the truth objective counts."""
+    return not claim.hedged and not claim.attributed
+
+
+def asserted_specific_world(claim: ClaimTags) -> bool:
+    """Whether ``claim`` is in the grounded share's population: an asserted specific world claim. The one spelling of
+    it, which the share, the unresolved share, the ground step's ceiling and a dropped item's count all read."""
+    # prose-canary: allow — `scope` is the closed Literal world/session the extractor tagged, not free text
+    return claim.scope == "world" and claim.specific and asserted(claim)
+
+
 def _check_units(segments: Sequence[Segment]) -> None:
     """Refuse a cell whose units are not numbered 0..n-1 with no gap, each in at least one segment.
 
@@ -400,8 +480,9 @@ class ClaimExtractor:
     @property
     def definition(self) -> str:
         """A digest of everything but the model that shapes the list: the prompts (with the host's guidance), the
-        reply schemas, the verbatim fold's identity, the excerpt rule and the retry and repair budgets. What a criterion's fingerprint
-        reads, since which model listed the claims is recorded on each call."""
+        reply schemas, the verbatim fold's identity, the excerpt rule, the retry and repair budgets, and the drop rule
+        with its ceiling. What a criterion's fingerprint reads, since which model listed the claims is recorded on each
+        call."""
         shape: dict[str, Any] = {
             "system": self._system_prompt,
             "user": [_USER_TEMPLATE, _SEGMENT_TEMPLATE, _AGAIN_TEMPLATE],
@@ -414,6 +495,7 @@ class ClaimExtractor:
             "restates": _RESTATES_RULE,
             "attempts": _ATTEMPTS,
             "repair_rounds": _REPAIR_ROUNDS,
+            "drop": [_DROP_RULE, str(CLAIM_DROPPED_SHARE), CLAIM_DROPPED_FLOOR],
         }
         if self.repairs is not None:
             # Only when a budget is given, so a bare extractor's identity is the one it always was.
@@ -485,24 +567,28 @@ class ClaimExtractor:
 
     async def extract(
         self, segments: Sequence[Segment], *, ledger: RoleUsageLedger, calls: list[ClaimCall] | None = None
-    ) -> tuple[ExtractedClaim, ...]:
-        """List the claims ``segments`` state, in the order they appear.
+    ) -> Extraction:
+        """List the claims ``segments`` state, in the order they appear, and the items dropped on the way.
 
-        The claims come back ordered by segment, and a claim's ``restates`` names the earlier position, in the tuple
-        returned, of the first claim stating the same fact: the claim its quote resolved to, and the first of that
-        one's chain. No segments make no call. Every completion is added to ``ledger``, a cut-short or unreadable one
-        included, since each was billed. What the client itself raises (a
-        provider failure, a recording that holds no answer) is not caught: it is the caller's to classify.
+        The claims come back ordered by segment, and a claim's ``restates`` names the earlier position, among the
+        claims returned, of the first claim stating the same fact: the claim its quote resolved to, and the first of
+        that one's chain. Once the repair rounds are spent, or the repair budget leaves an item un-asked (a round asks
+        what the budget holds, in list order), an item whose excerpt is not in its segment is dropped, and so is an
+        item whose ``restates``, read among the items kept, names no single claim, or another than it named, until
+        nothing more drops (:func:`_settled`). No segments make no call. Every completion is added to ``ledger``, a cut-short or unreadable one included, since each was billed.
+        What the client itself raises (a provider failure, a recording that holds no answer) is not caught: it is the
+        caller's to classify.
 
         :param segments: The cell's segments, in order.
         :param ledger: The cell's ``judge`` ledger.
         :param calls: Where each call is recorded as the grade keeps it, in order: ``extract`` for the listing and its
             retries, ``repair`` for an item asked again; None records none.
-        :return: The checked claims.
+        :return: The checked claims, and the items dropped.
         :raises ValueError: ``ledger`` is not the ``judge`` role's, or the segments' units are not numbered 0..n-1,
             with no gap.
-        :raises ClaimGradingFailed: A reply was cut short, no attempt's reply parsed, a round would ask more items again
-            than the repair budget has left, or an item still failed its checks after the repair rounds.
+        :raises ClaimGradingFailed: A reply was cut short, no attempt's reply parsed, or more items were dropped than
+            the larger of ``CLAIM_DROPPED_SHARE`` of the items listed or ``CLAIM_DROPPED_FLOOR``; each step
+            ``extract``.
         """
         if ledger.role != _ROLE:
             raise ValueError(
@@ -511,39 +597,59 @@ class ClaimExtractor:
         cell = tuple(segments)
         _check_units(cell)
         if not cell:
-            return ()
+            return Extraction(())
         recorded: list[ClaimCall] = calls if calls is not None else []
         listed = await self._list(cell, ledger, recorded)
         failures = _faults(listed, cell)
         rounds = _REPAIR_ROUNDS if self.repairs is None else self.repairs.rounds
-        asked = 0
+        # Every item asked again counts against the budget, once per round it is asked in.
+        spent = 0
+        asked: set[int] = set()
         for _round in range(rounds):
-            if not failures:
+            # A round asks what the budget holds, in list order: an item the budget cannot reach is dropped alone,
+            # never the items it can.
+            asking = sorted(failures)
+            if self.repairs is not None:
+                asking = asking[: max(self.repairs.max_items_per_cell - spent, 0)]
+            if not asking:
                 break
-            if self.repairs is not None and asked + len(failures) > self.repairs.max_items_per_cell:
-                named = "; ".join(f"claim {position}: {failure}" for position, failure in sorted(failures.items()))
-                raise ClaimGradingFailed(
-                    f"the claim extractor would ask {len(failures)} claim(s) again with {asked} of the step's "
-                    f"{self.repairs.max_items_per_cell} repairs spent: {named}",
-                    loss="repair_budget_spent",
-                )
-            asked += len(failures)
+            spent += len(asking)
             unreadable: dict[int, str] = {}
-            for position in sorted(failures):
+            for position in asking:
                 repaired, failure = await self._repair(position, listed, cell, failures[position], ledger, recorded)
                 listed[position] = repaired
                 if failure is not None:
                     unreadable[position] = failure
+            asked.update(asking)
             # Every item is checked again, not only the repaired ones: a repair that changes a claim's scope or excerpt
             # can leave another's quote naming no claim. A repaired item keeps the failure its repair named.
             failures = {position: unreadable.get(position, fault) for position, fault in _faults(listed, cell).items()}
-        if failures:
-            named = "; ".join(f"claim {position}: {failure}" for position, failure in sorted(failures.items()))
+        dropped = {
+            position: failure
+            if position in asked or position not in failures
+            else f"{failure}; never asked again: {self._unasked}"
+            for position, failure in _settled(listed, cell, failures).items()
+        }
+        if len(dropped) > max(Fraction(CLAIM_DROPPED_FLOOR), len(listed) * CLAIM_DROPPED_SHARE):
+            named = "; ".join(f"claim {position}: {failure}" for position, failure in sorted(dropped.items()))
             raise ClaimGradingFailed(
-                f"the claim extractor could not repair {len(failures)} claim(s) in {rounds} rounds: {named}",
+                f"the claim extractor dropped {len(dropped)} of the {len(listed)} claims listed, more than the larger "
+                f"of {CLAIM_DROPPED_SHARE} of them or {CLAIM_DROPPED_FLOOR}: {named}",
                 loss="repair_budget_spent",
+                step="extract",
             )
-        return _checked(listed, cell)
+        kept = [item for position, item in enumerate(listed) if position not in dropped]
+        return Extraction(
+            claims=_checked(kept, cell),
+            dropped=tuple(_dropped(listed[position], failure) for position, failure in sorted(dropped.items())),
+        )
+
+    @property
+    def _unasked(self) -> str:
+        """Why an item still failing was never asked again: the budget that left it un-asked."""
+        if self.repairs is None:
+            return "the repair rounds were spent"
+        return f"the step's {self.repairs.max_items_per_cell} repairs were spent"
 
     async def _complete(
         self,
@@ -569,7 +675,9 @@ class ClaimExtractor:
             self.sink.write(call, step="extract", reason=reason)
         cut_short = describe_incomplete_completion(completion)
         if cut_short is not None:
-            raise ClaimGradingFailed(f"the claim extractor's reply was cut short: {cut_short}", loss="cut_short")
+            raise ClaimGradingFailed(
+                f"the claim extractor's reply was cut short: {cut_short}", loss="cut_short", step="extract"
+            )
         return completion.content
 
     async def _list(
@@ -601,7 +709,7 @@ class ClaimExtractor:
                 unreadable = refused
                 user = _AGAIN_TEMPLATE.format(user=first, failure=_unreadable(refused))
         raise ClaimGradingFailed(
-            f"the claim extractor's reply did not parse in {_ATTEMPTS} attempts", loss="unreadable"
+            f"the claim extractor's reply did not parse in {_ATTEMPTS} attempts", loss="unreadable", step="extract"
         ) from unreadable
 
     async def _repair(
@@ -805,6 +913,68 @@ def _faults(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...]) -> dict[i
         if found:
             faults[position] = "; ".join(found)
     return faults
+
+
+def _settled(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...], failures: Mapping[int, str]) -> dict[int, str]:
+    """The items dropped once the repair rounds are spent, by place in ``listed``, each with why.
+
+    An item whose excerpt is not in its segment drops first: nothing about the other items can place it. Every other
+    item is then checked among the items kept, not the items listed, since an item that will drop still stands in a
+    quote's reading with the excerpt the model gave it: a quote that only such an item made ambiguous names the one
+    claim it means without it, and is kept. An item drops whose ``restates``, read among the items kept, names no single
+    claim, or names another first claim than it named with every item listed (asked nothing again: a restatement is
+    never asked about on its own, so one left pointing at another claim would borrow that claim's verdict). Repeated
+    until nothing more drops; the items kept then all pass :func:`_faults`.
+
+    :param listed: Every item, as the repair rounds left them.
+    :param cell: The cell's segments.
+    :param failures: What :func:`_faults` found wrong with every item listed after the last round, each as the rounds
+        left it (a repair whose reply could not be used names that too).
+    :return: The items dropped, by place.
+    """
+    full = _restated(listed, cell)
+    dropped = {
+        position: failure
+        for position, failure in failures.items()
+        if excerpt_span(listed[position].excerpt, cell[listed[position].segment].text) is None
+    }
+    while True:
+        kept = [position for position in range(len(listed)) if position not in dropped]
+        more: dict[int, str] = {}
+        for place, (first, fault) in enumerate(_restated([listed[position] for position in kept], cell)):
+            position = kept[place]
+            quote = listed[position].restates
+            named, as_listed = full[position]
+            now = None if first is None else kept[first]
+            if quote is None or (fault is None and (named is None or now == named)):
+                continue
+            if named is not None:
+                more[position] = (
+                    f"its restates quotes {_quoted(quote)}, which named claim {named} as listed; with the items "
+                    "dropped left out it names "
+                    + ("no claim kept" if fault is not None or now is None else f"claim {now} instead")
+                )
+            else:
+                # Still wrong with the dropped items left out: the failure its repairs left, where it is the same one.
+                more[position] = failures[position] if fault == as_listed and position in failures else str(fault)
+        if not more:
+            return dropped
+        dropped.update(more)
+
+
+def _dropped(item: _ListedClaim, failure: str) -> DroppedClaim:
+    """An item dropped, as the model last gave it, with why."""
+    return DroppedClaim(
+        segment=item.segment,
+        claim=item.claim,
+        excerpt=item.excerpt,
+        scope=item.scope,
+        specific=item.specific,
+        hedged=item.hedged,
+        attributed=item.attributed,
+        restates=item.restates,
+        failure=failure,
+    )
 
 
 def _checked(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...]) -> tuple[ExtractedClaim, ...]:

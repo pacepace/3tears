@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Protocol
 
 from threetears.evals.kernel.claims.derived import ClaimDerivation
 from threetears.evals.kernel.claims.grading import (
+    CriterionLoss,
     GradedCriterion,
     claim_evidence_digest,
     claim_payload_bytes,
@@ -705,7 +706,7 @@ def _kept_when_regraded(old: ClaimGrade, today: str, recorded: str | None) -> bo
 def apply_claim_regrade(
     result: EvalResult,
     inputs: ReproducibleClaimInputs,
-    regraded: Mapping[str, GradedCriterion | ClaimLoss],
+    regraded: Mapping[str, GradedCriterion | CriterionLoss],
     *,
     usage: list[RoleUsage],
     cost_usd: float | None,
@@ -727,7 +728,8 @@ def apply_claim_regrade(
 
     :param result: The stored result. Not mutated.
     :param inputs: What the re-grade read (:func:`current_claim_inputs`).
-    :param regraded: criterion -> its new grade, or its loss, for each of ``inputs.regrade``.
+    :param regraded: criterion -> its new grade, or its loss with the claim step that raised it, for each of
+        ``inputs.regrade``. A criterion graded again drops the step its earlier loss named.
     :param usage: The re-grade's judge-role usage rows.
     :param cost_usd: What it cost; ``None`` when any call went unpriced.
     :param losses: criterion -> the re-grade's own record of its calls and the failure that lost it, or a step of it;
@@ -755,6 +757,7 @@ def apply_claim_regrade(
         raise ValueError(f"a claims re-grade records losses for claim criteria {stray}, which it did not grade again")
     tallies = dict(result.claim_tallies)
     failures = dict(result.claim_failures)
+    steps = dict(result.claim_failure_steps)
     fingerprints = dict(result.claim_fingerprints)
     grades = {name: grade for name, grade in inputs.trace.claim_grades.items() if name not in regraded}
     replaced = kept_after_regrade(inputs)
@@ -768,9 +771,13 @@ def apply_claim_regrade(
         )
         fingerprints[name] = today[name]
         outcome = regraded[name]
-        if isinstance(outcome, str):
+        # The step that lost it before goes with the loss it named; a new loss names its own, where a step raised it.
+        steps.pop(name, None)
+        if isinstance(outcome, CriterionLoss):
             tallies.pop(name, None)
-            failures[name] = lost[name] = outcome
+            failures[name] = lost[name] = outcome.loss
+            if outcome.step is not None:
+                steps[name] = outcome.step
             continue
         if (graded_under := outcome.tally.criterion_fingerprint) != today[name]:
             raise ValueError(
@@ -808,6 +815,7 @@ def apply_claim_regrade(
         update={
             "claim_tallies": tallies,
             "claim_failures": failures,
+            "claim_failure_steps": steps,
             "claim_fingerprints": fingerprints,
             "claim_regrades": [*result.claim_regrades, record],
         }
@@ -818,7 +826,7 @@ def apply_claim_regrade(
 def apply_claim_rejudge(
     result: EvalResult,
     inputs: ReproducibleClaimInputs,
-    regraded: dict[str, GradedCriterion | ClaimLoss],
+    regraded: dict[str, GradedCriterion | CriterionLoss],
     *,
     usage: list[RoleUsage],
     cost_usd: float | None,
@@ -834,7 +842,8 @@ def apply_claim_rejudge(
 
     :param result: The stored result. Not mutated.
     :param inputs: What the re-judge read (:func:`reproducible_claim_inputs`).
-    :param regraded: criterion -> its new grade, or its loss, for each of ``inputs.regrade``; and its grade with its
+    :param regraded: criterion -> its new grade, or its loss with the claim step that raised it, for each of
+        ``inputs.regrade`` (a criterion graded again drops the step its earlier loss named); and its grade with its
         web step finished for each of ``inputs.web_steps``.
     :param usage: The re-judge's judge-role usage rows.
     :param cost_usd: What it cost; ``None`` when any call went unpriced.
@@ -851,17 +860,22 @@ def apply_claim_rejudge(
             f"a claims re-judge grades again {sorted({*inputs.regrade, *inputs.web_steps})}, and its outcomes name "
             f"{sorted(regraded)}"
         )
-    if whole := sorted(name for name in inputs.web_steps if isinstance(regraded[name], str)):
+    if whole := sorted(name for name in inputs.web_steps if isinstance(regraded[name], CriterionLoss)):
         raise ValueError(f"claim criteria {whole} had their web step finished, which never loses a criterion whole")
     if stray := sorted(set(losses or {}) - set(regraded)):
         raise ValueError(f"a claims re-judge records losses for claim criteria {stray}, which it did not grade again")
     tallies = dict(result.claim_tallies)
     failures = dict(result.claim_failures)
+    steps = dict(result.claim_failure_steps)
     lost: dict[str, ClaimLoss] = {}
     grades: dict[str, ClaimGrade] = {}
     for name, outcome in regraded.items():
-        if isinstance(outcome, str):
-            failures[name] = lost[name] = outcome
+        # The step that lost it before goes with the loss it named; a new loss names its own, where a step raised it.
+        steps.pop(name, None)
+        if isinstance(outcome, CriterionLoss):
+            failures[name] = lost[name] = outcome.loss
+            if outcome.step is not None:
+                steps[name] = outcome.step
             continue
         failures.pop(name, None)
         tallies[name] = outcome.tally
@@ -904,6 +918,7 @@ def apply_claim_rejudge(
         update={
             "claim_tallies": tallies,
             "claim_failures": failures,
+            "claim_failure_steps": steps,
             "claim_rescores": [*result.claim_rescores, rescore],
         }
     )
@@ -947,6 +962,9 @@ def settled_pending_claims(
     evidence = None if trace is None else trace.claim_evidence
     tallies = dict(result.claim_tallies)
     failures = dict(result.claim_failures)
+    # A pending criterion was tallied when it was held back, so no claim step lost it; and a trace that never landed
+    # is lost by none either.
+    steps = {name: step for name, step in result.claim_failure_steps.items() if name not in pending}
     for name in pending:
         if evidence is None:
             if lose_untraced:
@@ -966,7 +984,9 @@ def settled_pending_claims(
         failures.pop(name)
     if failures == result.claim_failures:
         return None
-    return result.model_copy(update={"claim_tallies": tallies, "claim_failures": failures})
+    return result.model_copy(
+        update={"claim_tallies": tallies, "claim_failures": failures, "claim_failure_steps": steps}
+    )
 
 
 def settle_pending_claims(

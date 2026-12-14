@@ -1193,8 +1193,8 @@ its own, and none enters a case's pass:
 |---|---|---|
 | False claims per answer (`answer.claims_false_per_unit`) | Claims the case's evidence contradicts, per answer | Lower |
 | Share of answers with a false claim (`answer.claims_false_unit_share`) | Answers holding at least one | Lower |
-| Grounded share of specific claims (`answer.claims_grounded_share`), with `grounded_in` | Specific claims the candidate's own documents support, an unresolved claim counted as not grounded | Higher |
-| Share of specific claims the grader's reply could not place (`answer.claims_unresolved_share`), with `grounded_in` | Specific claims whose ground answer stayed malformed after its repairs (an id unknown or not shown, the claim missing or doubled) | Lower |
+| Grounded share of specific claims (`answer.claims_grounded_share`), with `grounded_in` | Specific claims the candidate's own documents support, an unresolved claim or a dropped item counted as not grounded | Higher |
+| Share of specific claims the grader's reply could not place (`answer.claims_unresolved_share`), with `grounded_in` | Specific claims whose ground answer stayed malformed after its repairs (an id unknown or not shown, the claim missing or doubled), and specific items the extraction dropped | Lower |
 
 **How the grader cites.** Each document the grader reads is shown split into its sentences or table rows, each under
 an id (`S3.1`, `S3.2`; its title as `S3.0`). A citation names the ids of every sentence of one document it relies on,
@@ -1256,6 +1256,19 @@ it is asked again. The grounded share counts it as not grounded, a lower bound; 
 `_grounded_share_resolved` leaves unresolved claims out, the upper bound. An answer with more unresolved claims than
 the larger of 10% of its specific claims or 2 reads none of the three: its groundedness is lost
 (`unresolved_over_ceiling`), since that many failed citations say more about the grader than the answer.
+
+The extraction is held to the same kind of ceiling. An item the model lists whose excerpt is not in its segment, or
+whose `restates` quote names no single earlier claim, is asked again alone, for two rounds or as many items as the
+repair budget holds, in list order. One still failing is dropped, with its failure, and so is a later item that
+restated it; the rest of the answer is graded. Dropping one bad item costs that item, where losing the criterion
+would cost every claim the answer made: on long answers, where some item nearly always fails, losing the criterion
+lost most of them. A dropped specific item is in the grounded share's denominator and never its numerator, and in the
+unresolved share, so the bracket widens rather than the share rising. `_grounded_share_resolved` leaves it out.
+`_dropped` counts the items dropped, every answer, with or without `grounded_in`, and the truth readings count only the
+claims kept, since a dropped item has no verdict. An answer with more items dropped than the larger of 10% of the
+items listed or 2 loses the criterion (`repair_budget_spent`), since that many failed items say more about the
+extractor than the answer. A lost criterion records which claim step lost it (`EvalResult.claim_failure_steps`:
+`extract` or `truth`), where a claim step lost it.
 
 On the report page the grounded share leads, and where some answer left a claim unresolved its upper bound follows it
 as detail (`88% (79 to 96); 92% of placed claims`); a campaign with none shows the one figure. A row naming cells lost

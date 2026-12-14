@@ -356,9 +356,9 @@ def _resolved_mean(
     values: Sequence[float],
 ) -> float | None:
     """On a grounded share, the bracket's upper end: the mean of the criterion's grounded share of resolved claims
-    over the cells the arm's grounded share counted, each claim the grader's reply could not place left out rather than
-    counted as not grounded. None on any other reading, and where it reads as the grounded share does, so a campaign
-    with no claim left unresolved carries no bracket."""
+    over the cells the arm's grounded share counted, each claim the grader's reply could not place, and each item the
+    extraction dropped, left out rather than counted as not grounded. None on any other reading, and where it reads as
+    the grounded share does, so a campaign with no claim left unresolved and no item dropped carries no bracket."""
     if dimension != f"{criterion}_grounded_share" or not values:
         return None
     counted = {row.result_id for row in valued}

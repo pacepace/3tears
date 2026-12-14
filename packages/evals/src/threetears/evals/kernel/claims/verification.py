@@ -228,7 +228,13 @@ from pydantic import Field, ValidationError
 from threetears.evals.kernel.authored import strict_response_format
 from threetears.evals.kernel.capped_completion import call_ceiling, character_token_bound, text_token_bound
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
-from threetears.evals.kernel.claims.extraction import ExtractedClaim, claim_call, echo_chars, filler
+from threetears.evals.kernel.claims.extraction import (
+    ExtractedClaim,
+    asserted_specific_world,
+    claim_call,
+    echo_chars,
+    filler,
+)
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.host.apparatus import ApparatusError
 from threetears.evals.kernel.claims.verbatim import QUOTATION_MARK, VERBATIM_FOLD, unicode_property
@@ -250,6 +256,7 @@ from threetears.evals.schema.models import (
     EvidenceProvenance,
     EvidenceRef,
     GradedClaim,
+    KnownClaimFailureStep,
     KnownClaimLoss,
     document_precedence,
     PageBudget,
@@ -1893,7 +1900,11 @@ class ClaimVerifier:
             self.sink.write(recorded, step=step, reason=reason)
         cut_short = describe_incomplete_completion(completion)
         if cut_short is not None:
-            raise ClaimGradingFailed(f"the claim verifier's {role} reply was cut short: {cut_short}", loss="cut_short")
+            raise ClaimGradingFailed(
+                f"the claim verifier's {role} reply was cut short: {cut_short}",
+                loss="cut_short",
+                step=_failure_step(step),
+            )
         return completion.content, len(calls) - 1
 
     async def _ask_batch(
@@ -1959,7 +1970,9 @@ class ClaimVerifier:
                 refused = unusable
                 user = _AGAIN_TEMPLATE.format(user=first, failure=_unreadable(unusable))
         raise ClaimGradingFailed(
-            f"the claim verifier's {what} could not be used in {_ATTEMPTS} attempts", loss="unreadable"
+            f"the claim verifier's {what} could not be used in {_ATTEMPTS} attempts",
+            loss="unreadable",
+            step=_failure_step(step or role),
         ) from refused
 
     @staticmethod
@@ -2027,6 +2040,7 @@ class ClaimVerifier:
                     f"the claim verifier would ask {len(failing)} {step} claim(s) again with {asked} of the step's "
                     f"{self.repairs.max_items_per_cell} repairs spent: {_named(failing, checked)}",
                     loss="repair_budget_spent",
+                    step=_failure_step(written_as or step),
                 )
             # A ground round asks what the budget holds: a claim the budget cannot reach costs that claim alone,
             # never the claims it can.
@@ -2073,8 +2087,16 @@ class ClaimVerifier:
                 f"the claim verifier could not repair {len(failing)} claim(s) in {self.repairs.rounds} round(s): "
                 f"{_named(failing, checked)}",
                 loss="repair_budget_spent",
+                step=_failure_step(written_as or step),
             )
         return asked
+
+
+def _failure_step(step: ClaimStep) -> KnownClaimFailureStep | None:
+    """The claim step a criterion lost at ``step`` records (``EvalResult.claim_failure_steps``): ``truth`` for the truth
+    step and its re-ask; None for the ground and web steps, whose failures cost that step alone, recorded on the
+    verification and never the criterion, so no loss of theirs reaches a cell's failures."""
+    return "truth" if step in ("truth", "reask") else None
 
 
 def _over_ceiling(
@@ -2086,12 +2108,7 @@ def _over_ceiling(
     The ceiling is the larger of ``CLAIM_UNRESOLVED_SHARE`` of those claims and ``CLAIM_UNRESOLVED_FLOOR`` of them,
     over the grounded share's own population: a restatement counts as its original reads, as it does there.
     """
-    specific = [
-        position
-        for position, claim in enumerate(cell)
-        # prose-canary: allow — `scope` is the closed Literal world/session the extractor checked, not free text
-        if claim.scope == "world" and claim.specific and not claim.hedged and not claim.attributed
-    ]
+    specific = [position for position, claim in enumerate(cell) if asserted_specific_world(claim)]
     unresolved = [position for position in specific if checked[("ground", _original(position, cell))].fault is not None]
     if len(unresolved) <= max(Fraction(CLAIM_UNRESOLVED_FLOOR), len(specific) * CLAIM_UNRESOLVED_SHARE):
         return None

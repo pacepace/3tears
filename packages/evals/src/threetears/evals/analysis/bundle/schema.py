@@ -1052,10 +1052,10 @@ class JudgedArm(EvalDocumentModel):
         exclude_if=lambda value: value is None,
         description=(
             "On a grounded share (`<c>_grounded_share`) alone: the mean of `<c>_grounded_share_resolved` over the same "
-            "cells, the claims the grader's reply could not place (unresolved) left out rather than counted as not "
-            "grounded. The bracket's upper end, whose lower end is `mean`: detail beside it, never a figure in its own "
-            "right. None where it reads as `mean` does (no counted cell left a claim unresolved that moves it) and on "
-            "every other reading."
+            "cells, the claims the grader's reply could not place (unresolved) and the items the extraction dropped "
+            "left out rather than counted as not grounded. The bracket's upper end, whose lower end is `mean`: detail "
+            "beside it, never a figure in its own right. None where it reads as `mean` does (no counted cell left a "
+            "claim unresolved or dropped an item that moves it) and on every other reading."
         ),
     )
     sem: float | None = Field(

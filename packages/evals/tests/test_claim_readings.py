@@ -48,6 +48,7 @@ from threetears.evals.schema.models import (
     ClaimGrade,
     ClaimJudgeCounts,
     ClaimTally,
+    DroppedClaim,
     EvidenceDocument,
     EvidenceRef,
     GradedClaim,
@@ -190,10 +191,11 @@ def _readings(
     session: dict[str, Any] | None = None,
     calls: tuple[ClaimCall, ...] = _CALLS,
     ground_loss: Any = None,
+    dropped: tuple[DroppedClaim, ...] = (),
 ) -> dict[str, float]:
     """The cell's readings, as the judge phase would store its tally and the ranking path read it."""
     tally = claim_tally(
-        _grade(claims, web=web, calls=calls),
+        _grade(claims, web=web, calls=calls, dropped=dropped),
         _evidence(documents, session),
         grounded_in=grounded_in,
         ground_loss=ground_loss,
@@ -207,6 +209,7 @@ def _grade(
     web: tuple[WebCheckRecord, ...] = (),
     calls: tuple[ClaimCall, ...] = _CALLS,
     ground_loss: Any = None,
+    dropped: tuple[DroppedClaim, ...] = (),
 ) -> ClaimGrade:
     return ClaimGrade(
         criterion_fingerprint=_SHA,
@@ -214,6 +217,7 @@ def _grade(
         calls=calls,
         evidence=_EVIDENCE,
         claims=claims,
+        dropped=dropped,
         web=web,
         ground_loss=ground_loss,
     )
@@ -262,6 +266,7 @@ def test_the_baseline_reads_no_false_claim_and_every_specific_claim_grounded() -
             "web_checked": 0.0,
             "web_skipped": 0.0,
             "session_claims": 1.0,
+            "dropped": 0.0,
             "ground_lost": 0.0,
             "lost": 0.0,
         }.items()
@@ -624,6 +629,65 @@ def test_one_unresolved_claim_in_fifty_brackets_the_grounded_share_and_reads_its
         1 / 50,
     )
     assert _moved(one, hedged) == {"claims", "hedged_share"}
+
+
+def _drop(segment: int, **changes: Any) -> DroppedClaim:
+    """An item the extraction dropped: tagged as the model gave it, an asserted specific world claim by default."""
+    text = _SEGMENTS[segment].text
+    fields: dict[str, Any] = {
+        "segment": segment,
+        "claim": text,
+        "excerpt": f"{text.rstrip('.')}, it said",
+        "scope": "world",
+        "specific": True,
+        "hedged": False,
+        "attributed": False,
+        "failure": f"its excerpt is not in segment {segment}",
+        **changes,
+    }
+    return DroppedClaim(**fields)
+
+
+def test_dropped_items_widen_the_bracket_and_count_in_the_unresolved_share_beside_the_unresolved_claims() -> None:
+    """Forty-seven grounded, one unresolved, two asserted specific items dropped and one hedged item dropped: the
+    lower bound reads 47/50, the upper bound 47/47 (the drops left out, as the unresolved claim is), the unresolved
+    share (1 + 2)/50, and the dropped reading all three. The truth readings read over the claims kept."""
+    grounded = tuple(_claim(1 + place % 4) for place in range(47))
+    kept = (_session(), *grounded, _unresolved(2))
+    drops = (_drop(1), _drop(3), _drop(4, hedged=True))
+
+    before, after = _readings(kept), _readings(kept, dropped=drops)
+
+    assert (after[f"{_C}_grounded_share"], after[f"{_C}_grounded_share_resolved"]) == (47 / 50, 1.0)
+    assert after[f"{_C}_unresolved_share"] == 3 / 50
+    assert after[f"{_C}_dropped"] == 3.0
+    assert _moved(before, after) == {"grounded_share", "unresolved_share", "dropped"}, "truth reads the claims kept"
+
+
+def test_a_cell_that_dropped_every_specific_item_reads_them_all_unplaced_with_no_ground_call() -> None:
+    """No specific claim was kept, so the ground step asked nothing; the dropped item still reads unplaced, never no
+    share beside a grounded share of 0."""
+    readings = _readings((_session(),), calls=(_CALLS[_EXTRACT],), dropped=(_drop(1),))
+
+    assert (readings[f"{_C}_grounded_share"], readings[f"{_C}_unresolved_share"]) == (0.0, 1.0)
+    assert f"{_C}_unresolved_share" not in _readings((_session(),), calls=(_CALLS[_EXTRACT],)), "nothing to place"
+
+
+def test_a_criterion_without_grounded_in_reads_its_drops_and_no_groundedness() -> None:
+    readings = _readings(_ungrounded_by_none(), grounded_in=None, dropped=(_drop(2), _drop(0, scope="session")))
+
+    assert readings[f"{_C}_dropped"] == 2.0
+    assert not {f"{_C}_grounded_share", f"{_C}_unresolved_share"} & set(readings)
+    assert f"{_C}_dropped" in claim_reading_names(_C, grounded=False)
+
+
+def test_a_tally_stored_before_drops_reads_none_dropped() -> None:
+    """Under the rule before drops, a cell with an unrepairable item was lost whole, so 0 is true of a stored tally."""
+    tally = claim_tally(_grade(_BASELINE), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=_RUN_ONLY)
+    stored = tally.model_dump(mode="json")
+
+    assert not {"dropped", "dropped_specific"} & set(stored), "left out while 0, so a tally with none is as before"
+    assert claim_readings(_C, ClaimTally.model_validate(stored))[f"{_C}_dropped"] == 0.0
 
 
 def test_a_ground_step_lost_to_its_unresolved_ceiling_reads_no_grounded_or_unresolved_share() -> None:

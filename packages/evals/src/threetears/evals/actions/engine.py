@@ -2225,6 +2225,7 @@ def _lost_under_an_earlier_definition(eval_host: EvalHost, run_id: str, scope_id
             "id": str(uuid.uuid7()),
             "eval_run_id": copy.id,
             "claim_failures": {name: "provider_error"},
+            "claim_failure_steps": {},
             "claim_fingerprints": {name: _EARLIER_DEFINITION},
             "claim_cut": cut_of(evidence),
             "has_trace": True,

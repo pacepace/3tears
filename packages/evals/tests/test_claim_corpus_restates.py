@@ -178,10 +178,11 @@ async def test_the_score_over_the_corpus_gives_back_the_scripted_hits_misses_and
     nulled = 0
     for cell in cells:
         client = _FakeListingClient(_script(cell, turn, plan))
-        claims = await ClaimExtractor(cast(CompletionClient, client)).extract(
+        extraction = await ClaimExtractor(cast(CompletionClient, client)).extract(
             cell.segments, ledger=RoleUsageLedger(role="judge")
         )
-        scored.append((cell, claims))
+        assert extraction.dropped == (), "every scripted item passes its checks"
+        scored.append((cell, extraction.claims))
         nulled += client.nulled
 
     score = score_restates(scored)

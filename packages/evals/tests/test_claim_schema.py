@@ -32,6 +32,7 @@ from threetears.evals.run import quote_launch
 from threetears.evals.run.definition_digests import measured_template_digest, template_digest
 from threetears.evals.run.launch import TEMPLATE_FIELDS
 from threetears.evals.schema import (
+    CLAIM_FAILURE_STEPS,
     CLAIM_LOSSES,
     ClaimCriterion,
     PageBudget,
@@ -53,6 +54,7 @@ from threetears.evals.schema.models import (
     ClaimJudgeCounts,
     ClaimTally,
     DocumentDigest,
+    DroppedClaim,
     EvalResult,
     EvalTemplate,
     EvalTrace,
@@ -1055,6 +1057,63 @@ def test_a_loss_a_newer_build_added_is_read_from_its_document_and_written_back()
     }
 
     assert EvalResult.from_dict(document).to_dict() == document
+
+
+_DROPPED = DroppedClaim(
+    segment=1,
+    claim="A grapple ends when the grappler is knocked out.",
+    excerpt="ends when the grappler is knocked out",
+    scope="world",
+    specific=True,
+    hedged=False,
+    attributed=False,
+    failure="its excerpt is not in segment 1",
+)
+
+
+def test_a_dropped_item_round_trips_through_its_trace_with_its_failure_and_is_left_out_while_none_is() -> None:
+    trace = _claims_trace(claim_grades={"rules.claims": _grade(dropped=(_DROPPED,))})
+
+    assert EvalTrace.from_dict(trace.to_dict()).claim_grades["rules.claims"].dropped == (_DROPPED,)
+    assert "dropped" not in _grade().model_dump(mode="json"), "left out while empty, so a grade with none is as before"
+    with pytest.raises(ValidationError, match="rules.claims dropped item 0 names segment 5, of 2"):
+        _claims_trace(claim_grades={"rules.claims": _grade(dropped=(_DROPPED.model_copy(update={"segment": 5}),))})
+
+
+def test_a_tally_s_dropped_specific_items_are_among_its_dropped_items() -> None:
+    assert _tally(dropped=2, dropped_specific=1).dropped_specific == 1
+    with pytest.raises(ValidationError, match="dropped_specific"):
+        _tally(dropped=1, dropped_specific=2)
+
+
+def test_a_result_stored_at_15_32_reads_no_failure_step_and_no_drop() -> None:
+    """A loss stored before the step reads none, and a tally before drops none, which is true of each."""
+    lost = make_eval_result(id="res-1", scored_at=FIXED_AT, claim_failures={"rules.claims": "repair_budget_spent"})
+    tallied = make_eval_result(id="res-2", scored_at=FIXED_AT, claim_tallies={"rules.claims": _tally()})
+    for result in (lost, tallied):
+        document = {**result.to_dict(), "schema_minor": 32}
+        assert "claim_failure_steps" not in document, "left out while empty, so a result with none is as before"
+        read = EvalResult.from_dict(document)
+        assert read.claim_failure_steps == {}
+        assert all(tally.dropped == tally.dropped_specific == 0 for tally in read.claim_tallies.values())
+
+
+def test_a_failure_step_is_recorded_only_beside_its_loss_and_is_a_step_this_build_knows() -> None:
+    assert set(CLAIM_FAILURE_STEPS) == {"extract", "truth"}
+    lost = {"rules.claims": "repair_budget_spent"}
+    stepped = make_eval_result(claim_failures=lost, claim_failure_steps={"rules.claims": "truth"})
+    assert EvalResult.from_dict(stepped.to_dict()).claim_failure_steps == {"rules.claims": "truth"}
+    with pytest.raises(ValidationError, match="name the step that lost them, and the cell did not lose them"):
+        make_eval_result(claim_failure_steps={"rules.claims": "truth"})
+    with pytest.raises(ValidationError, match="'grounding' is not a claim failure step this build knows"):
+        make_eval_result(claim_failures=lost, claim_failure_steps={"rules.claims": "grounding"})
+    document = {
+        **make_eval_result(id="res-1", scored_at=FIXED_AT).to_dict(),
+        "schema_minor": CORE_SCHEMA_MINOR + 1,
+        "claim_failures": lost,
+        "claim_failure_steps": {"rules.claims": "grounding"},
+    }
+    assert EvalResult.from_dict(document).to_dict() == document, "a newer build's step is read and written back"
 
 
 # --- the launch --------------------------------------------------------------------------------------------------

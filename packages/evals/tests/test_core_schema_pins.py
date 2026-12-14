@@ -84,26 +84,26 @@ from threetears.evals.schema.versioning import (
 PINNED_CORE_SCHEMA_VERSION = 15
 
 #: The ``CORE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_CORE_SCHEMA_MINOR = 32
+PINNED_CORE_SCHEMA_MINOR = 33
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    # states the first hold the cap refused (``BudgetStop.refusal``, a ``HoldRefusal`` with its cause),
-    # states the first hold the cap refused (``BudgetStop.refused_hold``, ``left_for_hold``, ``refused_criterion``),
-    # after 15.31 gave a sweep's launch arguments ``spend_mode``.
-    "eval_action_job": "b82e0a0a1203f2c6e1d4c3d0706f9b4a47f7a0b1d1b96e955cf62df956be8b3f",
-    "eval_analysis_attempt": "0b4971eb6516694374784a6a60882e71fa5349dbfce97485226d57b18834de42",
-    "eval_generation_slot": "0ad1312200f9239752d82193f3279f609b6caa7a69dc23690be53609595561f2",
-    "eval_judge_temperature_check": "dfc88b20a388c2fe076a93aa52ea94db5528f37f5128c6ba5058671cbea88c41",
-    "eval_launch": "60cb50548e39f850c6a14d7693c26b7e83b53765b1391d52380328a1e8bb6ba5",
-    "eval_out_of_run_spend": "96737ce57a3e289df41e0553b1dc25978eafe7ede66bffeabf8fdbc68f7de4ba",
-    "eval_regrade_guard": "acf85ab2f88cd97ff78251a82c83365f01814ab5abed62d4493b04c0110eec66",
-    "eval_result": "8ede03c79c20bac122ef152ec170e08a6b69a8b9ea6d0fc0776ff0e38c0d4d40",
-    "eval_run": "3a9ef9e87757b020414eecdc3d0bb7a157b9b826c0938cbd4f11305d25a0b041",
-    "eval_schedule_fire": "0955d0d989a855a956d0dbc83203b9503bb60062721b89d5056e20a6de41cfaa",
-    "eval_second_judge_pass": "5b9154c8243468be8469bd157532c42543146113a51fdc804c77b9961cc44d51",
-    "eval_sweep": "52a2a930603ebe2d38fa29554d1ca6a6d520c70e7ae3441423a927b87ed8f6f4",
-    "eval_trace": "702d145106bb736d88b60dbe8e7af3f36c46fea15c6fe09ca957536808287973",
+    # Re-taken at 15.33, which drops an item the claim extraction cannot repair and counts it (``ClaimGrade.dropped``,
+    # ``ClaimTally.dropped``, ``dropped_specific``) and records the step that lost a criterion
+    # (``EvalResult.claim_failure_steps``); every type's ``schema_minor`` default moved with it.
+    "eval_action_job": "6ebcb1955fba487b7e8a92b2d396855e5f2e874b32482311994ed435c15ca5d8",
+    "eval_analysis_attempt": "814ffbd9e785b8de36a937f4ee70fd92987353cf3bf8143547608a79d33e348c",
+    "eval_generation_slot": "3ec15da796b410442e6385c598c73d22055fa1478e6dea59d57038483374dc1a",
+    "eval_judge_temperature_check": "a8de5975da63097498ebfc947d4269acec666f8ea896935a5a768ecfa081cbc2",
+    "eval_launch": "28634dae75d74b50acdcdbd1822cde10a115b1bc0e57ae9b839e24042fe45644",
+    "eval_out_of_run_spend": "2f851e86b82cb20e8f759c7965aa94a97dab717343ddf9876b6faca9309b396e",
+    "eval_regrade_guard": "bd1a8cf815f2ed0fa7d893f41217bc0881f4c8ff82c067d3bf0effd38a7d364c",
+    "eval_result": "d63adcc60dffe6715871a29775b18a387860be1045af916d39a32bb995e7de0b",
+    "eval_run": "2912fd0cdea2341554c0952980f11f10ada017306ef6f03acf11e2bb9310732b",
+    "eval_schedule_fire": "8249c3228f4a53dd0a71f1f99d006878841cfc98219f0e242eb1c1b471b987a6",
+    "eval_second_judge_pass": "06dd7e88662fd01402c455273305cfd842d138ea4f3481bb6225b14e92b8cf02",
+    "eval_sweep": "1c0126d650c7eb0840fc43b71668255f698eca0602df5adffb11c0972b3c4f36",
+    "eval_trace": "b12408a6aed8a3848f0885b96c617c3512d643c4e4234586e0cc0c49bc71b3c9",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving
