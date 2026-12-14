@@ -872,17 +872,19 @@ async def test_a_running_copy_hearing_a_reset_of_an_opted_in_table_reads_no_l3_a
     await asyncio.sleep(0.05)  # several looks at the volume: the full from before the reset is not taken
     assert "from before the reset at " + reset_at in world.follower.status().waiting_for_full[_RESET]
     assert world.copy(_RESET) == old
-    # writes go on: the other table is followed in every scope the wait does not hold (IL); VA, which the reset
-    # table's change heard names, is held whole: every table's VA rows stay as the label names them until the reload
-    world.write(_OTHER, [("VA", 0, 77), ("IL", 9, 9)])
+    # writes go on: the other table is followed in every scope the wait does not hold (TX, which the reset table held
+    # no row of); VA and IL, the states it held rows of before the reset, are held whole: every table's rows of them
+    # stay as the label names them until the reload (the owner's rulings of 2026-12-14)
+    world.write(_OTHER, [("VA", 0, 77), ("IL", 9, 9), ("TX", 4, 44)])
     world.write(_RESET, [("VA", 1, 222)])
     assert await world.follower.catch_up()
     stamp = world.follower.status().stamp
-    assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held and "state:IL" not in stamp.held
+    assert isinstance(stamp, PartialStamp) and {"state:VA", "state:IL"} <= stamp.held
+    assert "state:TX" not in stamp.held
     for name in (_OTHER, _PLAIN):
         copy = world.copy(name)
-        assert [row for row in copy if row[0] != "VA"] == [row for row in world.l3.held(name) if row[0] != "VA"]
-        assert [row for row in copy if row[0] == "VA"] == [row for row in before[name] if row[0] == "VA"]
+        assert [row for row in copy if row[0] == "TX"] == [row for row in world.l3.held(name) if row[0] == "TX"]
+        assert [row for row in copy if row[0] != "TX"] == [row for row in before[name] if row[0] != "TX"]
     assert world.copy(_RESET) == old
     # the writer's rebuild, at the reset: L3 as the reset left it, before the later write; stamped, its parts in the
     # fold's columns carrying an epoch the fold held (7, below the later write's)
@@ -1472,24 +1474,33 @@ def _current_with(world: _World, rows: list[tuple[Any, ...]]) -> None:
     assert world.copy(_RESET) == rows
 
 
-async def test_a_table_waiting_for_its_full_after_a_reset_keeps_serving_its_rows_and_holds_no_scope(
+async def test_a_table_waiting_for_its_full_after_a_reset_keeps_serving_its_rows_and_holds_only_its_states(
     _volume: Path,
 ) -> None:
     """Flips if, while a reset table waits for its full (its reach not named), the copy's label holds every scope
-    (0.96.1: the site blank) or the table's rows stop answering: the copy serves them as it held them, every other
-    table's scopes current. Once the full is reloaded the table is the writer's again."""
+    (0.96.1: the site blank), holds a state the table held no row of, or the table's rows stop answering: the copy
+    serves them as it held them; the states it held rows of (VA, IL) keep their label in every table until its reload
+    (the owner's ruling of 2026-12-14, over "holds no scope" of 2026-12-01 for this case), every other state current.
+    Once the full is reloaded the table is the writer's again."""
     world = _World(_volume)
     await world.started()
     before = world.copy(_RESET)
+    other_before = world.copy(_OTHER)
     world.l3.reset(_RESET, _AFTER_RESET)
     reset_at = world.log.reset(_RESET)
     world.lock.commit("state:VA", "state:IL")
     await world.follower.catch_up()
-    world.write(_OTHER, [("IL", 9, 9)])
+    world.write(_OTHER, [("IL", 9, 9), ("TX", 9, 9)])
     assert await world.follower.catch_up()
     assert _RESET in world.follower.status().waiting_for_full
-    assert world.same(_OTHER, _PLAIN)
-    _current_with(world, before)
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and set(stamp.held) == {"state:VA", "state:IL"}, stamp
+    assert world.copy(_RESET) == before
+    assert [row for row in world.copy(_OTHER) if row[0] != "TX"] == [row for row in other_before if row[0] != "TX"]
+    assert [row for row in world.copy(_OTHER) if row[0] == "TX"] == [
+        row for row in world.l3.held(_OTHER) if row[0] == "TX"
+    ]
+    assert world.same(_PLAIN)
     publish_full_manifest(
         _volume,
         term=2,
@@ -1834,7 +1845,8 @@ async def test_another_tables_change_applies_while_a_reset_table_stages_its_full
     _publish_reset_full(world, term=2)
     try:
         await slow.staging()
-        world.write(_OTHER, [("VA", 0, 4242), ("IL", 7, 77)])
+        # TX: a state the reset table held no row of, so not held for its reload (the owner's ruling of 2026-12-14)
+        world.write(_OTHER, [("TX", 0, 4242), ("TX", 7, 77)])
         began = time.monotonic()
         applied = await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
         took = time.monotonic() - began
@@ -1925,7 +1937,8 @@ async def test_a_backend_that_prepares_a_reload_does_it_outside_the_pass_lock_on
         assert len(prepared) == 1 and len(prepared[0]) == 1, "one reload, one stage"
         (stage,) = prepared[0]
         assert stage is not None and is_reload_stage(stage) and _RESET in stage
-        world.write(_OTHER, [("VA", 3, 3131)])
+        # TX: a state the reset table held no row of, so not held for its reload (the owner's ruling of 2026-12-14)
+        world.write(_OTHER, [("TX", 3, 3131)])
         assert await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
         assert world.same(_OTHER)
         assert world.copy(_RESET) == old
@@ -1947,7 +1960,8 @@ async def test_a_reset_heard_while_a_pass_leaves_scopes_out_applies_every_other_
     await world.started()
     old = world.copy(_RESET)
     world.write(_RESET, [("VA", 0, 900), ("IL", 0, 901)])
-    world.write(_OTHER, [("VA", 1, 902)])
+    # TX: a state the reset table held no row of, so not held for its reload (the owner's ruling of 2026-12-14)
+    world.write(_OTHER, [("TX", 1, 902)])
     # IL commits again between the pass's two reads of the stamp: its keys leave the stage
     world.lock.on_read = (world.lock.reads + 2, lambda: world.lock.commit("state:IL"))
     unstage = world.backend.unstage_keys
@@ -1978,7 +1992,8 @@ async def test_a_reset_heard_while_a_pass_stages_the_table_never_applies_its_sta
     await world.started()
     old = world.copy(_RESET)
     world.write(_RESET, [("VA", 0, 900)])
-    world.write(_OTHER, [("VA", 1, 902)])
+    # TX: a state the reset table held no row of, so not held for its reload (the owner's ruling of 2026-12-14)
+    world.write(_OTHER, [("TX", 1, 902)])
     stage_rows = world.backend.stage_rows
     reset = _on_the_loop(lambda: _reset_now(world, _AFTER_RESET))
 
@@ -2948,6 +2963,47 @@ async def test_a_label_never_names_an_epoch_while_rows_of_a_later_moment_are_rea
     assert not published, "a published copy version misstated its rows:\n" + "\n".join(published)
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
+
+
+async def test_a_reset_tables_states_keep_their_label_from_before_the_reset_until_its_reload(_volume: Path) -> None:
+    """Flips if, once a reset of an opted-in table is heard, the label moves a state the table held rows of before the
+    reset (VA, IL) to the reset's epoch while the copy still serves those rows (the owner's ruling of 2026-12-14, over
+    "a reset holds no scope" of 2026-12-01, for this case alone): each such state keeps the epoch the label held it at,
+    in every table, and another table's change of it waits with it; a state the table held no row of (TX) moves and
+    applies. Once the reload lands and a pass follows, nothing is held and the copy equals L3, nothing read from L3."""
+    world = _World(_volume)
+    await world.started()
+    before_label = world.follower.status().stamp
+    epochs = dict(before_label.epochs)
+    before = {name: world.copy(name) for name in (_OTHER, _PLAIN)}
+    await _waiting_for_full(world)
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and {"state:VA", "state:IL"} <= stamp.held, stamp
+    assert {scope: stamp.epochs.get(scope) for scope in ("state:VA", "state:IL")} == {
+        scope: epochs[scope] for scope in ("state:VA", "state:IL")
+    }, f"a reset state's label moved past {epochs} while the copy served its rows from before the reset: {stamp!r}"
+    assert "state:TX" not in stamp.held
+
+    world.write(_OTHER, [("IL", 1, 811), ("TX", 2, 822)])
+    world.write(_PLAIN, [("IL", 1, 911), ("TX", 2, 922)])
+    await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and stamp.epochs.get("state:IL") == epochs["state:IL"], stamp
+    assert "state:TX" not in stamp.held
+    for name in (_OTHER, _PLAIN):
+        copy = world.copy(name)
+        assert [row for row in copy if row[0] != "TX"] == [row for row in before[name] if row[0] != "TX"], (
+            f"{name}'s rows of a state the reset holds changed under its held label"
+        )
+        assert [row for row in copy if row[0] == "TX"] == [row for row in world.l3.held(name) if row[0] == "TX"]
+
+    _publish_reset_full(world, term=2)
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, f"still held after the reload: {stamp!r}"
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
 
 
 class _StatesAsks:

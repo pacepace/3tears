@@ -10617,8 +10617,9 @@ class CopyFollower:
             if self._tables[name].scope is None:
                 continue
             if name in waiting:
-                # a load's wait or a full's reload names its states: held for that, whatever the files say
-                out -= self._held_states(name)
+                # a load's wait or a full's reload names its states, as a reset's wait does its table's: held for that,
+                # whatever the files say
+                out -= self._held_states(name) | self._reset_states(name)
             for entry in state.files_heard.values():
                 for scope in tuple(out if entry.states is None else out & entry.states):
                     if entry.version is None or entry.version <= bounds[scope]:
@@ -10713,7 +10714,8 @@ class CopyFollower:
         only in its row) holds no scope for what it cannot name: the copy keeps serving the table's rows as it holds
         them, the table's own mark (its generation, :attr:`_current_marks`) still at the epoch it holds them at, and
         every other table's scopes stay current. A table of no scope is labelled by its own mark, which a waiting table
-        never moves (:meth:`_catch_up`, :meth:`_relabel`).
+        never moves (:meth:`_catch_up`, :meth:`_relabel`). Except a reset (the owner's ruling of 2026-12-14): a table
+        reset and waiting for its full holds every state it held rows of before the reset (:meth:`_reset_states`).
 
         **Why** (Pace, 2026-12-01: stale is OK, missing is a P0): 0.96.1 held every scope for such a wait, so one table
         whose key names no state (``result_snapshots_by_id``) waiting on the writer held all 1,261 of the reports site's
@@ -10748,6 +10750,7 @@ class CopyFollower:
             scopes.update(
                 chain.from_iterable(entry.states for entry in state.files_heard.values() if entry.states is not None)
             )
+            scopes.update(self._reset_states(name))
             at = table.scope_in_key
             column = table.scope[0]
             # a batch parked for a load's wait names only the states the wait holds (_take); the keys a wait past the
@@ -10797,6 +10800,28 @@ class CopyFollower:
         if whole_waits:
             scopes.update(self._waiting_scopes(known, names=frozenset(whole_waits)))
         return frozenset(scopes)
+
+    def _reset_states(self, name: str) -> frozenset[str]:
+        """the states a table reset and waiting for its full held rows of before the reset: those it holds a version
+        of (:attr:`_state_versions`, metadata, no row read). Its rows of them are of before the reset, so no such
+        state's label moves to the reset's epoch, or past it, until the reload lands (:meth:`_waiting_scopes`), and
+        every table's rows of them are held with it (:meth:`_frozen_scopes`). Empty for any other wait, and for a table
+        that holds no version (read whole from L3 since its last load from the volume), as before.
+
+        **Why** (the owner's ruling of 2026-12-14, for this case alone, over that of 2026-12-01 in
+        :meth:`_waiting_scopes`: "a reset holds no scope, its table labelled by its own mark"): right after a reset was
+        heard the copy labelled the reset's states current at the reset's epoch while the waiting table still served
+        its rows from before it, and a reader going by a state's label alone was told those rows were current.
+
+        :param name: the table
+        :ptype name: str
+        :return: the states, as scopes
+        :rtype: frozenset[str]
+        """
+        after = self._states[name].full_after
+        if after is None or "reset" not in after.reasons:
+            return frozenset()
+        return frozenset(scope for scope in self._state_versions.get(name, frozen()) if scope is not None)
 
     def _held_states(self, name: str) -> frozenset[str]:
         """the states a waiting table's waits name and hold back, besides those its keys heard name: each load's
