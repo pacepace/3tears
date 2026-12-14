@@ -27,7 +27,7 @@ from threetears.core.arrow_keys import (
     rows_not_named,
     stored_instants,
 )
-from threetears.core.cache.base import stored_instant_text
+from threetears.core.collections.epoch_change import key_text
 
 KEY = ("state", "run_id", "geo", "at")
 START = datetime(2026, 11, 3, 23, tzinfo=UTC)
@@ -188,7 +188,7 @@ def test_greatest_at_keys_match_no_null_key_and_skip_a_key_of_null_values() -> N
 
 
 #: instants as the rail, change records, files and hand-typed keys spell them, and text that is no instant: each held
-#: to stored_instant_text, the one spelling a key is matched by
+#: to key_text's (``instant``), the one spelling the writer's fold and its records name a ``timestamptz`` key by
 _SPELLINGS = (
     "2026-11-03T23:59:00Z",
     "2026-11-03T23:59:00.000000+00:00",
@@ -224,14 +224,32 @@ _SPELLINGS = (
 )
 
 
-def test_stored_instants_spell_each_instant_as_stored_instant_text() -> None:
-    assert stored_instants(pa.array([*_SPELLINGS, None])).to_pylist() == [
-        *(stored_instant_text(text) for text in _SPELLINGS),
-        None,
+def _named(text: str) -> str:
+    """``text`` as an epoch record names a ``timestamptz`` key: a naive one read as UTC."""
+    return key_text(text, instant=True)
+
+
+def test_stored_instants_spell_each_instant_as_key_text() -> None:
+    assert stored_instants(pa.array([*_SPELLINGS, None])).to_pylist() == [*(_named(text) for text in _SPELLINGS), None]
+
+
+def test_a_column_of_naive_instants_alone_is_read_as_utc() -> None:
+    """every value with no offset (a warehouse export's rows, a delete marker of an Arrow timestamp key): Arrow's cast to
+    a naive instant takes the column whole, each read as UTC and spelled as key_text names it"""
+    naive = [
+        "2026-11-03T23:59:00",
+        "2026-11-03 23:59:00.000000",
+        "2026-11-03T23:59:00.5",
+        "2026-11-03T23:59",
+        "2026-11-03",
+        "1970-01-01 00:00:00",
     ]
+    pc.cast(pa.array(naive), pa.timestamp("us"))  # the column Arrow's cast takes whole
+    assert stored_instants(pa.array([*naive, None])).to_pylist() == [*(_named(text) for text in naive), None]
+    assert len({*stored_instants(pa.array(naive[:2])).to_pylist(), _named("2026-11-03T23:59:00Z")}) == 1
 
 
-def test_a_column_of_zoned_instants_alone_is_spelled_as_stored_instant_text() -> None:
+def test_a_column_of_zoned_instants_alone_is_spelled_as_key_text() -> None:
     """every value carrying its offset: the column is read by Arrow's own cast, held to the same reference"""
     zoned = [
         "2026-11-03T23:59:00Z",
@@ -244,8 +262,8 @@ def test_a_column_of_zoned_instants_alone_is_spelled_as_stored_instant_text() ->
         "2026-01-01T00:30:00+01:00",
     ]
     pc.cast(pa.array(zoned), pa.timestamp("us", tz="UTC"))  # the column Arrow's cast takes whole
-    assert stored_instants(pa.array(zoned)).to_pylist() == [stored_instant_text(text) for text in zoned]
-    stored = [stored_instant_text(text) for text in zoned]
+    assert stored_instants(pa.array(zoned)).to_pylist() == [_named(text) for text in zoned]
+    stored = [_named(text) for text in zoned]
     assert stored_instants(pa.array(stored)).to_pylist() == stored
 
 
