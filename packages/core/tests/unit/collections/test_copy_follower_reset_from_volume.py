@@ -2805,6 +2805,12 @@ async def test_a_reload_from_the_volume_keeps_its_budget(_volume: Path) -> None:
         return time.perf_counter() - began
 
     fixed = min([await reload_of([("VA", 0, 1)]) for _ in range(3)])
+    # Every timed reload, like the bare apply, replaces a copy holding the table already: an untimed reload fills it
+    # first. Why (2026-12-14): the first timed reload replaced the one-row reload's near-empty copy and the others the
+    # full table, so the budget rested on that one sample alone, set against a bare apply doing more; a pool host
+    # running other tests beside it put that one sample past the budget once in 261 tests. Each reload and its bare
+    # apply are taken back to back, in the same moment of the shared machine
+    await reload_of(big)
     took, baseline = [], []
     for _ in range(3):
         took.append(await reload_of(big))
