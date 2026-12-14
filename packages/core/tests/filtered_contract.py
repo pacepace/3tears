@@ -153,8 +153,8 @@ class FilteredReadContract(_HeldNotes):
     async def test_not_among_leaves_out_the_values_and_the_rows_holding_none(self, notes: Any) -> None:
         assert await self._ids(notes, RowFilter(not_among={"kind": ["memo"]})) == ["c", "d"]
 
-    async def test_not_among_no_values_leaves_out_nothing(self, notes: Any) -> None:
-        assert await self._ids(notes, RowFilter(not_among={"kind": []})) == ["a", "b", "c", "d", "e"]
+    async def test_not_among_no_values_leaves_out_only_the_rows_holding_none(self, notes: Any) -> None:
+        assert await self._ids(notes, RowFilter(not_among={"kind": []})) == ["a", "b", "c", "d"]
 
     async def test_not_null_reads_the_rows_holding_a_value(self, notes: Any) -> None:
         assert await self._ids(notes, RowFilter(not_null=["score", "kind"])) == ["a", "b", "c"]
@@ -296,6 +296,12 @@ class FilteredDeleteContract(_HeldNotes):
         )
         assert await notes.delete_where(NOTES.name, where) == 1
         assert await self._ids(notes, RowFilter()) == ["b", "c", "d", "e"]
+
+    async def test_not_among_no_values_deletes_the_rows_holding_a_value_and_keeps_those_holding_none(
+        self, notes: Any
+    ) -> None:
+        assert await notes.delete_where(NOTES.name, RowFilter(not_among={"kind": []})) == 4
+        assert await self._ids(notes, RowFilter()) == ["e"]
 
     async def test_a_filter_with_no_condition_is_refused_and_nothing_is_deleted(self, notes: Any) -> None:
         with pytest.raises(ValueError, match="truncate"):

@@ -111,7 +111,7 @@ class TestAPageInKeyOrder:
         statement, parameters = where_statement(
             _THINGS, _SCHEMAS.get, where, ["id", "tenant"], after=None, limit=5, newest_by=None
         )
-        assert " WHERE 1 = 0 AND 1 = 0 ORDER BY" in statement
+        assert " WHERE 1 = 0 AND `kind` IS NOT NULL AND 1 = 0 ORDER BY" in statement
         assert parameters == []
 
 

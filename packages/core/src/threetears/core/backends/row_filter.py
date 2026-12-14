@@ -7,7 +7,8 @@ kind, all of which a row must meet:
 ==============  ===========================================================================================
 ``equals``      column -> value: the column holds it; ``None`` matches a null
 ``among``       column -> values: the column holds one of them; no values name no row
-``not_among``   column -> values: the column holds none of them; a null column never matches
+``not_among``   column -> values: the column holds none of them; a null column never matches, so no values
+                names every row whose column holds a value
 ``not_null``    columns that hold a value
 ``like_any``    column -> patterns: the column matches one (``%`` any run, ``_`` any one character, by case)
 ``older_than``  column -> instant: the column is null or before it
@@ -417,8 +418,12 @@ def conditions(
     for name, values in where.among.items():
         written.append(spelling.one_of(schema, schema.column(name), values) if values else _NO_ROW)
     for name, values in where.not_among.items():
-        if values:
-            written.append(f"NOT ({spelling.one_of(schema, schema.column(name), values)})")
+        # a null column never matches, with values or with none: a filter that names a column is a condition
+        written.append(
+            f"NOT ({spelling.one_of(schema, schema.column(name), values)})"
+            if values
+            else f"{spelling.name(name)} IS NOT NULL"
+        )
     written += [f"{spelling.name(name)} IS NOT NULL" for name in where.not_null]
     for name, patterns in where.like_any.items():
         column = schema.column(name)

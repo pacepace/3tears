@@ -1141,7 +1141,7 @@ class FilteredReadingStore(Protocol):
 @runtime_checkable
 class FilterDeletingStore(Protocol):
     """A durable store that deletes the rows of one table that
-    :class:`~threetears.core.backends.row_filter.RowFilter` values name, without reading them.
+    :class:`~threetears.core.backends.row_filter.RowFilter` values name.
 
     For a delete no key list names: every row of a kind older than an instant, every row a parent no longer holds.
     The Postgres, SQLite and BigQuery stores conform, with the same answers. No method takes SQL. A store whose

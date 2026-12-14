@@ -2966,7 +2966,7 @@ class SqlL3Backend:
         The read is :func:`~threetears.core.keyed.point.read_nearest`'s: the filter's equality conditions are its
         pins, the rest its guards, and the order is pgvector's distance alone under the limit, so an
         approximate-nearest-neighbour index of the column answers it. pgvector answers no distance (NaN) for a row
-        of zeros under cosine and orders it last; such a row is left out here.
+        of zeros under cosine; such a row is left out of the rows ranked.
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -3013,6 +3013,9 @@ class SqlL3Backend:
         written = [f"{rest.name(name)} IS NULL" for name, value in where.equals.items() if value is None]
         written += conditions(where, schema, self._schemas.get, rest, with_equals=False)
         written.append(f"{rest.name(column)} IS NOT NULL")
+        if distance == "cosine":
+            # a row of zeros has no cosine distance: left out before the limit, so it never takes a nearer row's place
+            written.append(f"public.vector_norm({rest.name(column)}) > 0")
         rows = await read_nearest(
             self if conn is None else conn,
             table,

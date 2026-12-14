@@ -52,7 +52,8 @@ count existed for an append-only table, which no store here keeps).
   `packages/core/src/threetears/core/backends/row_filter.py`, with one field a kind of condition, all joined by AND:
   - `equals`: column -> value; `None` matches a null (as `DurableStore.scan` reads it).
   - `among`: column -> values; the column holds one of them. An empty set names no row.
-  - `not_among`: column -> values; the column holds none of them. A null column never matches (SQL's `NOT IN`).
+  - `not_among`: column -> values; the column holds none of them. A null column never matches (SQL's `NOT IN`), so no
+    values names every row whose column holds a value: still a condition, on every store.
   - `not_null`: columns that hold a value.
   - `like_any`: column -> patterns; the column matches one. `%` is any run, `_` any one character, matched by case;
     a pattern holding a backslash is refused, because the engines escape differently.

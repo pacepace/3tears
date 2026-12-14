@@ -58,6 +58,7 @@ class TestTheValue:
         assert RowFilter().names_every_row
         assert not RowFilter(not_null=["kind"]).names_every_row
         assert not RowFilter(among={"kind": []}).names_every_row
+        assert not RowFilter(not_among={"kind": []}).names_every_row
 
     def test_what_a_caller_gave_cannot_be_changed_through_the_filter(self) -> None:
         given = {"kind": ["a"]}
@@ -138,8 +139,8 @@ class TestAsPostgresReadsIt:
     def test_a_set_to_stay_out_of(self) -> None:
         assert _written(RowFilter(not_among={"kind": ["a"]})) == (['NOT ("kind" = ANY($1::text[]))'], [["a"]])
 
-    def test_a_set_to_stay_out_of_with_no_values_is_no_condition(self) -> None:
-        assert _written(RowFilter(not_among={"kind": []})) == ([], [])
+    def test_a_set_to_stay_out_of_with_no_values_names_the_rows_holding_a_value(self) -> None:
+        assert _written(RowFilter(not_among={"kind": []})) == (['"kind" IS NOT NULL'], [])
 
     def test_patterns_are_alternatives(self) -> None:
         assert _written(RowFilter(like_any={"kind": ["a%", "b_"]})) == (
