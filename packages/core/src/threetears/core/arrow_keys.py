@@ -29,7 +29,7 @@ every package's source off Acero.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -42,6 +42,7 @@ from threetears.interfaces.errors import PicklesWhole
 from threetears.core.frozen_state import EMPTY
 
 __all__ = [
+    "utc_micros",
     "instant_seconds",
     "CANONICAL_CASTS",
     "KEY_ORDER_MARK",
@@ -110,7 +111,7 @@ def _column_codes(columns: Sequence[pa.ChunkedArray | pa.Array]) -> tuple[np.nda
     return codes, max(len(encoded.dictionary), 1)
 
 
-def key_codes(tables: Sequence[pa.Table], key: Sequence[str]) -> list[np.ndarray]:
+def key_codes(tables: Sequence[pa.Table], key: Sequence[str], *, instants: Collection[str] = ()) -> list[np.ndarray]:
     """each table's rows' keys as int64 codes, one code a key: two rows of any of the tables hold the same code
     exactly when they hold the same key.
 
@@ -118,12 +119,18 @@ def key_codes(tables: Sequence[pa.Table], key: Sequence[str]) -> list[np.ndarray
     :ptype tables: Sequence[pa.Table]
     :param key: the key's columns
     :ptype key: Sequence[str]
+    :param instants: the key's ``timestamptz`` columns, each coded by its instant (:func:`utc_micros`), never its
+        text: one instant in any two spellings is one value, a sub-second apart two
+    :ptype instants: Collection[str]
     :return: each table's codes, a row's at its row number
     :rtype: list[np.ndarray]
     :raises ValueError: for no key column
+    :raises pyarrow.ArrowInvalid: for a value of an instant column that is no instant Arrow reads
     """
     if not key:
         raise ValueError("a key names at least one column")
+    if any(column in instants for column in key):
+        tables = [_instants_coded(table.select(list(key)), instants) for table in tables]
     combined: np.ndarray | None = None
     count = 1
     for column in key:
@@ -142,7 +149,7 @@ def key_codes(tables: Sequence[pa.Table], key: Sequence[str]) -> list[np.ndarray
     return [combined[start:end] for start, end in zip(bounds[:-1], bounds[1:], strict=True)]
 
 
-def rows_named(held: pa.Table, named: pa.Table, key: Sequence[str]) -> np.ndarray:
+def rows_named(held: pa.Table, named: pa.Table, key: Sequence[str], *, instants: Collection[str] = ()) -> np.ndarray:
     """the row numbers of ``held``'s rows whose key ``named`` holds: a left semi join's rows, by number.
 
     :param held: the rows looked in
@@ -151,8 +158,12 @@ def rows_named(held: pa.Table, named: pa.Table, key: Sequence[str]) -> np.ndarra
     :ptype named: pa.Table
     :param key: the key's columns
     :ptype key: Sequence[str]
+    :param instants: the key's ``timestamptz`` columns, each matched by its instant (:func:`utc_micros`), never
+        its text: one instant in any two spellings is one value, a sub-second apart two
+    :ptype instants: Collection[str]
     :return: the row numbers, ascending
     :rtype: np.ndarray
+    :raises pyarrow.ArrowInvalid: for a value of an instant column that is no instant Arrow reads
 
     Coded by ``named``'s values alone, a column at a time, the column naming the most distinct values first: its held
     values looked up (``index_in``) among them, and only the rows still holding a named value looked up in the next
@@ -163,6 +174,9 @@ def rows_named(held: pa.Table, named: pa.Table, key: Sequence[str]) -> np.ndarra
     """
     found = np.empty(0, dtype=np.int64)
     if held.num_rows and named.num_rows:
+        if any(column in instants for column in key):
+            held = _instants_coded(held.select(list(key)), instants)
+            named = _instants_coded(named.select(list(key)), instants)
         kinds = {column: held.schema.field(column).type for column in key}
         values = {column: pc.unique(named[column].cast(kinds[column])) for column in key}
         rows = np.arange(held.num_rows, dtype=np.int64)
@@ -206,7 +220,7 @@ def _places(values: pa.ChunkedArray | pa.Array, among: pa.Array) -> np.ndarray:
     return places
 
 
-def rows_not_named(held: pa.Table, named: pa.Table, key: Sequence[str]) -> pa.Array:
+def rows_not_named(held: pa.Table, named: pa.Table, key: Sequence[str], *, instants: Collection[str] = ()) -> pa.Array:
     """the row numbers of ``held``'s rows whose key ``named`` does not hold: a left anti join's rows, by number.
 
     :param held: the rows looked in
@@ -215,11 +229,14 @@ def rows_not_named(held: pa.Table, named: pa.Table, key: Sequence[str]) -> pa.Ar
     :ptype named: pa.Table
     :param key: the key's columns
     :ptype key: Sequence[str]
+    :param instants: as :func:`rows_named`
+    :ptype instants: Collection[str]
     :return: the row numbers, ascending, as an int64 array (what ``Table.take`` takes)
     :rtype: pa.Array
+    :raises pyarrow.ArrowInvalid: for a value of an instant column that is no instant Arrow reads
     """
     kept = np.ones(held.num_rows, dtype=bool)
-    kept[rows_named(held, named, key)] = False
+    kept[rows_named(held, named, key, instants=instants)] = False
     return pa.array(np.flatnonzero(kept), pa.int64())
 
 
@@ -529,6 +546,70 @@ def zoned_instant_texts(values: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray |
 #: (``-1.5E-9``, ``0E-10``), the form :func:`decimal_texts` rewrites as plain digits
 #: an instant as :func:`~threetears.core.arrow_keys.stored_instants` spells it: in UTC (one with no offset read so)
 _SECONDS_ZONED_RE2: Final = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$"
+
+
+#: ISO text that names its offset; text that names none is the rail's UTC kept without its zone
+_ZONED_TEXT: Final = r"(Z|[+-]\d\d(:?\d\d)?)$"
+
+
+def utc_micros(values: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray | pa.Array:
+    """a ``timestamptz`` column's instants as the int64 microseconds since the epoch in UTC, whatever spells them: ISO
+    text with ``Z``, with an offset, or with none (read as UTC), with or without a fraction; or a timestamp (a naive
+    one's storage is its wall clock, which is the rail's UTC). Two values are one instant exactly when their numbers
+    are equal: a sub-second apart stays apart. A null stays null. In Arrow's kernels, never a Python object a value.
+
+    The one reading every comparer of instants takes: a full's fingerprint and the writer's drift sample
+    (``volume_fulls``' ``instant`` kind), and every match told its instant columns (:func:`key_codes`,
+    :func:`rows_named`, :func:`rows_not_named`).
+
+    **Why** (cobalt dev 2026-12-14). A copy keeps a ``timestamptz`` column as text in the spelling of whichever path
+    wrote the row: a warehouse export's rows with no zone, the rail's with ``Z``. Matched as text, one instant was two
+    values, and the files check counted 3,408 rows of one state's ``lsf_projections`` (every row of 36 runs) as
+    differing whose instants were equal to the microsecond.
+
+    **Never a guess.** A text Arrow's ISO parse does not take (no instant, a fraction past the microsecond) raises,
+    so a comparer never matches or passes over a value it could not read; unlike :func:`instant_seconds` (null) and
+    :func:`stored_instants` (kept as written), which answer for reads that may meet such text.
+
+    :param values: the column: text, a timestamp, or (an ``other`` column a fingerprint renders by its number) any
+        type that casts to int64
+    :ptype values: pa.ChunkedArray | pa.Array
+    :return: the column as int64 microseconds; a null stays null
+    :rtype: pa.ChunkedArray | pa.Array
+    :raises pyarrow.ArrowInvalid: for a text that is no instant Arrow reads
+    """
+    held = values.type
+    if pa.types.is_string(held) or pa.types.is_large_string(held):
+        zoned = pc.match_substring_regex(values, _ZONED_TEXT)
+        values = pc.cast(
+            pc.if_else(zoned, values, pc.binary_join_element_wise(values, "+00:00", "")),
+            pa.timestamp("us", tz="UTC"),
+        )
+    elif pa.types.is_timestamp(held):
+        # a naive timestamp's storage is its wall clock, which is the rail's UTC: the same integer
+        values = pc.cast(values, pa.timestamp("us", tz=held.tz), safe=False)
+    micros: pa.ChunkedArray | pa.Array = pc.cast(values, pa.int64())
+    return micros
+
+
+def _instants_coded(table: pa.Table, instants: Collection[str]) -> pa.Table:
+    """``table`` with each of its columns ``instants`` names as :func:`utc_micros` reads it, every other column as
+    it is: what a match of rows compares, so one instant in two spellings is one value. A column ``instants`` names
+    that ``table`` does not hold is passed over (a caller names a table's instant columns, a match reads some).
+
+    :param table: the rows
+    :ptype table: pa.Table
+    :param instants: the ``timestamptz`` columns
+    :ptype instants: Collection[str]
+    :return: the rows, those columns as int64 microseconds
+    :rtype: pa.Table
+    :raises pyarrow.ArrowInvalid: for a text that is no instant Arrow reads
+    """
+    coded = table
+    for at, name in enumerate(table.column_names):
+        if name in instants:
+            coded = coded.set_column(at, pa.field(name, pa.int64()), utc_micros(table.column(at)))
+    return coded
 
 
 def instant_seconds(values: pa.ChunkedArray | pa.Array) -> pa.Array:

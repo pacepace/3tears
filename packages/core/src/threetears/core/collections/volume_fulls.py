@@ -128,7 +128,7 @@ try:
     import pyarrow.compute as pc
     import pyarrow.ipc as pa_ipc
 
-    from threetears.core.arrow_keys import instant_seconds
+    from threetears.core.arrow_keys import instant_seconds, utc_micros
     from threetears.core.collections.copy_parts import (
         TIER_BYTES,
         TIER_TARGET,
@@ -307,8 +307,6 @@ _HALF_MODULUS: Final = 1 << 64
 _STORED_INSTANT_FORMAT: Final = "%Y-%m-%dT%H:%M:%S+00:00"
 #: the rows a batch DuckDB scans a fingerprint's rows in: a batch a scan thread
 _SCAN_BATCH_ROWS: Final = 32_768
-#: ISO text that names its offset; text that names none is the rail's UTC kept without its zone
-_ZONED_TEXT: Final = r"(Z|[+-]\d\d(:?\d\d)?)$"
 
 
 class StaleTermError(RuntimeError):
@@ -363,18 +361,10 @@ def _canonical_column(values: Any, kind: str) -> Any:
     :rtype: pyarrow.ChunkedArray
     """
     held = values.type
-    textual = pa.types.is_string(held) or pa.types.is_large_string(held)
     if kind == "instant":
-        if textual:
-            zoned = pc.match_substring_regex(values, _ZONED_TEXT)
-            values = pc.cast(
-                pc.if_else(zoned, values, pc.binary_join_element_wise(values, "+00:00", "")),
-                pa.timestamp("us", tz="UTC"),
-            )
-        elif pa.types.is_timestamp(held):
-            # a naive timestamp's storage is its wall clock, which is the rail's UTC: the same integer
-            values = pc.cast(values, pa.timestamp("us", tz=held.tz), safe=False)
-        return pc.cast(pc.cast(values, pa.int64()), pa.string())
+        # the one reading of an instant every comparer takes (the files check's matches too), so a fingerprint, the
+        # drift sample and a match never read one spelling apart
+        return pc.cast(utc_micros(values), pa.string())
     if kind == "text" and pa.types.is_timestamp(held):
         utc = pc.cast(pc.cast(values, pa.timestamp("us", tz=held.tz), safe=False), pa.timestamp("us", tz="UTC"))
         return pc.strftime(utc, format=_STORED_INSTANT_FORMAT)

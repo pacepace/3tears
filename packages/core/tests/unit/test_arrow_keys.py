@@ -26,6 +26,7 @@ from threetears.core.arrow_keys import (
     rows_named,
     rows_not_named,
     stored_instants,
+    utc_micros,
 )
 from threetears.core.collections.epoch_change import key_text
 
@@ -285,6 +286,89 @@ def test_stored_instants_make_no_python_object_a_value() -> None:
     finally:
         tracemalloc.stop()
     assert peak < 256 << 10, f"{peak} bytes of Python objects for 50k instants"
+
+
+# -- a match told its instant columns: one instant in any spelling is one value ----------------------------------------
+
+#: one instant, as a warehouse export spells it (no zone), as the rail does (``Z``) and as a record does (``+00:00``),
+#: each with and without a fraction: the spellings a copy's text column holds of it (cobalt dev 2026-12-14)
+_ONE_INSTANT = (
+    "2026-11-03T21:49:00",
+    "2026-11-03T21:49:00Z",
+    "2026-11-03T21:49:00+00:00",
+    "2026-11-03T21:49:00.000000",
+    "2026-11-03T21:49:00.000Z",
+    "2026-11-03T21:49:00.000000+00:00",
+)
+
+
+def _runs(times: list[str | None], labels: list[str] | None = None) -> pa.Table:
+    """rows keyed by (run, data_time), a ``timestamptz`` column held as text, with a text column beside it."""
+    return pa.table(
+        {
+            "run": pa.array(range(len(times)), pa.int64()),
+            "data_time": pa.array(times, pa.string()),
+            "label": pa.array(labels if labels is not None else ["x"] * len(times), pa.string()),
+        }
+    )
+
+
+def test_one_instant_spelt_bare_z_or_offset_matches_when_told_it_is_an_instant() -> None:
+    """each spelling against every other: each row named and its key one code; as text only its own spelling
+    matches"""
+    for spelt in _ONE_INSTANT:
+        held = _runs([spelt] * len(_ONE_INSTANT))
+        named = _runs(list(_ONE_INSTANT))
+        whole = list(held.column_names)
+        assert rows_named(held, named, whole, instants={"data_time"}).tolist() == list(range(len(_ONE_INSTANT)))
+        assert len(rows_not_named(held, named, whole, instants={"data_time"})) == 0
+        ours, theirs = key_codes([held, named], ["run", "data_time"], instants=frozenset({"data_time"}))
+        assert ours.tolist() == theirs.tolist()
+        assert len(rows_named(held, named, whole)) == 1
+
+
+def test_instants_a_sub_second_apart_stay_apart() -> None:
+    """a microsecond, a millisecond and a microsecond past a second off, across spellings: never one value"""
+    held = _runs(["2026-11-03T21:49:00", "2026-11-03T21:49:00.5Z", "2026-11-03T21:49:01+00:00"])
+    named = _runs(["2026-11-03T21:49:00.000001Z", "2026-11-03T21:49:00.501", "2026-11-03T21:49:01.000001"])
+    assert rows_named(held, named, list(held.column_names), instants={"data_time"}).tolist() == []
+    ours, theirs = key_codes([held, named], ["data_time"], instants={"data_time"})
+    assert not set(ours.tolist()) & set(theirs.tolist())
+
+
+def test_a_column_not_named_an_instant_still_compares_as_text() -> None:
+    """``label`` holds two spellings of one instant: not named an instant, they are two values"""
+    held = _runs(["2026-11-03T21:49:00Z"], ["2026-11-03T21:49:00"])
+    named = _runs(["2026-11-03T21:49:00"], ["2026-11-03T21:49:00Z"])
+    assert rows_named(held, named, list(held.column_names), instants={"data_time"}).tolist() == []
+    assert rows_named(held, named, ["run", "data_time"], instants={"data_time"}).tolist() == [0]
+
+
+def test_a_null_instant_stays_a_null_equal_only_to_a_null() -> None:
+    held = _runs([None, "2026-11-03T21:49:00"])
+    named = _runs([None, None])
+    assert rows_named(held, named, ["run", "data_time"], instants={"data_time"}).tolist() == [0]
+    assert utc_micros(pa.array([None, "1970-01-01T00:00:01Z"], pa.string())).to_pylist() == [None, 1_000_000]
+
+
+@pytest.mark.parametrize("odd", ["not a time", "2026-11-03T21:49:00.123456789Z", ""])
+def test_an_instant_no_reading_takes_fails_loudly(odd: str) -> None:
+    """never matched and never passed over: the match raises"""
+    held = _runs(["2026-11-03T21:49:00Z", odd])
+    named = _runs(["2026-11-03T21:49:00Z", "2026-11-03T21:49:00Z"])
+    with pytest.raises(pa.ArrowInvalid):
+        rows_named(held, named, ["run", "data_time"], instants={"data_time"})
+    with pytest.raises(pa.ArrowInvalid):
+        key_codes([held, named], ["data_time"], instants={"data_time"})
+
+
+def test_instant_micros_reads_a_timestamp_and_its_text_alike() -> None:
+    """a naive timestamp is the rail's UTC kept without its zone, a zoned one its instant: both the text's number"""
+    at = datetime(2026, 11, 3, 21, 49, 0, 250_000)
+    text = utc_micros(pa.array(["2026-11-03T21:49:00.25", "2026-11-03T22:49:00.25+01:00"]))
+    naive = utc_micros(pa.array([at, at], pa.timestamp("us")))
+    zoned = utc_micros(pa.array([at.replace(tzinfo=UTC)] * 2, pa.timestamp("ms", tz="UTC")))
+    assert text.to_pylist() == naive.to_pylist() == zoned.to_pylist()
 
 
 # -- a k-way merge of parts each in key order (``merged_order``) ------------------------------------------------------
