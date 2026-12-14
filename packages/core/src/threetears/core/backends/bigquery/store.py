@@ -992,9 +992,10 @@ class BigQueryL3Backend:
         """the ``limit`` rows ``where`` names whose ``column`` is nearest ``vector``, each with its distance, nearest
         first (:class:`~threetears.core.backends.protocol.NearestReadingStore`).
 
-        One ``VECTOR_SEARCH`` job over the rows the filter names. BigQuery answers it through a vector index of the
-        column when the table has one that serves the filter, and compares every named row when it has none; the
-        choice is BigQuery's, and nothing here asks whether an index is ready.
+        One ``VECTOR_SEARCH`` job over the rows the filter names. The vector index the schema declares is the
+        Postgres store's: this store creates none. BigQuery answers through a vector index of the column when the
+        table was given one that serves the filter, and compares every named row when it has none; the choice is
+        BigQuery's, and nothing here asks whether an index is ready.
 
         :param table: the table
         :ptype table: str

@@ -5,12 +5,24 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-13 (the nearest-vector read).** Shown that the nearest-vector reader this repo already has
+(`read_nearest`) refuses a read that pins no column, and asked whether the new store contract should (1) allow an
+unpinned read through a statement of the store's own or (2) require a pin and reuse `read_nearest`: "2". Shown then
+that the no-whole-reads gate names the Postgres store's `fetch_nearest`, because it passes a `read_nearest` call only
+where the table and the pinned columns are written at the call and a store method is handed them at run time, and
+asked whether to (1) teach the gate that one shape, the store method refusing at run time a filter that pins no
+column and a column whose table declares no vector index, or (2) drop the store contract and leave vector search to
+Postgres alone: "1". Landed in `threetears.enforcement.no_whole_reads.walker` (`_store_nearest`, its tests in
+`packages/enforcement/tests/no_whole_reads/test_walker_store_nearest.py`) and
+`threetears.core.backends.row_filter.nearest_checked`. Plan: `build-plan-filtered-store-contracts.md`.
+
 **2026-12-13 (later).** Replaces the part of the entry below that says the keyed helpers run on BigQuery. Shown that
 every keyed helper sends Postgres-only SQL, that none runs on the SQLite store either, and asked whether to (A) port
 the keyed helpers to BigQuery and SQLite now or (B) add only the shared optional contracts and leave the keyed helpers
 on Postgres, as they are for SQLite: "B". Asked after that for an issue saying the keyed helpers need support on the
 other L3s where it applies ("it might not be possible on git l3"): issue 1506. Plan:
 `build-plan-filtered-store-contracts.md`.
+
 **2026-12-13 (the v0.96.7 ledger tests).** Shown that three tests of the whole suite fail on this branch and on a
 clean checkout of develop alike, because the tag v0.96.7 has no section in `CHANGELOG.md` or
 `packages/evals/MIGRATIONS.toml` (`packages/evals/tests/test_api_surface.py`, two tests;

@@ -292,6 +292,12 @@ _KEYED_PACKAGES: Final = ("threetears/core/keyed/", "threetears/interfaces/keyed
 #: as a keyed helper's is (:meth:`_ModuleWalk._inside_keyed_helper`)
 _STAMPING_HELPER_MODULES: Final = ("threetears/core/collections/gone_marks.py",)
 
+#: the Postgres store's nearest-vector read (:meth:`_ModuleWalk._store_nearest`): the module, the function, and the
+#: check that function calls before it reads
+_STORE_NEAREST_MODULE: Final = "threetears/core/backends/sql.py"
+_STORE_NEAREST_READER: Final = "SqlL3Backend.fetch_nearest"
+_STORE_NEAREST_CHECK: Final = "nearest_checked"
+
 #: the reads in a table's place every shared keyed read asks (``threetears.core.keyed._filters``), each answering a
 #: relation over the table it is handed (``table``, second) with that table's key and indexes: a versioned table's
 #: newest live versions, a stamped one's live rows (``versions_read``, ``newest_read``); ``live_read`` answers that
@@ -4777,6 +4783,9 @@ class _ModuleWalk(ast.NodeVisitor):
             if self._epoch_index_range(located):
                 # one range of the row-epoch index the table's declaration gives it: keyed whatever table it is
                 continue
+            if self._store_nearest(located, site):
+                # the Postgres store's own nearest-vector read, which refuses at run time what the walk cannot see
+                continue
             local = _on_a_local_database(call) or self._bound_to_a_local_database(call)
             if not local:
                 # a shared keyed read of a stamped L3 table answers its live rows alone: judged with the live guard
@@ -5111,6 +5120,44 @@ class _ModuleWalk(ast.NodeVisitor):
             and isinstance(element.args[0].value, str)
             and _EPOCH_LOWER_BOUND.fullmatch(element.args[0].value) is not None
             for element in where.elts
+        )
+
+    def _store_nearest(self, call: ast.Call, site: ast.Call) -> bool:
+        """whether a read is the Postgres store's own nearest-vector read (Pace 2026-12-13, "teach the gate this one
+        shape"): ``read_nearest`` called in :data:`_STORE_NEAREST_READER` of :data:`_STORE_NEAREST_MODULE`, ordered by
+        a literal ``Nearest(...)``, after that function has called :data:`_STORE_NEAREST_CHECK`.
+
+        The store reads whatever table, pins and vector column its caller names, so the walk reads none of them. The
+        check it calls first refuses, before any statement is sent, what the walk would have asked of a call written
+        out: a filter that pins no column by a value, and a column the table's schema declares no
+        approximate-nearest-neighbour index of. The read is then the pinned rows nearest a vector under its limit,
+        through a declared index, whatever table it is.
+
+        The same call anywhere else, in a function that does not call the check, or before the check, stays unseen.
+
+        :param call: a keyed helper call, its arguments resolved
+        :ptype call: ast.Call
+        :param site: the call as written, which holds its place in the function
+        :ptype site: ast.Call
+        :return: whether it is
+        :rtype: bool
+        """
+        function = self._function_node
+        if (
+            function is None
+            or _final(call) != "read_nearest"
+            or self._function != _STORE_NEAREST_READER
+            or not str(self.path).endswith(_STORE_NEAREST_MODULE)
+        ):
+            return False
+        nearest = next((keyword.value for keyword in call.keywords if keyword.arg == "nearest"), None)
+        if not (isinstance(nearest, ast.Call) and _final(nearest) == "Nearest"):
+            return False
+        return any(
+            isinstance(node, ast.Call)
+            and _final(node) == _STORE_NEAREST_CHECK
+            and node.lineno < site.lineno
+            for node in walk_tree(function)
         )
 
     def _source_bound(self, call: ast.Call, statement: HelperStatement, site: ast.Call) -> bool:

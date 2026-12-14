@@ -61,8 +61,12 @@ POINTS = TableSchema(
         Column("region", STRING_TYPE),
         Column("owner_id", STRING_TYPE, nullable=True),
         Column("place", VECTOR_TYPE, nullable=True, vector_dim=3),
+        Column("spare", VECTOR_TYPE, nullable=True, vector_dim=3),
     ],
-    indexes=(Index("flt_points_region", "region", "id"),),
+    indexes=(
+        Index("flt_points_region", "region", "id"),
+        Index("flt_points_place", "place", using="hnsw", ops={"place": "vector_cosine_ops"}),
+    ),
     l1_eviction=TEST_L1_TABLE,
 )
 
@@ -322,7 +326,7 @@ class FilteredDeleteContract(_HeldNotes):
 
 
 def _point(key: str, place: list[float] | None, **held: Any) -> dict[str, Any]:
-    return {"id": key, "region": "north", "owner_id": None, "place": place, **held}
+    return {"id": key, "region": "north", "owner_id": None, "place": place, "spare": None, **held}
 
 
 #: the rows every nearest-vector case ranks; from [1, 0, 0] the north ones are a, c, b in order of either distance
@@ -419,6 +423,8 @@ class NearestReadContract:
             await store.fetch_nearest(POINTS.name, "region", _FROM, _NORTH, limit=3)
         with pytest.raises(ValueError, match="no vector column 'nope'"):
             await store.fetch_nearest(POINTS.name, "nope", _FROM, _NORTH, limit=3)
+        with pytest.raises(ValueError, match="declares no vector index of 'spare'"):
+            await store.fetch_nearest(POINTS.name, "spare", _FROM, _NORTH, limit=3)
         with pytest.raises(ValueError, match="distance is one of"):
             await store.fetch_nearest(POINTS.name, "place", _FROM, _NORTH, limit=3, distance="manhattan")
 

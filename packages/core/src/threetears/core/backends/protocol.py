@@ -1202,7 +1202,8 @@ class NearestReadingStore(Protocol):
         nearest first.
 
         The read is pinned: ``where`` names at least one column by a value in ``equals``, the scope the rows are
-        ranked within. A row holding no vector is never answered, nor, under cosine, one holding only zeros, which
+        ranked within. The table's schema declares a vector index of ``column`` (``hnsw``, ``ivfflat``), which a
+        store that keeps indexes answers through; a read of a column with none is refused by every store. A row holding no vector is never answered, nor, under cosine, one holding only zeros, which
         has no direction. Rows at one distance come in no promised order. A store answers through an
         approximate-nearest-neighbour index of the column when the table has one, so the rows are the nearest that
         index finds.
@@ -1226,7 +1227,8 @@ class NearestReadingStore(Protocol):
         :return: each row, read-coerced, and its distance from ``vector``
         :rtype: list[tuple[dict[str, Any], float]]
         :raises ValueError: when the table is not registered, the filter or ``columns`` names what the store does
-            not hold, the filter pins no column, ``column`` is not a vector column, ``vector`` is not its width or
+            not hold, the filter pins no column, ``column`` is not a vector column or has no declared vector
+            index, ``vector`` is not its width or
             is all zeros under cosine, the distance is unknown, or ``limit`` is under one or past a page
         """
         ...

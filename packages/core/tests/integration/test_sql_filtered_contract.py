@@ -42,7 +42,13 @@ async def store(db_container: str) -> AsyncIterator[SqlL3Backend]:
     for schema in _SCHEMAS:
         table = schema.to_sqlalchemy_table(metadata)
         ddl.append(str(CreateTable(table).compile(dialect=dialect)))
-        ddl.extend(str(CreateIndex(index).compile(dialect=dialect)) for index in table.indexes)
+        # a vector index is declared, which the store asks of a nearest read, and not created: its method is the
+        # engine's own (hnsw, ybhnsw), and over a handful of rows every engine compares each one
+        ddl.extend(
+            str(CreateIndex(index).compile(dialect=dialect))
+            for index in table.indexes
+            if index.dialect_options["postgresql"]["using"] is None
+        )
 
     admin = await asyncpg.connect(db_container)
     try:

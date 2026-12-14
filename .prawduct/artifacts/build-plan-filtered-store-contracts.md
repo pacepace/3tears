@@ -72,11 +72,18 @@ count existed for an append-only table, which no store here keeps).
   and a job reads the columns its filter names however the rows are named, so there it is one statement for as many
   filters as a job's parameters hold (a statement is a job of about a second). Returns rows deleted. Refused on a
   versioned or stamped table, as `delete` is.
-- DECISION: `fetch_nearest` offers cosine and euclidean distance. It answers `(row, distance)` pairs nearest first.
-  A row with no vector (null; on BigQuery the empty array a null is stored as) is never answered. Postgres orders by
-  pgvector's operator with `LIMIT`, so a declared hnsw or ivfflat index answers it. BigQuery calls `VECTOR_SEARCH`,
-  which uses a vector index when the table has one and compares every row when it has none; the store has no
-  "is the index ready" question for a caller to ask.
+- DECISION: `fetch_nearest` offers cosine and euclidean distance. It answers `(row, distance)` pairs nearest first,
+  rows at one distance in no promised order. A row with no vector (null; on BigQuery the empty array a null is
+  stored as) is never answered, nor under cosine a row of zeros. The read is pinned (the owner, 2026-12-13): the
+  filter names at least one column by a value in `equals`, and the table's schema declares a vector index of the
+  column; both are refused by every store before any statement. Postgres reads through the keyed helper this repo
+  already has (`read_nearest`: the distance alone under the limit, so a declared hnsw or ivfflat index answers it),
+  no second statement written. BigQuery calls `VECTOR_SEARCH`, which uses a vector index when the table was given
+  one and compares every named row when it has none; the store has no "is the index ready" question for a caller
+  to ask. pgvector holds a vector in single precision, so the stores' distances agree to about seven digits.
+- DECISION (the owner, 2026-12-13): the no-whole-reads gate passes the Postgres store's `fetch_nearest` as one
+  reviewed shape (`_store_nearest`): `read_nearest` in that method, ordered by a `Nearest` written at the call,
+  after the method has called `nearest_checked`. The same call anywhere else, or before the check, is still named.
 - DECISION: one renderer walks a `RowFilter` and asks the store's spelling for each piece (quote a name, bind a
   value against its column, a membership test, a pattern test). Postgres binds a set as one array parameter; SQLite
   as a parameter a value; BigQuery as one typed array parameter. SQLite's `LIKE` ignores case, so its spelling is

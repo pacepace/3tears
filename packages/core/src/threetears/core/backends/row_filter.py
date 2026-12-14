@@ -613,6 +613,8 @@ def filters_to_delete(
 #: the distances a nearest-vector read orders by
 _DISTANCES: Final[frozenset[str]] = frozenset({"cosine", "euclidean"})
 _VECTOR_TYPE: Final = "vector"
+#: the index methods that answer a nearest-vector read: pgvector's two, and YugabyteDB's
+_NEAREST_INDEXES: Final[frozenset[str]] = frozenset({"hnsw", "ivfflat", "ybhnsw"})
 
 
 def nearest_checked(
@@ -647,13 +649,18 @@ def nearest_checked(
     :return: the query vector
     :rtype: list[float]
     :raises ValueError: when the filter is refused (:func:`checked`) or pins no column by a value; the column is not
-        a vector column of the table; the vector is not the column's width, holds a value that is not a finite
+        a vector column of the table, or the table declares no vector index of it; the vector is not the column's width, holds a value that is not a finite
         number, or is all zeros under cosine; the distance is unknown; or the limit is under one or past a page
     """
     checked(where, schema, schema_of)
     held = schema.get_column(column)
     if held is None or held.column_type != _VECTOR_TYPE:
         raise ValueError(f"{schema.name!r} has no vector column {column!r} to read the nearest rows by")
+    if not any(index.using in _NEAREST_INDEXES and index.columns[:1] == (column,) for index in schema.indexes):
+        raise ValueError(
+            f"{schema.name!r} declares no vector index of {column!r} (one of {sorted(_NEAREST_INDEXES)}), and a "
+            "nearest read without one compares every row the filter names"
+        )
     if distance not in _DISTANCES:
         raise ValueError(f"a nearest read's distance is one of {sorted(_DISTANCES)}, got {distance!r}")
     if not 1 <= limit <= most:
