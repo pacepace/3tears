@@ -64,7 +64,12 @@ import pyarrow as pa
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
 from threetears.core.collections.copy_follower import is_reload_stage
-from threetears.core.collections.copy_key_work import MERGED_PIECE_BYTES, merged_slot_of, merged_slot_plain
+from threetears.core.collections.copy_key_work import (
+    MERGED_PIECE_BYTES,
+    StagedFullParts,
+    merged_slot_of,
+    merged_slot_plain,
+)
 from threetears.core.collections.copy_lane import ApplyLane
 from threetears.core.collections.copy_key_work import RECORD_BUCKET, RecordSpec
 from threetears.core.collections.copy_pieces import APPLY_PIECE_BYTES
@@ -83,6 +88,7 @@ from threetears.core.collections.shared_copy import (
     ChangePage,
     SharedCopyBackend,
     part_files_page,
+    ruled_schema,
 )
 from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entries
 from threetears.core.process_memory import ArrowHeld, HolderSize, register_holder, unregister_holders
@@ -764,6 +770,39 @@ class SharedCopyStages:
             # the pages are the reload lane's now; the stages say so, and are still the change's
             self._stages = _let_pages_go(self._stages, names)
             self._prepared = (*self._prepared, _Prepared(names, reload, asyncio.get_running_loop()))
+
+    async def staged_full_parts(self, stage: str, table: str) -> StagedFullParts:
+        """``table``'s full as the reload :meth:`prepare_staged` gave the reload lane from ``stage`` staged it, once
+        staged (awaited here), and before it publishes: its parts' files in the store with the rule they were cut by,
+        as plain data for a worker to read by key (``copy_key_work.merged_job``'s ``staged_full``). So the changes the
+        table heard after its full fold onto the full before it is shown (owner's ruling of 2026-12-14). The reload
+        holds the files until it publishes or ends. On the event loop.
+
+        Why the reload's own parts: the reload worker cut the full into the store's layout already, in key order, a
+        part a scope; read there by binary search they cost the changed keys, as a published version's do
+        (``copy_key_work._held_in_version``). Before this they were reachable only by the publish.
+
+        :param stage: the reload's rows stage (the name the follower staged the full under)
+        :ptype stage: str
+        :param table: the table
+        :ptype table: str
+        :return: the staged parts, plain
+        :rtype: tuple
+        :raises LookupError: when no reload prepared from ``stage`` waits to publish, or it ended without staging (the
+            follower reads its full again, never the copy's rows in its place)
+        """
+        with self._lock:
+            prepared = next((held for held in self._prepared if stage in held.stages), None)
+        if prepared is None:
+            raise LookupError(f"no reload of {table!r} prepared from stage {stage!r} waits to publish")
+        staged = await asyncio.shield(prepared.reload.staged)
+        if staged is None:
+            raise LookupError(f"the reload of {table!r} from stage {stage!r} ended without staging")
+        reloaded = next((each for each in staged.reloads if each.table == table), None)
+        if reloaded is None or reloaded.scope is not None:
+            raise LookupError(f"the reload from stage {stage!r} staged no whole full of {table!r}")
+        columns = ruled_schema(self._backend.schemas[table], reloaded.rule)
+        return (reloaded.parts, reloaded.located, reloaded.packed, columns.serialize().to_pybytes())
 
     async def apply_staged(self, changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
         """apply every change staged as one change, published as one version with ``mark``: through the apply lane,

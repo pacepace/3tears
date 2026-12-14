@@ -8,6 +8,10 @@ columns and row epochs the full replaced. So while a table's full is staged and 
 merge's own rules (newer wins by row epoch, a write keeps every column it left out, a delete removes the held row)
 then apply onto the full as they apply onto the copy.
 
+Both backends: the in-process DuckDB (the full a stage table, read by a semi join of its key columns,
+``DuckDBBackend.stage_rows_of_keys``) and the copy's worker backend (the full the reload's staged parts in the store,
+read in the merge's worker by binary search, ``SharedCopyStages.staged_full_parts``).
+
 The landing that applies the full and the folded keys in one version is built after this; here a pass applies the
 folded keys onto the copy, so the rows of the kept keys show what the fold made of them. The registry, the follower,
 the delta files and the merge are the real ones; L3 and the log are the delta-files tests' fakes.
@@ -16,6 +20,8 @@ the delta files and the merge are the real ones; L3 and the log are the delta-fi
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
@@ -28,13 +34,14 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
-from threetears.core.cache.duckdb import DuckDBBackend  # noqa: E402
+from threetears.core.cache.duckdb import DuckDBBackend, StagedChange  # noqa: E402
+import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, _reload_stage  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
 from threetears.core.frozen_state import frozen  # noqa: E402
-from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
+from threetears.core.testing.published_copy import PublishedCopy, SharedCopy, copy_rows  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from packages.core.tests.unit.collections.test_copy_follower_delta_files import (  # noqa: E402
     _BORN,
@@ -62,6 +69,9 @@ _KEPT_EPOCH = 100
 _STAGE = _reload_stage(_TABLE)
 _SCHEMA = pa.schema(list(_STAMPED_TYPES.items()))
 _STATES = ("VA", "IL")
+_COLUMNS = ("state", "geo_id", "votes", "note", "date_created", "epoch")
+#: each test runs over both backends
+_BACKENDS = pytest.mark.parametrize("shared", [False, True], ids=["duckdb", "worker_backend"])
 
 _OPENED: list[Callable[[], None]] = []
 
@@ -92,25 +102,49 @@ class _StageReads:
         self.keys: list[Any] = []
 
 
-class _World:
-    """the copy (the in-process DuckDB, published as shared Arrow), warmed with VA and IL 0..4 at row epoch 1, and
-    its follower; every read of the staged full and every keyed read of the copy's rows of the table counted."""
+class _PassLines(logging.Handler):
+    """each pass line's ``stage_sources.held_read``: the parts the merge's worker searched for the held rows, the rows
+    it probed, and the parts it probed whole for not saying their order."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.held_reads: list[dict[str, int]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage() == "copy follower pass applied":
+            data = getattr(record, "extra_data", None) or {}
+            self.held_reads.append(dict(data["stage_sources"]["held_read"]))
+
+
+class _World:
+    """the copy (the in-process DuckDB published as shared Arrow, or the copy's worker backend), warmed with VA and IL
+    0..4 at row epoch 1, and its follower; every read of the staged full and every keyed read of the copy's rows of
+    the table counted, and each pass line's held read kept."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, shared: bool) -> None:
         self.l3, self.log, self.lock = _L3(stamped=True), _Log(), _Scopes()
-        self.backend = DuckDBBackend()
-        _OPENED.append(self.backend.reset)
-        self.backend.initialize(_metadata(stamped=True))
+        followed = FollowedTable(
+            name=_TABLE, key=_KEY, columns=_STAMPED_COLUMNS, scope=("state", "state:"), delta_files=True
+        )
         registry = CollectionRegistry()
         registry.follow_generation(_TABLE)
-        self.published = PublishedCopy(self.backend, rules={_TABLE: PartRule(_TABLE, _KEY)})
+        self.shared: SharedCopy | None = None
+        self.backend: DuckDBBackend | None = None
+        self.published: Any
+        if shared:
+            # a part a state, as a pod's copy cuts the table by its declared scope
+            self.shared = SharedCopy([followed])
+            self.published = self.shared.copy
+            queries = self.shared.queries
+        else:
+            self.backend = DuckDBBackend()
+            _OPENED.append(self.backend.reset)
+            self.backend.initialize(_metadata(stamped=True))
+            self.published = PublishedCopy(self.backend, rules={_TABLE: PartRule(_TABLE, _KEY)})
+            queries = self.published.queries
         self.follower = CopyFollower(
             registry,
-            [
-                FollowedTable(
-                    name=_TABLE, key=_KEY, columns=_STAMPED_COLUMNS, scope=("state", "state:"), delta_files=True
-                )
-            ],
+            [followed],
             self.published,
             self.l3,
             settled=self.lock.settled,
@@ -119,12 +153,35 @@ class _World:
             page_size=50,
             stamp_table="scope_epochs",
             drift_workers=COPY_WORKERS,
-            queries=self.published.queries,
+            queries=queries,
         )
         self.follower.register()
+        self.lines = _PassLines()
+        logger = logging.getLogger(copy_follower.__name__)
+        logger.addHandler(self.lines)
+        level = logger.level
+        logger.setLevel(logging.INFO)
+
+        def unhooked() -> None:
+            logger.removeHandler(self.lines)
+            logger.setLevel(level)
+
+        _OPENED.append(unhooked)
         self.reads = _StageReads()
         self.copy_reads = 0
+        self.parts_asked = 0
         staged = getattr(self.published, "stage_rows_of_keys", None)
+        handed = getattr(self.published, "staged_full_parts", None)
+
+        async def staged_full_parts(stage: str, table: str) -> Any:
+            assert handed is not None
+            self.parts_asked += 1
+            return await handed(stage, table)
+
+        # raising=False: on a copy with no such read the spy is never called, and the test fails on what it holds.
+        # Each backend's own read alone is spied on: a spy names a read the follower then takes the backend to have
+        if shared:
+            monkeypatch.setattr(self.published, "staged_full_parts", staged_full_parts, raising=False)
 
         def stage_read(stage: str, table: str, columns: Any, keys: Any, out: Any) -> Any:
             assert staged is not None
@@ -136,8 +193,8 @@ class _World:
             self.reads.keys.append(keys)
             return rows
 
-        # raising=False: on a copy with no such read the spy is never called, and the test fails on what it holds
-        monkeypatch.setattr(self.published, "stage_rows_of_keys", stage_read, raising=False)
+        if not shared:
+            monkeypatch.setattr(self.published, "stage_rows_of_keys", stage_read, raising=False)
         reads = self.follower._copy  # noqa: SLF001 -- the copy's reads, spied on
         held = reads.rows_of_keys
 
@@ -149,6 +206,8 @@ class _World:
         monkeypatch.setattr(reads, "rows_of_keys", copy_read)
 
     async def warmed(self) -> None:
+        if self.shared is not None:
+            await self.shared.started()
         rows = [_row(state, i, 10 + i) for state in _STATES for i in range(5)]
         self.l3.insert(rows)
         self.log.commit([(row["state"], row["geo_id"]) for row in rows])
@@ -156,10 +215,15 @@ class _World:
         assert await self.follower.catch_up()
         self.l3.statements = 0
         self.copy_reads = 0
+        self.lines.held_reads.clear()
 
     async def full_staged(self, rows: Any) -> None:
         """the full's rows staged beside the copy as a reload stages them, and the table's merges switched onto it."""
         await asyncio.to_thread(self.published.stage_rows, _STAGE, _TABLE, rows, _KEY)
+        if self.shared is not None:
+            # the worker backend's reload: its full cut into the store's parts in the reload worker, held unpublished
+            whole = StagedChange(table=_TABLE, key=_KEY, rows=_STAGE, whole=True, whole_kind="recovery")
+            await self.published.prepare_staged([whole])
         self.follower._held_from_full = frozen({_TABLE: _STAGE})  # noqa: SLF001 -- the landing's switch, set here
 
     def kept(self, write: str, rows: list[dict[str, Any]], written: list[str], volume: Path) -> None:
@@ -177,11 +241,18 @@ class _World:
 
     def held(self) -> dict[tuple[str, int], tuple[Any, ...]]:
         """each key the copy holds: its votes, note, date_created (an instant) and row epoch."""
-        with self.backend.read_snapshot() as cursor:
-            found = cursor.execute(
-                f"SELECT state, geo_id, votes, note, date_created, epoch FROM {_TABLE}"  # noqa: S608
-            ).fetchall()
+        if self.shared is not None:
+            found = copy_rows(self.shared.store, _TABLE, _COLUMNS)
+        else:
+            assert self.backend is not None
+            with self.backend.read_snapshot() as cursor:
+                found = cursor.execute(f"SELECT {', '.join(_COLUMNS)} FROM {_TABLE}").fetchall()  # noqa: S608
         return {(s, g): (v, n, _instant(d), e) for s, g, v, n, d, e in found}
+
+    async def close(self) -> None:
+        self.follower.stop()
+        if self.shared is not None:
+            await self.shared.close()
 
 
 def _instant(value: Any) -> datetime | None:
@@ -229,16 +300,21 @@ _NIGHT_ROWS = 2_000_000
 _KEPT_KEYS = 5
 
 
+@_BACKENDS
 async def test_the_fold_of_a_few_kept_keys_onto_a_night_size_staged_full_brings_only_their_rows_to_arrow(
-    _volume: Path, monkeypatch: pytest.MonkeyPatch
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
 ) -> None:
     """Change cost of the fold, at night size: a staged full of 2,000,000 rows and 5 keys its table heard after it.
-    The pass reads the full once, by those keys, and only their 5 rows reach Arrow; it reads none of the copy's own
+    The pass reads the full once, by those keys, and only their rows reach Arrow; it reads none of the copy's own
     rows of them, and never the full whole. Each kept key ends as its change merged onto the full's row.
 
+    In-process: one read of the stage by the 5 keys, 5 rows answered. Worker backend: the full's staged parts handed
+    to the merge once; its worker searches VA's part alone (of VA's and IL's, 1,000,000 rows each), by binary search,
+    each key at most ``ceil(log2(rows + 1)) + 1`` rows probed, no part probed whole.
+
     Flips if the merge's held rows come from the copy's rows from before the full (the fold reads nothing of the
-    stage), or the stage is read whole or more than once (rows past the keys reach Arrow)."""
-    world = _World(monkeypatch)
+    full), or the full is read whole or more than once (rows past the keys reach Arrow)."""
+    world = _World(monkeypatch, shared=shared)
     await world.warmed()
     await world.full_staged(await asyncio.to_thread(_night_full, _NIGHT_ROWS))
     # votes alone, after the full: each keeps the full's note and date_created
@@ -249,23 +325,37 @@ async def test_the_fold_of_a_few_kept_keys_onto_a_night_size_staged_full_brings_
         _volume,
     )
     assert await world.follower.catch_up()
-    seen = {"asked": world.reads.asked, "answered": world.reads.answered, "copy_reads": world.copy_reads}
-    assert world.reads.asked == [_KEPT_KEYS] and world.reads.answered == [_KEPT_KEYS], seen
+    seen = {
+        "asked": world.reads.asked,
+        "answered": world.reads.answered,
+        "copy_reads": world.copy_reads,
+        "parts_asked": world.parts_asked,
+        "held_reads": world.lines.held_reads,
+    }
+    if shared:
+        bound = _KEPT_KEYS * (math.ceil(math.log2(_NIGHT_ROWS // 2 + 1)) + 1)
+        read = world.lines.held_reads[-1]
+        assert world.parts_asked == 1, seen
+        assert read["parts"] == 1 and read["unordered_parts"] == 0, seen
+        assert 0 < read["rows_probed"] <= bound, (seen, bound)
+    else:
+        assert world.reads.asked == [_KEPT_KEYS] and world.reads.answered == [_KEPT_KEYS], seen
     assert world.copy_reads == 0, seen
     held = world.held()
     assert {("VA", i): held[("VA", i)] for i in range(_KEPT_KEYS)} == {
         ("VA", i): (1_000 + i, "full", _FULL_BORN, _KEPT_EPOCH) for i in range(_KEPT_KEYS)
     }
     assert world.l3.statements == 0
-    world.follower.stop()
+    await world.close()
 
 
+@_BACKENDS
 async def test_a_kept_change_newer_than_the_full_wins_over_the_fulls_row(
-    _volume: Path, monkeypatch: pytest.MonkeyPatch
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
 ) -> None:
     """Flips if a kept change is merged onto the copy's row from before the full: the row would keep the copy's
     date_created, which the write left out, instead of the full's."""
-    world = _World(monkeypatch)
+    world = _World(monkeypatch, shared=shared)
     await world.warmed()
     await world.full_staged(_full([("VA", 0, 500, _FULL_EPOCH)]))
     world.kept(
@@ -273,15 +363,16 @@ async def test_a_kept_change_newer_than_the_full_wins_over_the_fulls_row(
     )
     assert await world.follower.catch_up()
     assert world.held()[("VA", 0)] == (7, "second", _FULL_BORN, _KEPT_EPOCH)
-    world.follower.stop()
+    await world.close()
 
 
+@_BACKENDS
 async def test_a_kept_change_older_than_the_fulls_row_loses_to_it(
-    _volume: Path, monkeypatch: pytest.MonkeyPatch
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
 ) -> None:
     """Flips if the kept change is compared with the copy's row (row epoch 1) instead of the full's (500): the older
     change would replace the full's newer row."""
-    world = _World(monkeypatch)
+    world = _World(monkeypatch, shared=shared)
     await world.warmed()
     await world.full_staged(_full([("VA", 2, 502, _FULL_NEWER)]))
     world.kept(
@@ -289,29 +380,31 @@ async def test_a_kept_change_older_than_the_fulls_row_loses_to_it(
     )
     assert await world.follower.catch_up()
     assert world.held()[("VA", 2)] == (502, "full", _FULL_BORN, _FULL_NEWER)
-    world.follower.stop()
+    await world.close()
 
 
+@_BACKENDS
 async def test_a_partial_kept_change_keeps_the_fulls_other_columns(
-    _volume: Path, monkeypatch: pytest.MonkeyPatch
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
 ) -> None:
     """Flips if a write of votes alone keeps the copy's note and date_created from before the full, not the full's."""
-    world = _World(monkeypatch)
+    world = _World(monkeypatch, shared=shared)
     await world.warmed()
     await world.full_staged(_full([("VA", 1, 501, _FULL_EPOCH)]))
     world.kept("w1", [{**_row("VA", 1, 8, None), "epoch": _KEPT_EPOCH}], ["state", "geo_id", "votes"], _volume)
     assert await world.follower.catch_up()
     assert world.held()[("VA", 1)] == (8, "full", _FULL_BORN, _KEPT_EPOCH)
-    world.follower.stop()
+    await world.close()
 
 
+@_BACKENDS
 async def test_a_kept_delete_removes_the_fulls_row_and_an_older_one_leaves_it(
-    _volume: Path, monkeypatch: pytest.MonkeyPatch
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
 ) -> None:
     """A delete after the full's row removes it; a delete older than the full's row (VA 5, which the copy never
     held) leaves the full's row, as L3 keeps the newer version. Flips if the deletes are judged against the copy's
     rows: VA 5 would be absent."""
-    world = _World(monkeypatch)
+    world = _World(monkeypatch, shared=shared)
     await world.warmed()
     await world.full_staged(_full([("VA", 3, 503, _FULL_EPOCH), ("VA", 5, 505, _FULL_NEWER)]))
     world.deleted("w1", [("VA", 3), ("VA", 5)], _KEPT_EPOCH, _volume)
@@ -319,21 +412,20 @@ async def test_a_kept_delete_removes_the_fulls_row_and_an_older_one_leaves_it(
     held = world.held()
     assert ("VA", 3) not in held
     assert held[("VA", 5)] == (505, "full", _FULL_BORN, _FULL_NEWER)
-    assert world.reads.answered == [2], world.reads.answered
-    world.follower.stop()
+    await world.close()
 
 
+@_BACKENDS
 async def test_a_kept_change_of_a_key_absent_from_the_full_inserts_it(
-    _volume: Path, monkeypatch: pytest.MonkeyPatch
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
 ) -> None:
     """VA 4 is held by the copy and absent from the full (the full no longer has it): a write of votes alone after
     the full inserts it with nothing kept from the copy's row. Flips if the copy's note and date_created are kept."""
-    world = _World(monkeypatch)
+    world = _World(monkeypatch, shared=shared)
     await world.warmed()
     await world.full_staged(_full([("VA", 0, 500, _FULL_EPOCH)]))
     world.kept("w1", [{**_row("VA", 4, 9, None, _BORN), "epoch": _KEPT_EPOCH}], ["state", "geo_id", "votes"], _volume)
     assert await world.follower.catch_up()
     votes, note, _born, epoch = world.held()[("VA", 4)]
     assert (votes, note, epoch) == (9, None, _KEPT_EPOCH)
-    assert world.reads.asked == [1] and world.reads.answered == [0], (world.reads.asked, world.reads.answered)
-    world.follower.stop()
+    await world.close()

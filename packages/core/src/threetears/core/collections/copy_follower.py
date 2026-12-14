@@ -131,6 +131,7 @@ from threetears.core.collections.complete_copy import (
 )
 from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.copy_key_work import (
+    StagedFullParts,
     HEARD_INLINE_TEXT_KEYS,
     INLINE_KEYS,
     RecordSpec,
@@ -1618,6 +1619,23 @@ class _ReadsStagedRows(Protocol):
         """``stage``'s rows whose leading key ``columns`` equal a row of ``keys``, of ``out``; ``LookupError`` when the
         stage is not held."""
         ...
+
+
+class _ReadsStagedParts(Protocol):
+    """a copy's backend whose reload stages a full in the store's layout before it publishes (``copy_stages.
+    SharedCopyStages``): what a merge's held rows of a table come from, read by key in the merge's worker, while its
+    full is staged and not yet published (:attr:`CopyFollower._held_from_full`)."""
+
+    async def staged_full_parts(self, stage: str, table: str) -> StagedFullParts:
+        """``table``'s full staged from ``stage``, once staged, as plain data for the worker; ``LookupError`` when no
+        such reload waits to publish. On the event loop."""
+        ...
+
+
+def _reads_staged_parts(backend: object) -> TypeGuard[_ReadsStagedParts]:
+    """whether a copy's backend hands a staged full's parts to the merge's worker (:class:`_ReadsStagedParts`), asked
+    afresh at each call (:func:`_stages_merged_rows` says why not ``isinstance``)."""
+    return callable(getattr(backend, "staged_full_parts", None))
 
 
 def _reads_staged_rows(backend: object) -> TypeGuard[_ReadsStagedRows]:
@@ -13004,6 +13022,15 @@ class CopyFollower:
         # job, they crossed this process twice, and on a warm copy a load is mostly updates, so they are as many as
         # the merged rows: this process held 3.1-3.9 GiB private, 2-2.7 GiB of it in blocks of 64 MiB or more
         types = self._reads[table.name].types
+        # a table whose full is staged and not yet published: the worker reads its held rows off the full's staged
+        # parts, by key, never the leased version's rows from before it (_held_from_full)
+        full = self._held_from_full.get(table.name)
+        staged_full = None
+        if full is not None:
+            hands = self._backend
+            if not _reads_staged_parts(hands):
+                raise LookupError(f"{table.name}: the copy's backend hands no staged full to the merge")
+            staged_full = await hands.staged_full_parts(full, table.name)
         keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(
             _merge_ipc, take.keys, pa.schema(list(types.items())).empty_table(), plan
         )
@@ -13058,6 +13085,7 @@ class CopyFollower:
                         # copy_key_work.holds_no_row): the worker reads none of the leased version's old rows
                         table.name in self._staged_emptied,
                     ),
+                    staged_full,
                 )
             finally:
                 # the job answered, failed, its worker died, or the pass no longer awaits it (cancelled): the version

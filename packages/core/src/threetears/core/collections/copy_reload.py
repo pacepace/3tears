@@ -173,6 +173,11 @@ class Reload:
         self.step: ReloadStep | None = None
         loop = asyncio.get_running_loop()
         self.released: asyncio.Future[int | None] | None = loop.create_future() if held else None
+        #: what the reload staged, once staged (its parts in the store, held until it publishes or ends); None once
+        #: it ended without staging. A held reload's staged full is read by key before it publishes: the changes its
+        #: tables heard after the full fold onto it (``copy_stages.SharedCopyStages.staged_full_parts``). Never an
+        #: exception: nobody need await it
+        self.staged: asyncio.Future[StagedReload | None] = loop.create_future()
 
     def publish(self, mark: int | None) -> asyncio.Future[Applied]:
         """let a held reload publish, once staged, with ``mark`` (unless a change since published a newer one). On the
@@ -216,6 +221,18 @@ class Reload:
             self.task.cancel()
         self._on_cancel(self)
         return True
+
+
+def _unstaged(reload: Reload) -> None:
+    """a reload ended: one that never staged answers its :attr:`Reload.staged` None (once set, left as it is).
+
+    :param reload: the reload
+    :ptype reload: Reload
+    :return: nothing
+    :rtype: None
+    """
+    if not reload.staged.done():
+        reload.staged.set_result(None)
 
 
 class ReloadLane:
@@ -363,6 +380,8 @@ class ReloadLane:
             self._open = tuple(held for held in self._open if held is not reload)
             raise
         reload.task = asyncio.create_task(self._run(reload), name="copy-reload")
+        # a task cancelled before it ran never reaches its own finally: its staged answer is given here then
+        reload.task.add_done_callback(lambda _done: _unstaged(reload))
         return reload
 
     async def _let_room_go(self, reload: Reload) -> None:
@@ -376,6 +395,8 @@ class ReloadLane:
             if reload.cancelled:
                 raise ReloadCancelled("the reload was cancelled before it staged")
             staged = await self._staged(reload)
+            if not reload.staged.done():
+                reload.staged.set_result(staged)
             await self._let_room_go(reload)
             if reload.cancelled:
                 raise ReloadCancelled("the reload was cancelled as it staged")
@@ -413,6 +434,8 @@ class ReloadLane:
                 reload.done.set_result(applied)
             reload.state = _DONE
         finally:
+            # ended before it staged: nothing of it is held to read
+            _unstaged(reload)
             self._lane.unwatch(reload.watch)
             self._open = tuple(held for held in self._open if held is not reload)
             await asyncio.shield(self._let_room_go(reload))
