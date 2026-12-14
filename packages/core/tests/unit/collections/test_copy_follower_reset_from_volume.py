@@ -3060,6 +3060,54 @@ async def test_a_pass_during_a_hold_costs_the_change_not_the_backlog_held_behind
     world.follower.stop()
 
 
+async def test_arrival_parts_written_on_the_worker_backend_during_a_hold_obey_it(_volume: Path) -> None:
+    """Flips if, on the copy's worker backend (each change applied in its apply worker, a key no part holds written to
+    the change's arrival part), a held scope's rows reach a published version while the label holds the scope back:
+    keys of VA and IL no part holds (new geos) and keys a part holds are written to the other tables while results
+    waits for a lost delta file of VA. Every version published is judged against the label it carries; IL's arrival
+    rows land, VA's wait; once the file is back, VA's land in the version that moves its label."""
+    world = _World(_volume, recreate=_pending, shared=True)
+    await world.started()
+    before = {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}
+    published: list[Any] = []
+    wrong: list[str] = []
+
+    def judged(stamp: Any) -> None:
+        published.append(stamp)
+        wrong.extend(_untrue_under_the_label(world, before, stamp))
+
+    world.follower.on_change(judged)
+    world.write(_RESET, [("VA", 0, 900)])
+    lost = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
+    assert lost is not None
+    saved = (_volume / lost).read_bytes()
+    (_volume / lost).unlink()
+    await world.follower.catch_up()
+    assert lost in world.follower.status().waiting_for_file[_RESET]
+
+    for geo in (50, 51):
+        world.write(_OTHER, [("VA", geo, 7000 + geo), ("IL", geo, 8000 + geo), ("VA", 1, geo)])
+        world.write(_PLAIN, [("VA", geo, 7100 + geo), ("IL", geo, 8100 + geo)])
+        await world.follower.catch_up()
+        stamp = world.follower.status().stamp
+        assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held, stamp
+    assert published, "no version was published during the hold"
+    for name in (_OTHER, _PLAIN):
+        assert ("IL", 51, (8000 if name == _OTHER else 8100) + 51) in world.copy(name), f"{name}'s IL did not land"
+    assert not wrong, "a published version misstated its rows:\n" + "\n".join(wrong)
+
+    (_volume / lost).write_bytes(saved)
+    async with asyncio.timeout(10):
+        while _RESET in world.follower.status().waiting_for_file:
+            await asyncio.sleep(0.01)
+    assert await world.follower.catch_up()
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or not stamp.held, f"still held after the wait: {stamp!r}"
+    assert world.same()
+    assert not wrong, "a published version misstated its rows:\n" + "\n".join(wrong)
+    world.follower.stop()
+
+
 class _StatesAsks:
     """the writer's side as a copy asks it: a load's intent answered ``pending`` (its loader alive), and each ask for
     some states of a table's full recorded and answered ``recovering``."""
