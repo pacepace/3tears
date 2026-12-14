@@ -596,6 +596,35 @@ class EpochChange(BaseModel):
             return None
         return LoadOutcome.from_wire(self.unconfirmed_outcome)
 
+    @property
+    def cleanup(self) -> bool:
+        """whether the record is quiet-time cleanup's own delete (:attr:`cleanup_floor` set): it removed only rows
+        stamped below its floor, which no reader reads, so it moves no key a copy or a full holds, and it names no file
+        by design. The one test every reader of the log makes: the copies' catch-up marks it applied and reads nothing
+        (``CollectionRegistry._apply_walk``), and the writer never counts it a write its delta files may not hold
+        (:attr:`fileless_write`).
+
+        :return: whether it is cleanup's
+        :rtype: bool
+        """
+        return self.cleanup_floor is not None
+
+    @property
+    def fileless_write(self) -> bool:
+        """whether the record is a write naming no delta file: no file named, and not quiet-time cleanup's own delete
+        (:attr:`cleanup`). The writer's start (``DeltaFolds._relearn``) owes the table a ``log_lost`` recovery for one,
+        and a restored record's recovery is held back by one (``delta_fold._held_back``).
+
+        WHY cleanup is left out: cleanup's commits name no file by design and change no row any reader sees, so
+        counting one called the log lost at every writer start after a quiet stretch with cleanup (cobalt dev
+        2026-12-14, ``lsf_projections``: an empty recovery, 0 keys read, and a false ``log_lost`` on a metric meant to
+        mean real loss). Any other record naming no file is still one, loudly, as before.
+
+        :return: whether it is a write naming no file
+        :rtype: bool
+        """
+        return self.delta_file is None and not self.cleanup
+
     @model_validator(mode="after")
     def _names_its_reach(self) -> EpochChange:
         """refuse a record that is not exactly one of: its rows, the whole table, or keys unknown.
@@ -1551,7 +1580,7 @@ async def _delta_file_range(reader: EpochChangeReader, table: str, after: str, u
                 reset=change.whole_table
                 and (change.reason == RESET_REASON or (not change.prefixes and change.partition is None)),
                 keys_unknown=change.keys_unknown,
-                cleanup=change.cleanup_floor is not None,
+                cleanup=change.cleanup,
                 keys_only=change.delta_file_keys_only,
                 owed=change.delta_file_owed,
                 s_min=change.s_min,
