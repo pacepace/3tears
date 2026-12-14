@@ -21,6 +21,23 @@ table that saves no delta file is loaded as before (the broker's constants recor
 (each prefix's `json.dumps` text, summed: the broker's measure). **Consumers:** the hub's broker imports both in
 place of its own `_KEY_PREFIXES_MAX_BYTES` and its inline sums, so the two ends never measure apart.
 
+### core: the writer never publishes a full past a write naming no delta file that it has not read
+
+**Fixed** (owner ruling 2026-12-14; diagnosis of the lost log at copy start). A record of a delta-file table naming no
+file that no restore wrote (a hub `l3.load_files` stopped past its prefix bound writes one keys unknown) made the
+writer's start (`DeltaFolds._relearn`) owe a `log_lost` recovery. That recovery reads only the keys the delta files
+name, so it published the part at the record's position still holding the old values, and copies that had refused the
+record loaded them as current: a loud refusal became a silent wrong value. A running writer did the same by folding a
+later commit (its parts marked current to that commit's token). Now such a table is held where it is, at the start and
+when a running writer's list walk hears the record: counted (`delta_fold_unread_writes_held_total`, by table), logged
+once a holding at ERROR with the table and the record's token, no commit folded, no quiet move and no recovery by key
+run past it, zero L3 reads. The table is late until the record is gone (a reset of the table past it; a record before
+a reset naming its file no longer counts), never wrong. A log restore's own record (`EpochChange.restored`) still owes
+the start's recovery, which vouches for the restore's window; quiet-time cleanup's own delete is still no write. The
+writer's start, its list walk and the restored record's guard (`_held_back`) judge by one list (`_unread_writes`).
+**Behaviour change:** a writer that used to recover such a table by key at its start now holds it; tests that used a
+fileless write only to trigger the recovery now use a restored record.
+
 ### core: a cut's live full's table schemas, read without a row and held to `live.json`'s record
 
 **Added** (reports' file check after a pod roll, dev 2026-12-14: 969 of 1,075 cuts not checked). A replica learnt a

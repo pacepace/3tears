@@ -216,6 +216,15 @@ are, every part current to the generation read before the keys; published at the
 files deleted when the fold deletes (kept, the listing holds every file the table ever saved: decision 51). Logged at WARNING and counted (``delta_fold_recoveries_total``). The same for a round that finds a
 commit of another incarnation than the table's full. A whole read stays only for no full at all (decision 14).
 
+**A write naming no file holds the full where it is** (owner, 2026-12-14). The recovery above vouches for a span from
+the delta files alone, so a record of the span naming no file that no restore wrote (a hub load stopped past its
+prefix bound writes one keys unknown) would be passed with its rows never read, and copies that refused the record would
+load the old values. The writer's start (:meth:`DeltaFolds._relearn`) and a running writer's list walk
+(:meth:`DeltaFolds._advance_list`) hold such a table instead: counted (``delta_fold_unread_writes_held_total``), said
+at ERROR once a holding, nothing folded, moved or recovered past the record, zero L3 reads. Late until the record is
+gone (a reset of the table past it), never wrong. A log restore's own record and quiet-time cleanup's own delete are
+none (:func:`_unread_writes`).
+
 **A quiet table's full moves with the log** (Pace, 2026-11-28). A full's versions are where a copy loading it walks
 the epoch log from, and the log keeps 24 h: a table nothing writes kept the version it was published at, so a copy
 started a day later was judged ``aged_out`` and waited for a recovered full for ever. The writer's quiet pass
@@ -652,6 +661,17 @@ _RESTORED_HELD = counter(
     "delta_fold_restored_held_total",
     description="quiet passes that did not recover a table's full past a restored record because a record naming no "
     "delta file that no restore wrote is beside it, by table: a write of a delta-file table no delta file holds",
+    label_names=("table",),
+)
+
+#: tables a writer held at a write naming no delta file that no restore wrote (:func:`_unread_writes`), met at its
+#: start (:meth:`DeltaFolds._relearn`) or by a running writer's list walk (:meth:`DeltaFolds._advance_list`), by table:
+#: once a table a holding. The full stays where it is (late, never wrong) until the record is gone from the walk (a
+#: reset of the table past it, or the producer no longer writing one); any count is a write the delta files may not hold
+_UNREAD_HELD = counter(
+    "delta_fold_unread_writes_held_total",
+    description="tables a writer held at a write naming no delta file that no restore wrote and it has not read: its "
+    "full not moved past the record, nothing folded or recovered past it, by table",
     label_names=("table",),
 )
 
@@ -1609,6 +1629,17 @@ class DeltaFolds:
         #: WHY (dev, 2026-12-09): the mark was never cleared, so one meeting held a table unfolded (commits, confirmed
         #: files and quiet passes skipped) by that process for every later holding until it restarted
         self._fileless: frozenset[str] = frozenset()
+        #: the tables held because their log holds a write naming no delta file that no restore wrote and the writer has
+        #: not read (:func:`_unread_writes`), each with the first such record's token: also in :attr:`_fileless`, so
+        #: held the same way (no commit queued or folded past it, no quiet move), and no recovery by key runs for one
+        #: (:meth:`_recoveries`), as each would vouch past the record without reading its rows. Ended, as the fileless
+        #: marks are, by the next holding's start, whose walk judges the log again from the full. Read-only, replaced
+        #: whole, the owner's
+        self._unread: Mapping[str, str] = MappingProxyType({})
+        #: each table's position a rebuild from L3 or a new log's first recovery published at in this holding: the
+        #: list walk judges writes naming no file past it, before :attr:`_judged_floors` (:meth:`_unread_past_full`).
+        #: Kept apart so a reset naming no file is judged as before. Replaced whole; reset by each start
+        self._vouched_floors: Mapping[str, tuple[str, int]] = MappingProxyType({})
         #: each table's position the full held every record through when this holding's start judged the log from it
         #: (:meth:`FullTable.floor` of the manifest :meth:`_relearn` read): a whole-table reset naming no file at or below
         #: it is history to the list's walk (:meth:`_fileless_past_full`). Replaced whole; reset by each start
@@ -1882,11 +1913,12 @@ class DeltaFolds:
                     )
                 continue
             if table in self._fileless:
-                log.error(
-                    "a commit of a table whose epoch log holds a reset naming no file is not folded: nothing is folded "
-                    "past that reset",
-                    extra={"extra_data": {"table": table, "file": file}},
-                )
+                if table not in self._unread:  # a hold at an unread write was said once, at ERROR (_hold_unread)
+                    log.error(
+                        "a commit of a table whose epoch log holds a reset naming no file is not folded: nothing is "
+                        "folded past that reset",
+                        extra={"extra_data": {"table": table, "file": file}},
+                    )
                 continue
             token = told.generations.get(table)
             if token is None or split_generation_token(token) is None:
@@ -2143,6 +2175,8 @@ class DeltaFolds:
         # a holding's fileless marks end with it, and the floors the list judges resets naming no file by are this
         # start's own: its walk judges the log again from the full (_relearn). Within the existing begin, no timer
         self._fileless = frozenset()
+        self._unread = MappingProxyType({})
+        self._vouched_floors = MappingProxyType({})
         self._judged_floors = MappingProxyType({})
         # each table's list as this writer last wrote it, and its point, end with the holding too: another holding
         # (another pod on the volume) may have added to the list since, so each table's head is read again from the
@@ -2300,17 +2334,24 @@ class DeltaFolds:
                 # start fails, nothing folded past the record, nothing read. A reset naming its file (the clear, then
                 # its rows; or the hub's owed clear) is re-learned below as any commit's and folded over the old parts
                 raise self._met_fileless(name, fileless)
-            # a write naming no file (EpochChange.fileless_write): quiet-time cleanup's own delete is none, as the copies'
-            # catch-up reads it, so a start after a quiet stretch with cleanup owes no recovery for it
-            unnamed = [change.token for change in walk.changes if change.fileless_write]
-            # THE RULE THIS RELIES ON (as _recover_table's): the recovery owed here vouches past every record naming no
-            # file, from the delta files the full does not cover alone, ONLY because every committed row of a
-            # delta-file table has its delta file saved before its commit (decision 11), or arrived by a reset (owed a
-            # fresh start above). Pinned by test_delta_fold.py::
-            # test_a_lost_log_is_recovered_from_the_leftover_files_keys_read_from_l3_by_key
-            if not walk.complete or unnamed:
+            # a write naming no file that no restore wrote (_unread_writes; quiet-time cleanup's own delete is none, as
+            # the copies' catch-up reads it): the delta files may not hold its rows, and the recovery by key reads only
+            # what they name, so it would publish past the record holding the old values (owner, 2026-12-14). The full
+            # stays where it is, said and counted, the table late until the record is gone, never wrong. Judged before
+            # an incomplete walk, whose recovery would vouch past it the same way
+            unread = _unread_writes(walk.changes)
+            if unread:
+                self._hold_unread(name, unread, by="the writer's start")
+                continue
+            # a log restore's own record names no file by design (EpochChange.restored): its window is vouched for by
+            # the recovery owed here. THE RULE THIS RELIES ON (as _recover_table's): the recovery vouches past it, from
+            # the delta files the full does not cover alone, ONLY because every committed row of a delta-file table has
+            # its delta file saved before its commit (decision 11), or arrived by a reset (owed a fresh start above).
+            # Pinned by test_delta_fold.py::test_a_lost_log_is_recovered_from_the_leftover_files_keys_read_from_l3_by_key
+            restored = [change.token for change in walk.changes if change.restored]
+            if not walk.complete or restored:
                 self._owe_recovery(
-                    name, "log_lost", detail=f"first missing {walk.first_missing}, records naming no file {unnamed[:5]}"
+                    name, "log_lost", detail=f"first missing {walk.first_missing}, restored records {restored[:5]}"
                 )
                 continue
             # an owed file (written by its owner, this writer): written now when a confirmer is set, before the walk is
@@ -2339,10 +2380,15 @@ class DeltaFolds:
                 continue
             files: dict[str, str] = {}
             newest: dict[str, EpochChange] = {}
-            for change in walk.changes:
+            reset_at = _last_reset(walk.changes)
+            for index, change in enumerate(walk.changes):
                 if change.cleanup:
                     # quiet-time cleanup's own delete: it names no file and moves no row the full holds, so nothing of
                     # it is re-learned (EpochChange.cleanup)
+                    continue
+                if change.delta_file is None and index < reset_at:
+                    # a write naming no file before a reset of the table: the reset cleared every row it wrote, and
+                    # the reset names its file (a fileless one fails the start above), so nothing of it is re-learned
                     continue
                 assert change.delta_file is not None  # noqa: S101 -- refused above
                 files[change.delta_file] = change.token  # a commit of several records: its newest
@@ -2504,6 +2550,34 @@ class DeltaFolds:
             "nothing past it and rebuilds nothing from L3",
             table=name,
             position=position,
+        )
+
+    def _hold_unread(self, name: str, unread: Sequence[str], *, by: str) -> None:
+        """hold ``name`` at the writes naming no delta file that no restore wrote (:func:`_unread_writes`) met in its
+        log: counted, said at ERROR once a holding (a held table is not judged again), and held as a whole-table reset
+        naming no file is (:attr:`_fileless`: no commit of it queued or folded, no quiet move), its queued files let go
+        (the next holding's start re-learns them from the log) and no recovery by key run (:meth:`_recoveries`). The
+        start is not failed and the other tables fold on: the table is late, never wrong (owner, 2026-12-14). Nothing
+        read from L3.
+
+        :param name: the table
+        :ptype name: str
+        :param unread: the records' tokens, oldest first
+        :ptype unread: Sequence[str]
+        :param by: who met them, for the log line
+        :ptype by: str
+        :return: nothing
+        :rtype: None
+        """
+        _UNREAD_HELD.labels(table=name).inc()
+        self._fileless = self._fileless | {name}
+        self._unread = with_entry(self._unread, name, unread[0])
+        self._queued = tuple(entry for entry in self._queued if entry[0] != name)
+        log.error(
+            "a table's epoch log holds a write naming no delta file that the writer has not read: its full is held "
+            "where it is, nothing folded or recovered past the record, so copies waiting on it stay late until the "
+            "record is cleared (a reset of the table, or the writer that wrote it fixed)",
+            extra={"extra_data": {"table": name, "record": unread[0], "records": list(unread[:5]), "by": by}},
         )
 
     def _hand_on_fileless(self, error: FilelessResetError) -> None:
@@ -3027,11 +3101,12 @@ class DeltaFolds:
             )
             return
         if table in self._fileless:
-            log.error(
-                "a confirmed file of a table whose epoch log holds a reset naming no file is not folded: nothing is "
-                "folded past that reset",
-                extra={"extra_data": {"table": table, "file": file}},
-            )
+            if table not in self._unread:  # a hold at an unread write was said once, at ERROR (_hold_unread)
+                log.error(
+                    "a confirmed file of a table whose epoch log holds a reset naming no file is not folded: nothing "
+                    "is folded past that reset",
+                    extra={"extra_data": {"table": table, "file": file}},
+                )
             return
         if split_generation_token(token) is None:
             _ROUNDS.labels(outcome="no_generation").inc()
@@ -4154,6 +4229,15 @@ class DeltaFolds:
                 # it, the error handed to whoever awaits the fold. The record is still listed below: the list follows
                 # the log, and a reader reaching it is told what the log holds
                 self._hand_on_fileless(self._met_fileless(name, fileless))
+            elif name not in self._fileless:
+                # a running writer folds the commits told to it and marks asked parts current to the newest one told
+                # (_current_parts), never reading the log between: a write naming no file appended meanwhile would be
+                # passed unread. This walk is where the running writer hears it, so it holds the table here as its
+                # start does (_relearn). Bound: a commit folded in the burst before this walk may already have moved
+                # a part past the record; the hold stops every fold after it
+                unread = self._unread_past_full(name, walk)
+                if unread:
+                    self._hold_unread(name, unread, by="a running writer's list walk")
             if walk.complete:
                 # the owner hears an owed file as its list follows its tables' records by key (no other read): written
                 # before the list moves past it, so a failed write is met again by the next round's walk
@@ -4245,6 +4329,38 @@ class DeltaFolds:
                     extra={"extra_data": {"table": name, "floor": None if floor is None else f"{floor[0]}:{floor[1]}"}},
                 )
         return found
+
+    def _unread_past_full(self, name: str, walk: EpochWalk) -> list[str]:
+        """the writes naming no delta file that no restore wrote (:func:`_unread_writes`) in ``walk`` past the floor
+        this holding's start judged the table's log from (:attr:`_judged_floors`), as :meth:`_fileless_past_full` judges
+        resets: one at or below it the full already holds (the start judged the span), so it is history. With no such
+        floor every one is judged. A rebuild from L3 or a new log's first recovery in this holding moves the floor to
+        where it published (:attr:`_vouched_floors`).
+
+        Cost: nothing read; the walk is the list's own.
+
+        :param name: the table
+        :ptype name: str
+        :param walk: the list's walk of the table's records
+        :ptype walk: EpochWalk
+        :return: their tokens, oldest first; empty when none is past the floor
+        :rtype: list[str]
+        """
+        floor = self._vouched_floors.get(name) or self._judged_floors.get(name)
+        if floor is None:
+            return _unread_writes(walk.changes)
+        # a record of another incarnation than the floor's is the new log's after a lost log: the table is owed the
+        # recovery by key that renews its full (the quiet pass's renewed), whose floor this walk judges from after it;
+        # a restore writes its own records there naming no file by design, so held here it was never renewed
+        return _unread_writes(
+            [
+                change
+                for change in walk.changes
+                if (parsed := split_generation_token(change.token)) is not None
+                and parsed[0] == floor[0]
+                and parsed[1] > floor[1]
+            ]
+        )
 
     async def _thin_lists(self, gone: Collection[str]) -> None:
         """in the delete step that deleted ``gone``, remove each table's list blocks whose every file is gone
@@ -5040,6 +5156,12 @@ class DeltaFolds:
                 self._marked = True
             self._published_one(name, vouched.get(name))
             self._drop_covered(name, token, known[name])
+            read_at = split_generation_token(token)
+            if read_at is not None:
+                # the rows were read whole at the generation: every record at or below it is held, a write naming no
+                # file too, so the list walk judges only past it (_unread_past_full). Without it a table rebuilt at the
+                # start has no floor, and its list's first walk from the log's front held it at records the rebuild read
+                self._vouched_floors = with_entry(self._vouched_floors, name, read_at)
             log.info(
                 "a table's full rebuilt from L3 and published",
                 extra={"extra_data": {"table": name, "why": why, "rows": rows, "generation": token}},
@@ -5471,6 +5593,12 @@ class DeltaFolds:
             why = owed.why
             if name in self._fresh:
                 continue  # owed a rebuild from L3 (a reset): it holds every change, and drops the recovery
+            if name in self._unread:
+                # held at a write naming no file the writer has not read (_hold_unread): a recovery by key reads only
+                # what the delta files name and publishes at the generation it reads, past the record, so it is dropped
+                # unrun, the full kept. Owed again, if still due, by the next holding's start once the record is gone
+                self._recover = without_entry(self._recover, name)
+                continue
             current = await acurrent_full_manifest(self.root)
             if current is None or name not in current.tables:
                 # no full holds the table: the rebuild reads it whole, the one cold start, before the next round
@@ -5536,10 +5664,11 @@ class DeltaFolds:
         included (:meth:`_restored_past`), from the delta files the full does not cover alone, needing no record. That
         holds ONLY because every committed row of a delta-file table has its delta file saved before its commit
         (decision 11), or arrived by a reset (the table then starts fresh). A write of such a table that reaches no delta
-        file breaks it: :meth:`_restored_past` refuses to owe a recovery past a record naming no file that no restore
-        wrote, and counts it (``delta_fold_restored_held_total``); a recovery it owed walks again after its generation
-        read (:meth:`_held_past`), so a record appended after the pass's walk holds it back too. A recovery with a lost
-        file also owed proceeds, as before. The file-before-commit half is pinned by
+        file breaks it: the writer's start and its list walk hold a table at a record naming no file that no restore
+        wrote (:meth:`_hold_unread`), and no recovery of a held table runs (:meth:`_recoveries`); :meth:`_restored_past`
+        refuses to owe a recovery past one, and counts it (``delta_fold_restored_held_total``); a recovery it owed walks
+        again after its generation read (:meth:`_held_past`), so a record appended after the pass's walk holds it back
+        too. A recovery with a lost file also owed proceeds, as before. The file-before-commit half is pinned by
         ``test_delta_fold.py::test_a_lost_log_is_recovered_from_the_leftover_files_keys_read_from_l3_by_key`` (files
         of commits the fold was never told, read back by key).
 
@@ -5738,6 +5867,13 @@ class DeltaFolds:
                     },
                 )
             return
+        floor = self._vouched_floors.get(name) or self._judged_floors.get(name)
+        read_at = split_generation_token(token)
+        if read_at is not None and (floor is None or floor[0] != read_at[0]):
+            # the first full of this log's incarnation (a lost log's new one, or no floor judged at the start): the list
+            # walk judges records past the generation it read (_unread_past_full). Records of the new log it walked
+            # before this were left to this recovery (a restore's own records name no file, by design)
+            self._vouched_floors = with_entry(self._vouched_floors, name, read_at)
         if self._asked.get(name, 0) == asked:
             self._recover = without_entry(self._recover, name)
         else:
@@ -6375,6 +6511,43 @@ class _LostReach:
     detail: str = ""
     fallback: tuple[str, ...] = ()
     fallback_every: bool = False
+
+
+def _last_reset(changes: Sequence[EpochChange]) -> int:
+    """the index in ``changes`` of the last whole-table reset record naming its file, ``-1`` for none: every write
+    before it was cleared by it, so none of them is a change the full still owes.
+
+    :param changes: a table's records, as a walk of the log read them by key
+    :ptype changes: Sequence[EpochChange]
+    :return: its index, or ``-1``
+    :rtype: int
+    """
+    found = -1
+    for index, change in enumerate(changes):
+        if change.whole_table and change.reason == RESET_REASON and change.delta_file is not None:
+            found = index
+    return found
+
+
+def _unread_writes(changes: Sequence[EpochChange]) -> list[str]:
+    """the tokens of the writes in ``changes`` naming no delta file that no restore wrote
+    (``EpochChange.fileless_write`` and not ``EpochChange.restored``), after the last reset naming its file
+    (:func:`_last_reset`): the records the writer never moves a full past.
+
+    WHY (owner, 2026-12-14): such a record's rows may be in no delta file (a hub load stopped past its prefix bound
+    writes one keys unknown), and every recovery by key reads only what the delta files name, so a full moved past it
+    holds the old values, which copies then load in place of the hole they had refused. A log restore's own record names
+    no file by design and its window is vouched for (:meth:`DeltaFolds._restored_past`); quiet-time cleanup's own delete
+    moves no row a reader sees (``EpochChange.cleanup``); a reset clears every row written before it. The one list the
+    writer's start, its list walk and the restored record's guard (:func:`_held_back`) all judge by.
+
+    :param changes: a table's records, as a walk of the log read them by key
+    :ptype changes: Sequence[EpochChange]
+    :return: their tokens, oldest first
+    :rtype: list[str]
+    """
+    after = _last_reset(changes) + 1
+    return [change.token for change in changes[after:] if change.fileless_write and not change.restored]
 
 
 def _fileless_reset(changes: Sequence[EpochChange]) -> str | None:
@@ -8519,9 +8692,8 @@ def _held_back(table: str, walk: EpochWalk, where: Mapping[str, Any]) -> bool:
     :return: whether it is held back
     :rtype: bool
     """
-    # a write naming no file (EpochChange.fileless_write, which leaves quiet-time cleanup's own delete out) that no
-    # restore wrote
-    unmarked = [change.token for change in walk.changes if change.fileless_write and not change.restored]
+    # the writer's start and its list walk judge by the same list (_unread_writes)
+    unmarked = _unread_writes(walk.changes)
     if not unmarked:
         return False
     _RESTORED_HELD.labels(table=table).inc()
