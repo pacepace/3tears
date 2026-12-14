@@ -5240,9 +5240,7 @@ def _apply_table(
             landing_found, landing_arrival = (
                 (None, None) if keyed is None or named is None else keyed.rows_of(landing, named, key)
             )
-            by_part, renamed = _placed(
-                rule, landing, held, index, landing_found, landing_arrival, tables.publish
-            )
+            by_part, renamed = _placed(rule, landing, held, index, landing_found, landing_arrival, tables.publish)
     #: the index pairs of packs this change made new or cut again
     recut: list[pa.Table] = []
     if tables.packing(table):
