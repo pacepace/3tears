@@ -19,7 +19,7 @@ class ClaimGradingFailed(Exception):
     :ivar loss: Why, as the cell's ``claim_failures`` records it: ``cut_short``, ``unreadable`` or
         ``repair_budget_spent`` from the steps that raise it here; or, for the ground step alone, which records it
         and never raises it, ``unresolved_over_ceiling``.
-    :ivar step: The claim step that raised it, as the cell's ``claim_failure_steps`` records it: ``extraction`` or
+    :ivar step: The claim step that raised it, as the cell's ``claim_failure_steps`` records it: ``extract`` or
         ``truth``; None where no claim step raised it (the cost cap, a hold, the deadline, the trace's cap, a ground
         or web step's own loss, which never costs the criterion).
     """

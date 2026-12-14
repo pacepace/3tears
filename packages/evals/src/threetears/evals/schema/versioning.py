@@ -702,7 +702,7 @@ CORE_SCHEMA_VERSION: int = 15
 #:   reads 0, which is true, since then such an item lost the criterion. Past the larger of 10% of the items listed or
 #:   2 the criterion is still lost as ``repair_budget_spent``. A result records which claim step raised a criterion's
 #:   loss: ``EvalResult.claim_failure_steps`` (criterion -> a ``ClaimFailureStep``, the open vocabulary
-#:   ``CLAIM_FAILURE_STEPS``: ``extraction``, ``truth``; default empty, left out while empty), whose every key is a
+#:   ``CLAIM_FAILURE_STEPS``: ``extract``, ``truth``; default empty, left out while empty), whose every key is a
 #:   criterion in ``claim_failures``; a loss no claim step raised has none, and none is back-filled. In no identity,
 #:   key, label key or digest. An older build reads a dropped item, the counts and the steps under its newer-minor
 #:   tolerance, keeps them and writes them back; it reads the grounded share without the dropped items in its

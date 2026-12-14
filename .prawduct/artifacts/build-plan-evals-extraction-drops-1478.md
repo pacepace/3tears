@@ -76,18 +76,18 @@ repair loop, the loss record.
 
 ### Chunk 01: extraction drops past repair, the tally and readings count drops, a loss names its step
 
-- `extraction.py`: the repair loop as in Success; `extract` returns the kept claims and the dropped items (a small
+- `packages/evals/src/threetears/evals/kernel/claims/extraction.py`: the repair loop as in Success; `extract` returns the kept claims and the dropped items (a small
   result type; update every caller). Module docstring's "Repair, not refusal" paragraph states the new rule (Decision 1).
   Identity moves.
-- `failures.py`: `ClaimGradingFailed(..., step=...)`; the extractor and the verifier's truth step pass theirs.
-- Schema (`schema/models.py`, `schema/versioning.py`, core minor 15.33, additive): a stored dropped-item model on
+- `packages/evals/src/threetears/evals/kernel/claims/failures.py`: `ClaimGradingFailed(..., step=...)`; the extractor and the verifier's truth step pass theirs.
+- Schema (`packages/evals/src/threetears/evals/schema/models.py`, `packages/evals/src/threetears/evals/schema/versioning.py`, core minor 15.33, additive): a stored dropped-item model on
   `ClaimGrade`; `ClaimTally.dropped`, `ClaimTally.dropped_specific`; `EvalResult.claim_failure_steps` with a validator
   that its keys are criteria in `claim_failures`; a step vocabulary read as known-unless-newer-minor, as
   `StoredClaimLoss` is.
-- `readings.py`: the formulas above; `<c>_dropped` described as a diagnostic; module docstring's R2/R2b paragraphs
+- `packages/evals/src/threetears/evals/kernel/claims/readings.py`: the formulas above; `<c>_dropped` described as a diagnostic; module docstring's R2/R2b paragraphs
   say how drops count.
-- Every reader of the readings vocabulary and of `claim_failures` updated (metrics descriptors, `quick/claims.py`,
-  `analysis/bundle` evidence and cell reads, `analysis/reporting.py`, host vocabulary registers, the served tool
+- Every reader of the readings vocabulary and of `claim_failures` updated (metrics descriptors, `packages/evals/src/threetears/evals/quick/claims.py`,
+  `packages/evals/src/threetears/evals/analysis/bundle/` evidence and cell reads, `packages/evals/src/threetears/evals/analysis/reporting.py`, host vocabulary registers, the served tool
   bytes if they list readings, docs under `packages/evals/docs/`).
 - CHANGELOG `## Unreleased` and the 15.33 MIGRATIONS note: what a host sees (the new fields, the new reading, the two
   re-stated readings, the loss's step); nothing a host must change to keep working.

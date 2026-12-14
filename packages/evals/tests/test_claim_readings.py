@@ -664,6 +664,15 @@ def test_dropped_items_widen_the_bracket_and_count_in_the_unresolved_share_besid
     assert _moved(before, after) == {"grounded_share", "unresolved_share", "dropped"}, "truth reads the claims kept"
 
 
+def test_a_cell_that_dropped_every_specific_item_reads_them_all_unplaced_with_no_ground_call() -> None:
+    """No specific claim was kept, so the ground step asked nothing; the dropped item still reads unplaced, never no
+    share beside a grounded share of 0."""
+    readings = _readings((_session(),), calls=(_CALLS[_EXTRACT],), dropped=(_drop(1),))
+
+    assert (readings[f"{_C}_grounded_share"], readings[f"{_C}_unresolved_share"]) == (0.0, 1.0)
+    assert f"{_C}_unresolved_share" not in _readings((_session(),), calls=(_CALLS[_EXTRACT],)), "nothing to place"
+
+
 def test_a_criterion_without_grounded_in_reads_its_drops_and_no_groundedness() -> None:
     readings = _readings(_ungrounded_by_none(), grounded_in=None, dropped=(_drop(2), _drop(0, scope="session")))
 

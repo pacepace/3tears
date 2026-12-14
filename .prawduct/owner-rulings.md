@@ -573,3 +573,18 @@ branch or worktree you're not using is either done, or abandoned (and we should 
 (untracked files included) as local `wip/<worktree>-20261214` branches, then removed; 2 clean ones with local-only
 commits were removed and their branches kept. Merged local branches are deleted with `git branch -d`; a branch
 whose commits no remote holds is kept. Remote branches are not deleted under this ruling.
+
+**2026-12-14 (later, #1478 merge).** The owner: "when done please go ahead and merge and get the updated pin to
+@discodon". Taken as: once #1478's review and checks pass, merge `evals/extraction-drops-1478` into `evals/main`,
+merge `evals/main` into `integrate/discodon-search-extract`, re-certify there if stale, tag
+`discodon-search-extract.22`, push, and send Discodon the tag and SHA. Not taken as merging #1509 or #1447 into
+`develop`, which the 2026-12-14 ruling left ungranted.
+
+**2026-12-14 (testament tier 2).** Asked whether to serve the `default` suite from testament's tier 2 (same inputs)
+now, by lowering its gate target to about its current count (407,505 could-have-come-from-cache results since
+2026-12-08, 0 contradicted) and turning `serve2` on, leaving the integration suites gated. The owner: "yes".
+
+**2026-12-14 (cache follow-ups).** (1) File on testament's own repo a proposal for a "memo" path class: reads under a
+declared path (3tears' `.cache/**`) don't key a result, for stores that revalidate their tracked inputs on every
+lookup. Owner: "yes great idea". (2) File per-package parametrization of the per-file enforcement gates, built after
+tier 2 is confirmed. Owner: "yes file".

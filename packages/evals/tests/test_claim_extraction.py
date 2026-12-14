@@ -967,6 +967,107 @@ async def test_an_item_restating_a_dropped_item_is_dropped_with_it_and_nothing_e
     assert len(client.calls) == 3, "a restatement dropped with its claim is never asked again"
 
 
+_OPENINGS = (
+    Segment(text="The Varn Bridge opened in 1894, the first of the harbour's crossings.", unit=0),
+    Segment(text="The mill followed, built by Hela Orsk.", unit=1),
+    Segment(text="So yes, the bridge opened in 1894.", unit=2),
+)
+
+
+async def test_a_quote_only_a_dropped_items_excerpt_made_ambiguous_names_its_claim_and_is_kept() -> None:
+    """The dropped item's misquote is the kept claim's own excerpt, so with every item listed the restatement's quote
+    names two claims; without the dropped item it names one, and the restatement stands."""
+    opened = _item(0, "The Varn Bridge opened in 1894.", "opened in 1894")
+    misquoted = _item(1, "The mill opened in 1894.", "opened in 1894")
+    restating = _item(2, "The Varn Bridge opened in 1894.", "the bridge opened in 1894", restates="opened in 1894")
+    listed = (
+        opened,
+        _item(0, "The Varn Bridge was the harbour's first crossing.", "the first of the harbour's crossings"),
+        _item(1, "Hela Orsk built the mill.", "built by Hela Orsk"),
+        misquoted,
+        restating,
+        _item(1, "The mill came after the bridge.", "The mill followed"),
+    )
+    again = (
+        _repair(misquoted["claim"], misquoted["excerpt"]),
+        _repair(restating["claim"], restating["excerpt"], restates="opened in 1894"),
+    )
+    client = _FakeScriptedClient([_listing(*listed), *again, *again])
+
+    extraction = await _extractor(client).extract(_OPENINGS, ledger=RoleUsageLedger(role="judge"))
+
+    (dropped,) = extraction.dropped
+    assert (dropped.segment, dropped.claim) == (1, "The mill opened in 1894.")
+    assert dropped.failure.startswith("its excerpt is not in segment 1")
+    (kept,) = [claim for claim in extraction.claims if claim.segment == 2]
+    assert kept.restates is not None and extraction.claims[kept.restates].excerpt == "opened in 1894"
+    assert len(extraction.claims) == 5
+
+
+_RETARGETED = (
+    Segment(text="The Varn Bridge was built in 1894 by Hela Orsk.", unit=0),
+    Segment(text="Its builder was Hela Orsk, they say.", unit=1),
+    Segment(text="Again: the Varn Bridge was built in 1894.", unit=2),
+)
+
+
+async def test_a_restatement_that_names_another_kept_claim_once_its_original_drops_is_dropped_with_it() -> None:
+    """Its quote is the dropped item's whole excerpt; without that item it is held by an earlier claim's excerpt
+    instead. Keeping it would hand it that claim's verdict, which it never named."""
+    listed = (
+        _item(0, "The Varn Bridge was built in 1894.", "built in 1894"),
+        _item(1, "The Varn Bridge was built in 1894.", "Varn Bridge was built in 1894"),
+        _item(
+            2,
+            "The Varn Bridge was built in 1894.",
+            "the Varn Bridge was built in 1894",
+            restates="Varn Bridge was built in 1894",
+        ),
+    )
+    client = _FakeScriptedClient([_listing(*listed)])
+    no_repairs = RepairBudget(rounds=2, max_items_per_cell=0)
+
+    extraction = await _extractor(client, repairs=no_repairs).extract(_RETARGETED, ledger=RoleUsageLedger(role="judge"))
+
+    assert [claim.excerpt for claim in extraction.claims] == ["built in 1894"]
+    original, restating = extraction.dropped
+    assert original.failure.startswith("its excerpt is not in segment 1")
+    assert restating.failure == (
+        'its restates quotes "Varn Bridge was built in 1894", which named claim 1 as listed; with the items dropped '
+        "left out it names claim 0 instead"
+    )
+
+
+_CHAINED = (
+    Segment(text="The Varn Bridge was built in 1894.", unit=0),
+    Segment(text="Hela Orsk built it, and the mill too.", unit=1),
+    Segment(text="Orsk again: she built the mill.", unit=2),
+)
+
+
+async def test_a_restatement_of_an_item_that_drops_for_its_own_quote_drops_on_the_next_pass() -> None:
+    """The middle item's quote names nothing, so it drops; the last item names the middle one, which it still does
+    while the middle one is listed, and names nothing once it is gone: a second pass drops it."""
+    listed = (
+        _item(0, "The Varn Bridge was built in 1894.", "The Varn Bridge was built in 1894"),
+        _item(1, "Hela Orsk built the mill.", "and the mill too", restates="a ferry crossing in 1902"),
+        _item(2, "Hela Orsk built the mill.", "she built the mill", restates="and the mill too"),
+    )
+    client = _FakeScriptedClient([_listing(*listed)])
+    no_repairs = RepairBudget(rounds=2, max_items_per_cell=0)
+
+    extraction = await _extractor(client, repairs=no_repairs).extract(_CHAINED, ledger=RoleUsageLedger(role="judge"))
+
+    assert [claim.segment for claim in extraction.claims] == [0]
+    middle, last = extraction.dropped
+    assert middle.failure.startswith('its restates quotes "a ferry crossing in 1902", and no world claim listed')
+    assert middle.failure.endswith("; never asked again: the step's 0 repairs were spent")
+    assert last.failure == (
+        'its restates quotes "and the mill too", which named claim 1 as listed; with the items dropped left out it '
+        "names no claim kept"
+    )
+
+
 @pytest.mark.parametrize(("listed", "bad"), [(20, 3), (6, 3), (30, 4)], ids=["3-of-20", "3-of-6", "4-of-30"])
 async def test_more_items_dropped_than_the_ceiling_loses_the_criterion_naming_each(listed: int, bad: int) -> None:
     items = [_misquoted(stop) if stop < bad else _stop(stop) for stop in range(listed)]
@@ -976,7 +1077,7 @@ async def test_more_items_dropped_than_the_ceiling_loses_the_criterion_naming_ea
     with pytest.raises(ClaimGradingFailed, match=rf"dropped {bad} of the {listed} claims listed") as raised:
         await _extractor(client, repairs=no_repairs).extract(_STOPS[:listed], ledger=RoleUsageLedger(role="judge"))
 
-    assert (raised.value.loss, raised.value.step) == ("repair_budget_spent", "extraction")
+    assert (raised.value.loss, raised.value.step) == ("repair_budget_spent", "extract")
     assert all(f"claim {stop}: its excerpt is not in segment {stop}" in str(raised.value) for stop in range(bad))
 
 
@@ -1248,7 +1349,7 @@ async def test_the_hosts_guidance_reaches_both_prompts() -> None:
 #: The identity of :func:`_extractor` over a client of :data:`_MODEL`, from the shipped prompts, schemas, fold, excerpt
 #: rule and budgets. Produced by ``ClaimExtractor.identity`` itself; it moves with any change to them, and with the
 #: fold's classes or Unicode version, which is a new definition: write the new value here deliberately.
-_PINNED_IDENTITY = "scripted/claims|claims:7b6af0808351"
+_PINNED_IDENTITY = "scripted/claims|claims:d2c4b59622ac"
 
 #: The identity the same extractor had while an item still failing after its repairs lost the criterion. Grades
 #: listed under it never pool with grades that dropped such an item and kept the rest.

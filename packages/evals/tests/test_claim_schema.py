@@ -1099,7 +1099,7 @@ def test_a_result_stored_at_15_32_reads_no_failure_step_and_no_drop() -> None:
 
 
 def test_a_failure_step_is_recorded_only_beside_its_loss_and_is_a_step_this_build_knows() -> None:
-    assert set(CLAIM_FAILURE_STEPS) == {"extraction", "truth"}
+    assert set(CLAIM_FAILURE_STEPS) == {"extract", "truth"}
     lost = {"rules.claims": "repair_budget_spent"}
     stepped = make_eval_result(claim_failures=lost, claim_failure_steps={"rules.claims": "truth"})
     assert EvalResult.from_dict(stepped.to_dict()).claim_failure_steps == {"rules.claims": "truth"}

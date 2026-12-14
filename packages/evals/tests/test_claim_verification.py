@@ -1993,7 +1993,7 @@ async def test_an_extraction_failure_names_its_loss_too() -> None:
             _SEGMENTS, ledger=RoleUsageLedger(role="judge")
         )
 
-    assert (failed.value.loss, failed.value.step) == ("cut_short", "extraction")
+    assert (failed.value.loss, failed.value.step) == ("cut_short", "extract")
 
 
 # --- batches, restatements and session claims -----------------------------------------------------------------------

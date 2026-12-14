@@ -1809,11 +1809,15 @@ class PageBudget(EvalDocumentModel, CoreShapeModel):
 
 
 class RepairBudget(EvalDocumentModel, CoreShapeModel):
-    """How many items a criterion asks again, and how often, past which the cell is the criterion's loss.
+    """How many items a criterion asks again, and how often, in each step of one cell.
 
     Held per step, each on its own: the extraction, the truth step, the ground step and the web step each have the
     whole budget. So a ground or web step that spends its repairs never costs truth one, and the most a cell asks again
-    is four times ``max_items_per_cell``.
+    is four times ``max_items_per_cell``. What running out costs is the step's own. An extracted item still failing,
+    or left un-asked, is dropped and counted (``ClaimGrade.dropped``), and the cell is the criterion's loss
+    (``repair_budget_spent``) only when more items drop than the larger of ``CLAIM_DROPPED_SHARE`` of those listed or
+    ``CLAIM_DROPPED_FLOOR``. A truth answer still failing, or one the budget cannot reach, loses the criterion. A ground
+    claim is left unresolved, and costs groundedness alone past its own ceiling.
     """
 
     rounds: int = Field(default=2, ge=0, description="How many rounds a failing item is asked again alone, per step.")
@@ -1888,7 +1892,11 @@ class ClaimCriterion(EvalDocumentModel, CoreShapeModel):
         default=None, description="How far the web check may go in one cell; None checks nothing on the web."
     )
     pages: PageBudget = Field(description="How much of a cell's documents its verify calls read.")
-    repairs: RepairBudget = Field(description="How much it asks again before the cell is its loss.")
+    repairs: RepairBudget = Field(
+        description="How much each step asks again. An extracted item still failing after it is dropped and counted, "
+        "and the cell is the criterion's loss only when more items drop than the larger of a tenth of those listed or "
+        "2; a truth answer still failing loses the criterion; a ground claim is left unresolved."
+    )
     judge: JudgeDeclaration = Field(
         description="Which judge grades it, declared as a rubric dimension's is. Only `builtin`: no configured claim "
         "judge exists."
@@ -6368,7 +6376,7 @@ CLAIM_DROPPED_SHARE: Final = Fraction(1, 10)
 CLAIM_DROPPED_FLOOR: Final[int] = 2
 
 #: Which claim step raised the loss a cell records for a criterion (:attr:`EvalResult.claim_failure_steps`):
-#: ``extraction`` (the extractor: a reply cut short or unreadable, or more items dropped than its ceiling) or ``truth``
+#: ``extract`` (the extractor: a reply cut short or unreadable, or more items dropped than its ceiling) or ``truth``
 #: (the verify step's truth batch, its re-ask or a truth repair). A loss no claim step raised (the cost cap, a hold, the
 #: deadline, the trace's cap or write, a provider's or a port's failure) has none. A ground or web step's failure costs
 #: that step alone (:attr:`ClaimTally.ground_loss`, ``web_loss``), never the criterion, so it is no value here. An open
@@ -6376,7 +6384,7 @@ CLAIM_DROPPED_FLOOR: Final[int] = 2
 ClaimFailureStep = str
 
 #: A value of :data:`ClaimFailureStep` this build knows, as a type: what this build writes.
-KnownClaimFailureStep = Literal["extraction", "truth"]
+KnownClaimFailureStep = Literal["extract", "truth"]
 
 #: The claim failure steps this build knows, in the order the steps run.
 CLAIM_FAILURE_STEPS: Final[tuple[str, ...]] = get_args(KnownClaimFailureStep)
@@ -9325,7 +9333,7 @@ class EvalResult(CoreDocumentModel):
         default_factory=dict,
         exclude_if=lambda steps: not steps,
         description=(
-            "criterion -> the claim step that raised its loss (CLAIM_FAILURE_STEPS: `extraction` or `truth`), for each "
+            "criterion -> the claim step that raised its loss (CLAIM_FAILURE_STEPS: `extract` or `truth`), for each "
             "criterion in claim_failures whose loss a claim step raised. A loss no step raised (the cost cap, a hold, "
             "the deadline, the trace's cap or write, a provider's or a port's failure) has none, and neither has a "
             "loss stored before the field, which is never back-filled. Empty (left out) when none."

@@ -1268,7 +1268,7 @@ unresolved share, so the bracket widens rather than the share rising. `_grounded
 claims kept, since a dropped item has no verdict. An answer with more items dropped than the larger of 10% of the
 items listed or 2 loses the criterion (`repair_budget_spent`), since that many failed items say more about the
 extractor than the answer. A lost criterion records which claim step lost it (`EvalResult.claim_failure_steps`:
-`extraction` or `truth`), where a claim step lost it.
+`extract` or `truth`), where a claim step lost it.
 
 On the report page the grounded share leads, and where some answer left a claim unresolved its upper bound follows it
 as detail (`88% (79 to 96); 92% of placed claims`); a campaign with none shows the one figure. A row naming cells lost

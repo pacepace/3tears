@@ -42,10 +42,12 @@ rounds are its own and every item asked again counts against its ``max_items_per
 as its own step's, apart from the verify steps': a round asks what the budget holds, in list order, as the ground step
 does. An item still failing after the rounds, or that the budget left un-asked, is **dropped**: the extraction
 completes without it, and returns it beside the claims (:class:`Extraction`) with the failure that dropped it, for the
-grade to keep (:class:`~threetears.evals.schema.models.DroppedClaim`). A later item whose ``restates`` then names no
-claim kept, or names another than it named with the dropped item listed, is dropped with it, with no repair round, until
-nothing more drops: a restatement is never asked about on its own, so one left pointing at another claim would borrow
-that claim's verdict.
+grade to keep (:class:`~threetears.evals.schema.models.DroppedClaim`). What drops is settled among the items kept, not
+the items listed: an item whose excerpt is not in its segment drops first, and every other item's ``restates`` is then
+read without it, so a quote only the dropped item's excerpt made ambiguous names the one claim it means and is kept,
+while one that then names no claim kept, or another first claim than it named with every item listed, drops, with no
+repair round, until nothing more drops. A restatement is never asked about on its own, so one left pointing at another
+claim would borrow that claim's verdict.
 
 This reverses an earlier rule, that a failing item is never dropped since dropping the claims a model found hardest to
 quote would bias every reading counted over them. Refusing instead cost the cell the whole criterion for one item of
@@ -57,7 +59,7 @@ the claims kept. An extractor that cannot place many items is read as broken, ne
 dropped items exceed the larger of :data:`~threetears.evals.schema.models.CLAIM_DROPPED_SHARE` of the items listed or
 ``CLAIM_DROPPED_FLOOR``, the extraction raises (``repair_budget_spent``). A reply cut short raises at once, since the
 same request would meet the same cap. Every failure is
-:class:`~threetears.evals.kernel.claims.failures.ClaimGradingFailed`, step ``extraction``, which costs the cell only
+:class:`~threetears.evals.kernel.claims.failures.ClaimGradingFailed`, step ``extract``, which costs the cell only
 this criterion's readings.
 
 **It records what it spent, and how the list was made.** Every completion, parsed or not, is folded into the cell's
@@ -77,7 +79,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Protocol
 
 from pydantic import ConfigDict, Field, ValidationError
 
@@ -135,11 +137,12 @@ _RESTATES_RULE: Final = (
 #: ceiling's own numbers (:data:`~threetears.evals.schema.models.CLAIM_DROPPED_SHARE`, ``CLAIM_DROPPED_FLOOR``), so a
 #: change to either moves the identity even where these words are not raised.
 _DROP_RULE: Final = (
-    "drop-v1: an item still failing its checks after its repair rounds, or left un-asked by the step's repair items (a "
-    "round asks what the budget holds, in list order), is dropped and kept apart with its failure; a later item whose "
-    "restates then names no claim kept, or another than it named, is dropped with it, with no repair, until nothing "
-    "more drops; the extraction fails (repair_budget_spent) when its dropped items exceed the larger of 1/10 of the "
-    "items listed or 2"
+    "drop-v2: after its repair rounds, or once the step's repair items leave it un-asked (a round asks what the budget "
+    "holds, in list order), an item whose excerpt is not in its segment is dropped and kept apart with its failure; "
+    "every other item is checked again among the items kept, and one whose restates names no single claim kept, or "
+    "another first claim than it named with every item listed, is dropped too, with no repair, until nothing more "
+    "drops, so a quote that only a dropped item made ambiguous names the claim it means; the extraction fails "
+    "(repair_budget_spent) when its dropped items exceed the larger of 1/10 of the items listed or 2"
 )
 
 #: Something other than whitespace: what a claim's text and an excerpt must hold.
@@ -372,6 +375,34 @@ class Extraction:
     dropped: tuple[DroppedClaim, ...] = ()
 
 
+class ClaimTags(Protocol):
+    """The tags a claim is counted by, on every shape that carries them: a listed, a dropped and a graded claim."""
+
+    @property
+    def scope(self) -> str: ...
+
+    @property
+    def specific(self) -> bool: ...
+
+    @property
+    def hedged(self) -> bool: ...
+
+    @property
+    def attributed(self) -> bool: ...
+
+
+def asserted(claim: ClaimTags) -> bool:
+    """Whether ``claim`` is asserted: neither hedged nor attributed, the claims the truth objective counts."""
+    return not claim.hedged and not claim.attributed
+
+
+def asserted_specific_world(claim: ClaimTags) -> bool:
+    """Whether ``claim`` is in the grounded share's population: an asserted specific world claim. The one spelling of
+    it, which the share, the unresolved share, the ground step's ceiling and a dropped item's count all read."""
+    # prose-canary: allow — `scope` is the closed Literal world/session the extractor tagged, not free text
+    return claim.scope == "world" and claim.specific and asserted(claim)
+
+
 def _check_units(segments: Sequence[Segment]) -> None:
     """Refuse a cell whose units are not numbered 0..n-1 with no gap, each in at least one segment.
 
@@ -541,10 +572,10 @@ class ClaimExtractor:
 
         The claims come back ordered by segment, and a claim's ``restates`` names the earlier position, among the
         claims returned, of the first claim stating the same fact: the claim its quote resolved to, and the first of
-        that one's chain. An item still failing its checks after the repair rounds, or that the repair budget left
-        un-asked (a round asks what the budget holds, in list order), is dropped, and so is a later item whose
-        ``restates`` then names no claim kept, or another than it named, until nothing more drops. No segments make no
-        call. Every completion is added to ``ledger``, a cut-short or unreadable one included, since each was billed.
+        that one's chain. Once the repair rounds are spent, or the repair budget leaves an item un-asked (a round asks
+        what the budget holds, in list order), an item whose excerpt is not in its segment is dropped, and so is an
+        item whose ``restates``, read among the items kept, names no single claim, or another than it named, until
+        nothing more drops (:func:`_settled`). No segments make no call. Every completion is added to ``ledger``, a cut-short or unreadable one included, since each was billed.
         What the client itself raises (a provider failure, a recording that holds no answer) is not caught: it is the
         caller's to classify.
 
@@ -557,7 +588,7 @@ class ClaimExtractor:
             with no gap.
         :raises ClaimGradingFailed: A reply was cut short, no attempt's reply parsed, or more items were dropped than
             the larger of ``CLAIM_DROPPED_SHARE`` of the items listed or ``CLAIM_DROPPED_FLOOR``; each step
-            ``extraction``.
+            ``extract``.
         """
         if ledger.role != _ROLE:
             raise ValueError(
@@ -594,17 +625,18 @@ class ClaimExtractor:
             # can leave another's quote naming no claim. A repaired item keeps the failure its repair named.
             failures = {position: unreadable.get(position, fault) for position, fault in _faults(listed, cell).items()}
         dropped = {
-            position: fault if position in asked else f"{fault}; never asked again: {self._unasked}"
-            for position, fault in failures.items()
+            position: failure
+            if position in asked or position not in failures
+            else f"{failure}; never asked again: {self._unasked}"
+            for position, failure in _settled(listed, cell, failures).items()
         }
-        dropped.update(_cascaded(listed, cell, dropped))
         if len(dropped) > max(Fraction(CLAIM_DROPPED_FLOOR), len(listed) * CLAIM_DROPPED_SHARE):
             named = "; ".join(f"claim {position}: {failure}" for position, failure in sorted(dropped.items()))
             raise ClaimGradingFailed(
                 f"the claim extractor dropped {len(dropped)} of the {len(listed)} claims listed, more than the larger "
                 f"of {CLAIM_DROPPED_SHARE} of them or {CLAIM_DROPPED_FLOOR}: {named}",
                 loss="repair_budget_spent",
-                step="extraction",
+                step="extract",
             )
         kept = [item for position, item in enumerate(listed) if position not in dropped]
         return Extraction(
@@ -644,7 +676,7 @@ class ClaimExtractor:
         cut_short = describe_incomplete_completion(completion)
         if cut_short is not None:
             raise ClaimGradingFailed(
-                f"the claim extractor's reply was cut short: {cut_short}", loss="cut_short", step="extraction"
+                f"the claim extractor's reply was cut short: {cut_short}", loss="cut_short", step="extract"
             )
         return completion.content
 
@@ -677,7 +709,7 @@ class ClaimExtractor:
                 unreadable = refused
                 user = _AGAIN_TEMPLATE.format(user=first, failure=_unreadable(refused))
         raise ClaimGradingFailed(
-            f"the claim extractor's reply did not parse in {_ATTEMPTS} attempts", loss="unreadable", step="extraction"
+            f"the claim extractor's reply did not parse in {_ATTEMPTS} attempts", loss="unreadable", step="extract"
         ) from unreadable
 
     async def _repair(
@@ -883,41 +915,51 @@ def _faults(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...]) -> dict[i
     return faults
 
 
-def _cascaded(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...], dropped: Mapping[int, str]) -> dict[int, str]:
-    """The items dropped with ``dropped``, by place in ``listed``, each with why: a later item whose ``restates``, read
-    among the items kept, names no claim, or another first claim than it named with every item listed, until nothing
-    more drops.
+def _settled(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...], failures: Mapping[int, str]) -> dict[int, str]:
+    """The items dropped once the repair rounds are spent, by place in ``listed``, each with why.
 
-    Asked nothing again: a restatement is never asked about on its own, so one left naming another claim would borrow
-    that claim's verdict, and one naming none was right about what it restated, which is gone.
+    An item whose excerpt is not in its segment drops first: nothing about the other items can place it. Every other
+    item is then checked among the items kept, not the items listed, since an item that will drop still stands in a
+    quote's reading with the excerpt the model gave it: a quote that only such an item made ambiguous names the one
+    claim it means without it, and is kept. An item drops whose ``restates``, read among the items kept, names no single
+    claim, or names another first claim than it named with every item listed (asked nothing again: a restatement is
+    never asked about on its own, so one left pointing at another claim would borrow that claim's verdict). Repeated
+    until nothing more drops; the items kept then all pass :func:`_faults`.
 
-    :param listed: Every item, as the repair rounds left them: each not in ``dropped`` passes :func:`_faults`.
+    :param listed: Every item, as the repair rounds left them.
     :param cell: The cell's segments.
-    :param dropped: The items no repair fixed, by place.
-    :return: The items dropped with them, by place.
+    :param failures: What :func:`_faults` found wrong with every item listed after the last round, each as the rounds
+        left it (a repair whose reply could not be used names that too).
+    :return: The items dropped, by place.
     """
-    named = [first for first, _fault in _restated(listed, cell)]
-    gone = set(dropped)
-    cascaded: dict[int, str] = {}
+    full = _restated(listed, cell)
+    dropped = {
+        position: failure
+        for position, failure in failures.items()
+        if excerpt_span(listed[position].excerpt, cell[listed[position].segment].text) is None
+    }
     while True:
-        kept = [position for position in range(len(listed)) if position not in gone]
-        restated = _restated([listed[position] for position in kept], cell)
+        kept = [position for position in range(len(listed)) if position not in dropped]
         more: dict[int, str] = {}
-        for place, (first, fault) in enumerate(restated):
+        for place, (first, fault) in enumerate(_restated([listed[position] for position in kept], cell)):
             position = kept[place]
             quote = listed[position].restates
+            named, as_listed = full[position]
             now = None if first is None else kept[first]
-            if quote is None or (fault is None and now == named[position]):
+            if quote is None or (fault is None and (named is None or now == named)):
                 continue
-            more[position] = (
-                f"its restates quotes {_quoted(quote)}, which named claim {named[position]} as listed; with the items "
-                "dropped left out it names "
-                + ("no claim kept" if fault is not None or now is None else f"claim {now} instead")
-            )
+            if named is not None:
+                more[position] = (
+                    f"its restates quotes {_quoted(quote)}, which named claim {named} as listed; with the items "
+                    "dropped left out it names "
+                    + ("no claim kept" if fault is not None or now is None else f"claim {now} instead")
+                )
+            else:
+                # Still wrong with the dropped items left out: the failure its repairs left, where it is the same one.
+                more[position] = failures[position] if fault == as_listed and position in failures else str(fault)
         if not more:
-            return cascaded
-        cascaded.update(more)
-        gone.update(more)
+            return dropped
+        dropped.update(more)
 
 
 def _dropped(item: _ListedClaim, failure: str) -> DroppedClaim:

@@ -11,7 +11,9 @@ packages (bumped in lock-step).
 **Changed:** an item the claim extraction lists whose excerpt is not in its segment, or whose `restates` quote names
 no single earlier claim, is still asked again alone for its repair rounds, but one still failing after them, or that
 the repair budget left un-asked (a round asks what the budget holds, in list order), is now dropped with its failure,
-and the rest of the cell is graded. A later item restating a dropped one is dropped with it. Before, one such item
+and the rest of the cell is graded. What drops is settled among the items kept: a later item whose restatement
+names no claim kept, or another than it named, is dropped too, and one that only the dropped item made ambiguous is
+kept. Before, one such item
 lost the whole criterion for the cell, which on long answers, where some item nearly always fails, lost most cells.
 A cell loses the criterion (`repair_budget_spent`) only when more items are dropped than the larger of 10% of the
 items listed or 2.
@@ -21,7 +23,7 @@ items listed or 2.
 `dropped_specific`). A new diagnostic reading, `<c>_dropped`, counts them on every criterion. The grounded share
 counts a dropped specific item as not grounded (the lower bound), the unresolved share counts it as unplaced, and the
 resolved share leaves it out (the upper bound), so the bracket widens rather than the share rising. A lost criterion
-records the claim step that lost it, `extraction` or `truth` (`EvalResult.claim_failure_steps`; `ClaimFailureStep`
+records the claim step that lost it, `extract` or `truth` (`EvalResult.claim_failure_steps`; `ClaimFailureStep`
 and `CLAIM_FAILURE_STEPS` in `threetears.evals.schema`). Core minor 15.33; each is left out while empty or 0, so a
 document stored before it is unchanged and reads none.
 

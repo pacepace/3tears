@@ -13,7 +13,7 @@ where it names ``grounded_in``, against the documents the candidate itself was g
 cut short or unreadable, an extraction that dropped more items than its ceiling, a truth answer past its repairs, and
 a grade whose payload would not fit the trace even with no web check in it (``evidence_over_cap``).
 :func:`grade_or_loss` turns each, and a provider's failure, into the loss the cell records with the claim step that
-raised it (``extraction`` or ``truth``, none for a loss no claim step raised), for the judge phase and a re-judge
+raised it (``extract`` or ``truth``, none for a loss no claim step raised), for the judge phase and a re-judge
 alike. An item the extraction dropped within its ceiling is no failure: the grade keeps it apart
 (:attr:`~threetears.evals.schema.models.ClaimGrade.dropped`), and the tally counts it. A lost ground step is not a failure here: it rides on the
 grade and its tally (``ground_loss``), and truth stands, so a tally recomputed from a stored grade
@@ -117,7 +117,7 @@ class CriterionLoss:
     """Why one criterion lost one cell, as the cell records it.
 
     :ivar loss: The loss (``EvalResult.claim_failures``).
-    :ivar step: The claim step that raised it (``EvalResult.claim_failure_steps``): ``extraction`` or ``truth``; None
+    :ivar step: The claim step that raised it (``EvalResult.claim_failure_steps``): ``extract`` or ``truth``; None
         where no claim step raised it (the cost cap, a hold, the trace's cap, a provider's failure).
     """
 

@@ -184,6 +184,9 @@ HELD_AT_A_TAG = {
         "ops/jobs.py",
         "quick/one_call.py",
     ),
+    "what a claim's tags count as, the two predicates the readings share; the listing itself computes no figure": (
+        "kernel/claims/extraction.py",
+    ),
     "a stored or reported shape, its validation and its values": (
         "analysis/bundle/schema.py",
         "kernel/campaign.py",

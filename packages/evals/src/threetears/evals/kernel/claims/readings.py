@@ -43,6 +43,7 @@ from types import MappingProxyType
 from typing import Final
 
 from threetears.evals.kernel.claims.derived import derived_descriptors
+from threetears.evals.kernel.claims.extraction import asserted, asserted_specific_world
 from threetears.evals.kernel.metrics import CLAIMS_FAMILY, MetricDescriptor, describe_rubric_dim, list_metrics
 from threetears.evals.kernel.host.measures import MeasureRegistry
 from threetears.evals.kernel.numbers import spell_share
@@ -109,13 +110,14 @@ _GROUNDED_CELLS = (
     "cells with at least one asserted specific world claim whose documents were declared, not lost, and whose ground "
     "step was not lost"
 )
-#: A cell whose ground step asked the grader nothing has no grader noise to read: an arm given no documents must
-#: not rank best on a share of claims no grader was asked about.
+#: A cell whose ground step asked the grader nothing, and whose extraction dropped no specific item, has no grader
+#: noise to read: an arm given no documents must not rank best on a share of claims no grader was asked about.
 _ASKED_CELLS = (
-    "cells with at least one asserted specific world claim, not lost, whose ground step asked the grader about at "
-    "least one passage of a document the candidate was given and was not lost; a cell given no such document, or "
-    "whose tally was stored before the tally recorded that its step asked, carries none, so an arm given no "
-    "documents never reads 0 here"
+    "cells with at least one asserted specific world claim or item dropped, whose documents were declared, not lost, "
+    "whose ground step was not lost and either asked the grader about at least one passage of a document the "
+    "candidate was given or follows an extraction that dropped an asserted specific world item; a cell that dropped "
+    "none and was given no such document, or whose tally was stored before the tally recorded that its step asked, "
+    "carries none, so an arm given no documents never reads 0 here"
 )
 _GROUNDED_BY = (
     "a claim is grounded when the grader judges that sentences it cites, of a document the candidate itself was given "
@@ -455,7 +457,9 @@ def claim_readings(
         "grounded_share": _ratio(count.grounded_specific, specific) if ground_read else None,
         "unresolved_share": (
             _ratio(count.unresolved_specific + tally.dropped_specific, specific)
-            if ground_read and tally.ground_asked
+            # A dropped specific item is unplaced whether or not a kept claim was asked about: a cell that dropped every
+            # such item asks no ground call, and reads 1, never no share beside a grounded share of 0.
+            if ground_read and (tally.ground_asked or tally.dropped_specific > 0)
             else None
         ),
         "grounded_share_resolved": _ratio(count.grounded_specific, resolved) if ground_read else None,
@@ -847,8 +851,8 @@ def claim_tally(
       A key fact is never a document the candidate was given, so a ground citation of one is refused too.
     - An **unresolved** claim (its ground answer still failing after its repairs, or never repaired) reads not
       grounded, and counts in ``unresolved_specific`` when asserted and specific. The tally records whether the ground
-      step asked the grader anything (``ground_asked``: the grade made a ground call), which alone gives the cell an
-      unresolved share.
+      step asked the grader anything (``ground_asked``: the grade made a ground call), which, or a dropped specific
+      item, gives the cell an unresolved share.
     - A **dropped item** (:attr:`ClaimGrade.dropped`: one the extraction could not repair) counts in ``dropped``,
       for the cell and under no judge, since no call decided it; and in ``dropped_specific`` when the extractor tagged
       it a world item, specific, and neither hedged nor attributed.
@@ -943,9 +947,9 @@ def claim_tally(
             )
         if claim.decided_by is None:
             raise ValueError(f"world claim {place} names no call that decided it")
-        if claim.verdict == "contradicted" and _asserted(claim) and unit is not None:
+        if claim.verdict == "contradicted" and asserted(claim) and unit is not None:
             units_with_false.add(unit)
-        true += _asserted(claim) and claim.verdict in ("supported", "true_ungrounded")
+        true += asserted(claim) and claim.verdict in ("supported", "true_ungrounded")
         call = grade.calls[claim.decided_by]
         key = (
             call.served_model,
@@ -973,11 +977,7 @@ def claim_tally(
         maps_dropped=evidence.maps_dropped,
         asserted_true=true,
         dropped=len(grade.dropped),
-        dropped_specific=sum(
-            # prose-canary: allow — `scope` is the closed Literal world/session the extractor tagged, not free text
-            item.scope == "world" and item.specific and not item.hedged and not item.attributed
-            for item in grade.dropped
-        ),
+        dropped_specific=sum(asserted_specific_world(item) for item in grade.dropped),
         # A cell that declared no documents asked no ground step, whatever calls its grade holds.
         ground_asked=grounded_in is not None
         and evidence.documents is not None
@@ -985,35 +985,31 @@ def claim_tally(
     )
 
 
-def _asserted(claim: GradedClaim) -> bool:
-    return not claim.hedged and not claim.attributed
-
-
 def _counted(call: ClaimCall, claims: list[GradedClaim], *, ground_read: bool) -> ClaimJudgeCounts:
     """The counts of the world claims one judge key decided, under the identity of the first call of that key.
 
     :param ground_read: Whether the cell's ground step stands; a lost one counts no claim unresolved.
     """
-    asserted = [claim for claim in claims if _asserted(claim)]
+    stated = [claim for claim in claims if asserted(claim)]
     false = [claim for claim in claims if claim.verdict == "contradicted"]
     return ClaimJudgeCounts(
         served_model=call.served_model,
         judge_temperature=call.judge_temperature,
         judge_sent_settings=call.judge_sent_settings,
         claims=len(claims),
-        asserted=len(asserted),
+        asserted=len(stated),
         hedged=sum(claim.hedged for claim in claims),
         attributed=sum(claim.attributed for claim in claims),
-        asserted_specific=sum(claim.specific for claim in asserted),
+        asserted_specific=sum(claim.specific for claim in stated),
         contradicted=len(false),
-        asserted_contradicted=sum(_asserted(claim) for claim in false),
+        asserted_contradicted=sum(asserted(claim) for claim in false),
         hedged_contradicted=sum(claim.hedged for claim in false),
         attributed_contradicted=sum(claim.attributed for claim in false),
-        grounded_specific=sum(bool(claim.specific and claim.grounded) for claim in asserted),
-        unresolved_specific=sum(claim.specific and claim.unresolved for claim in asserted) if ground_read else 0,
+        grounded_specific=sum(bool(claim.specific and claim.grounded) for claim in stated),
+        unresolved_specific=sum(claim.specific and claim.unresolved for claim in stated) if ground_read else 0,
         unverifiable=sum(claim.verdict == "unverifiable" for claim in claims),
         true_ungrounded=sum(claim.verdict == "true_ungrounded" for claim in claims),
-        web_decided=sum(claim.graded_against == "web" for claim in asserted),
+        web_decided=sum(claim.graded_against == "web" for claim in stated),
         evidence_conflicts=sum(claim.evidence_conflict for claim in claims),
         web_checked=sum(claim.web == "checked" for claim in claims),
         web_skipped=sum(claim.web == "skipped_cap" for claim in claims),

@@ -530,7 +530,7 @@ async def test_a_criterion_records_the_claim_step_that_lost_it_and_a_loss_no_ste
     )
     assert (listing.claim_failures, listing.claim_failure_steps) == (
         {_CRITERION: "unreadable"},
-        {_CRITERION: "extraction"},
+        {_CRITERION: "extract"},
     )
     assert (provider.claim_failures, provider.claim_failure_steps) == ({_CRITERION: "provider_error"}, {})
 
@@ -2036,6 +2036,24 @@ async def test_a_completed_criterion_lost_under_todays_definition_leaves_every_r
     assert record.lost == {_CRITERION: "unreadable"}
     assert record.prior[_CRITERION].tally == earlier.claim_tallies[_CRITERION]
     assert stored_trace.claim_grades_replaced == {_CRITERION: [earlier_trace.claim_grades[_CRITERION]]}
+
+
+async def test_a_regrade_under_todays_definition_records_the_step_it_lost_at_and_clears_it_once_it_grades() -> None:
+    unreadable = ["not json"] * 3
+    again = _FakeClaimsJudge(script={"claim_listing": [*unreadable, _ANSWERS["claim_listing"]]})
+    host, result, trace = await _stored_cell(_FakeClaimsJudge(), _template(), again)
+    earlier, _ = _graded_earlier(host, result, trace)
+    assert earlier.claim_failure_steps == {}
+
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+    lost = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+    graded = off_loop(host.storage.load_eval_result, earlier.id, "u")
+
+    assert lost is not None and graded is not None
+    assert (lost.claim_failures, lost.claim_failure_steps) == ({_CRITERION: "unreadable"}, {_CRITERION: "extract"})
+    assert (graded.claim_failures, graded.claim_failure_steps) == ({}, {}), "the step goes with the loss it named"
+    assert _CRITERION in graded.claim_tallies
 
 
 async def test_a_criterion_lost_under_todays_definition_is_reported_lost_with_its_loss_never_as_redefined() -> None:
