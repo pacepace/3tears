@@ -917,6 +917,27 @@ class TestToolServerCallGroupMembership:
             assert server.serving_calls is False
             await self._stop(server, serve_task)
 
+    async def test_a_held_server_that_left_the_control_calls_leaves_the_held_group_and_never_rejoins(self) -> None:
+        server = ToolServer(nats_url="nats://localhost:9999", namespace="testns", pod_id="calls-pod")
+        server.register(StubTool())
+        server.hold_calls(answering=["test.stub"])
+        mock_nc = self._mock_nc()
+        with patch("threetears.agent.tools.server.nats_connect", return_value=mock_nc):
+            serve_task = asyncio.create_task(server.serve())
+            await server.wait_ready(timeout=1.0)
+            server.answer_while_held()
+            await asyncio.sleep(0.05)
+            assert len(self._held_subscribes(mock_nc)) == 1
+            assert await server.leave_control_calls(timeout=1.0) is True
+            assert mock_nc.drain.await_count == 1, "the held group was not left"
+            server.answer_while_held()
+            await asyncio.sleep(0.05)
+            assert len(self._held_subscribes(mock_nc)) == 1, "the held group was joined again"
+            server.open_calls()
+            await asyncio.sleep(0.05)
+            assert server.serving_calls is True, "the readers' calls still open"
+            await self._stop(server, serve_task)
+
     async def test_hold_calls_after_serve_is_refused(self) -> None:
         server = ToolServer(nats_url="nats://localhost:9999", namespace="testns", pod_id="calls-pod")
         server.register(StubTool())
@@ -2764,6 +2785,104 @@ class TestAHeldReplicaAnswersOnlyItsControlTools:
 
         assert audits(held_rec) == ["success"]
         assert audits(serving_rec) == [], "the call is audited once, by the replica that answered it"
+
+
+class TestAReplicaThatLeftTheControlCallsAnswersNone:
+    """a replica whose owner stood down (a newer owner holds what the control tools answer from) stays in the call
+    group for its readers' calls but answers no control call: the held replica beside it answers every one, and with
+    none, the call goes unanswered (the caller's deadline refuses it), never answered from the stood-down replica.
+
+    reports' dev, 2026-12-14: a stood-down replica stayed in the call group, won control calls and refused them
+    ``TOOL_NOT_READY`` while a held replica beside it could answer."""
+
+    _POD = "held-pod"
+
+    def _replica(self, guard: FakeReplayGuard) -> tuple[ToolServer, RecordingNatsClient, _NamedStub, _NamedStub]:
+        server, rec = _recording_tool_server(
+            pod_id=self._POD, jwks_provider=_pod_jwks_provider, assertion_replay_guard=guard
+        )
+        control, reader = _NamedStub("test.reset"), _NamedStub("test.rows")
+        server.register(control)
+        server.register(reader)
+        server.hold_calls(answering=["test.reset"])
+        return server, rec, control, reader
+
+    def _msg(self, tool_name: str) -> IncomingMessage:
+        payload = _signed_call_payload(pod_id=self._POD, tool_name=tool_name, agent_id=uuid4(), customer_id=uuid4())
+        return IncomingMessage(
+            data=json.dumps(payload).encode("utf-8"),
+            reply_subject="_INBOX.test",
+            subject=f"testns.tools.internal.{self._POD}",
+        )
+
+    async def _stood_down(
+        self, guard: FakeReplayGuard
+    ) -> tuple[ToolServer, RecordingNatsClient, _NamedStub, _NamedStub]:
+        replica = self._replica(guard)
+        server = replica[0]
+        server.open_calls()
+        assert server.answers_control_calls is True
+        assert await server.leave_control_calls() is True
+        assert server.answers_control_calls is False
+        return replica
+
+    async def test_every_control_call_is_answered_by_the_held_replica_and_none_refused(self) -> None:
+        """Flips if the stood-down replica claims a control call: it would answer (on its owner, refuse) the calls
+        whose call-group delivery reaches it first."""
+        guard = FakeReplayGuard()  # one ledger: the pod's replicas share its nonce bucket
+        held, held_rec, held_control, _ = self._replica(guard)
+        stood, stood_rec, stood_control, _ = await self._stood_down(guard)
+        for index in range(50):
+            msg = self._msg("test.reset")
+            if index % 3 == 0:
+                await stood.handle_call(msg)
+                await held.handle_held_call(msg)
+            elif index % 3 == 1:
+                await held.handle_held_call(msg)
+                await stood.handle_call(msg)
+            else:
+                await asyncio.gather(stood.handle_call(msg), held.handle_held_call(msg))
+
+        assert (held_control.runs, stood_control.runs) == (50, 0)
+        assert stood_rec.replies == [], "the stood-down replica answered a control call"
+        assert len(held_rec.replies) == 50 and all(reply.success for _, reply in held_rec.replies)
+        assert not [nonce for nonce in guard.seen if nonce.endswith(":delivered-by:call")], "a claim was taken"
+
+    async def test_with_no_other_replica_a_control_call_goes_unanswered_and_unclaimed(self) -> None:
+        """Flips if the stood-down replica answers when it is the only one handed the call: the caller's deadline
+        refuses it loudly, never an answer from a replica that cannot give a true one."""
+        guard = FakeReplayGuard()
+        stood, stood_rec, stood_control, _ = await self._stood_down(guard)
+
+        await stood.handle_call(self._msg("test.reset"))
+
+        assert stood_control.runs == 0 and stood_rec.replies == []
+        assert guard.seen == [], "the nonce was recorded or a claim taken: a held replica's delivery would be refused"
+        # told again: nothing more happens
+        assert await stood.leave_control_calls() is True
+        await stood.handle_call(self._msg("test.reset"))
+        assert stood_control.runs == 0 and stood_rec.replies == []
+
+    async def test_a_held_replica_that_left_the_control_calls_answers_none_from_the_held_group(self) -> None:
+        guard = FakeReplayGuard()
+        held, held_rec, held_control, _ = self._replica(guard)
+        await held.leave_control_calls()
+
+        await held.handle_held_call(self._msg("test.reset"))
+
+        assert held_control.runs == 0 and held_rec.replies == [] and guard.seen == []
+
+    async def test_its_readers_calls_are_answered_as_before(self) -> None:
+        guard = FakeReplayGuard()
+        stood, stood_rec, _, reader = await self._stood_down(guard)
+        msg = self._msg("test.rows")
+
+        await stood.handle_call(msg)
+        await stood.handle_call(msg)
+
+        assert reader.runs == 1
+        assert len(stood_rec.replies) == 2 and stood_rec.replies[0][1].success is True
+        assert stood_rec.replies[1][1].error_code == "TOOL_PROXY_ASSERTION_UNVERIFIED", "a replay is still refused"
 
 
 # -- calls in flight together --

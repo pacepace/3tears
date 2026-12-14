@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### agent-tools: a replica that stood down leaves the control calls to its siblings
+
+**Added** (reports' dev, 2026-12-14: a stood-down replica stayed in the call group, won control calls and refused them
+`TOOL_NOT_READY` while a held replica beside it could answer). `ToolServer.leave_control_calls()` (async) and
+`ToolServer.answers_control_calls`: from the call on, the replica drops every control call (the tools `hold_calls`
+named in `answering`) either queue group hands it, before it claims the call or records its nonce, so the held
+replica handed the same publish answers it; with no other replica, the call goes unanswered and the caller's deadline
+refuses it, never an answer from the stood-down replica. A held replica also leaves the held group and never rejoins
+it. Every other call is routed and answered as before. One-way for the process's life, as `leave_calls` is. Nothing
+changes on the wire or in the hub, so old and new replicas run side by side in a roll.
+
+**Consumers.** A pod whose replica stands down while it keeps serving reads calls `await server.leave_control_calls()`
+at the stand-down. A pod that never names control tools in `hold_calls` is unaffected.
+
 ### core: a clear no write version names never empties a withheld state's committed rows
 
 **Fixed** (reports' dev, 2026-12-13: a dead forecast update of the older build had cleared its runs with run markers
