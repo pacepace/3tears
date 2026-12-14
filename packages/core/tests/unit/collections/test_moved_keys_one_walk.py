@@ -25,7 +25,7 @@ import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.compute as pc  # type: ignore[import-untyped]
 import pytest
 from threetears.core.collections.delta_files import read_delta_key_rows
-from threetears.core.collections.epoch_change import ChangedRow
+from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
 from threetears.core.collections.moved_keys import (
     CUT_COLUMN,
     DELETED_COLUMN,
@@ -124,6 +124,8 @@ async def _read(
     source: MovedSource,
     start: str,
     walks: RangeWalks | None,
+    *,
+    whole_on_reset: bool = False,
 ) -> MovedKeys:
     return await moved_keys(
         pool,
@@ -135,6 +137,7 @@ async def _read(
         list_workers=lists,
         asks=NamedAsks(),
         walks=walks,
+        whole_on_reset=whole_on_reset,
     )
 
 
@@ -237,6 +240,60 @@ async def test_a_set_standing_elsewhere_walks_its_own_range(
         _same(other, alone)
     finally:
         _close(first, other, alone)
+
+
+def _with_reset(root: Path) -> tuple[MovedLog, str]:
+    """a range holding a reset of the results (the empty prefix, then two rows written back) between keyed commits,
+    folded into the list, whose entry then says reset; the log and the token the sets stand at."""
+    log = MovedLog()
+    start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    for at in range(3):
+        log.commit(RESULTS_TABLE, written_file(root, results_commit([("S00", 100 + at)]), f"v{at}-before"))
+    reset = results_commit([("S00", 1), ("S01", 2)])
+    reset.prefixes = ({},)
+    log.add(RESULTS_TABLE, whole_table=True, reason=RESET_REASON, delta_file=written_file(root, reset, "v-reset"))
+    for at in range(3):
+        log.commit(RESULTS_TABLE, written_file(root, results_commit([("S01", 200 + at)]), f"v{at}-after"))
+    log.fold(root)
+    return log, start
+
+
+async def test_a_walk_left_without_its_keys_for_a_reset_is_never_lent_to_a_read_that_needs_them(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a pass's read that needs a reset table's keys (``whole_on_reset`` False: a cut writing the reset as a
+    delta) is lent a walk another read left without them (``whole_on_reset`` True), and so answers no key for a range
+    that moved keys: wrong, not late. Also flips if a walk left without its keys is lent to a read of another source
+    (whether the clear is whole is the source's filing), or if reads asking the same of the same source stop sharing
+    one walk. Each read answers what its own walk alone answers."""
+    root = tmp_path / "delta"
+    log, start = await asyncio.to_thread(_with_reset, root)
+    other_source = replace(_RESULTS, shared=True)
+    made: list[MovedKeys] = []
+    alone: list[MovedKeys] = []
+    try:
+        async with RangeWalks() as walks:
+            unread = await _read(pool, lists, log, root, _RESULTS, start, walks, whole_on_reset=True)
+            keyed = await _read(pool, lists, log, root, _RESULTS, start, walks)
+            made += [unread, keyed]
+            assert (walks.walked, walks.shared) == (2, 0), "a read needing the keys walks its own"
+            again_unread = await _read(pool, lists, log, root, _RESULTS, start, walks, whole_on_reset=True)
+            again_keyed = await _read(pool, lists, log, root, _RESULTS, start, walks)
+            elsewhere = await _read(pool, lists, log, root, other_source, start, walks, whole_on_reset=True)
+            made += [again_unread, again_keyed, elsewhere]
+            assert (walks.walked, walks.shared) == (3, 2), "the same ask of the same source shares; another walks"
+        first, second = unread.tables[RESULTS_TABLE], again_unread.tables[RESULTS_TABLE]
+        assert first.keys_unread and second.keys_unread and first.rows is None and second.rows is None
+        assert first.key_rows_read == 0 and first.files_read == 7
+        assert elsewhere.tables[RESULTS_TABLE].keys_unread
+        for read in (keyed, again_keyed):
+            table = read.tables[RESULTS_TABLE]
+            assert not table.keys_unread and table.rows is not None and table.rows.num_rows == 8, "every key moved"
+        alone.append(await _read(pool, lists, log, root, _RESULTS, start, None))
+        _same(again_keyed, alone[0])
+        _same(keyed, alone[0])
+    finally:
+        _close(*made, *alone)
 
 
 # -- the walk folds as it goes ---------------------------------------------------------------------------------------

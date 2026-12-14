@@ -488,6 +488,24 @@ up this database's older records of the key too); otherwise the range stays `lis
 database the walk finds is answered among the range's records; one the log lost, named by a later record of its key,
 still refuses. No new read: the walk and the newest read are the ones the rule already made. **Consumers:** nothing.
 
+### core: a set's read after a reset reads no key of the reset table when its cuts write a reset whole
+
+**Changed** (cobalt dev replay 2026-12-12: after a data reset each report set's one read decoded 15 to 17 million key
+rows of the range, about 45 s a pod a reset for each of 21 sets, then answered every cut `Wrote.RESET` and dropped
+the keys). `moved_keys` takes `whole_on_reset` (default False, as before). With it, a table whose range the durable
+list names a reset in (the entries' `reset`, already read with the range) has its files read for their words alone
+(`delta_files.read_delta_file_facts`: the same checksum, metadata and column checks as `read_delta_key_rows`, no key
+column decoded); when the files taken clear the whole table no key is read (`MovedTable.keys_unread`,
+`MovedKeys.keys_unread`), else the range is read again for its keys as ever. Every record is judged as before, so the
+verdict, reach, prefixes and cuts named are a read of every key's. `update_set` reads so when given `choices`, and a cut
+whose choice writes the reset as a delta (`whole_on_reset` False) takes every key from one read again of the set's range
+(`cut_updates.Rekeyed`, once a set); a cut's own read and `write_cut_update` read with the cut's own choice. Every
+cut's answer is unchanged; the set's `read_costs.rows_read` drops by the reset table's key rows. A prefix naming a
+locator value in a range read so is filed with no key to place it (`clears_every_cut` may count it). With the pass's
+shared walks (`moved_keys.RangeWalks`) a walk left without its keys is lent only to a read of the same source that
+also writes the reset whole, and the read again for a cut writing it as a delta is one of the pass's walks (a range
+another set walked with every key is lent, not walked again). **Consumers:** nothing.
+
 ### core: a quiet mark followed by a write of its table no longer refuses the cuts that read it
 
 **Fixed** (cobalt dev replay 2026-12-12: 208 cuts refused in one move, "cannot advance by its keys", nothing lost). A
