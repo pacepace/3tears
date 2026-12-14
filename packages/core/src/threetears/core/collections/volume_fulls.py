@@ -2923,21 +2923,27 @@ class VolumeFulls:
             # the columns the copy's rows leave by: the key's leading state column alone (by_prefix), or the key
             column = table.scope[0]
             leaving = (column,) if by_prefix and tuple(table.key[:1]) == (column,) else tuple(table.key)
-            await asyncio.to_thread(backend.drop_stage, stage, keys_stage)
             try:
-                await asyncio.to_thread(backend.stage_rows, stage, name, pa.table({}), table.key)
-                await asyncio.to_thread(backend.stage_keys, keys_stage, name, leaving, pa.table({}))
-                for state in sorted(states):
-                    value = state[len(table.scope[1]) :]
-                    if len(leaving) == 1:
-                        # the state's value alone: every row of it the copy holds leaves, none of them read
-                        held_keys = pa.table({column: pa.array([value], pa.string())})
-                    else:
-                        # the copy's keys of the state, an Arrow table straight into the keys stage, never rows in Python
-                        held_keys = await reads.run_job(state_rows, (table, value, tuple(table.key)))
-                    await asyncio.to_thread(backend.stage_keys, keys_stage, name, leaving, held_keys)
-                for part in parts:
-                    rows += await asyncio.to_thread(self._stage_part, backend, stage, table, part)
+                if len(leaving) == 1:
+                    # the states' values alone: every row of them the copy holds leaves, none of them read; every
+                    # step one turn of a worker thread (_stage_by_value's why)
+                    values = pa.table({column: pa.array([state[len(table.scope[1]) :] for state in sorted(states)])})
+                    rows += await asyncio.to_thread(
+                        self._stage_by_value, backend, stage, keys_stage, table, leaving, values, parts
+                    )
+                else:
+                    await asyncio.to_thread(backend.drop_stage, stage, keys_stage)
+                    await asyncio.to_thread(backend.stage_rows, stage, name, pa.table({}), table.key)
+                    await asyncio.to_thread(backend.stage_keys, keys_stage, name, leaving, pa.table({}))
+                    for state in sorted(states):
+                        # the copy's keys of the state, an Arrow table straight into the keys stage, never rows in
+                        # Python
+                        held_keys = await reads.run_job(
+                            state_rows, (table, state[len(table.scope[1]) :], tuple(table.key))
+                        )
+                        await asyncio.to_thread(backend.stage_keys, keys_stage, name, leaving, held_keys)
+                    for part in parts:
+                        rows += await asyncio.to_thread(self._stage_part, backend, stage, table, part)
             except BaseException:
                 staged = [stage_ for change in changes for stage_ in (change.keys, change.rows) if stage_]
                 await asyncio.to_thread(backend.drop_stage, *staged, stage, keys_stage)
@@ -2957,6 +2963,46 @@ class VolumeFulls:
             rows=rows,
             entries=MappingProxyType({name: manifest.tables[name] for name in versions if name in manifest.tables}),
         )
+
+    def _stage_by_value(
+        self,
+        backend: FollowerStages,
+        stage: str,
+        keys_stage: str,
+        table: FollowedTable,
+        leaving: Sequence[str],
+        values: Any,
+        parts: Sequence[FullPart],
+    ) -> int:
+        """:meth:`_stage_states`' stages of states left by the key's leading state column (``by_prefix``), made in one
+        call on the caller's worker thread: both stages dropped and made again, the states' values staged as the keys
+        that leave, and each part's rows staged. Blocking (IO and the backend's statements).
+
+        **Why one call** (2026-12-14): a reload landed state by state stages each state alone (``CopyFollower.
+        _stage_by_state``), and each step a thread turn of its own was five turns a state, 260 for a 50-state reload,
+        each a wait for the loop on a busy machine; the steps are the backend's and the volume's, never the loop's.
+
+        :param backend: the copy's stages
+        :ptype backend: FollowerStages
+        :param stage: the rows stage
+        :ptype stage: str
+        :param keys_stage: the keys stage
+        :ptype keys_stage: str
+        :param table: the table
+        :ptype table: FollowedTable
+        :param leaving: the key's leading state column, the one the copy's rows leave by
+        :ptype leaving: Sequence[str]
+        :param values: the states' values, that column alone
+        :ptype values: pyarrow.Table
+        :param parts: the states' parts
+        :ptype parts: Sequence[FullPart]
+        :return: the rows staged
+        :rtype: int
+        """
+        backend.drop_stage(stage, keys_stage)
+        backend.stage_rows(stage, table.name, pa.table({}), table.key)
+        backend.stage_keys(keys_stage, table.name, leaving, values)
+        return sum(self._stage_part(backend, stage, table, part) for part in parts)
 
     def _stage_part(
         self,

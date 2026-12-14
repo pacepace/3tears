@@ -1851,7 +1851,10 @@ class DuckDBBackend:
             self._db.execute(f"CREATE TABLE IF NOT EXISTS {quoted} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
             if keys.num_rows == 0:
                 return 0
-            self._db.execute(f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
+            # the chunk is made only for the rows stage's delete: without one it was three statements a call (made,
+            # filled, dropped) that nothing read, 52 a reload landed state by state (2026-12-14)
+            if rows_quoted is not None:
+                self._db.execute(f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
             # an instant's key named in any ISO spelling is staged in the one its row is stored in
             codes = self._schema_info[table]
             staged = pa.table(
@@ -1864,7 +1867,8 @@ class DuckDBBackend:
             )
             self._db.register("_staged_keys", staged)
             try:
-                self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
+                if rows_quoted is not None:
+                    self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
                 # the keys given, typed by the stage's own columns as they were by the chunk's
                 self._db.execute(f"INSERT INTO {quoted} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
             finally:
@@ -1875,7 +1879,7 @@ class DuckDBBackend:
                     f"{rows_quoted}.{quote_identifier(c)} = {chunk}.{quote_identifier(c)}" for c in key
                 )
                 self._db.execute(f"DELETE FROM {rows_quoted} USING {chunk} WHERE {pk_join}")  # noqa: S608
-            self._db.execute(f"DROP TABLE {chunk}")
+                self._db.execute(f"DROP TABLE {chunk}")
         return int(keys.num_rows)
 
     def _key_chunk(self, chunk: str, table: str, key: Sequence[str], keys: Any) -> None:

@@ -65,7 +65,7 @@ try:
     )
 
     # the copy's keyed read over a mapped version (Arrow's kernels too): the merge worker's read of its held rows
-    from threetears.core.collections.keyed_parts import KeyedCounts, mapped_keyed_rows
+    from threetears.core.collections.keyed_parts import KeyedCounts, mapped_keyed_prefix_rows, mapped_keyed_rows
     from threetears.core.collections.copy_parts import LOCATED_PREFIX, PACKED_PREFIX, WHOLE_PART
 except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower says so when built
     pa = None
@@ -2296,15 +2296,28 @@ def _held_of(
 
 
 def staged_prefix_rows_job(
-    staged: StagedFullParts, table: str, columns: tuple[str, ...], keys: bytes, out: tuple[str, ...]
+    staged: StagedFullParts,
+    table: str,
+    columns: tuple[str, ...],
+    keys: bytes,
+    out: tuple[str, ...],
+    casts: tuple[tuple[str, str], ...] = (),
 ) -> bytes:
     """the ``out`` columns of a staged full's rows under some key prefixes (``columns``, a leading part of the key, as
     text): what a clear the table heard after its full reaches of the states not yet landed
     (``CopyFollower._folded_rows_of_keys``). ``staged`` holds only the parts of the prefixes' states
-    (``SharedCopyStages.staged_full_parts``' ``values``), so the read is those states' own parts and no other: each
-    mapped, its prefix columns compared as text, the rows matched taken. Why the state's parts whole: a clear of a
-    state reaches every row of it, and its part is the landing's own cost (owner's ruling of 2026-12-14, a reload
-    lands state by state). A worker's job: plain data in, IPC out.
+    (``SharedCopyStages.staged_full_parts``' ``values``), mapped; each prefix's group is found in the parts that can
+    hold it by binary search at both ends of its run (``keyed_parts.mapped_keyed_prefix_rows``), so the read costs the
+    prefixes' groups, never a part's every row. A worker's job: plain data in, IPC out.
+
+    **Each prefix compared as the copy's own read compares it** (``casts``, ``copy_reads.lookup_casts``): a column
+    held typed (an integer) compares the asked text cast to its type; a NUMERIC, a UUID or an instant held as text
+    compares the asked text in the spelling the copy stores (``arrow_keys._compared``), never the held column
+    respelled. So a clear's keys of a state not yet landed and of one landed (read off the copy,
+    ``CopyQueries.lookup`` with the same casts) find the same rows for the same text. Why (2026-12-14): the first
+    form of this job cast each part's prefix columns to text and joined them with the asked text, which reads every
+    row of the part and misses an instant asked in the rail's spelling (``...T08:00:00Z``) against the copy's stored
+    one (``...T08:00:00.000000+00:00``).
 
     :param staged: the staged parts (:data:`StagedFullParts`), of the prefixes' states alone
     :ptype staged: tuple
@@ -2316,28 +2329,18 @@ def staged_prefix_rows_job(
     :ptype keys: bytes
     :param out: the columns answered
     :ptype out: tuple[str, ...]
+    :param casts: each key column compared by value with its SQL type, ``(column, type)`` pairs
+        (``copy_reads.lookup_casts``)
+    :ptype casts: tuple[tuple[str, str], ...]
     :return: the rows, IPC
     :rtype: bytes
     """
     _one_cpu()
     asked = from_ipc(keys).select(list(columns))
-    found: list[Any] = []  # function-local: each part's rows matched
     with _staged_full_parts(staged, table) as mapped:
-        held = mapped[table]
-        for name in held.names:
-            rows = held.rows[name]
-            probe = pa.table(
-                {
-                    **{column: pc.cast(rows.column(column), pa.string()) for column in columns},
-                    "_at": pa.array(np.arange(rows.num_rows, dtype=np.int64)),
-                }
-            )
-            hit = probe.join(asked, keys=list(columns), join_type="left semi")
-            found.append(rows.select(list(out)).take(hit.column("_at")))
-    if not found:
-        # no part of the states asked: no row (the caller adds none)
-        return ipc_bytes(pa.table({column: pa.array([], pa.string()) for column in out}))
-    return ipc_bytes(pa.concat_tables(found, promote_options="permissive"))
+        found = mapped_keyed_prefix_rows(mapped, table, asked, columns=list(out), casts=dict(casts))
+        # written while the parts are mapped: the rows are slices of their files
+        return ipc_bytes(found.rows)
 
 
 @contextmanager

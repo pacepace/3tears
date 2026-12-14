@@ -405,9 +405,9 @@ async def test_a_reloads_own_landing_change_is_never_counted_against_the_watchs_
     pass publishes with the reload is its own and is never counted (order 4: a large held backlog never sends the
     reload round again). With a bound of one byte, the reload publishes with a change far past it; a change applied
     by another during the reload still overruns it. Flips if the landing's own pages are counted, or none is."""
-    shared = await _copy()
+    # the bound, small enough that any page passes it
+    shared = await SharedCopy([_FOLLOWED], max_replay_bytes=1).started()
     copy = shared.copy
-    copy.reloads._max_replay_bytes = 1  # noqa: SLF001 -- the bound, small enough that any page passes it
     change = await _prepared_reload(shared, _rows(("VA", 1, 10)))
     await copy.prepare_staged([change])
     rest = f"{STAGE_PREFIX}rest__rows"

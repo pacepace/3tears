@@ -41,7 +41,9 @@ from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, is_reload_stage  # noqa: E402
+from threetears.core.collections.copy_key_work import from_ipc, ipc_bytes, staged_prefix_rows_job  # noqa: E402
 from threetears.core.collections.copy_queries import CopyQueries  # noqa: E402
+from threetears.core.collections.copy_reads import lookup_casts  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
@@ -603,3 +605,60 @@ async def test_a_full_landed_by_state_folds_a_state_not_landed_onto_the_full_and
         assert world.reads.asked == [1], world.reads.asked
     assert world.l3.statements == 0
     await world.close()
+
+
+#: a table keyed by its state and an instant: the instant held as text in the copy's one spelling
+#: (``arrow_keys.stored_instants``), compared by value as ``timestamptz`` (``copy_reads.lookup_casts``)
+_TIMED = "events"
+_TIMED_KEY = ("state", "at")
+_TIMED_COLUMNS = (
+    Column(name="state", column_type=STRING_TYPE),
+    Column(name="at", column_type=DATETIMETZ_TYPE),
+    Column(name="votes", column_type=BIGINT_TYPE),
+)
+
+
+async def test_a_clear_of_a_state_not_landed_finds_an_instant_keyed_row_asked_in_the_rails_spelling() -> None:
+    """A clear heard after a full landed state by state reads the staged full of a state not yet landed
+    (``copy_key_work.staged_prefix_rows_job``) under prefixes naming an instant key column. The staged parts hold the
+    instant in the copy's stored spelling (``...T08:00:00.000000+00:00``); the clear names it as the rail writes it
+    (``...T08:00:00Z``). The job compares each prefix as the copy's own read of a landed state's keys does
+    (``lookup_casts``: the asked instant respelled, the held column never), so it finds VA's 08:00 row and no other,
+    and a prefix of the state alone finds every row of VA's and none of IL's. Flips if the staged read compares the
+    held column cast to text with the asked text (VA 08:00 missed: its row would survive the clear), or reads a state
+    the prefixes do not name."""
+    followed = FollowedTable(
+        name=_TIMED, key=_TIMED_KEY, columns=_TIMED_COLUMNS, scope=("state", "state:"), delta_files=True
+    )
+    shared = SharedCopy([followed])
+    await shared.started()
+    stored = ("2026-11-02T08:00:00.000000+00:00", "2026-11-02T09:30:00.000000+00:00")
+    full = pa.table(
+        {
+            "state": pa.array(["IL", "IL", "VA", "VA"], pa.string()),
+            "at": pa.array([*stored, *stored], pa.string()),
+            "votes": pa.array([1, 2, 3, 4], pa.int64()),
+        },
+        schema=pa.schema(list(rail_arrow_types(_TIMED_COLUMNS).items())),
+    )
+    stage = f"{STAGE_PREFIX}{_TIMED}__full"
+    va, il = (f"{STAGE_PREFIX}{_TIMED}__s{index}__full" for index in range(2))
+    await asyncio.to_thread(shared.copy.stage_rows, stage, _TIMED, full, _TIMED_KEY)
+    whole = StagedChange(table=_TIMED, key=_TIMED_KEY, rows=stage, whole=True, whole_kind="recovery")
+    assert await shared.copy.prepare_landing(whole, "state", {va: "VA", il: "IL"})
+    parts = await shared.copy.staged_full_parts(va, _TIMED, ("VA",))
+    out = ("state", "at", "votes")
+    casts = lookup_casts(followed, _TIMED_KEY)
+    assert casts == (("at", "timestamptz"),), casts
+    asked = pa.table({"state": ["VA"], "at": ["2026-11-02T08:00:00Z"]})
+    found = from_ipc(
+        await COPY_WORKERS.run(staged_prefix_rows_job, parts, _TIMED, _TIMED_KEY, ipc_bytes(asked), out, casts)
+    )
+    assert found.to_pydict() == {"state": ["VA"], "at": [stored[0]], "votes": [3]}, found.to_pydict()
+    whole_state = from_ipc(
+        await COPY_WORKERS.run(
+            staged_prefix_rows_job, parts, _TIMED, ("state",), ipc_bytes(pa.table({"state": ["VA"]})), out, casts
+        )
+    )
+    assert whole_state.to_pydict() == {"state": ["VA", "VA"], "at": list(stored), "votes": [3, 4]}, whole_state
+    await shared.close()

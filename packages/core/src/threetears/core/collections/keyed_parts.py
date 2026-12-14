@@ -94,6 +94,7 @@ __all__ = [
     "keyed_prefix_rows",
     "keyed_rows",
     "located_values",
+    "mapped_keyed_prefix_rows",
     "mapped_keyed_rows",
 ]
 
@@ -914,4 +915,64 @@ def keyed_prefix_rows(
         absent,
         KeyedCounts(len(wanted), compared, taken.num_rows, located_compared, sampled),
         tuple(sorted(wanted)),
+    )
+
+
+def mapped_keyed_prefix_rows(
+    mapped: Mapping[str, TableParts],
+    table: str,
+    prefixes: pa.Table,
+    *,
+    columns: Sequence[str] | None = None,
+    casts: Mapping[str, str] = EMPTY,
+) -> PrefixRows:
+    """:func:`keyed_prefix_rows` over a table a worker holds mapped (``shared_arrow.read_version``'s
+    ``MappedVersion.parts``, or a reload's staged full mapped so, ``copy_key_work._staged_full_parts``): every row of
+    ``table`` whose key starts with an asked prefix, each group searched at both ends of its run in the parts that can
+    hold it alone, never read whole. The rule is the one the table's columns file records; its locator's parts
+    (``copy_parts.LOCATED_PREFIX``) are searched for a prefix naming the locator column but not the scope column, and
+    its packs index (``copy_parts.PACKED_PREFIX``) routes a packed scope, as :func:`mapped_keyed_rows` reads them.
+
+    Blocking and CPU: in a worker, the mapping held while the answer's rows are read (they are slices of its files).
+
+    :param mapped: the tables held in parts, mapped (``MappedVersion.parts``' shape)
+    :ptype mapped: Mapping[str, TableParts]
+    :param table: the table
+    :ptype table: str
+    :param prefixes: the asked prefixes: the key's first ``k`` columns, no other (``arrow_keys.checked_prefixes``)
+    :ptype prefixes: pa.Table
+    :param columns: the columns answered; None for every column
+    :ptype columns: Sequence[str] | None
+    :param casts: as :func:`keyed_rows`
+    :ptype casts: Mapping[str, str]
+    :return: the groups' rows, which prefix each run answers, the prefixes matching nothing, what the read cost
+    :rtype: PrefixRows
+    :raises LookupError: when the mapping holds no such table in parts, or records no rule for it
+    :raises MisshapenTableError: as :func:`keyed_prefix_rows`
+    :raises arrow_keys.PartNotInKeyOrderError: as :func:`keyed_prefix_rows`
+    """
+    held = mapped.get(table)
+    if held is None or held.columns is None:
+        raise LookupError(f"the mapping holds no table {table!r} in parts")
+    rule = recorded_rule_of(held.columns)
+    if rule is None:
+        raise LookupError(
+            f"{table}: its columns file records no rule its parts were cut by, so it is read by no prefix"
+        )
+    schema = held.columns.remove_metadata()
+    asked = set(checked_prefixes(prefixes, rule.key, schema, casts).column_names)
+    by_locator = rule.locator is not None and rule.scope_column not in asked and rule.locator in asked
+    located = mapped.get(f"{LOCATED_PREFIX}{table}")
+    packed = mapped.get(f"{PACKED_PREFIX}{table}")
+    return keyed_prefix_rows(
+        held.rows,
+        rule,
+        prefixes,
+        schema,
+        columns=columns,
+        # in part-name order, as the version's files name them (``shared_copy._located_parts``)
+        located=([] if located is None else [located.rows[name] for name in located.names]) if by_locator else None,
+        packs=_packs_index(packed) if rule.split else None,
+        casts=casts,
+        runs=held.runs,
     )
