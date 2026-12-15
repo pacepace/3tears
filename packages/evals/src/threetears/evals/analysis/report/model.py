@@ -325,8 +325,9 @@ class Report(EvalDocumentModel):
 #: reading and pair in `readings` states both arms' depth and what limits its interval. 5: the page's model gains a
 #: campaign's own sections, a cell's `flag` and the `cost_quality` chart, and the JSON what the page reads across
 #: aspects as it lands; one unreleased shape holds them all. 6: `recommendation`, always null since the memo writer
-#: was retired, leaves the JSON.
-CAMPAIGN_JSON_SHAPE = 6
+#: was retired, leaves the JSON. 7: each aspect gains `aa`, its A/A checks of the rig (`Check`, whatever each came to),
+#: so a campaign whose arm was set up twice is read level or not from the JSON as it is from the page.
+CAMPAIGN_JSON_SHAPE = 7
 
 
 class CampaignAspectFold(EvalDocumentModel):
@@ -656,6 +657,7 @@ class CampaignReport(EvalDocumentModel):
                     "bundle_fingerprint": fold.report.source.bundle_fingerprint,
                     "bundle_schema_version": fold.report.bundle.schema_version,
                     "late_criteria": [late.to_dict() for late in fold.report.bundle.reading_scope.late_criteria],
+                    "aa": [check.model_dump(mode="json") for check in fold.report.bundle.checks],
                 }
                 for fold in self.aspects
             ],

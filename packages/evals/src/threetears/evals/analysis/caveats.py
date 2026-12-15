@@ -190,6 +190,8 @@ CLASS_OF_KIND: Final[Mapping[str, CaveatClass | None]] = MappingProxyType(
         "judge_partly_uncalibrated": "C",
         "judge_unstated": "C",
         "check": "C",
+        # B: the A/A check did not show the test setup level, so the evidence is not what it appears.
+        "aa_check": "B",
         # D: the test's level is loosened.
         "looks": "D",
         "best_of_n": "D",  # default: a pick among several is the same loosening
@@ -263,6 +265,7 @@ _REMEDY_OF_KIND: Final[Mapping[str, Remedy]] = MappingProxyType(
         "judge_partly_uncalibrated": "check_against_people",
         "judge_unstated": "record_and_rerun",
         "check": "check_against_people",
+        "aa_check": "add_cases",
         "looks": "declare_looks",
         "best_of_n": "confirm_on_fresh_cases",
         "unsettled": "add_cases",
@@ -931,6 +934,36 @@ def _checks(report_input: ReportInput) -> Iterator[CaveatEntry]:
             )
 
 
+def _aa_checks(report_input: ReportInput) -> Iterator[CaveatEntry]:
+    """A caveat per aspect whose A/A check did not show the test setup level (anything but ``met``): an arm set up twice
+    that separated from itself, read undecided, or could not be read. A ``met`` check qualifies nothing.
+
+    It names the readings the checks that fell short covered and the arms they speak for. A separated check's caveat is
+    silenced where the setup already set the same readings aside (:func:`~threetears.evals.analysis.first_screen.subsumed`).
+    """
+    for aspect in report_input.aspects:
+        short = [check for check in aspect.aa if check.result != "met"]
+        if not short:
+            continue
+        worst = next((check for check in short if check.reason == "identical_arms_separated"), short[0])
+        readings = list(
+            dict.fromkeys(f"{aspect.id}/{check.reading.partition(':')[2]}" for check in short if check.reading)
+        )
+        arms = sorted({arm for check in short for arm in check.covers_arms})
+        reason = worst.reason if worst.reason is not None else (worst.state.reason if worst.state else None)
+        yield _entry(
+            report_input,
+            f"aa_check:{aspect.id}",
+            "aa_check",
+            "report",
+            readings=readings,
+            arms=arms,
+            check=worst.result,
+            reason=reason,
+            coordinate=worst.coordinate if reason == "identity_unrecorded" else None,
+        )
+
+
 #: The verdicts that claim something of a reading (a gain, a drop, a change within the margin, an equivalence): what a
 #: look past the plan loosens. Not separated, unclear and untested claim nothing.
 _CLAIMS: Final = frozenset({"better", "worse", "improved", "regressed", "within_margin", "equivalent"})
@@ -1093,7 +1126,13 @@ def from_states(report_input: ReportInput, bundle: CampaignBundle | None = None)
     :return: The caveats, each holder's in the input's order then the bundle's, then the checks', then the looks'.
     """
     facts = [*_input_facts(report_input), *(_bundle_facts(bundle) if bundle is not None else ())]
-    return [*_from_facts(report_input, facts), *_checks(report_input), *_claims(report_input), *_looks(report_input)]
+    return [
+        *_from_facts(report_input, facts),
+        *_checks(report_input),
+        *_aa_checks(report_input),
+        *_claims(report_input),
+        *_looks(report_input),
+    ]
 
 
 #: The claim caveats, by the count on a claim reading's input that raises each.

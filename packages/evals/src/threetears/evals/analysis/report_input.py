@@ -446,6 +446,17 @@ class Aspect(_Part):
         exclude_if=lambda value: value is None,
         description="Whether any margin a reader could plausibly hold changes a reading on the aspect.",
     )
+    # Left out of the document while empty, so an input built before the field existed, or over no arm set up twice,
+    # digests as it did.
+    aa: list[Check] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "The aspect's A/A checks of the rig, whatever each came to: an arm set up twice read against its first "
+            "set-up, per reading, with the arms it covers. `Contrast.aa` is the one covering a contrast; this is every "
+            "one, so a met or undecided check is stated even where it sets nothing aside."
+        ),
+    )
     looks: Looks | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
