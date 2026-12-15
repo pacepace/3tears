@@ -664,6 +664,17 @@ def note_job_fault(store: LeaseStore, kind: LeasedJobKind[Any], record_id: str, 
 _RenewalVerdict = Literal["renewed", "cancel", "ended", "fenced", "contended"]
 
 
+@dataclass(frozen=True, slots=True)
+class _CancelAsked:
+    """One cancel request as the read that found it saw it: carried with that read's verdict to the loop, so the job
+    is handed the request that read found and its reason together, never one a later read found meanwhile."""
+
+    #: The request's ``cancel_requested_at``: what names this one cancel wherever it is heard.
+    requested: str
+    #: Why, as the request recorded it.
+    reason: str | None
+
+
 @dataclass(kw_only=True)
 class _Held:
     """One record this process holds: where it is, and what to do when it is cancelled or fenced off."""
@@ -676,12 +687,12 @@ class _Held:
     #: The epoch of the lease this process was granted on the record: a stored lease at another epoch, or naming
     #: another holder, is no longer this holding's (:func:`_passed`).
     epoch: int = field(default=0)
-    #: The cancel request a read of the record last found on it (its ``cancel_requested_at``, set off the loop as the
-    #: read is made), and the last one handed to the job (:meth:`JobLeases._act_on`): a request written after the one
-    #: handed over is a further cancel, handed over too, which the job's own rule reads (a run's first cancel drains
-    #: it, a further one cuts it).
-    requested: object = field(default=None)
-    delivered: object = field(default=None)
+    #: The cancel request last handed to the job (its ``cancel_requested_at``, :meth:`JobLeases._act_on`), and every
+    #: one handed so far: a request not handed yet is a further cancel, handed over too, which the job's own rule
+    #: reads (a run's first cancel drains it, a further one cuts it); one handed already, which a slower read reports
+    #: after a newer one was handed, is not handed again. Moved on the event loop only.
+    delivered: str | None = field(default=None)
+    handed: frozenset[str] = field(default=frozenset())
     #: Why the last renewal failed, as ``<error type>: <message>``, until one succeeds: the fault the record is given
     #: when the failures cost the lease (:meth:`JobLeases._expire`).
     last_failure: str | None = field(default=None)
@@ -692,7 +703,7 @@ class _Held:
     renewed_at: float
     #: The renewal store call that outlived its deadline and has not yet returned, and when it was issued: while it is
     #: stuck no second renewal of the record is sent (:meth:`JobLeases._renew_one`).
-    stuck_call: Future[tuple[float, _RenewalVerdict, str | None]] | None = field(default=None)
+    stuck_call: Future[tuple[float, _RenewalVerdict, _CancelAsked | None]] | None = field(default=None)
     stuck_since: float = field(default=0.0)
 
 
@@ -952,9 +963,11 @@ class JobLeases:
         out = written.model_copy(update={"lease": extended if extended is not None else lease})
         save(out)
         if held is not None and extended is not None:
-            asked = (leased.cancel_request_reason,) if leased.cancel_requested_at is not None else None
-            if asked is not None:
-                held.requested = leased.cancel_requested_at
+            asked = (
+                _CancelAsked(leased.cancel_requested_at, leased.cancel_request_reason)
+                if leased.cancel_requested_at is not None
+                else None
+            )
             self._on_loop(self._renewed_by_own_write, held, issued, asked)
         return out
 
@@ -1025,14 +1038,14 @@ class JobLeases:
                 closed, log=log, what="eval.job_lease bookkeeping dropped: the event loop had closed", level="warning"
             )
 
-    def _renewed_by_own_write(self, held: _Held, issued: float, asked: tuple[str | None] | None) -> None:
+    def _renewed_by_own_write(self, held: _Held, issued: float, asked: _CancelAsked | None) -> None:
         """Count a landed extending own write as a renewal, on the loop: from when it was issued, and with the cancel
         asked of the job, if any, handed to it once."""
         if self._held.get(held.record_id) is not held:
             return  # released or let go since: its job has ended, or no longer holds it
         self._renewed(held, issued)
         if asked is not None:
-            self._act_on(held, "cancel", asked[0], self.renew_every_s)
+            self._act_on(held, "cancel", asked, self.renew_every_s)
 
     @staticmethod
     def _renewed(held: _Held, issued: float) -> None:
@@ -1203,12 +1216,12 @@ class JobLeases:
             issued = self._clock()
             started = issued
             verdict: _RenewalVerdict | None = None
-            reason: str | None = None
+            asked: _CancelAsked | None = None
             # The store call gets only what is left of the lease by this holder's own count: a call that never
             # returns must not keep the record from being expired (_expire), as the check below only runs once it has.
             hung = False
             pool: ThreadPoolExecutor | None = None
-            call: Future[tuple[float, _RenewalVerdict, str | None]] | None = None
+            call: Future[tuple[float, _RenewalVerdict, _CancelAsked | None]] | None = None
             left = held.renewed_at + self._lease_s - self._clock()
             try:
                 if (
@@ -1226,7 +1239,7 @@ class JobLeases:
                             waiting.cancel()  # past its deadline, or this renewal cancelled: as a timeout cancels
                     if hung:
                         raise TimeoutError
-                    started, verdict, reason = waiting.result()
+                    started, verdict, asked = waiting.result()
             # prawduct:ok-broad-except — a failed renewal is retried next interval; the lease outlives two failures
             except Exception as error:
                 if hung and call is not None and not call.done():
@@ -1275,7 +1288,7 @@ class JobLeases:
                 cap = self.renew_every_s / 4
                 wait = random.uniform(min(low, cap / 2), min(high, cap))
             if verdict is not None:
-                self._act_on(held, verdict, reason, wait or self.renew_every_s)
+                self._act_on(held, verdict, asked, wait or self.renew_every_s)
             if not wait:
                 return
             await self._sleep(wait)
@@ -1511,23 +1524,24 @@ class JobLeases:
         :return: The request, or ``None`` where none was handed over or the record is not held here.
         """
         held = self._held.get(record_id)
-        return held.delivered if held is not None and isinstance(held.delivered, str) else None
+        return held.delivered if held is not None else None
 
-    def _act_on(self, held: _Held, verdict: _RenewalVerdict, reason: str | None, retry_in_s: float) -> None:
+    def _act_on(self, held: _Held, verdict: _RenewalVerdict, asked: _CancelAsked | None, retry_in_s: float) -> None:
         """Do what a renewal found: deliver each cancel request once, or release and stop a job fenced off its record.
 
         ``retry_in_s`` is the true wait before a contended renewal is tried again.
         """
-        if verdict == "cancel" and held.requested != held.delivered:
-            held.delivered = held.requested
+        if verdict == "cancel" and asked is not None and asked.requested not in held.handed:
+            held.delivered = asked.requested
+            held.handed = held.handed | {asked.requested}
             log.info(
                 "eval.job_lease cancel asked of %s=%s scope=%s reason=%s",
                 held.kind.name,
                 held.record_id,
                 held.scope_id,
-                reason,
+                asked.reason,
             )
-            held.cancel(reason)
+            held.cancel(asked.reason)
         elif verdict == "ended":
             self.release(held.record_id)
         elif verdict == "fenced":
@@ -1549,17 +1563,18 @@ class JobLeases:
                 retry_in_s,
             )
 
-    def _renew(self, held: _Held) -> tuple[float, _RenewalVerdict, str | None]:
+    def _renew(self, held: _Held) -> tuple[float, _RenewalVerdict, _CancelAsked | None]:
         """Renew one held lease: the blocking half of a renewal, one worker hop.
 
-        :return: When the worker started it (on the leases' own clock), the verdict, and the cancel's reason when one was
-            asked.
+        :return: When the worker started it (on the leases' own clock), the verdict, and the cancel request the renewal's
+            read found, when one was asked.
         """
         started = self._clock()
         return (started, *self._renewal_round_trips(held))
 
-    def _renewal_round_trips(self, held: _Held) -> tuple[_RenewalVerdict, str | None]:
-        """A renewal's reads and conditional writes: the verdict, and the cancel's reason when one was asked."""
+    def _renewal_round_trips(self, held: _Held) -> tuple[_RenewalVerdict, _CancelAsked | None]:
+        """A renewal's reads and conditional writes: the verdict, and the cancel request its read found, when one was
+        asked."""
         for _ in range(LEASE_WRITE_ATTEMPTS):
             record, etag = self._store.load_job_record(held.kind.model, held.record_id, held.scope_id)
             if record is None:
@@ -1579,15 +1594,14 @@ class JobLeases:
                 settle_job_record(self._store, held.kind, held.record_id, held.scope_id)
                 return "fenced", None
             renewed = record.model_copy(update={"lease": extended})
-            asked = leased.cancel_requested_at is not None
             try:
                 self._store.save_job_record(_document(renewed), if_match=etag)
             except ConflictError:
                 # NOSILENT: another writer (the job's own progress, a cancel request) moved the record; re-read
                 continue
-            if asked:
-                held.requested = leased.cancel_requested_at
-            return ("cancel", leased.cancel_request_reason) if asked else ("renewed", None)
+            if leased.cancel_requested_at is None:
+                return "renewed", None
+            return "cancel", _CancelAsked(leased.cancel_requested_at, leased.cancel_request_reason)
         return "contended", None
 
     async def shut_down(

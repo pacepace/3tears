@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a second cancel is never lost to a renewal's timing, and a cancelled re-grade releases its guard
+
+**Fixed:** a job lease handed its job the cancel request it last read from a field the lease pool's threads shared, so
+a renewal whose verdict reached the loop after the job's own write had found a further request handed over the
+further request under the first one's reason, and the first one never: the job heard one cancel, not two, and a run
+drained when it should have been cut. Each read now carries the request it found to the loop, and each request is
+handed over once, with its own reason. A re-grade cancelled again while it left its result's re-grade guard skipped
+the guard's release, so every re-grade of the result was refused until the guard's lease lapsed; the release is now
+made however the exit is cancelled, and the cancellation raised after it.
+
+**Consumers:** nothing to change.
+
 ### evals: a host's claim reader sees the items a cell's extraction dropped
 
 **Added:** `ClaimView.dropped`, each item a cell's extraction dropped (#1478), as a `ViewedDroppedClaim`

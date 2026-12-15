@@ -1683,6 +1683,67 @@ class RenewalHangingStore(ClockedStore):
         super().upsert(document, if_match=if_match, create_only=create_only)
 
 
+class RenewalLandingStore(RenewalHangingStore):
+    """A :class:`RenewalHangingStore` that also says when a write made after the release has landed: the held
+    renewal's, the only write in flight then."""
+
+    def __init__(self) -> None:
+        """Hang every run's renewal until released; nothing landed after the release yet."""
+        super().__init__()
+        self.landed = threading.Event()
+
+    def upsert(self, document: dict[str, Any], *, if_match: str | None = None, create_only: bool = False) -> None:
+        """Write as the hanging store does, then say so once the release was given."""
+        super().upsert(document, if_match=if_match, create_only=create_only)
+        if self.release.is_set():
+            self.landed.set()
+
+
+async def test_two_cancels_reach_the_job_as_two_though_an_own_write_finds_the_second_while_a_renewal_waits() -> None:
+    """Flips if the cancel request a renewal found is handed over under a later request an own write found while the
+    renewal's verdict waited for the loop, or not handed over at all: the job then hears one cancel, not two, and a
+    run drains when it should be cut. Each is handed over once, with its own reason and its own request."""
+    store = RenewalLandingStore()
+    clock = DrivenClock(store)
+    storage = EvalStorage(store)
+    leases = _driven(storage, clock, OWN_LEASE_S)
+    heard: list[tuple[str | None, str | None]] = []
+    try:
+        _seeded_run(storage, "run-own", off_loop(leases.grant))
+        leases.hold(
+            RUN_JOB,
+            "run-own",
+            TOYHOST_SCOPE,
+            cancel=lambda reason: heard.append((reason, leases.delivered("run-own"))),
+            stop=lambda: None,
+        )
+        first = off_loop(request_job_cancel, storage, "run-own", TOYHOST_SCOPE, reason="first")
+        await clock.waits()
+        clock.advance_to(1.0)  # the first renewal reads the first request; its write waits on the store's gate
+        await until(lambda: store.renewals_sent.get("run-own") == 1)
+
+        def second_found_while_the_renewal_waits_for_the_loop() -> str | None:
+            """On a worker while the loop is held: the renewal lands and returns, then a second request is written
+            and the job's own write finds it, all before the loop reads the renewal's verdict."""
+            store.release.set()
+            assert store.landed.wait(5), "the renewal's write landed"
+            time.sleep(0.05)  # the renewal's worker returns its verdict as soon as its write has landed
+            second = request_job_cancel(storage, "run-own", TOYHOST_SCOPE, reason="second")
+            stored, etag = _stored_run(storage, "run-own")
+            ticked = stored.model_copy(update={"progress": {"cells": 1}})
+            leases.write_own(stored, ticked, lambda written: storage.save_eval_run(written, if_match=etag))
+            return second
+
+        second = off_loop(second_found_while_the_renewal_waits_for_the_loop)
+        await until(lambda: len(heard) == 2)
+
+        assert first is not None and second is not None and first != second
+        assert sorted(heard) == [("first", first), ("second", second)], "two requests, each handed over once"
+    finally:
+        store.release.set()
+        await clock.run_out(leases.shut_down())
+
+
 def _live_lease(storage: EvalStorage, run_id: str, at: datetime) -> bool:
     """Whether the stored run's lease is unexpired at the store's time ``at``."""
     lease = off_loop(_stored_run, storage, run_id)[0].lease
