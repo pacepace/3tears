@@ -77,8 +77,8 @@ tests. pytest-split cuts evals into eight runs of about equal recorded duration,
 only cost balance, never a test.
 
 Where `testament` is installed (outside CI), `test.sh` hands the run to its
-runners instead (testament 0.45.1 or later: an older client refuses the manifest's
-`fallback` key and runs nothing; upgrade with
+runners instead (testament 0.113.0 or later: a client older than 0.113.0 refuses this manifest,
+whose `[cache] memo` it does not know, and runs nothing; upgrade with
 `uv tool install --force --python 3.14 git+ssh://git@github.com/brookstalley/testament@v<version>`,
 where `testament status --json` names the pool's `coordinator_version`), and none of the above applies. Testament distributes the tests itself, and a run
 there leaves out the integration and `loop_timing` tests, the `docker` and `secrets` ones, and the
