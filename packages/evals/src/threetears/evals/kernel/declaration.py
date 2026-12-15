@@ -496,6 +496,28 @@ def axis_in_question_scope(axis: MeritAxis | None, question_axes: Sequence[Merit
     return axis is not None and (not question_axes or axis in question_axes)
 
 
+def family_measure(name: str, descriptor: MetricDescriptor, question_axes: Sequence[MeritAxis]) -> bool:
+    """Whether a question naming ``question_axes`` could test the measure ``name`` in its comparison family.
+
+    The one rule for it, read by the family (``analysis.bundle.comparisons``) and by the declaration gate on primary
+    readings, so a reading the gate admits is one the family tests: a better end (a reading with none cannot improve
+    or regress), a value with an order (not text or categorical, whatever it declares), a per-case value (not a
+    per-label classifier statistic, computed from a whole cell's confusion counts), and an asked axis
+    (:func:`axis_in_question_scope`; a guardrail serves none).
+
+    :param name: The measure's name, as the catalog keys it.
+    :param descriptor: What the measure is.
+    :param question_axes: The axes the question names; empty for an unscoped question.
+    :return: True when the family could hold the measure.
+    """
+    return (
+        descriptor.higher_is_better is not None
+        and descriptor.data_type not in ("text", "categorical")
+        and classifier_label_of(name) is None
+        and axis_in_question_scope(descriptor.merit_axis, question_axes)
+    )
+
+
 class ControlDeclaration(EvalDocumentModel, CoreShapeModel):
     """What held still, stated — because an absent control is a fact, not a null.
 
@@ -1189,6 +1211,17 @@ class Aspect(EvalDocumentModel, CoreShapeModel):
             "than the aspect's first stored result. None = declared with the aspect (`asked_at`)."
         ),
     )
+    primary_readings_declared_at: str | None = Field(
+        default=None,
+        # Written only when set, so an aspect whose primary readings were declared with it is stored as it was.
+        exclude_if=lambda value: value is None,
+        description=(
+            "When the design's `primary_readings` were declared (ISO-8601), where that was after `asked_at`: primary "
+            "readings set on an aspect when it was adopted (a create's `primary_readings`) are dated then, and named "
+            "as set after their readings were visible where that is later than the aspect's first stored result. "
+            "None = declared with the aspect (`asked_at`)."
+        ),
+    )
     undo: Literal["hard"] | None = Field(
         default=None,
         # Written only when declared, so an aspect declaring none is stored as it was before the field.
@@ -1776,8 +1809,7 @@ def _primary_reading_names(design: AspectDesign, template: EvalTemplate | None, 
     :func:`axis_in_question_scope` over ``design.merit_axes``), read off what a result of the aspect can carry before
     any has run: the overall pass rate (:data:`PASS_RATE_READING`), which every asked question's family may hold; a
     measure a single result carries (:func:`~threetears.evals.kernel.carried_measures.per_result_measure_names`, and
-    accuracy, read off a classifier's matches) with a better end, not text or categorical, no per-label classifier
-    statistic, on an asked axis (a guardrail measure serves none); a goal-state check of the template, by its verbatim
+    accuracy, read off a classifier's matches) that the family could hold (:func:`family_measure`); a goal-state check of the template, by its verbatim
     text, whose rate is on the quality axis; and, where the question asks about quality, a capability rubric dimension
     of the template, a reserved judged axis every run scores, and a claim reading of the template's claim criteria. A
     boundary dimension is a guardrail, held on its own and in no family.
@@ -1797,12 +1829,9 @@ def _primary_reading_names(design: AspectDesign, template: EvalTemplate | None, 
         descriptor.name
         for descriptor in list_metrics(profile.measures)
         if descriptor.name in carried
-        and descriptor.higher_is_better is not None
-        and descriptor.data_type not in ("text", "categorical")
-        and classifier_label_of(descriptor.name) is None
         and goal_check_of(descriptor.name) is None
         and not descriptor.guardrail
-        and axis_in_question_scope(descriptor.merit_axis, axes)
+        and family_measure(descriptor.name, descriptor, axes)
     )
     checks = (
         sorted(
@@ -2296,6 +2325,7 @@ __all__ = [
     "PASS_RATE_READING",
     "aware_instant",
     "axis_in_question_scope",
+    "family_measure",
     "decision_readings",
     "lever_names_of",
     "mechanism_measure_names",

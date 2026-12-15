@@ -70,6 +70,7 @@ from threetears.evals.kernel.declaration import (
     AspectDesign,
     MembershipChange,
     axis_in_question_scope,
+    family_measure,
 )
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.metrics import (
@@ -384,13 +385,8 @@ def _family_readings(
     """
     readings: dict[tuple[ComparisonReading, str], bool] = {}
     for name, descriptor in catalog.items():
-        if (
-            descriptor.higher_is_better is None
-            or descriptor.data_type in ("text", "categorical")
-            or classifier_label_of(name) is not None
-        ):
-            continue
-        if axis_in_question_scope(descriptor.merit_axis, axes):
+        # The rule the declaration gate offers primary readings by, so the two cannot disagree.
+        if family_measure(name, descriptor, axes) and descriptor.higher_is_better is not None:
             readings[("measure", name)] = descriptor.higher_is_better
     if axis_in_question_scope(JUDGED_MERIT_AXIS, axes):
         for measure in measures_judged:

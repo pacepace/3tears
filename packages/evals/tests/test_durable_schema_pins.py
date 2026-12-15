@@ -61,7 +61,7 @@ PINNED_DURABLE_SCHEMA_MINOR = 17
 #: Each durable type's validation JSON schema, normalised as the core pins normalise it, by ``doc_type``.
 DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     # Re-taken under durable 17.17: every durable type's ``schema_minor`` default moved, and the campaign's aspect
-    # design gained ``primary_readings``. Under 17.16 the campaign gained ``dispositions`` (``ArmDisposition``). Under 17.15 the campaign's arm gained ``reference``. Under 17.14 the schedule's declaration gained ``bars`` (``ScheduleBars``). Under 17.13 the schedule's watch gained ``thresholds``
+    # design gained ``primary_readings`` and the aspect ``primary_readings_declared_at``. Under 17.16 the campaign gained ``dispositions`` (``ArmDisposition``). Under 17.15 the campaign's arm gained ``reference``. Under 17.14 the schedule's declaration gained ``bars`` (``ScheduleBars``). Under 17.13 the schedule's watch gained ``thresholds``
     # (``MeasureThreshold``). Under 17.12: every durable type's ``schema_minor`` default moved, and the schedule
     # (``eval_schedule``) is a new type. (Under 17.11 a rating's shape gained ``confirmed_draft`` (``ConfirmedDraft``);
     # under 17.10 the claim read (``claim_read``) was a new type; under 17.9 the
@@ -74,7 +74,7 @@ DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     "case_set": "9b33811ceee09f48bce6840746bf248e3156fa676d96c5c071accf5aefa5916a",
     "claim_read": "597628bd87d491ead0cc1f38457b11eafc2ecf098f16ec5b25a9d4f83e4832f1",
     "eval_analyst_gap": "8631a7b14a98eda68f9cca4b74f7db618a54e159f68f4cb11673af5215944484",
-    "eval_campaign": "cc23fd7edcb53934f1b1f38aa2179ebee9703e54582b3822de8163839133764b",
+    "eval_campaign": "644b198c2a6927c79cbaa221e1ee8d104c8b746dd4544665a9cb7aba7e46cc6b",
     "eval_schedule": "09e664e2e906d6921260e90cb439847cd3ae0e67dc01397d06276cfcca9f62eb",
     "eval_template": "bf519ad2be4b0b637e85a8e6e1482e0ada84293501f6cbb8a228eadee58f870f",
     "eval_test_case": "e4fe4b499d895f19ef59c3a820b5723b703413b366915d0ce122b4b81fdf0aaa",

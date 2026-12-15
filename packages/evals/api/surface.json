@@ -1973,7 +1973,7 @@
     },
     "threetears.evals.kernel.Aspect": {
       "kind": "model",
-      "signature": "Aspect(label: str, short_name: str | None = None, template_id: str | None = None, stratum: None = None, margin: float | None = None, design: AspectDesign | None = None, run_ids: list[str] = list(), membership: list[MembershipChange] = list(), declared_at: str | None = None, asked_at: str | None = None, margin_declared_at: str | None = None, undo: Literal['hard'] | None = None, undo_ignored: Literal['easy'] | None = None)",
+      "signature": "Aspect(label: str, short_name: str | None = None, template_id: str | None = None, stratum: None = None, margin: float | None = None, design: AspectDesign | None = None, run_ids: list[str] = list(), membership: list[MembershipChange] = list(), declared_at: str | None = None, asked_at: str | None = None, margin_declared_at: str | None = None, primary_readings_declared_at: str | None = None, undo: Literal['hard'] | None = None, undo_ignored: Literal['easy'] | None = None)",
       "tier": "stable"
     },
     "threetears.evals.kernel.AspectAnalysis": {
@@ -7123,7 +7123,7 @@
     },
     "threetears.evals.ops.CampaignDefinition": {
       "kind": "model",
-      "signature": "CampaignDefinition(name: str, subject_id: str, behavior: str, description: str = '', question: str = '', arms: list[dict[str, Any]] = list(), aspects: list[dict[str, Any]] = list(), floors: list[dict[str, Any]] = list(), margins: dict[str, Margin] = dict(), aspects_from: list[str | dict[str, str]] = list(), exploratory: bool = False)",
+      "signature": "CampaignDefinition(name: str, subject_id: str, behavior: str, description: str = '', question: str = '', arms: list[dict[str, Any]] = list(), aspects: list[dict[str, Any]] = list(), floors: list[dict[str, Any]] = list(), margins: dict[str, Margin] = dict(), primary_readings: dict[str, list[str]] = dict(), aspects_from: list[str | dict[str, str]] = list(), exploratory: bool = False)",
       "tier": "stable"
     },
     "threetears.evals.ops.CampaignExport": {

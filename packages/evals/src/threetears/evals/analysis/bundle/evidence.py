@@ -794,6 +794,7 @@ _DECLARATION_EVIDENCE: Final[tuple[str, ...]] = (
     "question",
     "asked_at",
     "margin_declared_at",
+    "primary_readings_declared_at",
     "design",
     "control",
     "margin",

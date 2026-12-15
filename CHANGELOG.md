@@ -23,6 +23,13 @@ the asked axes could hold (unknown, no better end, text or categorical, a per-la
 or off the asked axes), listing the names offered, and refuses primary readings on a campaign asking no question. The
 MCP `campaign_create` and `campaign_update` `aspects` description names the field.
 
+Set on a finished round: `create_campaign` and MCP `campaign_create` take `primary_readings` (an adopted aspect's
+label to its readings) beside `aspects_from`, as `margins` is taken. The readings are set on the adopted aspect's
+design and dated now in the new `Aspect.primary_readings_declared_at` (`AspectDeclaration.primary_readings_declared_at`
+in the bundle), so only they are named late where results were already stored; the adopted aspect keeps its
+`asked_at`, the decision family narrows to them, and the source campaign is left as it was. A name the aspect cannot
+decide on, an aspect not adopted, or one declaring no design is refused.
+
 **Consumers:** nothing changes for a design declaring none: it is stored, fingerprinted and read byte for byte as
 before, and the bundle shape stays 66. A reader matching `LateCriterion.criterion` exhaustively adds
 `primary_reading`. A 17.16 build reads a campaign declaring primary readings keeping them opaquely, and reads its

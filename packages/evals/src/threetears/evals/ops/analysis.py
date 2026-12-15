@@ -406,6 +406,15 @@ MARGINS_DESCRIPTION = (
     "declared at adoption, carrying the time it was added."
 )
 
+#: What primary readings given at adoption are, said once.
+PRIMARY_READINGS_DESCRIPTION = (
+    "An adopted aspect's label to its primary readings ([reading, ...], as an aspect's design names them): set on the "
+    "aspect's design at adoption, so the question is decided on those readings alone and every other reading is "
+    "reported as exploratory, carrying the time they were set. Set after the aspect's first stored result, each is "
+    "named as set late; the adopted aspect keeps its own times. A reading the aspect's asked axes cannot decide on is "
+    "refused, listing the ones offered."
+)
+
 #: What adopting another campaign's aspects means, said once.
 ASPECTS_FROM_DESCRIPTION = (
     "Campaigns of this scope whose aspects this one adopts whole — template, runs, design, margin, and when its design "
@@ -480,6 +489,7 @@ class CampaignDefinition(EvalBaseModel):
     aspects: list[dict[str, Any]] = Field(default_factory=list, description=ASPECTS_DESCRIPTION)
     floors: list[dict[str, Any]] = Field(default_factory=list, description=FLOORS_DESCRIPTION)
     margins: dict[str, Margin] = Field(default_factory=dict, description=MARGINS_DESCRIPTION)
+    primary_readings: dict[str, list[str]] = Field(default_factory=dict, description=PRIMARY_READINGS_DESCRIPTION)
     aspects_from: list[str | dict[str, str]] = Field(default_factory=list, description=ASPECTS_FROM_DESCRIPTION)
     exploratory: bool = Field(default=False, description=EXPLORATORY_DESCRIPTION)
 

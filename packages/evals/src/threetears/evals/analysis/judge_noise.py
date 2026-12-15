@@ -54,7 +54,13 @@ from typing import Final
 
 from threetears.evals.analysis.agreement import judge_key, sent_settings_key
 from threetears.evals.analysis.bundle.cell_reads import CellKey, judged_values, non_faulted
-from threetears.evals.analysis.bundle.schema import FamilyComparison, JudgedArm, JudgedMeasure, MultipleComparisons
+from threetears.evals.analysis.bundle.schema import (
+    ComparisonFamily,
+    FamilyComparison,
+    JudgedArm,
+    JudgedMeasure,
+    MultipleComparisons,
+)
 from threetears.evals.analysis.checks import Rescore
 from threetears.evals.analysis.reporting import ScoreRecord
 from threetears.evals.analysis.stats import (
@@ -417,7 +423,7 @@ def with_rescore_noise(
     figures; elsewhere it stays unset.
 
     :param measures: The bundle's judged measures.
-    :param comparisons: The aspect's corrected families.
+    :param comparisons: The aspect's corrected families, the exploratory one beside declared primary readings with them.
     :param results_by_cell: Each cell's results, the grouping both were read over.
     :param records: The score projection rows the judged values were read off.
     :return: The judged measures and the families, each with its figures filled.
@@ -455,8 +461,8 @@ def with_rescore_noise(
                 sides[(measure.name, key)] = SideNoise(variance, depth)
             arms.append(arm.model_copy(update={"rescore": rescore}))
         filled.append(measure.model_copy(update={"arms": arms}))
-    families = []
-    for family in comparisons.families:
+
+    def shared(family: ComparisonFamily) -> ComparisonFamily:
         compared: list[FamilyComparison] = []
         for comparison in family.comparisons:
             share = _share_of(comparison, sides, results_by_cell, rows)
@@ -465,8 +471,17 @@ def with_rescore_noise(
                 if share is None
                 else comparison.model_copy(update={"rescore_share": (share.low, share.high)})
             )
-        families.append(family.model_copy(update={"comparisons": compared}))
-    return filled, comparisons.model_copy(update={"families": families})
+        return family.model_copy(update={"comparisons": compared})
+
+    # The exploratory family beside declared primary readings is stated as the decision's is, so its judged contrasts
+    # carry their share too.
+    leads = comparisons.exploratory
+    return filled, comparisons.model_copy(
+        update={
+            "families": [shared(family) for family in comparisons.families],
+            "exploratory": shared(leads) if leads is not None else None,
+        }
+    )
 
 
 def _not_drawn(passed_over: Sequence[tuple[str, SampleKind | None]]) -> Rescore:

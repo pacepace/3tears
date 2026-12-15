@@ -2503,6 +2503,18 @@ class MultipleComparisons(EvalDocumentModel):
         ),
     )
 
+    def stated_families(self) -> list[ComparisonFamily]:
+        """Every family the bundle states, the decision's (:attr:`families`) and then the exploratory one beside
+        declared primary readings (:attr:`exploratory`).
+
+        For what states, formats or fills in a comparison (the page's number forms, the judge's re-score noise, the
+        confound catalog), so a lead reads as a decision contrast is read. Never for what decides: a verdict, gate or
+        call reads :attr:`families` alone.
+
+        :return: The families, the decision's first.
+        """
+        return [*self.families, *([self.exploratory] if self.exploratory is not None else [])]
+
 
 #: What a criterion is: ``aspect``, the aspect put to the campaign's question; ``control``, the arm every other arm is
 #: read against; ``margin``; ``bar``, one of the aspect's absolute bars; ``primary_reading``, one of the readings its
@@ -2777,10 +2789,11 @@ def late_criteria(declared: AspectDeclaration | None, first_result_at: str | Non
     if declared.margin is not None:
         timed.append(("margin", None, declared.margin_declared_at))
     timed += [("bar", bar.measure_id, asked) for bar in declared.design.bars]
-    # A primary reading scopes the question's decision family, so it is timed only under a question, and at the
-    # aspect's time, as its bars are: it is declared with them.
+    # A primary reading scopes the question's decision family, so it is timed only under a question: at the aspect's
+    # time, as its bars are, where it was declared with them, or at the later time it was set on an adopted aspect.
     if asked_aspect:
-        timed += [("primary_reading", reading, asked) for reading in declared.design.primary_readings]
+        primaries_at = declared.primary_readings_declared_at or asked
+        timed += [("primary_reading", reading, primaries_at) for reading in declared.design.primary_readings]
     if not asked_aspect:
         timed += [("guardrail", guard.dimension, asked) for guard in declared.design.guardrail_margins]
     timed += [("floor", floor.key, floor.declared_at or asked) for floor in declared.floors]

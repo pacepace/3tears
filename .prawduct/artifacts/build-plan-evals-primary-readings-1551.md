@@ -69,7 +69,27 @@ pre-registered single reading would separate.
     `exploratory_dimensions` name the readings outside the primary ones, so the page's "Unasked readings" and the
     report input's `exploratory_measures` label them as they label off-axis readings.
 11. **Durable minor 17.17** for the stored field (additive; a 17.16 build keeps it opaquely and reads the family as
-    before). Integration renumbers if a sibling takes 17.17 first.
+    before). Integration may renumber it only while no consumer pin or `discodon-*` tag carries a commit that writes
+    17.17; once one does, 17.17 is shipped as it stands and a sibling arriving later takes the next minor (learnings:
+    a minor is shipped once any consumer pins a commit that writes it).
+12. **The statistics certificate is left stale on this branch, by instruction.** `analysis/bundle/comparisons.py` is
+    a `DECIDES` file, so `test_stats_certificate.py::test_the_certificate_is_current` fails here (223 claims, that
+    file alone). The coordinating session re-certifies (`packages/evals/scripts/certify_stats.py`) when it lands the
+    evals line, before any tag or consumer pin; this branch does not.
+13. **Every comparison the bundle states is enumerated through one accessor.** `MultipleComparisons.stated_families()`
+    yields the decision family and then the exploratory one, for what states, formats or fills in a comparison (the
+    page's number forms, the judge's re-score noise, the confound catalog); a decider reads `families` alone.
+14. **The measure rule is shared, not restated.** `kernel.declaration.family_measure` is the one predicate for which
+    measures a question's family may hold; the family (`_family_readings`) and the primary-readings gate both read it.
+15. **Primary readings set on a finished round: path C, the coordinator's call 2026-12-15, satisfying #1551's
+    late-criteria ask.** A declaration is frozen once an aspect holds a run, and adoption takes an aspect whole, so a
+    host that decides a finished round on its primary readings creates a campaign adopting it (`aspects_from`) with
+    `primary_readings: {label: [...]}` beside it, mirroring `margins`: set on the adopted aspect's design, gated as a
+    design is, and dated now in `Aspect.primary_readings_declared_at`; `late_criteria` times primary readings at that
+    date, else `asked_at`. Only the primary readings read late; the adopted aspect keeps its times; the source
+    campaign is untouched. Additive in 17.17, which no consumer pin carries (`discodon-search-extract.24` is 17.16).
+    Rejected: re-declaring the aspect over the same runs (everything in it would read late), and re-dating the
+    adopted aspect (it would hide that the readings were chosen after the data).
 
 **Out of scope:** a quick-path `Eval(primary_readings=...)`; a second correction method; the campaign-level aspect
 readings (`campaign_readings`), which read the pass rate on their own family per candidate.
@@ -92,7 +112,8 @@ readings (`campaign_readings`), which read the pass rate on their own family per
   `reading_scope` labels the rest exploratory.
 - `packages/evals/src/threetears/evals/analysis/bundle/schema.py`: `MultipleComparisons.exploratory`,
   `ComparisonFamily.primary_readings`, `LateCriterion` kind `primary_reading`, `late_criteria` times it as a bar.
-- Every reader of a late criterion's kind (`report/campaign/provenance.py` and the rest a grep finds).
+- Every reader of a late criterion's kind (`packages/evals/src/threetears/evals/analysis/report/campaign/provenance.py`
+  and the rest a grep finds).
 - Tests: `packages/evals/tests/test_primary_readings.py`.
 
 ### Chunk 03: the page, docs, CHANGELOG, MIGRATIONS, API surface
