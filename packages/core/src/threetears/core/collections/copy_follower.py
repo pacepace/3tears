@@ -14524,6 +14524,10 @@ class CopyFollower:
         except asyncio.CancelledError:
             taking.add_done_callback(lambda done: _let_go_when_taken(backend, done))
             raise
+        finally:
+            # it holds the take's error, which raises through this frame: let go, or the two are a cycle only a full
+            # collection frees (frames_released's WHY)
+            del taking
         tables: Mapping[str, Any] = frozen()
         try:
             try:

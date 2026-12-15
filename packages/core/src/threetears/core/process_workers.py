@@ -955,7 +955,13 @@ class ProcessWorkers:
             costed.append((answer, cost))
         self._judge(job, [private for *_, private in sent_back if private is not None])
         if failed is not None:
-            raise with_job_costs(failed, [cost for _, cost in costed])
+            try:
+                raise with_job_costs(failed, [cost for _, cost in costed])
+            finally:
+                # the error raises through this frame, which holds it (``failed``, ``raised``, ``sent_back``): let
+                # go here, or error -> traceback -> this frame -> error is a cycle only a full collection frees, with
+                # every local of every frame in it (frames_released's WHY)
+                del failed, raised, sent_back
         return costed
 
     async def _answers(self, job: Callable[..., Any], argument_sets: Sequence[tuple[Any, ...]]) -> list[_Sent]:
@@ -985,6 +991,10 @@ class ProcessWorkers:
                 f"a worker process of the {self._name!r} pool died running {job_name(job)} (killed, or a crash in "
                 "native code: its stderr holds the fault's traceback); the pool is replaced at the next job"
             ) from error
+        finally:
+            # each future holds its error, and the error raises through this frame: let go of them, or the two are a
+            # cycle (run_each_costed's let-go)
+            del futures
 
     def _judge(self, job: Callable[..., Any], privates: list[int]) -> None:
         """mark the pool stale when a worker held past ``private_bytes`` after a job: replaced at the next job.

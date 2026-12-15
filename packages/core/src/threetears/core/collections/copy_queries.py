@@ -1257,6 +1257,10 @@ class CopyQueries:
         except asyncio.CancelledError:
             leasing.add_done_callback(_release_when_leased)
             raise
+        finally:
+            # it holds the lease's error, which raises through this frame: let go, or the two are a cycle only a full
+            # collection frees (frames_released's WHY)
+            del leasing
 
     async def _taken(self, taking: asyncio.Future[int]) -> int:
         """the worker given to a query; one given as its caller stopped waiting goes back.
