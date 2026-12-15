@@ -3,6 +3,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+# where the suite runs (testament_route_off): one definition, which check-all.sh reads too
+. "$REPO_ROOT/scripts/_route.sh"
 
 # Run the integration tests -- the ones ./scripts/test.sh deliberately excludes.
 #
@@ -208,14 +210,15 @@ if [ ${#SELECTION[@]} -eq 0 ]; then
 fi
 
 pool_route=1
-if ! command -v testament >/dev/null 2>&1 || [ -n "${CI:-}" ]; then
-    pool_route=""
-elif [ "${TESTAMENT:-}" = "off" ]; then
+route_off="$(testament_route_off)"
+if [ "$route_off" = "TESTAMENT=off" ]; then
     if [ -z "${TESTAMENT_OFF_REASON:-}" ]; then
         echo "test-integration.sh: TESTAMENT=off needs a reason: drop it to run the suite on the pool, or say why with TESTAMENT_OFF_REASON=\"...\"" >&2
         exit 2
     fi
     echo "test-integration.sh: running locally, not via testament: ${TESTAMENT_OFF_REASON}" >&2
+    pool_route=""
+elif [ -n "$route_off" ]; then
     pool_route=""
 fi
 

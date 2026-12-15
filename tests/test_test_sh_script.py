@@ -76,7 +76,9 @@ def repo(tmp_path: Path) -> Path:
     (root / "scripts").mkdir(parents=True)
     shutil.copy(_SCRIPT, root / "scripts" / "test.sh")
     (root / "scripts" / "test.sh").chmod(0o755)
-    shutil.copy(_REPO_ROOT / "scripts" / "integration_marks.py", root / "scripts" / "integration_marks.py")
+    # the route test.sh sources, and the mark reader it runs
+    for helper in ("_route.sh", "integration_marks.py"):
+        shutil.copy(_REPO_ROOT / "scripts" / helper, root / "scripts" / helper)
     # the areas an --area run cuts the release suite's files to
     shutil.copy(_REPO_ROOT / ".testament.toml", root / ".testament.toml")
     for package in ("evals", "core"):

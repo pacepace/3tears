@@ -70,6 +70,7 @@ def _check_all(
     env: dict[str, str] | None = None,
     bodies: dict[str, str] | None = None,
     args: tuple[str, ...] = (),
+    real_test_sh: bool = False,
 ) -> _Run:
     """Run a staged check-all whose ``test.sh`` exits ``test_sh_exit``, its integration step ``integration_exit``,
     and every other step 0.
@@ -88,23 +89,32 @@ def _check_all(
     :ptype bodies: dict[str, str] | None
     :param args: check-all's arguments
     :ptype args: tuple[str, ...]
+    :param real_test_sh: stage the real ``test.sh`` in place of its stand-in, with ``testament`` and ``uv`` stand-ins
+        that append their name to ``calls.txt`` beside the repo and exit 0
+    :ptype real_test_sh: bool
     :return: what the run did
     :rtype: _Run
     """
     scripts = tmp_path / "repo" / "scripts"
     scripts.mkdir(parents=True)
     shutil.copy(_SCRIPT, scripts / "check-all.sh")
+    # the route check-all reads where test.sh and test-integration.sh will run, from the file they route by
+    shutil.copy(_SCRIPT.parent / "_route.sh", scripts / "_route.sh")
     log = tmp_path / "ran.txt"
     for step in _STEPS:
+        if real_test_sh and step == "test.sh":
+            shutil.copy(_SCRIPT.parent / step, scripts / step)
+            continue
         code = {"test.sh": test_sh_exit, "test-integration.sh": integration_exit}.get(step, 0)
         body = (bodies or {}).get(step, f"exit {code}")
         (scripts / step).write_text(f'#!/bin/sh\necho "{step}" >> "{log}"\n{body}\n')
         (scripts / step).chmod(0o755)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    if testament:
-        (bin_dir / "testament").write_text("#!/bin/sh\nexit 0\n")
-        (bin_dir / "testament").chmod(0o755)
+    recorded = f'echo "$(basename "$0")" >> "{tmp_path / "calls.txt"}"\n' if real_test_sh else ""
+    for name in (*(("testament",) if testament else ()), *(("uv",) if real_test_sh else ())):
+        (bin_dir / name).write_text(f"#!/bin/sh\n{recorded}exit 0\n")
+        (bin_dir / name).chmod(0o755)
     started = time.monotonic()
     result = subprocess.run(
         ["bash", str(scripts / "check-all.sh"), *args],
@@ -442,3 +452,50 @@ def test_off_the_pool_route_the_integration_step_is_not_run_and_the_gate_says_so
     assert f"Integration suite NOT run here: {why}" in run.output
     assert "./scripts/test-integration.sh -rs where the pool is reachable" in run.output
     assert "All checks passed" not in run.output
+
+
+@pytest.mark.parametrize(
+    ("env", "testament", "on_the_pool"),
+    [
+        pytest.param({}, True, True, id="pool"),
+        pytest.param({}, False, False, id="no-testament"),
+        pytest.param({"CI": "true"}, True, False, id="ci"),
+        pytest.param({"CI": ""}, True, True, id="ci-empty"),
+        pytest.param({"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "a test"}, True, False, id="testament-off"),
+        pytest.param({"TESTAMENT": "OFF"}, True, True, id="testament-off-upper-case"),
+        pytest.param({"RECORD": "1"}, True, False, id="record"),
+        pytest.param({"RECORD": ""}, True, False, id="record-empty"),
+        pytest.param({"RECORDING": "1"}, True, True, id="recording"),
+        pytest.param({"THREETEARS_LIVE_CLAUDE_CLI": "1"}, True, False, id="live"),
+        pytest.param({"THREETEARS_LIVEX": "1"}, True, True, id="livex"),
+        pytest.param({"TAVILY_API_KEY": "a-key"}, True, False, id="tavily"),
+        pytest.param({"CLAUDE_CODE_OAUTH_TOKEN": "a-token"}, True, True, id="claude-token"),
+        pytest.param({"TESTAMENT": "off", "RECORD": "1"}, True, False, id="gate-and-off-without-a-reason"),
+    ],
+)
+def test_the_gate_says_the_unit_suite_runs_where_test_sh_runs_it(
+    tmp_path: Path, env: dict[str, str], testament: bool, on_the_pool: bool
+) -> None:
+    """check-all decides before it starts test.sh whether the unit suite runs on the pool (sent, beside the local
+    steps) or here (first and alone), and test.sh then routes the run itself. The real test.sh runs here, so the two
+    answers are compared, not two copies of one rule: this fails if they ever disagree.
+
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :param env: extra environment for the run
+    :ptype env: dict[str, str]
+    :param testament: whether a ``testament`` is on PATH
+    :ptype testament: bool
+    :param on_the_pool: whether the run should go to the pool
+    :ptype on_the_pool: bool
+    :return: nothing
+    :rtype: None
+    """
+    run = _check_all(tmp_path, test_sh_exit=0, testament=testament, env=env, real_test_sh=True)
+    said_pool = "=== Tests (unit suite, on the pool): sent ===" in run.output
+    said_here = "=== Tests (unit suite, here: " in run.output
+    assert said_pool != said_here, run.output
+    calls = (tmp_path / "calls.txt").read_text().split() if (tmp_path / "calls.txt").exists() else []
+    assert calls, run.output
+    went_to_pool = calls[0] == "testament"
+    assert (said_pool, went_to_pool) == (on_the_pool, on_the_pool), run.output
