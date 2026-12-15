@@ -3290,6 +3290,27 @@ async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_i
     assert world.l3.statements[_RESET] == 0
 
 
+def _big_commit(world: _World, rows: list[tuple[str, int, int]]) -> str:
+    """a commit too big to list its rows (decision 21): L3 changed, its delta file saved, its record naming the file
+    with its keys unknown, as the writer records a commit past a record's bound. Its epoch."""
+    world.l3.put(_RESET, rows)
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
+    file = write_delta_file(world.volume, delta, f"w{world.writes}")
+    world.log.count[_RESET] += 1
+    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, token)] = EpochChange(
+        table=_RESET,
+        token=token,
+        keys_unknown=True,
+        noted_between=(datetime.now(UTC), datetime.now(UTC)),
+        delta_file=file,
+    )
+    world.lock.commit(*{f"state:{row[0]}" for row in rows})
+    return token
+
+
 #: the states a load over a standing backlog names: every state the table's backlog holds, as an LSF load does
 _LOAD_STATES = tuple(f"S{n}" for n in range(10))
 
@@ -3297,12 +3318,19 @@ _LOAD_STATES = tuple(f"S{n}" for n in range(10))
 async def _backlog_then_a_load(world: _World) -> str:
     """the copy started; 1,000,000 keys pending over ten states (ten commits of 100,000, heard and not yet applied),
     then a load's intent naming every one of those states: one pass hears them all, begins the load's wait and puts
-    the whole backlog back for the load's states. The load's file."""
+    the whole backlog back for the load's states. The load's file.
+
+    Each commit is recorded too big to list (:func:`_big_commit`), as the writer records a commit of 100,000 keys. A
+    record that lists its keys holds at most what fits its size bound (``epoch_change.changed_row_runs``: some 2,000
+    keys of this table), and the copy turns a record's listed keys into a key batch on the loop, sized by that bound
+    (the registry's catch-up, the take of files held by name). One record listing 100,000 keys puts 100,000 keys of
+    that work in one turn of the loop, 0.3-2.6 s of its CPU against the loop-stall guard's 0.25 s, and a log holding
+    1,100,000 listed rows as Python objects gives every full collection millions of objects to walk."""
     await world.started()
     for n, state in enumerate(_LOAD_STATES):
         # the writer's side, off the loop: a commit of 100,000 rows built and recorded is the test's, not the copy's
         rows = [(state, geo, n) for geo in range(100_000)]
-        await asyncio.to_thread(world.write, _RESET, rows)
+        await asyncio.to_thread(_big_commit, world, rows)
     world.writes += 1
     delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
     delta.clears([{"state": state} for state in _LOAD_STATES])
@@ -3319,7 +3347,8 @@ async def _backlog_then_a_load(world: _World) -> str:
 async def _heard_while_waiting(world: _World, keys: int) -> None:
     for start in range(0, keys, 100_000):
         rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
-        await asyncio.to_thread(world.write, _RESET, rows)
+        # recorded as the backlog's commits are (_backlog_then_a_load): too big to list
+        await asyncio.to_thread(_big_commit, world, rows)
         await world.follower.catch_up()
 
 
@@ -4571,27 +4600,6 @@ async def test_a_change_held_by_file_whose_file_is_gone_when_the_full_lands_wait
     assert world.same(_RESET)
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
-
-
-def _big_commit(world: _World, rows: list[tuple[str, int, int]]) -> str:
-    """a commit too big to list its rows (decision 21): L3 changed, its delta file saved, its record naming the file
-    with its keys unknown, as the writer records a commit past a record's bound. Its epoch."""
-    world.l3.put(_RESET, rows)
-    world.writes += 1
-    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
-    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
-    file = write_delta_file(world.volume, delta, f"w{world.writes}")
-    world.log.count[_RESET] += 1
-    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
-    world.log.records[(_RESET, token)] = EpochChange(
-        table=_RESET,
-        token=token,
-        keys_unknown=True,
-        noted_between=(datetime.now(UTC), datetime.now(UTC)),
-        delta_file=file,
-    )
-    world.lock.commit(*{f"state:{row[0]}" for row in rows})
-    return token
 
 
 async def test_files_held_past_the_full_are_read_a_pass_bound_at_a_time_in_epoch_order_each_once(

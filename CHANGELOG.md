@@ -9,7 +9,7 @@ packages (bumped in lock-step).
 ### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
 
 **Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,
-`security` and `utils`, `threetears.nats`, `threetears.mcp`, `threetears.evals`, and
+`security` and `utils`, `threetears.nats`, `threetears.mcp`, `threetears.evals` and its `providers` and `testing`, and
 `threetears.agent`'s `identity`, `intention`, `knowledge`, `memory` and `tools`) no longer define `__dir__`, so `dir()`
 lists the names a package holds and a lazily served one appears once it is first read. freezegun's start reads every
 name `dir()` lists of every loaded module, so each listed name was imported by whichever freeze read it first, under
