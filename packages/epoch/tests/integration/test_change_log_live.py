@@ -121,6 +121,25 @@ async def test_a_walk_skips_other_tables_records(nats_container: str) -> None:
         assert [change.token for change in walk.changes] == mine
 
 
+async def test_the_oldest_held_record_from_a_gone_sequence_is_the_next_one_the_stream_holds(
+    nats_container: str,
+) -> None:
+    """Flips if the read of the window's oldest record reads only the sequence asked: the front ages out between the
+    state read and this read (the owner's ruling 2026-12-15: the next record held answers, named by its own sequence)."""
+    async with _client(nats_container) as nc:
+        source = EpochGenerationSource(nc)
+        await source.start_log()
+        await source.raise_bound(rollups=True)
+        gone = await source.advance_with_change(_TABLE, [ChangedRow(ids=["h0"])], tenant="s-gone")
+        kept = await source.advance_with_change(_OTHER, [ChangedRow(ids=["h1"])])
+        # a reset of that key alone rolls its record up (the log denies a message delete): its sequence is a hole
+        head = await source.advance_with_change(_TABLE, None, reason="reset", tenant="s-gone")
+        assert await source.epoch_at(_seq(gone)) is None
+        held = await source.oldest_held(_seq(gone))
+        assert held is not None and held.token == kept
+        assert await source.oldest_held(_seq(head) + 1) is None, "none held from past the head on"
+
+
 async def test_a_lost_log_is_put_back_from_notes_under_a_new_incarnation_continuing_the_lost_one(
     nats_container: str,
 ) -> None:

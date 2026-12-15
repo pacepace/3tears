@@ -23,14 +23,16 @@ import pytest
 from threetears.core.backends.broker_generation import CLEANUP_DELETE_FIELD, CLEANUP_FLOOR_FIELD
 from threetears.core.collections import quiet_cleanup
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
-from threetears.core.collections.quiet_cleanup import log_window_floor
+from threetears.core.collections.quiet_cleanup import held_window_floor, log_window_floor
 from threetears.core.collections.schema_backed import TableSchema
 from threetears.core.ddl.row_epoch import cleanup_floor, epoch_wall_ms, row_versions
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, table_reset_marker_sql
 from threetears.core.keyed import delete_keyed, read_keyed_arrow
+from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.enforcement.no_whole_reads.schema import SchemaCatalog, collect_schema
 from threetears.enforcement.no_whole_reads.sql import Reader, judge_sql
+from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationSource
 
 from packages.core.tests.unit.collections.quiet_cleanup_world import (
     DDL,
@@ -165,7 +167,7 @@ class _Log:
     async def log_state(self) -> _State | None:
         return self._state
 
-    async def epoch_at(self, seq: int) -> _Record | None:
+    async def oldest_held(self, seq: int) -> _Record | None:
         self.asked.append(seq)
         return self._oldest
 
@@ -192,7 +194,7 @@ async def test_the_floor_lies_below_every_restore_from_a_mark_the_log_still_hold
         _Log(_State(first_seq=3, last_seq=9), _Record(None)),
         _Log(_State(first_seq=3, last_seq=9), None),
     ],
-    ids=["no-log", "empty-log", "never-written-log", "unstamped-oldest", "oldest-gone"],
+    ids=["no-log", "empty-log", "never-written-log", "unstamped-oldest", "none-held"],
 )
 async def test_an_unknown_window_removes_nothing(log: _Log, world: World) -> None:
     result(world.conn, ("o1", "a"), "NC", at(1))
@@ -202,6 +204,40 @@ async def test_an_unknown_window_removes_nothing(log: _Log, world: World) -> Non
     swept = await world.cleanup(None).clean()
     assert (swept.removed, swept.floor) == (0, None)
     assert world.rows("cl_results") == before
+
+
+async def test_an_oldest_record_aged_out_after_the_state_read_takes_the_next_held_ones_floor() -> None:
+    """Flips if the floor reads only the sequence the state named as first: the log's front ages out at about 1.5
+    records a second on cobalt dev, and 3 of 6 cleanup passes found it gone between the state read and the read by
+    sequence. The owner's ruling 2026-12-15: the next record held answers, its F the same or higher."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.start_log()
+    stamp = (1_700_000_000_000 << 15) | 3
+    for at_seq in range(1, 6):
+        await source.advance_with_change("quiet_rows", None, keys_unknown=True, s_min=stamp + at_seq)
+    bus.change_log(EPOCH_CHANGES_BUCKET).age_out(2)
+    state = await source.log_state()
+    assert state is not None and state.first_seq == 3
+    bus.change_log(EPOCH_CHANGES_BUCKET).age_out(3)  # record 3 leaves after the state was read
+
+    assert await held_window_floor(source, state) == cleanup_floor(stamp + 4)
+
+
+async def test_a_log_that_holds_no_record_from_the_states_first_on_has_no_floor() -> None:
+    """Flips if a log whose every record aged out after its state was read gives a floor: nothing bounds it."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.start_log()
+    for at_seq in range(1, 4):
+        await source.advance_with_change(
+            "quiet_rows", None, keys_unknown=True, s_min=(1_700_000_000_000 << 15) + at_seq
+        )
+    state = await source.log_state()
+    assert state is not None and state.first_seq == 1
+    bus.change_log(EPOCH_CHANGES_BUCKET).age_out(3)
+
+    assert await held_window_floor(source, state) is None
 
 
 async def test_a_never_written_log_asks_for_no_record() -> None:

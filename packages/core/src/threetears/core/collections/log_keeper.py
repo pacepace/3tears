@@ -289,6 +289,17 @@ class _ChangeLogKeeping(Protocol):
         """
         ...
 
+    async def oldest_held(self, seq: int) -> EpochChange | None:
+        """the first record the log holds at or after ``seq`` under its current incarnation, of whichever table.
+
+        :param seq: the sequence to look from
+        :ptype seq: int
+        :return: the record, or ``None`` when the log holds none from ``seq`` on
+        :rtype: EpochChange | None
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        ...
+
     async def label_cleanup_floor(self, floor: int) -> ChangeLogState:
         """publish the restore window's cleanup floor F in the log's state, for its current incarnation.
 
