@@ -539,6 +539,45 @@ class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
         release = [call for call in run.calls if call[3] == "release"]
         assert release == ([("testament", "run", "--suite", "release", "--", marked)] if runs_release else [])
 
+    @pytest.mark.parametrize(
+        ("args", "release"),
+        [
+            pytest.param(["--changed-since", "origin/develop"], ("--",), id="whole-run"),
+            pytest.param(["--changed-since=origin/develop", "-q"], ("--", "-q"), id="whole-run-joined"),
+            pytest.param(["core", "--changed-since", "origin/develop"], ("--", _RELEASE_FILE), id="package"),
+            pytest.param(
+                ["core", _RELEASE_FILE, "--changed-since", "origin/develop"], ("--", _RELEASE_FILE), id="named-file"
+            ),
+        ],
+    )
+    def test_changed_since_leaves_the_release_suite_s_selection_whole(
+        self, repo: Path, marked: str, args: list[str], release: tuple[str, ...]
+    ) -> None:
+        """the unit suite takes ``--changed-since``; the release suite, which has no areas, runs what the run selects
+        as it would without it, as testament runs a suite with no areas whole under one.
+
+        Flips if ``--changed-since`` reaches the mark reader's area cut, which refuses it and ends a passing run red,
+        or the release suite's own call, which testament refuses for a suite with no areas.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :param args: the script's arguments
+        :ptype args: list[str]
+        :param release: what the release suite's call carries after ``--suite release``
+        :ptype release: tuple[str, ...]
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, args)
+        assert run.returncode == 0, run.stderr
+        assert run.calls[0][:4] == tuple(_POOL)
+        assert any(arg.startswith("--changed-since") for arg in run.calls[0][4:]), run.calls[0]
+        assert [call for call in run.calls if call[3] == "release"] == [
+            ("testament", "run", "--suite", "release", *release)
+        ]
+
     def test_a_file_named_whole_or_through_its_directory_is_not_narrowed(self, repo: Path, marked: str) -> None:
         """a node id narrows its file only when every named path reaching the file is a node id into it.
 

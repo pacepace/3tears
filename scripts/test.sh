@@ -46,7 +46,9 @@ EXTRA_ARGS=("$@")
 # `--suite NAME` is testament's too: the manifest's suite the run goes to, in place of `default`
 # (scripts/test-integration.sh passes `--suite integration`). A suite is a pool thing as well, so a
 # run that would go local refuses any suite but `default`, whose local form is this script's own.
+# AREA_CUT_ARGS is AREA_ARGS less any `--changed-since`: the options that cut the release suite's marked files (below).
 AREA_ARGS=()
+AREA_CUT_ARGS=()
 PYTEST_ARGS=()
 SUITE="default"
 area_flag=""
@@ -54,6 +56,7 @@ suite_flag=""
 for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
     if [ -n "$area_flag" ]; then
         AREA_ARGS+=("$area_flag" "$arg")
+        [ "$area_flag" = "--changed-since" ] || AREA_CUT_ARGS+=("$area_flag" "$arg")
         area_flag=""
         continue
     fi
@@ -64,7 +67,11 @@ for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
     fi
     case "$arg" in
         --area | --not-area | --changed-since) area_flag="$arg" ;;
-        --area=* | --not-area=* | --changed-since=*) AREA_ARGS+=("$arg") ;;
+        --area=* | --not-area=*)
+            AREA_ARGS+=("$arg")
+            AREA_CUT_ARGS+=("$arg")
+            ;;
+        --changed-since=*) AREA_ARGS+=("$arg") ;;
         --suite) suite_flag=1 ;;
         --suite=*) SUITE="${arg#--suite=}" ;;
         *) PYTEST_ARGS+=("$arg") ;;
@@ -313,7 +320,9 @@ if [ -z "$route_off" ]; then
     # manifest ships tags to (a tag set joins its suite's cache key); the unit suite deselects them. They run after it
     # wherever the run's selection holds one: a package's marked files, the named paths' marked files, or the suite's
     # own list on a whole run, each cut to the areas an --area or --not-area names (the suite has no areas of its
-    # own). Not after a unit run the pool gave no verdict.
+    # own: AREA_CUT_ARGS). A --changed-since does not cut them: testament runs a suite with no areas whole under one
+    # (`testament run --help`), and the release suite takes the run's package or paths as it would without it. Not
+    # after a unit run the pool gave no verdict.
     if [ "$SUITE" = "default" ] && [ "$unit_status" -ne 2 ] && [ "$unit_status" -ne 75 ]; then
         release_paths=()
         release_options=()
@@ -327,19 +336,19 @@ if [ -z "$route_off" ]; then
                 named+=("$(test_file_of "$path")")
             done
             marked_files="$(python3 -I scripts/integration_marks.py --release-tags ${named+"${named[@]}"})"
-        elif [ ${#AREA_ARGS[@]} -gt 0 ]; then
+        elif [ ${#AREA_CUT_ARGS[@]} -gt 0 ]; then
             marked_files="$(python3 -I scripts/integration_marks.py --release-tags packages tests)"
         else
             # a whole run: the suite's own default_selection, every marked file
             marked_files=""
             release_own_selection=1
         fi
-        if [ ${#AREA_ARGS[@]} -gt 0 ] && [ -n "$marked_files" ]; then
+        if [ ${#AREA_CUT_ARGS[@]} -gt 0 ] && [ -n "$marked_files" ]; then
             area_files=()
             while IFS= read -r marked; do
                 [ -n "$marked" ] && area_files+=("$marked")
             done <<<"$marked_files"
-            marked_files="$(python3 -I scripts/integration_marks.py --in-areas ${AREA_ARGS+"${AREA_ARGS[@]}"} -- \
+            marked_files="$(python3 -I scripts/integration_marks.py --in-areas ${AREA_CUT_ARGS+"${AREA_CUT_ARGS[@]}"} -- \
                 ${area_files+"${area_files[@]}"})"
         fi
         # a marked file goes whole when a named file or directory reaches it, else as the node ids named into it, as
