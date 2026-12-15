@@ -110,6 +110,7 @@
 "threetears.evals.schema.ClaimStratumDraw": "provisional",
 "threetears.evals.schema.ClaimTally": "provisional",
 "threetears.evals.schema.ClaimTruthVerdict": "provisional",
+"threetears.evals.schema.ClaimUnitWeb": "provisional",
 "threetears.evals.schema.ClaimVerdict": "provisional",
 "threetears.evals.schema.ClientRequestSettings": "host-contract",
 "threetears.evals.schema.Clock": "host-contract",

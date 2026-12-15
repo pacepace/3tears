@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a cell's web budget is spread across its units (#1554)
+
+**Changed:** a claim criterion's web budget (`WebBudget.max_checked_per_cell`) was spent on a cell's nominated claims
+in claim order, so in a long per-unit cell the later units were under-checked, their doubted claims read
+`skipped_cap` and so unverifiable, and `<criterion>_false_per_unit` read a floor set by how early each arm stated its
+claims. The budget now goes round-robin by unit: every unit holding a nominated claim takes one check before any takes
+a second (its own claims in claim order; the claims outside every unit are one group of their own), and each round's
+unit order is drawn from a digest of the cell's claims as listed, so which units a short round misses is not their
+place in the output and a re-grade reproduces it with no seed to keep (`kernel/claims/web.py`, `web_order`). A cell
+with no units, or one, is checked in claim order as before. The checks are made in that order, so a cost cap stopping
+the step mid-way still leaves them spread; a finished lost web step goes on spreading where it stopped; the grade's
+records stay in claim order. The rule is part of the web step's definition, so every claim criterion with a web budget
+has a new fingerprint: cells graded before and after are two definitions and never pool.
+
+**Added:** `ClaimTally.web_units` (core minor 15.35, left out while empty), one `ClaimUnitWeb` per unit holding a
+nominated claim (`unit`, None for the claims outside every unit; `nominated`; `checked`), so a per-unit reading can
+say how its units were sampled. A tally stored before it reads empty until its cell is tallied again.
+
+**Consumers:** to compare runs graded before this build with runs graded after, grade the older cells again
+(`result_regrade_claims`).
+
 ### evals: the control run twice, read against itself as an A/A check (#842)
 
 **Added:** an arm can be set up twice in one campaign and its second set-up read against its first as a check of the

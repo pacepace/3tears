@@ -794,9 +794,10 @@ async def finish_web_step(
 ) -> GradedCriterion:
     """Finish the web step a stored grade lost (its ``web_loss``), and only that step.
 
-    The claims it left ``lost`` are checked again, in claim order, on ``search``, as the web step would have gone on
-    to check them: within what is left of the cell's budgets, the checks already made counting against
-    ``max_checked_per_cell`` and the answers already asked again against the step's repair budget. Every claim it
+    The claims it left ``lost`` are checked again on ``search``, as the web step would have gone on to check them:
+    within what is left of the cell's budgets, the checks already made counting against ``max_checked_per_cell`` and as
+    their units' turns (:func:`~threetears.evals.kernel.claims.web.web_order`), and the answers already asked again
+    against the step's repair budget. Every claim it
     already checked stands and is never searched again, and the extraction, the truth step and the ground step stand
     as stored, so truth and groundedness are exactly what they were. The new calls follow the grade's own. A web step
     that fails again is its own loss again, and truth still stands (:meth:`WebChecker.check`); checks whose windows
@@ -843,7 +844,7 @@ async def finish_web_step(
         search=search,
         ledger=RoleUsageLedger(role="judge"),
         calls_before=len(grade.calls),
-        checked_before=len(grade.web),
+        checked=tuple(record.claim for record in grade.web),
         repairs_spent=_web_repairs(grade.calls),
     )
 

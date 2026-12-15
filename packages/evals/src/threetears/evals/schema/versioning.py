@@ -715,7 +715,17 @@ CORE_SCHEMA_VERSION: int = 15
 #:   where every read takes it from. An older build reads it under its newer-minor tolerance and writes it back; one
 #:   taking such a sweep up launches the arm as its first set-up.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 34
+#: - **v15.35** — a claim tally records how a cell's web budget reached its units: ``ClaimTally.web_units`` (default
+#:   empty, left out while empty), each a ``ClaimUnitWeb`` (``unit``, an integer or None for the claims outside every
+#:   unit; ``nominated``, the unit's world claims that restate nothing the judge nominated for the web check;
+#:   ``checked``, how many of them were checked), one per unit holding a nominated claim, in unit order, None last,
+#:   counted under the cut the result records. The web budget is now spread across units (round-robin, each round's
+#:   unit order drawn from the cell's claims), which moves every web criterion's fingerprint, so cells checked before
+#:   and after are two definitions and never pool; no stored value changes meaning. In no identity, key, label key or
+#:   digest; a bundle's tally fingerprint leaves the field out while empty. A tally stored before it reads empty, and a
+#:   re-tally of its grade fills it. An older build reads it under its newer-minor tolerance and writes it back.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 35
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
