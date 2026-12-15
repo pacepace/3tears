@@ -362,3 +362,9 @@ whenever. After its gate it merges into evals/main too, so evals/main and develo
 evals-only pieces (the evals.providers and evals.testing lazy inits, the evals part of the retry-cap test, their
 CHANGELOG wording) go in a small chore/test-speed-evals branch into evals/main. chore/test-speed is retired, not
 merged. Changes the develop PR needs are made on the develop branch and merged into evals/main again.
+
+**2026-12-15 (test speed: fold the cacheability PRs; unstack #1461).** Develop has other open test-speed PRs. Asked
+(1) whether the test-speed PR lands first on its own (A), folds in #1410 and #1492 (test cacheability phases 0 and 1)
+and closes them (B), or waits for them (C), the owner: "path B is better". Asked (2) whether #1461 (core and
+enforcement long poles, stacked on the evals mega-PR #1447) moves onto develop as a follow-up so it is not blocked on
+evals, the owner: "agreed".
