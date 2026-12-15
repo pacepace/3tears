@@ -129,6 +129,7 @@ from threetears.evals.analysis.bundle.measures import (
 )
 from threetears.evals.analysis.bundle.design import (
     read_apparatus_levels,
+    read_unconfounded_levels,
     group_runs_by_arm,
     campaign_design,
     declared_level_names,
@@ -620,7 +621,10 @@ def assemble_context_bundle(
     # The cell algebra, over observations rather than runs. Independent of `design`, which is
     # the point: a cell is what pools, and pooling must not depend on whether anyone designated
     # a control.
-    apparatus_classes = classify_apparatus(runs, apparatus_levels)
+    # A run set up again on purpose (a replicate above 1) is a class of its own; every other run keeps its class.
+    apparatus_classes = classify_apparatus(
+        runs, apparatus_levels, read_unconfounded_levels(runs, results_by_run, profile=profile)
+    )
     observations, variant_index = observations_of(
         runs, results_by_run, apparatus_classes, scope_id=scope_id, profile=profile
     )

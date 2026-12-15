@@ -371,9 +371,15 @@ class TestTheCoresApparatusSetIsPinnedToTheVersionsThatNameIt:
         assert CORE_PINNED[-1][0] == current
 
     def test_the_cores_apparatus_declarations_are_the_pinned_set(self) -> None:
-        """The pinned set is what a cell id digests: every core apparatus dimension of the rig."""
-        rig = frozenset(d.name for d in CORE_SWEEPABLES if d.role == "apparatus" and d.no_rig_coordinate is None)
+        """The pinned set is what a cell id digests: every core apparatus dimension of the rig.
+
+        A coordinate no confound scan reads (``no_confound``: the engine's ``replicate``) is no dimension of the rig and
+        joins this set never: it enters a class only on a run that recorded it above its first level, so no stored
+        cell or bundle digests it and no version moves. It is pinned on its own, so a second one is a diff too."""
+        rig = frozenset(d.name for d in CORE_SWEEPABLES if d.rig_dimension)
         assert rig == CORE_PINNED[-1][1]
+        apparatus = frozenset(d.name for d in CORE_SWEEPABLES if d.role == "apparatus" and d.no_rig_coordinate is None)
+        assert apparatus - rig == {"replicate"}
 
     def test_a_set_change_moves_both_versions(self) -> None:
         """Every row after the baseline moves a version and takes neither back, and a set change moves both: the

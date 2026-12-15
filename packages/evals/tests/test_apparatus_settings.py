@@ -6,7 +6,8 @@ in a template's ``kind_spec``, so comparing two values took two templates. These
 
 - **The value reaches the launcher and the run**: the kind reads it off its request, and the run records
   the rig as it was set up (``EvalRun.apparatus_settings``) — the launch's value, or the kind's standing
-  default where the launch set none.
+  default where the launch set none, beside the engine's own ``replicate`` (which set-up of its arm the run is,
+  1 unless the launch set it up again; ``test_replicate_coordinate.py``).
 - **It is part of the measurement context**: two runs at two values are two conditions (their context
   keys differ in the ``apparatus_settings`` component) and the same candidate (their variant keys agree);
   a launch naming the default and one leaving it out are ONE condition, since they set up one rig.
@@ -33,7 +34,7 @@ from threetears.evals.ops import LaunchArguments, run_launch
 from threetears.evals.quick import run_cli
 from threetears.evals.run import LaunchableKind, LaunchHost, LaunchRequest, start_run
 from threetears.evals.run.launch import settable_apparatus
-from threetears.evals.schema import EvalRun
+from threetears.evals.schema import REPLICATE, EvalRun
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.transports.fastmcp import mount_fastmcp
 
@@ -94,7 +95,7 @@ async def test_a_launchs_apparatus_setting_reaches_its_launcher_and_its_run() ->
 
     stored = off_loop(storage.load_eval_run, run.id, TOYHOST_SCOPE)
     assert stored is not None and stored.status == "completed"
-    assert stored.apparatus_settings == {POOL: "pool-b"}
+    assert stored.apparatus_settings == {POOL: "pool-b", REPLICATE: 1}
     assert stored.host_payload["toyhost"][POOL] == "pool-b", "the launcher set its rig up from the request"
     assert host.eval_host.profile.sweepables.read_all(stored)[POOL] == "pool-b", "the host's reader reads the rig"
 
@@ -106,7 +107,7 @@ async def test_a_launch_setting_none_records_the_kinds_standing_pool_it_was_revi
     (run,) = await _launch(host)
 
     stored = off_loop(storage.load_eval_run, run.id, TOYHOST_SCOPE)
-    assert stored is not None and stored.apparatus_settings == {POOL: TOYHOST_REVIEWER_POOL}
+    assert stored is not None and stored.apparatus_settings == {POOL: TOYHOST_REVIEWER_POOL, REPLICATE: 1}
     assert stored.host_payload["toyhost"][POOL] == TOYHOST_REVIEWER_POOL
     assert host.eval_host.profile.sweepables.read_all(stored)[POOL] == stored.apparatus_settings[POOL]
 
@@ -126,7 +127,7 @@ async def test_two_values_of_one_template_are_two_conditions_of_one_candidate() 
 
     profile = host.eval_host.profile
     assert pool_a.context_key == unset.context_key, "naming the default and leaving it out set up one rig"
-    assert pool_a.apparatus_settings == unset.apparatus_settings == {POOL: "pool-a"}
+    assert pool_a.apparatus_settings == unset.apparatus_settings == {POOL: "pool-a", REPLICATE: 1}
     assert pool_b.context_key != pool_a.context_key
     assert pool_a.context_components is not None and pool_b.context_components is not None
     differing = {
@@ -153,7 +154,7 @@ async def test_a_launch_setting_some_of_a_kinds_settings_records_the_rest_at_the
 
     (run,) = await _launch(two, apparatus_settings={POOL: "pool-b"})
 
-    assert run.apparatus_settings == {POOL: "pool-b", "grader_version": "g1"}
+    assert run.apparatus_settings == {POOL: "pool-b", "grader_version": "g1", REPLICATE: 1}
     stored = off_loop(storage.load_eval_run, run.id, TOYHOST_SCOPE)
     assert stored is not None and stored.apparatus_settings == run.apparatus_settings
 
@@ -271,7 +272,7 @@ async def test_run_launch_hands_the_launch_its_apparatus_settings() -> None:
 
     (run_id,) = await launched_runs(fixture.host, started)
     stored = off_loop(fixture.host.eval_host.storage.load_eval_run, run_id, TOYHOST_SCOPE)
-    assert stored is not None and stored.apparatus_settings == {POOL: "pool-d"}
+    assert stored is not None and stored.apparatus_settings == {POOL: "pool-d", REPLICATE: 1}
 
 
 async def test_the_run_launch_action_hands_the_launch_its_apparatus_settings() -> None:

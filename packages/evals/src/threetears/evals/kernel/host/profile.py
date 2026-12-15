@@ -793,6 +793,8 @@ class HostProfile:
                 "and every read would log a contradiction about a value nobody set; seat it"
                 for declared in self.sweepables.declarations
                 if declared.role == "apparatus"
+                # A coordinate only a launch sets (a replicate) fills no seat a kind could leave empty.
+                and declared.no_confound is None
                 and seated is not None
                 and declared.name not in seated
                 and not declared.indeterminate_when_blank

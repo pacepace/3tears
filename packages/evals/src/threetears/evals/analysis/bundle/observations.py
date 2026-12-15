@@ -9,7 +9,7 @@ identity one arm's results, read together, are split on, for the lenses that rea
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, get_args
 
 from threetears.evals.analysis.cells import (
@@ -50,6 +50,7 @@ if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime i
 def classify_apparatus(
     runs: list[EvalRun],
     apparatus_levels: dict[str, dict[str, str | None]],
+    coordinates: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, ApparatusClass]:
     """Classify each run's rig, so every observation it carries shares one class.
 
@@ -62,13 +63,22 @@ def classify_apparatus(
     :param runs: The campaign's resolved runs.
     :param apparatus_levels: Dimension → run id → level key, from :func:`read_apparatus_levels`. A
         ``None`` level means the run never recorded that dimension.
+    :param coordinates: Run id → the coordinates of the rig no confound scan reads that the run recorded off their
+        first level (:func:`~threetears.evals.analysis.bundle.design.read_unconfounded_levels`: a replicate above 1).
+        Each joins that run's recorded map and no other run's dimensions, so a run that never moved one keeps the
+        class it always had, and is never read as having left it unrecorded.
     :return: Run id → the class that run's observations belong to.
+    :raises ValueError: A coordinate shares its name with a dimension of the rig, so the class could not say which of
+        the two it recorded.
     """
     dimensions = set(apparatus_levels)
     definitions = apparatus_levels.get(MEASURE_DEFINITIONS_DIMENSION, {})
+    moved = coordinates or {}
+    if clash := sorted({name for held in moved.values() for name in held} & dimensions):
+        raise ValueError(f"{', '.join(clash)} is both a dimension of the rig and a coordinate no confound scan reads")
     return {
         run.id: apparatus_class_of(
-            {dim: apparatus_levels.get(dim, {}).get(run.id) for dim in dimensions},
+            {**{dim: apparatus_levels.get(dim, {}).get(run.id) for dim in dimensions}, **moved.get(run.id, {})},
             dimensions=dimensions,
             # Measure definitions nothing recorded match nothing, not even another run's silence: the class is
             # alone to the run, where a host's own unrecorded dimension pools with the same silence.

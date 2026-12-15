@@ -88,7 +88,7 @@ from threetears.evals.kernel.host.bars import pass_threshold_label
 
 from threetears.evals.kernel.metrics import describe_reported_measure, holds_host_measure, measure_title, reads_as_rate
 
-from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale
+from threetears.evals.schema.models import REPLICATE, EvalRun, EvalTemplate, RubricScale
 from threetears.evals.schema.store_port import GroupMeasure
 
 
@@ -925,7 +925,15 @@ def detectable_effects(
         return block.model_copy(
             update={"cannot_estimate": "the earlier runs carry no reading a comparison family would test"}
         )
-    launched = {run.id: (run.candidate_model, run.overlays, run.apparatus_settings) for run in runs}
+    # The host's settings alone: a replicate is a second set-up of one arm, and moves no effect a test could detect.
+    launched = {
+        run.id: (
+            run.candidate_model,
+            run.overlays,
+            {name: value for name, value in run.apparatus_settings.items() if name != REPLICATE},
+        )
+        for run in runs
+    }
     effects = [
         _detectable_effect(
             reading, launched, n_cases=n_cases, k_runs=k_runs, alpha=block.per_comparison_alpha
@@ -1601,7 +1609,12 @@ def _launch_differences(run: EvalRun, quote: ArmQuote) -> list[str]:
         ("cassette mode", run.cassette_mode, quote.cassette_mode),
         ("judge", run.effective_judges, judges),
         ("simulator", run.simulator_model, quote.simulator_model),
-        ("apparatus settings", run.apparatus_settings, dict(quote.apparatus_settings)),
+        # The host's settings alone: which set-up of its arm a run was moves nothing it spends.
+        (
+            "apparatus settings",
+            {name: value for name, value in run.apparatus_settings.items() if name != REPLICATE},
+            dict(quote.apparatus_settings),
+        ),
     ]
     return [f"{name} ({there!r} there, {here!r} here)" for name, there, here in pairs if there != here]
 
