@@ -532,8 +532,10 @@ def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
 def instants_respelled(rows: pa.Table, columns: Collection[str]) -> pa.Table:
     """``rows`` with each of ``columns`` it holds as text in the one spelling :func:`stored_instants` gives an instant
     (``2026-11-03T23:59:00.000000+00:00``), every other column as it is. A null stays null, the microsecond is kept, a
-    column already in that spelling is read once and kept. In Arrow's kernels alone, where the rows are already being
-    typed (a delta file's build, a copy's settle, a rebuild's page): the cost is the rows', never a table's.
+    column already in that spelling is read once and kept. Each instant is read as every comparer reads it
+    (:func:`utc_micros`): one reading, so what is written equal is matched equal. In Arrow's kernels alone, where rows
+    newly written are already being typed (a delta file's build, a copy's change, a rebuild's page): the cost is the
+    rows', never a table's; rows read back from files already held are never passed here.
 
     **Why every ``timestamptz`` column, not only a key's** (owner's ruling, 2026-12-14). The copy keeps a
     ``timestamptz`` as text, and each path spelled it its own way: a warehouse export's rows with no zone, the rail and
@@ -541,9 +543,9 @@ def instants_respelled(rows: pa.Table, columns: Collection[str]) -> pa.Table:
     path wrote its row: one cut of a pod's copy held 3,408 rows of ``lsf_projections.data_time`` ending ``Z`` and
     110,078 with no zone, every pair the same instant, and a file and its copy differed by text alone.
 
-    **A text that is no instant is refused** (``ValueError``), never kept as written: L3 holds only
-    instants in such a column, so one is a fault upstream that a reader would otherwise meet as a null or a failed
-    cast.
+    **A text that is no instant is refused** (``ValueError``), never kept as written, as is a fraction past the
+    microsecond (never cut): L3 holds only instants in such a column, so one is a fault upstream that a reader would
+    otherwise meet as a null or a failed cast.
 
     :param rows: the rows
     :ptype rows: pa.Table
@@ -560,13 +562,16 @@ def instants_respelled(rows: pa.Table, columns: Collection[str]) -> pa.Table:
         field = rows.schema.field(at)
         if not (pa.types.is_string(field.type) or pa.types.is_large_string(field.type)):
             continue
-        spelled = stored_instants(rows.column(at))
-        refused = pc.invert(pc.fill_null(pc.match_substring_regex(spelled, _STORED_RE2), True))
-        if pc.any(refused).as_py():
+        text = rows.column(at)
+        if pc.all(pc.match_substring_regex(text, _STORED_RE2)).as_py() is not False:
+            continue  # each value in the one spelling already, or null: one pass, nothing rewritten
+        try:
+            micros = utc_micros(text)
+        except pa.ArrowInvalid as refused:
             raise ValueError(
-                f"column {column!r}: {pc.sum(refused).as_py()} value(s) of a timestamptz column are no instant, "
-                f"the first {pc.filter(spelled, refused)[0]}"
-            )
+                f"column {column!r}: a value of a timestamptz column is no instant: {refused}"
+            ) from refused
+        spelled = pc.strftime(pc.cast(micros, pa.timestamp("us", tz="UTC")), format=_STORED_ZONED)
         rows = rows.set_column(at, field, spelled.cast(field.type))
     return rows
 
@@ -575,7 +580,8 @@ def held_spellings(written: pa.Table, held: pa.Table, columns: Collection[str]) 
     """``written`` with each of ``columns`` taking ``held``'s text at a place where both name the same instant: the rows
     a change writes over held rows, each at its held row's place (as many rows, position by position), so a row whose
     instant did not change keeps the text it was held in. A column byte-equal already, or one either lacks, is left
-    alone; a place where either text is no instant keeps the written text. In Arrow's kernels alone.
+    alone. Instants are compared as every comparer reads them (:func:`utc_micros`; a text that is none raises). In
+    Arrow's kernels alone.
 
     **Why** (the same ruling): a held row an older path spelled (``2026-11-03T23:59:00``, no zone) written again as the
     same instant in the one spelling would differ by text alone, and the part's column would take a fresh token: a
@@ -590,6 +596,7 @@ def held_spellings(written: pa.Table, held: pa.Table, columns: Collection[str]) 
     :ptype columns: Collection[str]
     :return: the written rows, those columns' unchanged instants in their held text
     :rtype: pa.Table
+    :raises pyarrow.ArrowInvalid: for a text in either that is no instant
     """
     if written.num_rows != held.num_rows:
         return written
@@ -600,7 +607,7 @@ def held_spellings(written: pa.Table, held: pa.Table, columns: Collection[str]) 
         mine, theirs = written.column(at), held.column(column)
         if mine.type != theirs.type or mine.equals(theirs):
             continue
-        same = pc.fill_null(pc.equal(stored_instants(mine), stored_instants(theirs)), False)
+        same = pc.fill_null(pc.equal(utc_micros(mine), utc_micros(theirs)), False)
         if pc.any(same).as_py():
             kept = pc.if_else(same, theirs.combine_chunks(), mine.combine_chunks())
             written = written.set_column(at, written.schema.field(at), kept)
@@ -661,6 +668,8 @@ def utc_micros(values: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray | pa.Array
     """
     held = values.type
     if pa.types.is_string(held) or pa.types.is_large_string(held):
+        # Arrow's join of texts takes one text type: a large text column is read as text (its values are short)
+        values = pc.cast(values, pa.string())
         zoned = pc.match_substring_regex(values, _ZONED_TEXT)
         values = pc.cast(
             pc.if_else(zoned, values, pc.binary_join_element_wise(values, "+00:00", "")),

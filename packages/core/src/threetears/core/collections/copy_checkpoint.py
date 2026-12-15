@@ -63,7 +63,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol, TypeGuard
 
 from threetears.interfaces.keyed.rows import DeclaredKey, KeyColumn
 from threetears.observe import cancel_and_wait, contain, get_logger, slow_path
@@ -319,6 +319,20 @@ class _CheckpointCopy(Protocol):
     def drop_stage(self, *stages: str) -> None:
         """drop these stages."""
         ...
+
+
+class _StagesStoredRows(Protocol):
+    """a copy whose stage tells rows read back from the pod's own files from rows newly written
+    (``copy_stages.SharedCopyStages``): a checkpoint's parts are staged so, applied with their text as stored."""
+
+    def stage_stored_rows(self, stage: str, table: str, rows: Any, key: Annotated[Sequence[str], DeclaredKey]) -> int:
+        """stage rows of ``table`` the pod's own files hold under ``stage``; the rows staged."""
+        ...
+
+
+def _stages_stored_rows(backend: object) -> TypeGuard[_StagesStoredRows]:
+    """whether a copy stages stored rows apart (:class:`_StagesStoredRows`), asked afresh at each call."""
+    return callable(getattr(backend, "stage_stored_rows", None))
 
 
 @dataclass(frozen=True, slots=True)
@@ -969,7 +983,12 @@ class CopyCheckpoints:
         # against 0.125 s bare (decode 0.010 s, copy-in 0.115 s), the pass alone 0.087 s. The real-size budget
         # (test_copy_follower_whole_reads_live.py::test_checkpoint_stage_speed_at_real_size, 2x the bare decode and
         # copy-in) ran at 1.99x with it; without it 1.21x locally and 1.06x on YugabyteDB lane 1 (0.10 s against 0.10 s)
-        self._backend.stage_rows(stage, table.name, part, table.key, unique_keys=True)
+        if _stages_stored_rows(self._backend):
+            # rows the pod wrote itself: applied with their text as stored, no column respelled (owner's ruling,
+            # 2026-12-14: only rows newly written take an instant's one spelling; a start pays no pass for it)
+            self._backend.stage_stored_rows(stage, table.name, part, table.key)
+        else:
+            self._backend.stage_rows(stage, table.name, part, table.key, unique_keys=True)
 
     # --- writing ---------------------------------------------------------------------------------
 

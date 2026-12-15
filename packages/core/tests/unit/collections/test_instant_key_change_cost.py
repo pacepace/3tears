@@ -1,6 +1,6 @@
 """A change to a table keyed by an instant costs the change's rows, not the table's: each of the change's key texts is
-spelled once as the copy keeps it (``shared_copy._respelled`` -> ``arrow_keys.instants_respelled`` ->
-``arrow_keys.stored_instants``), and no held row is
+read once as an instant and spelled as the copy keeps it (``shared_copy._respelled`` ->
+``arrow_keys.instants_respelled`` -> ``arrow_keys.utc_micros``, the one reading of an instant), and no held row is
 spelled again, at the night's size of reports' ``result_snapshots_by_id`` (948,033 rows at the 2026-11-12 capture).
 
 Flips if a change's apply respells the held rows (a cost of the table) or makes a Python object a row. That the
@@ -96,13 +96,13 @@ async def test_a_five_row_change_beside_the_night_spells_five_keys(
         await backend.close()
     pages = _change(held)
     spelled: list[int] = []  # the values each call to the copy's respelling was given
-    real = arrow_keys.stored_instants  # what every respelling the copy makes calls (arrow_keys.instants_respelled)
+    real = arrow_keys.utc_micros  # the reading every respelling the copy makes calls (arrow_keys.instants_respelled)
 
     def counted(values: Any) -> Any:
         spelled.append(len(values))
         return real(values)
 
-    monkeypatch.setattr(arrow_keys, "stored_instants", counted)
+    monkeypatch.setattr(arrow_keys, "utc_micros", counted)
     current = store.current
     assert current is not None
     plan = ApplyPlan(
@@ -127,8 +127,9 @@ async def test_a_five_row_change_beside_the_night_spells_five_keys(
     segment = store.claim(slot)
     assert segment is not None
     try:
-        # the change's five keys spelled, each once; never a held row
-        assert sum(spelled) == 5, spelled
+        # the change's four upserted keys read once, in one call; the deleted key, named in the one spelling already,
+        # is checked and kept, never read; never a held row
+        assert spelled == [4], spelled
         # the one state's part rewritten, no other
         assert [(table, part) for table, part, _ in outcome.parts] == [("snaps", "S07")]
         # Arrow and NumPy over the part's rows, never a Python object a held row (18,589 rows in the part)
@@ -164,13 +165,13 @@ async def test_a_five_row_change_beside_the_night_spells_its_own_instants_outsid
     later = [text.replace(":00Z", ":59Z") for text in rail[2:]]
     rows = upserts.append_column("upload_timestamp", pa.array([*rail[:2], *later], pa.string()))
     spelled: list[int] = []
-    real = arrow_keys.stored_instants
+    real = arrow_keys.utc_micros
 
     def counted(values: Any) -> Any:
         spelled.append(len(values))
         return real(values)
 
-    monkeypatch.setattr(arrow_keys, "stored_instants", counted)
+    monkeypatch.setattr(arrow_keys, "utc_micros", counted)
     current = store.current
     assert current is not None
     plan = ApplyPlan(

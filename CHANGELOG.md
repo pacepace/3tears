@@ -12,11 +12,20 @@ packages (bumped in lock-step).
 that wrote its row: a warehouse export's no zone (`2026-11-03T23:59:00`), the rail's and L3's `...Z`. One cut of a pod's
 copy held 3,408 rows of `lsf_projections.data_time` ending `Z` and 110,078 with no zone, every pair the same instant, so
 a file and its copy differed by text alone. Every `timestamptz` column held as text is now spelled as a key's is
-(`...000000+00:00`, `arrow_keys.instants_respelled`, in Arrow; the microsecond kept, a null null, a text that is no
-instant refused with a `ValueError`) wherever a row comes in: a delta file as it is built (`TableDelta.instants`,
-`build_file_table(instants=)`; a write's rows, a load's, delete markers, a recreate or recovery from L3), a full rebuilt
-from L3, and a copy's change (`SharedCopyBackend(instants=)` now takes any text column, not only a key's;
-`schema_backed.rail_instant_columns` names them).
+(`...000000+00:00`, `arrow_keys.instants_respelled`, in Arrow; each instant read by `arrow_keys.utc_micros`, the one
+reading every comparer takes; the microsecond kept, a null null, a text that is no instant or a fraction past the
+microsecond refused with a `ValueError`) wherever a row is newly written: a delta file as it is built
+(`TableDelta.instants`, `build_file_table(instants=)`; a write's rows, a load's, delete markers, a recreate or recovery
+from L3), a full rebuilt from L3, and a copy's change from the rail or L3 (`SharedCopyBackend(instants=)` now takes any
+text column, not only a key's; `schema_backed.rail_instant_columns` names them).
+
+**Rows the pod already holds are never respelled** (owner's ruling, 2026-12-14). A start loading a checkpoint
+(`SharedCopyStages.stage_stored_rows`, new; the checkpoint stages its parts through it), a full's part files read into
+rows, and a reload's parts are pages of the new kind `shared_copy.STORED`: applied as rows are, their text as stored, no
+instant column outside the key read (an instant in the key is spelled as before). Why: respelling every instant column
+of every table a start loads was table-sized work in the apply worker (lsf_projections: 12.57M rows, two instant
+columns, 1.1-3.7 s a million values). A hook's let-go rows are matched to held rows as instants
+(`rows_named(instants=)`), never respelled. `arrow_keys.utc_micros` now reads a large text column too (it raised).
 
 **Rolling upgrade.** Nothing already written is rewritten or read again for its spelling. A full, a file or a copy an
 older pod wrote in two spellings is read as it is; a held row takes the one spelling when a write changes its instant,
