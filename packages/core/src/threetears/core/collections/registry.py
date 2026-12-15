@@ -36,6 +36,7 @@ from threetears.core.collections.epoch_change import (
     EpochChange,
     EpochChangeReader,
     EpochLogExtent,
+    EpochQuiet,
     EpochWalk,
     complete_scopes,
     key_text,
@@ -330,6 +331,43 @@ def _notes_floor(since: datetime) -> datetime:
     :rtype: datetime
     """
     return datetime.fromtimestamp(epoch_wall_ms(restore_floor(int(since.timestamp() * 1000))) / 1000, UTC)
+
+
+def _data_token(token: str | None, quiet: EpochQuiet | None) -> str | None:
+    """where a table's data stands as a catch-up read it: the table's newest record that is not quiet-time cleanup's
+    when the log said it with the newest (:attr:`EpochQuiet.newest_data`), else the newest itself (``token``), as a log
+    that cannot tell them apart always answered.
+
+    :param token: the table's newest epoch as read
+    :ptype token: str | None
+    :param quiet: the log's answer read with it, or None when none was read
+    :ptype quiet: EpochQuiet | None
+    :return: the token to take as the data's
+    :rtype: str | None
+    """
+    return token if quiet is None or quiet.newest_data is None else quiet.newest_data
+
+
+def _moved_past(marks: GenerationMarks, table_name: str, token: str, *, cleanup: bool) -> None:
+    """move a walk's mark to ``token``, the newest record it reached: the data with it (``advance_to``), unless that
+    record is quiet-time cleanup's own, which changes nothing a reader sees, so the data stays at the newest record a
+    reader sees (``vouch``; owner's ruling 2026-12-15, run 27).
+
+    :param marks: the registry's marks
+    :ptype marks: GenerationMarks
+    :param table_name: the table
+    :ptype table_name: str
+    :param token: the record reached
+    :ptype token: str
+    :param cleanup: whether it is cleanup's own record
+    :ptype cleanup: bool
+    :return: nothing
+    :rtype: None
+    """
+    if cleanup:
+        marks.vouch(table_name, token)
+    else:
+        marks.advance_to(table_name, token)
 
 
 #: why the notes could not name an epoch's keys, as a reader answers it -> the reason this registry is behind
@@ -1355,12 +1393,16 @@ class CollectionRegistry:
                 return verdict
             verdict = carried
         if verdict is GenerationVerdict.CURRENT:
-            # the table's newest epoch, read for the judgement, at or below the mark: where the data stands, whatever
-            # floor the mark was adopted at (GenerationMarks.saw_newest; no read added)
-            marks.saw_newest(table_name, token)
             recorded = marks.recorded(table_name)
+            quiet = None
             if extent is not None and recorded is not None:
                 quiet = await extent.quiet_after(table_name, recorded)
+            # the table's newest epoch, read for the judgement, at or below the mark: where the data stands, whatever
+            # floor the mark was adopted at (GenerationMarks.saw_newest; no read added). Its newest record that is not
+            # quiet-time cleanup's when the log says it (read with the newest, EpochQuiet.newest_data): a cleanup record
+            # changes nothing a reader sees, so it is never the data's mark (owner's ruling 2026-12-15, run 27)
+            marks.saw_newest(table_name, _data_token(token, quiet))
+            if quiet is not None:
                 if quiet.aged_out:
                     # retention took the epochs after the mark: whether the table was written since, nobody
                     # can say, so this registry is behind on it -- serving, said and counted, never current
@@ -1378,12 +1420,15 @@ class CollectionRegistry:
             # the head is the mark: a process starts following before it serves, so it holds nothing
             # older to bring forward, and nothing is re-read from any tier
             marks.adopt_generation(table_name, token)
-            # the token read is the table's newest epoch: the data stands at it (":0" names none, and says nothing)
-            marks.saw_newest(table_name, token)
+            quiet = None
             if extent is not None and token is not None:
                 quiet = await extent.quiet_after(table_name, token)
-                if quiet.through is not None:
-                    marks.vouch(table_name, quiet.through)
+            # the token read is the table's newest epoch: the data stands at it (":0" names none, and says nothing), or
+            # at its newest record that is not quiet-time cleanup's, read with it (EpochQuiet.newest_data): two copies
+            # of the same rows started either side of a cleanup record hold the same mark (owner's ruling 2026-12-15)
+            marks.saw_newest(table_name, _data_token(token, quiet))
+            if quiet is not None and quiet.through is not None:
+                marks.vouch(table_name, quiet.through)
             # a cache derived from the table keeps its own marks, and starts them from this one; like the
             # table's own rows, what it holds was derived after following began, so nothing is dropped
             for registration in tuple(self._derived_caches.get(table_name, ())):
@@ -1437,6 +1482,9 @@ class CollectionRegistry:
         # apart in the log and the counter from a record the log does not hold.
         hole: tuple[str, str] | None = None if walk.complete else (walk.first_missing or token, walk.reason)
         reached: str | None = None
+        # the walk's records that are quiet-time cleanup's own: the mark moves past each, and the data never stands at
+        # one (GenerationMarks.passed); function-local
+        cleanups = frozenset(change.token for change in walk.changes if change.cleanup)
         applied_any = False
         # a load's intent record whose file a later record of this walk names is applied by that record alone: never
         # told as a wait for the writer's confirmation, which a start with no writer (data updates frozen) waited out
@@ -1463,7 +1511,8 @@ class CollectionRegistry:
                 # broker; broker_generation.cleanup_mix_refusal)
                 if hole is None:
                     reached = change.token
-                marks.applied(table_name, change.token)
+                # the walk's mark moves past it; where the data stands does not (owner's ruling 2026-12-15, run 27)
+                marks.passed(table_name, change.token)
                 applied_any = True
                 _epochs_applied().labels(table=table_name).inc()
                 continue
@@ -1529,7 +1578,7 @@ class CollectionRegistry:
             await asyncio.sleep(0)
         if hole is not None:
             if reached is not None:
-                marks.advance_to(table_name, reached)
+                _moved_past(marks, table_name, reached, cleanup=reached in cleanups)
                 self._tell_caught_up(table_name)
             self._fall_behind(
                 table_name,
@@ -1537,7 +1586,7 @@ class CollectionRegistry:
                 detail={"epoch": hole[0], "read": token, "recorded": marks.recorded(table_name)},
             )
             return verdict
-        marks.advance_to(table_name, token)
+        _moved_past(marks, table_name, token, cleanup=token in cleanups)
         self._tell_caught_up(table_name)
         self._caught_up(table_name)
         # every epoch since the mark was heard in full: the broadcasts had already done the catching up
@@ -1694,14 +1743,19 @@ class CollectionRegistry:
         ranges: list[tuple[str, int | None, int | None]] = []
         hole: tuple[str, str] | None = None
         reached: str | None = None
+        # the list's records that are quiet-time cleanup's own (as the walk's); function-local
+        cleanups = frozenset(record.token for record in records if record.cleanup)
         for record in records:
             if marks.heard_in_full(table_name, record.token):
                 reached = record.token
                 continue
             if record.cleanup or record.superseded:
-                # as the walk: cleanup's own commit moves no key a reader sees; a superseded intent is applied by the
-                # later record naming its file
-                marks.applied(table_name, record.token)
+                # as the walk: cleanup's own commit moves no key a reader sees, so the mark moves past it and the data
+                # does not (GenerationMarks.passed); a superseded intent is applied by the later record naming its file
+                if record.cleanup:
+                    marks.passed(table_name, record.token)
+                else:
+                    marks.applied(table_name, record.token)
                 reached = record.token
                 _epochs_applied().labels(table=table_name).inc()
                 continue
@@ -1779,7 +1833,7 @@ class CollectionRegistry:
         )
         if hole is not None:
             if reached is not None:
-                marks.advance_to(table_name, reached)
+                _moved_past(marks, table_name, reached, cleanup=reached in cleanups)
                 self._tell_caught_up(table_name)
             self._fall_behind(
                 table_name,

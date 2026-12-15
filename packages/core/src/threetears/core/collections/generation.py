@@ -408,10 +408,13 @@ class _Heard:
 
     :ivar rows: how many row broadcasts of the advance have arrived
     :ivar of: how many rows the advance covered, as its broadcasts state
+    :ivar data: the advance is a record a reader sees; False for quiet-time cleanup's own (:meth:`GenerationMarks.
+        passed`), which moves the walk's mark and never where the data stands (:meth:`GenerationMarks.held`)
     """
 
     rows: int
     of: int
+    data: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -821,7 +824,11 @@ class GenerationMarks:
         else:
             # every advance heard and passed by the move is the table's record: the newest of them is the data's
             passed = max(
-                (key[1] for key in mark.heard if key[0] == incarnation and key[1] <= parts[1]),
+                (
+                    key[1]
+                    for key, heard in mark.heard.items()
+                    if key[0] == incarnation and key[1] <= parts[1] and heard.data
+                ),
                 default=None,
             )
             if passed is not None:
@@ -842,6 +849,24 @@ class GenerationMarks:
         )
         self._tables = with_entry(self._tables, table_name, _spanned(mark))
 
+    def passed(self, table_name: str, token: str) -> None:
+        """record that the advance that wrote ``token`` is quiet-time cleanup's own record, applied as such: the walk's
+        mark moves past it as :meth:`applied` moves it, and where the data stands (:meth:`held`) does not.
+
+        **Why** (owner's ruling 2026-12-15, run 27 of ``diagnosis-rebuilt-cuts-token-drift``): a cleanup record
+        removes only rows stamped below its floor, which no reader sees, so it changes nothing a reader sees. Taken as
+        the data's mark, two copies of identical rows held different marks by when each last walked a cleanup record
+        (952022 against 962963, cobalt dev), and with cleanup running every 0.1 s that was nearly always.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the cleanup record's advance
+        :ptype token: str
+        :return: nothing
+        :rtype: None
+        """
+        self._applied(table_name, token, data=False)
+
     def applied(self, table_name: str, token: str) -> None:
         """record that the change of the advance that wrote ``token`` was fetched and applied in full.
 
@@ -855,6 +880,20 @@ class GenerationMarks:
         :return: nothing
         :rtype: None
         """
+        self._applied(table_name, token, data=True)
+
+    def _applied(self, table_name: str, token: str, *, data: bool) -> None:
+        """:meth:`applied` (``data``) or :meth:`passed`.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the advance applied
+        :ptype token: str
+        :param data: whether it is a record a reader sees
+        :ptype data: bool
+        :return: nothing
+        :rtype: None
+        """
         mark = self._tables.get(table_name)
         parts = split_generation_token(token)
         if mark is not None and parts is not None and mark.sighted and mark.incarnation is None:
@@ -863,7 +902,7 @@ class GenerationMarks:
         if mark is None or parts is None or not mark.sighted or parts[0] != mark.incarnation:
             return
         if parts[1] > mark.accounted:
-            mark = self._moved_on(replace(mark, heard=with_entry(mark.heard, parts, _Heard(rows=1, of=1))))
+            mark = self._moved_on(replace(mark, heard=with_entry(mark.heard, parts, _Heard(rows=1, of=1, data=data))))
         if mark.overflowed and not any(heard.rows < heard.of for heard in mark.heard.values()):
             # the overflow only hid which advances were heard; every one up to here is applied now
             mark = replace(mark, overflowed=False)
@@ -1007,10 +1046,18 @@ class GenerationMarks:
             return mark
         # each passed advance unset alone: a move past a few never rebuilds every advance still waiting
         heard = mark.heard
+        held, known = mark.held, mark.held_known
+        if held is None and mark.accounted > 0:
+            # the mark was its own data: it stays there unless a record a reader sees is passed below
+            held = mark.accounted
         for passed in range(mark.accounted + 1, accounted + 1):
+            entry = heard.get((incarnation, passed))
+            if entry is not None and entry.data:
+                # the mark moved onto an advance heard: the table's record, so the data stands at it; never onto
+                # quiet-time cleanup's own record (passed), which changes nothing a reader sees
+                held, known = passed, True
             heard = without_entry(heard, (incarnation, passed))
-        # the mark moved onto an advance heard: the table's record, so the data stands at it
-        return replace(mark, accounted=accounted, heard=heard, held=accounted, held_known=True)
+        return _spanned(replace(mark, accounted=accounted, heard=heard, held=held, held_known=known))
 
     def judge(self, table_name: str, token: str | None) -> GenerationVerdict:
         """compare a generation just read with the table's mark, changing nothing.

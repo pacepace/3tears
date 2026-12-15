@@ -6504,3 +6504,41 @@ async def test_a_fold_keeps_every_file_of_a_full_a_copy_reads_however_many_publi
     assert not (tmp_path / tx1.whole_file).exists(), "the pin dropped and the next round left its part on the volume"
     assert not (tmp_path / ".fulls" / "manifests" / read.name).exists()
     await writer.folds.close()
+
+
+# --- quiet-time cleanup's own records never make a table written (run 27) -------------------------------------------
+# Cobalt dev 2026-12-15 (reports' diagnosis run 27): cleanup deleted superseded lsf_projections versions about 9.7 times
+# a second, each delete a record of the table. The quiet pass judged a table written by its newest record, so
+# lsf_projections, always with a cleanup record past its full, never moved, and each new writer holding asked a refold
+# of its LA/US states for nothing. The pass now judges by the table's newest record that is not cleanup's, which the
+# writer names on each cleanup record (epoch_body_naming_data) and the same keyed reads return.
+
+
+async def test_a_table_whose_only_records_past_its_full_are_cleanup_s_is_quiet_at_a_writer_start(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the quiet pass after a writer's start counts quiet-time cleanup's own records as writes: votes, whose
+    only records past its full's floor are cleanup's, must move to the log's head, and its states must not be asked a
+    refold (``delta_fold_quiet_refolds_total``), though its parts lie in the older half of the log's window."""
+    bus, source = await _aged_out_log()
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+    stamp = await _head(bus)
+    assert await _versions(tmp_path, "votes") == {stamp}
+    await folds.close()
+    for _ in range(6):
+        await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])], cleanup_floor=_CLEANUP_FLOOR)
+    head = await _head(bus)
+    refolds = REGISTRY.get_sample_value("delta_fold_quiet_refolds_total", {"table": "votes"}) or 0.0
+    reads = Counter(l3.statements)
+
+    restarted = _folds(tmp_path, workers)
+    await restarted.start(l3, source, changes=EpochGenerationReader(bus), version=13)
+    await restarted.wait()
+    assert await _versions(tmp_path, "votes") == {head}, "quiet: moved to the log's head past cleanup's records"
+    assert (REGISTRY.get_sample_value("delta_fold_quiet_refolds_total", {"table": "votes"}) or 0.0) == refolds, (
+        "no refold of a quiet table's states"
+    )
+    assert l3.statements == reads, "nothing read from L3"
+    await restarted.close()

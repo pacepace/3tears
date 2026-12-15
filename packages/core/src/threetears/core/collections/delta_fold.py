@@ -352,6 +352,7 @@ from threetears.core.collections.epoch_change import (
     EpochChange,
     EpochChangeReader,
     EpochLogNewest,
+    EpochLogNewestData,
     EpochWalk,
     complete_scopes,
     quiet_pass_interval,
@@ -3821,7 +3822,15 @@ class DeltaFolds:
         if not judged:
             return
         try:
-            state, newest = await changes.newest_epochs(judged)
+            # each table judged by its newest record that is not quiet-time cleanup's, where the log says it (the same
+            # keyed reads): a cleanup record changes nothing a reader sees, so it never makes a table written. WHY
+            # (owner's ruling 2026-12-15, run 27): a table under cleanup always had a cleanup record past its full, so
+            # its full never moved, and each new writer holding asked a refold of its states (_refold_stale) for nothing
+            state, newest = await (
+                changes.newest_data_epochs(judged)
+                if isinstance(changes, EpochLogNewestData)
+                else changes.newest_epochs(judged)
+            )
         except GenerationUnavailableError as error:
             # NOSILENT: logged and counted; the next round or quiet pass reads the log again
             _QUIET_ROUNDS.labels(outcome="unreadable").inc()
@@ -8620,7 +8629,9 @@ def _quiet_entry(
     :ptype first_seq: int
     :param last_seq: the log's newest sequence, read before ``newest``
     :ptype last_seq: int
-    :param newest: the sequence of the table's newest epoch, ``0`` for none
+    :param newest: the sequence of the table's newest epoch that is not quiet-time cleanup's (``EpochLogNewestData``;
+        a log that cannot say answers its newest), ``0`` for none: a cleanup record changes nothing a reader sees, so a
+        table whose only records past its floor are cleanup's is quiet (owner's ruling 2026-12-15, run 27)
     :ptype newest: int
     :return: the moved entry, ``"aged_out"``, ``"renewed"``, or None
     :rtype: FullTable | str | None
@@ -8790,7 +8801,8 @@ def quiet_round(
     :ptype term: int
     :param log_state: the log's ``(incarnation, first_seq, last_seq)``, read before the newest epochs
     :ptype log_state: tuple[str, int, int]
-    :param newest: each judged table's ``(table, its newest epoch's sequence)``; a table not named is not judged
+    :param newest: each judged table's ``(table, its newest epoch's sequence)``, the newest that is not quiet-time
+        cleanup's where the log says it (:func:`_quiet_entry`); a table not named is not judged
     :ptype newest: tuple[tuple[str, int], ...]
     :param busy: the judged tables with a change open (:meth:`DeltaFolds._unfolded_or_in_flight`): never moved, still
         judged aged out
