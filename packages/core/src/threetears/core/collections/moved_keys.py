@@ -1251,7 +1251,7 @@ def _planned(
 
 def _names_a_reset(span: DeltaFileRange) -> bool:
     """whether the list names a reset among the range's records (the entry's ``reset``, written at the fold from
-    the record: ``delta_list.delta_list_entry``): read off the records the range read already holds, no file."""
+    the record: ``delta_list._delta_list_entry``): read off the records the range read already holds, no file."""
     return any(record.reset for record in span.records)
 
 

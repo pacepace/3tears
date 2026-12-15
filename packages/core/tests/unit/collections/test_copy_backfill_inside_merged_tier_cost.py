@@ -24,6 +24,7 @@ Flips if a never-held run lands in a held part whose range covers it.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterator
 from pathlib import Path
@@ -88,6 +89,17 @@ def _tier(state: str) -> tuple[str, pa.Table]:
     return name, with_run_list(rows, run_list(rows, "run_id", None))
 
 
+def _held(store: SharedArrowStore) -> dict[str, pa.Table]:
+    """each state's merged tier, published as the copy's held version: the test's setup, 104 MiB built and written.
+
+    Run on a thread: on the loop it held one turn 0.33 s (CI on c8c466f38, ``markpace-mbp``, the limit there 0.257 s),
+    about the setup's whole cost, so the test failed or passed by how busy its runner was.
+    """
+    tiers = dict(_tier(state) for state in _STATES)
+    store.publish("c-0", {"lsf": Parts(schema=SCHEMA, parts=tiers)})
+    return tiers
+
+
 class _Lines(logging.Handler):
     """the apply's log lines' fields."""
 
@@ -123,10 +135,9 @@ async def test_a_backfill_run_inside_a_merged_tiers_range_writes_about_its_own_b
     change's own Arrow bytes x 1.05 plus a part's framing a part written; no held part is read, none rewritten, no row
     carried."""
     store = SharedArrowStore(tmp_path / "shm", max_bytes=2 << 30)
-    tiers = dict(_tier(state) for state in _STATES)
+    tiers = await asyncio.to_thread(_held, store)
     held_bytes = sum(rows.nbytes for rows in tiers.values())
     assert held_bytes > 100 << 20, held_bytes
-    store.publish("c-0", {"lsf": Parts(schema=SCHEMA, parts=tiers)})
     backend = SharedCopyBackend(store, {"lsf": SCHEMA}, {"lsf": TIERED})
     try:
         change = pa.concat_tables([_rows(state, _BACKFILL_RUN, _BACKFILL_ROWS, votes=7) for state in _STATES])

@@ -53,7 +53,6 @@ import threetears.core.collections.registry as registry_module  # noqa: E402
 from threetears.core.collections.delta_list import (  # noqa: E402
     append_delta_list_job,
     begin_delta_list_job,
-    delta_list_entry,
     delta_list_gap,
     delta_list_listed,
     thin_delta_list_job,
@@ -111,6 +110,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     publish_full_manifest,
     write_full_part,
 )
+from threetears.core.testing.delta_lists import delta_list_entry  # noqa: E402
 
 #: opted in to delta files: reset in these tests
 _RESET = "results"

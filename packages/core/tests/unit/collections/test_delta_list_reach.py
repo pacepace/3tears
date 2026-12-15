@@ -35,7 +35,6 @@ from threetears.core.collections.delta_list import (  # noqa: E402
     DeltaListPosition,
     append_delta_list_job,
     delta_file_ranges_at,
-    delta_list_entry,
     delta_list_head_job,
     delta_list_position,
 )
@@ -59,6 +58,7 @@ from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource  # noqa: E402
 from threetears.nats.change_log import ChangeLogState  # noqa: E402
+from threetears.core.testing.delta_lists import delta_list_entry  # noqa: E402
 from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 _INC = "inc"

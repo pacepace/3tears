@@ -19,10 +19,10 @@ from threetears.core.collections.delta_list import (
     DeltaListPosition,
     append_delta_list_job,
     delta_file_ranges_at,
-    delta_list_entry,
 )
 from threetears.core.collections.epoch_change import DeltaFileRecord, EpochChange, EpochWalk
 from threetears.core.process_workers import ProcessWorkers
+from threetears.core.testing.delta_lists import delta_list_entry
 from packages.core.tests.copy_workers_support import as_the_pool
 
 #: the log's incarnation every listed record's token names (``inc:<n>``)

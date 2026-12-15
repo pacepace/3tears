@@ -36,7 +36,6 @@ from threetears.core.collections.delta_files import TableDelta, read_delta_key_r
 from threetears.core.collections.delta_list import (
     append_delta_list_job,
     delta_file_ranges_at,
-    delta_list_entry,
     delta_list_gap,
     delta_list_position,
     position_text,
@@ -61,6 +60,7 @@ from threetears.core.collections.shared_copy import (
 from threetears.core.coordination import KVLease
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import SharedArrowPool, SharedArrowStore
+from threetears.core.testing.delta_lists import delta_list_entry
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.nats.kv import KvBucketLike
 
