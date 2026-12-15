@@ -44,6 +44,7 @@ duckdb = pytest.importorskip("duckdb")
 ipc = pytest.importorskip("pyarrow.ipc")
 
 from prometheus_client import REGISTRY  # noqa: E402
+from threetears.core.backends.protocol import L3_RAIL_ROW_CAP  # noqa: E402
 from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChange  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
@@ -398,6 +399,10 @@ async def _publish(
     publish_full_manifest(volume, term=term, tables=entries)
 
 
+# The production rail answers at most L3_RAIL_ROW_CAP rows a call, so a follower pages one under it (keyset.py).
+_PRODUCTION_PAGE = L3_RAIL_ROW_CAP - 1
+
+
 class _World:
     def __init__(
         self,
@@ -408,8 +413,11 @@ class _World:
         recreate: Any = None,
         shared: bool = False,
         stamped: bool = False,
+        page_size: int = 50,
     ) -> None:
-        """``shared``: the copy is the copy's worker backend (``copy_stages.SharedCopyStages``: each change applied in
+        """``page_size``: the follower's L3 page; small by default so paging is exercised, the production rail's
+        (``_PRODUCTION_PAGE``) where a test commits night-sized rows, so its time is the production path's, not
+        ~36,000 single-page stages. ``shared``: the copy is the copy's worker backend (``copy_stages.SharedCopyStages``: each change applied in
         its apply worker, a reload staged in its reload worker), not the in-process DuckDB published as shared Arrow.
         ``stamped``: ``results`` is held with its rows' row epoch, each write of it stamping its rows in L3 and in its
         delta file with a rising epoch (:attr:`stamps`), as a versioned table's writer does."""
@@ -443,7 +451,7 @@ class _World:
             settled=self.lock.settled,
             generation=self.log.current,
             changes=self.log,
-            page_size=50,
+            page_size=page_size,
             stamp_table="scope_epochs",
             fulls=fulls
             or VolumeFulls(volume, [_followed(_RESET, stamped=stamped), _followed(_OTHER)], poll_seconds=0.01),
@@ -4879,7 +4887,7 @@ async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_
     wait for a full, no ask for one; the copy ends equal to L3 with no L3 statement. Today's state, local run 15
     (2026-12-07): all 9 trips came 0-22 s into a wait with 518k-1.58M counted, at most 122k heard during any wait."""
     asks = _JoinAsks()
-    world = _World(_volume, recreate=asks)
+    world = _World(_volume, recreate=asks, page_size=_PRODUCTION_PAGE)
     file = await _backlog_then_a_load(world)
     await _heard_while_waiting(world, 100_000)
     assert _RESET not in world.follower.status().waiting_for_full, world.follower.status().waiting_for_full
@@ -7242,7 +7250,7 @@ async def test_files_held_past_the_full_are_read_a_pass_bound_at_a_time_in_epoch
     run 15 (2026-12-07): a table waited 17 min while some 3.8M of its rows were written, fulls 9-11 min apart."""
     monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
     bound = copy_follower.PASS_STAGE_KEYS
-    world = _World(_volume, recreate=_JoinAsks())
+    world = _World(_volume, recreate=_JoinAsks(), page_size=_PRODUCTION_PAGE)
     await _past_cap(world)
     epochs: list[str] = []
     va: list[tuple[str, int, int]] = []
