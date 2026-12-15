@@ -7,8 +7,9 @@ the apply worker (lsf_projections: 12.57M rows, two instant columns; 1.1-3.7 s a
 every start while stored files hold two spellings. The rows are the pod's own; a later write that changes an instant
 spells it then.
 
-Flips if a checkpoint stages its parts as rows newly written, or if a page of stored rows (a checkpoint's part, a full's
-part file read into rows) has an instant column outside its key read, respelled or rewritten.
+Flips if a page of stored rows (a checkpoint's part, a full's part file read into rows) has an instant column outside its
+key read, respelled or rewritten. That a checkpoint stages its parts as such pages is
+``test_copy_checkpoint.py::test_a_checkpoint_stages_its_parts_as_rows_the_pod_holds``.
 """
 
 from __future__ import annotations
@@ -20,12 +21,9 @@ from typing import Any
 import pytest
 
 pa = pytest.importorskip("pyarrow")
-pytest.importorskip("duckdb")
 
 from threetears.core import arrow_keys  # noqa: E402
-from threetears.core.cache.duckdb import DuckDBBackend  # noqa: E402
 from threetears.core.collections import shared_copy  # noqa: E402
-from threetears.core.collections.copy_checkpoint import CopyCheckpoints  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.shared_copy import (  # noqa: E402
     STORED,
@@ -36,14 +34,6 @@ from threetears.core.collections.shared_copy import (  # noqa: E402
 )
 from threetears.core.collections.volume_fulls import write_full_part  # noqa: E402
 from threetears.core.shared_arrow import JobContext, SharedArrowStore  # noqa: E402
-from packages.core.tests.unit.collections.test_copy_checkpoint import (  # noqa: E402
-    _VOTES,
-    _Copy,
-    _Store,
-    _Pointers,
-    _tables,
-    _written_world,
-)
 
 _SCHEMA = pa.schema(
     [
@@ -153,51 +143,3 @@ def test_a_start_loading_a_fulls_part_file_into_rows_reads_no_instant_and_keeps_
     loaded = _applied(store, PartRule("feed", _KEY), [page])
     assert calls == [], f"a start read or respelled an instant it holds already: {calls}"
     assert loaded.column("data_time").to_pylist() == list(_STORED_TEXTS)
-
-
-class _StagesStored:
-    """the copy a checkpoint loads into, that tells stored rows from rows newly written (as ``SharedCopyStages``
-    does): each part it is handed, by how."""
-
-    def __init__(self, copy: _Copy) -> None:
-        self._backend: DuckDBBackend = copy.backend
-        self.stored: list[int] = []
-        self.written: list[int] = []
-
-    def stage_stored_rows(self, stage: str, table: str, rows: Any, key: Sequence[str]) -> int:
-        self.stored.append(rows.num_rows)
-        return int(self._backend.stage_rows(stage, table, rows, key))
-
-    def stage_rows(self, stage: str, table: str, rows: Any, key: Sequence[str], *, unique_keys: bool = False) -> int:
-        self.written.append(rows.num_rows)
-        return int(self._backend.stage_rows(stage, table, rows, key, unique_keys=unique_keys))
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._backend, name)
-
-
-def _loading(stages: _StagesStored, store: _Store, pointers: _Pointers) -> CopyCheckpoints:
-    """the checkpoints a fresh replica loads, into ``stages``."""
-    return CopyCheckpoints(
-        name="copy",
-        tables=_tables(),
-        backend=stages,
-        store=store,
-        pointers=pointers,
-        retire=store.retire,
-        owner="b",
-        part_rows=40,
-    )
-
-
-async def test_a_checkpoint_stages_its_parts_as_rows_the_pod_holds() -> None:
-    _, _, store, pointers = await _written_world()
-    fresh = _Copy()
-    stages = _StagesStored(fresh)
-    checkpoints = _loading(stages, store, pointers)
-    staged = await checkpoints.stage()
-    fresh.load(staged)
-    assert staged.missing == {}
-    assert sum(stages.stored) == staged.rows > 0, "every part's rows staged as stored rows"
-    assert sum(stages.written) == 0, f"a checkpoint's rows staged as rows newly written: {stages.written}"
-    assert fresh.held(_VOTES)
