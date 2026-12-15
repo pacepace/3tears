@@ -34,6 +34,7 @@ from threetears.evals.kernel.host.sweepables import (
     SweepableRegistry,
 )
 from threetears.evals.kernel.identity import derive_context_identity, derive_variant_identity
+from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.ops import OpsHost, SweepArguments, SweepArm, job_poll, sweep_launch
 from threetears.evals.run import LaunchHost, start_run
 from threetears.evals.schema import REPLICATE, EvalResult, EvalRun, replicate_of
@@ -221,7 +222,7 @@ def _named(bundle: AnalysisContextBundle) -> set[str]:
 def _cells(*batches: EvalRun) -> tuple[list[Cell], dict[str, str]]:
     """The cell algebra over ``batches``: its cells, and each run's apparatus class id."""
     profile = toyhost_profile()
-    results = {batch.id: list(_measured(batch, profile)) for batch in batches}
+    results: dict[str, list[ResultView]] = {batch.id: list(_measured(batch, profile)) for batch in batches}
     runs = list(batches)
     levels = read_apparatus_levels(runs, results, profile=profile)
     classes = classify_apparatus(runs, levels, read_unconfounded_levels(runs, results, profile=profile))
@@ -401,7 +402,7 @@ def test_two_arms_that_are_one_condition_are_refused_with_the_remedy_that_runs_o
 @pytest.mark.parametrize("given", [0, True, "2"])
 def test_a_sweep_arm_s_replicate_names_a_set_up(given: object) -> None:
     with pytest.raises(ValueError):
-        SweepArm(model=RUN_MODELS[0], replicate=given)
+        SweepArm.model_validate({"model": RUN_MODELS[0], "replicate": given})
 
 
 def test_a_sweep_records_an_arm_set_up_again_and_leaves_a_first_set_up_out() -> None:

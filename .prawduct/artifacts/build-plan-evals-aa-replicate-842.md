@@ -77,30 +77,31 @@ first-screen line (S5b); E1's interplay of the set-aside with other reasons beyo
 - Tests: golden keys unchanged; a launched run records replicate 1 and keys as before; replicate 2 moves the context and
   the class; three cells for A, A×2, B; refused as a host apparatus setting.
 
-### Chunk 02: the doors — a sweep's arm, the quick path, and the refusal's remedy
+### Chunk 02: the doors — a sweep's arm and the refusal's remedy
 
-- `ops/sweeps.py` `SweepArm.replicate`, `kernel/campaign.py` `SweepArmArguments.replicate`; the identical-arm refusal
-  names `replicate`; `ops/runs.py` launch arguments where the action reaches `start_run`.
-- `quick/contract.py` `Eval(replicate_control=True)`: the control launched a second time at replicate 2.
+- `ops/sweeps.py` `SweepArm.replicate`, `kernel/campaign.py` `SweepArmArguments.replicate` (core minor 15.34); the
+  identical-arm refusal names `replicate`.
+- Descoped from this chunk, said so: `quick/contract.py` `Eval(replicate_control=True)` (the quick path keys its
+  summaries, continuation and per-arm cap share by arm, so a second set-up of the control is a change of its own) and
+  `ops/runs.py` `run_launch` (no design door names it; `start_run(replicate=...)` is the engine's).
 
-### Chunk 03: the arm reads its first set-up; the replicate is read only by the A/A check
+### Chunk 03: the arm reads its first set-up; the A/A check reads the rest
 
-- `analysis/bundle/assemble.py`: replicate runs are held out of the arm readings and handed to the A/A check.
-
-### Chunk 04: the A/A check
-
-- `analysis/aa_check.py` (new): per reading, replicate n against replicate 1, paired by case, one two-sided Holm family
-  per pair; `met` only by `paired_equivalence` at a declared margin; `undecided`; `not_met` with
+- `analysis/bundle/assemble.py`: runs above replicate 1 are held out of every lens and handed to the A/A check, their
+  results read and digested as every member's are.
+- `analysis/bundle/comparisons.py` `identical_arms_family`: the two set-ups on every reading the contrasts read, through
+  `_compare` and `_corrected_family`, two-sided, each aspect at α over the campaign's aspects.
+- `analysis/aa_check.py` (new): `met` only by `paired_equivalence` at a declared margin; `undecided`; `not_met` with
   `identical_arms_separated`; `insufficient` with `not_recorded` (another launch group) or `identity_unrecorded`;
-  `not available`, `replayed`. Filled into the bundle's `checks`.
-- `tests/test_simulated_aa_check.py` (§4.3 rows).
+  `not available`, `replayed`; filled into the bundle's `checks`.
+- `tests/test_aa_check.py`, `tests/test_simulated_aa_check.py` (§4.3 rows).
 
-### Chunk 05: a separated A/A sets the covered improvements aside
+### Chunk 04: a separated A/A sets the covered improvements aside
 
 - `analysis/report_input_build.py`: each contrast's `aa` and, where the check is `not_met`, `state` set aside with
   `identical_arms_separated` on a covered `improved` contrast; the caveat follows from `from_states`; a quiet check
   raises none.
 
-### Chunk 06: docs, CHANGELOG, API surface
+### Chunk 05: docs, CHANGELOG, API surface
 
 - CHANGELOG `## Unreleased`, the surface snapshot, `docs/` where the cell rule and launch arguments are described.
