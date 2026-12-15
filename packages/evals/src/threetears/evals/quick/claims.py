@@ -260,8 +260,8 @@ class Claims:
         :param readers: PROVISIONAL. Readings of your own, each a :class:`ClaimReading` by name. Each is stored as
             ``<name>_<reading>`` (``answer.claims_unordered``) and ranks arms as the criterion's own readings do.
             Launch reads each on three synthetic cells first (one whose only listed item was dropped) and refuses one
-            that raises there; one that raises on a
-            graded cell leaves that cell's readings of your own unread, saying so. ``None``: none.
+            that raises there; one that raises on a graded cell leaves that cell's readings of your own unread, saying
+            so. ``None``: none.
         :param grounded_in: Which documents a claim's support by reads as grounded: ``"run"``, what the candidate
             returned on ``Answer.documents``; ``"case"``, the case's own, for a candidate shown them (a summarizer's
             source). ``None``: no grounded share.

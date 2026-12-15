@@ -45,8 +45,9 @@ Deliverables:
 - `packages/evals/src/threetears/evals/kernel/claims/derived.py`: `claim_view` fills `dropped`; a third synthetic view.
 - `packages/evals/tests/test_claim_derived_readings.py`: the view carries a grade's drops with their units; a reader
   failing on a dropped item is refused at launch; the view's field set.
-- Generated: `packages/evals/api/surface.json`, `packages/evals/docs/reference.md`, `packages/evals/docs/surface.md`,
-  `packages/evals/src/threetears/evals/surface_tiers.json`.
+- Generated: `packages/evals/api/surface.json` and the tier entry in
+  `packages/evals/src/threetears/evals/surface_tiers.json` (the reference and surface docs list no view type, so their
+  generators change nothing).
 - `CHANGELOG.md`, `.prawduct/changes/evals-claim-view-drops.md`.
 
 Done when: the evals suite passes, the Critic finds nothing blocking, and the change is merged into `evals/main` and

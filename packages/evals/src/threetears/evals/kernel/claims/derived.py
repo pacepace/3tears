@@ -11,7 +11,7 @@ definition, or where a reader once failed.
 
 **A reader that raises, or answers what its readings cannot hold, is the host's defect** (:class:`ClaimReaderDefect`),
 never read as a value and never as the criterion's loss, which would charge the arm for the host's code. Launch runs
-each reader on two synthetic views first (:func:`claim_reader_refusal`) and refuses one that fails there, before any
+each reader on three synthetic views first (:func:`claim_reader_refusal`) and refuses one that fails there, before any
 spend. On a graded cell the tally keeps its counts and records the defect instead of the readings
 (``ClaimTally.derived_unread``); a re-measure, which pays for nothing, raises it.
 

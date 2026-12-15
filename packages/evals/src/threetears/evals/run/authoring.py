@@ -145,9 +145,9 @@ def refuse_claim_names_a_measure_holds(template: EvalTemplate, *, profile: HostP
 def refuse_unsound_claim_readers(template: EvalTemplate, *, profile: HostProfile) -> None:
     """Refuse a launch whose host's claim reader for one of the template's criteria fails on a synthetic cell.
 
-    Each reader the template's criteria are read by is run first on two synthetic views
+    Each reader the template's criteria are read by is run first on three synthetic views
     (:func:`~threetears.evals.kernel.claims.derived.claim_reader_refusal`): a cell with no claim and no session record,
-    and one with a world claim and a session claim under an empty one. A reader that raises there, or answers what its
+    one with a world claim and a session claim under an empty one, and one whose only listed item was dropped. A reader that raises there, or answers what its
     measures cannot hold, would mark paid cells unread, so it is refused by name before any spend. Readings the host
     derives from criteria the template does not declare are named in the log, since a criterion misnamed alike in a
     measure and its reader would otherwise be admitted and never read.
