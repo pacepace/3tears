@@ -26,7 +26,13 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from threetears.evals.kernel.host.measures import ClaimReaderDefect, ClaimView, ViewedClaim, ViewedSegment
+from threetears.evals.kernel.host.measures import (
+    ClaimReaderDefect,
+    ClaimView,
+    ViewedClaim,
+    ViewedDroppedClaim,
+    ViewedSegment,
+)
 from threetears.evals.kernel.metrics import MetricDescriptor
 
 if TYPE_CHECKING:
@@ -95,9 +101,9 @@ def _frozen(value: object) -> object:
 def claim_view(grade: ClaimGrade, evidence: ClaimEvidence) -> ClaimView:
     """What a claim reader is handed of one cell's grade and claim evidence: a frozen copy of the fields it reads.
 
-    Each claim's unit is its segment's under ``evidence``, never the number stored on the grade: the two agree on a
-    cell graded under the evidence's own cut, and where a re-measure re-cut the cell, only the segment's is the new
-    cut's.
+    Each claim's unit, and each dropped item's, is its segment's under ``evidence``, never the number stored on the
+    grade: the two agree on a cell graded under the evidence's own cut, and where a re-measure re-cut the cell, only the
+    segment's is the new cut's.
 
     :param grade: The criterion's grade of the cell.
     :param evidence: The cell's claim evidence, as graded or as re-cut.
@@ -124,12 +130,27 @@ def claim_view(grade: ClaimGrade, evidence: ClaimEvidence) -> ClaimView:
             for segment in evidence.segments
         ),
         session=None if session is None else MappingProxyType({key: _frozen(held) for key, held in session.items()}),
+        dropped=tuple(
+            ViewedDroppedClaim(
+                text=item.claim,
+                excerpt=item.excerpt,
+                scope=item.scope,
+                specific=item.specific,
+                hedged=item.hedged,
+                attributed=item.attributed,
+                unit=evidence.segments[item.segment].unit,
+                segment=item.segment,
+                failure=item.failure,
+            )
+            for item in grade.dropped
+        ),
     )
 
 
-#: The views launch reads each reader on, before any spend: a cell with no claim and no session record, and one with a
-#: world claim in a unit and a session claim outside every unit under an empty session record. A reader that handles a
-#: cell only through what its own runs happen to hold fails here, by name, rather than on a paid cell.
+#: The views launch reads each reader on, before any spend: a cell with no claim and no session record; one with a
+#: world claim in a unit and a session claim outside every unit under an empty session record; and one whose only
+#: listed item was dropped, so it has no claim kept. A reader that handles a cell only through what its own runs happen
+#: to hold fails here, by name, rather than on a paid cell.
 _SYNTHETIC_VIEWS: tuple[ClaimView, ...] = (
     ClaimView(
         claims=(),
@@ -167,22 +188,43 @@ _SYNTHETIC_VIEWS: tuple[ClaimView, ...] = (
         ),
         session=MappingProxyType({}),
     ),
+    ClaimView(
+        claims=(),
+        segments=(ViewedSegment(text="A synthetic segment.", unit=0, tags=MappingProxyType({})),),
+        session=MappingProxyType({}),
+        dropped=(
+            ViewedDroppedClaim(
+                text="A synthetic dropped claim.",
+                excerpt="an excerpt in no segment",
+                scope="world",
+                specific=True,
+                hedged=False,
+                attributed=False,
+                unit=0,
+                segment=0,
+                failure="its excerpt is not in segment 0",
+            ),
+        ),
+    ),
 )
 
 
 def claim_reader_refusal(derivation: ClaimDerivation) -> str | None:
     """Why a host's claim reader cannot be trusted with a paid cell, read on :data:`_SYNTHETIC_VIEWS`; None when it
-    reads both.
+    reads every one.
 
     :param derivation: The criterion's derivation.
-    :return: The refusal, naming the criterion, the reader and what it did; None when it read both views.
+    :return: The refusal, naming the criterion, the reader and what it did; None when it read every view.
     """
     for view in _SYNTHETIC_VIEWS:
         try:
             _held_to_its_measures(derivation, view)
         except ClaimReaderDefect as defect:
             reader = getattr(derivation.reader, "__qualname__", type(derivation.reader).__name__)
-            return f"{defect} (the reader {reader}, on a synthetic cell with {len(view.claims)} claim(s))"
+            return (
+                f"{defect} (the reader {reader}, on a synthetic cell with {len(view.claims)} claim(s) and "
+                f"{len(view.dropped)} dropped)"
+            )
     return None
 
 

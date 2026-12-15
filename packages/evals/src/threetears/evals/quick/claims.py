@@ -137,7 +137,8 @@ _WHOLE_ANSWER = "whole-answer-v1"
 #: 32,000 in all, in passages of 1,200 cut around what a claim names.
 _DEFAULT_PAGES = PageBudget(per_document_chars=8000, total_chars=32000, window_chars=1200)
 
-#: How much a step asks again by default before the cell is the criterion's loss: two rounds, eight items.
+#: How much a step asks again by default before an extracted item is dropped, a truth answer is the criterion's loss,
+#: or a ground claim is left unresolved: two rounds, eight items.
 _DEFAULT_REPAIRS = RepairBudget(rounds=2, max_items_per_cell=8)
 
 #: How far the web check goes by default once a search is given: two searches for each doubted claim, five claims a
@@ -162,7 +163,8 @@ class ClaimReading:
 
     :ivar read: Handed a frozen :class:`~threetears.evals.kernel.host.ClaimView` of one cell, it returns a number, or
         ``None`` where the cell holds nothing it counts (no reading, never a zero). The first line of its docstring
-        describes the reading.
+        describes the reading. A cell whose extraction dropped items is read over the claims kept; the view's
+        ``dropped`` holds the rest, for a reading to withhold or bound.
     :ivar better: Which end of it is better: ``"lower"`` or ``"higher"``. It ranks arms on that end.
     :ivar bounds: The lowest and highest value it can read, low first (a share is ``(0, 1)``); ``None`` for a count,
         which never reads below zero.
@@ -257,7 +259,8 @@ class Claims:
             a cell has none. No grader, judge or prompt sees it and the engine reads none of it: only ``readers`` do.
         :param readers: PROVISIONAL. Readings of your own, each a :class:`ClaimReading` by name. Each is stored as
             ``<name>_<reading>`` (``answer.claims_unordered``) and ranks arms as the criterion's own readings do.
-            Launch reads each on two synthetic cells first and refuses one that raises there; one that raises on a
+            Launch reads each on three synthetic cells first (one whose only listed item was dropped) and refuses one
+            that raises there; one that raises on a
             graded cell leaves that cell's readings of your own unread, saying so. ``None``: none.
         :param grounded_in: Which documents a claim's support by reads as grounded: ``"run"``, what the candidate
             returned on ``Answer.documents``; ``"case"``, the case's own, for a candidate shown them (a summarizer's

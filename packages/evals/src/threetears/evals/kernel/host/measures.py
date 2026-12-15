@@ -124,6 +124,36 @@ class ViewedClaim:
 
 
 @dataclass(frozen=True, slots=True)
+class ViewedDroppedClaim:
+    """PROVISIONAL. One item a criterion's extraction listed and dropped in a cell, as a claim reader sees it.
+
+    A dropped item failed its checks after its repair rounds (its excerpt is not in its segment, or its ``restates``
+    quote names no single claim kept), or the repair budget left it un-asked. It is graded by no step and is in none
+    of the view's ``claims``. Its text and tags are the model's, as it last gave them, never checked.
+
+    :ivar text: The proposition, as the model last gave it.
+    :ivar excerpt: The excerpt as the model last gave it: one whose check failed is in no segment as written.
+    :ivar scope: ``world`` or ``session``, as the model tagged it.
+    :ivar specific: Its specific tag, as the model gave it.
+    :ivar hedged: Its hedged tag, as the model gave it.
+    :ivar attributed: Its attributed tag, as the model gave it.
+    :ivar unit: Its segment's unit, or None for a segment outside every unit.
+    :ivar segment: The position of the segment the model placed it in, among the view's ``segments``.
+    :ivar failure: Why it was dropped, as the extraction named it.
+    """
+
+    text: str
+    excerpt: str
+    scope: Literal["world", "session"]
+    specific: bool
+    hedged: bool
+    attributed: bool
+    unit: int | None
+    segment: int
+    failure: str
+
+
+@dataclass(frozen=True, slots=True)
 class ViewedSegment:
     """PROVISIONAL. One segment of a cell's output, as a claim reader sees it.
 
@@ -149,18 +179,23 @@ class ClaimView:
     :ivar segments: The output's segments, in order.
     :ivar session: The run's own record the cell's kind stored (``ClaimEvidence.session``), deep-frozen: every mapping
         read-only and every list a tuple; None where the kind stored none.
+    :ivar dropped: Every item the extraction listed and dropped, in the grade's order. A cell with drops is graded
+        over the claims kept, so a reading counted over ``claims`` alone is over a smaller population than the judge
+        listed: a reader withholds it, or counts the drops as the grounded share does (a dropped asserted specific
+        world item in the denominator, a lower bound), and says which in its measure's definition.
     """
 
     claims: tuple[ViewedClaim, ...]
     segments: tuple[ViewedSegment, ...]
     session: Mapping[str, object] | None
+    dropped: tuple[ViewedDroppedClaim, ...] = ()
 
 
 #: Read one cell's grade under a claim criterion into the host's own readings of it: the measures it
 #: declares with ``derived_from`` naming that criterion (:attr:`~threetears.evals.kernel.metrics.MetricDescriptor.derived_from`),
 #: by name. Pure and synchronous, and handed a frozen :class:`ClaimView` of the cell: its claims (each one's ``scope``,
-#: excerpt, tags and verdict), its segments with their ``tags``, and the run's own ``session`` record (a play order, a
-#: game state). Host code the engine calls from the claims phase, a re-judge, the settling of a pending row and a
+#: excerpt, tags and verdict), the items its extraction dropped, its segments with their ``tags``, and the run's own
+#: ``session`` record (a play order, a game state). Host code the engine calls from the claims phase, a re-judge, the settling of a pending row and a
 #: re-measure, and never inspects; launch runs it first on two synthetic views and refuses a reader that fails there.
 #: A reading it leaves out is one the cell does not carry (none of its claims is about what the reading counts), never
 #: a zero. Where it raises, or answers what its measures cannot hold, on a graded cell, the cell keeps its grade and
@@ -444,6 +479,7 @@ __all__ = [
     "ClaimRecutter",
     "ClaimView",
     "ViewedClaim",
+    "ViewedDroppedClaim",
     "ViewedSegment",
     "MeasureRegistrationError",
     "MeasureRegistry",

@@ -3563,7 +3563,7 @@
     },
     "threetears.evals.kernel.host.ClaimView": {
       "kind": "dataclass",
-      "signature": "ClaimView(claims: tuple[ViewedClaim, ...], segments: tuple[ViewedSegment, ...], session: Mapping[str, object] | None)",
+      "signature": "ClaimView(claims: tuple[ViewedClaim, ...], segments: tuple[ViewedSegment, ...], session: Mapping[str, object] | None, dropped: tuple[ViewedDroppedClaim, ...] = ())",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.host.Comparability": {
@@ -3842,6 +3842,11 @@
       "tier": "provisional"
     },
     "threetears.evals.kernel.host.ViewedClaim": {
+      "kind": "dataclass",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.kernel.host.ViewedDroppedClaim": {
       "kind": "dataclass",
       "signature": "",
       "tier": "provisional"
