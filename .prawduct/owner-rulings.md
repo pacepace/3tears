@@ -825,3 +825,11 @@ suite for a branch touching files outside `packages/evals`). Then evals/main mer
 for every file, and `discodon-search-extract.25` is tagged and pushed. The tag and SHA go to the Discodon session,
 along with what each issue added and how to exercise it. A branch not ready in time waits for the next tag.
 Not granted: a paid run on Discodon's behalf, merging into develop or main.
+
+**2026-12-15 (.25 branches: the Critic's verify pass on scoped evidence).** The Critic's verify-resolutions refuses to
+start without recorded whole-suite evidence. The 2026-12-15 (test scope for evals/main) ruling verifies an
+evals-only branch on the evals package's tests plus `tests/enforcement/`, and the gate cannot express that. Asked
+whether verify-resolutions runs with `--force` on each .25 branch (#1550-#1554, #1559) whose own package's tests plus
+`tests/enforcement/` are green, the whole suite running once on the .25 integration branch before the tag, or
+whether each branch runs the whole suite, the owner: "1 yes". Not granted: forcing past a red in the branch's own scope,
+or tagging without the whole suite green on the integration branch.
