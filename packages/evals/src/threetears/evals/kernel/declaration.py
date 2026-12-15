@@ -50,10 +50,12 @@ from threetears.evals.kernel.carried_measures import mechanism_measure_names, pe
 from threetears.evals.kernel.host.bars import Bar, BarRegistrationError, contradicts_descriptor, no_better_end
 from threetears.evals.schema.values import Scale, SweepableValue
 from threetears.evals.kernel.metrics import (
+    ACCURACY_MEASURE,
     FRONTIER_RANKING_MEASURE,
     METRIC_DESCRIPTORS,
     MeritAxis,
     MetricDescriptor,
+    classifier_label_of,
     describe_goal_check_rate,
     describe_rubric_dim,
     goal_check_of,
@@ -473,6 +475,10 @@ def _skipped_by_design(
 #: always a quality reading; a boundary dimension is a guardrail and serves no axis.
 JUDGED_MERIT_AXIS: MeritAxis = "quality"
 
+#: How a design names the overall pass rate among its primary readings (``AspectDesign.primary_readings``): the name a
+#: comparison family reads it under, whether a trial passed, read per case as the share of its usable trials that did.
+PASS_RATE_READING = "passed"
+
 
 def axis_in_question_scope(axis: MeritAxis | None, question_axes: Sequence[MeritAxis]) -> bool:
     """Whether a reading on ``axis`` is one a question naming ``question_axes`` asks about.
@@ -731,6 +737,20 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
             "pass rate. It changes no reading."
         ),
     )
+    primary_readings: list[str] = Field(
+        default_factory=list,
+        # Written only when stated, so a design stating none is stored as it was before the field.
+        exclude_if=lambda readings: not readings,
+        description=(
+            "The readings the campaign's question is decided on, declared before the results: each a measure by its "
+            f"key, a goal-state check by its verbatim text, a judged dimension by its name, or `{PASS_RATE_READING}` "
+            "for the overall pass rate, each on an axis the question asks about. The aspect's decision family is then "
+            "these readings alone, corrected together; every other reading on those axes is exploratory, read in a "
+            "family of its own with its own correction, and decides nothing. Set with the aspect's question "
+            "(`Aspect.asked_at`), as its bars are, and named as set late where that is after its first result. Empty "
+            "= none declared: every reading on the asked axes, and the pass rate, is in the decision family."
+        ),
+    )
 
     @field_validator("merit_axes")
     @classmethod
@@ -747,6 +767,16 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         if duplicates := sorted({measure for measure in order if order.count(measure) > 1}):
             raise ValueError(f"measure_order names {', '.join(duplicates)} more than once; name each measure once")
         return order
+
+    @field_validator("primary_readings")
+    @classmethod
+    def _each_primary_reading_once(cls, readings: list[str]) -> list[str]:
+        """Refuse a blank reading, or one named twice: the list is the set of readings the question is decided on."""
+        if any(not reading.strip() for reading in readings):
+            raise ValueError("primary_readings names a blank reading; name each reading by its key")
+        if duplicates := sorted({reading for reading in readings if readings.count(reading) > 1}):
+            raise ValueError(f"primary_readings names {', '.join(duplicates)} more than once; name each reading once")
+        return readings
 
     @model_validator(mode="after")
     def _axes_and_bars_are_keyed_too(self) -> AspectDesign:
@@ -1739,6 +1769,91 @@ def _refuse_unread_measure_order(design: AspectDesign, template: EvalTemplate | 
         )
 
 
+def _primary_reading_names(design: AspectDesign, template: EvalTemplate | None, profile: HostProfile) -> list[str]:
+    """Every name ``design.primary_readings`` may carry: each reading the aspect's question's family could hold.
+
+    The family's own rule (``analysis.bundle.comparisons``' readings, by
+    :func:`axis_in_question_scope` over ``design.merit_axes``), read off what a result of the aspect can carry before
+    any has run: the overall pass rate (:data:`PASS_RATE_READING`), which every asked question's family may hold; a
+    measure a single result carries (:func:`~threetears.evals.kernel.carried_measures.per_result_measure_names`, and
+    accuracy, read off a classifier's matches) with a better end, not text or categorical, no per-label classifier
+    statistic, on an asked axis (a guardrail measure serves none); a goal-state check of the template, by its verbatim
+    text, whose rate is on the quality axis; and, where the question asks about quality, a capability rubric dimension
+    of the template, a reserved judged axis every run scores, and a claim reading of the template's claim criteria. A
+    boundary dimension is a guardrail, held on its own and in no family.
+
+    :param design: The aspect's design; its ``merit_axes`` say which axes are asked about (None asks none, and offers
+        nothing).
+    :param template: The aspect's template; None when it names none that could be read, which offers no check,
+        rubric dimension or claim reading.
+    :param profile: The host whose measures are read.
+    :return: The names, the pass rate first, then measures, checks and judged readings, each sorted.
+    """
+    axes = design.merit_axes
+    if axes is None:
+        return []
+    carried = per_result_measure_names(profile.measures) | {ACCURACY_MEASURE}
+    measures = sorted(
+        descriptor.name
+        for descriptor in list_metrics(profile.measures)
+        if descriptor.name in carried
+        and descriptor.higher_is_better is not None
+        and descriptor.data_type not in ("text", "categorical")
+        and classifier_label_of(descriptor.name) is None
+        and goal_check_of(descriptor.name) is None
+        and not descriptor.guardrail
+        and axis_in_question_scope(descriptor.merit_axis, axes)
+    )
+    checks = (
+        sorted(
+            check
+            for check in template.goal_state_checks
+            if axis_in_question_scope(describe_goal_check_rate(check).merit_axis, axes)
+        )
+        if template is not None
+        else []
+    )
+    judged: list[str] = []
+    if axis_in_question_scope(JUDGED_MERIT_AXIS, axes):
+        rubric = [dim.name for dim in template.rubric if dim.axis == "capability"] if template is not None else []
+        claimed = list(template_claim_readings(template, profile.measures)) if template is not None else []
+        judged = sorted({*rubric, *RESERVED_DIM_IDS, *claimed})
+    return [PASS_RATE_READING, *measures, *checks, *judged]
+
+
+def _refuse_unread_primary_readings(design: AspectDesign, template: EvalTemplate | None, profile: HostProfile) -> None:
+    """Refuse a ``primary_readings`` entry naming no reading the aspect's question's family could hold
+    (:func:`_primary_reading_names`): the question would be decided on a reading nothing tests, and every reading it
+    meant to decide on would be read as exploratory without a word.
+
+    :raises DesignRefused: An entry names no such reading, naming it and listing every name offered.
+    """
+    if not design.primary_readings:
+        return
+    if design.merit_axes is None:
+        raise DesignRefused(
+            "primary_readings name the readings the campaign's question is decided on, and the campaign asks none",
+            remedy="ask the question (question), or leave primary_readings out",
+        )
+    offered = _primary_reading_names(design, template, profile)
+    if stray := [name for name in design.primary_readings if name not in offered]:
+        axes = design.merit_axes or []
+        asked = f"on the axes the question asks about ({', '.join(axes)})" if axes else "on any merit axis"
+        raise DesignRefused(
+            f"primary_readings names {', '.join(map(repr, stray))}, which is no reading this aspect's question could "
+            f"decide on: a primary reading is the pass rate, or a reading with a better end {asked} that a result of "
+            "this aspect carries, never a guardrail",
+            remedy=(
+                f"name readings this aspect offers: {', '.join(repr(name) for name in offered)}"
+                + (
+                    ""
+                    if template is not None
+                    else f"; a check or rubric dimension needs a template: {NO_TEMPLATE_REMEDY}"
+                )
+            ),
+        )
+
+
 def decision_readings(template: EvalTemplate | None, profile: HostProfile) -> list[str]:
     """Every name a ``RateDrop.reading`` may carry on a campaign of ``template``: what the page reads as a pass rate.
 
@@ -1920,7 +2035,8 @@ def refuse_an_undeclarable_design(
         the setting to turn on; or a floor's ``RateDrop`` names a reading :func:`decision_readings` does
         not offer.
     :raises DesignRefused: A ``measure_order`` entry names no measure the host, the engine or the template declares,
-        naming it and every name the aspect declares.
+        naming it and every name the aspect declares; or a ``primary_readings`` entry names no reading the aspect's
+        question could be decided on (:func:`_primary_reading_names`), or the campaign asks no question.
     """
     _refuse_unreadable_floor_readings(floors, template, profile)
     # ASK the profile rather than re-deriving from its registry. `HostProfile.controllable` is
@@ -1957,6 +2073,7 @@ def refuse_an_undeclarable_design(
     claimed = template_claim_readings(template, profile.measures) if template is not None else {}
     _refuse_unreadable_guardrail_margins(design, template)
     _refuse_unread_measure_order(design, template, profile)
+    _refuse_unread_primary_readings(design, template, profile)
     resolved = {
         override.measure_id: resolve_bar_name(
             override.measure_id,
@@ -2176,6 +2293,7 @@ __all__ = [
     "UndeclarableAxisError",
     "UnreadableBarName",
     "JUDGED_MERIT_AXIS",
+    "PASS_RATE_READING",
     "aware_instant",
     "axis_in_question_scope",
     "decision_readings",
