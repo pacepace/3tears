@@ -170,6 +170,21 @@ def _whole_full(root: Path) -> tuple[FullPart, ...]:
     return parts
 
 
+@pytest.fixture
+def whole(tmp_path: Path) -> Path:
+    """today's whole-file full, written before the test's loop runs: the writer's fingerprint and fsyncs are sync."""
+    root = tmp_path / "whole"
+    _whole_full(root)
+    return root
+
+
+@pytest.fixture
+def pieced(tmp_path: Path) -> tuple[Path, tuple[FullPart, ...]]:
+    """the pieces-2 full of the same rows and its parts, written before the test's loop runs, as ``whole`` is."""
+    root = tmp_path / "pieced"
+    return root, _pieced_full(root)
+
+
 class _FileStages(DuckDBBackend):
     """a copy that stages a part by its file (``_StagesPartFiles``), as the worker backend does: each file named is
     said, then its rows read and staged as the apply worker would convert them (the copy's columns, nothing adopted)."""
@@ -242,15 +257,13 @@ async def _reloaded(root: Path, backend: DuckDBBackend, states: frozenset[str] |
 
 @pytest.mark.parametrize("states", [_ASKED, None], ids=["asked_states", "whole_table"])
 async def test_a_reload_from_pieces_gives_the_rows_of_todays_whole_file_reload(
-    tmp_path: Path, states: frozenset[str] | None
+    whole: Path, pieced: tuple[Path, tuple[FullPart, ...]], states: frozenset[str] | None
 ) -> None:
     """Flips if a reload of a full of pieces-2 parts (asked states, or the whole table) gives the copy other rows than
     today's reload of the same rows written as one whole file a state: a row of a piece left out or doubled, a row of
     a state not asked replaced, or the reload refused for a part with no whole file."""
-    whole_root, pieced_root = tmp_path / "whole", tmp_path / "pieced"
-    _whole_full(whole_root)
-    _pieced_full(pieced_root)
-    today = await _reloaded(whole_root, _seeded(_initialized(DuckDBBackend())), states)
+    pieced_root, _ = pieced
+    today = await _reloaded(whole, _seeded(_initialized(DuckDBBackend())), states)
     from_pieces = await _reloaded(pieced_root, _seeded(_initialized(DuckDBBackend())), states)
     assert from_pieces == today
     # a reloaded state holds the full's rows (the copy's run 7 gone); a state not asked keeps the copy's own
@@ -259,24 +272,26 @@ async def test_a_reload_from_pieces_gives_the_rows_of_todays_whole_file_reload(
     assert ("VA", "gov", 6, 60) in from_pieces
 
 
-async def test_an_asked_reload_names_only_the_asked_states_side_files(tmp_path: Path) -> None:
+async def test_an_asked_reload_names_only_the_asked_states_side_files(
+    pieced: tuple[Path, tuple[FullPart, ...]],
+) -> None:
     """Flips if a reload of asked states names a file of a state not asked, a store piece, or an index file, or misses
     a side file of an asked state; or stages a side file as a store part (adopted, not converted as the whole file
     was), or by other rows or bytes than its manifest says. The reload is state-sized by design: nothing else read."""
-    parts = _pieced_full(tmp_path)
+    root, parts = pieced
     stages = _FileStages()
     backend = _seeded(_initialized(stages))
-    held = await _reloaded(tmp_path, backend, _ASKED)
+    held = await _reloaded(root, backend, _ASKED)
     asked = [part for part in parts if part.scope in _ASKED]
-    sides = {tmp_path / str(piece.side) for part in asked for piece in part.pieces}
+    sides = {root / str(piece.side) for part in asked for piece in part.pieces}
     named = {path for path, _, _, _ in stages.named}
     assert named == sides, "exactly the asked states' side files"
     assert len(stages.named) == len(sides), "each side file staged once"
-    others = {tmp_path / file for part in parts if part.scope not in _ASKED for file in part.own_files()}
+    others = {root / file for part in parts if part.scope not in _ASKED for file in part.own_files()}
     assert not named & others, "no file of a state not asked is named"
-    stores = {tmp_path / file for part in asked for file in part.own_files()} - sides
+    stores = {root / file for part in asked for file in part.own_files()} - sides
     assert not named & stores, "no store piece or index file of an asked state is named"
-    by_side = {tmp_path / str(piece.side): piece for part in asked for piece in part.pieces}
+    by_side = {root / str(piece.side): piece for part in asked for piece in part.pieces}
     for path, rows, nbytes, adopted in stages.named:
         assert adopted is None, "a side file is converted as the whole file was, never adopted as a store part"
         assert rows == by_side[path].rows and nbytes == by_side[path].side_bytes
@@ -287,17 +302,20 @@ async def test_an_asked_reload_names_only_the_asked_states_side_files(tmp_path: 
     )
 
 
-async def test_a_pieces_2_part_is_cut_by_run_and_a_start_plans_its_store_pieces(tmp_path: Path) -> None:
+async def test_a_pieces_2_part_is_cut_by_run_and_a_start_plans_its_store_pieces(
+    pieced: tuple[Path, tuple[FullPart, ...]],
+) -> None:
     """Flips if a pieces-2 part is not cut by run (a start, a back fill or the writer's cut-by-run ask would fall back
     to a whole file it does not have), or a start's plan of it names a side file, or asks the copy's worker for the
     part's runs instead of planning from the manifest."""
-    part = _pieced_full(tmp_path)[0]
+    root, parts = pieced
+    part = parts[0]
     assert part.cut_by_run
 
     async def part_runs(*_args: Any) -> Any:
         raise AssertionError("a part cut by run is planned from its manifest, nothing read")
 
-    planned = await VolumeFulls(tmp_path, [_FOLLOWED]).part_plan(_FOLLOWED, part, part_runs, whole=True)
+    planned = await VolumeFulls(root, [_FOLLOWED]).part_plan(_FOLLOWED, part, part_runs, whole=True)
     assert planned is not None
     assert planned.column("file").to_pylist() == [piece.file for piece in part.pieces]
     assert planned.column("part").to_pylist() == [piece.part for piece in part.pieces]
