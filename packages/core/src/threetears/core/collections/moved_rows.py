@@ -7,6 +7,19 @@ set, so the values are the copy's, which has folded them. Whether a key is an up
 holds it, never the delta file's flag (a recreated file's flags are L3's at recreate time): found, an upsert; absent,
 a delete.
 
+**Absent though written: refused, never a delete** (the owner's ruling). A key whose last word in the range is
+written, vouched for by its file, that the copy does not hold while the range reaches the copy's position, is no
+delete: the copy is past every change of the range, so it holds what the range wrote unless the change and the read
+disagree on the key (reports' ``test_full_after_keys_unknown_reload``: a timestamp key spelled one way in the change
+file and another in the copy; every written row went out as a delete and a page showed zero rows as current). The
+advance raises :class:`WrittenKeysAbsentError` and writes nothing for the cut; late and loud, never wrong. How it is
+told, by key, with no read more: the step (:func:`_written_absent`) matches each read's absent keys with the moved keys
+it asked by (lent, the delete flag beside each), in the worker; the serving process takes out keys under a prefix the
+range cleared (:func:`_past_clears`, over those keys alone, none in a healthy pass). Never refused: a key the range deleted, one no
+file vouches for or named under two scopes (``moved_keys.DELETED_COLUMN`` null), one also asked as a delete naming no
+scope, one under a cleared prefix, one the copy holds in another cut (that is found, a delete here as ever), any key of
+a range that stopped short of the copy.
+
 **The one read of the copy** is the keyed read in a worker (:func:`cut_rows_job`, over ``shared_copy.keyed_reads_job``,
 ``keyed_version_rows`` and ``keyed_parts.keyed_rows``), ONE job for the cut's tables: each key's part is named from
 the key itself, only those parts are mapped, each is searched by binary search over its key columns, and only the
@@ -62,13 +75,13 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final
+from typing import Any, Final
 
 import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 import pyarrow.compute as pc
-from threetears.core.arrow_keys import CANONICAL_CASTS
+from threetears.core.arrow_keys import CANONICAL_CASTS, PREFIX_WIDTH, rows_named, rows_not_named
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.file_sets import FileSetSpec, SegmentRows
 from threetears.core.collections.shared_copy import (
@@ -92,6 +105,7 @@ from threetears.observe.metrics import counter
 from threetears.core.collections.moved_keys import (
     CLEARED_COLUMNS,
     COUNT_COLUMN,
+    DELETED_COLUMN,
     EVERY_CUT,
     JobPool,
     KeysVerdict,
@@ -109,6 +123,7 @@ __all__ = [
     "RowsReason",
     "RowsVerdict",
     "TableCounts",
+    "WrittenKeysAbsentError",
     "cut_rows_job",
     "cut_rows_step",
     "moved_rows",
@@ -119,11 +134,14 @@ log = get_logger(__name__)
 #: the pieces a job's result is written in: *assumed* 16 MiB, as the moved keys' job. A move's rows are a few
 #: thousand of a few columns; a night's catch-up is more pieces, not a bigger one
 _RESULT_PIECE_BYTES: Final = 16 << 20
-#: a keyed read's answer's tables (rows found, absent keys), as 3tears names them after the read (``{read}.rows``)
-_ROWS, _ABSENT = KEYED_READ_TABLES[1], KEYED_READ_TABLES[2]
-#: a table's upserts and deletes as :func:`cut_rows_step` names them in the job's result, after the table's name there
+#: a keyed read's asked keys as the step is given them (every column of the moved keys' table, its delete flag among
+#: them), and its answer's tables (rows found, absent keys), as 3tears names them after the read (``{read}.rows``)
+_ASKED, _ROWS, _ABSENT = KEYED_READ_TABLES
+#: a table's upserts and deletes as :func:`cut_rows_step` names them in the job's result, after the table's name there,
+#: and its written keys the copy does not hold (:class:`WrittenKeysAbsentError`)
 _UPSERTS: Final = "u"
 _DELETES: Final = "d"
+_WRITTEN_ABSENT: Final = "w"
 #: the row numbers a trim keeps each key's first row by: function-local to :func:`_first_of_each`
 _ROW_NUMBER: Final = "_row"
 
@@ -154,6 +172,65 @@ _CANNOT_ADVANCE = counter(
     "is written in its place",
     label_names=("table", "reason"),
 )
+#: each refusal of a cut's advance because keys its change wrote are absent from the copy past it, by table
+#: (:class:`WrittenKeysAbsentError`): nothing is written for the cut. Counted where :func:`moved_rows` decides it
+_WRITTEN_ABSENT_REFUSED = counter(
+    "moved_rows_written_absent_total",
+    description="file-set cut advances refused because keys the change wrote are absent from the copy that is past "
+    "it (the keyed read and the change disagree on the keys: a delete would be wrong), by table; nothing is written",
+    label_names=("table",),
+)
+
+
+class WrittenKeysAbsentError(RuntimeError):
+    """a cut's advance refused: keys the range's change files say were WRITTEN (their last word in the range, vouched
+    for by the file) are absent from the copy, whose position the range reaches. Written as deletes they would empty
+    the cut of rows the copy holds (reports' ``test_full_after_keys_unknown_reload``: a timestamp key spelled one way
+    in the change file and another in the copy, every written row shipped as a delete and the page showed zero rows
+    as current). Late and loud, never
+    wrong: nothing is written for the cut, which keeps its last good files and their true as-of positions.
+
+    Never raised for a key whose absence is legitimate: one the range deleted (its flag), one no file vouches for (a
+    keys-only file, one recreated or confirmed from L3: ``moved_keys._unvouched``), a key of a table keyed without its
+    scope named under two scopes (``moved_keys._one_scope_word``), one also asked as a delete naming no scope, one under
+    a prefix the range cleared, one the copy holds under another cut (a delete there, never absent), or any key of a
+    range that stopped short of the copy (a later change the cut has not read may have deleted it).
+
+    WHY not a ``ValueError`` or ``LookupError``: callers read both from :func:`moved_rows` as other answers (a
+    definition the copy does not match; a table the version does not hold).
+
+    :ivar table: the table
+    :ivar cut: the cut
+    :ivar start: the position the range starts after (``MovedTable.start``)
+    :ivar upto: the copy's position the range reaches (``MovedTable.upto``)
+    :ivar absent: how many written keys the copy does not hold (never their values: no key or row is said)
+    """
+
+    def __init__(self, table: str, cut: str, start: str, upto: str, absent: int) -> None:
+        self.table = table
+        self.cut = cut
+        self.start = start
+        self.upto = upto
+        self.absent = absent
+        super().__init__(
+            f"file-set cut {cut!r}: {absent} key(s) of {table!r} that the change files from {start} to {upto} WROTE "
+            "are absent from the copy at that position; nothing is written for the cut (written as deletes they would "
+            "drop rows the copy holds). How to fix: the change files and the copy spell the key differently, or the "
+            "copy did not apply the change. Compare the key columns' types and spelling in the table's delta files "
+            "with the copy's (a timestamp's zone or precision, a NUMERIC's scale, a UUID's case: the copy's casts, "
+            "CopyAt.casts), and check the copy holds the change at its position. Fix the writer or the copy; the cut "
+            "advances once they agree. Never delete the cut's files to get past this."
+        )
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """how the error pickles: rebuilt from its fields, so it crosses a process as itself.
+
+        :return: the reduction
+        :rtype: tuple
+        """
+        return type(self), (self.table, self.cut, self.start, self.upto, self.absent)
+
+
 #: the SQL type of a key column held as text that the copy stores as a canonical instant (3tears ``_compared``)
 _INSTANT_CAST: Final = "timestamptz"
 #: the empty prefix as the writer takes it: a table of no column (every row of the table cleared)
@@ -428,11 +505,15 @@ class _StepTable:
     :ivar reads: its reads' names, one a lent table of its keys (the cut's own, and a scope cut's every-scope keys)
     :ivar trim: what its reads' answers need before they are the cut's; None when they are the cut's as 3tears read
         them (one key once, typed as the file-set table: laid end to end alone)
+    :ivar guard: the key its reads ask by, when its range reaches the copy's position, so a key its change wrote that
+        the copy does not hold is answered apart (``<named>w``, :func:`_written_absent`); None when the range stopped
+        short (a later change may have deleted the key)
     """
 
     named: str
     reads: tuple[str, ...]
     trim: _Trim | None
+    guard: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,6 +535,8 @@ class _TablePlan:
     :ivar keys_schema: the moved keys' schema
     :ivar copy_schema: the copy table's columns (``CopyAt.schemas``)
     :ivar casts: each key column's SQL type, as ``keyed_rows`` takes them
+    :ivar guarded: its range reaches the copy's position (``MovedTable.stopped_why`` None): a key its change wrote
+        that the copy does not hold is refused (:class:`WrittenKeysAbsentError`)
     """
 
     table: str
@@ -467,6 +550,7 @@ class _TablePlan:
     keys_schema: pa.Schema
     copy_schema: pa.Schema
     casts: tuple[tuple[str, str], ...]
+    guarded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,6 +562,8 @@ class _TableDone:
     :ivar counts: what it cost
     :ivar upserts: its upserts' name in the job's result; None for none
     :ivar deletes: its deletes' name in the job's result; None for none
+    :ivar written_absent: the name in the job's result of its keys the change wrote that the copy does not hold
+        (:func:`_written_absent`); None for none
     """
 
     refused: str | None
@@ -485,6 +571,7 @@ class _TableDone:
     upserts: str | None = None
     deletes: str | None = None
     refusal: KeyedRefusal | None = None
+    written_absent: str | None = None
 
 
 # -- the worker's half: the cut's trim, run as the keyed read's step --------------------------------------------------
@@ -526,13 +613,44 @@ def _trimmed(cut: str, found: pa.Table, absent: pa.Table, trim: _Trim) -> tuple[
     return found, pa.concat_tables(gone)
 
 
+def _written_absent(tables: Mapping[str, pa.Table], reads: Sequence[str], key: Sequence[str]) -> pa.Table | None:
+    """a table's keys its change wrote that the copy does not hold, each once (the key columns as asked), from its
+    reads' absent keys and the moved keys they asked by (``{read}.__keyed_keys``, lent where the moved keys' job wrote
+    them): an absent key whose last word in the range is ``False`` (written, vouched for by its file:
+    ``moved_keys.DELETED_COLUMN``), and that no read of the table asks with any other word (a delete naming no scope,
+    asked beside its scope's own keys, is the key's later delete). None for none. Arrow over the reads' keys and
+    absent keys alone, the keys already asked, matched by Arrow's hash kernels (``arrow_keys.rows_named``): nothing
+    else read."""
+    suspects: list[pa.Table] = []
+    doubted: list[pa.Table] = []
+    unsaid = False
+    for read in reads:
+        asked = tables.get(f"{read}.{_ASKED}")
+        absent = tables.get(f"{read}.{_ABSENT}")
+        if asked is None or absent is None or DELETED_COLUMN not in asked.column_names:
+            # no word on a read's keys (a refused read, keys asked without their flag): none is refused
+            unsaid = True
+            break
+        said = pc.fill_null(pc.equal(asked[DELETED_COLUMN], pa.scalar(False, pa.bool_())), False)
+        doubted.append(asked.filter(pc.invert(said)).select(list(key)))
+        if absent.num_rows:
+            suspects.append(absent.take(pa.array(rows_named(absent, asked.filter(said), key), pa.int64())))
+    found: pa.Table | None = None
+    if suspects and not unsaid:
+        found = pa.concat_tables(suspects)
+        found = found.take(rows_not_named(found, pa.concat_tables(doubted), key))
+        found = _first_of_each(found, key) if found.num_rows else None
+    return found
+
+
 def cut_rows_step(tables: Mapping[str, pa.Table], cut: str, wanted: tuple[_StepTable, ...]) -> Mapping[str, pa.Table]:
     """in the keyed read's worker, as its step (3tears ``KeyedStep``): each table's reads' answers made the cut's
     upserts and deletes (``<named>u``, ``<named>d``), which are then the job's result; a table with nothing to say
     writes nothing. Work sized to the rows given: Arrow over the reads' answers, nothing else read.
 
     A table whose read was refused (its answer has no tables: 3tears ``KeyedAnswer.refused``) answers nothing here;
-    the serving process names its refusal. A table of several reads (a scope cut's own keys and the every-scope keys)
+    the serving process names its refusal. A guarded table (:attr:`_StepTable.guard`) also answers its written keys
+    the copy does not hold (``<named>w``, :func:`_written_absent`), which the serving process refuses. A table of several reads (a scope cut's own keys and the every-scope keys)
     is laid end to end, then trimmed: a key asked by both is kept once.
 
     :param tables: the reads' answers by their result names (``{read}.rows``, ``{read}.absent``), read-only
@@ -550,6 +668,9 @@ def cut_rows_step(tables: Mapping[str, pa.Table], cut: str, wanted: tuple[_StepT
         gone = [tables.get(f"{read}.{_ABSENT}") for read in table.reads]
         if any(each is None for each in (*found, *gone)):
             continue
+        written = None if table.guard is None else _written_absent(tables, table.reads, table.guard)
+        if written is not None:
+            answered[f"{table.named}{_WRITTEN_ABSENT}"] = written
         rows = pa.concat_tables([each for each in found if each is not None])
         absent = pa.concat_tables([each for each in gone if each is not None])
         if table.trim is not None:
@@ -604,7 +725,8 @@ def _reads_of(plan: _TablePlan, rule: PartRule) -> tuple[list[KeyedRead], _StepT
         )
         for read, given in zip(plan.reads, plan.keys, strict=True)
     ]
-    return reads, _StepTable(named=plan.named, reads=plan.reads, trim=trim)
+    guard = tuple(rule.key) if plan.guarded else None
+    return reads, _StepTable(named=plan.named, reads=plan.reads, trim=trim, guard=guard)
 
 
 def cut_rows_job(
@@ -796,6 +918,9 @@ def _plan(
         keys_schema=moved.rows.schema,
         copy_schema=copy.schemas[definition.table],
         casts=tuple(sorted(copy.casts.get(definition.table, EMPTY).items())),
+        # the copy is past every change of the range only when the range reached the copy's position: one stopped
+        # short leaves changes unread that may have deleted a key it wrote
+        guarded=moved.stopped_why is None and moved.stopped_by is None,
     )
 
 
@@ -856,6 +981,7 @@ async def _looked_up(
             )
             continue
         upserts, deletes = f"{plan.named}{_UPSERTS}", f"{plan.named}{_DELETES}"
+        written_absent = f"{plan.named}{_WRITTEN_ABSENT}"
         found = held[upserts].num_rows if upserts in held else 0
         gone = held[deletes].num_rows if deletes in held else 0
         spent = [each.counts for each in mine if each.counts is not None]
@@ -873,8 +999,56 @@ async def _looked_up(
             ),
             upserts=upserts if found else None,
             deletes=deletes if gone else None,
+            written_absent=written_absent if written_absent in held else None,
         )
     return by_table, segment
+
+
+def _past_clears(suspects: pa.Table, prefixes: pa.Table | None, key: Sequence[str]) -> int:
+    """how many of a table's written keys the copy does not hold (:func:`_written_absent`) no prefix its range cleared
+    covers: a key under a clear may be gone by the clear, whichever came first in the range (the fold keeps no order
+    between a key and a clear), so it is never refused. Over those keys and the range's prefixes alone (none in a
+    healthy pass: nothing here runs then), the keys no prefix of a width names kept (``arrow_keys.rows_not_named``); a
+    prefix naming a column the keys do not hold, or the empty prefix, covers them all."""
+    left = suspects
+    widths = np.empty(0, dtype=np.int64) if prefixes is None else np.unique(prefixes[PREFIX_WIDTH].to_numpy())
+    for width in widths:
+        columns = list(key[: int(width)])
+        if not columns or not set(columns) <= set(left.column_names):
+            # the empty prefix, or one the keys cannot be matched by: it may cover any of them
+            left = left.slice(0, 0)
+            break
+        assert prefixes is not None, "a width is read off the prefixes"
+        named = prefixes.filter(pc.equal(prefixes[PREFIX_WIDTH], pa.scalar(int(width), pa.int32())))
+        left = left.take(rows_not_named(left, named, columns))
+    return int(left.num_rows)
+
+
+def _refused_absent(
+    by_table: Mapping[str, _TableDone], moved: MovedKeys, cut: str, segment: MappedSegment | None
+) -> WrittenKeysAbsentError | None:
+    """the cut's refusal, when a table's change wrote keys the copy past it does not hold (:class:`
+    WrittenKeysAbsentError`, the first such table's; each such table counted and logged); None when none did. Reads the
+    step's answer alone (``<named>w``: empty in a healthy pass, so nothing more runs)."""
+    refusal: WrittenKeysAbsentError | None = None
+    for table, done in by_table.items():
+        if done.written_absent is None or segment is None:
+            continue
+        held = moved.tables[table]
+        absent = _past_clears(segment.tables[done.written_absent], held.prefixes, held.source.key)
+        if not absent:
+            continue
+        _WRITTEN_ABSENT_REFUSED.labels(table=table).inc()
+        error = WrittenKeysAbsentError(table, cut, held.start, held.upto, absent)
+        log.error(
+            "file-set delta: keys the change wrote are absent from the copy past it; the cut's advance is refused and "
+            "nothing is written",
+            extra={
+                "extra_data": {"table": table, "cut": cut, "start": held.start, "upto": held.upto, "absent": absent}
+            },
+        )
+        refusal = error if refusal is None else refusal
+    return refusal
 
 
 async def moved_rows(
@@ -907,6 +1081,8 @@ async def moved_rows(
     :raises SharedArrowFullError: when the store has no room for the rows
     :raises SegmentGoneError: when the moved keys' result was closed before the worker mapped it
     :raises BrokenProcessPool: when a worker died
+    :raises WrittenKeysAbsentError: when keys a table's change wrote are absent from the copy its range reaches
+        (nothing answered, the rows let go)
     """
     cut = spec.cut
     schemas = spec.tables
@@ -937,6 +1113,12 @@ async def moved_rows(
     if plans:
         assert moved.segment is not None, "a table with moved keys has them in the moved keys' result"
         by_table, segment = await _looked_up(pool, copy, cut, plans, moved.segment)
+    refusal = _refused_absent(by_table, moved, cut, segment)
+    if refusal is not None:
+        # nothing is written for the cut: its rows are let go here, and the refusal raised to the advance
+        if segment is not None:
+            await segment.aclose()
+        raise refusal
     tables: dict[str, CutTableRows] = {}
     for table in declared:
         held = moved.tables[table.table]

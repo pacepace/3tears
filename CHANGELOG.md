@@ -6,6 +6,24 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cut's keyed advance refuses a written key the copy past it does not hold (`WrittenKeysAbsentError`)
+
+**Changed** (reports' `test_full_after_keys_unknown_reload`: a timestamp key spelled one way in the change file and
+another in the copy made every written row a delete, and a page showed zero rows as current). `moved_rows` no longer
+writes a delete for a key the range's change wrote (its last word in the range, vouched for by its file) that the copy
+does not hold while the range reaches the copy's position. It raises `moved_rows.WrittenKeysAbsentError` (table, cut,
+`start`, `upto`, `absent` count; never a key's value) and writes nothing for the cut, counted by
+`moved_rows_written_absent_total{table}`. Still a delete, never refused: a key the range deleted, one under a prefix it
+cleared, one the copy holds in another cut, one no file vouches for (keys-only, recreated or confirmed from L3), a
+key of a table keyed without its scope named under two scopes, and any key of a range that stopped short of the copy.
+The check uses the read the advance already does: a keyed read's step is now also given each read's asked keys as
+given (`{read}.__keyed_keys`, `shared_copy.KeyedStep`; not counted in `StepCounts.rows_in`), and `moved_keys`'
+`DELETED_COLUMN` is null where no file vouches for the flag.
+
+**Consumers (reports):** `update_set` records the cut failed and re-raises, as for any failed cut build; a consumer
+calling `moved_rows` or `write_cut_update` itself sees the error raised. Fix the cause (the spellings, or the copy's
+apply), never the cut's files.
+
 ### core: `WriterDrops.noted_why` says which noted scopes a wait can end; a dead write's commits are let go
 
 **New** (reports' dev, 2026-12-13 05:41Z: the forecast loader waited on itself after one failed LSF update, its own
