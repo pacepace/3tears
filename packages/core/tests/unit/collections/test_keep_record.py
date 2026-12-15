@@ -11,6 +11,7 @@ module's tests.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -50,6 +51,13 @@ _EPOCHS = "kr_scope_epochs"
 #: the two tables as a product declares them (declaring registers each as versioned, so every read is a newest read)
 _DECISIONS_SCHEMA = keep_decisions_schema(_DECISIONS, epochs=_EPOCHS, scope_prefix="lsf:")
 _COVER_SCHEMA = keep_cover_schema(_COVER, epochs=_EPOCHS)
+
+
+def _reads(table: str, sql: str) -> bool:
+    """whether a statement reads ``table`` itself, beside one naming it only as a value (a Postgres page's reset floor,
+    read from the run markers before the page: ``table_name = 'kr_keep_decisions'``)."""
+    return re.search(rf'\bFROM\s+"?{table}"?(\s|$)', sql) is not None
+
 
 _RECORD = KeepRecord(
     decisions=_DECISIONS,
@@ -310,7 +318,7 @@ async def test_read_decisions_touches_only_its_state_and_table(db: Any) -> None:
     l3 = _L3(db)
     read = await read_decisions(l3, _RECORD, "lsf_feed_race", "PA")
     assert sorted(read.column("run_id").to_pylist()) == [1, 4]
-    reads = [(sql, params) for sql, params in l3.sent if _DECISIONS in sql]
+    reads = [(sql, params) for sql, params in l3.sent if _reads(_DECISIONS, sql)]
     assert reads
     for sql, params in reads:
         assert '"state"' in sql and '"tbl"' in sql, sql
@@ -329,7 +337,7 @@ async def test_read_cover_reads_one_table_s_cover_by_its_prefix(db: Any) -> None
     assert read.schema == COVER_SCHEMA
     answered = dict(zip(read.column("state").to_pylist(), read.column("rule_version").to_pylist(), strict=True))
     assert answered == {"PA": 2, "*": 2}
-    reads = [(sql, params) for sql, params in l3.sent if _COVER in sql]
+    reads = [(sql, params) for sql, params in l3.sent if _reads(_COVER, sql)]
     assert reads
     for sql, params in reads:
         assert '"tbl"' in sql and "lsf_feed_race" in params, (sql, params)

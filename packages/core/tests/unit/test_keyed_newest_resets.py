@@ -61,7 +61,7 @@ from threetears.core.keyed import (
 from threetears.core.keyed import rows as keyed_rows
 from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, keyset_scope_values, read_keyset_pages
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
-from threetears.interfaces.keyed.keys import versioned_table
+from threetears.interfaces.keyed.keys import VersionedTable, newest_relation, reset_floor, versioned_table
 
 _TABLE = "rs_results"
 _OTHER = "rs_other"
@@ -372,3 +372,96 @@ class TestTheCutIsOneKeyedRead:
         start = sql.index("SELECT DISTINCT ON")
         chosen = sql[start : sql.index(") AS n", start)]
         assert '"epoch" >= coalesce((SELECT reset_mark.epoch' in chosen, chosen
+
+
+class _On(_L3):
+    """the DuckDB reader, answering for the engine it stands in for: the pager spells a versioned page by it."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection, *, yugabyte: bool) -> None:
+        super().__init__(conn)
+        self._yugabyte = yugabyte
+
+    async def answers_from_yugabyte(self) -> bool:
+        return self._yugabyte
+
+
+class TestAVersionedPageByEngine:
+    """on PostgreSQL a versioned keyset page names its cursor by the row comparison alone and the reset floor as the
+    number read once for the read, so the planner sees how many rows pass (#1502: a page read the rest of its prefix);
+    on YugabyteDB it names the cursor's three forms and reads the floor inside each page, as it always has."""
+
+    async def test_on_postgres_the_floor_is_read_before_each_page_and_named_in_it_with_the_row_comparison(
+        self, db: duckdb.DuckDBPyConnection
+    ) -> None:
+        """Flips if a PostgreSQL page reads the floor in its own statement, or reads it but once a read (a reset written
+        mid-read would hide nothing on the later pages), names the cursor's bound or expansion, or answers a version
+        the reset hides."""
+        reader = _On(db, yugabyte=False)
+        read = await read_keyset_pages(
+            reader, f"SELECT race, id, v FROM {_TABLE}", ["race", "id"], page_size=1, table=_TABLE
+        )
+        assert _read(read.rows) == _NEWEST
+        floors = [sql for sql in reader.statements if sql.startswith("SELECT coalesce((SELECT reset_mark.epoch")]
+        pages = [sql for sql in reader.statements if "DISTINCT ON" in sql]
+        assert len(floors) == len(pages), reader.statements
+        before = [reader.statements[i - 1] for i, sql in enumerate(reader.statements) if "DISTINCT ON" in sql]
+        assert all(sql.startswith("SELECT coalesce((SELECT reset_mark.epoch") for sql in before), reader.statements
+        # a page a key the reset leaves (the floor judged inside, so a hidden key takes no page): one past a cursor
+        assert len(pages) >= len(_NEWEST)
+        assert all('"epoch" >= 30' in sql and "(SELECT reset_mark.epoch" not in sql for sql in pages), pages
+        past = [sql for sql in pages if '("race", "id") > (' in sql]
+        assert len(past) == len(pages) - 1, pages
+        assert all('"race" >= $' not in sql and 'OR ("race" = ' not in sql for sql in past), past
+
+    async def test_on_yugabyte_each_page_reads_the_floor_and_names_the_cursor_three_ways(
+        self, db: duckdb.DuckDBPyConnection
+    ) -> None:
+        """Flips if a YugabyteDB page loses the leading bound or the expansion it seeks and filters by, or stops
+        reading the floor inside its statement."""
+        reader = _On(db, yugabyte=True)
+        read = await read_keyset_pages(
+            reader, f"SELECT race, id, v FROM {_TABLE}", ["race", "id"], page_size=1, table=_TABLE
+        )
+        assert _read(read.rows) == _NEWEST
+        assert not [sql for sql in reader.statements if sql.startswith("SELECT coalesce((SELECT reset_mark.epoch")]
+        pages = [sql for sql in reader.statements if "DISTINCT ON" in sql]
+        assert all("(SELECT reset_mark.epoch" in sql for sql in pages), pages
+        past = [sql for sql in pages if '("race", "id") > (' in sql]
+        assert len(past) == len(pages) - 1, pages
+        assert all('"race" >= $' in sql and 'OR ("race" = ' in sql for sql in past), past
+
+    def test_a_floor_for_a_table_with_no_reset_markers_is_refused(self) -> None:
+        """Flips if a read names a reset floor for a table that declares no reset markers: the number would cut versions
+        no marker hides."""
+        table = VersionedTable("rs_plain", ("race", "id"), "epoch", "gone")
+        assert reset_floor(table, "rs_plain") is None
+        with pytest.raises(ValueError, match="declares none"):
+            newest_relation(table, "rs_plain", floor=30)
+
+    async def test_on_postgres_a_reset_written_mid_read_hides_what_it_hides_on_the_later_pages(
+        self, db: duckdb.DuckDBPyConnection
+    ) -> None:
+        """Flips if a PostgreSQL read judges its later pages by the floor it read before a reset written mid-read: a copy
+        streaming the table would take ``("r2", 2)``, whose one version (at 50) the reset at 55 hides."""
+        reader = _ResetAfterFirstPage(db)
+        read = await read_keyset_pages(
+            reader, f"SELECT race, id, v FROM {_TABLE}", ["race", "id"], page_size=1, table=_TABLE
+        )
+        assert reader.reset
+        assert _read(read.rows) == {("r1", 1): 2}
+
+
+class _ResetAfterFirstPage(_On):
+    """the PostgreSQL reader, the table reset at 55 by the writer's own statement once the read's first page is read."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+        super().__init__(conn, yugabyte=False)
+        self._conn = conn
+        self.reset = False
+
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        rows = await super().fetch(query, *params)
+        if "DISTINCT ON" in query and not self.reset:
+            self._conn.execute(table_reset_marker_sql(), [_TABLE, 55])
+            self.reset = True
+        return rows

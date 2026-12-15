@@ -397,7 +397,10 @@ class TestAPageInItsOwnOrder:
                 )
             ]
             assert _read(pa.concat_tables(pages).to_pylist()) == expected
-            assert all('DISTINCT ON (t."state", t."geo_id", t."race_id")' in sql for sql in reader.statements[1:])
+            # the pages: every statement reading the table (beside the dialect's probe and the reset floor's read)
+            pages = [sql for sql in reader.statements if f'FROM "{_TABLE}"' in sql]
+            assert len(pages) >= len(expected) // 3, reader.statements
+            assert all('DISTINCT ON (t."state", t."geo_id", t."race_id")' in sql for sql in pages)
         finally:
             conn.close()
 
