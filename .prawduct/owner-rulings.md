@@ -283,3 +283,10 @@ and evals' `providers` and `testing` roots are not lazy there. This amends the 2
 it only when develop next merges in, the owner: "yes, it should merge into evals/main so that work benefits". It merges
 into evals/main once the boundary gate (YugabyteDB included) and the cumulative Critic pass, beside the separate
 develop pull request of the replayed commits.
+
+**2026-12-15 (first imports and the loop-stall guard).** The boundary's YugabyteDB run failed two intention tests on
+loop stalls from importing `threetears.langgraph.middleware` (and `langchain.agents`, ~1.3 s cold) inside a test's loop
+turn: with Chunk 08's resolvers gone, the first test to read a lazy name pays its import, so which test stalls depends
+on its batch. Asked to choose between (A) the loop-stall guard counting no time spent running a module's first import,
+(B) fixing each test as it surfaces, and (C) restoring the resolver, the owner: "1 A". A second import of a module is a
+dict lookup, so excluding first-import time hides no recurring stall.
