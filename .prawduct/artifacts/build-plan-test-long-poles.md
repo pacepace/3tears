@@ -2,10 +2,10 @@
 artifact: build-plan
 version: 1
 scope: test-long-poles
-branch: perf/test-long-poles
+branch: perf/test-long-poles-develop
 base: develop
 working-branches: []
-last_validated: 2026-12-09
+last_validated: 2026-12-15
 depends_on:
   - artifact: project-preferences
 governed_by:
@@ -57,8 +57,24 @@ what it proves today.
   carries before/after pool timings per test with run ids; the release advice (minor if any public API grows, per
   `test_api_growth_requires_a_minor_bump.py`, else a fix release) goes in the PR and to the owner. The evals branch is
   not part of this ask.
+- **Descoped from chunk 01: `test_no_whole_reads` and `test_use_the_helper` (about 80 s each), unchanged.** Profiling
+  found no hot spot: the cost is spread over about ten whole-workspace passes of the no-whole-reads walker. Three
+  candidate changes gave identical output and identical CPU, so they were reverted. Halving them means restructuring
+  the walker; filed as #1460.
+- **Chunk 01 shortfall, accepted:** the public-API and private-binding scan tests fell about 25-45%, not by half
+  (48 to 25.8-36.1 s; 43 to 24.4-37.4 s, pool runs 013916d6, 08901d63, 365c41b4 on the evals-line tree). What remains
+  is mostly parsing every file, which a cold pool workspace cannot skip. Recorded as missed, not met.
+- **Unstacked onto develop** (owner ruling 2026-12-15, in `.prawduct/owner-rulings.md` on `chore/test-speed`,
+  "test speed: fold the cacheability PRs; unstack #1461"): #1461 no longer waits on #1447. This branch,
+  `perf/test-long-poles-develop`, is cut from develop and carries only what develop's code takes:
+  - the private-binding and public-API scan speed-ups (chunk 01);
+  - the worker processes declined as uncacheable (#1463), less `SharedArrowPool._started_generation`, which develop
+    does not have.
+  Not carried: the dict-state walk speed-up (#1545 makes that walk cheap on develop, so `dict_state_detection/` is
+  untouched here and no exported signature grows); chunk 02 and chunk 03 (the copy follower's held-files take and its
+  100,000-key and held-cap tests come from main's v0.96.6/7 line, which develop does not have; they ride #1447).
 
-**Level:** Medium: test and enforcement-walker changes across two packages, no API change intended.
+**Level:** Medium: enforcement-walker changes in one package and `.testament.toml` declines; no API change.
 
 ## Build Chunks
 
