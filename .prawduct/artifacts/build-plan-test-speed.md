@@ -141,5 +141,6 @@ live services), so a declared area is the only change-based selection they can h
   the enforcement test; `tests/test_test_integration_script.py` for `--changed-since` on the per-merge path and its
   absence at the boundary, under `--all`, and on a docs-only change.
 - Verification: `testament areas check --suite integration` over a window it can read (`--since 1d`). It is
-  informational only, because its footprints read the batch process, not the test
-  (brookstalley/testament#1603). The boundary and nightly full runs catch anything the declared inputs miss.
+  informational only: the root conftest's `pytest_collection_finish` resolves every loaded package's lazy names
+  outside any test, which testament records as part of every test's process, so each footprint spans most of the
+  tree (brookstalley/testament#1603, answered by testament's session 2026-12-15). The boundary and nightly full runs catch anything the declared inputs miss.
