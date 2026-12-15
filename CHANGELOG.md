@@ -6,6 +6,78 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: `WriterDrops.noted_why` says which noted scopes a wait can end; a dead write's commits are let go
+
+**New** (reports' dev, 2026-12-13 05:41Z: the forecast loader waited on itself after one failed LSF update, its own
+landed commits kept in the writer's note because their scopes were held). `WriterDrops.noted_why(copy)` answers
+`writer_drops.NotedWhy(behind, held)` from memory (no L3, no NATS), once the note is pruned by `copy`: `behind` are the
+scopes of entries the copy's mark has not reached (the copy's next apply ends them, so a caller may wait for it);
+`held` are the scopes of entries kept only for a write in progress, or of a dead write's commits, which no apply ends
+(only that write's commit or close does). `NotedWhy.scopes` is both. `WriterDrops.abandoned(tokens)` names the noted
+commits of a write that died (abandoned or superseded): they read as `held`, never `behind`, and are let go once the
+copy's label says every scope they touched is only withheld.
+
+**Changed:** the note now lets go an entry the copy has applied once its scopes are only withheld (before, it kept it
+while the scope was held at all). Entries the copy has not applied are kept as before, so `ready()`'s refusal of a
+rescue touching them still holds.
+
+**Consumers (reports):** a writer that waits for its copy while scopes are noted waits only on `noted_why(copy).behind`
+and treats `held` as something no wait ends; a writer that closes its own dead write passes its commits' tokens to
+`abandoned`. Reports' `CountyDrops.noted_why` and the LSF pull already do.
+
+### core: `step_timing`, one clock and naming for a piece of work's steps; each `load_files` request logs its own
+
+**New** `threetears.core.step_timing` (stdlib only, like `request_timing`, so the hub's broker and a pod import it
+without the L3 backends). `timing_steps(*names, began=None)` opens a `StepTimings` in the task until its block ends;
+`spent(step)` and `since(step, began)` deeper in the work add to every open timing that names the step, and
+`StepTimings.step` / `.since` / `.add` add to one timing. `StepTimings.fields()` is the line's fields: each step as
+`<step>_s` rounded to `ROUND_PLACES` (4, the hub's `L3 operation timing` rounding), then `other_s` (the time no step
+names) and `total_s`. `clock` is `time.monotonic`, the clock `IncomingMessage.monotonic_received` is read on, so a
+request's timing may start at its arrival.
+
+`SchemaBackedCollection.load_files` now logs `a load request's steps, in seconds` (`LOAD_REQUEST_STEPS`) as each
+request ends, success or failure: `slot_wait_s`, `save_delta_s`, `request_s`, `apply_s`. Timings only: the load runs
+as before.
+
+**Consumers:** nothing is required. To log a step line in the same naming, time it through `timing_steps` and round
+any extra seconds field with `ROUND_PLACES` (the hub's broker load lines and reports' LSF table load do).
+
+### core: shipped in 0.96.6 from main but not named in its notes
+
+These came into this line with main's 0.96.6 and 0.96.7 and are unchanged since; 0.96.6's notes left them out.
+
+- **`versioned_answers.GivenAnswer` (breaking for a caller that builds one):** it carries the row's text,
+  `base64_body: str` (byte for byte `base64.b64encode` of the gzip bytes), and `gzipped: bytes | None`, in place of the
+  field `body: bytes`. `GivenAnswer.body` is now a property that still answers the gzip bytes, decoded when read (a
+  large one a slice at a time, so read it off the event loop). A caller that only reads `.body` and `.outcome` changes
+  nothing; one that sends the answer on as base64 (a tool result's gzip content) should send `base64_body` as it is
+  instead of encoding `.body` again; one that constructs `GivenAnswer(body=...)` must pass
+  `GivenAnswer(base64_body=..., outcome=..., gzipped=...)`. No consumer constructs one (reports' `answer_cache` reads
+  `base64_body`).
+- **New** `versioned_answers.encode_answer(version, request, text) -> EncodedAnswer`: an answer encoded for its row in
+  the worker process that computed it (`EncodedAnswer(version, request, gzipped, stored)`, byte for byte what
+  `VersionedAnswers.answer` stores). A `compute` handed to `VersionedAnswers.answer` may return an `EncodedAnswer` in
+  place of the answer's text, so the serving process does no gzip, base64 or JSON of its own; a compute giving text
+  works as before. Reports' compute workers use it.
+- **New** `shared_copy.PartitionedColumns`: column hooks that also declare `partition(table)`, the columns over whose
+  rows one computed value is computed (hooks without it are row-local), and `shared_copy.computed_reach(hooks, table,
+  run_column) -> ComputedReach`, the check of whether a table's computed columns can be computed per run piece (row
+  local, or a partition holding the run column) or not, named. Reports' copy hooks declare their AP snapshots'
+  partition.
+- **New** `delta_keep.KeptChange`: what a keep rule's per-change form answers. `DeltaKeepRule` keeps `keep(rows)` and
+  gains `index(rows)`, `settle(index, written, removed, held) -> KeptChange` (the renewed index and the rows let go)
+  and `kept(rows, let_go)`; the base keeps every row, and a rule that overrides `keep` alone is refused by the
+  per-change form (`has_per_change_form`). A product's keep rule that the per-change fold will run implements them
+  (reports' `LsfKeepRule.settle`).
+- **New, not called by any consumer yet** (building blocks of the per-change full, decision 59 of
+  `docs/design-pod-delta-files.md`, and of the copy writing only what changed): `copy_parts.RUN_LIST_KEY` (the footer
+  metadata key a per-run part's run list is stored under); `run_pieces.Cut`, `run_pieces.INDEX_COLUMNS` and
+  `run_pieces.PART_COLUMNS` (the shared planner of per-run parts); `full_newest.INDEX_AT`, `INDEX_HELD`,
+  `NewestReader`, `NewestRenewal` and `newest_group` (a per-run state's newest index, renewed per change);
+  `full_pieces.Reach`, `SETTLED_LEVEL` and `YOUNG_LEVEL` (the stable cut of a full into pieces); and
+  `volume_fulls.fingerprint_sum` (a state's fingerprint from its slices' fingerprints). Nothing to do until a later
+  release says so.
+
 ### core: every timestamptz column a copy and its delta files hold is in one spelling, its key's or not
 
 **Fixed** (cobalt dev, 2026-12-14; owner ruling the same day). A column outside the key kept the spelling of the path
@@ -1990,7 +2062,10 @@ at its own next move. Two parts of the fix, in `threetears.core.collections`:
   `FileSetPositions.version` carries it from `read_live_positions`' one read (not compared by equality).
   `file_set_landed_announced_total{result}` counts the announcements.
 
-- `landed_cuts.LandedFollow(claims, set_name, held=, landed=, reclaim=)`: run per set a replica holds. Over two
+- `landed_cuts.LandedFollow(claims, set_name, held=, landed=, reclaim=)`: run per set a replica holds. Its three
+  callbacks are typed by the new public aliases `landed_cuts.Held` (`(cut) -> Awaitable[int | None]`),
+  `landed_cuts.Landed` (`(cut, version) -> Awaitable[None]`) and `landed_cuts.Reclaim` (`(cut) -> None`): annotate a
+  consumer's callbacks with them. Over two
   prefix watches (the set's notes and its claims) it calls `landed(cut, version)` when a note is above what `held(cut)`
   answers, and when the claim of a cut this replica skipped ends (released, purged, or expired by the server's
   `MaxAge` marker) short of what the skip wanted, it hands the cut back: `reclaim(cut)`, once per ended claim, and the
