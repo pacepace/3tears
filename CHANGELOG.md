@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy's marks follow the data it holds, not the log's head (`GenerationMarks.held`, `HeldMarks`)
+
+**Changed** (owner's ruling 2026-12-15; cobalt dev 2026-12-15: two replicas at identical data held 951388 and 951416
+for the same tables, moved with no commit). A quiet pass moves a table's walk mark to the change log's head (so the
+walk stays inside the log's retention), and a copy handed that mark to consumers: two copies of the same rows held
+different marks, and every comparison by token (a cut's listing against a copy's position) read identical data as
+different until the next commit. Now `CopyFollower.marks()` and the marks of `CopyFollower.current()` are each
+table's mark at its data: the token of the table's newest record the copy holds (`GenerationMarks.held`). Only a record
+of the table moves it; nothing of the table lies between it and the walk's mark, so "the copy holds every change up to
+record T" reads the same against either. `current()` yields a `generation.HeldMarks` (a mapping of those marks) whose
+`resume` is the walk's marks the change was stamped with; `CopyCheckpoints.write` records `resume`, so a restart still
+walks the log from inside its retention. `GenerationMarks.vouch` is the quiet move (the walk moves, the data does not);
+`advance_to` stays the move onto a record; `GenerationMarks.saw_newest` places an adopted floor (a full's, a
+checkpoint's) at the table's newest record when a catch-up reads it at or below the mark; `held_at` reads an older
+walk mark at its data. No read added: every input is the catch-up's own read of the table's newest epoch.
+
+What stays: a mark adopted from a floor while the table's every record has left the log stays at that floor (two
+copies loaded from the same full or checkpoint agree; from different ones, not until the table's next record).
+
+**Consumers (reports):** nothing to call differently: `CopyPin.marks`, `drops_view` and the writer's drops read the
+data's marks from the same calls. Positions recorded before this (a cut listed at a head) are at or past the data's
+mark, so `reaches` still says reached; an exact comparison (`files_check._reaches_the_copy`) sees such a cut as moving
+until its next write, as at any commit.
+
 ### core: a located table reloaded whole from the writer's full keeps its locator
 
 **Fixed** (reports' `test_full_after_keys_unknown_reload`, 2026-12-14): a copy on the worker backend that reloaded a

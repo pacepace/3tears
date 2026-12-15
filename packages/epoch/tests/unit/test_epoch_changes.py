@@ -879,6 +879,38 @@ class TestTheQuietPass:
         finally:
             await watcher.stop()
 
+    async def test_two_followers_passing_at_different_heads_hold_the_same_mark_at_their_data(self, bus: _Lossy) -> None:
+        """owner's ruling 2026-12-15 (cobalt dev: two replicas at the same data held 951388 and 951416): the quiet pass
+        moves each follower's walk to the head it read, and the mark at the data stays the table's newest record."""
+        writing, first, _ = await _two_pods(bus)
+        second = _Pod(bus, scope="second")
+        _Members(second.registry, writing.l3_rows)
+        await second.registry.start_invalidation_listener(second.bus)
+        second.registry.follow_generation(_TABLE)
+        await second.tick()
+        reader, source = EpochGenerationReader(bus), EpochGenerationSource(bus)
+        newest = await reader.read(_TABLE)
+
+        await source.advance_with_change(_KEPT, [ChangedRow(ids=["k0"])])
+        await quiet_marks_tick(first.registry, first.reader)
+        for each in range(1, 4):
+            await source.advance_with_change(_KEPT, [ChangedRow(ids=[f"k{each}"])])
+        await quiet_marks_tick(second.registry, second.reader)
+        ones, twos = first.registry.generation_marks, second.registry.generation_marks
+        assert ones.recorded(_TABLE) != twos.recorded(_TABLE), "each walk stands at the head its pass read"
+        assert ones.held(_TABLE) == twos.held(_TABLE) == newest
+
+        await _save(writing, "m3", "hopper")
+        written = await reader.read(_TABLE)
+        assert written != newest
+        await first.tick()
+        await second.tick()
+        assert ones.held(_TABLE) == twos.held(_TABLE) == written, "a record of the table moves each follower's mark"
+        await source.advance_with_change(_KEPT, [ChangedRow(ids=["k9"])])
+        await quiet_marks_tick(second.registry, second.reader)
+        assert ones.recorded(_TABLE) != twos.recorded(_TABLE)
+        assert ones.held(_TABLE) == twos.held(_TABLE) == written
+
 
 class TestBehindIsSaidOnce:
     async def test_a_table_that_stays_behind_is_logged_once(

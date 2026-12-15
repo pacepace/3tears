@@ -236,7 +236,7 @@ from threetears.core.collections.epoch_change import (
     read_changes,
 )
 from threetears.core.collections.copy_full_wait import RECOVERED_WHYS, FullWait, ReloadWhy, merged_wait
-from threetears.core.collections.generation import split_generation_token
+from threetears.core.collections.generation import HeldMarks, split_generation_token
 from threetears.core.collections.recreate_answers import RecreateOutcome, recreate_answer
 from threetears.core.collections.registry import (
     UNCONFIRMED_FILE_WAIT,
@@ -10588,7 +10588,20 @@ class CopyFollower:
             await self._warm_tables(dict.fromkeys(self._tables, "cold_start"))
 
     def marks(self) -> dict[str, str | None]:
-        """each table's mark in the registry now: what a checkpoint of the copy at its stamp records.
+        """each table's mark in the registry now, at the data the copy holds (``GenerationMarks.held``): the token of
+        the table's newest record the copy holds. What a consumer compares; two copies holding the same rows answer the
+        same marks, whatever moment each pass read the log at (owner's ruling 2026-12-15).
+
+        :return: table -> its mark at its data
+        :rtype: dict[str, str | None]
+        """
+        return {name: self._registry.generation_marks.held(name) for name in self._tables}
+
+    def _walk_marks(self) -> dict[str, str | None]:
+        """each table's mark in the registry now, where its walk of the log stands (``GenerationMarks.recorded``): what
+        the copy's change is stamped with, a checkpoint records (``HeldMarks.resume``) and the copy's beats say. A quiet
+        table's moves with the log's head, inside its retention; never handed to a consumer as is (:meth:`marks`,
+        :meth:`current`).
 
         :return: table -> its generation mark
         :rtype: dict[str, str | None]
@@ -10922,7 +10935,7 @@ class CopyFollower:
                     break
             steps["cleared_prefixes"] = time.monotonic() - step
             # taken with the keys, no await between: every key of an epoch at or below these marks is among them
-            self._staging_marks = self.marks()
+            self._staging_marks = self._walk_marks()
             # the tables whose loads' waits hold only their own states: their other states' keys are taken
             self._wait_held = frozen(
                 {name: states for name in self._tables if (states := self._light_holds(name)) is not None}
@@ -11407,7 +11420,7 @@ class CopyFollower:
         :return: whether the copy is now labelled with the new stamp (False: the stamp moved while it was read)
         :rtype: bool
         """
-        marks = self.marks()
+        marks = self._walk_marks()
         second = await self._settled()
         if not await self._still(first, second):
             self._say(FollowerPhase.WAITING, "the stamp moved while the change was read; the next pass tops it up")
@@ -16157,6 +16170,11 @@ class CopyFollower:
         its mark, no cursor and no DuckDB here), with the stamp and each table's epoch mark of the change it holds:
         what a checkpoint of it records, and what a product's read of one state of its copy pins.
 
+        The marks are a :class:`~threetears.core.collections.generation.HeldMarks`: read as a mapping, each table's
+        mark at the data the change holds (the token of its newest record), the same on every copy holding the same
+        rows; its ``resume``, the walk's marks the change was stamped with, is what a checkpoint records (owner's
+        ruling 2026-12-15).
+
         A state pinned while a change was being applied may hold the change before it, which a checkpoint counts as
         held: pinned again, up to :data:`_PIN_TRIES` times; one still behind says no stamp (a checkpoint of it writes
         nothing). Nothing awaits between the last pin's check and the block: a checkpoint takes what it counts at its
@@ -16177,7 +16195,8 @@ class CopyFollower:
                 yield state, None, {}
             else:
                 stamp, marks = self._stamps.get(mark, (None, {}))
-                yield state, stamp, marks
+                # each mark at the data the change holds, the walk's beside it for a checkpoint (HeldMarks' why)
+                yield state, stamp, HeldMarks(marks, self._registry.generation_marks)
         finally:
             await state.close()
 

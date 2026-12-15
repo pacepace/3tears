@@ -1355,6 +1355,9 @@ class CollectionRegistry:
                 return verdict
             verdict = carried
         if verdict is GenerationVerdict.CURRENT:
+            # the table's newest epoch, read for the judgement, at or below the mark: where the data stands, whatever
+            # floor the mark was adopted at (GenerationMarks.saw_newest; no read added)
+            marks.saw_newest(table_name, token)
             recorded = marks.recorded(table_name)
             if extent is not None and recorded is not None:
                 quiet = await extent.quiet_after(table_name, recorded)
@@ -1365,8 +1368,9 @@ class CollectionRegistry:
                     return verdict
                 if quiet.through is not None:
                     # the log holds nothing of the table after the mark: the mark moves with the log, so a
-                    # quiet table's follower stays inside its retention
-                    marks.advance_to(table_name, quiet.through)
+                    # quiet table's follower stays inside its retention; where its data stands does not move
+                    # (owner's ruling 2026-12-15: two copies of the same rows hold the same marks), so the move vouches
+                    marks.vouch(table_name, quiet.through)
                     self._tell_caught_up(table_name)
             self._caught_up(table_name)
             return verdict
@@ -1374,10 +1378,12 @@ class CollectionRegistry:
             # the head is the mark: a process starts following before it serves, so it holds nothing
             # older to bring forward, and nothing is re-read from any tier
             marks.adopt_generation(table_name, token)
+            # the token read is the table's newest epoch: the data stands at it (":0" names none, and says nothing)
+            marks.saw_newest(table_name, token)
             if extent is not None and token is not None:
                 quiet = await extent.quiet_after(table_name, token)
                 if quiet.through is not None:
-                    marks.advance_to(table_name, quiet.through)
+                    marks.vouch(table_name, quiet.through)
             # a cache derived from the table keeps its own marks, and starts them from this one; like the
             # table's own rows, what it holds was derived after following began, so nothing is dropped
             for registration in tuple(self._derived_caches.get(table_name, ())):
@@ -1787,7 +1793,9 @@ class CollectionRegistry:
                 position_blocks=blocks[0],
                 range_blocks=blocks[1],
             )
-        marks.advance_to(table_name, through)
+        # the list's reach is a position its walk vouched, not a record of the table: the data stands at the newest
+        # record applied (each was marked applied above), never at the reach (GenerationMarks.vouch)
+        marks.vouch(table_name, through)
         self._tell_caught_up(table_name)
         if walk is not None:
             await self._apply_walk(table_name, token, walk, GenerationVerdict.MISSED)
