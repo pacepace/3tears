@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a located table reloaded whole from the writer's full keeps its locator
+
+**Fixed** (reports' `test_full_after_keys_unknown_reload`, 2026-12-14): a copy on the worker backend that reloaded a
+located table (split by its scope column, keyed without it) whole from the writer's full published no `__located__`
+part, so the table's next change was refused (`MisshapenTableError: ... no locator part`) and the copy stopped
+following it. The reload worker stages the locator a part a scope value, as a cold start writes it; its publish took
+only a one-part locator file no staging writes. It now publishes every staged locator part through the same
+`_write_locator` a cold start uses, and a merge's read of the staged full finds them too. No per-change path changes.
+
+**Consumers (reports):** nothing to act on.
+
 ### core: `WriterDrops.noted_why` says which noted scopes a wait can end; a dead write's commits are let go
 
 **New** (reports' dev, 2026-12-13 05:41Z: the forecast loader waited on itself after one failed LSF update, its own

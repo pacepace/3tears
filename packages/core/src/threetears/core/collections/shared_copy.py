@@ -1294,7 +1294,8 @@ class Reloaded:
 
     :ivar table: the table
     :ivar parts: each part staged and its file in the store (a claimed result's, held until the publish)
-    :ivar located: its locator's file (:data:`_LOCATED_PREFIX`); None for none
+    :ivar located: each of its locator's parts staged (:data:`_LOCATED_PREFIX`) and its file, as the reload worker
+        wrote them (a part a scope value, as a whole change writes them, :func:`_write_locator`); empty for none
     :ivar scope: the scope values it replaces; None for the whole table
     :ivar rule: the rule it was cut by
     :ivar packed: its packs index's file (:data:`_PACKED_PREFIX`), a whole reload's; None for none
@@ -1302,7 +1303,7 @@ class Reloaded:
 
     table: str
     parts: tuple[tuple[str, str], ...]
-    located: str | None
+    located: tuple[tuple[str, str], ...]
     scope: ReloadScope | None
     rule: PartRule
     packed: str | None = None
@@ -7945,7 +7946,7 @@ def _trimmed(
                 Reloaded(
                     table=record,
                     parts=(),
-                    located=None,
+                    located=(),
                     scope=ReloadScope(_RECORD_BUCKET, below),
                     rule=tables.rules[record],
                 )
@@ -8064,15 +8065,15 @@ def _reloaded(tables: _Tables, files: Mapping[str, Any], reloads: Sequence[Reloa
                 view[file_name(packed_name, WHOLE_PART)] = VersionFile(Path(path), Path(path).stat().st_size)
                 swaps.append((packed_name, WHOLE_PART, path))
         held_located = _parts_of(files, located_name)
-        staged_locator = Locator() if reload.located is None else Locator(_map(Path(reload.located), _INDEX))
+        staged_locator = _staged_locator(reload)
         if scope is None:
-            # a whole reload's locator is its own, staged as one file and published a part a scope
+            # a whole reload's locator is its own, staged a part a scope and published as a cold start writes it
             for part in sorted(held_located):
                 del view[file_name(located_name, part)]
             if staged_locator.located.num_rows or held_located:
                 _write_locator(result, table, held_located, Locator(), staged_locator, whole=True)
             locators.append((table, staged_locator))
-        elif reload.located is not None:
+        elif reload.located:
             now = _locator_of(files, table, result).whole()
             merged = now.overlaid(staged_locator)
             _write_locator(result, table, held_located, now, merged)
@@ -8084,6 +8085,20 @@ def _reloaded(tables: _Tables, files: Mapping[str, Any], reloads: Sequence[Reloa
         locators=frozen(locators),
         tables=frozenset(reload.table for reload in reloads),
     )
+
+
+def _staged_locator(reload: Reloaded) -> Locator:
+    """a reload's staged locator whole: its staged parts (a part a scope value) mapped together, the store's pages,
+    never copied; none for a reload that staged none.
+
+    :param reload: the reload
+    :ptype reload: Reloaded
+    :return: its locator
+    :rtype: Locator
+    """
+    if not reload.located:
+        return Locator()
+    return Locator(pa.concat_tables([_map(Path(path), _INDEX) for _, path in reload.located]))
 
 
 def _settled_parts(
@@ -8457,13 +8472,13 @@ def reload_of_states(reload: Reloaded, scope: ReloadScope) -> Reloaded:
     :raises ValueError: for a reload that is not whole, or one staged with a locator or a packs index (its parts are
         not a part a scope value, so none is published apart from the others)
     """
-    if reload.scope is not None or reload.located is not None or reload.packed is not None:
+    if reload.scope is not None or reload.located or reload.packed is not None:
         raise ValueError(f"the reload of {reload.table} is not a whole reload staged a part a scope value")
     names = {part_name(value) for value in scope.values}
     return Reloaded(
         table=reload.table,
         parts=tuple(part for part in reload.parts if _scope_part(part[0]) in names),
-        located=None,
+        located=(),
         scope=scope,
         rule=reload.rule,
     )
@@ -8501,7 +8516,11 @@ async def _staged(
         Reloaded(
             table=table,
             parts=tuple(sorted(staged.get(table, ()))),
-            located=dict(staged.get(f"{_LOCATED_PREFIX}{table}", ())).get(WHOLE_PART),
+            # every locator part staged: the reload worker writes them a part a scope value (_write_locator), as a
+            # cold start does. Why (2026-12-14, reports' test_full_after_keys_unknown_reload): this took the one-part
+            # file alone (WHOLE_PART), which no staging writes since the locator went a part a scope (eee94f640), so a
+            # whole reload published no locator and the table's next change was refused (MisshapenTableError)
+            located=tuple(sorted(staged.get(f"{_LOCATED_PREFIX}{table}", ()))),
             scope=scopes.get(table),
             rule=rule,
             packed=dict(staged.get(f"{_PACKED_PREFIX}{table}", ())).get(WHOLE_PART),

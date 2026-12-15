@@ -2072,9 +2072,10 @@ _Staging = tuple[_PlainSlot, int, tuple[str, str] | None, bytes, tuple[str, ...]
 
 #: :func:`merged_job`'s ``staged_full``: a table's full staged by a reload and not yet published, as plain data
 #: (``copy_stages.SharedCopyStages.staged_full_parts``): each staged part's name and file in the store (held by the
-#: reload until it publishes), its locator's file and its packs index's file (None for none), and the table's columns
-#: with the rule its parts were cut by recorded (``shared_copy.ruled_schema``), serialized
-StagedFullParts = tuple[tuple[tuple[str, str], ...], str | None, str | None, bytes]
+#: reload until it publishes), each of its locator's parts and its file (none for none), its packs index's file (None
+#: for none), and the table's columns with the rule its parts were cut by recorded (``shared_copy.ruled_schema``),
+#: serialized
+StagedFullParts = tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], str | None, bytes]
 
 #: :func:`merged_job`'s ``held_at``: the copy's store directory, the version the serving process leased for the pass,
 #: each key column a keyed read compares by value with its SQL type (``copy_reads.lookup_casts``), the columns of
@@ -2372,8 +2373,11 @@ def _staged_full_parts(staged: StagedFullParts, table: str) -> Iterator[Mapping[
         held: dict[str, Any] = {
             table: TableParts(tuple(sorted(rows)), rows, runs, pa_ipc.read_schema(pa.py_buffer(columns)))
         }
-        if located is not None:
-            held[f"{LOCATED_PREFIX}{table}"] = TableParts((WHOLE_PART,), {WHOLE_PART: mapped(located)}, {})
+        if located:
+            # a part a scope value, as a version holds its locator: the keyed read searches the parts its values name
+            held[f"{LOCATED_PREFIX}{table}"] = TableParts(
+                tuple(sorted(name for name, _ in located)), {name: mapped(path) for name, path in located}, {}
+            )
         if packed is not None:
             held[f"{PACKED_PREFIX}{table}"] = TableParts((WHOLE_PART,), {WHOLE_PART: mapped(packed)}, {})
         yield held

@@ -160,7 +160,7 @@ def _agrees(backend: SharedCopyBackend, tables: Sequence[str] = ("results",)) ->
 def _scopes_let_go(backend: SharedCopyBackend, table: str, values: Sequence[str]) -> StagedReload:
     """a per-scope reload of ``values`` staging no part: its publish takes their parts out of the version whole."""
     scope = ReloadScope("state", frozenset(values))
-    let_go = Reloaded(table=table, parts=(), located=None, scope=scope, rule=backend.rules[table])
+    let_go = Reloaded(table=table, parts=(), located=(), scope=scope, rule=backend.rules[table])
     return StagedReload(reloads=(let_go,), rows=0, written_bytes=0, worker=0, segment=None)
 
 
