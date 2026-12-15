@@ -16,7 +16,8 @@ in the range and the key rows they hold, all counted on the answer so change-cos
 What this does not say: whether a moved key is now written or deleted. That is the copy's to say at the position
 reached (:mod:`~threetears.core.collections.moved_rows` looks each key up in the copy by key): a recreated file's
 delete flags are L3's at recreate time, so the file's flag is not trusted. The flag is carried through as the key's last
-word in the range, and nothing here depends on it.
+word in the range, null where no file vouches for it (:data:`DELETED_COLUMN`), and nothing here depends on it; the one
+reader is ``moved_rows``' refusal of a written key the copy does not hold.
 
 **Known or unknown.** The verdict per table is ``keys known`` or ``keys unknown``, and whether a record's keys are known
 is ``epoch_change.delta_range_keys``' rule, applied here and re-derived nowhere. Unknown means only that: the table
@@ -104,7 +105,7 @@ import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 import pyarrow.compute as pc
-from threetears.core.arrow_keys import PREFIX_SCOPE, PREFIX_WIDTH, distinct_keys
+from threetears.core.arrow_keys import PREFIX_SCOPE, PREFIX_WIDTH, distinct_keys, key_codes
 from threetears.core.collections.delta_files import (
     DeltaFileUnreadableError,
     DeltaKeyRows,
@@ -186,7 +187,10 @@ CUT_COLUMN: Final = "_cut"
 COUNT_COLUMN: Final = "_count"
 #: the delete flag (3tears ``delta_files._DELETED_COLUMN``, the last column ``read_delta_key_rows`` answers): carried
 #: through as the key's last word in the range. Whether the key is now written or deleted is the copy's to say, never
-#: this flag's
+#: this flag's. Null where no file vouches for it (:func:`_unvouched`: keys-only, recreated or confirmed from L3) or
+#: the key of a table keyed without its scope is named under two scopes (:func:`_one_scope_word`). Read for one thing:
+#: a key whose last word is ``False`` (written) that the copy, past the range, does not hold is refused
+#: (``moved_rows.WrittenKeysAbsentError``), never written as a delete
 DELETED_COLUMN: Final = "_3tears_deleted"
 #: each cleared prefix's place while the walk files them: function-local to :func:`_filed_clears`
 _ROW: Final = "_row"
@@ -1333,9 +1337,13 @@ def _last_of_keys(rows: pa.Table, source: MovedSource) -> pa.Table:
     grouped = _grouped(source)
     carried = [DELETED_COLUMN, *([_SCOPE_UNKNOWN] if _SCOPE_UNKNOWN in rows.column_names else [])]
     # ordered: "last" needs the rows' order kept, so the group-by runs on one thread (the rows are the move's keys); a
-    # key of unknown scope in any file of the range is of every scope
+    # key of unknown scope in any file of the range is of every scope. A null flag (a file that vouches for no flag,
+    # :func:`_unvouched`) is a last word too: never skipped for an earlier one
     last = pa.TableGroupBy(rows, grouped, use_threads=False).aggregate(
-        [(DELETED_COLUMN, "last"), *((_SCOPE_UNKNOWN, "any") for _ in carried[1:])]
+        [
+            (DELETED_COLUMN, "last", pc.ScalarAggregateOptions(skip_nulls=False)),
+            *((_SCOPE_UNKNOWN, "any") for _ in carried[1:]),
+        ]
     )
     held: pa.Table = last.rename_columns([*grouped, *carried]).select([*grouped, *carried])
     return held
@@ -1345,8 +1353,41 @@ def _distinct(rows: pa.Table, source: MovedSource) -> pa.Table:
     """one row a moved key and scope, its delete flag the key's last in the range (files in commit order, a file's
     rows in the order written), sorted by cut then key. Arrow compute over the key rows read (or the keys a walk
     folded them to, :func:`_last_of_keys`: the same answer), nothing else."""
-    cut = _with_cuts(_last_of_keys(rows, source), source).select([*_grouped(source), DELETED_COLUMN, CUT_COLUMN])
+    last = _one_scope_word(_last_of_keys(rows, source), source)
+    cut = _with_cuts(last, source).select([*_grouped(source), DELETED_COLUMN, CUT_COLUMN])
     return cut.sort_by([(CUT_COLUMN, "ascending"), *((column, "ascending") for column in source.key)])
+
+
+def _unvouched(rows: pa.Table, found: DeltaKeyRows) -> pa.Table:
+    """a file's key rows with its delete flags null where the file vouches for none: a keys-only file (every row reads
+    as written, no verdict), and one the writer wrote from L3 (recreated, or confirmed for a failed load request: its
+    flags are L3's when it wrote them, which may be past the copy's position). A null flag is no word on whether the
+    change wrote the key, so ``moved_rows`` never refuses an absent key by it (:class:`~threetears.core.collections.
+    moved_rows.WrittenKeysAbsentError`). Arrow, the column replaced whole; the rows as they are for every other file."""
+    vouched = rows
+    if found.keys_only or found.recreated or found.confirmed:
+        at = rows.schema.get_field_index(DELETED_COLUMN)
+        vouched = rows.set_column(at, pa.field(DELETED_COLUMN, pa.bool_()), pa.nulls(rows.num_rows, pa.bool_()))
+    return vouched
+
+
+def _one_scope_word(rows: pa.Table, source: MovedSource) -> pa.Table:
+    """the range's distinct keys (:func:`_last_of_keys`) with the delete flag null for a key of a table keyed without
+    its scope that the range names under more than one scope (a scope of none, a delete marker's, among them). Such a
+    key's last word under one scope says nothing of its word under another (the copy moved it to the scope it was last
+    written in, and a later delete may name that scope alone), and the fold keeps no order across scopes, so no flag
+    of it is a verdict. Every other table's flags as they are. Over the distinct keys: their codes
+    (``arrow_keys.key_codes``), each code's count, one mask."""
+    judged = rows
+    if source.scope_column is not None and source.scope_column not in source.key and rows.num_rows:
+        (codes,) = key_codes([rows], source.key)
+        _distinct_codes, inverse, counts = np.unique(codes, return_inverse=True, return_counts=True)
+        several = counts[inverse] > 1
+        if several.any():
+            flags = pc.if_else(pa.array(several), pa.nulls(rows.num_rows, pa.bool_()), rows[DELETED_COLUMN])
+            at = rows.schema.get_field_index(DELETED_COLUMN)
+            judged = rows.set_column(at, pa.field(DELETED_COLUMN, pa.bool_()), flags)
+    return judged
 
 
 def _walk_table(
@@ -1487,7 +1528,7 @@ def _walk_files(
             taken[record.file] = None
             # the file's keys copied out as its distinct keys (the key columns alone), so its mapping, every column
             # of the file, is let go before the next file is read: a walk maps one file at a time
-            piece = _last_of_keys(_with_unknown(found), source)
+            piece = _last_of_keys(_unvouched(_with_unknown(found), found), source)
             waiting.append(piece)
             waiting_rows += piece.num_rows
             if found.prefixes.num_rows:

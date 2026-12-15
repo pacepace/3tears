@@ -220,29 +220,40 @@ def results_delta(rows: Sequence[tuple[str, int]], *, clears: Sequence[dict[str,
     return delta
 
 
-def lsf_delta(rows: Sequence[tuple[str, int, str]]) -> TableDelta:
+def lsf_delta(rows: Sequence[tuple[str, int, str]], *, deletes: Sequence[tuple[str, int, str]] = ()) -> TableDelta:
+    """an newest-rows commit: ``rows`` written (their key columns alone), then ``deletes`` deleted."""
     columns = (
         Column(name=SCOPE_COLUMN, column_type=STRING_TYPE),
         Column(name="run_id", column_type=BIGINT_TYPE),
         Column(name="item_key", column_type=STRING_TYPE),
     )
     delta = TableDelta(name=LSF_TABLE, types=rail_arrow_types(columns), key=(SCOPE_COLUMN, "run_id", "item_key"))
-    delta.arrow(
-        pa.table(
-            {
-                SCOPE_COLUMN: [s for s, _, _ in rows],
-                "run_id": pa.array([r for _, r, _ in rows], pa.int64()),
-                "item_key": [o for _, _, o in rows],
-            }
-        ),
-        [SCOPE_COLUMN, "run_id", "item_key"],
-    )
+    if rows:
+        delta.arrow(
+            pa.table(
+                {
+                    SCOPE_COLUMN: [s for s, _, _ in rows],
+                    "run_id": pa.array([r for _, r, _ in rows], pa.int64()),
+                    "item_key": [o for _, _, o in rows],
+                }
+            ),
+            [SCOPE_COLUMN, "run_id", "item_key"],
+        )
+    if deletes:
+        delta.deletes(list(deletes))
     return delta
 
 
-def races_delta(rows: Sequence[tuple[str, str]], *, clears: Sequence[dict[str, str]] = ()) -> TableDelta:
+def races_delta(
+    rows: Sequence[tuple[str, str]],
+    *,
+    clears: Sequence[dict[str, str]] = (),
+    deletes: Sequence[str] = (),
+    deleted_in: str | None = None,
+) -> TableDelta:
     """a locator value-keyed commit (its key the locator value alone, its scope in the scope column); ``clears`` first, as a clear by locator value
-    names no scope."""
+    names no scope; ``deletes`` (locator values) deleted after the rows, their markers carrying ``deleted_in`` as their
+    scope (decision 27)."""
     columns = (
         Column(name="item_key", column_type=STRING_TYPE),
         Column(name=SCOPE_COLUMN, column_type=STRING_TYPE),
@@ -251,18 +262,19 @@ def races_delta(rows: Sequence[tuple[str, str]], *, clears: Sequence[dict[str, s
     delta = TableDelta(name=RACES_TABLE, types=rail_arrow_types(columns), key=("item_key",), scope_column=SCOPE_COLUMN)
     if clears:
         delta.clears(clears)
-    if not rows:
-        return delta
-    delta.arrow(
-        pa.table(
-            {
-                "item_key": [o for o, _ in rows],
-                SCOPE_COLUMN: [s for _, s in rows],
-                "amount": pa.array([0] * len(rows), pa.int64()),
-            }
-        ),
-        ["item_key", "amount"],
-    )
+    if rows:
+        delta.arrow(
+            pa.table(
+                {
+                    "item_key": [o for o, _ in rows],
+                    SCOPE_COLUMN: [s for _, s in rows],
+                    "amount": pa.array([0] * len(rows), pa.int64()),
+                }
+            ),
+            ["item_key", "amount"],
+        )
+    if deletes:
+        delta.deletes([(value,) for value in deletes], scope=deleted_in)
     return delta
 
 

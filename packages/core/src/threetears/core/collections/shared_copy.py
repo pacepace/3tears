@@ -2221,8 +2221,10 @@ class KeyedStep:
 
     The function is named by its module and qualified name, never pickled as code, and found in the worker by them
     (:meth:`resolved`). It is called as ``function(tables, *args)``: ``tables`` the reads' answers by their result
-    names (``{name}.rows``, ``{name}.absent``, ``{name}.runs``; a refused read has none), read-only Arrow, and it
-    answers ``Mapping[str, pa.Table]``, each a name the store takes. **It must do work sized to the rows it is given**:
+    names (``{name}.rows``, ``{name}.absent``, ``{name}.runs``; a refused read has none) and each answered read's asked
+    keys as given, every column of the given table (``{name}.__keyed_keys``, ``KEYED_READ_TABLES[0]``: what the asker
+    said of each key beside it, such as its change's delete flag; not counted in :attr:`StepCounts.rows_in`),
+    read-only Arrow, and it answers ``Mapping[str, pa.Table]``, each a name the store takes. **It must do work sized to the rows it is given**:
     Arrow and NumPy over them, never a read of anything else (a version's whole table, a file), never a Python object a
     row. Build one with :meth:`of`, which proves the function is one a worker can find.
 
@@ -2412,7 +2414,14 @@ def keyed_reads_job(
         if run_step is None or step is None:
             _write_result(context.result, answered)
             return KeyedReads(tuple(answers))
-        stepped = _stepped(step, run_step(MappingProxyType(answered), *step.args))
+        # each answered read's asked keys beside its answer, as given (lent or handed, every column: no copy), so a
+        # step can tell an absent key by what its asker said of it (``moved_rows``: a key its change wrote)
+        asked_keys = {
+            _answer_table(each.name, KEYED_READ_TABLES[0]): given[each.keys]
+            for each in reads
+            if _answer_table(each.name, KEYED_READ_TABLES[2]) in answered
+        }
+        stepped = _stepped(step, run_step(MappingProxyType({**answered, **asked_keys}), *step.args))
         _write_result(context.result, stepped)
         counts_of = StepCounts(
             rows_in=sum(table.num_rows for table in answered.values()),

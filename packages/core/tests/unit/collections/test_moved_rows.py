@@ -32,6 +32,7 @@ from threetears.core.collections.shared_copy import ROWS, ChangePage, KeyedRefus
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import JobResult, Parts, SharedArrowPool, SharedArrowStore
 
+from threetears.core.collections import moved_rows as moved_rows_module
 from threetears.core.collections.moved_keys import JobPool, KeysVerdict, MovedKeys, UnknownReason, moved_keys
 from threetears.core.collections.moved_rows import CopyAt, MovedRows, RowsVerdict, TableCounts, moved_rows
 from threetears.core.collections.cut_update_costs import MeasuringPool
@@ -123,7 +124,12 @@ def copy(store: SharedArrowStore, night_parts: dict[str, pa.Table]) -> NightCopy
     return NightCopy(store, night_parts)
 
 
-def _bins_delta(rows: Sequence[tuple[str, int]], *, clears: Sequence[dict[str, str]] = ()) -> TableDelta:
+def _bins_delta(
+    rows: Sequence[tuple[str, int]],
+    *,
+    clears: Sequence[dict[str, str]] = (),
+    deletes: Sequence[tuple[str, int]] = (),
+) -> TableDelta:
     columns = (
         Column(name=SCOPE_COLUMN, column_type=STRING_TYPE),
         Column(name="geo_id", column_type=BIGINT_TYPE),
@@ -132,16 +138,19 @@ def _bins_delta(rows: Sequence[tuple[str, int]], *, clears: Sequence[dict[str, s
     delta = TableDelta(name=BINS_TABLE, types=rail_arrow_types(columns), key=(SCOPE_COLUMN, "geo_id"))
     if clears:
         delta.clears(clears)
-    delta.arrow(
-        pa.table(
-            {
-                SCOPE_COLUMN: [s for s, _ in rows],
-                "geo_id": pa.array([g for _, g in rows], pa.int64()),
-                "amount": pa.array([0] * len(rows), pa.int64()),
-            }
-        ),
-        [SCOPE_COLUMN, "geo_id", "amount"],
-    )
+    if rows:
+        delta.arrow(
+            pa.table(
+                {
+                    SCOPE_COLUMN: [s for s, _ in rows],
+                    "geo_id": pa.array([g for _, g in rows], pa.int64()),
+                    "amount": pa.array([0] * len(rows), pa.int64()),
+                }
+            ),
+            [SCOPE_COLUMN, "geo_id", "amount"],
+        )
+    if deletes:
+        delta.deletes(list(deletes))
     return delta
 
 
@@ -244,10 +253,12 @@ async def test_five_moved_keys_in_one_scope_take_five_rows_from_that_scopes_part
 async def test_a_moved_key_gone_from_the_copy_is_a_delete(
     pool: SharedArrowPool, copy: NightCopy, moves: _Moves
 ) -> None:
-    """Flips if a key the copy no longer holds is dropped (a reader would keep a deleted row) or taken from the
-    delta file's flag: the copy's word decides, its key columns alone in the deletes."""
+    """Flips if a key the copy no longer holds is dropped (a reader would keep a deleted row): a delete, its key
+    columns alone in the deletes. Each absent key is one the range deleted (a key the range wrote and the copy past it
+    does not hold is refused, never a delete: :func:`test_a_written_key_the_copy_past_it_does_not_hold_refuses_the_cut`)."""
     moves.commit(RESULTS_TABLE, results_commit([], deletes=[("VA", 7)]))
     moves.commit(RESULTS_TABLE, results_delta([("VA", 50), ("VA", 1_000_000_007)]))
+    moves.commit(RESULTS_TABLE, results_commit([], deletes=[("VA", 1_000_000_007)]))
     moved = await moves.keys(pool)
     rows = await _rows(pool, moved, "VA", copy)
     try:
@@ -291,6 +302,8 @@ async def test_unscoped_and_shared_keys_go_to_their_own_cuts_only(
     unscoped rows), or a scope's prefix clear reaches another scope's cut."""
     moves.commit(RESULTS_TABLE, results_delta([("US", 3), ("VA", 50)], clears=[{SCOPE_COLUMN: "IL"}]))
     moves.commit(BINS_TABLE, _bins_delta([("US", 6), ("VA", 99)]))
+    # the copy holds no (VA, 99): the range deleted it again
+    moves.commit(BINS_TABLE, _bins_delta([], deletes=[("VA", 99)]))
     moved = await moves.keys(pool)
     scope = await _rows(pool, moved, "VA", copy)
     unscoped = await _rows(pool, moved, UNSCOPED, copy)
@@ -365,6 +378,8 @@ async def test_a_located_keyed_table_reads_through_its_locator_and_says_so(
     parts, counted in :attr:`TableCounts.located`), or a locator value the copy holds under another scope is upserted into
     this one: it is a delete here."""
     moves.commit(RACES_TABLE, races_delta([("VA-G", "VA"), ("MOVED", "VA"), ("GONE", "VA")]))
+    # the copy holds no GONE: the range deleted it again
+    moves.commit(RACES_TABLE, races_delta([], deletes=["GONE"], deleted_in="VA"))
     moved = await moves.keys(pool)
     rows = await _rows(pool, moved, "VA", copy)
     try:
@@ -516,6 +531,8 @@ async def test_nothing_is_held_between_two_calls(pool: SharedArrowPool, copy: Ni
     """Flips if a call keeps anything for the next (rows, keys, a cache) or answers from it: the same keys asked twice
     cost the same and answer the same; a newer copy's rows are read afresh."""
     moves.commit(RESULTS_TABLE, results_delta([("VA", 50), ("VA", 101)]))
+    # the newer copy below holds no (VA, 101): the range deleted it (the older copy still holds it: an upsert there)
+    moves.commit(RESULTS_TABLE, results_commit([], deletes=[("VA", 101)]))
     moved = await moves.keys(pool)
     first = await _rows(pool, moved, "VA", copy)
     second = await _rows(pool, moved, "VA", copy)
@@ -673,6 +690,8 @@ async def test_a_table_the_backend_re_ruled_is_read_by_the_rule_its_version_reco
         await backend.apply([ChangePage(ROWS, LSF_TABLE, lsf_part(scope)) for scope in ("VA", "IL")])
         backend.use_rules({LSF_TABLE: _LSF_BY_RUN})
         moves.commit(LSF_TABLE, lsf_delta([("VA", 2, "VA-S"), ("VA", 9, "VA-G")]))
+        # the copy holds no (VA, 9, VA-G): the range deleted it again
+        moves.commit(LSF_TABLE, lsf_delta([], deletes=[("VA", 9, "VA-G")]))
         moved = await moves.keys(pool)
         current = store.current
         assert current is not None
@@ -729,6 +748,8 @@ async def test_an_empty_table_its_version_records_no_rule_for_is_read_as_a_ruled
     emptied = {scope: None for scope in ("VA", "IL")}
     lsf_key = PART_RULES[LSF_TABLE].key
     moves.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G"), ("VA", 2, "VA-S")]))
+    # the emptied copy holds neither: the range deleted them again
+    moves.commit(LSF_TABLE, lsf_delta([], deletes=[("VA", 1, "VA-G"), ("VA", 2, "VA-S")]))
     moves.commit(RESULTS_TABLE, results_delta([("VA", 50)]))
     moved = await moves.keys(pool)
     unruled = copy.publish({LSF_TABLE: Parts(order_said(SCHEMAS[LSF_TABLE], lsf_key), emptied)}, base=copy.version)
@@ -812,6 +833,8 @@ async def test_a_source_every_cut_reads_gives_each_cut_the_copys_rows_whatever_t
     unscoped cut each take the ``US`` row and the IL row as upserts and the absent key as a delete, reading the ``US``
     and IL parts alone; the shared cut reads nothing. Unflagged, VA's cut reads none of them."""
     moves.commit(RESULTS_TABLE, results_delta([(UNSCOPED, 3), (UNSCOPED, 1_000_000_009)]))
+    # the copy holds no (US, 1_000_000_009): the range deleted it again
+    moves.commit(RESULTS_TABLE, results_commit([], deletes=[(UNSCOPED, 1_000_000_009)]))
     moves.commit(RACES_TABLE, races_delta([("IL-G", "IL")]))
     moved = await _keys_read_as(pool, moves, frozenset({RESULTS_TABLE, RACES_TABLE}))
     plain = await _keys_read_as(pool, moves, frozenset())
@@ -836,3 +859,130 @@ async def test_a_source_every_cut_reads_gives_each_cut_the_copys_rows_whatever_t
         assert alone.tables[RESULTS_TABLE].counts.keys_asked == 0 and alone.tables[RACES_TABLE].counts.keys_asked == 0
     finally:
         _close(virginia, unscoped, shared, alone, moved, plain)
+
+
+# -- a key the change wrote that the copy past it does not hold: refused, never a delete ----------------------------------
+
+
+def _refusals(table: str) -> float:
+    return REGISTRY.get_sample_value("moved_rows_written_absent_total", {"table": table}) or 0.0
+
+
+async def test_a_written_key_the_copy_past_it_does_not_hold_refuses_the_cut(
+    pool: SharedArrowPool, copy: NightCopy, moves: _Moves
+) -> None:
+    """Flips if a key the range's change wrote, absent from the copy the range reaches, is written as a delete (the
+    reports fault: a key spelled otherwise in the change file than in the copy, every written row shipped as a delete
+    and the page showed zero rows as current): the advance raises ``WrittenKeysAbsentError`` naming the table, the cut,
+    the range and the count, never a key's value, and counts it once."""
+    moves.commit(RESULTS_TABLE, results_delta([("VA", 50), ("VA", 1_000_000_007), ("VA", 1_000_000_058)]))
+    moved = await moves.keys(pool)
+    before = _refusals(RESULTS_TABLE)
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            await _rows(pool, moved, "VA", copy)
+        refused = raised.value
+        assert isinstance(refused, moved_rows_module.WrittenKeysAbsentError), repr(refused)
+        held = moved.tables[RESULTS_TABLE]
+        assert (refused.table, refused.cut, refused.absent) == (RESULTS_TABLE, "VA", 2)
+        assert (refused.start, refused.upto) == (held.start, held.upto)
+        assert "1000000007" not in str(refused) and "1_000_000_007" not in str(refused), "a key's value was said"
+        assert "How to fix" in str(refused)
+        assert _refusals(RESULTS_TABLE) - before == 1
+    finally:
+        _close(moved)
+
+
+async def test_a_key_the_range_wrote_then_deleted_or_cleared_ships_a_delete_and_is_never_refused(
+    pool: SharedArrowPool, copy: NightCopy, moves: _Moves
+) -> None:
+    """Flips if a key the range wrote and a later change of the same range deleted (its last word a delete) or cleared
+    (a prefix over it), which the copy past both rightly does not hold, is refused: it is a delete, as ever."""
+    moves.commit(RESULTS_TABLE, results_delta([("VA", 50), ("VA", 1_000_000_007), ("IL", 1_000_000_011)]))
+    moves.commit(RESULTS_TABLE, results_commit([], deletes=[("VA", 1_000_000_007)]))
+    moves.commit(RESULTS_TABLE, results_commit([], clears=[{SCOPE_COLUMN: "IL"}]))
+    moved = await moves.keys(pool)
+    before = _refusals(RESULTS_TABLE)
+    virginia = await _rows(pool, moved, "VA", copy)
+    illinois = await _rows(pool, moved, "IL", copy)
+    try:
+        va = virginia.tables[RESULTS_TABLE]
+        assert va.verdict is RowsVerdict.DELTA and va.counts.upserts == 1 and va.counts.deletes == 1
+        assert va.deletes is not None and va.deletes.rows["geo_id"].to_pylist() == [1_000_000_007]
+        il = illinois.tables[RESULTS_TABLE]
+        assert il.verdict is RowsVerdict.DELTA and il.counts.deletes == 1
+        assert il.deletes is not None and il.deletes.rows["geo_id"].to_pylist() == [1_000_000_011]
+        assert prefixes_said(il.prefixes) == ({SCOPE_COLUMN: "IL"},)
+        assert _refusals(RESULTS_TABLE) == before
+    finally:
+        _close(virginia, illinois, moved)
+
+
+async def test_a_key_of_another_cut_never_refuses_this_one(
+    pool: SharedArrowPool, copy: NightCopy, moves: _Moves
+) -> None:
+    """Flips if a cut refuses for a key that is not its own: a key written in IL that the copy does not hold is IL's
+    cut's to refuse, never VA's (VA's cut does not ask it); and a locator-keyed row written under VA that the copy holds
+    under IL (found, not absent) is a delete in VA's cut, as ever."""
+    moves.commit(RESULTS_TABLE, results_delta([("VA", 50), ("IL", 1_000_000_011)]))
+    moves.commit(RACES_TABLE, races_delta([("VA-G", "VA"), ("MOVED", "VA")]))
+    moved = await moves.keys(pool)
+    rows = await _rows(pool, moved, "VA", copy)
+    try:
+        results = rows.tables[RESULTS_TABLE]
+        assert results.verdict is RowsVerdict.DELTA and results.counts.keys_asked == 1 and results.deletes is None
+        races = rows.tables[RACES_TABLE]
+        assert races.deletes is not None and races.deletes.rows["item_key"].to_pylist() == ["MOVED"]
+        with pytest.raises(moved_rows_module.WrittenKeysAbsentError) as raised:
+            await _rows(pool, moved, "IL", copy)
+        assert (raised.value.table, raised.value.cut, raised.value.absent) == (RESULTS_TABLE, "IL", 1)
+    finally:
+        _close(rows, moved)
+
+
+async def test_a_key_no_file_vouches_for_or_named_under_two_scopes_is_never_refused(
+    pool: SharedArrowPool, copy: NightCopy, moves: _Moves
+) -> None:
+    """Flips if an absent key whose written word no file vouches for is refused: one in a file the writer recreated
+    from L3 (its flags L3's at the recreate, which may be past the copy), and a locator-keyed key the range names under
+    two scopes (written in VA, then in IL, then deleted in IL: the copy holds it nowhere, and its VA row's last word
+    says written). Each is a delete."""
+    moves.written += 1
+    moves.log.commit(
+        RESULTS_TABLE,
+        written_file(moves.root, results_delta([("VA", 1_000_000_007)]), f"v{moves.written}", recreated=True),
+    )
+    moves.commit(RACES_TABLE, races_delta([("GONE", "VA")]))
+    moves.commit(RACES_TABLE, races_delta([("GONE", "IL")]))
+    moves.commit(RACES_TABLE, races_delta([], deletes=["GONE"], deleted_in="IL"))
+    moved = await moves.keys(pool)
+    before = _refusals(RESULTS_TABLE) + _refusals(RACES_TABLE)
+    rows = await _rows(pool, moved, "VA", copy)
+    try:
+        results = rows.tables[RESULTS_TABLE]
+        assert results.deletes is not None and results.deletes.rows["geo_id"].to_pylist() == [1_000_000_007]
+        races = rows.tables[RACES_TABLE]
+        assert races.deletes is not None and races.deletes.rows["item_key"].to_pylist() == ["GONE"]
+        assert _refusals(RESULTS_TABLE) + _refusals(RACES_TABLE) == before
+    finally:
+        _close(rows, moved)
+
+
+async def test_a_range_stopped_short_of_the_copy_never_refuses(
+    pool: SharedArrowPool, copy: NightCopy, moves: _Moves
+) -> None:
+    """Flips if a key written in a range that stopped short of the copy's position (a later record not readable yet)
+    is refused: a change past the stop, which the copy holds and the cut has not read, may have deleted it. It is a
+    delete, as before the guard, and the cut reaches the stop."""
+    moves.commit(RESULTS_TABLE, results_delta([("VA", 50), ("VA", 1_000_000_007)]))
+    moves.commit(RESULTS_TABLE, results_commit([], deletes=[("VA", 1_000_000_007)]))
+    moves.log.missing.add(moves.log.seq)
+    moved = await moves.keys(pool)
+    assert moved.tables[RESULTS_TABLE].stopped_why is not None, "the range did not stop short"
+    rows = await _rows(pool, moved, "VA", copy)
+    try:
+        results = rows.tables[RESULTS_TABLE]
+        assert results.verdict is RowsVerdict.DELTA and results.counts.deletes == 1
+        assert results.deletes is not None and results.deletes.rows["geo_id"].to_pylist() == [1_000_000_007]
+    finally:
+        _close(rows, moved)

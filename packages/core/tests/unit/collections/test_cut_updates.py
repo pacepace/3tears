@@ -115,6 +115,7 @@ from packages.core.tests.unit.collections.moved_keys_world import (
     UNSCOPED,
     MovedLog,
     NamedAsks,
+    results_commit,
     written_file,
 )
 from packages.core.tests.unit.collections.moved_rows_world import (
@@ -686,7 +687,10 @@ async def test_applying_the_file_to_the_cuts_rows_gives_the_copys_new_rows_delet
     spec = _spec("VA", full_share=1e-9)
     writer = volume.writer()
     await _full(writer, spec, va, volume.start)
-    volume.commit(RESULTS_TABLE, results_delta([("VA", geo) for geo in (*changed, *gone, new)]))
+    # the gone rows deleted by the change: a key it wrote that the copy past it does not hold is refused, never a delete
+    volume.commit(
+        RESULTS_TABLE, results_commit([("VA", geo) for geo in (*changed, new)], deletes=[("VA", geo) for geo in gone])
+    )
     at = _at(pool, lists, volume, copy, newer)
     with copy.store.lease(newer):
         done = await update_cut(volume.lease("pod-a"), writer, at, spec)
@@ -721,9 +725,9 @@ async def test_two_passes_start_where_the_listing_says_write_nothing_twice_and_o
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("VA", _MOVED_GEO[1])]))
     with copy.store.lease(copy.version):
         first = await update_cut(volume.lease("pod-a"), writer, _at(pool, lists, volume, copy), spec)
-        # two commits after it: one key moved, one key the copy does not hold (a delete)
+        # two commits after it: one key moved, one key deleted that the copy does not hold (a delete)
         volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
-        volume.commit(RESULTS_TABLE, results_delta([("VA", 1_000_000_007)]))
+        volume.commit(RESULTS_TABLE, results_commit([], deletes=[("VA", 1_000_000_007)]))
         # a fresh writer and lease, as another pod: nothing carried over in memory
         second = await update_cut(volume.lease("pod-b"), volume.writer(), _at(pool, lists, volume, copy), spec)
         third = await update_cut(volume.lease("pod-a"), writer, _at(pool, lists, volume, copy), spec)
