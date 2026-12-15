@@ -27,15 +27,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final, cast
 
 import duckdb
-
-from threetears.core.change_note_fold import RestoreFolder
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
 from threetears.core.collections.epoch_reads import epoch_keys_page, epoch_range, range_rows
 from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.quiet_cleanup import LoadGate, QuietCleanup
 from threetears.core.collections.schema_backed import STRING_TYPE, Column, TableSchema
 from threetears.core.collections.scope_epochs import WHOLE, EpochSnapshot, ScopeEpochs
-from threetears.core.collections.table_restore import TableChanges, restored_tables
+from threetears.core.collections.table_restore import ChangedTableRecords, restored_tables
 from threetears.core.ddl.row_epoch import RESTORE_BUCKETS, ROW_STAMPED
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.ddl.tenant_moves import moved_assignments
@@ -161,17 +159,6 @@ class _Db:
         self.sent.append((query, args))
         return await self._db.execute(_duck(query), *args)
 
-    async def copy_from_query(self, query: str, *args: Any, output: Any, **_: Any) -> str:
-        """the rows as PostgreSQL's ``COPY ... CSV`` writes them: the first three columns quoted, a NULL empty."""
-        self.sent.append((query, args))
-        for row in await self._db.fetch(_duck(query), *args):
-            values = list(row.values())
-            fields = ['"' + str(value).replace('"', '""') + '"' for value in values[:3]]
-            last = values[3]
-            fields.append("" if last is None else '"' + str(last).replace('"', '""') + '"')
-            await output((",".join(fields) + "\n").encode())
-        return "COPY"
-
     @asynccontextmanager
     async def _acquire(self) -> AsyncIterator[_Db]:
         yield self
@@ -180,21 +167,22 @@ class _Db:
         return self._acquire()
 
 
-async def _restored(db: _Db, floor: int) -> list[tuple[str | None, tuple[str, ...], dict[str, Any] | None]]:
-    """what a restore from X = ``floor`` appends: each record's tenant, key and invalidation columns."""
+async def _summarised(db: _Db, floor: int) -> list[NotedChange]:
+    """what a restore from X = ``floor`` appends: one keys-unknown record a table changed (a move is a change)."""
     tables = await restored_tables(db)
-    folder = RestoreFolder()
-    folder.start()
-    try:
-        changes: list[NotedChange] = [change async for change in TableChanges(db, tables, floor, folder, None)]
-    finally:
-        await folder.close()
-        await folder.closed()
+    return [change async for change in ChangedTableRecords(db, tables, floor, datetime.now(UTC), None)]
+
+
+async def _restored(db: _Db, floor: int) -> list[tuple[str | None, tuple[str, ...], dict[str, Any] | None]]:
+    """what a restore from X = ``floor`` names, resolved as a follower resolves its keys-unknown record (the epoch range
+    from X): each row's tenant, key and invalidation columns, a move's under the tenant it left."""
+    [summary] = await _summarised(db, floor)
+    assert summary.table == TABLE and not summary.rows and not summary.whole_table, summary
     found = [
-        (change.tenant, tuple(row["ids"]), row.get("columns"))
-        for change in changes
-        for body in change.bodies
-        for row in json.loads(body)["rows"]
+        (row.tenant, row.keys, row.columns)
+        for table in await restored_tables(db)
+        async for rows in range_rows(db, table, floor, 1 << 62, page=10)
+        for row in rows
     ]
     return sorted(found, key=repr)
 
@@ -284,7 +272,7 @@ async def test_the_moves_read_is_one_range_of_the_moves_tables_key() -> None:
     _, _, floor, _ = _bracket()
     db.write("r1", "ca", "gov", floor - 50)
     db.write("r1", "cb", "gov", floor + 10)
-    await _restored(db, floor)
+    await _summarised(db, floor)
     moves = [(query, args) for query, args in db.sent if TENANT_MOVES_TABLE in query]
     assert len(moves) == RESTORE_BUCKETS, moves
     for query, args in moves:

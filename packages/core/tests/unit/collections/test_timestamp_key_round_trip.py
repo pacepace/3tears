@@ -229,6 +229,7 @@ def test_a_recovery_of_a_timestamp_keyed_table_reaches_and_recovers_its_leftover
     recovered = read_delta_file_keys(tmp_path / file, table="result_snapshots_by_id")
     texts = joined_key_texts(key_text_table(recovered.keys, _SNAPSHOT_KEY, table.instant_keys), _SNAPSHOT_KEY)
     assert sorted(texts.to_pylist()) == sorted(_canonical_keys([("P", _T1), ("S", _T2), ("H", _T3)]))
+    assert recovered.origin == "l3", "a recovery file is made from L3 rows, so it says so"
     assert table.instant_keys == frozenset({"taken_at"})
 
 

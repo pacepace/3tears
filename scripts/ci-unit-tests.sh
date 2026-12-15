@@ -107,7 +107,7 @@ for session in ${SESSIONS+"${SESSIONS[@]}"}; do
     [ "$dirs" != "$session" ] && split="${session#*|}"
     echo "::group::pytest ${session}"
     # shellcheck disable=SC2086 # dirs is a space-separated list of directories, split a list of arguments
-    uv run pytest $dirs -m "not integration and not loop_timing" -n 4 --dist loadgroup $split "$@"
+    uv run pytest $dirs -m "not integration and not loop_timing and not long_simulation" -n 4 --dist loadgroup $split "$@"
     status=$?
     echo "::endgroup::"
     # 5 = nothing collected, which a session of only integration tests legitimately is

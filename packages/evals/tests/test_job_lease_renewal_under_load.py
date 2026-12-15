@@ -11,6 +11,11 @@ progress writes waited a whole interval. Pinned, each against the shape that fai
 - **Contended renewal**: tried again within the interval, after a short wait, not a whole interval later.
 - **A renewal that lands late** says how late, against what interval, and whether it waited to be scheduled or on
   the store.
+
+**Time is the test's** (:class:`~packages.evals.tests.lease_support.DrivenClock`): the holder's clock, its waits and
+the store's time move only when a test moves them, so each lease lapses at the instant the test names, and a slow store
+call is one the test holds while it moves time. These tests ran on wall time with 0.9-1.8 s leases and failed on a
+loaded runner whenever the process stalled for longer than the margin a test left; now a stall moves nothing.
 """
 
 from __future__ import annotations
@@ -18,11 +23,9 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-import re
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import datetime, timedelta
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -32,20 +35,27 @@ import pytest
 from threetears.evals.kernel import RUN_JOB, EvalStorage, JobLeases
 from threetears.evals.schema import EvalRun
 from threetears.evals.schema.store_port import StoreConflict
-from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_eval_run
+from packages.evals.tests.lease_support import T0, ClockedStore, DrivenClock, until
 from packages.evals.tests.off_loop import off_loop
 
 SCOPE = "scope-leases"
 
-#: A lease short enough to keep these tests fast; renewed every third of it (0.6 s). Twice the 0.9 s these first
-#: used: the margin each test leaves between a healthy renewal and a lapse (a lease less the renewal interval, 1.2 s)
-#: must outlast a scheduling stall on a machine running the whole suite, which a 0.6 s margin did not.
-LEASE_S = 1.8
+#: The lease these tests hold, renewed every third of it (0.5 s). Its length no longer protects anything — time is
+#: the test's — so it is one whose thirds and their multiples are exact in binary, and a boundary is an exact instant.
+LEASE_S = 1.5
+
+#: One renewal interval of :data:`LEASE_S`.
+EVERY_S = LEASE_S / 3
+
+#: How long a store call a test holds waits, in real time, before it gives up: only a guard against a test that
+#: forgot to let it go, never reached by a passing one.
+HELD_CALL_GUARD_S = 30.0
 
 
-def _storage(store: InMemoryDocumentStore | None = None) -> EvalStorage:
-    return EvalStorage(store or InMemoryDocumentStore())
+def _leases(storage: EvalStorage, clock: DrivenClock, lease_s: float = LEASE_S) -> JobLeases:
+    """Leases over ``storage`` on the test's clock."""
+    return JobLeases(storage, lease_s=lease_s, clock=clock, sleep=clock.sleep)
 
 
 def _hold(leases: JobLeases, storage: EvalStorage, run_id: str, stop: Callable[[], object] = lambda: None) -> None:
@@ -61,11 +71,23 @@ def _stored(storage: EvalStorage, run_id: str) -> EvalRun:
     return record
 
 
-def _live(storage: EvalStorage, run_id: str) -> bool:
+def _expires(storage: EvalStorage, run_id: str) -> datetime:
+    """When the stored run's lease expires."""
+    lease = _stored(storage, run_id).lease
+    assert lease is not None
+    return lease.expires()
+
+
+def _renewed_at(storage: EvalStorage, run_ids: Sequence[str], at: float, lease_s: float = LEASE_S) -> bool:
+    """Whether each run's stored lease was last extended at ``at`` s: to exactly a lease past it."""
+    return all(_expires(storage, run_id) == T0 + timedelta(seconds=at + lease_s) for run_id in run_ids)
+
+
+def _live(storage: EvalStorage, store: ClockedStore, run_id: str) -> bool:
     """Whether the stored run is unended, unlost and its lease unexpired by the store's time."""
     run = _stored(storage, run_id)
     assert run.lease is not None
-    return run.lost is None and run.status == "running" and run.lease.expires() > datetime.now(UTC)
+    return run.lost is None and run.status == "running" and run.lease.expires() > store.at
 
 
 def _held(leases: JobLeases, storage: EvalStorage, run_ids: Sequence[str]) -> list[str]:
@@ -88,99 +110,127 @@ def _expired(leases: JobLeases, storage: EvalStorage, stopped: list[str], run_id
 
 
 async def test_leases_renew_though_every_worker_of_the_hosts_pool_is_busy_for_longer_than_a_lease() -> None:
-    storage = _storage()
+    store = ClockedStore()
+    clock = DrivenClock(store)
+    storage = EvalStorage(store)
     host_pool = ThreadPoolExecutor(max_workers=2)
     asyncio.get_running_loop().set_default_executor(host_pool)
-    leases = JobLeases(storage, lease_s=LEASE_S)
+    leases = _leases(storage, clock)
     cells_done = threading.Event()
     try:
-        # the host's cells: every worker occupied for well over two leases, until the test has looked
+        # the host's cells: every worker occupied for the whole test, until it has looked
         for _ in range(2):
-            host_pool.submit(cells_done.wait, 30.0)
+            host_pool.submit(cells_done.wait, HELD_CALL_GUARD_S)
         ids = [f"run-{n}" for n in range(9)]
         stopped = _held(leases, storage, ids)
+        await clock.waits()
 
-        await asyncio.sleep(3.8)  # past two lease durations: a lease not renewed has lapsed
+        # each interval to two and a half leases: a lease not renewed would have lapsed twice over
+        for interval in range(1, 8):
+            at = interval * EVERY_S
+            clock.advance_to(at)
+            await until(lambda at=at: _renewed_at(storage, ids, at))
 
-        assert all(_live(storage, run_id) for run_id in ids), "every lease was renewed while the host's pool was busy"
+        assert all(_live(storage, store, run_id) for run_id in ids), (
+            "every lease renewed while the host's pool was busy"
+        )
         assert not any(_expired(leases, storage, stopped, run_id) for run_id in ids), "no holder expired its lease"
     finally:
         cells_done.set()
-        await leases.shut_down()
+        await clock.run_out(leases.shut_down())
         host_pool.shutdown(wait=True)
 
 
-class _SlowRecordStore(InMemoryDocumentStore):
-    """A store whose writes of one record take a long time, as a stalled round-trip does, until :attr:`recovered`:
-    a test sets it once it has looked, so its teardown does not sit out the stalls still under way."""
+class _SlowRecordStore(ClockedStore):
+    """A store whose writes of one record do not return until the test lets them (:attr:`recovered`), as a stalled
+    round-trip does; :attr:`writing` says one is under way. A test moves time while it holds one."""
 
-    def __init__(self, slow_id: str, delay_s: float) -> None:
+    def __init__(self, slow_id: str) -> None:
         super().__init__()
         self.slow_id = slow_id
-        self.delay_s = delay_s
+        self.writing = threading.Event()
         self.recovered = threading.Event()
 
     def upsert(self, document: dict[str, Any], *, if_match: str | None = None, create_only: bool = False) -> None:
-        """Write, after the delay when the record is the slow one and the write is not its creation."""
+        """Write, once let go, when the record is the slow one and the write is not its creation."""
         if document.get("id") == self.slow_id and not create_only:
-            self.recovered.wait(self.delay_s)
+            self.writing.set()
+            self.recovered.wait(HELD_CALL_GUARD_S)
         super().upsert(document, if_match=if_match, create_only=create_only)
 
 
 async def test_one_slow_record_delays_no_other_records_renewal() -> None:
-    store = _SlowRecordStore("run-slow", 3.0)  # a stall longer than a lease
-    storage = _storage(store)
-    leases = JobLeases(storage, lease_s=LEASE_S)
+    store = _SlowRecordStore("run-slow")
+    clock = DrivenClock(store)
+    storage = EvalStorage(store)
+    leases = _leases(storage, clock)
     try:
         stopped = _held(leases, storage, ("run-slow", "run-b", "run-c"))  # the slow one is renewed first
+        await clock.waits()
 
-        await asyncio.sleep(2.8)  # past one lease: a record waiting on the slow one would have lapsed
+        # past one lease while the slow record's first renewal is held: a record waiting on it would have lapsed
+        for interval in range(1, 5):
+            at = interval * EVERY_S
+            clock.advance_to(at)
+            await until(lambda at=at: store.writing.is_set() and _renewed_at(storage, ("run-b", "run-c"), at))
 
-        assert _live(storage, "run-b") and _live(storage, "run-c")
+        assert _renewed_at(storage, ("run-slow",), 0.0), "the slow record's renewal never landed while it was held"
+        assert _live(storage, store, "run-b") and _live(storage, store, "run-c")
         assert not _expired(leases, storage, stopped, "run-b") and not _expired(leases, storage, stopped, "run-c")
     finally:
         store.recovered.set()
-        await leases.shut_down()
+        await clock.run_out(leases.shut_down())
 
 
-class _ContendedStore(InMemoryDocumentStore):
+class _ContendedStore(ClockedStore):
     """A store refusing the first ``refusals`` conditional writes of a record, as the holder's own writes make it."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: DrivenClock) -> None:
         super().__init__()
+        self.clock = clock
         self.refusals = 0
         self.landed_at: float | None = None
 
     def upsert(self, document: dict[str, Any], *, if_match: str | None = None, create_only: bool = False) -> None:
-        """Refuse a conditional write while refusals remain; note when the first one lands."""
+        """Refuse a conditional write while refusals remain; note when, on the holder's clock, the first one lands."""
         if if_match is not None:
             if self.refusals > 0:
                 self.refusals -= 1
                 raise StoreConflict("another writer moved the record")
             if self.landed_at is None:
-                self.landed_at = time.monotonic()
+                self.landed_at = self.clock()
         super().upsert(document, if_match=if_match, create_only=create_only)
 
 
 async def test_a_renewal_that_loses_its_races_is_tried_again_within_the_interval() -> None:
-    store = _ContendedStore()
-    storage = _storage(store)
-    leases = JobLeases(storage, lease_s=3.0)  # renewed every second
+    clock = DrivenClock()
+    store = _ContendedStore(clock)
+    clock.store = store
+    storage = EvalStorage(store)
+    leases = _leases(storage, clock, lease_s=3.0)  # renewed every second; a contended retry waits 1/8 to 1/4 s
     try:
         stopped = _held(leases, storage, ("run-a",))
         store.refusals = 6  # two whole renewals' attempts lost
-        started = time.monotonic()
+        await clock.waits()
 
-        await asyncio.sleep(2.4)
+        clock.advance_to(1.0)  # the first renewal: loses its three attempts, and waits a backoff
+        await until(lambda: store.refusals == 3)
+        await clock.waits(2)  # the backoff, and the renewer's next interval at 2 s
+        clock.advance_to(1.25)  # the longest backoff a 1 s interval allows: the retry loses its three too
+        await until(lambda: store.refusals == 0)
+        await clock.waits(2)
+        clock.advance_to(1.5)  # the second retry lands
 
-        assert store.landed_at is not None, "the renewal landed"
-        assert store.landed_at - started < 1.9, "after the first interval and a short backoff, not another interval"
+        await until(lambda: store.landed_at is not None)
+        assert store.landed_at == 1.5, "after the first interval and two short backoffs, not another interval"
+        assert clock.waiting() == [2.0], "the next interval had not come: the renewal was not left to it"
+        assert _renewed_at(storage, ("run-a",), 1.5, lease_s=3.0), "the lease was extended from when it landed"
         assert not _expired(leases, storage, stopped, "run-a"), "the lease the lost races delayed was not expired"
     finally:
-        await leases.shut_down()
+        await clock.run_out(leases.shut_down())
 
 
-class _HangingRenewalStore(InMemoryDocumentStore):
+class _HangingRenewalStore(ClockedStore):
     """A store whose first conditional write of one record never returns (until ``release``), as a hung hop does."""
 
     def __init__(self, hung_id: str) -> None:
@@ -201,92 +251,130 @@ class _HangingRenewalStore(InMemoryDocumentStore):
 
 async def test_a_renewal_that_never_returns_expires_its_own_record_at_the_lease_and_no_other() -> None:
     store = _HangingRenewalStore("run-hung")
-    storage = _storage(store)
-    leases = JobLeases(storage, lease_s=LEASE_S)
+    clock = DrivenClock(store)
+    storage = EvalStorage(store)
+    leases = _leases(storage, clock)
+    stopped_at: list[float] = []
+
+    def stop_hung() -> None:
+        stopped.append("run-hung")
+        stopped_at.append(clock())
+
     try:
-        stopped = _held(leases, storage, ("run-hung", "run-b"))
+        stopped = _held(leases, storage, ("run-b",))
+        _hold(leases, storage, "run-hung", stop=stop_hung)
+        await clock.waits()
 
-        # the lease, the interval its expiry check waits for, and two bounded writes of the expiry, with a margin
-        # for a loaded machine; the hung call itself is never released while this waits
-        started = time.monotonic()
-        for _ in range(100):
-            if stopped:
-                break
-            await asyncio.sleep(0.1)
+        clock.advance_to(EVERY_S)  # the first renewal: run-hung's store call hangs, given the 1 s left of its lease
+        await until(lambda: store.hung.is_set() and _renewed_at(storage, ("run-b",), EVERY_S))
+        clock.advance_to(2 * EVERY_S)
+        await until(lambda: _renewed_at(storage, ("run-b",), 2 * EVERY_S))
 
-        assert time.monotonic() - started < 2 * LEASE_S, "stopped within about one lease, not left to hang"
+        clock.advance_to(LEASE_S - 2**-10)  # just short of a whole lease unrenewed: still held
+        assert stopped == [] and not leases.fenced("run-hung"), "not a moment before its lease ran out"
+
+        clock.advance_to(LEASE_S)  # the hung call's deadline: the lease, whole and unrenewed
+        await until(lambda: bool(stopped) and bool(_expiry_faults(storage, "run-hung")))
+        await until(lambda: _renewed_at(storage, ("run-b",), LEASE_S))
+
+        assert stopped_at == [LEASE_S], "stopped at its lease exactly, not left to hang"
         assert store.hung.is_set(), "the renewal's store call is the one that hangs"
         assert stopped == ["run-hung"], "the job whose renewal hung was stopped, and only that one"
         # expired once, for its whole unrenewed lease: the expiry writes its one fault before it stops the job
         (expiry,) = _expiry_faults(storage, "run-hung")
         assert "had not returned" in expiry, f"the expiry's fault names the hung renewal: {expiry}"
         assert leases.fenced("run-hung") and not _expired(leases, storage, stopped, "run-b")
-        assert _live(storage, "run-b"), "another record's renewals went on"
+        assert _live(storage, store, "run-b"), "another record's renewals went on"
     finally:
         store.release.set()
-        await leases.shut_down()
+        await clock.run_out(leases.shut_down())
 
 
-class _RenewalRefusingSlowStore(InMemoryDocumentStore):
-    """A store that refuses every write moving one record's lease, and takes that record's other writes slowly."""
+class _RenewalRefusingHeldStore(ClockedStore):
+    """A store that refuses every write moving one record's lease, and holds that record's other writes until the
+    test lets each go (:attr:`go`), counting them as they begin (:attr:`held`)."""
 
-    def __init__(self, record_id: str, delay_s: float) -> None:
+    def __init__(self, record_id: str) -> None:
         super().__init__()
         self.record_id = record_id
-        self.delay_s = delay_s
+        self.refused = 0
+        self.held = 0
+        self.go = threading.Semaphore(0)
 
     def upsert(self, document: dict[str, Any], *, if_match: str | None = None, create_only: bool = False) -> None:
-        """Refuse a write of the record that moves its lease; take any other write of it after the delay."""
+        """Refuse a write of the record that moves its lease; hold any other write of it until let go."""
         if document.get("id") == self.record_id and not create_only:
             stored = self.get(self.record_id, str(document["scope_id"]))
             if stored is not None and stored.get("lease") != document.get("lease"):
+                self.refused += 1
                 raise RuntimeError("the store refused the renewal")
-            time.sleep(self.delay_s)
+            self.held += 1
+            if not self.go.acquire(timeout=HELD_CALL_GUARD_S):
+                raise RuntimeError("the test never let the held write go")
         super().upsert(document, if_match=if_match, create_only=create_only)
 
 
 async def test_the_last_record_held_is_still_stopped_when_its_expirys_writes_outlast_a_renewal_interval() -> None:
     """An expiry lets go of its record before it writes why; when that was the last record held, the renewer finds
     nothing held while those writes are still landing, and must not cancel the expiry before it stops the job."""
-    lease_s = 0.6
-    # each write of the expiry outlasts two renewal intervals, and stays inside the lease-long bound it is given
-    store = _RenewalRefusingSlowStore("run-last", delay_s=0.45)
-    storage = _storage(store)
-    leases = JobLeases(storage, lease_s=lease_s)
+    store = _RenewalRefusingHeldStore("run-last")
+    clock = DrivenClock(store)
+    storage = EvalStorage(store)
+    leases = _leases(storage, clock)
     try:
         stopped = _held(leases, storage, ("run-last",))
+        await clock.waits()
+        for interval in (1, 2):  # every renewal refused
+            clock.advance_to(interval * EVERY_S)
+            await until(lambda interval=interval: store.refused == interval)
+        clock.advance_to(LEASE_S)  # a whole lease since the last extension: none left to send a renewal in; expired
 
-        async with asyncio.timeout(10):
-            while not (stopped and _expiry_faults(storage, "run-last")):
-                await asyncio.sleep(0.05)
+        # each of the expiry's two writes (why, then the loss) outlasts two renewal intervals, and stays inside the
+        # lease-long bound it is given: the renewer wakes twice with nothing held while each is under way
+        for write in (1, 2):
+            await until(lambda write=write: store.held == write)
+            for _ in range(2):
+                await clock.waits(2)  # the renewer's next interval, and the bound on the write under way
+                clock.advance_to(clock.now + EVERY_S)
+                assert stopped == [], "the job is stopped once the expiry's writes are done, not before"
+            store.go.release()
+        assert store.refused == 2, "no renewal was sent with none of the lease left"
 
+        await until(lambda: bool(stopped) and bool(_expiry_faults(storage, "run-last")))
         assert stopped == ["run-last"], "the job whose renewals failed for a whole lease was stopped, once"
         assert leases.fenced("run-last") and not leases.holds("run-last")
         assert len(_expiry_faults(storage, "run-last")) == 1, "a fault says why it stopped, once"
     finally:
-        await leases.shut_down()
+        store.go.release()
+        store.go.release()
+        await clock.run_out(leases.shut_down())
 
 
 async def test_a_renewal_that_lands_late_says_how_late_and_why(caplog: pytest.LogCaptureFixture) -> None:
-    store = _SlowRecordStore("run-slow", 0.8)  # its renewal's write lands well past one interval, inside the lease
-    storage = _storage(store)
-    leases = JobLeases(storage, lease_s=LEASE_S)
+    store = _SlowRecordStore("run-slow")
+    clock = DrivenClock(store)
+    storage = EvalStorage(store)
+    leases = _leases(storage, clock)
     try:
         with caplog.at_level(logging.WARNING, logger="threetears.evals.kernel.job_leases"):
             for run_id in ("run-slow", "run-b"):
                 _hold(leases, storage, run_id)
-            await asyncio.sleep(1.7)  # the slow renewal, due at one interval, lands about 0.8 s later
+            await clock.waits()
+            clock.advance_to(EVERY_S)  # the slow record's renewal is sent on time, and its store call is held
+            await until(lambda: store.writing.is_set() and _renewed_at(storage, ("run-b",), EVERY_S))
+            clock.advance_to(2 * EVERY_S)  # a whole interval later, the held call returns
+            await until(lambda: _renewed_at(storage, ("run-b",), 2 * EVERY_S))
+            store.recovered.set()
+            await until(lambda: any("renewal landed late" in record.getMessage() for record in caplog.records))
 
         late = [record.getMessage() for record in caplog.records if "renewal landed late" in record.getMessage()]
         assert len(late) == 1 and "run=run-slow" in late[0], f"one line, for the late renewal only: {late}"
-        assert f"against a {LEASE_S / 3:.1f}s renewal interval and a {LEASE_S:.1f}s lease" in late[0]
-        # the line names all three waits; which one was slow is the point, not how slow a loaded box made it
-        waits = re.search(
-            r"the loop's wait (\d+\.\d\d)s, the lease pool's wait (\d+\.\d\d)s, the store call (\d+\.\d\d)s", late[0]
-        )
-        assert waits is not None, late[0]
-        loop_wait, pool_wait, store_wait = (float(value) for value in waits.groups())
-        assert store_wait > max(loop_wait, pool_wait), f"the store call is the slow one: {late[0]}"
+        # two intervals since the hold extended it; sent the moment it was due, started at once, and the store call
+        # took the interval the test held it for: which wait was the slow one is exact, not read off a loaded box
+        assert (
+            "1.0s since the lease was last extended, against a 0.5s renewal interval and a 1.5s lease; the loop's "
+            "wait 0.00s, the lease pool's wait 0.00s, the store call 0.50s"
+        ) in late[0], late[0]
     finally:
         store.recovered.set()
-        await leases.shut_down()
+        await clock.run_out(leases.shut_down())

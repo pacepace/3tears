@@ -100,3 +100,67 @@ class TestTheBracketReachesTheSource:
         source = _Older()
         await advance_recording(source, "t", None, keys_unknown=True, noted_between=_BRACKET)  # type: ignore[arg-type]
         assert source.calls == [{"keys_unknown": True}]
+
+
+class TestARestoredRecordSaysSo:
+    """``restored`` (EpochChange.restored): a restored change log's record, keys unknown with its bracket, no file and
+    no scopes; stored only when set, ignored by a reader built before it, read as not restored on any other form."""
+
+    def test_a_restored_body_reads_back_restored(self) -> None:
+        body = epoch_change_body("lsf_runs", None, keys_unknown=True, noted_between=_BRACKET, restored=True)
+        record = read_epoch_change_body(body, "lsf_runs", "inc:7")
+        assert record.restored and record.keys_unknown and record.noted_between == _BRACKET
+
+    def test_an_unmarked_body_is_unchanged_and_reads_back_not_restored(self) -> None:
+        body = epoch_change_body("lsf_runs", None, keys_unknown=True, noted_between=_BRACKET)
+        assert b"restored" not in body
+        assert not read_epoch_change_body(body, "lsf_runs", "inc:7").restored
+
+    def test_a_reader_built_before_the_field_reads_a_restored_record_as_keys_unknown_with_its_bracket(self) -> None:
+        class _OldBody(BaseModel):
+            table: str
+            whole_table: bool = False
+            keys_unknown: bool = False
+            rows: list[ChangedRow] = []
+            noted_between: tuple[datetime, datetime] | None = None
+
+        old = _OldBody.model_validate_json(
+            epoch_change_body("lsf_runs", None, keys_unknown=True, noted_between=_BRACKET, restored=True)
+        )
+        assert old.keys_unknown and old.noted_between == _BRACKET and not old.rows
+
+    @pytest.mark.parametrize(
+        "form",
+        [
+            {"keys_unknown": True},
+            {"keys_unknown": True, "noted_between": _BRACKET, "delta_file": "lsf_runs/w1.arrow"},
+            {"keys_unknown": True, "noted_between": _BRACKET, "scopes": ["state:VA"]},
+            {"rows": [ChangedRow(ids=["1"])]},
+            {"whole_table": True},
+        ],
+        ids=["no_bracket", "a_file", "scopes", "rows", "whole"],
+    )
+    def test_restored_on_any_other_form_is_refused(self, form: dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match="restored record"):
+            EpochChange(table="lsf_runs", token="inc:7", restored=True, **form)
+
+    def test_restored_on_any_other_body_form_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="restored record"):
+            epoch_change_body("lsf_runs", None, keys_unknown=True, restored=True)
+        with pytest.raises(ValueError, match="restored record"):
+            epoch_change_body(
+                "lsf_runs",
+                None,
+                keys_unknown=True,
+                noted_between=_BRACKET,
+                delta_file="lsf_runs/w1.arrow",
+                restored=True,
+            )
+
+    def test_restored_stored_on_another_form_is_read_as_not_restored(self) -> None:
+        body = epoch_change_body(
+            "lsf_runs", None, keys_unknown=True, noted_between=_BRACKET, delta_file="lsf_runs/w1.arrow"
+        )
+        stored = body[:-1] + b',"restored":true}'
+        record = read_epoch_change_body(stored, "lsf_runs", "inc:7")
+        assert not record.restored and record.delta_file == "lsf_runs/w1.arrow"

@@ -2891,6 +2891,25 @@ async def test_a_re_grade_refused_after_it_took_the_guard_releases_it() -> None:
     assert landed.claim_fingerprints == {_CRITERION: today}
 
 
+async def test_a_re_grade_cancelled_again_while_it_exits_still_releases_its_guard() -> None:
+    """A re-grade parked holding the guard is cancelled, and cancelled again as its exit stops the guard's renewal.
+
+    Red if the second cancel cut the exit short of the release: the guard would stay held, and every re-grade of the
+    result would be refused by name until its lease lapsed."""
+    park = _Park()
+    host, earlier, _, _ = await _ground_lost_earlier(_FakeClaimsJudge(script={"claim_listing": [park]}))
+    parked = asyncio.create_task(rejudge_result(host, earlier.id, "u", claims_definition="current"))
+    await park.reached.wait()
+    parked.cancel()
+    await asyncio.sleep(0)  # the first cancel reaches the parked grade, and the guard's exit stops its renewal
+    parked.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await parked
+
+    assert _guard(host, earlier.id).holding is None, "released though its exit was cancelled"
+
+
 async def test_an_applied_regrade_takes_the_guard_once_through_rejudge_result() -> None:
     """An applied re-grade is refused by name while another re-grade holds the result, and applies once it holds the
     guard itself.

@@ -518,6 +518,7 @@ class _BroadcastingNats(_Nats):
         queue: str | None = None,
         max_in_flight: int | None = None,
         deadletter_on_failure: bool = True,
+        one_of_several_answerers: bool = False,
     ) -> FakeSubscription:
         entry: tuple[Any, Any] = (cb, message_type)
         self._listening.append(entry)

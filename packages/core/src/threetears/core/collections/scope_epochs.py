@@ -547,6 +547,10 @@ class EpochSnapshot:
     :ivar lanes: the lanes the table records (their records read), whether writing or not
     :ivar holders: every pending row by its key, its ``pending``: a scope's own (the default lane's touch or withhold) and
         each lane's mark (``*lane:<name>|<scope>``); :attr:`pending` and :attr:`withheld` are read from them
+    :ivar lane_epochs: each lane row's epoch, by its key: a mark's is its lane's last commit epoch of the scope it names
+        (``_move_lane`` sets it), a lane's record its lane's last commit epoch; 0 before the lane first commits it. Kept
+        for the copy that applies finished loads under a write (:func:`~threetears.core.collections.complete_copy.committed_bounds`):
+        each lane's own commit epoch says which of its writes finished a scope another lane's commit moved since
     """
 
     version: int
@@ -560,6 +564,7 @@ class EpochSnapshot:
     writes_since: Mapping[str | None, datetime] = field(default_factory=frozen)
     lanes: frozenset[str] = frozenset()
     holders: Mapping[str, int] = field(default_factory=frozen)
+    lane_epochs: Mapping[str, int] = field(default_factory=frozen)
 
     def epoch(self, scope: str) -> int:
         """one scope's epoch; 0 for a scope no write has changed.
@@ -770,9 +775,9 @@ class ScopeEpochs:
         page, so the statement answers no more than a page (the rail answers at most ``L3_RAIL_ROW_CAP`` rows a
         statement and drops the rest without saying so). The legs are one snapshot, so a scope both pending and moved
         is the same row in both. A leg that filled its half (a change of perhaps more scopes than that) has both scope
-        legs read again whole, a keyset page a statement through the same indexes, the pending ones first: a scope a
-        commit moves in between is then read moved by the epoch leg after, as one read paging through every changed
-        scope took it. :data:`WHOLE` is kept from the first statement alone, so a commit landing after it moves its
+        legs continued past the statement's last row of each, a keyset page a statement through the same indexes, the
+        pending ones first: a scope a commit moves in between is then read moved by the epoch leg after, as one read
+        paging through every changed scope took it. :data:`WHOLE` is kept from the first statement alone, so a commit landing after it moves its
         scopes past the version kept, and the next read takes them.
 
         WHY legs (d1, 2026-11-14): the one statement this was (``WHERE scope = '*' OR pending IS NOT NULL OR epoch >
@@ -801,23 +806,38 @@ class ScopeEpochs:
         for row in found:
             legs[int(row["later"])].append(row)
         if max(len(legs[1]), len(legs[2])) >= half:
-            legs[1] = await keyset_rows(
+            # each scope leg continued past the last row the statement read of it, never read again from its start
+            # (both legs were read again whole, the statement's rows thrown away). The pending leg first,
+            # then the epoch leg past its own cut even when it did not fill: a scope a commit moves in between leaves
+            # the pending leg and is read moved by the epoch leg, as one read paging through every changed scope took
+            # it. Past a place by the leading bound and its expansion, so YugabyteDB's range index seeks it as
+            # PostgreSQL's does
+            pending_past = (Fragment('t."scope" > $1', (str(legs[1][-1]["scope"]),)),) if legs[1] else ()
+            epoch_past: tuple[Fragment, ...] = ()
+            if legs[2]:
+                cut_epoch, cut_scope = int(legs[2][-1]["epoch"]), str(legs[2][-1]["scope"])
+                epoch_past = (
+                    Fragment(
+                        't."epoch" >= $1 AND (t."epoch" > $2 OR t."scope" > $3)', (cut_epoch, cut_epoch, cut_scope)
+                    ),
+                )
+            legs[1] = legs[1] + await keyset_rows(
                 l3,
                 self.table_name,
                 columns=_COLUMNS,
                 by={},
                 order=[Sort("scope")],
                 page=self._page_size,
-                where=[Fragment('t."pending" IS NOT NULL')],
+                where=[Fragment('t."pending" IS NOT NULL'), *pending_past],
             )
-            legs[2] = await keyset_rows(
+            legs[2] = legs[2] + await keyset_rows(
                 l3,
                 self.table_name,
                 columns=_COLUMNS,
                 by={},
                 order=[Sort("epoch", cast="bigint"), Sort("scope")],
                 page=self._page_size,
-                where=[Fragment('t."epoch" > $1', (since,))],
+                where=[Fragment('t."epoch" > $1', (since,)), *epoch_past],
             )
         changed: dict[str, dict[str, Any]] = {}
         for leg, rows in enumerate(legs):
@@ -940,6 +960,10 @@ class ScopeEpochs:
                 epochs=snapshot.epochs,
                 pending=snapshot.pending,
                 version=snapshot.version,
+                holders=snapshot.holders,
+                lane_epochs=snapshot.lane_epochs,
+                writes=snapshot.writes,
+                laned=self._laned(),
             )
             stalled = seconds is not None and seconds > STALLED_WRITE_SECONDS
             # a write that began long ago and never committed is one that died: say so, with its age
@@ -1653,7 +1677,8 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
     what a whole read would. The maps it builds are this call's own; the snapshot holds read-only copies.
 
     A lane's record names its write in progress, and a lane's mark holds the scope it names pending (the module's
-    "Lanes"); neither is a scope of its own.
+    "Lanes"); neither is a scope of its own. Each keeps its epoch, its lane's last commit
+    (:attr:`EpochSnapshot.lane_epochs`).
 
     :param rows: the rows, in order
     :ptype rows: Iterable[Mapping[str, Any]]
@@ -1669,6 +1694,7 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
     writes: dict[str | None, int] = {} if held is None else dict(held.writes)
     since: dict[str | None, datetime] = {} if held is None else dict(held.writes_since)
     lanes: set[str] = set() if held is None else set(held.lanes)
+    lane_epochs: dict[str, int] = {} if held is None else dict(held.lane_epochs)
     for row in rows:
         scope = str(row["scope"])
         before = None if row["previous_epoch"] is None else int(row["previous_epoch"])
@@ -1679,6 +1705,7 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
                 previous[scope] = before
             else:
                 lanes.add(lane)  # type: ignore[arg-type]
+                lane_epochs[scope] = int(row["epoch"])
             if row["writing"] is None:
                 writes.pop(lane, None)
                 since.pop(lane, None)
@@ -1692,6 +1719,7 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
             holders.pop(scope, None)
         if scope.startswith(_LANE_PREFIX):
             lanes.add(_lane_row(scope)[0])
+            lane_epochs[scope] = int(row["epoch"])
             continue
         if int(row["epoch"]) > 0:
             epochs[scope] = int(row["epoch"])
@@ -1717,6 +1745,7 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
         writes_since=frozen(since),
         lanes=frozenset(lanes),
         holders=frozen(holders),
+        lane_epochs=frozen(lane_epochs),
     )
 
 

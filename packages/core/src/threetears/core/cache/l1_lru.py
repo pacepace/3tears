@@ -1,7 +1,7 @@
 """The SQLite L1's bound: a byte budget per process, least-recently-used eviction of ``EVICTABLE`` tables only.
 
-**Why** (Pace, 2026-11-15: "this L1 should have LRU as well"; "some tables can't be LRU'd"). The L1 is a file on
-``/dev/shm`` (:mod:`~threetears.core.cache.l1_file`), and tmpfs pages are the container's memory: a size cannot be
+**Why** (Pace, 2026-11-15: this L1 gets LRU eviction too, and some tables cannot be evicted). The L1 is a file
+on ``/dev/shm`` (:mod:`~threetears.core.cache.l1_file`), and tmpfs pages are the container's memory: a size cannot be
 right while any table grows without a cap. So every L1 table declares its policy where it is declared
 (:mod:`threetears.core.eviction`: ``EVICTABLE`` or ``KEEP``, with why, no default), and the process holds its L1
 under one byte budget:

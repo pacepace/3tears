@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Self
 
 from threetears.evals.kernel.errors import ConflictError
 from threetears.evals.kernel.job_leases import LEASE_WRITE_ATTEMPTS
-from threetears.evals.kernel.offload import run_blocking
+from threetears.evals.kernel.offload import run_blocking, wait_through_cancellation
 from threetears.evals.schema.job_lease import DEFAULT_JOB_LEASE_S, JOB_LEASE_RENEWAL_FRACTION, JobLease
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.regrade_guard import EvalRegradeGuard, regrade_guard_doc_id
@@ -181,20 +181,39 @@ class RegradeGuard:
     async def __aexit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> None:
-        """Stop renewing and release the guard, however the re-grade ended; a failed release is logged, not raised."""
-        if self._renewal is not None:
-            self._renewal.cancel()
-            await asyncio.gather(self._renewal, return_exceptions=True)
+        """Stop renewing and release the guard, however the re-grade ended; a failed release is logged, not raised.
+
+        The release is made even when this exit is itself cancelled, while the renewal stops or while the release is
+        written: a guard left held refuses every re-grade of the result for up to a lease. That cancellation is raised
+        once the release has ended.
+
+        :raises asyncio.CancelledError: The exit was cancelled; the guard was released first.
+        """
         try:
-            await run_blocking(self._executor, _release, self._storage, self._result_id, self._scope_id, self._holder)
-        except Exception as failed:
-            # The re-grade's own outcome stands; the guard frees itself when its lease lapses, within one lease.
-            contain(
-                failed,
-                log=log,
-                what=f"eval.regrade_guard result={self._result_id} could not be released; it lapses within one lease",
-                level="error",
+            if self._renewal is not None:
+                self._renewal.cancel()
+                # ``asyncio.wait`` never raises the renewal's own outcome, so a CancelledError here is this exit's own.
+                await asyncio.wait([self._renewal])
+        finally:
+            release = asyncio.ensure_future(
+                run_blocking(self._executor, _release, self._storage, self._result_id, self._scope_id, self._holder)
             )
+            cancelled = await wait_through_cancellation(release)
+            failed = release.exception()
+            if failed is not None and not isinstance(failed, Exception):
+                raise failed  # an interpreter exit, not a failed write: nothing to contain
+            if failed is not None:
+                # The re-grade's own outcome stands; the guard frees itself when its lease lapses, within one lease.
+                contain(
+                    failed,
+                    log=log,
+                    what=(
+                        f"eval.regrade_guard result={self._result_id} could not be released; it lapses within one lease"
+                    ),
+                    level="error",
+                )
+            if cancelled:
+                raise asyncio.CancelledError
 
     async def confirm(self, *, stored: str) -> None:
         """Extend the guard as its holder just before a write, or refuse the write.

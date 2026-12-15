@@ -32,8 +32,8 @@ column-tenancy table's rows whose tenant column names it; an undeclared table's 
 platform schema). Or every tenant's (an operator's check, a platform process that caches every tenant's rows).
 
 **What a row carries.** Its key's values as text (a ``timestamptz`` as its UTC instant), and every declared
-invalidation column its restore declaration names (a column tenancy's tenant column among them): what the restore's
-records carry (:func:`~threetears.core.collections.table_restore.TableChanges`), as the change notes did. Each move of a
+invalidation column its restore declaration names (a column tenancy's tenant column among them), as the change notes
+carried them. Each move of a
 stamped row in the range (``TableSchema.moveable``) is a row of the moves table naming the key with the values and the
 tenant the row left: the followers of each old tenant and old value hear it, as the ring's old-row note had them, a row
 moved twice in the range once for each tenant it left.

@@ -34,6 +34,7 @@ from threetears.core.data.migrations import (
 )
 from threetears.core.data.migrations.ring_cutover import RING_TABLE, RING_TABLES, RingDropped, drop_ring_on
 from threetears.core.ddl.keeper_marks import MARKS_TABLE
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 
 pytestmark = pytest.mark.integration
 
@@ -65,7 +66,7 @@ _ROWS: Final = 25
 @pytest.fixture(scope="session")
 def db_image() -> str:
     """pin pgvector/pg16 to match the rest of the core integration suite."""
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 def _with_database(url: str, database: str) -> str:

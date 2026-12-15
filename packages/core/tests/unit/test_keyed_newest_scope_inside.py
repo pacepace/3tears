@@ -214,13 +214,14 @@ class TestReadsJudgeTheScopeInside:
             reader, _TABLE, names, ["race_id", "geo_id"], where={"state": "PA"}, where_any=where_any
         )
         assert _read(rows) == {(1, "a"): 2}
-        chosen = _chosen(reader.statements[-1])
+        # the last page, not the last statement: a PostgreSQL page is followed by its floor read again
+        chosen = _chosen([sql for sql in reader.statements if "SELECT DISTINCT ON" in sql][-1])
         assert '"state" = $1' in chosen and '"geo_id" = ANY(' in chosen
         arrow = await read_l3_arrow(
             reader, _TABLE, _COLUMNS, ["race_id", "geo_id"], where={"state": "PA"}, where_any=where_any
         )
         assert _read(arrow.to_pylist()) == {(1, "a"): 2}
-        assert '"state" = $1' in _chosen(reader.statements[-1])
+        assert '"state" = $1' in _chosen([sql for sql in reader.statements if "SELECT DISTINCT ON" in sql][-1])
 
     async def test_a_keyset_page_of_a_state(self, db: duckdb.DuckDBPyConnection) -> None:
         """Flips if a key-ordered page of a state leaves the state pin outside its DISTINCT ON."""
@@ -397,7 +398,10 @@ class TestAPageInItsOwnOrder:
                 )
             ]
             assert _read(pa.concat_tables(pages).to_pylist()) == expected
-            assert all('DISTINCT ON (t."state", t."geo_id", t."race_id")' in sql for sql in reader.statements[1:])
+            # the pages: every statement reading the table (beside the dialect's probe and the reset floor's read)
+            pages = [sql for sql in reader.statements if f'FROM "{_TABLE}"' in sql]
+            assert len(pages) >= len(expected) // 3, reader.statements
+            assert all('DISTINCT ON (t."state", t."geo_id", t."race_id")' in sql for sql in pages)
         finally:
             conn.close()
 

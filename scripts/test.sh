@@ -303,7 +303,8 @@ elif [ -n "$PACKAGE" ]; then
     uv run pytest "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
 else
     # Mirror the CI workflow's invocation (`packages/ tests/` with
-    # ``-m "not integration"``). The agent-namespace move
+    # ``-m "not integration"``, less the statistics certification's ``long_simulation`` shards, as the pool's unit
+    # suite leaves them out). The agent-namespace move
     # (agent-memory -> agent/memory, etc.) means hard-coded per-
     # package paths drift; pointing at ``packages/`` lets pytest's
     # rootdir + collection rules pick up every package's tests.
@@ -313,7 +314,7 @@ else
     # under a debugger.
     if [ -n "$local_only" ] || [ -n "$user_marks" ]; then
         # the caller selects with -m or sets an environment gate: run exactly what was asked
-        uv run pytest packages/ tests/ -m "not integration" -n 4 --dist loadgroup ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+        uv run pytest packages/ tests/ -m "not integration and not long_simulation" -n 4 --dist loadgroup ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
     else
         # the event loop's wall-clock tests run apart and serially, as scripts/ci-unit-tests.sh runs
         # them: beside four busy workers the kernel preempts the thread holding the interpreter lock,
@@ -327,7 +328,7 @@ else
             esac
         done
         status=0
-        uv run pytest packages/ tests/ -m "not integration and not loop_timing" -n 4 --dist loadgroup \
+        uv run pytest packages/ tests/ -m "not integration and not loop_timing and not long_simulation" -n 4 --dist loadgroup \
             ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || status=$?
         timing=0
         uv run pytest packages/ tests/ -m "loop_timing and not integration" -n 0 \

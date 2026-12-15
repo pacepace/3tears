@@ -29,7 +29,7 @@ from typing import Annotated, Any, Protocol
 import pyarrow as pa
 import pyarrow.ipc as ipc
 
-from threetears.core.cache.duckdb import DuckDBBackend, StagedChange
+from threetears.core.cache.duckdb import DuckDBBackend, StagedChange, fetch_arrow_sized
 from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.copy_parts import PartDeclaration, PartRule, part_rules
 from threetears.core.collections.copy_queries import CopyQueries
@@ -105,7 +105,8 @@ class PublishedCopy:
                 ).fetchall()
                 names = tuple(str(row[0]) for row in found)
             tables: dict[str, Any] = {
-                name: cursor.execute(f"SELECT * FROM {quote_identifier(name)}").fetch_arrow_table()  # noqa: S608
+                # right-sized, never DuckDB's one million-row batch per table (cache.duckdb.fetch_arrow_sized)
+                name: fetch_arrow_sized(cursor.execute(f"SELECT * FROM {quote_identifier(name)}"))  # noqa: S608
                 for name in names
             }
             mark = self.backend.staged_mark(cursor)
@@ -321,8 +322,13 @@ class SharedCopy:
                 self.store, schemas, held, hooks=hooks, preload=preload, declared=declared, columns=columns
             )
         )
-        #: the follower's query pool over the store
-        self.queries = CopyQueries(self.store, workers=workers)
+        #: the follower's query pool over the store, given each located table's locator column from the copy's rules
+        #: (a keyed read of a table keyed without its scope finds its parts through it, ``CopyQueries.lookup``)
+        self.queries = CopyQueries(
+            self.store,
+            workers=workers,
+            locators={name: rule.locator for name, rule in held.items() if rule.locator is not None},
+        )
         _OPEN.append(self)
 
     async def started(self) -> SharedCopy:

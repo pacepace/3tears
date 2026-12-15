@@ -588,3 +588,36 @@ now, by lowering its gate target to about its current count (407,505 could-have-
 declared path (3tears' `.cache/**`) don't key a result, for stores that revalidate their tracked inputs on every
 lookup. Owner: "yes great idea". (2) File per-package parametrization of the per-file enforcement gates, built after
 tier 2 is confirmed. Owner: "yes file".
+
+**2026-12-13 (#1502: Postgres keyset pages).** The owner said "yes file and fix" and, on a 0.96.8, "Not yet, open
+PR against develop": the fix to the versioned keyset read's Postgres plan (`test_reads_by_key_at_night_size`, red
+since 0.96.6) lands by its own PR into develop and is merged into #1447's branch; no release-line patch for now.
+Plan: `.prawduct/artifacts/build-plan-keyset-postgres-page-plan.md`.
+
+**2026-12-14 (stranded local branches).** The 9 `wip/*-20261214` branches, `chore/suite-report` and
+`worktree-agent-a092d22137dd44bf1` are pushed to origin as they are, then deleted locally. Owner: "yes push then delete".
+
+**2026-12-15 (merges and memo grant).** (1) Merge #1509 (#1502's keyset fix) and #1447 (main 0.96.6 into develop) into
+`develop`; #1447's remaining reds (#1511, #1508, #1514) stay filed apart. (2) When the pool runs the testament
+release carrying #1586, add `[cache] memo = [".cache/enforcement-scans/**"]` to `.testament.toml`, run a census and
+grant the memo class (`testament cache serve2 --project 3tears --suite default --memo`). Owner: "Yes to both please".
+
+**2026-12-15 (#1447's reload red; evals/main prep).** (1) Fix #1447's new unit red
+`test_volume_full_reload_pieces` (its async test builds the fulls on the loop and trips the stall guard, ~1 run in 3)
+on #1447's branch, not file it and merge past. (2) Resolve evals/main's conflicts with develop now, against #1447's
+tip, on a separate prep branch, leaving `evals/main` untouched until #1447 lands; the PR into develop is opened, not
+merged. Owner: "Yes to all".
+
+**2026-12-15 (evals/main is the core branch).** We do not merge into `develop` or `main`; `evals/main` is the core evals
+branch, and main or develop is merged back into it instead. This supersedes the 2026-12-15 #1509/#1447 merge ruling and
+the prep ruling's "PR into develop": the prep branch `merge/develop-into-evals-main` (which carries evals/main, develop,
+main, #1447 and #1509) is merged into `evals/main` with a merge commit, and no PR into develop is opened. Owner: "For
+1447 we can merge main or develop back into evals/main, but we can't merge to develop or main. We're working on
+evals/main as our core evals branch."
+
+**2026-12-15 (one evals PR into develop).** Amends the ruling above: #1509 is merged into `evals/main`, and #1447 is
+updated to carry the whole evals line so there is one single evals PR into `develop` (opened and kept current, not
+merged by us). Done by retargeting #1509 at `evals/main` before evals/main takes the prep branch (GitHub then records
+#1509 merged), and by pushing evals/main's tip to #1447's branch `merge/main-0966-into-develop` (a fast-forward: its
+head is already in the prep branch), with #1447 retitled and described as the evals line. Owner: "Can we merge 1509 to
+evals/main and update 1447 so we have one single evals pr to develop?"
