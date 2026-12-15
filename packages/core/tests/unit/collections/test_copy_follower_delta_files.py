@@ -3439,7 +3439,11 @@ async def test_a_write_holding_every_state_keeps_the_changes_heard_in_their_file
     assert follower.status().pending == {_TABLE: 20 * _HELD_ROWS}
     assert follower.status().held_files == {_TABLE: 20}
     assert "held_files_job" not in _WORKERS.jobs[jobs:], "a file of a held state was read to be put back"
-    assert all(row[2] == row[1] for row in _copy(backend) if row[0] == "VA"), "a held state was applied"
+    # the copy's 200,000 rows read into Python and sorted: on a thread, as _same_now reads them (on the loop it held
+    # one turn 0.274 s of loop-thread CPU in the pool, 2026-12-14; 0.08-0.16 s a take alone, on the base before
+    # 990cba067's copy marks and after alike: the test's own read, no copy code)
+    held_rows = await asyncio.to_thread(_copy, backend)
+    assert all(row[2] == row[1] for row in held_rows if row[0] == "VA"), "a held state was applied"
     lock.held = None
     lock.commit("state:VA")
     await _until_current(follower)
