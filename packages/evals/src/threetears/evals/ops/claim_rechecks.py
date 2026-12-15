@@ -423,8 +423,8 @@ async def claim_recheck(
         eval_host.blocking_executor, _plan, eval_host, scope_id, criterion, campaign_id, run_ids, aspect
     )
     client = eval_host.completion_clients("a claims re-check")("judge", judge_model)
-    price = query_price(port, None)
     try:
+        price = query_price(port, None)
         if not plan.cells:
             why = "; ".join(plan.left_out) or "no graded claim reads unverifiable"
             raise ValidationFailedError(
