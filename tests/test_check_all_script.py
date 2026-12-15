@@ -212,6 +212,23 @@ def test_a_failing_integration_test_stops_the_gate_at_once(tmp_path: Path) -> No
     assert run.seconds < 30
 
 
+def test_a_pool_run_whose_shell_dies_without_a_status_is_a_red_not_a_hang(tmp_path: Path) -> None:
+    """a pool run killed outright (SIGKILL, the OOM killer) writes no status file; the gate reads it as red and ends,
+    rather than polling for a file that will never come.
+
+    The unit step kills the shell check-all backgrounded it in, its parent, before that shell can write the status.
+
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :return: nothing
+    :rtype: None
+    """
+    run = _check_all(tmp_path, test_sh_exit=0, bodies={"test.sh": 'kill -KILL "$PPID"'})
+    assert run.returncode == 1
+    assert "the unit suite's run left no exit status" in run.output
+    assert "unit suite failed (exit 1)" in run.output
+
+
 def _alive(pid: int) -> bool:
     """Whether process ``pid`` still runs (a zombie, ended and waiting to be reaped, does not).
 

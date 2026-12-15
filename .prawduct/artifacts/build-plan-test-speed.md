@@ -4,7 +4,7 @@ version: 1
 scope: test-speed
 branch: chore/test-speed
 base: evals/main
-partition: "Chunks 01-04 in parallel: 01 by the main session on chore/test-speed; 02, 03 and 04 each by one Opus builder in an isolated worktree reset to chore/test-speed's tip after this plan's commit. The main session integrates their branches on chore/test-speed, runs the Critic per chunk and the boundary suite, and merges into evals/main. Chunks 05 and 06 follow in a later session, after 01-02 land (06 per the ruling's order). Chunk 07 (owner ruling 2026-12-15, testament areas) by one Opus builder in an isolated worktree once Chunk 01's review clears, since it changes the same gate script."
+partition: "Chunks 01-04 in parallel: 01 by the main session on chore/test-speed; 02, 03 and 04 each by one Opus builder in an isolated worktree reset to chore/test-speed's tip after this plan's commit. The main session integrates their branches on chore/test-speed, runs the Critic per chunk and the boundary suite, and merges into evals/main. Chunks 05 and 06 follow in a later session, after 01-02 land (06 per the ruling's order). Chunk 07 (owner ruling 2026-12-15, testament areas) by one Opus builder in an isolated worktree once Chunk 01's review clears, since it changes the same gate script. Chunk 08 (owner rulings 2026-12-15, tier-2 footprints and lazy __dir__) by one Opus builder in an isolated worktree from 884c39f8e; it touches conftest.py, tests/clock_isolation.py and the lazy packages' __init__s, which no other chunk does."
 last_validated: 2026-12-15
 ---
 
@@ -47,7 +47,9 @@ GitHub's shared runner, and a serial `check` that stops at the unit verdict befo
    `*.sql`, `.testament.toml`, or a test file marking a test `integration` wherever it lives (read by
    `scripts/integration_marks.py`). The nearest base, not develop, because an evals branch is thousands of commits past
    develop and would always match. When it cannot tell, the suites run. Known gap: SQL composed in a package's
-   collection modules outside those paths; the nightly and boundary runs cover it.
+   collection modules outside those paths; the nightly and boundary runs cover it. The nightly runs only once
+   `yugabyte-nightly.yml` reaches develop, which this plan does not merge into. Until then, this plan's merge into
+   evals/main runs `check-all.sh --boundary`, and the gap stands between boundaries.
 2. The rule lives in one place, `scripts/gate_scope.py` (`test-integration.sh` runs it and prints its answer, dry run
    included), held by `tests/test_test_integration_script.py` over a miniature git repo, without the pool.
 3. The release-records reds (`test_api_surface`'s newest-tag checks, the changelog ledger) are **not** changed. My
@@ -95,7 +97,10 @@ merging into `develop` or `main`; a release.
 - `.testament.toml`: `[suites.default.retry] failed = 1`, with its why.
 - `packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it`
   (21% failure rate, 7 incidents in 7 days): root cause found and fixed in code or test, never by loosening its bound.
-- Backlog items for the other flakes `testament report --suite default --since 7d` lists.
+- Backlog items for the other flakes `testament report --suite default --since 7d` lists. Filed one per test: #1529 to
+  #1541 (#1495 already held the report-forms key walk), and #1542 to #1544 for the three that passed only on the retry
+  in the whole-suite run of 2026-12-15T16:18Z. Follow-ups: #1526 (the held-files and held-cap tests' cost), #1527
+  (`CopyFollower._take_files_of` holds the loop across records) and #1528 (the testament client upgrade).
 
 ### Chunk 04: CI's integration job green on a clean tree, and the release-records step
 
@@ -147,20 +152,23 @@ live services), so a declared area is the only change-based selection they can h
 
 ### Chunk 08: each unit test's footprint is what it reaches
 
-Owner ruling 2026-12-15 (tier-2 footprints). `conftest.py`'s `pytest_collection_finish` resolves the lazy names of
-every loaded threetears package outside any test (`_resolve_lazy_attributes`, `tests/clock_isolation.resolve_lazy_names`).
-testament records code run there as part of every later test's process, so each lazily served submodule joins every
-test's closure. A change to any of them then reruns tests that never use it, and `areas check` reports most of the tree
-as read by every area (brookstalley/testament#1603).
+Owner rulings 2026-12-15 (tier-2 footprints) and (lazy __dir__). testament keeps an import edge per (project, importer
+blob, target) for 14 days and follows it from every closure that reaches the importer. So any pass that reads every
+lazy name records `pkg/__init__` → every lazy submodule, and every test reaching that `__init__` carries them all:
+`conftest.py`'s `pytest_collection_finish` (`_resolve_lazy_attributes`, `tests/clock_isolation.resolve_lazy_names`),
+`clock_isolation`'s per-test resolver, and the autouse `_lazy_attributes_resolved_outside_any_freeze`. The resolvers
+exist because freezegun's start reads `dir()` of every loaded module, and a lazy package's `__dir__` lists its lazy
+names, so the walk imports them under the fake clock (brookstalley/testament#1603).
 
-- Measure first: `tier2_touched` and `report.cache.touched` on the unit suite over recent runs, and one test's closure
-  size before and after. The chunk proceeds only if the narrowing moves them. The numbers go in the chunk's review.
-- Narrow the resolution so the names it pulls in are attributed to the tests that need them. Options include a
-  conftest-scoped fixture per package, or resolving only what the batch's own test modules import. Keep the
-  guarantee: no import runs under a frozen clock. `threetears.core.collections.epoch_change` is the known case. The
-  other one-time costs in the hook (the first freeze, Pillow, DuckDB, pyarrow) stay where they are, unless they too
-  widen closures.
-- Tests: the existing clock-isolation tests stay green unchanged, and a test proves a lazy name first read inside a
-  freeze still never imports under it.
-- Verification: `testament areas check --suite default --since 1d` shows fewer missed files per area, and a unit
-  run after an unrelated one-module change reruns fewer tests by tier 2.
+- Delete `__dir__` from the 15 lazily served package `__init__`s, so `dir()` lists only loaded names and a freeze's walk
+  imports nothing. Then remove every lazy-name resolver. The other one-time costs in `pytest_collection_finish` (the
+  first freeze, Pillow, DuckDB, pyarrow) stay.
+- Accepted by the ruling: `dir()` and tab completion no longer list lazy names (imports and `__all__` are unchanged; a
+  CHANGELOG line says so). The 7 contract probes that derived the lazy surface from `dir()` derive it from
+  `__all__`/`TYPE_CHECKING`, and say what they can no longer see. A lazy name first read under a running freeze fails
+  in that test rather than being guarded.
+- Tests: `tests/enforcement/test_clock_isolation.py` green with no resolver; a test that a freeze's start imports nothing
+  from any lazy package, failing against the old `__dir__`; the tests that read a lazy name under a freeze, run named.
+- Measure: baseline `areas check --suite default --since 1d` missed per area (evals 3702, enforcement 5521, core 1620,
+  agent 1140, platform 4032) and the same-inputs serve rate (6.3%); the same after the merge, once the old edges age out
+  (at once for each changed `__init__` blob).

@@ -1070,6 +1070,22 @@ class TestTheYugabyteDBSuitesRunWhereTheChangeReachesTheDatabase:
             in (run.stderr)
         )
 
+    def test_a_scope_check_that_fails_runs_both(self, repo: Path) -> None:
+        """Flips if ``gate_scope.py`` failing (a crash, an unreadable path) skips YugabyteDB: the gate cannot tell what
+        the branch changed, so it runs them, and says why.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        (repo / "scripts" / "gate_scope.py").write_text("raise RuntimeError('the scope check broke')\n")
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert "the YugabyteDB suites run: scripts/gate_scope.py could not tell what this branch changed" in run.stderr
+
     def test_an_uncommitted_change_counts(self, repo: Path) -> None:
         """Flips if only committed changes are read, so a gate run before committing skips YugabyteDB.
 

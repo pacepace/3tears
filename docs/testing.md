@@ -325,7 +325,10 @@ verdict, since GitHub's runners have no YugabyteDB to stand in when the pool can
 - `.github/workflows/yugabyte-nightly.yml`, every night over `develop` and `evals/main`, one matrix
   entry a ref, each checked out by name (a schedule runs against the default branch, and runs the
   workflow file as the default branch holds it). `TESTAMENT_CI=off` keeps it off the pool, and with
-  nothing to fall back to it does not run.
+  nothing to fall back to it does not run. GitHub reads a schedule only from the default branch, so
+  the nightly does not run until this file reaches `develop`. Until then, a change outside the
+  database paths reaches YugabyteDB only through `check-all.sh --boundary` or a pull request into
+  `develop` or `main`.
 
 Each runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
 `run integration_yugabyte_timing` whatever the first ended: `testament run --suite <suite> --fresh

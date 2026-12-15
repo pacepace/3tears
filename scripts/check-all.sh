@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# Run all checks: lint, typecheck, tests, and the dependency-version suites CI's check job runs.
+# Run all checks: lint, typecheck, tests, and the dependency-version suites CI runs beside them.
 #
 # Usage: ./scripts/check-all.sh [--boundary]
 #   --boundary   the gate before a pull request into develop or main: the integration suite runs on YugabyteDB too,
@@ -79,7 +79,8 @@ integration_status=""
 # print a finished pool run's log and record its status; a red ends the gate
 finish_pool() {
     local index="$1" name="${POOL_NAMES[$1]}" status
-    status="$(cat "$LOGS/${name}.status")"
+    # absent when the run's shell died before writing it (collect_pool): a run that left no status is a red
+    status="$(cat "$LOGS/${name}.status" 2>/dev/null || true)"
     case "$status" in
         '' | *[!0-9]*)
             echo "check-all.sh: the ${name} suite's run left no exit status ('${status}'); treating it as red" >&2
@@ -114,6 +115,11 @@ collect_pool() {
         for index in "${!POOL_NAMES[@]}"; do
             [ -n "${POOL_PIDS[$index]}" ] || continue
             if [ -e "$LOGS/${POOL_NAMES[$index]}.status" ]; then
+                finish_pool "$index"
+            elif ! kill -0 "${POOL_PIDS[$index]}" 2>/dev/null && [ ! -e "$LOGS/${POOL_NAMES[$index]}.status" ]; then
+                # its shell is gone and wrote no status (killed outright, or the write failed): without this the
+                # gate would wait for it forever. Checked again after the liveness test, since a run that ends
+                # between the two writes its status first.
                 finish_pool "$index"
             else
                 pending=1
@@ -171,9 +177,9 @@ fi
 
 local_step "Lint" "$REPO_ROOT/scripts/lint.sh"
 local_step "Typecheck" "$REPO_ROOT/scripts/typecheck.sh"
-# CI's check job runs this; it stays local because it overlays the MCP SDK floors on the locked environment.
+# CI runs this too; it stays local because it overlays the MCP SDK floors on the locked environment.
 local_step "Tests (the MCP packages at their SDK floors)" "$REPO_ROOT/scripts/test-mcp-floor.sh" -q
-# CI's check job runs this; it stays local because it pins observe's OpenTelemetry floors in an isolated env.
+# CI runs this too; it stays local because it pins observe's OpenTelemetry floors in an isolated env.
 local_step "Tests (observe at its OpenTelemetry floor)" "$REPO_ROOT/scripts/test-otel-floor.sh" -q
 # The sidecar has its own venv (nodriver is AGPL and never enters the workspace one), so the
 # workspace suite carries --ignore for it. Ruff still formats its source, and mypy still does not

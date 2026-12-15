@@ -34,13 +34,12 @@ from types import ModuleType
 #: the long-lived branches a feature branch is cut from, as this clone names them
 LONG_LIVED = ("origin/develop", "origin/evals/main", "origin/main")
 
-#: path prefixes whose files reach the database: the backends and DDL that speak to it, the integration tests and the
-#: harness that starts it, and the manifest that declares the YugabyteDB suites
+#: path prefixes whose files reach the database: the backends and DDL that speak to it, and the harness that starts it
+#: (an integration test directory anywhere is matched by reaches_database's last rule)
 _DATABASE_PREFIXES = (
     "packages/core/src/threetears/core/backends/",
     "packages/core/src/threetears/core/ddl/",
     "packages/core/src/threetears/core/testing/",
-    "tests/integration/",
 )
 
 #: single files that reach the database
