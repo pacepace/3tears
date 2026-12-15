@@ -8527,7 +8527,7 @@ async def _staged(
             parts=tuple(sorted(staged.get(table, ()))),
             # every locator part staged: the reload worker writes them a part a scope value (_write_locator), as a
             # cold start does. Why (2026-12-14, reports' test_full_after_keys_unknown_reload): this took the one-part
-            # file alone (WHOLE_PART), which no staging writes since the locator went a part a scope (eee94f640), so a
+            # file alone (WHOLE_PART), which no staging writes since the locator went a part a scope (2026-11-28), so a
             # whole reload published no locator and the table's next change was refused (MisshapenTableError)
             located=tuple(sorted(staged.get(f"{_LOCATED_PREFIX}{table}", ()))),
             scope=scopes.get(table),
