@@ -16,6 +16,14 @@ batches) stretches a turn's wall time past any fixed bound with no fault of the 
 test the code did not earn. What it does not see, so: a turn that blocks without spending CPU (``time.sleep``, a
 synchronous socket read on the loop), and a loop that does not run its callbacks through ``Handle._run`` (uvloop).
 
+**A module's first import is not counted.** CPU a turn spends running an import that loads a module (``import``,
+``from ... import``, ``importlib.import_module``, a package's lazily served name) is taken off the turn's seconds,
+through :func:`~threetears.core.testing._interpreter_internals.timed_first_imports`. A first import is paid once a
+process, by whichever test first reaches the module: in a batch of tests, which one that is depends on what ran
+before it, never on the code under test, so counting it fails tests at random. A second import is a lookup in
+``sys.modules`` and is never taken off, so no recurring hold hides in it (owner ruling 2026-12-15, first imports and
+the loop-stall guard). A stall names the import seconds it did not count.
+
 **How the culprit is named.** A watcher thread looks at each loop thread every :data:`_SAMPLE_EVERY_SECONDS`, reading
 its CPU clock (:mod:`~threetears.core.testing._thread_clock`); a turn running longer than that has its thread's stack
 sampled (``sys._current_frames``, through :mod:`~threetears.core.testing._interpreter_internals`) while it runs, each
@@ -98,7 +106,7 @@ from typing import Any, Final
 import pytest
 
 from threetears.core.testing._asyncio_internals import timed_handles
-from threetears.core.testing._interpreter_internals import thread_frames
+from threetears.core.testing._interpreter_internals import thread_frames, timed_first_imports
 from threetears.core.testing._thread_clock import own_cpu_clock
 from threetears.core.testing.host_factor import HostFactor, Limit, limit_for
 
@@ -183,6 +191,8 @@ class _Turn:
     #: the thread's CPU clock, taken on the thread itself (None where the platform has none)
     cpu_clock: Callable[[], float | None] | None = None
     cpu_seen: float | None = None
+    #: the thread CPU seconds the running turn spent in first imports, not counted against it
+    imported: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -202,6 +212,8 @@ class _Stall:
     stack: tuple[_Frame, ...]
     #: the other functions the samples held, most first, with their CPU seconds (or counts)
     also: tuple[tuple[str, float], ...] = ()
+    #: the CPU seconds the turn spent in first imports, not counted in ``seconds``
+    imported: float = 0.0
 
     def told(self, limit: Limit) -> str:
         """the stall as a failure says it."""
@@ -210,6 +222,8 @@ class _Stall:
             f"{self.thread_name!r}; the limit is {limit.told()}",
             f"  held by: {self.culprit}  ({self._share()})",
         ]
+        if self.imported:
+            lines.insert(1, f"  ({self.imported:.3f} s more went to first imports, not counted)")
         if self.also:
             lines.append("  also held by: " + ", ".join(f"{name} ({self._amount(held)})" for name, held in self.also))
         if self.stack:
@@ -279,6 +293,7 @@ class _Guard:
     def start(self) -> None:
         """wrap asyncio's run and start the watcher."""
         self._wrapped.enter_context(timed_handles(self._ended, starting=self._starting))
+        self._wrapped.enter_context(timed_first_imports(self._imported))
         self._watcher.start()
 
     def stop(self) -> None:
@@ -306,7 +321,14 @@ class _Guard:
         """a turn starts on this thread: number it and stamp it, for the watcher."""
         turn = self._turn()
         turn.seq += 1
+        turn.imported = 0.0
         turn.started = time.perf_counter()
+
+    def _imported(self, seconds: float) -> None:
+        """a first import ended on this thread, ``seconds`` of its CPU: taken off the turn it ran in, if one runs."""
+        turn: _Turn | None = getattr(self._local, "turn", None)
+        if turn is not None and turn.started:
+            turn.imported += seconds
 
     def _ended(self, seconds: float, ended: asyncio.events.Handle) -> None:
         """a turn ended on this thread, ``seconds`` of its CPU: a stall when past the limit (only then is ``ended``, its
@@ -314,6 +336,8 @@ class _Guard:
         turn = self._turn()
         seq = turn.seq
         turn.started = 0.0
+        imported, turn.imported = turn.imported, 0.0
+        seconds -= imported
         samples = turn.samples
         if samples:
             turn.samples = []
@@ -361,6 +385,7 @@ class _Guard:
                 sampled_cpu=sum(weight or 0.0 for weight, _ in mine) if by_cpu else None,
                 stack=stack,
                 also=also,
+                imported=imported,
             )
         )
 
