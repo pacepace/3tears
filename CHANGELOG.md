@@ -32,7 +32,8 @@ or swapped after a model was made is the one that model runs.
 before judging it, and a stall it reports names the import seconds it left out. A first import is paid once a process
 by whichever test reaches the module first, so with lazy packages no longer resolved ahead of the tests, which test
 paid it depended on what ran before it: two integration tests stalled importing `threetears.langgraph.middleware`
-(`langchain.agents`, ~1.3 s cold) on slow runners. An import of a module already loaded is never taken off.
+(`langchain.agents`, ~1.3 s cold) on slow runners. An import of a module already loaded is never taken off, nor
+one that raised, which runs again at every attempt.
 
 ### core: `THREETEARS_CPUS` names the CPUs a process may use
 

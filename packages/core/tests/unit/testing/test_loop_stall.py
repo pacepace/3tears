@@ -409,6 +409,14 @@ async def test_a_lazily_served_first_import():
     importlib.import_module("holds_too")
 
 
+async def test_a_failed_import_that_holds_the_loop():
+    await asyncio.sleep(0)
+    try:
+        import holds_then_raises  # noqa: F401
+    except ImportError:
+        pass
+
+
 async def test_a_turn_that_holds_the_loop_after_its_first_imports():
     await asyncio.sleep(0)
     import imports_a_holder  # noqa: F401
@@ -419,8 +427,9 @@ async def test_a_turn_that_holds_the_loop_after_its_first_imports():
 
 def test_a_modules_first_import_is_not_counted_and_the_rest_of_the_turn_is(pytester: pytest.Pytester) -> None:
     """Flips if a first import's CPU is charged to the turn that ran it (whether ``import`` or
-    ``importlib.import_module``, after an import that failed), or if an import inside an import is taken off twice: the
-    last test's own hold (1.6 x the limit) passes once its nested import's 1 x the limit comes off twice."""
+    ``importlib.import_module``, after an import that failed), if an import that raised is taken off (it runs again at
+    every attempt, so it is no first import), or if an import inside an import is taken off twice: the last test's own
+    hold (1.6 x the limit) passes once its nested import's 1 x the limit comes off twice."""
     _host_at(pytester, 1.0)
     hold = _HOLDS_AT_IMPORT.replace("SECONDS", repr(STALL_LIMIT_SECONDS * 2))
     pytester.makepyfile(
@@ -428,11 +437,13 @@ def test_a_modules_first_import_is_not_counted_and_the_rest_of_the_turn_is(pytes
         holds_too=hold,
         holds_inside=_HOLDS_AT_IMPORT.replace("SECONDS", repr(STALL_LIMIT_SECONDS)),
         imports_a_holder="import holds_inside  # noqa: F401\n",
+        holds_then_raises=hold + "\nraise ImportError('a missing optional dependency, after the hold')\n",
         test_subject=_FIRST_IMPORTS,
     )
     result = pytester.runpytest_subprocess(*_PLUGIN, "-q", "-p", "no:randomly")
-    result.assert_outcomes(passed=3, failed=1)
+    result.assert_outcomes(passed=3, failed=2)
     out = result.stdout.str()
+    assert "FAILED test_subject.py::test_a_failed_import_that_holds_the_loop" in out
     assert "FAILED test_subject.py::test_a_turn_that_holds_the_loop_after_its_first_imports" in out
     assert "held by: test_subject.hold_the_loop_with_cpu" in out
     assert re.search(r"\(0\.2\d\d s more went to first imports, not counted\)", out), out

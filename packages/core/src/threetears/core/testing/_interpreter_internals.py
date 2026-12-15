@@ -48,8 +48,9 @@ def thread_frames() -> dict[int, FrameType]:
 @contextmanager
 def timed_first_imports(record: Callable[[float], None]) -> Iterator[None]:
     """every import that loads a module inside the block, handed to ``record`` with its thread CPU seconds as it ends,
-    whether it loaded or raised, on the thread that ran it. An import that a module's own import runs is inside the
-    outer one, and only the outer one is handed over.
+    on the thread that ran it. An import that a module's own import runs is inside the outer one, and only the outer
+    one is handed over. An import that raised is never handed over: it leaves nothing in ``sys.modules``, so the next
+    attempt at the name searches and runs again, and a hold that recurs is no first import.
 
     :param record: takes each outermost first import's CPU seconds, called on the importing thread
     :ptype record: Callable[[float], None]
@@ -66,11 +67,12 @@ def timed_first_imports(record: Callable[[float], None]) -> Iterator[None]:
         local.depth = depth + 1
         began = time.thread_time() if depth == 0 else 0.0
         try:
-            return original(name, import_)
+            module = original(name, import_)
         finally:
             local.depth = depth
-            if depth == 0:
-                record(time.thread_time() - began)
+        if depth == 0:
+            record(time.thread_time() - began)
+        return module
 
     bootstrap._find_and_load_unlocked = timed
     try:
