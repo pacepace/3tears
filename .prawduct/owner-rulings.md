@@ -593,3 +593,17 @@ tier 2 is confirmed. Owner: "yes file".
 PR against develop": the fix to the versioned keyset read's Postgres plan (`test_reads_by_key_at_night_size`, red
 since 0.96.6) lands by its own PR into develop and is merged into #1447's branch; no release-line patch for now.
 Plan: `.prawduct/artifacts/build-plan-keyset-postgres-page-plan.md`.
+
+**2026-12-14 (stranded local branches).** The 9 `wip/*-20261214` branches, `chore/suite-report` and
+`worktree-agent-a092d22137dd44bf1` are pushed to origin as they are, then deleted locally. Owner: "yes push then delete".
+
+**2026-12-15 (merges and memo grant).** (1) Merge #1509 (#1502's keyset fix) and #1447 (main 0.96.6 into develop) into
+`develop`; #1447's remaining reds (#1511, #1508, #1514) stay filed apart. (2) When the pool runs the testament
+release carrying #1586, add `[cache] memo = [".cache/enforcement-scans/**"]` to `.testament.toml`, run a census and
+grant the memo class (`testament cache serve2 --project 3tears --suite default --memo`). Owner: "Yes to both please".
+
+**2026-12-15 (#1447's reload red; evals/main prep).** (1) Fix #1447's new unit red
+`test_volume_full_reload_pieces` (its async test builds the fulls on the loop and trips the stall guard, ~1 run in 3)
+on #1447's branch, not file it and merge past. (2) Resolve evals/main's conflicts with develop now, against #1447's
+tip, on a separate prep branch, leaving `evals/main` untouched until #1447 lands; the PR into develop is opened, not
+merged. Owner: "Yes to all".
