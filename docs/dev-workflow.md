@@ -34,7 +34,7 @@ uv sync                    # install all packages in dev mode
 |---|---|
 | `./scripts/test.sh` | Run tests. One package while you work (`./scripts/test.sh core`, `agent/memory`), which leaves evals out unless you name it; all packages with no argument. Before a PR, `./scripts/check-all.sh`, which runs it and CI's other suites |
 | `./scripts/test-sidecar.sh` | Run the nodriver sidecar's own tests |
-| `./scripts/test-integration.sh` | Run the integration suite on the testament pool; `--here` runs the docker and credentialed tests on this machine |
+| `./scripts/test-integration.sh` | Run the integration suite on the testament pool, only the areas the branch's changes reach (a change to the harness, a script or the lockfile runs them all; docs alone run none, a pass); `--all` runs every area, as `check-all.sh --boundary` and CI do; `--here` runs the docker and credentialed tests on this machine ([docs/testing.md](docs/testing.md), "The areas a change reaches") |
 | `./scripts/test-live-claude-cli.sh` | Run the live Claude CLI batch -- structured output and the session pool -- and record the result (needs `CLAUDE_CODE_OAUTH_TOKEN`; before tagging a `packages/models` release) |
 | `./scripts/lint.sh` | ruff check plus format check. `--fix` to auto-fix |
 | `./scripts/typecheck.sh` | mypy, strict, on every package's sources and tests, or one package's: `./scripts/typecheck.sh evals`; `--src` / `--tests` for one half |

@@ -673,6 +673,7 @@ class TestTheYugabyteRuns:
         assert "--no-cache" not in args, "a nightly over a ref that has not moved is served its tree's result"
         assert args[args.index("--suite") + 1] == suite, args
         assert "--" not in args, args
+        assert "--changed-since" not in args, "the boundary runs every area, never only those a change reaches"
         assert args[args.index("--junit-xml") + 1].endswith(f"/{suite}.xml"), args
         assert (stage.root / "out" / f"{suite}-envelope.json").exists()
         assert f"### {suite} (testament pool, on YugabyteDB" in run.summary

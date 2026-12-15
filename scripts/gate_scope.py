@@ -7,7 +7,9 @@ YugabyteDB than on PostgreSQL, which the integration suite always runs. So the p
 change that touches a database path; the boundary (a pull request into develop or main, ``check-all.sh --boundary``)
 and CI's nightly run take them whatever changed.
 
-It prints two lines: ``yes`` or ``no``, then why. It answers ``yes`` whenever it cannot tell (no git, no long-lived
+It prints two lines: ``yes`` or ``no``, then why. With ``--base`` it prints only the nearest long-lived branch (below),
+which the gate hands ``testament run --changed-since`` so the integration suites run only the areas the same changes
+reach (``scripts/integration_areas.py``). It answers ``yes`` whenever it cannot tell (no git, no long-lived
 branch to compare against): running the suites costs time, and skipping them on a guess could let a YugabyteDB
 regression through.
 
@@ -152,12 +154,32 @@ def decide() -> tuple[bool, str]:
     return False, f"nothing this branch changed since {base} reaches the database"
 
 
-def main() -> int:
-    """Print ``yes`` or ``no``, then why.
+def main(argv: list[str]) -> int:
+    """Print ``yes`` or ``no``, then why; with ``--base``, the nearest long-lived branch alone.
 
-    :return: the exit status, 0
+    ``--base`` is the base ``scripts/test-integration.sh`` hands ``testament run --changed-since``, so the integration
+    areas a change reaches are read against the same branch as this script's own answer. It prints the ref and exits
+    0, or prints why there is none to stderr and exits 1.
+
+    :param argv: the arguments after the script's name
+    :ptype argv: list[str]
+    :return: the exit status
     :rtype: int
     """
+    if argv == ["--base"]:
+        try:
+            base = nearest_base()
+        except FileNotFoundError as error:
+            print(f"could not run git ({error})", file=sys.stderr)
+            return 1
+        if base is None:
+            print(f"no long-lived branch ({', '.join(LONG_LIVED)}) to compare this branch against", file=sys.stderr)
+            return 1
+        print(base)
+        return 0
+    if argv:
+        print("usage: python3 scripts/gate_scope.py [--base]", file=sys.stderr)
+        return 2
     run, why = decide()
     print("yes" if run else "no")
     print(why)
@@ -165,4 +187,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

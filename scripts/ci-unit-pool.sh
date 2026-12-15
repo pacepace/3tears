@@ -86,7 +86,9 @@
 # job on a pull request into develop or main, and yugabyte-nightly.yml over develop and evals/main. No selection: the
 # suites' own expressions over their default_selection (packages/ and tests/) are what test-integration.sh's paths
 # select, since every plain integration test lies under one of those paths
-# (tests/enforcement/test_integration_suite_selection.py). The timing suite is `exclusive`, so no quiet runner ends it
+# (tests/enforcement/test_integration_suite_selection.py). No --changed-since either: the boundary runs every area of
+# the suites, where the per-merge gate (scripts/test-integration.sh) runs only those a change reaches. The timing
+# suite is `exclusive`, so no quiet runner ends it
 # `runners_loaded` (no verdict), as for loop_timing. Two differences from the unit and loop_timing runs:
 # - the cache stays on (no --no-cache): neither run is a required check, and a nightly over a ref that has not moved
 #   would otherwise spend the suite's whole cost (tens of thousands of test-seconds) to learn what the last night

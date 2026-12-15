@@ -333,7 +333,7 @@ verdict, since GitHub's runners have no YugabyteDB to stand in when the pool can
 Each runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
 `run integration_yugabyte_timing` whatever the first ended: `testament run --suite <suite> --fresh
 --no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
-`test-integration.sh`'s paths do. Two differences from the unit route: the cache stays on, so a ref
+`test-integration.sh`'s paths do, every area of it (no `--changed-since`). Two differences from the unit route: the cache stays on, so a ref
 that has not moved since the last night is served its tree's result rather than spending the
 suite's whole cost again; and a run the pool gives no verdict (lost, or `runners_loaded` for the
 timing suite) is red, not measured, never a pass, since nothing falls back.
@@ -478,6 +478,33 @@ outranks another suite's no verdict (2), and with no red a 2 is the run's. A run
 
 Off the pool, a run naming YugabyteDB names its server: `THREETEARS_TEST_ENGINE=yugabyte
 THREETEARS_TEST_POSTGRES_URL=postgresql://yugabyte@127.0.0.1:5433/<database>` against a local `yugabyted`.
+
+### The areas a change reaches
+
+The four integration suites talk to live services, so testament's cache never serves them; what narrows them is a
+declared area. Each suite has one area per package the integration suite selects, plus `tests/integration`, written
+into `.testament.toml` by `python3 scripts/integration_areas.py` and never by hand
+(`tests/enforcement/test_integration_areas_match_the_graph.py` fails, naming the command, when the file and the
+package graph disagree).
+
+A whole run of `test-integration.sh` on the pool sends each suite `--changed-since` the nearest long-lived branch (the
+one `scripts/gate_scope.py` reads the YugabyteDB answer against), and testament runs an area when the branch's changes,
+committed or not, touch:
+
+- its package, or a package it loads: its `pyproject.toml` dependencies and extras, transitively; every package
+  registering a `threetears.collections` entry point, which `load_declared_collections()` imports at runtime; and what
+  its integration tests import. Those entry points reach most of the tree, so a change to core, agent/memory or any
+  package they load runs every area;
+- anything no area claims and `[selection] ignore` does not list: `conftest.py`, `tests/pg_template.py`,
+  `tests/require_services.py`, `uv.lock`, `pyproject.toml`, `.testament.toml`, the scripts, a new package. Those run
+  every area.
+
+`ignore` lists what no area can load: the docs, `*.md`, the governance records (`.prawduct/`, `.claude/`), and the
+packages outside every area's inputs (evals, enforcement). A change touching only those runs nothing, and the gate
+passes, saying "no integration area reaches this change". Every area runs with `--all`, at the boundary
+(`check-all.sh --boundary`), when no long-lived branch can be read, and in CI (`ci-unit-pool.sh` sends no
+`--changed-since`); a package or named paths run as named. `testament time --suite integration --by area` reports by
+these areas, and `--depth 1` rolls the agent family up as `agent`.
 
 ### A skip is not a pass
 

@@ -1158,6 +1158,186 @@ class TestTheYugabyteDBSuitesRunWhereTheChangeReachesTheDatabase:
         assert f"the YugabyteDB suites run: {why}" in run.stderr
 
 
+def _changed_since(run: _Run) -> list[list[str]]:
+    """Each printed command's ``--changed-since`` and its ref (empty when the command has none), in print order.
+
+    :param run: a dry run's result
+    :ptype run: _Run
+    :return: one entry per command
+    :rtype: list[list[str]]
+    """
+    found: list[list[str]] = []
+    for line in run.stdout.splitlines():
+        words = shlex.split(line.split(": ", 1)[1])
+        at = words.index("--changed-since") if "--changed-since" in words else -1
+        found.append(words[at : at + 2] if at >= 0 else [])
+    return found
+
+
+#: a ``testament`` stand-in that records each call as ``_RECORDER`` does, says as testament does that the change
+#: selects no area of the suite it is sent, and exits 5 (nothing run)
+_NO_AREA = (
+    "#!/bin/sh\n"
+    + _RECORD_CALL
+    + 'echo "testament: --changed-since origin/develop (merge-base 0123456789): 1 changed files; suite x: no area '
+    'selected (every changed path ignored); nothing to run" >&2\n'
+    "exit 5\n"
+)
+
+
+class TestTheIntegrationAreasAChangeReaches:
+    """a whole run on the pool sends ``--changed-since`` the nearest long-lived branch to every suite, so testament runs
+    only the areas the branch's changes reach; the boundary, ``--all`` and a named selection run every area, and a
+    change no area reaches is a pass that says so."""
+
+    def test_the_per_merge_run_reads_the_changes_against_the_nearest_branch(self, repo: Path) -> None:
+        """Flips if a whole run sends any suite without ``--changed-since``, or against another base than the one the
+        YugabyteDB answer reads (``scripts/gate_scope.py``), or says nothing of it.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, ["packages/core/src/threetears/core/ddl/evals_line.py"])
+        _git(repo, "update-ref", "refs/remotes/origin/evals/main", "HEAD")
+        (repo / _DOCS).parent.mkdir(parents=True, exist_ok=True)
+        (repo / _DOCS).write_text("a change on a branch cut from evals/main\n")
+        run = _yugabyte_run(repo, ["--dry-run", "-rs"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == ["integration", "integration_timing"]
+        assert _changed_since(run) == [["--changed-since", "origin/evals/main"]] * 2
+        assert "only the integration areas this branch's changes since origin/evals/main reach run" in run.stderr
+
+    def test_the_flag_reaches_testament_ahead_of_the_paths(self, repo: Path) -> None:
+        """Flips if test.sh hands ``--changed-since`` to pytest rather than testament, or drops it.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        (repo / ".testament.toml").write_text(_MANIFEST)  # the integration suite alone, so testament is called once
+        run = _run(repo, ["-rs"])
+        assert run.returncode == 0, run.stderr
+        assert run.call("testament") == [
+            "run",
+            "--suite",
+            "integration",
+            "--changed-since",
+            "origin/develop",
+            "--",
+            _SUITE_FILE,
+            _SUITE_DIR,
+            "-rs",
+        ]
+
+    @pytest.mark.parametrize(
+        ("args", "env", "why"),
+        [
+            pytest.param(["--all"], {}, "--all", id="all"),
+            pytest.param([], {"THREETEARS_GATE": "boundary"}, "THREETEARS_GATE=boundary", id="the-boundary"),
+        ],
+    )
+    def test_the_boundary_and_all_run_every_area(
+        self, repo: Path, args: list[str], env: dict[str, str], why: str
+    ) -> None:
+        """Flips if ``--all`` or the boundary gate narrows any suite to the areas a change reaches, or does not say so.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param args: the script's arguments besides ``--dry-run``
+        :ptype args: list[str]
+        :param env: extra environment
+        :ptype env: dict[str, str]
+        :param why: the reason the script gives
+        :ptype why: str
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        run = _yugabyte_run(repo, [*args, "--dry-run"], env=env)
+        assert run.returncode == 0, run.stderr
+        assert _changed_since(run) and not any(_changed_since(run))
+        assert f"every integration area runs: {why}" in run.stderr
+
+    def test_with_no_long_lived_branch_every_area_runs(self, repo: Path) -> None:
+        """Flips if a clone the script cannot read a base from narrows the suites on a guess.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert not any(_changed_since(run))
+        assert "every integration area runs: scripts/gate_scope.py found no base: no long-lived branch" in run.stderr
+
+    @pytest.mark.parametrize(
+        "named", [pytest.param(["scheduled-jobs"], id="a-package"), pytest.param([_SUITE_FILE], id="a-path")]
+    )
+    def test_a_named_selection_runs_as_named(self, repo: Path, named: list[str]) -> None:
+        """Flips if a package or a path someone asked for is narrowed again by what the branch changed.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param named: the package or path named
+        :ptype named: list[str]
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        run = _yugabyte_run(repo, [*named, "--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _changed_since(run) and not any(_changed_since(run))
+
+    @pytest.mark.parametrize(
+        ("stand_in", "status"),
+        [
+            pytest.param(_NO_AREA, 0, id="no-area-selected"),
+            pytest.param(
+                _PER_SUITE_RECORDER.format(calls="{calls}", suite=5, timing=5, yugabyte=5, yugabyte_timing=5),
+                5,
+                id="nothing-collected-otherwise",
+            ),
+        ],
+    )
+    def test_a_change_no_area_reaches_is_a_pass_that_says_so(self, repo: Path, stand_in: str, status: int) -> None:
+        """Flips if a docs-only change ends the gate on testament's exit 5 when no area was selected, or if a 5 that
+        testament did not explain as "no area selected" (an area that collected nothing) reads as that pass.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param stand_in: the ``testament`` stand-in's script, ``{calls}`` left to fill in
+        :ptype stand_in: str
+        :param status: the run's expected exit
+        :ptype status: int
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        _timing_run(repo, ["--dry-run"])  # stages the timing manifest and the stand-ins
+        bin_dir = repo.parent / "bin"
+        calls = repo.parent / "calls.txt"
+        (bin_dir / "testament").write_text(stand_in.replace("{calls}", str(calls)))
+        result = subprocess.run(
+            ["bash", str(repo / "scripts" / "test-integration.sh")],
+            cwd=repo,
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        sent = [line.split("\t") for line in calls.read_text().splitlines()]
+        assert sorted(call[3] for call in sent) == ["integration", "integration_timing"]
+        assert all(call[4:6] == ["--changed-since", "origin/develop"] for call in sent), sent
+        assert result.returncode == status, result.stderr
+        said = "no integration area reaches this change (since origin/develop): nothing to run, which is a pass"
+        assert (said in result.stderr) == (status == 0), result.stderr
+
+
 #: a ``testament`` stand-in under which the suites pass only when sent together: the integration suite's run waits
 #: (up to ten seconds) for the timing suite's to start, and fails if it never does, as it never would were the
 #: timing suite sent after it

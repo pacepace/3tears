@@ -6,13 +6,14 @@ cd "$REPO_ROOT"
 
 # Run the integration tests -- the ones ./scripts/test.sh deliberately excludes.
 #
-# Usage: ./scripts/test-integration.sh [--dry-run] [--yugabyte] [package] [test paths...] [extra pytest args...]
+# Usage: ./scripts/test-integration.sh [--dry-run] [--yugabyte] [--all] [package] [test paths...] [extra pytest args...]
 #        ./scripts/test-integration.sh --here [--dry-run] [extra pytest args...]
 # Examples:
 #   ./scripts/test-integration.sh -rs                  # the integration suite, on the testament pool
 #   ./scripts/test-integration.sh scheduled-jobs       # one package's part of it
 #   ./scripts/test-integration.sh --dry-run -rs        # print the command, run nothing
 #   ./scripts/test-integration.sh --yugabyte -rs       # the YugabyteDB suites too, whatever the branch changed
+#   ./scripts/test-integration.sh --all -rs            # every area, whatever the branch changed
 #   ./scripts/test-integration.sh --here -rs           # the docker and secrets tests, on this machine
 #
 # Test paths come first, before any option, and lie under packages/ or tests/.
@@ -29,6 +30,15 @@ cd "$REPO_ROOT"
 # started as child processes inside the pool's container. Its speed tests (`loop_timing`) then run over the
 # same paths in [suites.integration_timing], each batch alone on a quiet runner. test.sh's rules hold: its exit 2 (no verdict),
 # and its refusal of flags that need one local process (-x, --pdb, ...). Nothing runs on this machine.
+#
+# A whole run (no package, no test paths) on the pool runs only the integration areas this branch's changes reach:
+# each suite gets `--changed-since <the nearest long-lived branch>` (scripts/gate_scope.py --base, the branch its
+# YugabyteDB answer reads against), and testament runs an area when a changed path lies in its package or in a package
+# it can load (.testament.toml's generated areas, scripts/integration_areas.py says which). A path no area claims (the
+# harness, a script, uv.lock, the manifest) runs every area; docs, governance records and packages no area loads
+# (evals) run none, and a change that reaches no area is a pass that says so. Every area runs with --all, at the
+# boundary (THREETEARS_GATE=boundary: check-all.sh --boundary), when no long-lived branch can be read, and in CI
+# (scripts/ci-unit-pool.sh sends no --changed-since). A package or named paths run as named.
 #
 # `--here` runs the rest, on this machine: HERE_FILES, the tests marked `docker` (they drive a Docker
 # daemon themselves, which the pool has none of) or `secrets` (they read a credential, which never ships
@@ -66,6 +76,7 @@ shell_words() {
 # `--dry-run` and `--here`, anywhere among the arguments
 DRY_RUN=""
 YUGABYTE=""
+ALL=""
 HERE=""
 ARGS=()
 for arg in "$@"; do
@@ -73,6 +84,7 @@ for arg in "$@"; do
         --dry-run) DRY_RUN=1 ;;
         --here) HERE=1 ;;
         --yugabyte) YUGABYTE=1 ;;
+        --all) ALL=1 ;;
         *) ARGS+=("$arg") ;;
     esac
 done
@@ -207,6 +219,26 @@ elif [ "${TESTAMENT:-}" = "off" ]; then
     pool_route=""
 fi
 
+# The areas a whole run on the pool reaches (the header says why): CHANGED_ARGS is `--changed-since <base>`, or empty
+# to run every area. A helper that fails answers on the safe side: every area runs.
+CHANGED_ARGS=()
+changed_base=""
+if [ -n "$pool_route" ] && [ -z "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; then
+    areas_why=""
+    if [ -n "$ALL" ]; then
+        areas_why="--all"
+    elif [ "${THREETEARS_GATE:-}" = "boundary" ]; then
+        areas_why="THREETEARS_GATE=boundary"
+    elif changed_base="$(python3 -I scripts/gate_scope.py --base 2>&1)"; then
+        CHANGED_ARGS=(--changed-since "$changed_base")
+        echo "test-integration.sh: only the integration areas this branch's changes since ${changed_base} reach run; every area runs with --all, or check-all.sh --boundary" >&2
+    else
+        areas_why="scripts/gate_scope.py found no base: ${changed_base##*$'\n'}"
+        changed_base=""
+    fi
+    [ -z "$areas_why" ] || echo "test-integration.sh: every integration area runs: ${areas_why}" >&2
+fi
+
 if [ -n "$pool_route" ]; then
     # test.sh keeps a run local while an environment gate (RECORD, THREETEARS_LIVE_*, TAVILY_API_KEY) is set,
     # since on the pool those tests would skip. The integration suite deselects `secrets` and ships no
@@ -219,7 +251,7 @@ if [ -n "$pool_route" ]; then
     done < <(compgen -e)
     CMD=()
     [ ${#GATES[@]} -eq 0 ] || CMD+=(env "${GATES[@]}")
-    CMD+=(./scripts/test.sh --suite integration "${SELECTION[@]}" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
+    CMD+=(./scripts/test.sh --suite integration ${CHANGED_ARGS+"${CHANGED_ARGS[@]}"} "${SELECTION[@]}" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
     LABEL="on the pool"
 else
     # off the pool: the selection runs here, less the modules marked `process_only`, which check the pool's
@@ -292,7 +324,7 @@ fi
 follow_cmd() {
     FOLLOW_CMD=()
     [ ${#GATES[@]} -eq 0 ] || FOLLOW_CMD+=(env "${GATES[@]}")
-    FOLLOW_CMD+=(./scripts/test.sh --suite "$1" "${SELECTION[@]}" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
+    FOLLOW_CMD+=(./scripts/test.sh --suite "$1" ${CHANGED_ARGS+"${CHANGED_ARGS[@]}"} "${SELECTION[@]}" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
 }
 
 if [ -n "$DRY_RUN" ]; then
@@ -308,7 +340,7 @@ fi
 if [ -z "$pool_route" ]; then
     echo "test-integration.sh: the integration suite, here, through testcontainers: ${LOCAL[*]}" >&2
 fi
-if [ -z "$pool_route" ] || [ ${#FOLLOW_SUITES[@]} -eq 0 ]; then
+if [ -z "$pool_route" ] || { [ ${#FOLLOW_SUITES[@]} -eq 0 ] && [ ${#CHANGED_ARGS[@]} -eq 0 ]; }; then
     exec "${CMD[@]}"
 fi
 # on the pool: the suite and each follow-up suite over the same paths, all sent at once. They wait on the pool's
@@ -319,9 +351,12 @@ fi
 # A suite's 5 is pytest's "no tests collected":
 # paths holding only speed tests leave the suite nothing, paths holding none leave the timing suites nothing, and paths
 # whose tests never reach the database leave the YugabyteDB ones nothing; the run is 5 only when every suite found
-# none. Otherwise a red (any other non-zero status but 2) is the run's, the first one; a red outranks a 2 (test.sh's
-# no verdict: the pool could not take a suite, or no quiet runner came for a timing one, which test.sh has already
-# said), since check-all.sh reads a 2 as "not run" and goes on. With no red, a 2 is the run's.
+# none. Under --changed-since every suite is 5 when the change reaches no area (testament says "no area selected"):
+# that is a pass, said in a line, never a red, since nothing the change could break is there to run; a 5 testament
+# does not explain so stays the run's 5. Otherwise a red (any other non-zero status but 2) is the run's, the first
+# one; a red outranks a 2 (test.sh's no verdict: the pool could not take a suite, or no quiet runner came for a timing
+# one, which test.sh has already said), since check-all.sh reads a 2 as "not run" and goes on. With no red, a 2 is the
+# run's.
 LOGS="$(mktemp -d "${TMPDIR:-/tmp}/test-integration.XXXXXX")"
 PIDS=()
 # stop process $1 and everything it started, children first (test.sh starts testament, which holds the pool's run)
@@ -353,6 +388,7 @@ statuses=()
 red=""
 none=""
 nothing=1
+no_area=""
 for index in "${!SUITES[@]}"; do
     name="${SUITES[$index]}"
     code=0
@@ -362,6 +398,10 @@ for index in "${!SUITES[@]}"; do
     echo "=== test-integration.sh: suite ${name} (exit ${code}) ===" >&2
     cat "$LOGS/${name}.log" >&2
     statuses+=("${name} ${code}")
+    if [ "$name" = integration ] && [ "$code" -eq 5 ] && [ ${#CHANGED_ARGS[@]} -gt 0 ] &&
+        grep -q "no area selected" "$LOGS/${name}.log"; then
+        no_area=1
+    fi
     [ "$code" -eq 5 ] || nothing=""
     if [ "$code" -eq 2 ]; then
         none=2
@@ -369,6 +409,10 @@ for index in "${!SUITES[@]}"; do
         red=$code
     fi
 done
+if [ -n "$nothing" ] && [ -n "$no_area" ]; then
+    echo "test-integration.sh: no integration area reaches this change (since ${changed_base}): nothing to run, which is a pass; every area runs with --all" >&2
+    exit 0
+fi
 if [ -n "$nothing" ]; then
     exit 5
 fi
