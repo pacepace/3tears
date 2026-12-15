@@ -210,15 +210,17 @@ def _added_exports(node: ast.stmt, module_path: str) -> set[str] | None:
     :raises SurfaceReadError: if it changes ``__all__`` in a way that cannot be read
     """
     added: set[str] | None = None
-    shown = ast.unparse(node)[:80]
     if isinstance(node, ast.AugAssign) and _names_all(node.target):
         if not isinstance(node.op, ast.Add):
-            raise SurfaceReadError(module_path, f"line {node.lineno}: `__all__` is changed by `{shown}`")
+            raise SurfaceReadError(
+                module_path, f"line {node.lineno}: `__all__` is changed by `{ast.unparse(node)[:80]}`"
+            )
         try:
             added = _literal_exports(node.value)
         except ValueError:
             raise SurfaceReadError(
-                module_path, f"line {node.lineno}: `__all__` is augmented with a non-literal (`{shown}`)"
+                module_path,
+                f"line {node.lineno}: `__all__` is augmented with a non-literal (`{ast.unparse(node)[:80]}`)",
             ) from None
     elif (
         isinstance(node, ast.Expr)
@@ -238,7 +240,8 @@ def _added_exports(node: ast.stmt, module_path: str) -> set[str] | None:
                 added = None
         if added is None:
             raise SurfaceReadError(
-                module_path, f"line {node.lineno}: `__all__` is changed in a way the gate cannot read (`{shown}`)"
+                module_path,
+                f"line {node.lineno}: `__all__` is changed in a way the gate cannot read (`{ast.unparse(node)[:80]}`)",
             )
     return added
 

@@ -2,7 +2,7 @@
 artifact: build-plan
 version: 1
 scope: test-speed
-branch: chore/test-speed
+branch: chore/test-speed-develop
 base: evals/main
 partition: "Chunks 01-04 in parallel: 01 by the main session on chore/test-speed; 02, 03 and 04 each by one Opus builder in an isolated worktree reset to chore/test-speed's tip after this plan's commit. The main session integrates their branches on chore/test-speed, runs the Critic per chunk and the boundary suite, and merges into evals/main. Chunks 05 and 06 follow in a later session, after 01-02 land (06 per the ruling's order). Chunk 07 (owner ruling 2026-12-15, testament areas) by one Opus builder in an isolated worktree once Chunk 01's review clears, since it changes the same gate script. Chunk 08 (owner rulings 2026-12-15, tier-2 footprints and lazy __dir__) by one Opus builder in an isolated worktree from 884c39f8e; it touches conftest.py, tests/clock_isolation.py and the lazy packages' __init__s, which no other chunk does."
 last_validated: 2026-12-15

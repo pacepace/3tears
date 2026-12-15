@@ -155,6 +155,22 @@ why = "imports iam in a fresh interpreter, which is what the test checks"
 site = "packages/enforcement/src/threetears/enforcement/import_floor/walkers.py:modules_loaded_by_importing"
 why = "the import-floor rule asks a fresh interpreter what an import loads; its tests check that probe"
 
+# Declined on purpose (owner, 2026-12-09, #1463): the copy's key work runs in a forkserver worker process, reached over
+# a unix socket, and no in-process mode stands in for it in tests. `testament cacheability` stops listing it as a cause.
+[[suites.default.uncacheable]]
+site = "packages/core/src/threetears/core/process_workers.py:ProcessWorkers._submitted"
+why = "the copy's key work runs in a worker process by design: a forkserver child is never cacheable"
+
+# The same worker processes' start, as the recorder sees it (#1463): the forkserver started as a subprocess, and its
+# server reached over a unix socket.
+[[suites.default.uncacheable]]
+site = "packages/core/src/threetears/core/processes.py:start_worker_server"
+why = "starts the forkserver the worker processes are forked from: a child process by design, never cacheable"
+
+[[suites.default.uncacheable]]
+site = "packages/core/src/threetears/core/shared_arrow.py:_wake_server"
+why = "reaches the forkserver over its unix socket: another process by design, never cacheable"
+
 # Areas divide the one suite for reporting and selection without splitting it: `testament run
 # --area core` or `--not-area evals`, `testament time --by area`, `trend --by area`. They join no
 # cache or environment key and change no batching. Order matters: a test belongs to the FIRST area
