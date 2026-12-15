@@ -13,8 +13,9 @@ from typing import Any
 
 import pytest
 
-from threetears.core.collections.delta_list import delta_list_entries, delta_list_entry
+from threetears.core.collections.delta_list import delta_list_entries
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange
+from threetears.core.testing.delta_lists import delta_list_entry
 from threetears.core.testing.loop_lateness import cpu_gaps_while, longest_hold
 
 #: the most CPU the process may spend in one gap of a ticker on the loop while the entries are made: a GIL switch

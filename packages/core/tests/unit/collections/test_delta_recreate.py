@@ -73,7 +73,6 @@ from threetears.core.collections.delta_recreate import (  # noqa: E402
 )
 from threetears.core.collections.delta_list import (  # noqa: E402
     append_delta_list_job,
-    delta_list_entry,
     delta_list_gap,
 )
 from threetears.core.collections.epoch_change import (  # noqa: E402
@@ -93,6 +92,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     rail_arrow_types,
 )
 from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE  # noqa: E402
+from threetears.core.testing.delta_lists import delta_list_entry  # noqa: E402
 from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 _RESULTS, _TALLIES = "results", "tallies"

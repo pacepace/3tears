@@ -7,8 +7,8 @@ frame in the traceback until then (the job's tables, a hand-off, a pickled call)
 (2026-12, reports b72c2161a: "Exception ignored while finalizing file <_io.BytesIO>: BufferError: Existing exports of
 data" on dev pods). These are 3tears' own pools: :class:`~threetears.core.process_workers.ProcessWorkers` and
 :class:`~threetears.core.shared_arrow.SharedArrowPool`, a job's own error and a worker's death, and a store call the
-pool's store runs on a thread (``_off_loop_awaited``); and the SQLite backend's thread call (``_to_the_end``), the
-same shape outside a pool.
+pool's store runs on a thread (``_off_loop_awaited``); and the SQLite backend's thread call that every write runs
+through, the same shape outside a pool.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ import sqlite3
 
 from threetears.core import process_workers, shared_arrow
 from threetears.core.backends import sqlite_file
+from threetears.core.backends.sqlite_file import SqliteL3Backend
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import JobContext, SharedArrowFullError, SharedArrowPool, SharedArrowStore
 
@@ -163,17 +164,8 @@ class TestSharedArrowPool:
             await _raises(store.areserve(1 << 40), SharedArrowFullError)
 
 
-def _refused(conn: sqlite3.Connection) -> None:
-    """a statement the connection refuses."""
-    conn.execute("select * from no_such_table")
-
-
-async def test_a_failed_sqlite_thread_call_leaves_no_cycle() -> None:
-    conn = sqlite3.connect(":memory:", check_same_thread=False)
-    try:
+async def test_a_failed_sqlite_statement_leaves_no_cycle(tmp_path: Path) -> None:
+    """a statement the SQLite store refuses, through its front door: every write runs on its thread call."""
+    async with SqliteL3Backend(tmp_path / "l3.sqlite") as backend:
         with _nothing_left_for_the_collector():
-            # the backend's thread call that every statement runs through, called on its own
-            calling = sqlite_file._to_the_end(_refused, conn)  # noqa: SLF001
-            await _raises(calling, sqlite3.OperationalError, "no such table")
-    finally:
-        conn.close()
+            await _raises(backend.execute("select * from no_such_table"), sqlite3.OperationalError, "no such table")

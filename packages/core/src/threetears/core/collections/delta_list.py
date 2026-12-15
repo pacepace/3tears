@@ -238,7 +238,6 @@ __all__ = [
     "begin_delta_list_job",
     "delta_file_ranges_at",
     "delta_list_entries",
-    "delta_list_entry",
     "delta_list_entry_at",
     "delta_list_gap",
     "delta_list_head_job",
@@ -403,7 +402,7 @@ def _seq(token: str) -> int:
     return parsed[1]
 
 
-def delta_list_entry(position: int, change: EpochChange) -> _Entry:
+def _delta_list_entry(position: int, change: EpochChange) -> _Entry:
     """one record's entry at ``position``: its immutable facts (module docstring, "An entry").
 
     :param position: its list position
@@ -440,7 +439,7 @@ _INLINE_ENTRIES: Final = 1024
 
 
 def _entries_made(first: int, changes: Sequence[EpochChange], turns: LoopTurns | None) -> tuple[_Entry, ...]:
-    """:func:`delta_list_entry` of each record, at ``first`` and on; taking ``turns`` a record at a time on a thread.
+    """:func:`_delta_list_entry` of each record, at ``first`` and on; taking ``turns`` a record at a time on a thread.
 
     :param first: the first record's list position
     :ptype first: int
@@ -455,7 +454,7 @@ def _entries_made(first: int, changes: Sequence[EpochChange], turns: LoopTurns |
     for position, change in enumerate(changes, first):
         if turns is not None:
             turns.take()
-        made.append(delta_list_entry(position, change))
+        made.append(_delta_list_entry(position, change))
     return tuple(made)
 
 
@@ -467,7 +466,7 @@ def _entries_in_turns(
 
 
 async def delta_list_entries(first: int, changes: Sequence[EpochChange]) -> tuple[_Entry, ...]:
-    """each record's entry (:func:`delta_list_entry`), at ``first`` and on: on a thread taking turns with the running
+    """each record's entry (:func:`_delta_list_entry`), at ``first`` and on: on a thread taking turns with the running
     loop from :data:`_INLINE_ENTRIES` records on, on the loop below.
 
     :param first: the first record's list position
@@ -1783,12 +1782,12 @@ async def _range_read(
                 # before the stop a caller passing a wait takes (DeltaListRange.held), never read again for it
                 for change in _before(walk.changes, walk.first_missing):
                     position += 1
-                    facts.append(_fact(delta_list_entry(position, change)))
+                    facts.append(_fact(_delta_list_entry(position, change)))
                 detail = _walk_detail(walk, start, list_end, reached, upto)
                 return _incomplete(table, after, upto, reason, opened, walk.first_missing, facts, costs, detail)
             for change in walk.changes:
                 position += 1
-                facts.append(_fact(delta_list_entry(position, change)))
+                facts.append(_fact(_delta_list_entry(position, change)))
     span = DeltaFileRange(table=table, after=after.token, upto=upto, outcome="complete", records=_records(facts))
     return DeltaListRange(
         span=span, reached=DeltaListPosition(token=upto, position=position), blocks_read=opened, costs=costs

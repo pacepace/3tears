@@ -19,7 +19,7 @@ from threetears.core.collections.copy_follower import FollowedTable  # noqa: E40
 from threetears.core.collections.registry import CollectionRegistry  # noqa: E402
 from threetears.core.arrow_keys import PREFIX_WIDTH  # noqa: E402
 from threetears.core.collections.delta_files import read_delta_key_rows  # noqa: E402
-from threetears.core.collections.delta_list import append_delta_list_job, delta_list_entry  # noqa: E402
+from threetears.core.collections.delta_list import append_delta_list_job  # noqa: E402
 from threetears.core.collections.delta_recreate import DeltaRecreator, owed_file_confirmed  # noqa: E402
 from threetears.core.collections.owed_holds import OwedHold  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
@@ -36,6 +36,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
 )
 from threetears.core.collections.generation import advance_for_write  # noqa: E402
 from threetears.core.tenancy import PodTenants, tenant_column, value_tenant  # noqa: E402
+from threetears.core.testing.delta_lists import delta_list_entry  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource  # noqa: E402
 from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
