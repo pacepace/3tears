@@ -45,6 +45,7 @@ from threetears.enforcement.dict_state_detection.config import (
 )
 from threetears.enforcement.dict_state_detection.mutation import (
     find_mutated_state_violations,
+    find_serving_state_violations,
     find_stale_immutable_debts,
     is_non_serving,
     without_call_scoped,
@@ -98,17 +99,28 @@ def run_dict_state_enforcement(
             config.known_violations,
             config.repo_root,
         )
-        if config.immutable_widened:
-            # decision 46: an object that lives and dies inside one call is no persistent state
+        mutated: list[Violation] | None = None
+        if config.immutable_widened and config.immutable_roots == src_roots:
+            # decision 46: an object that lives and dies inside one call is no persistent state; one parse and one
+            # call-scope index decide it for both walks when they walk the same trees
+            true_violations, mutated = find_serving_state_violations(
+                true_violations,
+                src_roots,
+                config.repo_root,
+                widened=True,
+                non_serving=config.non_serving_roots,
+            )
+        elif config.immutable_widened:
             true_violations = without_call_scoped(true_violations, src_roots)
         aggregated.extend(true_violations)
         if config.immutable_roots:
-            mutated = find_mutated_state_violations(
-                config.immutable_roots,
-                config.repo_root,
-                widened=config.immutable_widened,
-                non_serving=config.non_serving_roots,
-            )
+            if mutated is None:
+                mutated = find_mutated_state_violations(
+                    config.immutable_roots,
+                    config.repo_root,
+                    widened=config.immutable_widened,
+                    non_serving=config.non_serving_roots,
+                )
             changed, _tracked = filter_against_allowlist(
                 mutated, (), config.immutable_known_violations, config.repo_root
             )
