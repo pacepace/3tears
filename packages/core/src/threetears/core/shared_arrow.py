@@ -7271,6 +7271,26 @@ class SharedArrowPool:
         return self._starting is not None
 
     @property
+    def name(self) -> str:
+        """the pool's name, as its metrics and threads carry it.
+
+        :return: the name
+        :rtype: str
+        """
+        return self._name
+
+    @property
+    def generation(self) -> ProcessPoolExecutor | None:
+        """the generation jobs are given to now: None before the first is ready, and after close. Named so a test's
+        hold (:class:`~threetears.core.testing.unheard_deaths.UnheardDeaths`) picks this pool's executor by identity,
+        never another executor alive in the process.
+
+        :return: its executor
+        :rtype: ProcessPoolExecutor | None
+        """
+        return self._pool
+
+    @property
     def waited_for_start(self) -> int:
         """jobs that waited for workers to start, having no usable worker at all (the first job, or every worker
         dead); a worker past its bound serves on while its replacement starts, so that adds none: a diagnostic.
