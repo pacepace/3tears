@@ -1170,7 +1170,8 @@ async def test_the_lookups_gathered_in_the_cold_pass_answer_as_a_walk_of_the_hel
     standing = _found_standing(case)
     pick = random.Random(case)
     for size in (1, 64, 4_097, 9_000):
-        cold_rows = _found_rows(standing, size, pick)
+        # made off the loop, as the other generated tables here: 9,000 rows of keys held the loop past its stall limit
+        cold_rows = await asyncio.to_thread(_found_rows, standing, size, pick)
         values = {column: [row[column] for row in cold_rows if row[column] is not None] for column in standing.found_by}
         await _found_as_walked(_held_from(standing, cold_rows), standing, values)
         # a tenth of the keys read again later with other found values: the later row is the one held and found
