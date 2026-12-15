@@ -802,6 +802,7 @@ module = [
     "packages.core.tests.unit.collections.test_copy_parts",
     "packages.core.tests.unit.collections.test_copy_page_bytes",
     "packages.core.tests.unit.collections.test_shared_copy",
+    "packages.core.tests.unit.collections.test_copy_reload_keeps_its_locator",
     "packages.core.tests.unit.collections.test_keyed_parts",
     "packages.core.tests.unit.collections.test_keyed_prefix_reads",
     "packages.core.tests.unit.collections.keyed_steps",
