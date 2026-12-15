@@ -87,6 +87,35 @@ def _declared_lazy_names() -> set[str]:
     return {name for names in _declared_lazy_table().values() for name in names}
 
 
+def _type_checking_imports() -> list[ast.ImportFrom]:
+    """the ``from ... import`` statements inside the package's ``if TYPE_CHECKING:`` blocks.
+
+    Those imports never execute, so AST-parsing the file is the only way to see them.
+
+    :return: the statements, in source order
+    :rtype: list[ast.ImportFrom]
+    """
+    tree = ast.parse(Path(nats_pkg.__file__).read_text(encoding="utf-8"))
+    imports: list[ast.ImportFrom] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+            imports.extend(stmt for stmt in node.body if isinstance(stmt, ast.ImportFrom) and stmt.module is not None)
+    return imports
+
+
+def _import_type_checking_modules() -> None:
+    """import, from this file, every module the package's ``TYPE_CHECKING`` block names.
+
+    So ``__getattr__`` finds each one loaded when a test reads the lazy names through the package. testament records
+    an import edge from the in-tree frame that starts a module's body, keeps it, and follows it from every test's
+    closure that reaches the importer: imported by ``__getattr__``, each submodule would join the closure of every
+    test that imports ``threetears.nats``; imported here, the edge is this test file's. The block is the lazy table's
+    twin (``test_type_checking_block_matches_lazy_table``).
+    """
+    for statement in _type_checking_imports():
+        importlib.import_module(statement.module or "")
+
+
 #: kept loaded through the re-import: ``threetears.observe`` holds the process's metric instruments, and prometheus's
 #: registry (outside ``sys.modules``) keeps every name they registered, so a fresh ``observe`` would register each
 #: module-level instrument (``threetears.core.eviction``'s, reached from the L1) a second time and raise
@@ -163,20 +192,10 @@ class TestLazySurface:
         package still imports and still serves it. AST-parsing the file is the only way to
         see them.
         """
-        source = Path(nats_pkg.__file__).read_text(encoding="utf-8")
-        tree = ast.parse(source)
-
         declared: dict[str, set[str]] = {}
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.If):
-                continue
-            if not (isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING"):
-                continue
-            for statement in node.body:
-                if not isinstance(statement, ast.ImportFrom) or statement.module is None:
-                    continue
-                submod = statement.module.removeprefix("threetears.nats.")
-                declared.setdefault(submod, set()).update(alias.name for alias in statement.names)
+        for statement in _type_checking_imports():
+            submod = (statement.module or "").removeprefix("threetears.nats.")
+            declared.setdefault(submod, set()).update(alias.name for alias in statement.names)
 
         expected = {submod: set(attrs) for submod, attrs in _declared_lazy_table().items()}
         assert declared == expected, (
@@ -191,7 +210,12 @@ class TestLazySurface:
         assert not undeclared, f"lazy names missing from __all__: {undeclared}"
 
     def test_every_public_name_resolves(self) -> None:
-        """__all__ is a promise; eager and lazy names alike must honour it."""
+        """__all__ is a promise; eager and lazy names alike must honour it.
+
+        Each name is still read through the package attribute; the modules are imported first so the import edges
+        are this file's (``_import_type_checking_modules``).
+        """
+        _import_type_checking_modules()
         unresolvable = [n for n in nats_pkg.__all__ if not hasattr(nats_pkg, n)]
         assert not unresolvable, f"__all__ names that do not resolve: {unresolvable}"
 
@@ -201,8 +225,10 @@ class TestLazySurface:
         ``forward`` is both a submodule and the function it exports, so the
         import machinery binding the submodule onto the package would satisfy
         ``hasattr`` while turning every call into ``TypeError: 'module' object
-        is not callable``.
+        is not callable``. The submodules are imported first (``_import_type_checking_modules``), so every name is
+        read after the machinery has bound its submodule.
         """
+        _import_type_checking_modules()
         shadowed = [n for n in nats_pkg.__all__ if isinstance(getattr(nats_pkg, n, None), ModuleType)]
         assert not shadowed, f"public names shadowed by their submodule: {shadowed}"
 

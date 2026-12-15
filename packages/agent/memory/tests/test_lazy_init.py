@@ -8,6 +8,7 @@ importing the pure types module must not load the data stack.
 from __future__ import annotations
 
 import ast
+import importlib
 import importlib.util
 import json
 import subprocess
@@ -26,8 +27,19 @@ def _type_checking_names(init_path: Path) -> set[str]:
     :return: exported names (aliases respected) from the TC block
     :rtype: set[str]
     """
+    return {alias.asname or alias.name for stmt in _type_checking_imports(init_path) for alias in stmt.names}
+
+
+def _type_checking_imports(init_path: Path) -> list[ast.ImportFrom]:
+    """the ``from ... import`` statements inside the file's ``if TYPE_CHECKING:`` blocks.
+
+    :param init_path: path to the package ``__init__.py``
+    :ptype init_path: Path
+    :return: the statements, in source order
+    :rtype: list[ast.ImportFrom]
+    """
     tree = ast.parse(init_path.read_text())
-    names: set[str] = set()
+    imports: list[ast.ImportFrom] = []
     for node in tree.body:
         if not isinstance(node, ast.If):
             continue
@@ -35,13 +47,26 @@ def _type_checking_names(init_path: Path) -> set[str]:
         is_tc = (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
             isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
         )
-        if not is_tc:
-            continue
-        for stmt in node.body:
-            if isinstance(stmt, ast.ImportFrom):
-                for alias in stmt.names:
-                    names.add(alias.asname or alias.name)
-    return names
+        if is_tc:
+            imports.extend(stmt for stmt in node.body if isinstance(stmt, ast.ImportFrom))
+    return imports
+
+
+def _import_type_checking_modules(package: ModuleType) -> None:
+    """import, from this file, every module the package's ``TYPE_CHECKING`` block names.
+
+    So the package's ``__getattr__`` finds each module already loaded when a test reads its names. testament records
+    an import edge from the in-tree frame that starts a module's body, keeps it, and follows it from every test's
+    closure that reaches the importer: imported by ``__getattr__``, each module would join the closure of every test
+    that imports the package; imported here, the edge is this test file's. The block is the lazy surface's twin
+    (``test_type_checking_block_matches_lazy``).
+
+    :param package: the lazy package
+    :ptype package: ModuleType
+    """
+    for stmt in _type_checking_imports(Path(package.__file__ or "")):
+        assert stmt.module is not None and stmt.level == 0, f"{package.__name__}: a relative TYPE_CHECKING import"
+        importlib.import_module(stmt.module)
 
 
 def _lazy_names(package: ModuleType) -> set[str]:
@@ -83,6 +108,9 @@ class TestLazySurfaceConsistency:
         assert type_checking == lazy
 
     def test_every_public_name_resolves(self) -> None:
+        """each name is still read through the package attribute; the modules are imported first so the import
+        edges are this file's (``_import_type_checking_modules``)."""
+        _import_type_checking_modules(memory)
         for name in memory.__all__:
             assert getattr(memory, name) is not None
 
