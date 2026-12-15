@@ -715,7 +715,7 @@ def _tls_context(verify: bool) -> ssl.SSLContext:
     Called on a worker thread (:meth:`StandaloneTransport._new_client`): it
     reads and parses the CA bundle, file IO and OpenSSL work that lets the
     interpreter lock go. On the event loop it held one turn 0.39-0.47 s on a
-    busy CI runner (3tears CI on 82cd33bfb), and every call made outside a
+    busy CI runner (measured 2026-12-15), and every call made outside a
     connection scope builds a client, so every such call paid it on the loop.
     trust_env is left on, as httpx's own transport leaves it: SSL_CERT_FILE
     and SSL_CERT_DIR still choose the trust store.
