@@ -9,18 +9,24 @@ the whole table. :func:`rail_arrow_types` says how the rail answers each column 
 :class:`IncompleteCopyError` what a reader of a copy not known to hold its rows is told. A copy follows its table's
 changes by key (:mod:`~threetears.core.collections.copy_follower`); the whole-table copies this module once built,
 read and fingerprinted whole on every refresh, are gone.
+
+:func:`committed_bounds` and :func:`unscoped_bound` read an :class:`Unsettled` for the copy that applies finished loads
+under a write (design "the copy applies finished loads under a write"): the newest write version whose change file of a
+scope is finished, so a copy may apply it while the next load still writes that scope.
 """
 
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
 from threetears.observe import get_logger
 
 from threetears.core.backends.protocol import L3_RAIL_ROW_CAP
 from threetears.core.collections.schema_backed import rail_arrow_types
+from threetears.core.ddl.row_epoch import LANE_MARK_SEPARATOR, LANE_PREFIX
+from threetears.core.frozen_state import frozen
 from threetears.core.keyset import keyset_arrow_pages, keyset_pages, read_keyset_pages
 from threetears.core.sql_fragments import equality_conditions, quote_identifier
 
@@ -38,10 +44,12 @@ __all__ = [
     "DEFAULT_PAGE_SIZE",
     "IncompleteCopyError",
     "Unsettled",
+    "committed_bounds",
     "l3_row_pages",
     "rail_arrow_types",
     "read_l3_arrow",
     "read_l3_rows",
+    "unscoped_bound",
 ]
 
 log = get_logger(__name__)
@@ -289,10 +297,20 @@ class Unsettled:
     version as last committed: a reader may then read a part the write has not touched, and keep what it
     read only when that part is still untouched, at the same version, once it has read it.
 
+    The rows holding each part pending, each lane's own commit epochs and the writes in progress come with it, so a
+    reader can tell which writes have finished a part the write in progress holds (:func:`committed_bounds`,
+    :func:`unscoped_bound`): all of them are rows the writer's record was read from, kept rather than dropped.
+
     :ivar reason: what the writer says of the write (which one, how long it has run)
     :ivar epochs: each part's version as last committed, when the writer records touches; ``None`` when it does not
     :ivar pending: the parts the write in progress has touched (its rows there may be committed part way)
     :ivar version: the last committed write's version, when the writer names it
+    :ivar holders: every row holding a part pending, by its key, its ``pending``: a part's own row, or a lane's mark
+        ``*lane:<name>|<part>`` (``ScopeEpochs``' "Lanes"); a negative ``pending`` is a withhold, the version negated
+    :ivar lane_epochs: each lane row's epoch, by its key: a mark's is its lane's last commit epoch of the part it names,
+        a lane's record ``*lane:<name>`` its lane's last commit epoch (0 before its first)
+    :ivar writes: each write in progress, by lane (None the default lane's): its version
+    :ivar laned: whether the writer's table records lanes
     """
 
     reason: str
@@ -300,3 +318,105 @@ class Unsettled:
     pending: frozenset[str] = frozenset()
     #: the last committed write's version, when the writer's record names it
     version: int | None = None
+    holders: Mapping[str, int] = field(default_factory=frozen)
+    lane_epochs: Mapping[str, int] = field(default_factory=frozen)
+    writes: Mapping[str | None, int] = field(default_factory=frozen)
+    laned: bool = False
+
+
+def _held_part(key: str) -> tuple[str, bool]:
+    """the part a pending row holds, and whether the row is a lane's mark (else the part's own row).
+
+    :param key: the row's key: a part, or a lane's mark ``*lane:<name>|<part>``
+    :ptype key: str
+    :return: (the part, whether a mark)
+    :rtype: tuple[str, bool]
+    """
+    if key.startswith(LANE_PREFIX):
+        _, mark, part = key.removeprefix(LANE_PREFIX).partition(LANE_MARK_SEPARATOR)
+        if mark:
+            return part, True
+    return key, False
+
+
+def committed_bounds(stamp: Unsettled) -> Any:
+    """each part's committed bound under a write in progress: the newest write version whose change of the part has
+    finished, so a copy may apply a change file of version ``V`` for part ``S`` exactly when ``V <= bound(S)``.
+
+    The copy applies finished loads under a write (design "the copy applies finished loads under a write", 2.1)::
+
+        bound(S) = min(epochs[S], for every row holding S pending: min(that row's own commit epoch, |pending| - 1))
+
+    where a lane's mark's own commit epoch is its lane's last commit of ``S`` (:attr:`Unsettled.lane_epochs`) and a part's
+    own row's is ``epochs[S]``. WHY each lane's own commit epoch, never the part's newest epoch: with lanes, another
+    lane's commit moves ``epochs[S]`` past a write still running on ``S`` (reports' AP lane commits a state while its
+    LSF lane's next load writes it), so the part's epoch would pass the running write's half-written file. The lane's
+    own last commit of ``S`` came before that write began (a commit of the lane after its begin is its own, or fenced),
+    so the running write, and any of the lane's writes it superseded, stay above the bound. ``|pending| - 1`` keeps
+    below a withheld version (a commit's withhold, an abandoned write begun withheld, a late load) the same way.
+
+    No version applies (the bound null: today's rule, the part waits for the commit that moves it) where a part's own
+    row is pending in a table that records lanes (a default-lane write beside lanes commits at an epoch not its own),
+    or where a part is pending and no row the stamp names holds it. A stamp naming no parts (``epochs`` None) answers
+    no part: a part absent from the answer has no version that applies.
+
+    Valid only for change files whose record was heard before the stamp was read: a transaction touches its parts in
+    the transaction that writes its rows, so only then does the stamp hold every write that wrote the file. Pure:
+    reads nothing, the stamp alone. Needs ``pyarrow``.
+
+    :param stamp: the writer's record while a write is in progress
+    :ptype stamp: Unsettled
+    :return: one row a part, in part order: ``scope`` (string), ``bound`` (int64, null where no version applies)
+    :rtype: pyarrow.Table
+    """
+    if stamp.epochs is None:
+        return pa.table({"scope": pa.array([], pa.string()), "bound": pa.array([], pa.int64())})
+    # function-local, one entry a part (a state), handed back as Arrow columns
+    bounds: dict[str, int] = dict(stamp.epochs)
+    held: set[str] = set()
+    nothing: set[str] = set()
+    for key, pending in stamp.holders.items():
+        part, mark = _held_part(key)
+        held.add(part)
+        if not mark and stamp.laned:
+            nothing.add(part)
+            continue
+        # a part only touched has no epoch yet: 0, so no version of it applies
+        own = stamp.lane_epochs.get(key, 0) if mark else stamp.epochs.get(part, 0)
+        bounds[part] = min(bounds.get(part, 0), own, abs(pending) - 1)
+    # a part the stamp says is pending with no row holding it: nothing tells which writes finished it
+    nothing |= set(stamp.pending) - held
+    parts = sorted(bounds.keys() | nothing)
+    return pa.table(
+        {
+            "scope": pa.array(parts, pa.string()),
+            "bound": pa.array([None if part in nothing else bounds[part] for part in parts], pa.int64()),
+        }
+    )
+
+
+def unscoped_bound(stamp: Unsettled) -> int | None:
+    """the committed bound of a table with no parts under a write in progress: the newest write version whose change
+    of it has finished, so a copy may apply its change file of version ``V`` exactly when ``V <= bound``.
+
+    The same bound as :func:`committed_bounds`, per write in progress rather than per part (design "the copy applies
+    finished loads under a write", 2.1)::
+
+        bound = min(version, for every lane with a write in progress: min(the lane's last commit epoch, writes[L] - 1))
+
+    The default lane's last commit epoch is ``version`` itself. None (no version applies, today's rule) when a
+    default-lane write runs beside lanes, or the stamp names no version or no write. Valid only for change files whose
+    record was heard before the stamp was read. Pure: reads nothing, the stamp alone.
+
+    :param stamp: the writer's record while a write is in progress
+    :ptype stamp: Unsettled
+    :return: the bound, or None when no version applies
+    :rtype: int | None
+    """
+    if stamp.version is None or not stamp.writes or (stamp.laned and None in stamp.writes):
+        return None
+    bound = stamp.version
+    for lane, writing in stamp.writes.items():
+        own = stamp.version if lane is None else stamp.lane_epochs.get(f"{LANE_PREFIX}{lane}", 0)
+        bound = min(bound, own, writing - 1)
+    return bound

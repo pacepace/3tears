@@ -2,7 +2,7 @@
 
 The pool's container runs no Docker daemon, so the integration suite there starts Postgres and nats-server as child
 processes, from binaries ``docker/testament.Dockerfile`` installs. They stand in for the docker images the tests name
-elsewhere: ``threetears.core.testing.fixtures``' default ``pgvector/pgvector:pg<major>``, and each
+elsewhere: ``threetears.core.testing.fixtures``' default ``PGVECTOR_IMAGE`` (``pgvector/pgvector:<release>-pg<major>``), and each
 ``nats:<version>-alpine`` a test or fixture pins. A test that pins a nats version the image lacks, or a fixture whose
 Postgres major moves without the image, would fail only on the pool, and only once the image is rebuilt; the image is
 rebuilt only when its inputs change. So the Dockerfile's pins are held to the tree's here:
@@ -10,6 +10,9 @@ rebuilt only when its inputs change. So the Dockerfile's pins are held to the tr
 - every ``nats:<version>-alpine`` named under ``packages/`` has a sha256-pinned tarball for amd64 and for arm64, and
   ``check-test-services`` checks exactly those versions at build;
 - the ``postgresql-<major>`` packages, ``check-test-services``' major and the fixtures' default image agree;
+- ``PGVECTOR_IMAGE`` is pinned by tag and digest, and CI's ``postgres`` service runs that same image, so a new
+  pgvector arrives by a commit that runs the integration suite on it, never by a re-pull (2026-12-08: the floating
+  ``pg16`` tag moved to pgvector 1.0.0 under every run at once);
 - ``scripts/check-test-services.sh`` is an ``[image] input`` (it is COPYed, so a change to it must rebuild);
 - the services' layers come after the browser layer, so changing them keeps the cached Chromium layer.
 """
@@ -24,6 +27,9 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _DOCKERFILE = _REPO_ROOT / "docker" / "testament.Dockerfile"
 _FIXTURES = _REPO_ROOT / "packages" / "core" / "src" / "threetears" / "core" / "testing" / "fixtures.py"
+_CI = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
+#: an image pinned by release tag and digest: ``pgvector/pgvector:<release>-pg<major>@sha256:<64 hex>``
+_PINNED_PGVECTOR = re.compile(r"pgvector/pgvector:\d+\.\d+\.\d+-pg(\d+)@sha256:[0-9a-f]{64}")
 _ARCHES = {"amd64", "arm64"}
 
 
@@ -58,17 +64,32 @@ def _nats_versions_named() -> dict[str, str]:
     return named
 
 
-def _fixtures_default_major() -> str:
-    """The Postgres major of ``db_image``'s default, ``pgvector/pgvector:pg<major>``."""
+def _fixtures_image() -> str:
+    """``PGVECTOR_IMAGE``, ``db_image``'s default, as the fixtures module assigns it."""
     tree = ast.parse(_FIXTURES.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "db_image":
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                    found = re.fullmatch(r"pgvector/pgvector:pg(\d+)", sub.value)
-                    if found:
-                        return found.group(1)
-    raise AssertionError(f"{_FIXTURES.relative_to(_REPO_ROOT)}: db_image no longer defaults to pgvector/pgvector:pgN")
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PGVECTOR_IMAGE":
+            assert isinstance(node.value, ast.Constant) and isinstance(node.value.value, str), ast.dump(node)
+            return node.value.value
+    raise AssertionError(f"{_FIXTURES.relative_to(_REPO_ROOT)}: no PGVECTOR_IMAGE")
+
+
+def _fixtures_default_major() -> str:
+    """The Postgres major of ``db_image``'s default, ``PGVECTOR_IMAGE``, pinned by release tag and digest."""
+    image = _fixtures_image()
+    found = _PINNED_PGVECTOR.fullmatch(image)
+    assert found, (
+        f"PGVECTOR_IMAGE must name a release tag and its digest, pgvector/pgvector:X.Y.Z-pgN@sha256:...: {image}"
+    )
+    return found.group(1)
+
+
+def test_ci_s_postgres_service_runs_the_fixtures_pinned_image() -> None:
+    """Flips if CI's integration job runs a Postgres image other than the fixtures' pinned one (a floating tag
+    re-pulled under every run, or a pin moved in one place only)."""
+    images = re.findall(r"^\s*image:\s*(pgvector/\S+)", _CI.read_text(encoding="utf-8"), re.M)
+    assert images == [_fixtures_image()], (images, _fixtures_image())
+    assert _fixtures_default_major()
 
 
 def test_the_tree_names_nats_versions_the_walk_can_see() -> None:

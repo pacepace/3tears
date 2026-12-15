@@ -92,7 +92,12 @@ class TestWorkersAreForkedByTheServer:
             SharedArrowStore(where / "shm", max_bytes=16 << 20), workers=1, private_bytes=0, name="replaced"
         )
         try:
-            ran = [(await pool.run(jobs.process_and_parent, read=False)).value for _ in range(3)]
+            ran = []
+            for _ in range(3):
+                ran.append((await pool.run(jobs.process_and_parent, read=False)).value)
+                # its replacement starts on the side, this worker serving meanwhile: the next job waits for it to take
+                # over, so each runs on a fresh worker
+                await _until(lambda: not pool.replacing, "the replacement current")
         finally:
             await pool.close()
 

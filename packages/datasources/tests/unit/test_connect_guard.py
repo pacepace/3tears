@@ -551,7 +551,7 @@ class TestAsyncpgGuardsEveryPooledLogin:
         :rtype: Any
         """
         create_pool = AsyncMock(return_value=_working_pool())
-        monkeypatch.setattr("threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool", create_pool)
+        monkeypatch.setattr("threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool", create_pool)
         await driver.test_connection()
         create_pool.assert_awaited_once()
         assert create_pool.await_args is not None
@@ -584,7 +584,7 @@ class TestAsyncpgGuardsEveryPooledLogin:
             return pools[-1]
 
         create_pool = AsyncMock(side_effect=_slow_create_pool)
-        monkeypatch.setattr("threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool", create_pool)
+        monkeypatch.setattr("threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool", create_pool)
         driver = self._driver(_replica(_Nats()), _fresh_id())
 
         callers = [asyncio.create_task(driver.test_connection()) for _ in range(5)]

@@ -7,6 +7,8 @@ rows alone. Each fails on the copy before the hook (reports R-1 moving ``Compute
 from __future__ import annotations
 
 import os
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -23,7 +25,19 @@ from packages.core.tests.unit.collections.copy_computed import (
     Reordered,
 )
 from threetears.core.collections.copy_parts import PartRule
-from threetears.core.collections.shared_copy import KEYS, ROWS, ChangePage, ColumnHooks, SharedCopyBackend, held_parts
+from threetears.core.collections.shared_copy import (
+    KEYS,
+    ROWS,
+    AppliedTables,
+    ChangePage,
+    ColumnHooks,
+    ComputedReach,
+    ComputedRows,
+    PartitionedColumns,
+    SharedCopyBackend,
+    computed_reach,
+    held_parts,
+)
 from threetears.core.shared_arrow import SharedArrowStore, read_version
 
 BY_STATE = PartRule(SNAPSHOTS, SNAPSHOTS_KEY, scope_column="state")
@@ -153,3 +167,64 @@ class TestComputedColumns:
 
         with pytest.raises(ValueError, match=r"snapshots\.upload"):
             _backend(store, OnTheKey())  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class DeclaredPartition:
+    """``NewestUpload`` that also declares its partition (:class:`PartitionedColumns`): the columns given."""
+
+    columns: tuple[str, ...]
+
+    @property
+    def computed(self) -> Mapping[str, Collection[str]]:
+        """the snapshots' ``most_recent_ind``."""
+        return NewestUpload().computed
+
+    def compute(self, table: str, change: AppliedTables) -> ComputedRows:
+        """as :class:`NewestUpload`."""
+        return NewestUpload().compute(table, change)
+
+    def partition(self, table: str) -> Sequence[str]:
+        """the columns given."""
+        return self.columns
+
+
+class TestComputedReach:
+    """over what rows a table's columns are computed, and whether a fold may compute them per run piece: row-local
+    unless declared; a partition with the run column is per piece, one without it is not (the fold refuses it)."""
+
+    def test_hooks_that_declare_no_partition_are_row_local(self) -> None:
+        hooks = NewestUpload()
+        assert not isinstance(hooks, PartitionedColumns)
+        assert computed_reach(hooks, SNAPSHOTS, "upload") == ComputedReach(partition=(), per_piece=True)
+        assert computed_reach(hooks, SNAPSHOTS, None) == ComputedReach(partition=(), per_piece=True)
+
+    def test_an_empty_partition_is_row_local(self) -> None:
+        assert computed_reach(DeclaredPartition(()), SNAPSHOTS, None) == ComputedReach(partition=(), per_piece=True)
+
+    def test_a_partition_without_the_run_column_is_not_per_piece_and_names_its_columns(self) -> None:
+        hooks = DeclaredPartition(("state", "office_key", "candidate_id"))
+        assert isinstance(hooks, PartitionedColumns)
+        reach = computed_reach(hooks, SNAPSHOTS, "upload")
+        assert reach == ComputedReach(partition=("state", "office_key", "candidate_id"), per_piece=False)
+
+    def test_a_partition_on_a_table_not_cut_by_run_is_not_per_piece(self) -> None:
+        reach = computed_reach(DeclaredPartition(("state", "upload")), SNAPSHOTS, None)
+        assert reach == ComputedReach(partition=("state", "upload"), per_piece=False)
+
+    def test_a_partition_holding_the_run_column_is_per_piece(self) -> None:
+        reach = computed_reach(DeclaredPartition(("state", "upload")), SNAPSHOTS, "upload")
+        assert reach == ComputedReach(partition=("state", "upload"), per_piece=True)
+
+    def test_a_table_the_hooks_compute_nothing_of_is_row_local(self) -> None:
+        reach = computed_reach(DeclaredPartition(("state",)), "other", "upload")
+        assert reach == ComputedReach(partition=(), per_piece=True)
+
+    async def test_hooks_declaring_a_partition_still_compute_on_the_copy(self, store: SharedArrowStore) -> None:
+        backend = _backend(store, DeclaredPartition(("state", "office_key", "candidate_id")))
+        try:
+            await backend.apply([ChangePage(ROWS, SNAPSHOTS, _uploads("GA", 1))])
+            await backend.apply([ChangePage(ROWS, SNAPSHOTS, _uploads("GA", 2))])
+            assert _ranks(store)[("GA", 0, 1)] == 2
+        finally:
+            await backend.close()

@@ -13,9 +13,11 @@ import pytest
 
 from threetears.core.arrow_keys import (
     distinct_keys,
+    distinct_rows,
     greatest_rows,
     key_codes,
     last_rows,
+    repeats_a_key,
     rows_named,
     rows_not_named,
     stored_instants,
@@ -224,3 +226,40 @@ def test_stored_instants_make_no_python_object_a_value() -> None:
     finally:
         tracemalloc.stop()
     assert peak < 256 << 10, f"{peak} bytes of Python objects for 50k instants"
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_repeats_a_key_says_what_a_python_set_of_the_keys_says(seed: int) -> None:
+    rng = np.random.default_rng(seed)
+    rows = _rows(rng, 40, chunks=2)
+    keys = [tuple(row[name] for name in KEY) for row in rows.to_pylist()]
+    assert repeats_a_key(rows, KEY) is (len(set(keys)) != len(keys))
+    once = rows.take(pa.array(sorted({key: at for at, key in enumerate(keys)}.values())))
+    assert repeats_a_key(once, KEY) is False
+
+
+def test_repeats_a_key_takes_two_nulls_as_one_key_and_a_row_alone_as_none() -> None:
+    assert repeats_a_key(pa.table({"k": pa.array([None, "a", None], pa.string())}), ["k"]) is True
+    assert repeats_a_key(pa.table({"k": pa.array(["a"], pa.string())}), ["k"]) is False
+    assert repeats_a_key(pa.table({"k": pa.array([], pa.string())}), ["k"]) is False
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_distinct_rows_are_each_combination_once_in_first_seen_order_and_each_rows_place(seed: int) -> None:
+    rng = np.random.default_rng(seed)
+    rows = _rows(rng, 60, chunks=3)
+    columns = ["state", "run_id"]
+    distinct, places = distinct_rows(rows, columns)
+    values = [tuple(row[name] for name in columns) for row in rows.to_pylist()]
+    expected = list(dict.fromkeys(values))
+    assert [tuple(row.values()) for row in distinct.to_pylist()] == expected
+    assert [expected[place] for place in places.tolist()] == values
+
+
+def test_distinct_rows_keep_a_null_as_a_value_of_its_own() -> None:
+    rows = pa.table({"state": pa.array(["NC", None, "NC", None, "GA"], pa.string())})
+    distinct, places = distinct_rows(rows, ["state"])
+    assert distinct.column("state").to_pylist() == ["NC", None, "GA"]
+    assert places.tolist() == [0, 1, 0, 1, 2]
+    empty, none = distinct_rows(rows.slice(0, 0), ["state"])
+    assert (empty.num_rows, len(none)) == (0, 0)

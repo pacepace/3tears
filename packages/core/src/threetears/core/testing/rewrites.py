@@ -14,7 +14,10 @@ ONE generated test module per repo walks the manifest and, for each entry:
   ``ORDER BY`` terms) is read through ``read_by(order=...)`` and compared in order too: the same rows, in the order's
   sequence of sort values (rows tied on the sort may come in either order, as the statement left them).
 - :func:`assert_source_says` checks the module still holds the helper call the manifest records, in the function it
-  names, its table, columns and each pin bound to the same argument: the proof is of the code that runs.
+  names, its table, columns and each pin bound to the same argument: the proof is of the code that runs. Pins spread
+  into the call from a shared constant (``by={"id": agent_id, **AGENT_CREDENTIAL_RULE}``) are read by the constant's
+  value in its module, merged as Python merges them; a spread it cannot read that way (a call, a local, not a mapping
+  of columns) fails the check, naming it.
 
 **Counts** (``"shape": "count"``): a ``count(*)`` replaced by :func:`~threetears.core.keyed.aggregate_keyed`'s one
 row's count, or an ``EXISTS (SELECT 1 ...)`` by :func:`~threetears.core.keyed.holds_any` walking the entry's ``walk``.
@@ -1661,7 +1664,7 @@ async def _assert_rows_same(conn: Any, entry: Mapping[str, Any], *, overrides: _
         await conn.execute("SET session_replication_role = DEFAULT")
 
 
-def _rows_says(call: ast.Call, entry: Mapping[str, Any]) -> bool:
+def _rows_says(call: ast.Call, entry: Mapping[str, Any], function: ast.AST) -> bool:
     """whether a ``keyset_rows`` call is the paged entry's: its table, ``by`` pins and guards as recorded, the columns
     and sort its ``columns=`` / ``order=`` come to in its module (written out, or a name or call there), its page as
     written, and nothing else (no ``visible``, no ``with_gone``)."""
@@ -1670,14 +1673,8 @@ def _rows_says(call: ast.Call, entry: Mapping[str, Any]) -> bool:
     keywords = {keyword.arg: keyword.value for keyword in call.keywords}
     if not set(keywords) <= _ROWS_KEYWORDS or not {"columns", "by", "order", "page"} <= set(keywords):
         return False
-    by = keywords["by"]
-    if not isinstance(by, ast.Dict) or len(by.keys) != len(entry["pins"]):
+    if not _pins_say(keywords["by"], entry["pins"], entry["args"], entry["path"], function):
         return False
-    for key, value, pin in zip(by.keys, by.values, entry["pins"], strict=True):
-        if not (isinstance(key, ast.Constant) and key.value == pin["column"]) or not _pin_says(
-            value, pin, entry["args"]
-        ):
-            return False
     if not _where_says(keywords, entry) or not _same_expression(keywords["page"], entry["page"]):
         return False
     try:
@@ -2033,21 +2030,14 @@ async def _assert_write_cases(
         await conn.execute("SET session_replication_role = DEFAULT")
 
 
-def _write_says(call: ast.Call, entry: Mapping[str, Any]) -> bool:
+def _write_says(call: ast.Call, entry: Mapping[str, Any], function: ast.AST) -> bool:
     """whether a write helper call names the entry's table, pins and values as recorded."""
     keywords = {keyword.arg: keyword.value for keyword in call.keywords}
     if len(call.args) != 2 or not (isinstance(call.args[1], ast.Constant) and call.args[1].value == entry["table"]):
         return False
 
     def matches(written: ast.expr | None, pins: Sequence[Mapping[str, Any]]) -> bool:
-        if not isinstance(written, ast.Dict) or len(written.keys) != len(pins):
-            return False
-        for key, value, pin in zip(written.keys, written.values, pins, strict=True):
-            if not (isinstance(key, ast.Constant) and key.value == pin["column"]):
-                return False
-            if not _pin_says(value, pin, entry["args"]):
-                return False
-        return True
+        return _pins_say(written, pins, entry["args"], entry["path"], function)
 
     if not matches(keywords.get("by"), entry["pins"]) or not _where_says(keywords, entry):
         return False
@@ -2121,6 +2111,120 @@ def _pin_says(value: ast.expr, pin: Mapping[str, Any], args: Sequence[str]) -> b
         tail = "," if len(pin["params"]) == 1 else ""
         return _same_expression(value, f"Fragment({pin['literal']!r}, ({bound}{tail}))")
     return isinstance(value, ast.Constant) and value.value == (pin["literal"] if pin["kind"] == "literal" else None)
+
+
+def _pins_say(
+    written: ast.expr | None,
+    pins: Sequence[Mapping[str, Any]],
+    args: Sequence[str],
+    path: str,
+    function: ast.AST,
+) -> bool:
+    """whether a helper call's ``by=`` / ``start=`` / ``values=`` dict pins the recorded columns, in their order, each
+    as recorded: written out (``{"id": agent_id}``), or spread in from a shared constant
+    (``{"id": agent_id, **AGENT_CREDENTIAL_RULE}``).
+
+    Why a spread is read by its value: a repo writes a rule once (the pins a row must match to be issued a credential)
+    and spreads it into every read that applies it, so its keys and values are not in the call's text. The constant is
+    evaluated in the call's module's namespace, as :func:`_evaluated` reads a paged call's ``columns=`` / ``order=``:
+    the value the code runs with, however its module spells it (``MappingProxyType({...})``, an enum's ``.value``, a
+    tuple named beside it). The keys merge as Python merges a dict display (a key keeps its first place, the last value
+    written for it wins), and a spread's values are held to the pins by value (:func:`_pin_holds`). A spread the check
+    cannot read without running code, or that is not a mapping of column names, fails the check naming it
+    (:func:`_spread_pins`): never a pass on a guess.
+
+    :param written: the call's keyword, or None
+    :ptype written: ast.expr | None
+    :param pins: the pins recorded for it, in order
+    :ptype pins: Sequence[Mapping[str, Any]]
+    :param args: the entry's arguments as written
+    :ptype args: Sequence[str]
+    :param path: the module's repo-relative path
+    :ptype path: str
+    :param function: the function the call is in
+    :ptype function: ast.AST
+    :return: whether it pins exactly the recorded columns, each as recorded
+    :rtype: bool
+    :raises AssertionError: when a spread cannot be read as a mapping of column names
+    """
+    if not isinstance(written, ast.Dict):
+        return False
+    # function-local: the call's pins as Python builds the dict, column -> (written out?, its expression or value)
+    merged: dict[Any, tuple[bool, Any]] = {}
+    for key, value in zip(written.keys, written.values, strict=True):
+        if key is None:
+            for column, held in _spread_pins(path, function, value).items():
+                merged[column] = (False, held)
+        elif isinstance(key, ast.Constant):
+            merged[key.value] = (True, value)
+        else:
+            return False
+    if list(merged) != [pin["column"] for pin in pins]:
+        return False
+    return all(
+        _pin_says(value, pin, args) if is_written else _pin_holds(value, pin)
+        for (is_written, value), pin in zip(merged.values(), pins, strict=True)
+    )
+
+
+def _spread_pins(path: str, function: ast.AST, spread: ast.expr) -> Mapping[str, Any]:
+    """the mapping a ``**spread`` in a helper call's pins comes to: a module-level name (or ``module.NAME``),
+    evaluated in its module's namespace.
+
+    :raises AssertionError: naming the spread, when it is not a name (a call, a subscript: reading it would run
+        code), names a local or a parameter of the function (the module's namespace does not say its value), is not
+        in the module's namespace, or is not a mapping of column names
+    """
+    shown = f"{path}: the spread **{ast.unparse(spread)}"
+    root: ast.expr = spread
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    if not isinstance(root, ast.Name):
+        raise AssertionError(
+            f"{shown} is not a module-level name (NAME or module.NAME), so its pins cannot be read without running code"
+        )
+    # function-local: the names the function binds itself, which shadow the module's (a call at module level binds
+    # none of its own: its names are the module's)
+    bound: set[str] = set()
+    if not isinstance(function, ast.Module):
+        bound = {
+            node.id for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        }
+        bound |= {node.arg for node in ast.walk(function) if isinstance(node, ast.arg)}
+    if root.id in bound:
+        raise AssertionError(f"{shown} names a local or a parameter, whose value its module's namespace cannot say")
+    try:
+        held = _evaluated(path, spread)
+    except (NameError, AttributeError) as unread:
+        raise AssertionError(f"{shown} is not in its module's namespace ({unread})") from unread
+    if not isinstance(held, Mapping) or not all(isinstance(column, str) for column in held):
+        raise AssertionError(f"{shown} is a {type(held).__name__}, not a mapping of column names to pins")
+    return held
+
+
+def _pin_holds(held: Any, pin: Mapping[str, Any]) -> bool:
+    """whether a pin's value, spread in from a constant (its module having evaluated it), is the recorded pin: the
+    literal (of the literal's own type: ``False`` is not ``0``), ``None``, ``AnyOf(<the literals>, cast=None)``,
+    ``Fragment("now()")``, ``Increment(<n>)`` or a fragment binding nothing. A pin bound to the call's argument never
+    comes from a constant: refused."""
+    kind = pin["kind"]
+    if kind in {"param", "nullsafe", "any"} or (kind in {"fragment", "guard"} and pin["params"]):
+        return False
+    if kind == "anylit":
+        return (
+            isinstance(held, AnyOf)
+            and held.cast is None
+            and not held.as_list
+            and [(type(value), value) for value in held.values] == [(type(value), value) for value in pin["literal"]]
+        )
+    if kind == "now":
+        return bool(held == Fragment("now()"))
+    if kind == "increment":
+        return bool(held == Increment(pin["literal"]))
+    if kind in {"fragment", "guard"}:
+        return bool(held == Fragment(pin["literal"]))
+    expected = pin["literal"] if kind == "literal" else None
+    return type(held) is type(expected) and held == expected
 
 
 def _function(tree: ast.Module, qualified: str) -> ast.AST | None:
@@ -2341,16 +2445,16 @@ def _sweep_says(call: ast.Call, entry: Mapping[str, Any]) -> bool:
     return written == list(entry["key"]) and bool(call.args) and ast.unparse(call.args[0]) == entry["table_argument"]
 
 
-def _says(call: ast.Call, entry: Mapping[str, Any], tree: ast.Module) -> bool:
+def _says(call: ast.Call, entry: Mapping[str, Any], tree: ast.Module, function: ast.AST) -> bool:
     if entry.get("shape") == "sweep":
         return _sweep_says(call, entry)
     if entry.get("shape") == "write":
-        return _write_says(call, entry)
+        return _write_says(call, entry, function)
     if entry.get("shape") == "rows":
-        return _rows_says(call, entry)
+        return _rows_says(call, entry, function)
     keywords = {keyword.arg: keyword.value for keyword in call.keywords}
     if entry.get("chain") and "to" in entry["chain"]:
-        return _reached_says(call, entry)
+        return _reached_says(call, entry, function)
     if entry.get("chain"):
         chained = (
             f"read_link_chain(c, {entry['table']!r}, key={entry['chain']['key']!r}, link={entry['chain']['link']!r}, "
@@ -2361,14 +2465,8 @@ def _says(call: ast.Call, entry: Mapping[str, Any], tree: ast.Module) -> bool:
         return _same_expression(ast.parse(ast.unparse(sent), mode="eval").body, chained)
     if len(call.args) != 2 or not (isinstance(call.args[1], ast.Constant) and call.args[1].value == entry["table"]):
         return False
-    by = keywords.get("by")
-    if not isinstance(by, ast.Dict) or len(by.keys) != len(entry["pins"]):
+    if not _pins_say(keywords.get("by"), entry["pins"], entry["args"], entry["path"], function):
         return False
-    for key, value, pin in zip(by.keys, by.values, entry["pins"], strict=True):
-        if not (isinstance(key, ast.Constant) and key.value == pin["column"]):
-            return False
-        if not _pin_says(value, pin, entry["args"]):
-            return False
     if not _where_says(keywords, entry):
         return False
     if entry.get("shape") == "count":
@@ -2396,21 +2494,15 @@ def _says(call: ast.Call, entry: Mapping[str, Any], tree: ast.Module) -> bool:
     return written is not None and written == list(entry["columns"])
 
 
-def _part_says(call: ast.Call, entry: Mapping[str, Any], part: Mapping[str, Any]) -> bool:
+def _part_says(call: ast.Call, entry: Mapping[str, Any], part: Mapping[str, Any], function: ast.AST) -> bool:
     """whether a helper call is an aggregate entry's part: of its table, pinned and guarded as recorded, asking its
     aggregates under their names (``aggregate_keyed``) or its columns (``read_row``; ``read_value`` its one column),
     and nothing else."""
     if len(call.args) != 2 or not (isinstance(call.args[1], ast.Constant) and call.args[1].value == part["table"]):
         return False
     keywords = {keyword.arg: keyword.value for keyword in call.keywords}
-    by = keywords.get("by")
-    if not isinstance(by, ast.Dict) or len(by.keys) != len(part["pins"]):
+    if not _pins_say(keywords.get("by"), part["pins"], entry["args"], entry["path"], function):
         return False
-    for key, value, pin in zip(by.keys, by.values, part["pins"], strict=True):
-        if not (isinstance(key, ast.Constant) and key.value == pin["column"]) or not _pin_says(
-            value, pin, entry["args"]
-        ):
-            return False
     if not _where_says(keywords, {"where": part["guards"], "args": entry["args"]}):
         return False
     items = part["items"]
@@ -2431,21 +2523,15 @@ def _part_says(call: ast.Call, entry: Mapping[str, Any], part: Mapping[str, Any]
     )
 
 
-def _reached_says(call: ast.Call, entry: Mapping[str, Any]) -> bool:
+def _reached_says(call: ast.Call, entry: Mapping[str, Any], function: ast.AST) -> bool:
     """whether a ``read_reached`` call is the entry's walk: its table, its start pinned as recorded, its ``on``,
     ``to``, columns and its ``follow`` / ``by`` literals, and nothing else."""
     walk = entry["chain"]
     if len(call.args) != 2 or not (isinstance(call.args[1], ast.Constant) and call.args[1].value == entry["table"]):
         return False
     keywords = {keyword.arg: keyword.value for keyword in call.keywords}
-    start = keywords.get("start")
-    if not isinstance(start, ast.Dict) or len(start.keys) != len(entry["pins"]):
+    if not _pins_say(keywords.get("start"), entry["pins"], entry["args"], entry["path"], function):
         return False
-    for key, value, pin in zip(start.keys, start.values, entry["pins"], strict=True):
-        if not (isinstance(key, ast.Constant) and key.value == pin["column"]) or not _pin_says(
-            value, pin, entry["args"]
-        ):
-            return False
     expected = {"start", "on", "to", "columns"} | {argument for argument in ("follow", "by") if walk[argument]}
     if set(keywords) != expected:
         return False
@@ -2602,7 +2688,7 @@ def assert_source_says(repo_root: Path, entry: Mapping[str, Any]) -> None:
                 for node in ast.walk(function)
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in helpers
             ]
-            assert any(_part_says(call, entry, part) for call in sent), (
+            assert any(_part_says(call, entry, part, function) for call in sent), (
                 f"{entry['path']}::{entry['function']}: no call of {part['table']} as the manifest's part records it"
             )
         return
@@ -2611,7 +2697,7 @@ def assert_source_says(repo_root: Path, entry: Mapping[str, Any]) -> None:
         for node in ast.walk(function)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == entry["helper"]
     ]
-    assert any(_says(call, entry, tree) for call in calls), (
+    assert any(_says(call, entry, tree, function) for call in calls), (
         f"{entry['path']}::{entry['function']}: no {entry['helper']} call of {entry['table']} as the manifest records it"
         f" (by {[pin['column'] for pin in entry.get('pins', ())]}, args {entry.get('args')})"
     )

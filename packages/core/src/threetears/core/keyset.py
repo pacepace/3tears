@@ -22,7 +22,9 @@ start), so it seeks by the leading bound and applies the expansion in storage, a
 then reads at most the rows of the cursor's leading value that the page before already read. With only
 the row comparison YugabyteDB rechecks it above storage and cannot push the page's ``LIMIT`` down, reading
 twice a page; with only the expansion Postgres plans a bitmap scan and sorts. A one-column key needs none
-of this: ``(k1) > ($1)`` is a plain comparison both seek by.
+of this: ``(k1) > ($1)`` is a plain comparison both seek by. A versioned table's page on Postgres names the row
+comparison alone (:func:`_planned`): there the other two forms only lower the planner's estimate of the rows that
+pass, which sent a page whose prefix had little left to a bitmap scan sorting all of it.
 
 **A hashed lead (YugabyteDB).** YugabyteDB hashes a key's first column unless its declaration says ``ASC``: the
 rows of one lead value sit in one bucket, in the order of the rest of the key, and the buckets in no order at all.
@@ -64,7 +66,7 @@ taken as a short page, and the read steps past its last row.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Annotated, Any, Final
 
@@ -74,14 +76,19 @@ from threetears.core.backends.protocol import L3Page
 from threetears.core.backends.read_bounds import bounded_read
 from threetears.core.keyed._filters import Fragment, live_only, narrowing, newest_of, newest_sent
 from threetears.core.sql_fragments import equality_conditions, quote_identifier
+from threetears.interfaces.keyed.filters import quoted_table
 from threetears.interfaces.keyed.keys import (
     NEWEST_KEPT,
     NEWEST_LIVE,
     NEWEST_VERSIONS,
+    RESET_FLOOR,
     VersionedTable,
+    marker_seek,
     newest_relation,
     newest_settings,
     next_newest_keys,
+    reset_cut,
+    reset_floor,
 )
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.observe import get_logger
@@ -307,7 +314,7 @@ async def keyset_pages(
         quote,
         mark,
         _live_conditions(l3, table, select_from, conditions),
-        _newest(l3, table, select_from),
+        await _planned(l3, _newest(l3, table, select_from)),
     )
     reads = _DictReads(l3, page_size)
     pinned = await _pinned_lead(l3, shape, lead_array)
@@ -398,7 +405,7 @@ async def keyset_arrow_pages(
         quote,
         mark,
         _live_conditions(l3, table, select_from, conditions),
-        _newest(l3, table, select_from),
+        await _planned(l3, _newest(l3, table, select_from)),
     )
     reads = _ArrowReads(l3, page_size, types)
     pinned = await _pinned_lead(l3, shape, lead_array)
@@ -521,7 +528,8 @@ async def keyset_scope_values(
     :ptype l3: Any
     :param table: the table, a TRUSTED identifier
     :ptype table: str
-    :param scope_column: the table's declared state column, a TRUSTED identifier, the first of its key
+    :param scope_column: the table's declared state column, a TRUSTED identifier: in its key, or, for a versioned
+        table, declared fixed (:func:`_state_probe`)
     :ptype scope_column: str
     :param scope_type: the column's Arrow type
     :ptype scope_type: pyarrow.DataType
@@ -563,11 +571,22 @@ async def _live_scopes(
 ) -> list[Any]:
     """the states of ``values`` a versioned table holds a live newest version of, in their order: a state holding only
     older versions, "gone" markers or rows under a newer run marker holds no row a read sees, so it is no state of the
-    table. One statement a page of states, each state's probe its newest relation pinned to it (the pin pushed into
-    the relation's ``DISTINCT ON``, which walks the state's keys in order) stopping at its first live key.
+    table. One statement a page of states, a UNION ALL of one probe a state (:func:`_state_probe`): each key's newest
+    version chosen with the state pinned inside the ``DISTINCT ON`` (which walks the state's keys in order), each key
+    walked judged against the run markers by one seek of their key (a ``LATERAL ... LIMIT 1``), so the probe stops at
+    the state's first live key in work as well as in rows. The state column is in the key or declared fixed; what that
+    makes exact, and what is not enforced, is :func:`_state_probe`'s.
 
     WHY apart from the walk: the walk's ``SELECT DISTINCT`` reads every version's state (YugabyteDB answers it from the
     bucket heads, a row a state); read through the newest relation, it would read the table whole.
+
+    WHY the markers sought and not joined (measured 2026-12-05, a real-size local L3 on YugabyteDB,
+    ``lsf_county_projections``, 50 states, 164 run markers a state, bound parameters): joined, each probe planned as a
+    batched nested loop anti join that takes 1,024 keys before it answers one and filters each against every marker of
+    the state, 167,936 pairs a probe, ~200 ms; the 50-state statement took 6.5-9.3 s, past the hub's 5,000 ms read
+    limit, so a writer starting on a full L3 could never rebuild its fulls. Sought, the same 50 states in 69-121 ms
+    (custom and generic plans; EXPLAIN ANALYZE 68 ms, 150 storage requests). The root stays one ``SELECT``, which the hub's broker admits (its
+    parse refuses no ``LATERAL``; the empty-table probe, ``counts._newest_exists``, reads through it the same way).
 
     :param l3: the reader
     :ptype l3: Any
@@ -585,23 +604,62 @@ async def _live_scopes(
     :rtype: list[Any]
     """
     quoted = quote_identifier(scope_column)
-    relation = newest_relation(newest, table)
     reads = _ArrowReads(l3, len(values), {scope_column: scope_type})
     live: set[Any] = set()
     for start in range(0, len(values), _MOST_LEADS_A_STATEMENT):
         page = list(values[start : start + _MOST_LEADS_A_STATEMENT])
         # each state's probe one keyed read beside the others: a UNION ALL of them, each bound as its column is (a
         # hashed lead seeks no set)
-        branches = [
-            f"(SELECT s.{quoted} FROM ({relation}) AS s WHERE s.{quoted} = ${index + 1} LIMIT 1)"
-            for index in range(len(page))
-        ]
+        branches = [_state_probe(newest, table, scope_column, index + 1) for index in range(len(page))]
         # one SELECT over the branches: a page of one state is a bare parenthesised SELECT otherwise, a Subquery root
         # the hub's broker admits no statement as (replay of 2026-11-03, run 2026-11-27: every rebuild of a full split
         # by states failed, "unsupported statement kind: Subquery")
         statement = f"SELECT u.{quoted} FROM ({' UNION ALL '.join(branches)}) AS u"
         live.update(await reads.values(statement, page, scope_column))
     return [value for value in values if value in live]
+
+
+def _state_probe(table: VersionedTable, read_as: str, scope_column: str, placeholder: int) -> str:
+    """one state's live probe: the first key of the state ``$placeholder`` binds whose newest version a read sees, its
+    state column alone (none when the state holds no such key). Each key's newest version is chosen as
+    :func:`~threetears.interfaces.keyed.keys.newest_relation` chooses it (``DISTINCT ON (key...) ... ORDER BY key...,
+    epoch DESC``, the state pinned and the reset floor judged inside, before the newest is chosen), then judged not
+    gone and under no newer run marker, the markers by one seek of their key a kept row
+    (:func:`~threetears.interfaces.keyed.keys.marker_seek`, ``LEFT JOIN LATERAL ... LIMIT 1``) in place of the join,
+    as the empty-table probe composes them (``threetears.core.keyed.counts._newest_exists``).
+
+    WHY the pin inside the ``DISTINCT ON`` is exact: the state column is in the table's key (two states, two keys), or
+    the table declares it fixed (every version of a key holds the key's state: decision 27 of
+    docs/design-pod-delta-files.md, declared by ``schema_backed._versioned_table``), the same reliance
+    ``newest_relation(within=...)`` has for fixed columns. NOT enforced: nothing refuses a key whose state changed
+    between versions; for such a key the probe could name an extra state, never miss one.
+
+    WHY written here from the public pieces and not a switch on ``newest_relation``: 0.96.6 is a patch release, and
+    core's bound on interfaces (``>=0.96.0,<0.97.0``) admits 0.96.5, which has no such switch; ``marker_seek``,
+    ``reset_cut`` and ``quoted_table`` are all in its public surface.
+
+    :param table: the declaration
+    :ptype table: VersionedTable
+    :param read_as: the table as the read names it (``schema.table`` or bare)
+    :ptype read_as: str
+    :param scope_column: its state column: in its key, or declared fixed (every version of a key holds its state)
+    :ptype scope_column: str
+    :param placeholder: the number of the parameter binding the state
+    :ptype placeholder: int
+    :return: the ``SELECT``, parenthesised, ``LIMIT 1``
+    :rtype: str
+    """
+    quoted = quote_identifier(scope_column)
+    key = ", ".join(f"t.{quote_identifier(column)}" for column in table.key)
+    epoch = f"t.{quote_identifier(table.epoch)}"
+    floor = reset_cut(table, "t", read_as) or "true"
+    sought = "" if table.markers is None else f" {marker_seek(table, 'n', read_as)}"
+    unmarked = "true" if table.markers is None else "gone_hit.hit IS NULL"
+    return (
+        f"(SELECT n.{quoted} FROM (SELECT DISTINCT ON ({key}) t.* FROM {quoted_table(read_as)} AS t "
+        f"WHERE t.{quoted} = ${placeholder} AND ({floor}) ORDER BY {key}, {epoch} DESC) AS n{sought} "
+        f"WHERE NOT n.{quote_identifier(table.gone)} AND ({unmarked}) LIMIT 1)"
+    )
 
 
 @dataclass(frozen=True)
@@ -614,12 +672,15 @@ class _Newest:
     :ivar projection: ``select_from``'s select list
     :ivar alias: the alias the relation is read by: the table's own bare name, so a projection naming its columns by
         the table still reads them
+    :ivar row_seek: name a page's cursor by the row comparison alone, and the table's reset floor as the number read
+        just before the page (:func:`_page_floor`) in place of its subquery (PostgreSQL: :func:`_planned`)
     """
 
     table: VersionedTable
     read_as: str
     projection: str
     alias: str
+    row_seek: bool = False
 
 
 def _source(select_from: str) -> str:
@@ -697,6 +758,86 @@ def _newest(l3: Any, table: str | None, select_from: str) -> _Newest | None:
         raise ValueError(f"a keyset read of the versioned table {table} names its columns, never *")
     bare = table.replace('"', "").rsplit(".", 1)[-1]
     return _Newest(versioned, table, projection, quote_identifier(bare))
+
+
+async def _planned(l3: Any, newest: _Newest | None) -> _Newest | None:
+    """a versioned read's newest form, as PostgreSQL pages it: its cursor named by the row comparison alone and its
+    reset floor read just before each page and named in it as a number (:func:`_page_floor`); YugabyteDB's as it
+    came.
+
+    WHY (#1502, PostgreSQL 16): PostgreSQL's primary key cannot hold ``epoch DESC``, so a page is an ordered index scan
+    with an incremental sort that stops at its ``LIMIT``, or a bitmap scan that reads and sorts every row left in the
+    prefix, chosen by the planner's estimate of the rows that pass. The cursor's three forms (the module's "How a page
+    steps past its cursor") multiplied that estimate down, and the floor as a subquery is a value the planner cannot
+    see (a guessed third): once fewer than about 12,000 rows of the prefix were left, every page read all of them
+    (97,437 rows for 24,000 versions; ``test_keyset_newest_pages_plan_live.py``). Either alone still read about three
+    times the versions; both, about once. YugabyteDB seeks by the other two forms, and its key holds ``epoch DESC``.
+
+    WHY read before each page and not once a read: a page judges the floor as it stands when the page is read, as the
+    subquery did. A copy or refill streaming a table across a reset would otherwise answer, on its later pages, keys
+    whose only versions the reset hides, beside the rows written after it. The read is one seek of the run markers'
+    key. WHY read again after it (:func:`_at_one_floor`): the floor and the page are two statements, and a reset
+    committed between them would leave the page judged by the floor before it and its rows read after it.
+
+    :param l3: the reader
+    :ptype l3: Any
+    :param newest: the read's newest form, or None for a read of a table not versioned
+    :ptype newest: _Newest | None
+    :return: the form to page by
+    :rtype: _Newest | None
+    """
+    if newest is None or await known_on_yugabyte(l3):
+        return newest
+    return replace(newest, row_seek=True)
+
+
+async def _page_floor(l3: Any, newest: _Newest) -> int | None:
+    """the reset floor a versioned page names as a number, read now (:func:`_planned`); None for a page that reads it
+    in its own statement (YugabyteDB) or a table with no reset markers.
+
+    :param l3: the reader
+    :ptype l3: Any
+    :param newest: the page's newest form
+    :ptype newest: _Newest
+    :return: the floor, or None
+    :rtype: int | None
+    """
+    statement = reset_floor(newest.table, newest.read_as) if newest.row_seek else None
+    if statement is None:
+        return None
+    return int((await l3.fetch(statement))[0][RESET_FLOOR])
+
+
+async def _at_one_floor[T](l3: Any, newest: _Newest, read: Callable[[int | None], Awaitable[T]]) -> T:
+    """one versioned page, read under the reset floor that stood when its rows were read: ``read`` is handed the floor
+    read just before it (:func:`_page_floor`), and is read again under the new one while the floor read just after it
+    has moved.
+
+    WHY: on PostgreSQL the floor and the page are two statements (:func:`_planned`), each seeing what was committed
+    when it began (READ COMMITTED). A reset committed between them would leave the page cut at the floor before it,
+    over rows read after it: a key whose only versions the reset hides, beside rows written after the reset, an answer
+    the table never held, where the subquery judged both at one instant. A floor read after the page that matches the
+    one before it says no reset committed between them, so the page saw that floor. A run markers' floor only rises,
+    so each read again follows a reset committed during the one before; the loop ends when resets stop landing
+    mid-page. A page that reads the floor in its own statement (YugabyteDB), or a table with no reset markers, reads no
+    floor either side and is read once.
+
+    :param l3: the reader
+    :ptype l3: Any
+    :param newest: the page's newest form
+    :ptype newest: _Newest
+    :param read: reads the page cut at the floor it is handed
+    :ptype read: Callable[[int | None], Awaitable[T]]
+    :return: what ``read`` answered under the floor that stood
+    :rtype: T
+    """
+    floor = await _page_floor(l3, newest)
+    while True:
+        answered = await read(floor)
+        after = await _page_floor(l3, newest)
+        if after == floor:
+            return answered
+        floor = after
 
 
 @dataclass(frozen=True)
@@ -855,14 +996,17 @@ class _DictReads:
 
     async def _newest_page(self, statement: _KeysetStatement, cursor: Sequence[Any] | None, rows: int) -> _Read:
         """a versioned page: every key it read, the kept ones handed over without the page's own columns."""
-        if self._paged:
-            with bounded_read(await _page_bounds(self._l3)):
-                answered = await self._l3.fetch_page(*statement.page(cursor, rows=rows))
-            page, fits = answered.rows, _next_rows(answered, len(answered.rows), rows)
-            cut = answered.truncated
-        else:
-            page = await (await _sender(self._l3, statement)).fetch(*statement.page(cursor, rows=rows))
-            fits, cut = rows, False
+        assert statement.newest is not None
+
+        async def at(floor: int | None) -> tuple[Any, int, bool]:
+            if self._paged:
+                with bounded_read(await _page_bounds(self._l3)):
+                    answered = await self._l3.fetch_page(*statement.page(cursor, rows=rows, floor=floor))
+                return answered.rows, _next_rows(answered, len(answered.rows), rows), answered.truncated
+            sender = await _sender(self._l3, statement)
+            return await sender.fetch(*statement.page(cursor, rows=rows, floor=floor)), rows, False
+
+        page, fits, cut = await _at_one_floor(self._l3, statement.newest, at)
         read = page[:rows]
         more = (cut or len(page) > rows) and bool(read)
         versions = sum(int(row[NEWEST_VERSIONS]) for row in read)
@@ -944,14 +1088,23 @@ class _ArrowReads:
         """a versioned page: every key it read, the kept ones handed over without the page's own columns (Arrow's
         own filter and sum, no row made a Python object)."""
         types = {**self._types, _KEPT: flag_type(), NEWEST_VERSIONS: counted_type()}
-        if self._paged:
-            with bounded_read(await _page_bounds(self._l3)):
-                answered = await self._l3.fetch_arrow_page(*statement.page(cursor, rows=rows), types=types)
-            page, fits, cut = answered.rows, _next_rows(answered, answered.rows.num_rows, rows), answered.truncated
-        else:
+        assert statement.newest is not None
+
+        async def at(floor: int | None) -> tuple[Any, int, bool]:
+            if self._paged:
+                with bounded_read(await _page_bounds(self._l3)):
+                    answered = await self._l3.fetch_arrow_page(
+                        *statement.page(cursor, rows=rows, floor=floor), types=types
+                    )
+                return answered.rows, _next_rows(answered, answered.rows.num_rows, rows), answered.truncated
             sender = await _sender(self._l3, statement)
-            page = await l3_fetch_arrow(sender, *statement.page(cursor, rows=rows), types=types)
-            fits, cut = rows, False
+            return (
+                await l3_fetch_arrow(sender, *statement.page(cursor, rows=rows, floor=floor), types=types),
+                rows,
+                False,
+            )
+
+        page, fits, cut = await _at_one_floor(self._l3, statement.newest, at)
         read = page.slice(0, rows)
         more = (cut or page.num_rows > rows) and read.num_rows > 0
         last = self.last(read, statement.key) if read.num_rows else None
@@ -1465,7 +1618,7 @@ class _KeysetStatement:
         self._quoted = [quote(column) for column in key]
         self._row_seek = row_seek
 
-    def _past(self, before: int, skip: int = 0) -> str:
+    def _past(self, before: int, skip: int = 0, *, row_seek: bool = False) -> str:
         """the condition naming the rows past the cursor, its values the parameters after the first ``before``.
 
         The leading bound, the row comparison and its expansion (the module's "How a page steps past its
@@ -1477,6 +1630,9 @@ class _KeysetStatement:
         :param skip: the leading key columns the filters pin by equality, left out of the comparison (their cursor
             values are not bound)
         :ptype skip: int
+        :param row_seek: name only the row comparison, as a statement built ``row_seek`` does (a versioned page on
+            PostgreSQL: :func:`_planned`)
+        :ptype row_seek: bool
         :return: the condition
         :rtype: str
         """
@@ -1486,7 +1642,7 @@ class _KeysetStatement:
             for index, column in enumerate(key, start=1)
         ]
         row = f"({', '.join(quoted)}) > ({', '.join(marks)})"
-        if len(key) == 1 or self._row_seek:
+        if len(key) == 1 or self._row_seek or row_seek:
             return row if len(key) > 1 or not skip else f"{quoted[0]} > {marks[0]}"
         expanded = f"{quoted[-1]} > {marks[-1]}"
         for column, mark in zip(reversed(quoted[:-1]), reversed(marks[:-1]), strict=True):
@@ -1526,19 +1682,24 @@ class _KeysetStatement:
         where_sql = f" WHERE {self._filters}" if self._filters else ""
         return f"{self._select_from}{where_sql}", list(self._values)
 
-    def page(self, cursor: Sequence[Any] | None, *, rows: int | None = None) -> tuple[Any, ...]:
+    def page(
+        self, cursor: Sequence[Any] | None, *, rows: int | None = None, floor: int | None = None
+    ) -> tuple[Any, ...]:
         """the statement and parameters of the page after ``cursor`` (the first page for None).
 
         :param cursor: the last kept row's key, or None
         :ptype cursor: Sequence[Any] | None
         :param rows: the rows the page keeps; its ``page_size`` when None. It asks for one more
         :ptype rows: int | None
+        :param floor: a versioned page's reset floor as read just before it (:func:`_page_floor`), named as that
+            number; read in the statement when None
+        :ptype floor: int | None
         :return: the statement, then its parameters
         :rtype: tuple[Any, ...]
         """
         limit = (self._page_size if rows is None else rows) + 1
         if self._newest is not None:
-            return self._newest_page(self._newest, cursor, limit)
+            return self._newest_page(self._newest, cursor, limit, floor)
         conditions = [self._filters] if self._filters else []
         params = list(self._values)
         if cursor is not None:
@@ -1547,7 +1708,9 @@ class _KeysetStatement:
         where_sql = f" WHERE {' AND '.join(conditions)}" if conditions else ""
         return (f"{self._select_from}{where_sql} ORDER BY {self._order} LIMIT {limit}", *params)
 
-    def _newest_page(self, newest: _Newest, cursor: Sequence[Any] | None, limit: int) -> tuple[Any, ...]:
+    def _newest_page(
+        self, newest: _Newest, cursor: Sequence[Any] | None, limit: int, floor: int | None = None
+    ) -> tuple[Any, ...]:
         """a versioned table's page: ``DISTINCT ON (key...) ... ORDER BY key..., epoch DESC LIMIT <limit>`` over the
         page's key range (the filters on the key alone and the cursor inside, so each version of the range is read
         once and the read stops at its ``limit``-th key), every key read answered with whether the page keeps it
@@ -1561,6 +1724,8 @@ class _KeysetStatement:
         :ptype cursor: Sequence[Any] | None
         :param limit: the keys it reads (one past the page)
         :ptype limit: int
+        :param floor: the reset floor as read just before the page; read in the statement when None
+        :ptype floor: int | None
         :return: the statement, then its parameters
         :rtype: tuple[Any, ...]
         """
@@ -1572,7 +1737,7 @@ class _KeysetStatement:
             # after a pinned (hashed) lead, and takes one naming the lead too as a filter over the whole state, read
             # again from its start each page (20,000 versions read as 50,941 in 4 pages, 2026-11-25)
             skip = self._pinned_lead()
-            inside.append(self._past(len(self._values), skip))
+            inside.append(self._past(len(self._values), skip, row_seek=newest.row_seek))
             params += list(cursor)[skip:]
         # the page's own order cuts its keys, the order its cursor steps in: the key's alone skipped keys of a read
         # paging in another (newest_relation's order)
@@ -1584,6 +1749,7 @@ class _KeysetStatement:
             counted=True,
             flagged=True,
             order=self._newest_order,
+            floor=floor,
         )
         kept = " AND ".join([quote_identifier(NEWEST_LIVE), *outside])
         return (

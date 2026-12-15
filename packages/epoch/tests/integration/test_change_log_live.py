@@ -174,7 +174,10 @@ async def test_a_restoring_log_continues_nothing_until_its_last_append_and_is_si
         too_many = [NotedChange(table=f"t{i}", rows=(ChangedRow(ids=["x" * 200]),)) for i in range(60)]
         with pytest.raises(RestoreTooLargeError):
             await source.finish_restore(too_many, incarnation=restoring, lost=lost, covered_from=0)
-        assert (await reader.log_state()).last_seq == 1, "nothing of the refused restore was appended"  # type: ignore[union-attr]
+        # the anchor written inside the declare holds the first position, ahead of the write meanwhile
+        assert (await reader.log_state()).last_seq == 2, (  # type: ignore[union-attr]
+            "nothing of the refused restore was appended: the log holds only the anchor and the write meanwhile"
+        )
 
         appended = await source.finish_restore(
             [NotedChange(table=_TABLE, rows=(ChangedRow(ids=["m0"]),))],

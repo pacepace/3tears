@@ -14,8 +14,9 @@ version PostgreSQL's planner read every superseded version before the first newe
 of 5 versions, 2026-12-02). Sought from the first version read, the probe read 11 rows on PostgreSQL and 7 on
 YugabyteDB.
 
-This test is the proof of the probe's declaration (``kind="probe"`` in ``_newest_exists``, Pace 2026-12-02, "declare
-it"): the no-whole-reads gate cannot bound a read that steps past gone rows, so this plan, on both engines, is its bound.
+This test is the proof of the probe's declaration (``kind="probe"`` in ``_newest_exists``, Pace's ruling of
+2026-12-02): the no-whole-reads gate cannot bound a read that steps past gone rows, so this plan, on both engines, is
+its bound.
 
 Against the session ``db_container``: Postgres in the ``integration`` suite, YugabyteDB in ``integration_yugabyte``.
 """

@@ -96,7 +96,7 @@ NATS_TEST_SYSTEM_PASSWORD = "testcontainer-system-password"  # noqa: S105 - ephe
 def db_image(request: pytest.FixtureRequest) -> str:
     """docker image tag for the session-scoped postgres container.
 
-    defaults to ``pgvector/pgvector:pg16`` -- a strict superset of the
+    defaults to :data:`PGVECTOR_IMAGE` (pgvector on Postgres 16) -- a strict superset of the
     official ``postgres:16`` image (same Postgres 16 server, plus the
     ``vector`` extension binaries). the default carries pgvector on
     purpose: :func:`db_container` is *session*-scoped and therefore
@@ -121,7 +121,7 @@ def db_image(request: pytest.FixtureRequest) -> str:
     :return: container image reference
     :rtype: str
     """
-    return getattr(request, "param", "pgvector/pgvector:pg16")
+    return getattr(request, "param", PGVECTOR_IMAGE)
 
 
 @pytest.fixture(scope="session")
@@ -187,6 +187,17 @@ _SEARXNG_URL_ENV = "THREETEARS_TEST_SEARXNG_URL"
 #: the NATS image a test server runs: an -alpine tag, for the shell that writes its configuration inside
 #: the container (see :func:`nats_server`); plain ``nats:<version>`` is built from scratch and has none
 NATS_TEST_IMAGE: Final[str] = "nats:2.14.2-alpine"
+
+#: the Postgres image a test database runs (:func:`db_image`'s default): an exact pgvector release on Postgres 16, by
+#: tag AND digest. The floating ``pgvector/pgvector:pg16`` moved under every run at once on 2026-12-08 (pgvector 0.8.7
+#: on Debian 12 to 1.0.0 on Debian 13), and 1.0.0 turned HNSW's iterative scan on
+#: by default. Move it deliberately, in one commit: take the new tag's digest (``docker buildx imagetools inspect``),
+#: change it here and in ``.github/workflows/ci.yml``'s ``postgres`` service (the enforcement test
+#: ``tests/enforcement/test_testament_image_services.py`` holds the two equal), and run the integration suite on it.
+#: Process mode (the testament pool) reads only the Postgres major from it.
+PGVECTOR_IMAGE: Final[str] = (
+    "pgvector/pgvector:1.0.0-pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30"
+)
 
 _NATS_CONF_ENV = "NATS_CONF"
 _WRITE_NATS_CONF_AND_SERVE = (
@@ -259,14 +270,14 @@ def db_container(db_image: str) -> Iterator[str]:
     :func:`~threetears.core.testing.services.running_yugabyte`, in
     process mode only (the pool's ``integration_yugabyte`` suites).
 
-    the image defaults to ``pgvector/pgvector:pg16`` (see
+    the image defaults to :data:`PGVECTOR_IMAGE` (see
     :func:`db_image`) so the shared session container is vector-capable
     for every consumer regardless of collection order. override
     ``db_image`` via indirect parametrize for a leaner image when a
     suite never touches a ``vector`` column.
 
     :param db_image: docker image tag (defaults to
-        ``pgvector/pgvector:pg16``)
+        :data:`PGVECTOR_IMAGE`)
     :ptype db_image: str
     :yield: asyncpg-compatible PostgreSQL connection URL
     :rtype: Iterator[str]

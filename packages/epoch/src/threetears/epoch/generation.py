@@ -51,16 +51,19 @@ from typing import TYPE_CHECKING, Any, Final
 
 from threetears.core.collections.change_notes import RESTORE_BUDGET_RATIO, NotedChange
 from threetears.core.tenancy import (
+    ALL_TENANTS,
     PodTenants,
     epoch_change_filter,
     epoch_change_key,
 )
 from threetears.core.collections.epoch_change import (
     EPOCH_CHANGE_MAX_AGE,
+    LOG_ANCHOR_TABLE,
     ChangedRow,
     EpochChange,
     EpochQuiet,
     EpochWalk,
+    changed_prefix_runs,
     changed_row_runs,
     check_change_form,
     epoch_change_body,
@@ -68,6 +71,7 @@ from threetears.core.collections.epoch_change import (
     read_logged_epoch_change,
 )
 from threetears.core.collections.generation import split_generation_token, tenancy_of_table
+from threetears.core.collections.l2_degrade import degrade_l2
 from threetears.core.frozen_state import EMPTY, with_entry, without_entry
 from threetears.core.exceptions import (
     ChangeLogKeyRefusedError,
@@ -77,7 +81,13 @@ from threetears.core.exceptions import (
 )
 from threetears.nats.capabilities import ChangeLogBinder
 from threetears.nats.change_log import ChangeLogEntry, ChangeLogLike, ChangeLogState
-from threetears.nats.errors import KvBucketNotFoundError, KvError, KvFullError, KvReadRefusedError
+from threetears.nats.errors import (
+    KvBucketNotFoundError,
+    KvError,
+    KvFullError,
+    KvReadRefusedError,
+    KvRollupRefusedError,
+)
 from threetears.observe import BuildOnce, get_logger
 from threetears.observe.metrics import counter, gauge
 from threetears.observe.resilience import retry_until_done
@@ -218,6 +228,31 @@ class EpochChangeRetention:
 _DEFAULT_EPOCH_CHANGE_RETENTION: Final = EpochChangeRetention()
 
 
+#: the room at the top of the log that only a reset may use. An ordinary append is refused once the log holds more than
+#: ``max_bytes`` less this, so a full log still takes a reset, which then frees its table's older records (NATS stores a
+#: rollup first and purges after, so a log at its bound refuses a reset too). Why 4 MiB: a reset record is at most 455
+#: bytes (measured, every record of the live local log, 2026-12-05), so 4 MiB holds thousands of them; the rest is for
+#: appends other writers have in flight against an older fill, each at most 256 KiB (``_EPOCH_CHANGE_MAX_RECORD_BYTES``
+#: in core's epoch_change.py): 16 of them. GUESS on 16 in flight: not measured. For scale, the restore that filled the
+#: local 64 MiB log (2026-12-05) was 37.0 MiB, its largest record 261,521 bytes.
+_RESET_RESERVE_BYTES: Final = 4 * 1024 * 1024
+
+#: the reserve's share of a smaller log at most: 1/16, which is exactly 4 MiB of the 64 MiB default, so a log declared
+#: small (a test's few KiB) keeps fifteen sixteenths of itself for ordinary appends
+_RESET_RESERVE_MAX_SHARE: Final = 16
+
+
+def _reset_reserve(max_bytes: int) -> int:
+    """the room at the top of a log of ``max_bytes`` only a reset may use.
+
+    :param max_bytes: the log's bound
+    :ptype max_bytes: int
+    :return: the reserve in bytes
+    :rtype: int
+    """
+    return min(_RESET_RESERVE_BYTES, max_bytes // _RESET_RESERVE_MAX_SHARE)
+
+
 def generation_kv_key(table_name: str, tenant: str | None = None) -> str:
     """the key under which ``table_name``'s epochs for ``tenant`` are appended: ``{tenant}.{table}.e``.
 
@@ -232,6 +267,25 @@ def generation_kv_key(table_name: str, tenant: str | None = None) -> str:
     :rtype: str
     """
     return epoch_change_key(table_name, tenant)
+
+
+def _anchor_record(database: str | None, s_min: int | None) -> tuple[str, bytes]:
+    """the change log's anchor: its key and its record, the one place their shape is made.
+
+    A keys-unknown record of :data:`~threetears.core.collections.epoch_change.LOG_ANCHOR_TABLE` on ``_all``, a key
+    no reset names, so no rollup removes it and the log's first sequence moves only by age. The log's declaration
+    appends it first (:meth:`EpochGenerationSource.start_log`, :meth:`EpochGenerationSource.begin_restore`), and the
+    keeper's later anchors go through :meth:`EpochGenerationSource.advance_with_change`, which builds them here too.
+
+    :param database: the database the source names on every record, or None
+    :ptype database: str | None
+    :param s_min: the lowest stamp it vouches for, so the cleanup floor stays defined while it is the oldest record
+    :ptype s_min: int | None
+    :return: ``(key, record)``
+    :rtype: tuple[str, bytes]
+    """
+    body = epoch_change_body(LOG_ANCHOR_TABLE, None, keys_unknown=True, database=database, s_min=s_min)
+    return generation_kv_key(LOG_ANCHOR_TABLE, ALL_TENANTS), body
 
 
 def _token(incarnation: str, seq: int) -> str:
@@ -937,7 +991,9 @@ def _restored_records(changes: Sequence[NotedChange], database: str | None) -> l
 
     A whole-table record keeps the reach its notes named, as the writer's record named it: a load's key prefixes
     (one prefix also as the older ``partition``), or an operator's reset. Only notes naming no reach come back as the
-    plain whole table.
+    plain whole table. A change's prefixes (a run deleted's with each one's delete epoch, ``run_deleted_at``) are as
+    many consecutive whole-table records as fit them within the record bound (:func:`changed_prefix_runs`), never one
+    past it.
 
     :param changes: what the notes say changed, per table
     :ptype changes: Sequence[NotedChange]
@@ -948,18 +1004,25 @@ def _restored_records(changes: Sequence[NotedChange], database: str | None) -> l
     """
     records: list[tuple[str, bytes]] = []
     for change in changes:
-        if change.whole_table:
-            prefixes = list(change.prefixes) or None
+        if change.whole_table and change.prefixes:
+            # its prefixes split into records each within the bound, in order (changed_prefix_runs): after a whole
+            # load one record of a table's runs deleted was 392,639 bytes, past the bound, and no restore landed
             bodies = [
                 epoch_change_body(
                     change.table,
                     None,
-                    partition=prefixes[0] if prefixes is not None and len(prefixes) == 1 else None,
-                    prefixes=prefixes,
+                    partition=run.prefixes[0] if len(run.prefixes) == 1 else None,
+                    prefixes=run.prefixes,
                     reason=change.reason,
                     database=database,
                     s_min=change.s_min,
+                    run_deleted_at=run.deleted_at or None,
                 )
+                for run in changed_prefix_runs(change.table, change.prefixes, change.prefix_epochs)
+            ]
+        elif change.whole_table:
+            bodies = [
+                epoch_change_body(change.table, None, reason=change.reason, database=database, s_min=change.s_min)
             ]
         elif change.rows:
             bodies = [
@@ -967,8 +1030,8 @@ def _restored_records(changes: Sequence[NotedChange], database: str | None) -> l
                 for run in changed_row_runs(change.table, change.rows)
             ]
         elif change.bodies:
-            # folded and written in the keeper's worker process (threetears.core.change_note_fold), each within the
-            # record bound: appended as they are, never decoded here
+            # built by the keeper before the append (a restore's one record a table, core.collections.table_restore),
+            # each within the record bound: appended as they are, never decoded here
             bodies = list(change.bodies)
         else:
             continue
@@ -1049,14 +1112,18 @@ class EpochGenerationSource(_ChangeLogReading):
         self._restore_wait = restore_wait
         self._declared: ChangeLogState | None = None
 
-    async def start_log(self) -> str:
-        """declare the log where the broker holds none, for the keeper when its ring has never seen one.
+    async def start_log(self, *, anchor_s_min: int | None = None) -> str:
+        """declare the log where the broker holds none, for the keeper when its ring has never seen one. Given
+        ``anchor_s_min`` (the keeper always gives it) the log's anchor is its first record (:func:`_anchor_record`), and
+        a live log still open only to its anchor is opened.
 
+        :param anchor_s_min: the anchor's ``s_min``: X of the keeper's mark; ``None`` declares no anchor
+        :ptype anchor_s_min: int | None
         :return: the log's incarnation
         :rtype: str
         :raises GenerationUnavailableError: when it can be neither declared nor read
         """
-        return (await self._declare_now()).incarnation
+        return (await self._declare_now(anchor_s_min, anchored=anchor_s_min is not None)).incarnation
 
     async def _declare(self) -> ChangeLogState:
         """the log to append to: declared, or -- where the keeper owns a lost log -- waited for.
@@ -1071,7 +1138,9 @@ class EpochGenerationSource(_ChangeLogReading):
         deadline = time.monotonic() + self._restore_wait.total_seconds()
         while True:
             state = await self._state()
-            if state is not None:
+            # a restored log that holds only its anchor still refuses this write as absent: its declaration opens it
+            # to every key right after the anchor, so the write waits for that as for the log itself
+            if state is not None and state.open_to_writers:
                 self._declared = state
                 return state
             if time.monotonic() >= deadline:
@@ -1084,9 +1153,16 @@ class EpochGenerationSource(_ChangeLogReading):
         )
         raise GenerationUnavailableError("the epoch change log is lost and waits for its restore from L3")
 
-    async def _declare_now(self) -> ChangeLogState:
+    async def _declare_now(self, anchor_s_min: int | None = None, *, anchored: bool = False) -> ChangeLogState:
         """declare the log; a log the broker lost since is declared again, under a new incarnation.
 
+        Only the keeper's declaration appends the anchor first: a writer that declares the log itself runs where no
+        keeper restores it, so no follower is ever carried to the log's start.
+
+        :param anchor_s_min: the anchor's ``s_min``
+        :ptype anchor_s_min: int | None
+        :param anchored: append the anchor first (the keeper's declaration)
+        :ptype anchored: bool
         :return: the log's state
         :rtype: ChangeLogState
         :raises GenerationUnavailableError: when it can be neither declared nor read
@@ -1094,7 +1170,10 @@ class EpochGenerationSource(_ChangeLogReading):
         retention = self._change_retention
         try:
             state = await self._log().declare(
-                max_age=retention.max_age, max_bytes=retention.max_bytes, replicas=retention.replicas
+                max_age=retention.max_age,
+                max_bytes=retention.max_bytes,
+                replicas=retention.replicas,
+                anchor=_anchor_record(self._database, anchor_s_min) if anchored else None,
             )
         except KvError as exc:
             raise GenerationUnavailableError(f"the epoch change log could not be declared: {exc}") from exc
@@ -1173,6 +1252,8 @@ class EpochGenerationSource(_ChangeLogReading):
         unconfirmed_writer: str | None = None,
         s_min: int | None = None,
         cleanup_floor: int | None = None,
+        unconfirmed_outcome: Mapping[str, Any] | None = None,
+        run_deleted_at: Sequence[int] | None = None,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
@@ -1226,6 +1307,12 @@ class EpochGenerationSource(_ChangeLogReading):
             record the write appends (:attr:`~threetears.core.collections.epoch_change.EpochChange.cleanup_floor`), so
             a change-log gate does not hear cleanup's own batches as a load
         :ptype cleanup_floor: int | None
+        :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on a stopped load's record, exactly what of the
+            request landed (:attr:`~threetears.core.collections.epoch_change.EpochChange.unconfirmed_outcome`)
+        :ptype unconfirmed_outcome: Mapping[str, Any] | None
+        :param run_deleted_at: on a whole-table change of a run deleted, each prefix's delete epoch
+            (:attr:`~threetears.core.collections.epoch_change.EpochChange.run_deleted_at`)
+        :ptype run_deleted_at: Sequence[int] | None
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1236,7 +1323,10 @@ class EpochGenerationSource(_ChangeLogReading):
             rows = [row if row.tenant is not None else row.model_copy(update={"tenant": tenant}) for row in rows]
         # each tenant's rows under its own key; a rowless record under the write's tenant, else ``_all``
         bodies: list[tuple[str | None, bytes]]
-        if rows is None or not rows:
+        if table_name == LOG_ANCHOR_TABLE and rows is None:
+            # the keeper's anchor: its shape is made in one place
+            bodies = [(ALL_TENANTS, _anchor_record(self._database, s_min)[1])]
+        elif rows is None or not rows:
             bodies = [
                 (
                     tenant,
@@ -1255,6 +1345,8 @@ class EpochGenerationSource(_ChangeLogReading):
                         unconfirmed_writer=unconfirmed_writer,
                         s_min=s_min,
                         cleanup_floor=cleanup_floor,
+                        unconfirmed_outcome=unconfirmed_outcome,
+                        run_deleted_at=run_deleted_at,
                     ),
                 )
             ]
@@ -1277,14 +1369,17 @@ class EpochGenerationSource(_ChangeLogReading):
         if any(owner is None for owner, _ in bodies):
             _note_untenanted(table_name)
         state = self._declared or await self._declare()
+        # a reset voids every older record of its table (each follower already reloads on it), so it replaces them
+        # on the log and frees their room; nothing else does: any other record may be a follower's only news of a row
+        supersedes = reason == "reset" and rows is None and not keys_unknown
         seq = 0
         for owner, body in bodies:
             try:
-                seq = await self._append(table_name, body, owner)
+                seq = await self._append(table_name, body, owner, supersedes=supersedes)
             except KvBucketNotFoundError:
                 state = await self._declare()
                 try:
-                    seq = await self._append(table_name, body, owner)
+                    seq = await self._append(table_name, body, owner, supersedes=supersedes)
                 except KvBucketNotFoundError as exc:
                     raise GenerationUnavailableError(
                         f"the epoch change log vanished as {table_name!r} advanced"
@@ -1333,8 +1428,12 @@ class EpochGenerationSource(_ChangeLogReading):
             raise L2LostError(f"the epoch change log went; {table_name!r}'s write does not commit") from exc
         return _token(state.incarnation, seq)
 
-    async def _append(self, table_name: str, body: bytes, tenant: str | None) -> int:
+    async def _append(self, table_name: str, body: bytes, tenant: str | None, *, supersedes: bool = False) -> int:
         """append one epoch's body under the table's key for ``tenant``, and say its sequence.
+
+        An ordinary append is refused, as a full log refuses it, once the log holds more than its bound less the
+        reset reserve (:data:`_RESET_RESERVE_BYTES`). A superseding one (a reset) may use the reserve, and replaces
+        its key's older records; a log that does not permit that yet takes it as a plain append.
 
         :param table_name: the table
         :ptype table_name: str
@@ -1342,13 +1441,33 @@ class EpochGenerationSource(_ChangeLogReading):
         :ptype body: bytes
         :param tenant: the tenant token; ``None`` for ``_all``
         :ptype tenant: str | None
+        :param supersedes: whether the record replaces its key's older records (a reset)
+        :ptype supersedes: bool
         :return: the sequence
         :rtype: int
         :raises KvBucketNotFoundError: when the log is absent
         :raises GenerationUnavailableError: when the log refused it or could not be reached
         """
+        key = generation_kv_key(table_name, tenant)
+        msg_id = str(uuid7())
+        change_log = self._log()
         try:
-            return await self._log().append(generation_kv_key(table_name, tenant), body, msg_id=str(uuid7()))
+            if not supersedes:
+                await self._refuse_inside_reserve()
+            else:
+                try:
+                    return await change_log.append(key, body, msg_id=msg_id, supersedes=True)
+                except KvRollupRefusedError as exc:
+                    # a log whose owner has not permitted rollups yet (mid-deploy) takes the reset plainly, as before;
+                    # it then frees nothing. Counted and logged as an L2 refusal, so a log left without rollups shows
+                    degrade_l2(
+                        exc,
+                        table=table_name,
+                        op="rollup",
+                        what="the epoch change log does not permit rollups yet, so a reset is appended plainly and "
+                        "frees none of its table's older records",
+                    )
+            return await change_log.append(key, body, msg_id=msg_id)
         except KvBucketNotFoundError:
             raise
         except KvError as exc:
@@ -1361,7 +1480,32 @@ class EpochGenerationSource(_ChangeLogReading):
             )
             raise GenerationUnavailableError(f"the epoch of {table_name!r} could not be appended: {exc}") from exc
 
-    async def begin_restore(self, lost: str) -> str | None:
+    async def _refuse_inside_reserve(self) -> None:
+        """refuse an ordinary append, as a full log does, while the log holds more than its bound less the reserve.
+
+        Judged on the state this source last read (after its last append), so it adds no read while there is room.
+        Inside the reserve the state is read again before refusing: room freed since (by age, or a reset) lets the
+        append through.
+
+        :return: None
+        :rtype: None
+        :raises KvFullError: when the log is inside the reserve
+        """
+        seen = self._declared
+        if seen is None or not seen.max_bytes or seen.bytes <= seen.max_bytes - _reset_reserve(seen.max_bytes):
+            return
+        fresh = await self._state()
+        if fresh is not None:
+            self._declared = fresh
+            seen = fresh
+        if seen.max_bytes and seen.bytes > seen.max_bytes - _reset_reserve(seen.max_bytes):
+            raise KvFullError(
+                f"change log {EPOCH_CHANGES_BUCKET} refused an append: maximum bytes exceeded less the "
+                f"{_reset_reserve(seen.max_bytes)} bytes kept for resets ({seen.bytes} of {seen.max_bytes} held)",
+                bucket=EPOCH_CHANGES_BUCKET,
+            )
+
+    async def begin_restore(self, lost: str, *, anchor_s_min: int | None = None) -> str | None:
         """declare the log a restore of ``lost`` fills, before the notes are read, where the broker holds none.
 
         Declared at once so a write waiting for the log (``restored_from_l3``, up to ``restore_wait``) appends
@@ -1370,14 +1514,18 @@ class EpochGenerationSource(_ChangeLogReading):
         :meth:`finish_restore` labels it, and then walks every record from the log's start, the writes that
         landed meanwhile included.
 
+        The log's anchor is its first record, before any write waiting for it or any restored record
+        (:func:`_anchor_record`). Where a log is already there it is declared anyway, as nothing: a declare of a live
+        log changes nothing but to open one still open only to its anchor (a declare whose opening failed).
+
         :param lost: the lost log's incarnation
         :ptype lost: str
+        :param anchor_s_min: the anchor's ``s_min``: X of the lost log's oldest mark
+        :ptype anchor_s_min: int | None
         :return: the new log's incarnation; ``None`` when a log was already there
         :rtype: str | None
         :raises GenerationUnavailableError: when the log cannot be created or read
         """
-        if await self._state() is not None:
-            return None
         retention = self._change_retention
         restored = str(uuid7())
         try:
@@ -1387,6 +1535,7 @@ class EpochGenerationSource(_ChangeLogReading):
                 replicas=retention.replicas,
                 incarnation=restored,
                 restoring=lost,
+                anchor=_anchor_record(self._database, anchor_s_min),
             )
         except KvError as exc:
             raise GenerationUnavailableError(
@@ -1415,8 +1564,8 @@ class EpochGenerationSource(_ChangeLogReading):
         broker would drop a repeated one inside its dedup window), and a record appended twice is evicted
         twice.
 
-        The restore may fill at most :data:`RESTORE_BUDGET_RATIO` of ``max_bytes``, what the log already holds
-        included. A sequence is sized first and nothing is appended when it would pass; a stream is counted as
+        The restore may fill at most :data:`RESTORE_BUDGET_RATIO` of ``max_bytes`` with its own records (what the
+        log already holds is the log's own bound to refuse). A sequence is sized first and nothing is appended when it would pass; a stream is counted as
         it goes, and the restore stops, unlabelled, before the append that would pass it (the keeper's next
         pass sizes again, from the log as it then is).
 
@@ -1463,8 +1612,8 @@ class EpochGenerationSource(_ChangeLogReading):
         label stays the owner's, so the log's lifecycle keeps one owner. A record appended after the label reaches a
         follower that carried its mark over as any write's record does: it walks every record of the new log.
 
-        The same budget as :meth:`finish_restore`: at most :data:`RESTORE_BUDGET_RATIO` of ``max_bytes``, what the
-        log holds when this begins included (the owner's records already appended among them). Run again after an
+        The same budget as :meth:`finish_restore`: at most :data:`RESTORE_BUDGET_RATIO` of ``max_bytes`` with its own
+        records. Run again after an
         interruption, it appends afresh; a record appended twice is evicted twice.
 
         :param changes: what the ring's notes say changed, per table
@@ -1509,7 +1658,9 @@ class EpochGenerationSource(_ChangeLogReading):
         :raises RestoreTooLargeError: when the changes would pass the budget
         :raises GenerationUnavailableError: when the log cannot be written
         """
-        budget = None if not state.max_bytes else state.max_bytes * RESTORE_BUDGET_RATIO - state.bytes
+        # the restore's own bytes, never what the log holds already: one small record a table changed, so refusing it
+        # because writes landed meanwhile would only put every follower behind; a log truly full refuses the append
+        budget = None if not state.max_bytes else state.max_bytes * RESTORE_BUDGET_RATIO
         if isinstance(changes, Sequence):
             needed = _restored_bytes(_restored_records(changes, self._database))
             if budget is not None and needed > budget:
@@ -1557,6 +1708,31 @@ class EpochGenerationSource(_ChangeLogReading):
         if entry is None:
             return None
         return read_logged_epoch_change(entry.value, _token(state.incarnation, seq))
+
+    async def raise_bound(self, *, rollups: bool) -> None:
+        """raise a live log's bound to the one this source declares, and with ``rollups`` permit superseding appends.
+
+        Why here: a log declared before its bound was raised keeps the bound it was created with (``declare`` keeps a
+        live log as it is), and only an in-place update of the stream moves it. That update needs the bound this
+        source was built with, which only the source holds, so the log's owner (the keeper) asks the source. The log
+        raises the bound and never lowers it, and turns rollups on and never off
+        (:meth:`threetears.nats.NatsChangeLog.raise_bound`). What changed is logged at INFO.
+
+        :param rollups: whether to permit superseding appends on the log
+        :ptype rollups: bool
+        :return: None
+        :rtype: None
+        :raises GenerationUnavailableError: when the log is absent or cannot be read or updated
+        """
+        try:
+            changes = await self._log().raise_bound(self._change_retention.max_bytes, rollups=rollups)
+        except KvError as exc:
+            raise GenerationUnavailableError(f"the epoch change log's bound could not be raised: {exc}") from exc
+        if changes:
+            log.info(
+                "the epoch change log was updated in place",
+                extra={"extra_data": {field: list(change) for field, change in changes.items()}},
+            )
 
     async def label_cleanup_floor(self, floor: int) -> ChangeLogState:
         """publish the restore window's cleanup floor F in the log's state, for its current incarnation: what a pod's

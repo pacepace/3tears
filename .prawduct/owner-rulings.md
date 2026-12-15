@@ -588,3 +588,8 @@ now, by lowering its gate target to about its current count (407,505 could-have-
 declared path (3tears' `.cache/**`) don't key a result, for stores that revalidate their tracked inputs on every
 lookup. Owner: "yes great idea". (2) File per-package parametrization of the per-file enforcement gates, built after
 tier 2 is confirmed. Owner: "yes file".
+
+**2026-12-13 (#1502: Postgres keyset pages).** The owner said "yes file and fix" and, on a 0.96.8, "Not yet, open
+PR against develop": the fix to the versioned keyset read's Postgres plan (`test_reads_by_key_at_night_size`, red
+since 0.96.6) lands by its own PR into develop and is merged into #1447's branch; no release-line patch for now.
+Plan: `.prawduct/artifacts/build-plan-keyset-postgres-page-plan.md`.

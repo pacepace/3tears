@@ -91,10 +91,13 @@ async def test_an_upsert_builds_and_measures_its_statements_off_the_loop(monkeyp
     built, measured = _Threads(), _Threads()
     monkeypatch.setattr(schema_sql, "build_insert_params", built.wrap(schema_sql.build_insert_params))
     proxy = _Broker().proxy()
-    monkeypatch.setattr(proxy, "statement_request_bytes", measured.wrap(proxy.statement_request_bytes))
     store = SqlL3Backend(proxy)
     store.register_schema("pages", SCHEMA)
-    assert await store.upsert_many("pages", _rows(50), max_rows=20, max_bytes=10**9) == 50
+    # the INSERT on the rail is sent in a transaction (a hub without the Arrow write door: this broker announces none),
+    # each statement measured by its connection
+    async with proxy.acquire() as conn, conn.transaction():
+        monkeypatch.setattr(conn, "statement_request_bytes", measured.wrap(conn.statement_request_bytes))
+        assert await store.upsert_many("pages", _rows(50), max_rows=20, max_bytes=10**9, conn=conn) == 50
     loop_thread = threading.get_ident()
     assert built.seen and loop_thread not in built.seen
     assert measured.seen and loop_thread not in measured.seen

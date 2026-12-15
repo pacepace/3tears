@@ -383,6 +383,46 @@ async def test_a_state_held_at_another_version_than_its_part_is_skipped_until_th
     assert world.l3.statements == 0
 
 
+async def test_a_state_no_change_wrote_since_it_was_found_equal_is_not_read_again(
+    _volume: Path, workers: ProcessWorkers, key: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a drift check reads and hashes again a state found equal to the same part by the last check, with no
+    change, reload or start writing it since (2026-12-03: every state, every period, on each replica), or if
+    a state a change wrote (VA) is not read again once its part holds that change. Counted ``unchanged``; no L3."""
+    world = _World(_volume, workers, key)
+    await world.started()
+    # each read of the copy a drift check makes is one job in the copy's query pool, handed in at the front door
+    # (``queries=``): counted there, one a state read and fingerprinted
+    reads: list[Any] = []
+    real = world.published.queries.run_job
+
+    async def counted(job: Any, args: Any = (), **kwargs: Any) -> Any:
+        reads.append(job)
+        return await real(job, args, **kwargs)
+
+    monkeypatch.setattr(world.published.queries, "run_job", counted)
+    first = await world.follower.check_drift()
+    assert set(first.values()) == {"equal"}
+    assert len(reads) == len(first), "the first check reads each state once"
+    reads.clear()
+    unchanged_before = _checks(_RESULTS, "unchanged")
+    outcomes = await world.follower.check_drift()
+    assert set(outcomes.values()) == {"unchanged"}
+    assert reads == [], "no state is read again"
+    assert _checks(_RESULTS, "unchanged") == unchanged_before + 2
+    # a change of VA, and the full folding it: VA alone is read again, and equal
+    world.write(_RESULTS, [("VA", 1, 111)])
+    assert await world.follower.catch_up()
+    world.publish(2, {_RESULTS: {"VA": "inc:2", "IL": "inc:1"}, _TALLIES: {"VA": "inc:1", "IL": "inc:1"}})
+    reads.clear()
+    outcomes = await world.follower.check_drift()
+    assert outcomes[(_RESULTS, "state:VA")] == "equal"
+    assert {outcome for check, outcome in outcomes.items() if check != (_RESULTS, "state:VA")} == {"unchanged"}
+    # one read, and of VA: the only state found equal (read and fingerprinted) rather than unchanged
+    assert len(reads) == 1
+    assert world.l3.statements == 0
+
+
 @pytest.mark.parametrize("shape", ["state_led", "state_not_in_key"])
 async def test_an_extra_copy_row_of_a_state_flips_the_gauge(_volume: Path, workers: ProcessWorkers, shape: str) -> None:
     """Flips if a row the copy holds of a state and the full's part does not (VA geo 99, never written) is not seen

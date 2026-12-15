@@ -14,6 +14,7 @@ from uuid import uuid7
 
 import pytest
 
+from threetears.datasources import partitioned_read
 from threetears.datasources.partitioned_read import (
     DEFAULT_PART_CONCURRENCY,
     fingerprint_parts,
@@ -21,6 +22,7 @@ from threetears.datasources.partitioned_read import (
     read_parts,
 )
 from threetears.datasources.query_client import (
+    RESULT_TOO_LARGE,
     DatasourceQueryError,
     DatasourceQueryResult,
     IncompleteReadError,
@@ -616,3 +618,118 @@ class TestTheRailReadsByKeyWithNoFingerprint:
         assert warehouse.asked == []
         assert rows == [r for r in _rows() if r["state"] == "S03"]
         assert parts == [[r for r in _rows() if r["state"] == state] for state in ("S04", "S05")]
+
+
+def _pages_asked(rail: _SettlingRail) -> list[str]:
+    """record the part each page statement reads (page starts and fingerprints are not pages).
+
+    :return: the parts, one per page statement, in the order asked
+    :rtype: list[str]
+    """
+    asked: list[str] = []
+    original = rail.query
+
+    async def recording(datasource_name: str, sql: str, **kwargs: Any) -> DatasourceQueryResult:
+        if "ROW_NUMBER()" not in sql:
+            asked.append(str((kwargs.get("params") or [""])[0]))
+        return await original(datasource_name, sql, **kwargs)
+
+    rail.query = recording  # type: ignore[method-assign]
+    return asked
+
+
+async def _read_one_batch(
+    rail: _SettlingRail, read: list[tuple[str, list[dict[str, Any]]]], *, prove: bool, counts: dict[str, int]
+) -> None:
+    """S00 and S01 in ONE batch: named with their counts (a named part with no count is a batch of its own), or
+    proven (the fingerprint counts them)."""
+    async for part in read_partitions(
+        rail,  # type: ignore[arg-type]
+        "w",
+        columns=["state", "race", "votes"],
+        relation="s.r",
+        key=["race"],
+        partition_by="state",
+        parts=["S00", "S01"],
+        counts=None if prove else counts,
+        page_size=2,
+        prove=prove,
+    ):
+        read.append(part)
+
+
+class TestOnlyThePartThatFailedIsReadAgain:
+    """a part that moved, a page over-full or a page too large for one reply is read again on its own,
+    after a wait that doubles; the batch's other parts are kept, not read again."""
+
+    @pytest.fixture
+    def waits(self, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+        """the re-read waits asked, by the read that found the change; none slept."""
+        asked: list[int] = []
+
+        async def wait(attempt: int) -> None:
+            asked.append(attempt)
+
+        monkeypatch.setattr(partitioned_read, "before_reading_again", wait)
+        return asked
+
+    async def test_a_moved_part_is_read_again_alone_after_a_wait(self, waits: list[int]) -> None:
+        """Flips if a part whose fingerprint held still is read again because another part of its batch moved."""
+        rows = _rows()
+        rail = _SettlingRail(rows)
+
+        def one_upload() -> None:
+            rows[0]["votes"] += 1
+            rail.after_page = None
+
+        rail.after_page = one_upload
+        asked = _pages_asked(rail)
+        read: list[tuple[str, list[dict[str, Any]]]] = []
+        await _read_named(rail, read, prove=True)
+
+        assert read == [(state, rail.part_rows(state)) for state in ("S00", "S01")]
+        # S01's three rows are two pages, read once; S00's two pages, read twice
+        assert asked.count("S01") == 2
+        assert asked.count("S00") == 4
+        assert waits == [1]
+
+    @pytest.mark.parametrize("prove", [False, True])
+    async def test_a_part_with_an_over_full_page_is_read_again_alone_after_a_wait(
+        self, prove: bool, waits: list[int]
+    ) -> None:
+        """Flips if a part whose pages held is read again because another part's page was over-full."""
+        rail = _SettlingRail(_rows())
+        _written_between_starts_and_pages(rail, times=1)
+        asked = _pages_asked(rail)
+        read: list[tuple[str, list[dict[str, Any]]]] = []
+        await _read_one_batch(rail, read, prove=prove, counts={"S00": 4, "S01": 3})
+
+        assert read == [(state, rail.part_rows(state)) for state in ("S00", "S01")]
+        assert asked.count("S01") == 2
+        assert waits == [1]
+
+    async def test_a_page_too_large_for_one_reply_is_read_again_alone_in_smaller_pages(self, waits: list[int]) -> None:
+        """Flips if a page refused RESULT_TOO_LARGE has the whole batch read again part by part."""
+        rail = _SettlingRail(_rows())
+        original = rail.query
+        refused: list[list[Any]] = []
+
+        async def refuses_s00s_first_page_once(datasource_name: str, sql: str, **kwargs: Any) -> DatasourceQueryResult:
+            params = list(kwargs.get("params") or [])
+            if "ROW_NUMBER()" not in sql and params[:2] == ["S00", "S00-r0"] and not refused:
+                refused.append(params)
+                raise DatasourceQueryError(RESULT_TOO_LARGE, "too large for one reply")
+            return await original(datasource_name, sql, **kwargs)
+
+        rail.query = refuses_s00s_first_page_once  # type: ignore[method-assign]
+        asked = _pages_asked(rail)
+        read: list[tuple[str, list[dict[str, Any]]]] = []
+        await _read_one_batch(rail, read, prove=False, counts={"S00": 3, "S01": 3})
+
+        assert read == [(state, rail.part_rows(state)) for state in ("S00", "S01")]
+        assert refused, "the page was never refused"
+        # S01's two pages read once; S00's refused page once more, in its own range, and its second page once
+        assert asked.count("S01") == 2
+        assert asked.count("S00") == 3
+        assert rail.page_starts_asked == 1
+        assert waits == []

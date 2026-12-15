@@ -46,6 +46,7 @@ from collections.abc import Sequence
 from multiprocessing import forkserver, resource_tracker
 from typing import Final
 
+from threetears.core.process_memory import REPORT_SECONDS, start_memory_report
 from threetears.observe import BuildOnce, get_logger
 
 __all__ = ["exit_with_parent", "name_process", "start_pool_worker", "start_worker_server"]
@@ -161,12 +162,20 @@ def _at_most(variable: str, bound: int) -> None:
         os.environ[variable] = str(bound)
 
 
-def start_pool_worker(serving: int, process_name: str | None, cpu_threads: int, io_threads: int) -> None:
+def start_pool_worker(
+    serving: int,
+    process_name: str | None,
+    cpu_threads: int,
+    io_threads: int,
+    role: str = "worker",
+    report_seconds: float = REPORT_SECONDS,
+) -> None:
     """a pool worker's start, its pool's ``initializer``: it exits when the serving process dies
     (:func:`exit_with_parent`, never an orphan waiting on its queue: its parent is the fork server, which outlives a
     killed serving process while any worker lives), bounds the native thread pools its jobs start, writes a native
-    crash's traceback to its stderr, names itself, and is scheduled below the serving process, so the server stays
-    responsive.
+    crash's traceback to its stderr, names itself, reports its memory under its pool's role
+    (:func:`~threetears.core.process_memory.start_memory_report`), and is scheduled below the serving process, so the
+    server stays responsive.
 
     Here, not beside the pools it serves: this module imports neither numpy nor Arrow, so the bounds are set before a
     job's import loads them, and each library sizes its pool by its own variable as it makes it.
@@ -184,6 +193,10 @@ def start_pool_worker(serving: int, process_name: str | None, cpu_threads: int, 
     :ptype cpu_threads: int
     :param io_threads: the most threads Arrow's I/O pool runs (:func:`~threetears.core.utils.cpu_quota.arrow_io_threads`)
     :ptype io_threads: int
+    :param role: the role its memory report is labelled by: its pool's (a bounded label, never a pid)
+    :ptype role: str
+    :param report_seconds: seconds between its memory reports
+    :ptype report_seconds: float
     :return: nothing
     :rtype: None
     """
@@ -202,6 +215,7 @@ def start_pool_worker(serving: int, process_name: str | None, cpu_threads: int, 
     _at_most(_ARROW_IO_THREADS, io_threads)
     if process_name is not None:
         name_process(process_name)
+    start_memory_report(role, report_seconds=report_seconds)
     try:
         os.nice(5)
     except OSError as error:

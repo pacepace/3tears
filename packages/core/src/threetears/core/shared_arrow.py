@@ -63,7 +63,9 @@ Each worker exits when the serving process dies. Each job may read a version, le
 handed tables (``tables=``, mapped as ``context.tables``), and may write a result, claimed back as a
 :class:`MappedSegment`. A worker keeps the version it read last mapped between jobs and lets it go after any job that
 finds a newer one current. A worker whose private memory (its anonymous pages: the mapped files are shared and not its
-own) passes the pool's bound after a job has its pool replaced, so what it allocated goes back to the system. A
+own) passes the pool's bound while a job runs hands what it freed back in place after the job; one still past the
+bound then has its pool replaced, so what it allocated goes back to the system: the fresh workers start on a thread
+while the old ones keep taking jobs, so no job waits for a start while a usable worker is left. A
 reader's job (``reader=True``) is given the next free worker ahead of every background job waiting, first come first
 served within each.
 
@@ -73,12 +75,14 @@ Guide: ``docs/shared-arrow.md``.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import collections
 import contextlib
 import ctypes
 import enum
 import fcntl
 import functools
+import gc
 import hashlib
 import json
 import multiprocessing
@@ -97,7 +101,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType, TracebackType
-from typing import Any, Final
+from typing import Any, Final, Protocol, cast
 
 from threetears.core.frozen_state import EMPTY, frozen, with_entries, without_entries
 from threetears.core.held_files import HeldFiles, directory_bytes, directory_files, files_batch, files_bytes
@@ -118,9 +122,19 @@ from threetears.core.eviction import (
     policy_declare,
 )
 from threetears.core.loop_turns import LoopTurns
+from threetears.core._process_pool_internals import a_worker_died, kill_live_workers
+from threetears.core.process_memory import (
+    REPORT_SECONDS,
+    HolderSize,
+    job_name,
+    job_running,
+    register_holder,
+    start_memory_report,
+    unregister_holders,
+)
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
-from threetears.observe.metrics import counter
+from threetears.observe.metrics import counter, histogram
 
 
 # pyarrow alone carries the store, its slots and hand-offs, and the pool: a process that never opens DuckDB (the hub,
@@ -159,6 +173,9 @@ __all__ = [
     "MappedTables",
     "MappedVersion",
     "Parts",
+    "RUN_LIST_KEY",
+    "RUN_LIST_SCHEMA",
+    "TableParts",
     "PiecedSlot",
     "SegmentSlot",
     "SharedArrowFullError",
@@ -178,6 +195,7 @@ __all__ = [
     "private_bytes",
     "query_batches",
     "read_version",
+    "run_list_of",
     "stamped",
     "stamping",
     "version_files",
@@ -1315,6 +1333,57 @@ def column_print(path: Path, columns: Collection[str]) -> str:
     return printed
 
 
+def _part_file_schema(schema: Any, part_schema: Any) -> Any:
+    """the schema a part given as rows is written with: the table's columns, and the table's metadata with every key
+    the part's own schema carries over it (a part's run list, :data:`RUN_LIST_KEY`, is in its own footer, as a part
+    linked as a file keeps its). A part carrying no metadata is written with the table's schema exactly, as before.
+    Column tokens (:data:`COLUMN_TOKENS_KEY`) are never carried: they are minted for one file's columns
+    (:func:`stamped`), and a part cut from a stamped table holds other rows.
+
+    :param schema: the table's schema (:attr:`Parts.schema`)
+    :ptype schema: pa.Schema
+    :param part_schema: the part's rows' schema, the same columns
+    :ptype part_schema: pa.Schema
+    :return: the schema to write the part's file with
+    :rtype: pa.Schema
+    """
+    carried = {key: value for key, value in (part_schema.metadata or {}).items() if key != COLUMN_TOKENS_KEY}
+    if not carried:
+        return schema
+    return schema.with_metadata({**(schema.metadata or {}), **carried})
+
+
+def _rows_as_listed(batches: Iterator[Any], listed: Any, what: str) -> Iterator[Any]:
+    """``batches``, refused at their end unless they hold exactly the rows their run list counts.
+
+    WHY: rows filtered or taken from a part keep its schema metadata, and so its run list (pyarrow keeps a table's
+    metadata through ``filter``, ``take`` and ``slice``). A part published from them with that list would carry
+    another part's runs in its footer, and every reader routes by the footer. A list whose rows do not sum to the
+    part's is such a stale list. The count is one sum over the list (one value a run) and one add a batch, never a
+    look at a row.
+
+    :param batches: the part's record batches
+    :ptype batches: Iterator[pa.RecordBatch]
+    :param listed: the part's run list (:data:`RUN_LIST_SCHEMA`)
+    :ptype listed: pa.Table
+    :param what: the table and part, for the error
+    :ptype what: str
+    :return: the same batches
+    :rtype: Iterator[pa.RecordBatch]
+    :raises ValueError: once they are spent, when they hold other than the list's rows
+    """
+    expected = pc.sum(listed.column("rows")).as_py() or 0
+    held = 0
+    for batch in batches:
+        held += batch.num_rows
+        yield batch
+    if held != expected:
+        raise ValueError(
+            f"{what}: its run list counts {expected} rows and it holds {held}: a list kept from the rows it was cut"
+            " from; give the part its own list (copy_parts.with_run_list)"
+        )
+
+
 def _write_parts(
     part_dir: Path,
     tables: Mapping[str, Any],
@@ -1407,8 +1476,16 @@ def _write_parts(
                 part_schema, batches = _batches(rows)
                 if not part_schema.equals(source.schema):
                     raise ValueError(f"table {name!r} part {part!r}: its columns are not the table's")
+                listed = run_list_of(part_schema.metadata)
+                if listed is not None:
+                    batches = _rows_as_listed(batches, listed, f"table {name!r} part {part!r}")
                 stat = _write_file(
-                    path, source.schema, batches, left, what=f"table {name!r} part {part!r}", reclaim=reclaim
+                    path,
+                    _part_file_schema(source.schema, part_schema),
+                    batches,
+                    left,
+                    what=f"table {name!r} part {part!r}",
+                    reclaim=reclaim,
                 )
                 written += stat.st_size
                 size += recorded(table_lines, file_name, stat)
@@ -1538,6 +1615,17 @@ def _map_pinned(path: str, pin: _Pin | None) -> Any:
     return ipc.open_file(pa.BufferReader(whole)).read_all()
 
 
+class _Closes(Protocol):
+    """what a job keeps over a mapping (:meth:`MappedTables.kept`): closed with the mapping."""
+
+    def close(self) -> None:
+        """let go of what it holds over the mapping (its connection, and through it the mapped tables).
+
+        :return: nothing
+        :rtype: None
+        """
+
+
 def _serving_loop() -> asyncio.AbstractEventLoop | None:
     """the event loop running on the calling thread; None off any loop.
 
@@ -1613,6 +1701,77 @@ def _free_in_turns(held: list[Any], loop: asyncio.AbstractEventLoop | None = Non
         turns.take()
 
 
+#: the schema metadata key a part of a per-run table carries its run list under, in its own file's footer
+#: (design-copy-writes-only-what-changed.md 2.1): the bytes of an Arrow IPC stream of one :data:`RUN_LIST_SCHEMA`
+#: table. Written once with the part and never apart from it, so a part and its list cannot disagree. The one key:
+#: ``copy_parts`` writes it (``with_run_list``) and re-exports it under its own name
+RUN_LIST_KEY: Final = b"threetears.runs"
+
+#: a part's run list: each run the part holds, once, by run; its rows in the part; its newest time (seconds since the
+#: epoch, ``-inf`` for none, as ``shared_copy.part_runs_job``). None only in a process without pyarrow, which maps
+#: nothing
+RUN_LIST_SCHEMA: Final[Any] = (
+    None
+    if _ARROW_EXTRA is not None
+    else pa.schema(
+        [
+            pa.field("run", pa.int64(), nullable=False),
+            pa.field("rows", pa.int64(), nullable=False),
+            pa.field("at", pa.float64(), nullable=False),
+        ]
+    )
+)
+
+
+def run_list_of(metadata: Mapping[bytes, bytes] | None) -> Any:
+    """a part's run list from its file's footer (:data:`RUN_LIST_KEY`): the schema metadata of the opened file
+    (``ipc.open_file(...).schema.metadata``, which reads the footer and no page of rows). What a mapping decodes once
+    for each part it maps (:class:`MappedTables`, ``runs=``). None for a part written without one (today's parts, a
+    writer's piece before the list, a part under the tier floor): never an error here.
+
+    :param metadata: the schema's metadata, or None for none
+    :ptype metadata: Mapping[bytes, bytes] | None
+    :return: the run list (:data:`RUN_LIST_SCHEMA`), one chunk a column; None when the part carries none
+    :rtype: pa.Table | None
+    :raises ValueError: when the key holds no run list as ``copy_parts.with_run_list`` writes it (not Arrow, other
+        columns, types or nullability, or runs not distinct and in order)
+    """
+    raw = None if metadata is None else metadata.get(RUN_LIST_KEY)
+    if raw is None:
+        return None
+    try:
+        held = ipc.open_stream(pa.py_buffer(raw)).read_all()
+    except pa.ArrowInvalid as error:
+        raise ValueError(f"a part's run list ({len(raw)} bytes) is not Arrow: {error}") from error
+    if not held.schema.equals(RUN_LIST_SCHEMA):
+        raise ValueError(f"a part's run list holds {held.schema}, not {RUN_LIST_SCHEMA}")
+    held = held.combine_chunks()
+    runs = held.column("run").combine_chunks()
+    if len(runs) > 1 and not pc.all(pc.greater(runs.slice(1), runs.slice(0, len(runs) - 1))).as_py():
+        raise ValueError("a part's run list holds its runs out of order or twice")
+    return held
+
+
+@dataclass(frozen=True)
+class TableParts:
+    """one table's parts in a mapping (:attr:`MappedTables.parts`), each by its name, with the run list its footer
+    carries (:data:`RUN_LIST_KEY`), decoded once as the mapping was made. Read-only: a mapping holds one per table
+    held in parts, built whole and never changed.
+
+    What it holds is bounded by the table's parts, never by its rows or keys: one name, one reference to the part's
+    mapped table (the same table the mapping's :attr:`MappedTables.tables` concatenates, no buffer of its own), and
+    one small run list a part (about 24 bytes a run). A table's schema file (part ``""``, no rows) is not a part here.
+
+    :ivar names: every part's name, sorted, so a caller finds a scope's parts by bisecting
+    :ivar rows: part name -> the part's mapped rows
+    :ivar runs: part name -> its decoded run list ``(run, rows, at)``; a part that carries none is absent
+    """
+
+    names: tuple[str, ...]
+    rows: Mapping[str, Any]
+    runs: Mapping[str, Any]
+
+
 class MappedTables:
     """Arrow tables memory-mapped read-only from a directory: every process mapping it shares its pages, and no row
     is copied into this one. Close it when done; a table kept past :meth:`close` keeps its pages mapped, and, mapped
@@ -1639,8 +1798,16 @@ class MappedTables:
         over its files is freed, not only until :meth:`close`; each file's buffers then rest on its map and the pin
         together (:func:`_map_pinned`), zero-copy as ever
     :ptype pin: bool
+    :param runs: decodes a part's run list from its file's schema metadata (:func:`run_list_of`, the footer the copy
+        writes), called once for each part this maps that ``reuse_runs`` does not hold already, never per read
+    :ptype runs: Callable[[Mapping[bytes, bytes] | None], pa.Table | None]
+    :param reuse_runs: another mapping's decoded run lists by file identity (:attr:`runs_by_inode`), taken for the
+        same files as they are, never decoded again
+    :ptype reuse_runs: Mapping[Any, pa.Table | None] | None
     :ivar name: the directory's name
-    :ivar tables: table name -> the mapped table
+    :ivar tables: table name -> the mapped table (a table in parts: its parts' rows side by side, in file-name order)
+    :ivar parts: table name -> its parts by name with their run lists (:class:`TableParts`), for each table held in
+        parts; a table held whole has none
     """
 
     def __init__(
@@ -1651,6 +1818,8 @@ class MappedTables:
         lock: bool,
         reuse: Mapping[Any, Any] | None = None,
         pin: bool = False,
+        runs: Callable[[Mapping[bytes, bytes] | None], Any] = run_list_of,
+        reuse_runs: Mapping[Any, Any] | None = None,
     ) -> None:
         self.name = name
         self._path = path
@@ -1658,9 +1827,22 @@ class MappedTables:
         # and raises its own error; unset, the unmap raised AttributeError in its place (a runner out of descriptors
         # mapping a version's 2240 files was reported as a missing attribute, 2026-11-21)
         self.tables: Mapping[str, Any] = EMPTY
+        self.parts: Mapping[str, TableParts] = EMPTY
         self._by_inode: Mapping[Any, Any] = EMPTY
+        self._runs_by_inode: Mapping[Any, Any] = EMPTY
         self._maps: list[Any] = []
         self._descriptor: int | None = None
+        #: guards :attr:`_connections`, :attr:`_states` and :attr:`_closed` against a job's own threads and the
+        #: kept-version thread that closes an idle mapping (:class:`_KeptVersions`). Reentrant: a state's ``make``
+        #: calls :meth:`connect`, which takes it too
+        self._state_lock = threading.RLock()
+        #: every connection :meth:`connect` made that is still alive, closed with this (:meth:`close`); held weakly,
+        #: replaced whole under ``_state_lock``, so a job's own closed and dropped connection is not kept
+        self._connections: FrozenWeakSet[Any] = FrozenWeakSet()
+        #: a job's per-mapping state by its key (:meth:`kept`), closed with this; read-only, replaced whole under
+        #: ``_state_lock``
+        self._states: Mapping[str, _Closes] = EMPTY
+        self._closed = False
         #: the cached lock a kept mapping holds in place of the read lock while it waits for its next read
         #: (:meth:`MappedVersion.park`)
         self._parked: int | None = None
@@ -1676,8 +1858,13 @@ class MappedTables:
         #: each file's table, by the file's identity (:func:`_mapped_files`), for a later version's mapping to take
         #: (``reuse``): ``_by_inode``, set above
         held = reuse or EMPTY
+        held_runs = reuse_runs or EMPTY
         by_inode: dict[Any, Any] = {}
+        runs_by_inode: dict[Any, Any] = {}
         pieces: dict[str, list[Any]] = {}
+        # function-local while built; each table's turns read-only in its TableParts below
+        named: dict[str, dict[str, Any]] = {}
+        named_runs: dict[str, dict[str, Any]] = {}
         try:
             # sorted, so a table's schema file (``{table}@.arrow``) comes before its parts, and parts in name order
             for name, file, identity in _mapped_files(path):
@@ -1692,15 +1879,36 @@ class MappedTables:
                         piece = ipc.open_file(mapped).read_all()
                     by_inode[identity] = piece
                     pieces.setdefault(table, []).append(piece)
+                    split = name[: -len(_TABLE_SUFFIX)].split(_PART_SEPARATOR, 1)
+                    if len(split) == 2:
+                        # a table in parts; its schema file (part "") marks it so, and holds no part
+                        table_parts = named.setdefault(table, {})
+                        table_runs = named_runs.setdefault(table, {})
+                        part = split[1]
+                        if part:
+                            # decoded once a file: taken from the mapping this one reuses when it decoded it already
+                            run_list = held_runs[identity] if identity in held_runs else runs(piece.schema.metadata)
+                            runs_by_inode[identity] = run_list
+                            table_parts[part] = piece
+                            if run_list is not None:
+                                table_runs[part] = run_list
         except BaseException:
             self._by_inode = MappingProxyType(by_inode)
             self._unmap()
             raise
         # read-only once built, never changed in place: a later version's mapping takes it (:attr:`by_inode`)
         self._by_inode = MappingProxyType(by_inode)
+        self._runs_by_inode = MappingProxyType(runs_by_inode)
         # a table in parts is its parts' chunks side by side: concatenating tables copies no buffer
         tables = {name: held[0] if len(held) == 1 else pa.concat_tables(held) for name, held in pieces.items()}
         self.tables = MappingProxyType(tables)
+        # file-name order is not part-name order ("a.arrow" sorts after "a-x.arrow"): the names are sorted again
+        self.parts = MappingProxyType(
+            {
+                table: TableParts(tuple(sorted(rows)), MappingProxyType(rows), MappingProxyType(named_runs[table]))
+                for table, rows in named.items()
+            }
+        )
 
     @property
     def by_inode(self) -> Mapping[Any, Any]:
@@ -1713,6 +1921,16 @@ class MappedTables:
         """
         return self._by_inode
 
+    @property
+    def runs_by_inode(self) -> Mapping[Any, Any]:
+        """each mapped part's decoded run list (None for a part carrying none) by the file's identity, as
+        :attr:`by_inode` keys it: what a later version's mapping takes (``reuse_runs``) so a file is decoded once.
+
+        :return: file identity -> its run list or None; empty once closed
+        :rtype: Mapping[Any, pa.Table | None]
+        """
+        return self._runs_by_inode
+
     def connect(self, *, schema: str | None = None, config: Mapping[str, Any] | None = None) -> Any:
         """a new in-memory DuckDB connection with every table as a view over its mapped Arrow, no row copied.
 
@@ -1720,12 +1938,18 @@ class MappedTables:
         :ptype schema: str | None
         :param config: DuckDB settings (``threads``, ``memory_limit``)
         :ptype config: Mapping[str, Any] | None
-        :return: the connection; close it when done, before this is closed
+        :return: the connection; close it when done. :meth:`close` closes it if it is still open then, because its
+            views hold the mapped tables, and so the files' maps, past the mapping's close: the store, which sees only
+            the lock, would retire the version and unlink its files under it (reports' compute workers held 2.1 GiB
+            of deleted files that way, 2026-12-06). A connection a job keeps across jobs at the same version belongs
+            in :meth:`kept`
         :rtype: duckdb.DuckDBPyConnection
         :raises ImportError: when duckdb is not installed
         """
         _require_duckdb()
         connection = duckdb.connect(":memory:", config=dict(config or {}))
+        with self._state_lock:
+            self._connections = self._connections.with_item(connection)
         if schema is not None:
             connection.execute(f"CREATE SCHEMA IF NOT EXISTS {_quoted(schema)}")
         for name, table in self.tables.items():
@@ -1735,18 +1959,65 @@ class MappedTables:
             connection.execute(f"CREATE VIEW {qualified} AS SELECT * FROM {_quoted(registered)}")
         return connection
 
+    def kept[S: _Closes](self, key: str, make: Callable[[MappedTables], S]) -> S:
+        """a job's own state over this mapping (a connection, views, functions over them): ``make(self)``, built once
+        per mapping, the same object handed to every later job that reads this mapping, and closed with it
+        (:meth:`close`), before its files are unmapped.
+
+        WHY on the mapping (2026-12-06): a worker keeps a version mapped between jobs and moves it onto each newer
+        version as it is published (:class:`_KeptVersions`), closing the old mapping. State a job kept in its own
+        module over the old mapping outlived that close, held the version's tables, and so its files' maps after the
+        store had unlinked them. Kept here, the state goes when the version goes, and a job never sees state over
+        another version: a new mapping starts with none.
+
+        :param key: names the state; one key, one kind of state
+        :ptype key: str
+        :param make: builds the state from this mapping, called at most once per key while the mapping is open. It
+            may call :meth:`connect` (and should, for a connection), but not :meth:`kept` for the same key
+        :ptype make: Callable[[MappedTables], S]
+        :return: the state
+        :rtype: S
+        :raises ValueError: when this mapping is closed
+        """
+        with self._state_lock:
+            if self._closed:
+                raise ValueError(f"shared Arrow {self.name!r} is closed: no state is kept over it")
+            state = self._states.get(key)
+            if state is None:
+                state = make(self)
+                self._states = with_entries(self._states, {key: state})
+            # the state under a key is the one ``make`` for that key built
+            return cast("S", state)
+
     def close(self, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        """unmap the files and let the lock go.
+        """close every state kept over this mapping (:meth:`kept`) and every connection :meth:`connect` made that is
+        still open, then unmap the files and let the lock go. Harmless twice.
 
         :param loop: the serving loop the tables' let-go hands its turns to (:func:`_free_in_turns`); None for none
         :ptype loop: asyncio.AbstractEventLoop | None
         :return: nothing
         :rtype: None
         """
+        # taken out whole under the lock, closed outside it: a state's close may take a while, and nothing reaches
+        # them once they are out
+        with self._state_lock:
+            self._closed = True
+            states, self._states = self._states, EMPTY
+            connections, self._connections = tuple(self._connections), FrozenWeakSet()
+        # the states first (each may close its own connections), then whatever connection is left open, before any
+        # table is freed or file unmapped. One that fails is said and the rest are closed: the maps must go
+        for state in (*states.values(), *connections):
+            try:
+                state.close()
+            except Exception as exc:  # noqa: BLE001 -- a close that fails must not keep the version's files mapped; contained, so it is counted
+                contain(exc, log=log, what="a state or connection kept over a shared Arrow mapping failed to close")
         # freed in turns, a joined table before the parts it joins (:func:`_free_in_turns`): a part freed while a
         # joined table still holds its arrays frees nothing, and the joined table freed last would free them all at once
         held = [*self._by_inode.values(), *self.tables.values()]
         self.tables = EMPTY
+        # the parts by name hold the same mapped tables: dropped with them, so none keeps a file mapped past the close
+        self.parts = EMPTY
+        self._runs_by_inode = EMPTY
         self._by_inode = EMPTY
         _free_in_turns(held, loop)
         for mapped in self._maps:
@@ -1784,12 +2055,26 @@ class MappedVersion(MappedTables):
     :param reuse: another version's mapped files by identity (:attr:`MappedTables.by_inode`), taken where they are the
         same files
     :ptype reuse: Mapping[Any, pa.Table] | None
+    :param runs: decodes a part's run list from its file's schema metadata, once a part (:class:`MappedTables`)
+    :ptype runs: Callable[[Mapping[bytes, bytes] | None], pa.Table | None]
+    :param reuse_runs: another version's decoded run lists by identity (:attr:`MappedTables.runs_by_inode`)
+    :ptype reuse_runs: Mapping[Any, pa.Table | None] | None
     :raises LookupError: when the version is gone
     """
 
-    def __init__(self, root: Path | str, version: str, *, reuse: Mapping[Any, Any] | None = None) -> None:
+    def __init__(
+        self,
+        root: Path | str,
+        version: str,
+        *,
+        reuse: Mapping[Any, Any] | None = None,
+        runs: Callable[[Mapping[bytes, bytes] | None], Any] = run_list_of,
+        reuse_runs: Mapping[Any, Any] | None = None,
+    ) -> None:
         name = _valid_name(version, "version")
-        super().__init__(name, Path(root) / _VERSIONS_DIR / name, lock=True, reuse=reuse)
+        super().__init__(
+            name, Path(root) / _VERSIONS_DIR / name, lock=True, reuse=reuse, runs=runs, reuse_runs=reuse_runs
+        )
 
     def park(self) -> bool:
         """hold the version as a cache between reads: its cached lock taken, then its read lock let go. A sweep then
@@ -1929,7 +2214,7 @@ class _KeptVersions:
             if kept is not None and kept.name != version:
                 # the new version's files that are the kept one's are taken from it, never mapped again
                 try:
-                    return MappedVersion(root, version, reuse=kept.by_inode)
+                    return MappedVersion(root, version, reuse=kept.by_inode, reuse_runs=kept.runs_by_inode)
                 finally:
                     kept.close()
             if kept is not None:
@@ -2091,7 +2376,7 @@ class _KeptVersions:
                 if current is None or current == old.name:
                     break
                 try:
-                    moved = MappedVersion(root, current, reuse=old.by_inode)
+                    moved = MappedVersion(root, current, reuse=old.by_inode, reuse_runs=old.runs_by_inode)
                     break
                 except LookupError:
                     # NOSILENT: superseded again and retired between the name's read and its map: read the newer one
@@ -2792,7 +3077,10 @@ def query_batches(
 
     def opened() -> Any:
         answer = cursor.execute(sql, list(params))
-        # to_arrow_reader from DuckDB 1.4; fetch_record_batch before it (deprecated since)
+        # to_arrow_reader from DuckDB 1.4; fetch_record_batch before it (deprecated since). Batches of batch_rows
+        # (64k by default), streamed, not made one table (cache.duckdb.fetch_arrow_sized): a publish writes them
+        # into the version's files and drops each at once, so no batch's buffers outlive the write, and fewer, larger
+        # batches make fewer IPC record batches in the files
         reader = getattr(answer, "to_arrow_reader", None) or answer.fetch_record_batch
         return reader(batch_rows)
 
@@ -4915,6 +5203,70 @@ class _PrivatePeak:
         return max(self._seen, private_bytes())
 
 
+#: how much more private memory a worker may hold after a job than after its last release in place (its first job's
+#: end, before one) before it releases again (:func:`_release_private`), bytes: past it the release runs after the job
+#: whatever its peak (:func:`_run_job`).
+#:
+#: Why (2026-12-06): the release ran only after a job whose peak passed its pool's bound (2 GiB for report computes),
+#: so what a worker's jobs freed stayed resident. In a live load each compute worker grew from 383 MiB to 1.0-1.3 GiB
+#: private, swinging 150-250 MiB a minute: by allocator 566-730 MiB glibc's main heap (an idle worker's 83 MiB),
+#: pyarrow's pool 17-24 MiB, DuckDB's 65-172 MiB. Measured in a pool worker on Linux (``test_shared_arrow_worker_heap``:
+#: 60 jobs each turning 50,000-200,000 mapped rows into Python rows, JSON text and pickles, tens of MiB, all freed but a
+#: small kept answer): the main heap grew 18 -> 50-75 MiB with 1 MiB more in use, the rest (33-58 MiB) freed, held
+#: and resident; one release put it back to 16-18 MiB. A release is a full collection and costs 40-390 ms on that
+#: worker on a busy machine (gc most of it, ``malloc_trim`` 0.2-14 ms), 71 ms median on an M4 laptop
+#: (2026-12-03), so it runs only once the worker grew past this mark: a point query frees little and pays nothing.
+#: Growth, not glibc's free count (``mallinfo2``'s ``fordblks``): that count keeps chunks the trim already gave back
+#: (19 MiB "free" with the heap resident at its base), so it would release after every job with nothing to give.
+#: 16 MiB: under one compute's transients, over a point query's. Not handed back by this: Python's small-object
+#: arenas (pymalloc, 1 MiB each), freed but each pinned by one live block (27 -> 84 arenas over 20 such jobs with live
+#: bytes unchanged), which no call returns; their growth only moves the mark up with each release.
+_HAND_BACK_PAST: Final = 16 << 20
+
+
+class _Released:
+    """what this worker held after its last release in place (:func:`_release_private`), or at its first job's end
+    before one: the base :data:`_HAND_BACK_PAST` is counted from. Written only by :func:`_run_job`, which a worker runs
+    one job at a time; None in the serving process and before a worker's first job ends.
+    """
+
+    def __init__(self) -> None:
+        self.held: int | None = None
+
+
+#: this worker's :class:`_Released`
+_RELEASED = _Released()
+
+
+def _release_private() -> int:
+    """hand back to the system what this worker freed and still holds, in place: Python's cycles collected, Arrow's
+    default pool's unused pages released, and glibc's heap trimmed (``malloc_trim(0)``, where the C library has it);
+    then what it holds after (:func:`private_bytes`). Run in a worker after a job that peaked past its pool's bound,
+    before the pool judges it, and after a job that left it holding more than :data:`_HAND_BACK_PAST` over what it held
+    after its last release (its why).
+
+    Why (2026-12-03): a worker judged only by its peak had its pool replaced after every job that
+    peaked, every back-fill step of a copy's start among them, and the fresh worker mapped the version again. A
+    worker whose freed pages go back here holds no more than a fresh one, so it is kept; one that still holds past the
+    bound after this is replaced as before. Where there is no ``/proc`` :func:`private_bytes` is the process's peak,
+    which no release lowers, so such a worker is replaced as before.
+
+    :return: the private bytes held after the release
+    :rtype: int
+    """
+    gc.collect()
+    if _ARROW_EXTRA is None:
+        pa.default_memory_pool().release_unused()
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except AttributeError, OSError:
+        # NOSILENT: no glibc (macOS, musl): nothing to trim, and what is held is judged as it is
+        trim = None
+    if trim is not None:
+        trim(0)
+    return private_bytes()
+
+
 def _sendable(error: BaseException) -> BaseException:
     """an error as a worker sends it back: itself when it pickles, else its text with its type named.
 
@@ -4939,7 +5291,7 @@ def _run_job(
     args: tuple[Any, ...],
     handed: HandedTables | None = None,
     private_limit: int | None = None,
-) -> tuple[Any, BaseException | None, int, int, tuple[int, int]]:
+) -> tuple[Any, BaseException | None, int, int, int, tuple[int, int]]:
     """a worker's job: ``job(context, *args)``, over the version leased for it, the tables handed to it, and with the
     slot reserved for it.
 
@@ -4959,9 +5311,10 @@ def _run_job(
         none
     :ptype private_limit: int | None
     :return: its value; what it raised (None for nothing); this worker's peak private bytes while it ran
-        (:class:`_PrivatePeak`); its process id; and
+        (:class:`_PrivatePeak`); what it holds after a peak past ``private_limit`` is released in place
+        (:func:`_release_private`), else the peak; its process id; and
         whether its version was found kept, as (hits, misses) this job added (the serving process counts them)
-    :rtype: tuple[Any, BaseException | None, int, int, tuple[int, int]]
+    :rtype: tuple[Any, BaseException | None, int, int, int, tuple[int, int]]
     """
     value: Any = None
     error: BaseException | None = None
@@ -4971,13 +5324,30 @@ def _run_job(
         with contextlib.ExitStack() as held:
             tables = None if handed is None else held.enter_context(handed.mapped())
             mapped = None if version is None else held.enter_context(read_version(root, version))
-            value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
+            with job_running(job_name(job)):
+                value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
     except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
         contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
         error = _sendable(exc)
     after_hits, after_misses = _KEPT_VERSIONS.counts()
-    # the job's peak, sampled while it ran: what the pool judges the worker by (_PrivatePeak's why)
-    return value, error, watch.peak(), os.getpid(), (after_hits - hits, after_misses - misses)
+    # the job's peak, sampled while it ran (_PrivatePeak's why). One past the bound has what it freed handed back in
+    # place first, and the pool judges the worker by what it holds after that (_release_private's why); one under the
+    # bound is judged by its peak, which is under it, and has what it freed handed back once it holds more than
+    # _HAND_BACK_PAST over what it held after its last release (its why). A worker being replaced (no limit) is judged
+    # no more, and released no more
+    peak = watch.peak()
+    holds = peak
+    if private_limit is not None:
+        if peak > private_limit:
+            holds = _release_private()
+            _RELEASED.held = holds
+        else:
+            now = private_bytes()
+            if _RELEASED.held is None:
+                _RELEASED.held = now
+            elif now > _RELEASED.held + _HAND_BACK_PAST:
+                _RELEASED.held = _release_private()
+    return value, error, peak, holds, os.getpid(), (after_hits - hits, after_misses - misses)
 
 
 def _process_exists(pid: int) -> bool:
@@ -5006,14 +5376,75 @@ def _spawned() -> int:
     return os.getpid()
 
 
+#: the most a pool's workers take to start, each through its initializer, and answer a trivial job, seconds
+#: (:meth:`SharedArrowPool._started_generation`): past it the start fails and the next need starts another. A worker
+#: forked by the preloaded fork server starts in 13-147 ms on an M4 laptop (2026-12-03), the hub's two with their
+#: imports in 2.5 s on a busy one, so a minute is a start that is broken, not slow (the hub's own start bound)
+_START_SECONDS: Final = 60.0
+
+#: this worker's end of the pipe whose close tells its pool it ended (:meth:`SharedArrowPool._watch`): kept for the
+#: worker's life, set once as it starts (:func:`_worker_start`); never set in the serving process
+_LIFELINE: BuildOnce[None, multiprocessing.connection.Connection] = BuildOnce()
+
+#: what a worker writes on its lifeline as it exits as asked (:func:`_say_goodbye`), before the pipe's end-of-file:
+#: an end with it is an exit, an end without it a death (:meth:`SharedArrowPool._watch`)
+_GOODBYE: Final = b"goodbye"
+
+
+def _say_goodbye(lifeline: multiprocessing.connection.Connection) -> None:
+    """a worker's last word on its lifeline, as its process exits by its own exit path: registered with ``atexit``
+    as the worker starts (:func:`_worker_start`).
+
+    Why ``atexit``, verified against CPython 3.14.9: a worker forked by the fork server (every pool's: the context is
+    :func:`~threetears.core.processes.start_worker_server`'s) runs its process from
+    ``multiprocessing.forkserver.main``'s child branch, which clears the server's ``atexit`` functions before the
+    worker runs and calls ``atexit._run_exitfuncs()`` in its ``finally``, then ``os._exit``. So this runs once the
+    executor's ``_process_worker`` returned, which it does on its stop sentinel (``None``), and never for a process
+    that is killed (``SIGKILL``, the kernel's out-of-memory kill), dies of a signal (a crash in native code, an
+    abort), or calls ``os._exit`` itself (:func:`~threetears.core.processes.exit_with_parent`): those end with no
+    goodbye, a death. A job's
+    ``sys.exit`` or exception never ends the worker (``_process_worker`` sends every ``BaseException`` back as the
+    job's), so it says nothing. The one end that says goodbye and is still abrupt to the executor is an exception
+    escaping ``_process_worker`` between jobs (a call item that does not unpickle): it holds no read lock then (the
+    queue unpickles after releasing it), and the executor hears the death and fails the pool itself; before close
+    the watch takes any end of the current generation for a death anyway (:meth:`SharedArrowPool._watch`).
+
+    One write of a few bytes on a pipe is atomic, and the pool reads it before the end-of-file that follows it. A pool
+    that stopped listening (its watch over after a death, or the serving process gone) makes the write fail: nothing
+    is left to tell.
+
+    :param lifeline: the worker's end of its lifeline
+    :ptype lifeline: multiprocessing.connection.Connection
+    :return: nothing
+    :rtype: None
+    """
+    try:
+        lifeline.send_bytes(_GOODBYE)
+    except OSError:  # NOSILENT: the pool's end is closed (its watch ended, or the serving process died): no one hears
+        return
+
+
 def _worker_start(
     serving: int,
     initializer: Callable[..., object] | None,
     initargs: tuple[Any, ...],
     process_name: str | None = None,
+    together: Any = None,
+    lifelines: tuple[multiprocessing.connection.Connection, ...] = (),
+    role: str = "worker",
+    report_seconds: float = REPORT_SECONDS,
 ) -> None:
     """a pool worker's start: it exits when the serving process dies (its parent is the fork server, which outlives
-    a killed serving process while any worker lives), names itself, then runs the pool's own initializer.
+    a killed serving process while any worker lives), names itself, reports its memory under its pool's role
+    (:func:`~threetears.core.process_memory.start_memory_report`), runs the pool's own initializer, then waits for
+    the rest of its generation and keeps one lifeline of its own.
+
+    Waiting at ``together`` (a barrier of the generation's workers) holds every worker in its start until all are
+    up, so no worker answers a job before the last is forked: the executor forks a process per submission while none
+    is idle, and the generation's first jobs then fork every worker. Its place at the barrier, one per worker, picks
+    the lifeline it keeps; it closes the others, so the pool hears each worker's end alone, as its pipe's end-of-file.
+    A worker that exits as asked says goodbye on it first (:func:`_say_goodbye`), so the pool tells an exit from a
+    death.
 
     :param serving: the serving process's pid
     :ptype serving: int
@@ -5024,14 +5455,45 @@ def _worker_start(
     :param process_name: the name the worker gives itself (:func:`~threetears.core.processes.name_process`); None
         to keep the fork server's
     :ptype process_name: str | None
+    :param together: the generation's barrier (``multiprocessing`` ``Barrier`` of its workers); None for none
+    :ptype together: Any
+    :param lifelines: the write ends of the generation's pipes, one per worker
+    :ptype lifelines: tuple[multiprocessing.connection.Connection, ...]
+    :param role: the role its memory report is labelled by: its pool's (a bounded label, never a pid)
+    :ptype role: str
+    :param report_seconds: seconds between its memory reports
+    :ptype report_seconds: float
     :return: nothing
     :rtype: None
     """
     exit_with_parent(serving=serving)
     if process_name is not None:
         name_process(process_name)
+    start_memory_report(role, report_seconds=report_seconds)
     if initializer is not None:
         initializer(*initargs)
+    if together is not None:
+        place = together.wait(_START_SECONDS)
+        for at, lifeline in enumerate(lifelines):
+            if at != place:
+                lifeline.close()
+        kept = _LIFELINE.get(None, lambda: lifelines[place])
+        atexit.register(_say_goodbye, kept)
+
+
+def _said_goodbye(reader: multiprocessing.connection.Connection) -> bool:
+    """whether a lifeline that ended said goodbye first (:func:`_say_goodbye`): its worker exited as asked. Called once
+    the pipe is ready to read: it holds the goodbye (one atomic write, its end-of-file after it), or its end alone.
+
+    :param reader: the lifeline's read end, ready
+    :ptype reader: multiprocessing.connection.Connection
+    :return: whether it said goodbye
+    :rtype: bool
+    """
+    try:
+        return reader.recv_bytes() == _GOODBYE
+    except EOFError:  # NOSILENT: the end with no goodbye is the answer: the worker died
+        return False
 
 
 class _Turns:
@@ -5202,12 +5664,12 @@ def _abandon_submitted(submitting: asyncio.Future[Any]) -> None:
     """a submission whose caller stopped waiting: once it is done, its slot is discarded when its worker is done.
 
     :param submitting: the submission, done
-    :ptype submitting: asyncio.Future[tuple[_Run, Future[Any]]]
+    :ptype submitting: asyncio.Future[tuple[_Run, Future[Any], ProcessPoolExecutor]]
     :return: nothing
     :rtype: None
     """
     if not submitting.cancelled() and submitting.exception() is None:
-        run, future = submitting.result()
+        run, future, _ = submitting.result()
         # a discard sweeps the directory: on a thread, never the event loop this is called on
         _off_loop(run.abandon, future, what="an abandoned shared Arrow result could not be discarded")
 
@@ -5259,13 +5721,48 @@ def _close_claimed(claiming: asyncio.Future[Any]) -> None:
             _off_loop(segment.close, what="an abandoned claimed shared Arrow result could not be closed")
 
 
+#: a pool's worker generations begun, ready and failed (:meth:`SharedArrowPool._start_generation`), the first one
+#: included; ready minus begun minus failed is the start in flight (at most one a pool)
+_STARTS_BEGUN = counter(
+    "threetears_shared_arrow_worker_starts_begun",
+    description="shared Arrow worker generations begun: a pool's first, and each replacing one past its bound or dead",
+    label_names=("pool",),
+)
+_STARTS_READY = counter(
+    "threetears_shared_arrow_worker_starts_ready",
+    description="shared Arrow worker generations whose every worker answered a job, then made current",
+    label_names=("pool",),
+)
+_STARTS_FAILED = counter(
+    "threetears_shared_arrow_worker_starts_failed",
+    description="shared Arrow worker generations that did not start; the next need begins another",
+    label_names=("pool",),
+)
+#: seconds from a generation's start to its every worker having answered a job (the old generation served meanwhile)
+_START_READY_SECONDS = histogram(
+    "threetears_shared_arrow_worker_start_seconds",
+    description="seconds a shared Arrow worker generation took to start, every worker answering a job",
+    label_names=("pool",),
+)
+#: jobs that waited for a generation's start: no usable worker at all (a pool's first job, or every worker dead).
+#: A worker past its bound keeps serving while its replacement starts, so that case adds none
+_JOBS_WAITED_FOR_START = counter(
+    "threetears_shared_arrow_jobs_waited_for_start",
+    description="shared Arrow jobs that waited for workers to start because no usable worker was left",
+    label_names=("pool",),
+)
+
+
 class SharedArrowPool:
     """long-lived worker processes running jobs over a store's versions and handing results back through it.
 
     A job is a module function ``job(context: JobContext, *args)`` whose return value pickles back to the serving
     process (keep it small: tables go back through ``context.result``). A worker whose private memory passes
-    ``private_bytes`` after a job has its pool replaced: the old pool finishes what it was given and goes, the next
-    job starts a fresh one.
+    ``private_bytes`` while a job runs hands what it freed back in place after the job (:func:`_release_private`);
+    one still past the bound then has its pool replaced: a fresh generation of workers starts on a thread at once,
+    the old one keeps taking jobs until every new worker has answered one, then the new one takes over and the old
+    one finishes what it was given and goes. A pool whose worker died is unusable (the executor fails it whole), so
+    its replacement starts as the death is heard, and only jobs that arrive before it is ready wait for it.
 
     Every worker, the first and every replacement, is forked by the fork server, which the pool starts as it is made
     (:func:`~threetears.core.processes.start_worker_server`): make the pool as the pod starts, or on a thread, since
@@ -5278,7 +5775,8 @@ class SharedArrowPool:
     :ptype store: SharedArrowStore
     :param workers: the processes, side by side
     :ptype workers: int
-    :param private_bytes: a worker holding more private memory than this after a job is replaced
+    :param private_bytes: a worker holding more private memory than this after a job, once what it freed is handed
+        back in place, is replaced
     :ptype private_bytes: int
     :param name: what the pool works, for its log
     :ptype name: str
@@ -5293,6 +5791,9 @@ class SharedArrowPool:
         on Linux (:func:`~threetears.core.processes.name_process`, cut to 15 bytes): every worker the fork server
         forks has its command line, so this tells this pool's workers from another's; None keeps the server's
     :ptype process_name: str | None
+    :param memory_report_seconds: seconds between each worker's memory reports
+        (:func:`~threetears.core.process_memory.start_memory_report`, labelled by ``process_name``, else ``name``)
+    :ptype memory_report_seconds: float
     """
 
     def __init__(
@@ -5306,10 +5807,12 @@ class SharedArrowPool:
         initargs: tuple[Any, ...] = (),
         preload: Sequence[str] = (),
         process_name: str | None = None,
+        memory_report_seconds: float = REPORT_SECONDS,
     ) -> None:
         if workers < 1:
             raise ValueError("a pool needs a worker")
         self._process_name = process_name
+        self._memory_report_seconds = memory_report_seconds
         self._store = store
         self._workers = workers
         self._private_bytes = private_bytes
@@ -5321,9 +5824,16 @@ class SharedArrowPool:
         #: the process the workers work for: each exits once it is gone
         self._serving = os.getpid()
         self._turns = _Turns(workers)
+        #: the generation jobs are given to; None before the first is ready, and after close
         self._pool: ProcessPoolExecutor | None = None
-        self._stale = False
-        #: held while a thread picks, makes or shuts a pool: never by the event loop
+        #: the generation being started on its thread (:meth:`_start_generation`), as the future its waiters wait on
+        #: and the thread :meth:`close` joins; None when none is: never more than one
+        self._starting: Future[None] | None = None
+        self._starter: threading.Thread | None = None
+        #: the current generation once its replacement is begun, so a retried start counts it replaced once
+        self._condemned: ProcessPoolExecutor | None = None
+        self._closed = False
+        #: held while a thread picks, starts, swaps or shuts a generation: never by the event loop
         self._lock = threading.Lock()
         #: the retired pools a thread is reaping, each once (:meth:`_retire`), the reaping threads :meth:`close`
         #: waits for, the pools whose worker's death was said, each once (:meth:`_broken`), and each pool's
@@ -5331,6 +5841,9 @@ class SharedArrowPool:
         #: lock, which :meth:`_submit` takes under ``_lock``
         self._reaping: FrozenWeakSet[ProcessPoolExecutor] = FrozenWeakSet()
         self._reapers: frozenset[threading.Thread] = frozenset()
+        #: each generation's watch on its workers' lifelines (:meth:`_watch`), which :meth:`close` waits for too;
+        #: replaced whole under ``_reaping_lock``
+        self._watchers: frozenset[threading.Thread] = frozenset()
         self._dead: FrozenWeakSet[ProcessPoolExecutor] = FrozenWeakSet()
         #: one per pool, held across its waiting shutdown, so a retired pool's reaper (:meth:`_reap`) and
         #: :meth:`close` never shut one executor down at once: ``ProcessPoolExecutor.shutdown`` closes its result
@@ -5339,15 +5852,32 @@ class SharedArrowPool:
         #: job holds up no other pool's shutdown. never taken under ``_lock``. These four are held weakly and replaced
         #: whole under ``_reaping_lock``.
         self._shutdown_locks: FrozenWeakKeys[ProcessPoolExecutor, threading.Lock] = FrozenWeakKeys()
-        #: the current pool and its workers' process ids, as each worker's first task answered them
-        #: (:meth:`_worker_started`); replaced whole under ``_reaping_lock``. A worker whose process is gone is a death
-        #: the executor may not have heard yet (:meth:`_current`)
+        #: the current generation and its workers' process ids, as their start's probes answered them
+        #: (:meth:`_started_generation`); replaced whole under ``_reaping_lock``. A worker whose process is gone is a
+        #: death the executor and the watch may not have heard yet (:meth:`_worker_gone`)
         self._worker_pids: tuple[ProcessPoolExecutor | None, frozenset[int]] = (None, frozenset())
         self._reaping_lock = threading.Lock()
         self._jobs = 0
         self._replaced = 0
+        self._waited = 0
+        self._kept_in_place = 0
         #: the last job's worker's peak private memory while it ran (:class:`_PrivatePeak`): a diagnostic
         self._last_private = 0
+        #: the jobs given and not yet answered, and the bytes of their arguments that are bytes (pickled into the
+        #: executor's queue as they go), held here while they are out: kept by :meth:`run` on the loop, read by the
+        #: process's memory report (:meth:`_in_flight_size`). Tables handed over are in the store's shared memory, not
+        #: counted here
+        self._in_flight_jobs = 0
+        self._in_flight_bytes = 0
+        register_holder(self, f"shared_arrow_pool.{name}", SharedArrowPool._in_flight_size)
+
+    def _in_flight_size(self) -> HolderSize:
+        """the jobs out with workers: their bytes arguments' bytes, and how many.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        return HolderSize(nbytes=self._in_flight_bytes, count=self._in_flight_jobs)
 
     @property
     def jobs(self) -> int:
@@ -5370,12 +5900,42 @@ class SharedArrowPool:
 
     @property
     def replaced(self) -> int:
-        """pools replaced: a diagnostic, also in :meth:`status`, written only by this object.
+        """pools replaced (a worker past its bound, or dead), each counted as its replacement begins, once however
+        often that start is tried: a diagnostic, written only by this object.
 
         :return: the count
         :rtype: int
         """
         return self._replaced
+
+    @property
+    def replacing(self) -> bool:
+        """whether a generation of workers is being started now (at most one is): a diagnostic.
+
+        :return: whether one is
+        :rtype: bool
+        """
+        return self._starting is not None
+
+    @property
+    def waited_for_start(self) -> int:
+        """jobs that waited for workers to start, having no usable worker at all (the first job, or every worker
+        dead); a worker past its bound serves on while its replacement starts, so that adds none: a diagnostic.
+
+        :return: the count
+        :rtype: int
+        """
+        return self._waited
+
+    @property
+    def kept_in_place(self) -> int:
+        """jobs whose worker peaked past its bound and was kept, what it freed handed back in place
+        (:func:`_release_private`): a diagnostic, written only by this object.
+
+        :return: the count
+        :rtype: int
+        """
+        return self._kept_in_place
 
     async def run(
         self,
@@ -5426,69 +5986,106 @@ class SharedArrowPool:
         :raises ValueError: when both ``result_bytes`` and ``result_pieces`` are named
         :raises Exception: what the job raised; ``BrokenProcessPool`` when its worker died (the pool is replaced).
             A pool whose worker died before the job was given to it (idle between jobs, or killed by another's job)
-            refuses it, or, its process gone before the executor heard of it, is found broken: it is replaced then,
-            and the job given to the fresh one
+            refuses it, or, its process gone before the executor heard of it, is found broken: the job is given to its
+            replacement, waiting for its start
+        :raises RuntimeError: when the pool is closed
         """
         if result_bytes is not None and result_pieces is not None:
             raise ValueError("a job's result is one slot (result_bytes) or pieces (result_pieces), not both")
-        pieces = None if result_pieces is None else (result_pieces, result_minimum, result_grow_to)
-        # a worker of its own first, waited for off every thread: a caller that stops waiting gives its turn up, or
-        # back once given
-        turn = self._turns.ask(reader)
+        # the arguments that are bytes, by their length alone (never walked): held while the job is out
+        sent = sum(len(arg) for arg in args if isinstance(arg, bytes))
+        self._in_flight_jobs += 1
+        self._in_flight_bytes += sent
         try:
-            await asyncio.wrap_future(turn)
-        except asyncio.CancelledError:
-            if not turn.cancel():
-                self._turns.give_back()
-            raise
-        # leased, reserved and submitted on a thread: a fresh pool starts its workers there, and a lease waits on a
-        # sweep. A caller that stops waiting meanwhile leaves the thread to finish; what it took is let go then, and
-        # the turn given back when the job is done (:meth:`_submit`)
-        submitting = asyncio.ensure_future(
-            asyncio.to_thread(self._submit, read, result_bytes, job, args, tables, tables_bytes, pieces)
-        )
-        try:
-            run, future = await asyncio.shield(submitting)
-        except asyncio.CancelledError:
-            submitting.add_done_callback(_abandon_submitted)
-            raise
-        # handed over (in the store's shared memory now): the caller's rows are not held here while the job runs, so
-        # a caller that lets its own go holds none of them (a copy's reload stages its whole table so,
-        # ``copy_reload.ReloadLane``)
-        del tables
-        claimed = False
-        try:
-            # a dead worker's BrokenProcessPool is said, and its pool marked for replacing, by the future's own
-            # callback (:meth:`_reap_if_broken`), before this await hears it
-            value, error, private, worker, (hits, misses) = await asyncio.wrap_future(future)
-            self._jobs += 1
-            self._last_private = private
-            if hits:
-                HITS.labels(tier=_TIER, name=self._store.name).inc(hits)
-            if misses:
-                MISSES.labels(tier=_TIER, name=self._store.name).inc(misses)
-            if private > self._private_bytes:
-                log.info(
-                    "shared Arrow worker past its private memory; its pool is replaced",
-                    extra={"extra_data": {"pool": self._name, "worker": worker, "private_bytes": private}},
-                )
-                self._stale = True
-            if error is not None:
-                raise error
-            segment = None
-            if run.slot is not None:
-                # the claim maps the result on a thread; a caller that stops waiting meanwhile has it closed there
-                claiming = asyncio.ensure_future(asyncio.to_thread(self._store.claim, run.slot))
-                try:
-                    segment = await asyncio.shield(claiming)
-                except asyncio.CancelledError:
-                    claiming.add_done_callback(_close_claimed)
-                    raise
-            claimed = True
-            return JobResult(value=value, segment=segment)
+            pieces = None if result_pieces is None else (result_pieces, result_minimum, result_grow_to)
+            # a worker of its own first, waited for off every thread: a caller that stops waiting gives its turn up, or
+            # back once given
+            turn = self._turns.ask(reader)
+            try:
+                await asyncio.wrap_future(turn)
+            except asyncio.CancelledError:
+                if not turn.cancel():
+                    self._turns.give_back()
+                raise
+            # leased, reserved and submitted on a thread: a lease waits on a sweep, and a job with no usable worker at
+            # all waits there for a start. A caller that stops waiting meanwhile leaves the thread to finish; what it
+            # took is let go then, and the turn given back when the job is done (:meth:`_submit`)
+            submitting = asyncio.ensure_future(
+                asyncio.to_thread(self._submit, read, result_bytes, job, args, tables, tables_bytes, pieces)
+            )
+            try:
+                run, future, pool = await asyncio.shield(submitting)
+            except asyncio.CancelledError:
+                submitting.add_done_callback(_abandon_submitted)
+                raise
+            # handed over (in the store's shared memory now): the caller's rows are not held here while the job runs, so
+            # a caller that lets its own go holds none of them (a copy's reload stages its whole table so,
+            # ``copy_reload.ReloadLane``)
+            del tables
+            claimed = False
+            try:
+                # a dead worker's BrokenProcessPool is said, and its pool marked for replacing, by the future's own
+                # callback (:meth:`_reap_if_broken`), before this await hears it
+                value, error, private, held, worker, (hits, misses) = await asyncio.wrap_future(future)
+                self._jobs += 1
+                self._last_private = private
+                if hits:
+                    HITS.labels(tier=_TIER, name=self._store.name).inc(hits)
+                if misses:
+                    MISSES.labels(tier=_TIER, name=self._store.name).inc(misses)
+                if held > self._private_bytes:
+                    log.info(
+                        "shared Arrow worker past its private memory; its pool is replaced",
+                        extra={
+                            "extra_data": {
+                                "pool": self._name,
+                                "worker": worker,
+                                "private_bytes": private,
+                                "held_bytes": held,
+                            }
+                        },
+                    )
+                    # its replacement begun on a thread before this returns (``_lock`` is never the loop's), so the
+                    # caller finds it counted; the caller's cancel leaves that to finish
+                    condemning = asyncio.get_running_loop().run_in_executor(None, self._condemn, pool)
+                    condemning.add_done_callback(
+                        functools.partial(_said_if_failed, what="a shared Arrow worker's replacement could not begin")
+                    )
+                    await asyncio.shield(condemning)
+                elif private > self._private_bytes:
+                    # past its bound while the job ran, under it once what it freed went back: kept, its mapped version
+                    # with it (_release_private's why)
+                    log.info(
+                        "shared Arrow worker past its private memory gave it back in place; it is kept",
+                        extra={
+                            "extra_data": {
+                                "pool": self._name,
+                                "worker": worker,
+                                "private_bytes": private,
+                                "held_bytes": held,
+                            }
+                        },
+                    )
+                    self._kept_in_place += 1
+                if error is not None:
+                    raise error
+                segment = None
+                if run.slot is not None:
+                    # the claim maps the result on a thread; a caller that stops waiting meanwhile has it closed there
+                    claiming = asyncio.ensure_future(asyncio.to_thread(self._store.claim, run.slot))
+                    try:
+                        segment = await asyncio.shield(claiming)
+                    except asyncio.CancelledError:
+                        claiming.add_done_callback(_close_claimed)
+                        raise
+                claimed = True
+                return JobResult(value=value, segment=segment)
+            finally:
+                if not claimed:
+                    await _abandoned(run, future)
         finally:
-            if not claimed:
-                await _abandoned(run, future)
+            self._in_flight_jobs -= 1
+            self._in_flight_bytes -= sent
 
     def _submit(
         self,
@@ -5499,10 +6096,10 @@ class SharedArrowPool:
         tables: Mapping[str, Any] | None = None,
         tables_bytes: int | None = None,
         pieces: tuple[int, int | None, int | None] | None = None,
-    ) -> tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int]]]]:
-        """lease the version, hand the tables over, reserve the slot and submit the job to the current pool, or a
-        fresh one; on a thread, the job's turn taken (:class:`_Turns`) and given back once the job is done, or now
-        when it is never submitted.
+    ) -> tuple[_Run, Future[tuple[Any, BaseException | None, int, int, int, tuple[int, int]]], ProcessPoolExecutor]:
+        """lease the version, hand the tables over, reserve the slot and submit the job to the current generation
+        (:meth:`_given`); on a thread, the job's turn taken (:class:`_Turns`) and given back once the job is done, or
+        now when it is never submitted.
 
         :param read: as :meth:`run`
         :ptype read: bool | str
@@ -5519,9 +6116,9 @@ class SharedArrowPool:
         :param pieces: ``result_pieces``, ``result_minimum`` and ``result_grow_to`` as :meth:`run`; None for no
             result in pieces
         :ptype pieces: tuple[int, int | None, int | None] | None
-        :return: the run (its lease, hand-off and slot) and the job's future (the lease and the handed tables are released when it is
-            done)
-        :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int]]]]
+        :return: the run (its lease, hand-off and slot), the job's future (the lease and the handed tables are
+            released when it is done), and the generation it was given to
+        :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, int, tuple[int, int]]], ProcessPoolExecutor]
         """
         try:
             lease = None if read is False else self._store.lease(None if read is True else read)
@@ -5541,24 +6138,8 @@ class SharedArrowPool:
                     job,
                     args,
                     run.handed,
-                    self._private_bytes,
                 )
-                with self._lock:
-                    try:
-                        pool = self._current()
-                        future = pool.submit(given)
-                    except BrokenProcessPool:
-                        # a worker died with none of our jobs pending on it -- idle between jobs, or killed by
-                        # another's job before its future failed -- and the executor refuses every submission from
-                        # now on. Nothing ran, so the job is given once more, to a fresh pool; a fresh pool's refusal
-                        # reaches the caller
-                        self._broken(self._pool)
-                        try:
-                            pool = self._current()
-                            future = pool.submit(given)
-                        except BrokenProcessPool:
-                            self._broken(self._pool)
-                            raise
+                pool, future = self._given(given)
             except BaseException:
                 run.release_all()
                 raise
@@ -5568,7 +6149,7 @@ class SharedArrowPool:
         future.add_done_callback(run.worker_done)
         future.add_done_callback(self._job_done)
         future.add_done_callback(functools.partial(self._reap_if_broken, pool))
-        return run, future
+        return run, future, pool
 
     def _job_done(self, _: Future[Any]) -> None:
         """a job's future's callback: its worker is free, and its turn goes to the next job waiting
@@ -5579,76 +6160,309 @@ class SharedArrowPool:
         """
         self._turns.give_back()
 
-    def _current(self) -> ProcessPoolExecutor:
-        """the pool to submit to: the current one, or a fresh one in place of none, a broken one or a stale one.
-        Called under ``_lock``.
+    def _given(self, given: Callable[..., Any]) -> tuple[ProcessPoolExecutor, Future[Any]]:
+        """submit ``given`` to the current generation; with none usable (none yet, or its worker died), wait for the
+        one starting (begun now if none is). On a thread.
 
-        Every pool replaced is retired by its reaper (:meth:`_retire`), the one shutdown it gets before :meth:`close`:
-        a broken one is already being reaped (:meth:`_broken`); a stale one finishes what it was given and goes, and
-        is first given a probe, which a pool whose worker died between jobs refuses, so that death is said too.
+        A worker past its bound leaves its generation current, and usable, until its replacement is ready
+        (:meth:`_condemn`), so a job then never waits for a start. A generation whose worker died is unusable: the
+        executor fails it whole (``_ExecutorManagerThread.terminate_broken`` marks it broken, fails every pending
+        future with ``BrokenProcessPool`` and terminates its other workers), so a job then waits for the replacement,
+        begun as the death was heard (:meth:`_watch`, :meth:`_reap`), for what is left of its start. A death not yet
+        heard by any thread is found here, its processes checked before the job is given (:func:`a_worker_died`).
 
-        :return: the pool
-        :rtype: ProcessPoolExecutor
+        :param given: the job (:func:`_run_job`), bound to every argument but its ``private_limit``
+        :ptype given: Callable[..., Any]
+        :return: the generation it was given to, and its future
+        :rtype: tuple[ProcessPoolExecutor, Future[Any]]
+        :raises BrokenProcessPool: when a fresh generation refused it too
+        :raises RuntimeError: when the pool is closed
+        :raises Exception: what the start of the generation it waited for raised
         """
-        if self._pool is not None:
-            pool = self._pool
-            with self._reaping_lock:
-                broken = pool in self._reaping
-                owner, pids = self._worker_pids
-            if not broken and owner is pool and not all(map(_process_exists, pids)):
-                # a worker died between jobs and its process is gone, but the executor hears a death on a thread of
-                # its own and may not have yet: a job submitted now would be failed with the worker it never reached.
-                # Its death is said here instead, and the job goes to a fresh pool
-                self._broken(pool)
-                broken = True
-            if broken or self._stale:
-                if not broken:
+        refused = False
+        waited = False
+        while True:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError(f"the shared Arrow pool {self._name!r} is closed")
+                pool = self._pool
+                if pool is not None and not self._retired(pool) and (self._worker_gone(pool) or a_worker_died(pool)):
+                    # a worker died between jobs, but the executor hears a death on a thread of its own, and the watch
+                    # (:meth:`_watch`) on a thread too, and neither may have yet: a job submitted now would be failed
+                    # whole with BrokenProcessPool, a job that never ran (TestADeadWorkersPoolIsReplaced, red on a busy
+                    # runner, 2026-12-02; CI 2026-12-08, a loaded host). Retired here instead, by the path a heard death
+                    # takes, and the job waits for the replacement. Two checks, never a wait: its process gone (a
+                    # signal 0, :meth:`_worker_gone`), or its exit collected (its sentinel, :func:`a_worker_died`); a
+                    # worker that dies after them still fails the job given to it
+                    self._broken(pool)
+                if pool is not None and not self._retired(pool):
+                    # a worker of a generation being replaced is judged no more: it goes once its replacement is up,
+                    # what it holds with it. Judging it meant a release after every job (_release_private's full
+                    # collection): 71 ms median a job (max 186) on such a worker on an M4 laptop, against 0.6 ms on a
+                    # worker under its bound and 12 ms median for a job that waited for a fresh worker (2026-12-03)
+                    limit = None if pool is self._condemned else self._private_bytes
                     try:
-                        probe = pool.submit(_spawned)
+                        future = pool.submit(given, private_limit=limit)
                     except BrokenProcessPool:
+                        # a worker died with none of our jobs pending on it -- idle between jobs, or killed by
+                        # another's job before its future failed -- and the executor refuses every submission from
+                        # now on. Nothing ran, so the job is given once more, to the replacement; its refusal reaches
+                        # the caller
                         self._broken(pool)
+                        if refused:
+                            raise
+                        refused = True
                     else:
-                        probe.add_done_callback(functools.partial(self._reap_if_broken, pool))
-                    self._retire(pool)
-                self._pool = None
-                self._replaced += 1
-        if self._pool is None:
-            # forked by the fork server (started with the pool), never by this process; each exits with this one
-            self._pool = ProcessPoolExecutor(
-                max_workers=self._workers,
-                mp_context=self._context,
-                initializer=_worker_start,
-                initargs=(self._serving, self._initializer, self._initargs, self._process_name),
-            )
-            with self._reaping_lock:
-                self._shutdown_locks = self._shutdown_locks.with_entry(self._pool, threading.Lock())
-                self._worker_pids = (self._pool, frozenset())
-            self._stale = False
-            for _ in range(self._workers):
-                self._pool.submit(_spawned).add_done_callback(functools.partial(self._worker_started, self._pool))
-        return self._pool
+                        if waited:
+                            self._waited += 1
+                            _JOBS_WAITED_FOR_START.labels(pool=self._name).inc()
+                        return pool, future
+                starting = self._replacement()
+            waited = True
+            starting.result()
 
-    def _worker_started(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
-        """a worker's first task's callback: its process id, kept while ``pool`` is the current one (:meth:`_current`
-        asks whether each is still there).
+    def _retired(self, pool: ProcessPoolExecutor) -> bool:
+        """whether ``pool`` is retired: broken (:meth:`_broken`), replaced, or failed at its start.
 
-        :param pool: the pool the task was given to
+        :param pool: the generation
         :ptype pool: ProcessPoolExecutor
-        :param future: the task's future, done
-        :ptype future: Future[Any]
+        :return: whether it is
+        :rtype: bool
+        """
+        with self._reaping_lock:
+            return pool in self._reaping
+
+    def _condemn(self, pool: ProcessPoolExecutor) -> None:
+        """begin replacing ``pool`` when it is still the current generation: a worker of it past its bound, or dead.
+        Nothing when it is not (an old generation finishing its jobs), when a replacement is already starting, or once
+        the pool is closed. On a thread, never the event loop (it takes ``_lock``) and never the executor's (whose
+        lock :meth:`_given` takes under ``_lock``).
+
+        :param pool: the generation
+        :ptype pool: ProcessPoolExecutor
         :return: nothing
         :rtype: None
         """
-        if future.cancelled() or future.exception() is not None:
+        with self._lock:
+            if pool is self._pool and not self._closed:
+                self._replacement()
+
+    def _replacement(self) -> Future[None]:
+        """the generation starting, begun on a thread of its own when none is (:meth:`_start_generation`): never more
+        than one at a time. Called under ``_lock``.
+
+        Why (owner's ruling 2026-12-03, 0.96.6): a worker past its bound threw its pool away and the next job started
+        a fresh one, waiting for its processes: 13-147 ms a job right after a replacement on an M4 laptop against
+        6-8 ms steady, more on a loaded host. The replacement now starts here, off every submitting path, and the old
+        generation serves until every new worker has answered a job.
+
+        :return: the start's future: its result once the generation is current, or what the start raised
+        :rtype: Future[None]
+        """
+        if self._starting is not None:
+            return self._starting
+        starting: Future[None] = Future()
+        starter = threading.Thread(
+            target=self._start_generation, args=(starting,), name=f"shared-arrow-start-{self._name}"
+        )
+        self._starting, self._starter = starting, starter
+        try:
+            starter.start()
+        except BaseException:
+            self._starting = self._starter = None
+            raise
+        if self._pool is not None and self._pool is not self._condemned:
+            self._condemned = self._pool
+            self._replaced += 1
+        return starting
+
+    def _start_generation(self, starting: Future[None]) -> None:
+        """start a generation, then make it current and retire the one it replaces (its jobs finish, then it goes):
+        the starter thread's work. A pool closed meanwhile has the new generation retired instead.
+
+        Two generations live side by side only while the new one starts and the old one finishes its jobs. They add
+        no job: at most ``workers`` jobs run across both (:class:`_Turns`), and the new workers stay idle until the
+        swap. So the most the pool holds then is the old workers as they are (past the bound: what tripped it) plus
+        the new workers idle, fresh from the preloaded fork server; the same two lived side by side before, the old
+        pool retiring while the next job started the fresh one.
+
+        :param starting: the future the start's waiters wait on
+        :ptype starting: Future[None]
+        :return: nothing
+        :rtype: None
+        """
+        began = time.monotonic()
+        _STARTS_BEGUN.labels(pool=self._name).inc()
+        try:
+            pool, readers, pids = self._started_generation()
+        except Exception as exc:  # noqa: BLE001 -- handed to the start's waiters, and the next need begins another
+            with self._lock:
+                self._starting = self._starter = None
+            _STARTS_FAILED.labels(pool=self._name).inc()
+            contain(exc, log=log, what=f"shared Arrow workers of {self._name!r} did not start", level="warning")
+            starting.set_exception(exc)
             return
-        pid = future.result()
+        seconds = time.monotonic() - began
+        watcher = threading.Thread(target=self._watch, args=(pool, readers), name=f"shared-arrow-watch-{self._name}")
+        with self._lock:
+            self._starting = self._starter = None
+            closed = self._closed
+            old = None
+            if not closed:
+                old, self._pool, self._condemned = self._pool, pool, None
+                # recorded and started under the lock close() reads the watchers under, so it never joins one not
+                # yet started (``cannot join thread before it is started``); start() returns once the thread runs,
+                # before its watch takes the lock
+                with self._reaping_lock:
+                    watcher.start()
+                    self._watchers = self._watchers | {watcher}
+                    self._worker_pids = (pool, pids)
+        if closed:
+            for reader in readers:
+                reader.close()
+            self._retire(pool)
+        else:
+            if old is not None:
+                self._retire(old)
+            _STARTS_READY.labels(pool=self._name).inc()
+            _START_READY_SECONDS.labels(pool=self._name).observe(seconds)
+            log.info(
+                "shared Arrow workers ready",
+                extra={
+                    "extra_data": {
+                        "pool": self._name,
+                        "workers": self._workers,
+                        "seconds": round(seconds, 3),
+                        "replacing": old is not None,
+                    }
+                },
+            )
+        starting.set_result(None)
+
+    def _started_generation(
+        self,
+    ) -> tuple[ProcessPoolExecutor, tuple[multiprocessing.connection.Connection, ...], frozenset[int]]:
+        """a generation of ``workers`` workers, every one started and through its initializer, the pool having
+        answered a trivial job for each; the read ends of its workers' lifelines (:func:`_worker_start`); and the
+        process ids those jobs answered (:meth:`_worker_gone`).
+
+        :return: the generation, its lifelines' read ends and its workers' process ids
+        :rtype: tuple[ProcessPoolExecutor, tuple[multiprocessing.connection.Connection, ...], frozenset[int]]
+        :raises Exception: what the start raised; ``TimeoutError`` past :data:`_START_SECONDS`
+        """
+        together = self._context.Barrier(self._workers)
+        pipes = tuple(self._context.Pipe(duplex=False) for _ in range(self._workers))
+        readers = tuple(reader for reader, _ in pipes)
+        lifelines = tuple(lifeline for _, lifeline in pipes)
+        # forked by the fork server (started with the pool), never by this process; each exits with this one
+        pool = ProcessPoolExecutor(
+            max_workers=self._workers,
+            mp_context=self._context,
+            initializer=_worker_start,
+            initargs=(
+                self._serving,
+                self._initializer,
+                self._initargs,
+                self._process_name,
+                together,
+                lifelines,
+                self._process_name or self._name,
+                self._memory_report_seconds,
+            ),
+        )
+        with self._reaping_lock:
+            self._shutdown_locks = self._shutdown_locks.with_entry(pool, threading.Lock())
+        try:
+            deadline = time.monotonic() + _START_SECONDS
+            # one job a worker: no worker leaves its start before the last is forked (the barrier), so none is idle
+            # while these are given, and each forks a worker
+            probes = [pool.submit(_spawned) for _ in range(self._workers)]
+            pids = frozenset(probe.result(timeout=max(0.0, deadline - time.monotonic())) for probe in probes)
+        except BaseException:
+            together.abort()
+            for reader in readers:
+                reader.close()
+            self._retire(pool)
+            raise
+        finally:
+            # the workers hold their own copies now; this process's would keep every lifeline open
+            for lifeline in lifelines:
+                lifeline.close()
+        return pool, readers, pids
+
+    def _watch(self, pool: ProcessPoolExecutor, readers: tuple[multiprocessing.connection.Connection, ...]) -> None:
+        """watch a generation's workers' lifelines until every one has ended, or one died. A worker that exits as
+        asked says goodbye before its end (:func:`_say_goodbye`); an end with no goodbye is a death, and so is any end
+        while the generation is current and the pool open (it was asked to exit by no one). A death is said, the
+        generation retired and its replacement begun when it is current (:meth:`_broken`), and its other workers are
+        killed here at once (:func:`~threetears.core._process_pool_internals.kill_live_workers`). The watcher's
+        thread's work: a blocking wait on pipes, no polling.
+
+        Why a death during a retirement or close counts: an idle worker waits for a job holding the executor's call
+        queue's read lock, and when the dead one held it a survivor never reads its stop sentinel, so a polite
+        shutdown already waiting (close()'s, or a replaced generation's reaper's) joins it for ever. Without the
+        goodbye a death heard once close() began read as the close's own exits: 3 of 10 closes right after an idle
+        worker's kill hung in a script, 7 of 10 in ``TestADeathDuringCloseIsADeath`` (2026-12-04). The exit
+        code cannot tell them apart: the executor's thread reads the same fork server pipe, and the loser of that
+        read sees 255 (13 of 100 clean exits read so).
+
+        Why the kill is here, after :meth:`_broken`: the death is marked in ``_dead`` under ``_reaping_lock`` first,
+        and :meth:`_shut_down` reads that mark under the same lock before its waiting shutdown. So a shutdown that
+        read it kills the survivors itself, and one that read it before the mark (close() or a reaper already
+        waiting) is released by this kill, which comes after the mark: the executor's join then returns on dead
+        processes. The kill touches only the processes, never the executor's state, so it is safe beside any
+        shutdown; a second kill of the same pool finds the processes dead.
+
+        A healthy shutdown stays polite: every worker says goodbye and exits by itself, and none is killed. No
+        rolling compatibility is needed: the serving process and its workers are one install (every worker is forked
+        by the fork server this process started), so no worker that predates the goodbye ever ends on this watch.
+
+        :param pool: the generation
+        :ptype pool: ProcessPoolExecutor
+        :param readers: its workers' lifelines' read ends
+        :ptype readers: tuple[multiprocessing.connection.Connection, ...]
+        :return: nothing
+        :rtype: None
+        """
+        # function-local, never shared: the lifelines not yet ended
+        left = list(readers)
+        try:
+            while left:
+                ended = multiprocessing.connection.wait(left)
+                died = False
+                # the ended lifelines as the connections this watch holds (wait() names them by a wider type)
+                for reader in [held for held in left if held in ended]:
+                    left.remove(reader)
+                    died = not _said_goodbye(reader) or died
+                with self._lock:
+                    current = pool is self._pool and not self._closed
+                if died or current:
+                    self._broken(pool)
+                    kill_live_workers(pool)
+                    return
+        except Exception as exc:  # noqa: BLE001 -- a thread has no caller to raise to; contained, so it is counted
+            contain(exc, log=log, what="a shared Arrow worker's end went unheard")
+        finally:
+            for reader in readers:
+                reader.close()
+            with self._reaping_lock:
+                self._watchers = self._watchers - {threading.current_thread()}
+
+    def _worker_gone(self, pool: ProcessPoolExecutor) -> bool:
+        """whether a worker of ``pool``, the current generation, has no process any more: a death the executor (and
+        the watch, :meth:`_watch`) may not have heard yet. A signal 0 a worker, microseconds each.
+
+        :param pool: the generation
+        :ptype pool: ProcessPoolExecutor
+        :return: whether one is gone
+        :rtype: bool
+        """
         with self._reaping_lock:
             owner, pids = self._worker_pids
-            if owner is pool:
-                self._worker_pids = (pool, pids | {pid})
+        return owner is pool and not all(map(_process_exists, pids))
 
     def _reap_if_broken(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
-        """a job's (or a retiring pool's probe's) future's callback: when its worker died, say so, and sweep once
+        """a job's future's callback: when its worker died, say so, and sweep once
         the broken pool's processes are reaped.
 
         The executor fails the job's future as it hears the worker die, before it terminates and joins its
@@ -5673,9 +6487,11 @@ class SharedArrowPool:
         self._broken(pool)
 
     def _broken(self, pool: ProcessPoolExecutor | None) -> None:
-        """a pool one of whose workers died: said once, and retired (:meth:`_retire`); the next submission replaces
-        it (:meth:`_current`). Called by a failed future (:meth:`_reap_if_broken`) or by a submission the pool
-        refused (:meth:`_submit`, :meth:`_current`'s probe), whichever hears the death first.
+        """a pool one of whose workers died: said once, and retired (:meth:`_retire`), whose reaper begins its
+        replacement when it is still current (:meth:`_reap`), so the replacement starts as the death is heard. Called
+        by its workers' watch (:meth:`_watch`), a failed future (:meth:`_reap_if_broken`) or a submission the pool
+        refused (:meth:`_given`), whichever hears the death first. Never takes ``_lock``: a failed future's callback
+        runs on the executor's thread, under the executor's lock, which :meth:`_given` takes under ``_lock``.
 
         :param pool: the broken pool; None for none (a submission refused before a pool was made)
         :ptype pool: ProcessPoolExecutor | None
@@ -5692,7 +6508,8 @@ class SharedArrowPool:
         self._retire(pool)
 
     def _retire(self, pool: ProcessPoolExecutor) -> None:
-        """reap a pool that is done with -- broken, or stale -- on a thread of its own, once (:meth:`_reap`).
+        """reap a pool that is done with -- broken, replaced, or failed at its start -- on a thread of its own, once
+        (:meth:`_reap`).
 
         :param pool: the pool
         :ptype pool: ProcessPoolExecutor
@@ -5704,23 +6521,25 @@ class SharedArrowPool:
             if pool in self._reaping:
                 return
             self._reaping = self._reaping.with_item(pool)
-            self._reapers = self._reapers | {reaper}
-        try:
+            # started before it is recorded, both under the lock close() reads the reapers under, so close() never
+            # joins one not yet started (``cannot join thread before it is started``: a pool closed right after a
+            # worker's death); start() returns once the thread runs, before its reap takes the lock
             reaper.start()
-        except BaseException:
-            with self._reaping_lock:
-                self._reapers = self._reapers - {reaper}
-            raise
+            self._reapers = self._reapers | {reaper}
 
     def _reap(self, pool: ProcessPoolExecutor) -> None:
-        """wait until a retired pool's jobs are done and its processes reaped, then sweep what they left
-        (:meth:`_reap_if_broken`).
+        """begin the replacement of a retired pool that is still current (it broke: :meth:`_broken`), then wait until
+        its jobs are done and its processes reaped, and sweep what they left (:meth:`_reap_if_broken`).
 
         :param pool: the retired pool
         :ptype pool: ProcessPoolExecutor
         :return: nothing
         :rtype: None
         """
+        try:
+            self._condemn(pool)
+        except Exception as exc:  # noqa: BLE001 -- a thread has no caller to raise to; the next job begins it again
+            contain(exc, log=log, what="a dead shared Arrow worker's replacement could not begin")
         try:
             self._shut_down(pool)
             self._store.sweep()
@@ -5733,12 +6552,14 @@ class SharedArrowPool:
     async def close(self) -> None:
         """shut the workers down, waiting for them: what they map and hold goes back to the system.
 
-        Waits, too, for every pool replaced earlier and still being retired: for the jobs it was given, as for the
-        current pool's, then its sweep. A job that never ends holds close() as long.
+        Waits, too, for a generation starting (retired once it is up, never made current) and for every pool replaced
+        earlier and still being retired: for the jobs it was given, as for the current pool's, then its sweep. A job
+        that never ends holds close() as long. A job asked for after it is refused.
 
         :return: nothing
         :rtype: None
         """
+        unregister_holders(self)
         await asyncio.to_thread(self._close)
 
     def _close(self) -> None:
@@ -5748,17 +6569,22 @@ class SharedArrowPool:
         :rtype: None
         """
         with self._lock:
+            self._closed = True
             pool, self._pool = self._pool, None
+            starter = self._starter
+        if starter is not None:
+            starter.join()
         if pool is not None:
             self._shut_down(pool)
-        # a reaper may start while one is joined (the closed pool's worker died meanwhile): until none is left
+        # a reaper may start while one is joined (the closed pool's worker died meanwhile), and each generation's
+        # watch ends as its workers do: until none is left
         while True:
             with self._reaping_lock:
-                reapers = list(self._reapers)
-            if not reapers:
+                threads = [*self._reapers, *self._watchers]
+            if not threads:
                 break
-            for reaper in reapers:
-                reaper.join()
+            for thread in threads:
+                thread.join()
         self._store.sweep()
 
     def _shut_down(self, pool: ProcessPoolExecutor) -> None:
@@ -5767,6 +6593,24 @@ class SharedArrowPool:
 
         a second shutdown of the same executor, after the first, finds nothing left to close.
 
+        A pool one of whose workers died (:meth:`_broken`) has its other workers killed first, so the wait joins only
+        processes already dead. Why: an idle worker waits for a job holding the executor's call queue's read lock;
+        when the dead one held it, a survivor never reads its shutdown sentinel. The executor terminates the
+        survivors itself (``terminate_broken``) only when it hears the death before the shutdown's wakeup; heard
+        after, it joins them politely and never returns, and close(), which joins every reaper, with it. The lifeline
+        (:meth:`_watch`) can be heard first: the executor hears a forked worker's death only from the fork server. 8
+        of 10 immediate shutdowns after an idle worker's kill hung in a stdlib-only script; 3 and 7 of 10 reapings,
+        the fork server held (stopped) meanwhile, in ``TestADeadWorkersGenerationIsReapedWhole`` (2026-12-04).
+
+        The kill changes nothing a caller sees: the executor fails every job of a broken pool (``BrokenProcessPool``)
+        and terminates its workers itself once it hears the death. It kills the processes alone
+        (:func:`~threetears.core._process_pool_internals.kill_live_workers`): the executor's own ``kill_workers``
+        shuts it down without waiting as well, which leaves this waiting shutdown nothing to wait for and the reaper's
+        sweep running before the processes are reaped. A pool retired whole (replaced, failed at its start, or closed)
+        keeps the polite shutdown: its workers may be finishing their jobs. A death heard only once that polite
+        shutdown waits (a worker's end with no goodbye) is the watch's to act on: it marks the pool dead and kills
+        the survivors itself, which releases this wait (:meth:`_watch`).
+
         :param pool: the executor
         :ptype pool: ProcessPoolExecutor
         :return: nothing
@@ -5774,5 +6618,8 @@ class SharedArrowPool:
         """
         with self._reaping_lock:
             lock = self._shutdown_locks[pool]
+            dead = pool in self._dead
         with lock:
+            if dead:
+                kill_live_workers(pool)
             pool.shutdown(wait=True)

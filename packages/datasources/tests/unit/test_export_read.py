@@ -100,7 +100,11 @@ _ROWS: list[dict[str, Any]] = [
 
 
 _FIRST_READ = """
-import asyncio, io, json, sys
+import asyncio, faulthandler, io, json, sys
+
+# a read that never returns says where every thread stood, and ends, rather than holding its runner silent
+# (one did, 600 s, brooks-5950x, 2026-12-04, with nothing to read afterwards)
+faulthandler.dump_traceback_later(120, exit=True)
 from decimal import Decimal
 import pyarrow as pa, pyarrow.parquet as pq
 from threetears.datasources.export_read import read_export
@@ -155,7 +159,8 @@ def test_a_parquet_file_is_read_natively_never_through_the_dataset_machinery() -
     held the event loop 0.1 s (cobalt prod, 2026-10-31). Where startup already imported pyarrow.dataset (core's
     shared_arrow does, on the main thread, when duckdb is installed: no lazy imports), the read still imports nothing
     of pyarrow's and never calls the dataset machinery, which is refused for the read."""
-    done = subprocess.run([sys.executable, "-c", _FIRST_READ], capture_output=True, text=True, check=True)  # noqa: S603
+    done = subprocess.run([sys.executable, "-c", _FIRST_READ], capture_output=True, text=True, check=False)  # noqa: S603
+    assert done.returncode == 0, done.stderr
     seen = json.loads(done.stdout.strip().splitlines()[-1])
     assert seen["after"] == seen["before"], seen
     assert seen["imported_by_the_read"] == [], seen

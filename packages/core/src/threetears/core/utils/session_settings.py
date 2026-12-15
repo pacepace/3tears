@@ -26,6 +26,9 @@ the value it last set for each of the two settings, and:
 
 A value forgotten is a value not known, never a value assumed: the next ``SET`` is sent and the next
 release resets. A connection starts with both unknown, so its first release resets once.
+
+A statement described first and then run (:func:`~threetears.core.utils.described_statement.describe_statement`)
+runs through these same methods, so it is seen exactly as the same statement sent through them directly.
 """
 
 from __future__ import annotations
@@ -36,6 +39,8 @@ from types import MappingProxyType
 from typing import Any, Final
 
 import asyncpg
+
+from threetears.core.utils._asyncpg_internals import StatementHandover
 
 __all__ = ["session_settings_connection_class"]
 
@@ -69,7 +74,7 @@ def session_settings_connection_class(*, search_path: str) -> type[asyncpg.Conne
     home = search_path.strip()
     reset_query = f"SET search_path TO {home}"
 
-    class _SessionSettingsConnection(asyncpg.Connection):  # type: ignore[misc]
+    class _SessionSettingsConnection(StatementHandover):
         """an asyncpg connection that holds what it last set ``search_path`` and ``statement_timeout`` to."""
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
