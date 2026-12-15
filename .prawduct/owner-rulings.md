@@ -260,3 +260,12 @@ to the root conftest's `pytest_collection_finish`, which resolves every loaded p
 so each lazily served submodule joins every test's tier-2 closure. Asked whether to add a chunk narrowing that step,
 keeping the guarantee that no import runs under a frozen clock, starting with a measurement of the reruns the breadth
 costs. The owner: "1 yes". Chunk 08 of `build-plan-test-speed.md`.
+
+**2026-12-15 (lazy __dir__).** testament's session read its own code: import edges are kept per (project, importer
+blob, target) for 14 days and followed from every closure, so any pass resolving every lazy name (the session-wide
+one, or a per-test one) puts every lazy submodule in every closure that reaches the package's `__init__`; charging an
+edge to one test is unsound. Asked whether to drop `__dir__` from the 15 lazily served package `__init__`s and remove
+every lazy-name resolver, at the cost of `dir()` and tab completion no longer listing lazy names, 7 contract probes
+deriving the lazy surface from `__all__`/`TYPE_CHECKING` instead of `dir()`, and a lazy name first read under a
+running freeze failing in that test rather than being guarded. The owner: "1 yes". Chunk 08 of
+`build-plan-test-speed.md`.
