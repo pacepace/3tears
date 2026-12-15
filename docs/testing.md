@@ -42,7 +42,10 @@ changed). CI runs everything on every PR as well. check-all sends the unit and i
 the pool first and runs lint, typecheck and the local suites while they run: they wait on the pool's
 runners, not this machine, so one after another only adds their waits up. A red ends it with its
 status and stops what is still running: a local red at once, a pool red when the local step running
-as it arrives ends.
+as it arrives ends. Off the pool route (no testament, CI, `TESTAMENT=off`, or one of `test.sh`'s
+environment gates set) `test.sh` runs the unit suite on this machine, so check-all runs it first and
+alone, before lint: beside the local steps on the same cores, the loop-stall guard and the
+`loop_timing` tests would fail at random.
 
 `check-all.sh` also runs the two suites CI's `static` job runs beside the unit suite:
 `./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp

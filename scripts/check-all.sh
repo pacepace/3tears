@@ -17,6 +17,12 @@ cd "$REPO_ROOT"
 # own, printed whole when it ends. A red ends the gate with its status and stops what is still running, so a failure
 # is not held behind the slowest suite: a local red at once, a pool red as soon as the local step running when it
 # arrives ends (those steps stream their output here, so none is cut short).
+#
+# Off the pool route (no testament, CI, TESTAMENT=off, or one of test.sh's environment gates set), test.sh runs the
+# unit suite here: four pytest workers, then the loop_timing tests serially. Beside lint, strict mypy and the local
+# suites on the same cores, a bound on the code becomes a bound on the machine, and the loop-stall guard and the
+# loop_timing tests fail at random. So there the unit suite is a local step of its own, run first and alone, with
+# the same rules: exit 2 is no verdict, reported at the end; any other red ends the gate.
 BOUNDARY=""
 for arg in "$@"; do
     case "$arg" in
@@ -149,8 +155,22 @@ local_step() {
     fi
 }
 
-echo "=== Tests (unit suite, on the pool): sent ==="
-start_pool unit "$REPO_ROOT/scripts/test.sh"
+# test.sh's own route for a whole-suite run (scripts/test.sh, "Anything else goes to the pool"): the pool where
+# testament is on PATH, outside CI, without TESTAMENT=off and with none of its environment gates set; here otherwise.
+unit_here=""
+if ! command -v testament >/dev/null 2>&1; then
+    unit_here="testament is not on PATH"
+elif [ -n "${CI:-}" ]; then
+    unit_here="CI is set"
+elif [ "${TESTAMENT:-}" = "off" ]; then
+    unit_here="TESTAMENT=off"
+elif env | grep -E '^(RECORD|THREETEARS_LIVE_[A-Za-z0-9_]*|TAVILY_API_KEY)=' >/dev/null; then
+    unit_here="an environment gate is set"
+fi
+if [ -z "$unit_here" ]; then
+    echo "=== Tests (unit suite, on the pool): sent ==="
+    start_pool unit "$REPO_ROOT/scripts/test.sh"
+fi
 
 # The integration suite, on the pool only: on PostgreSQL with its speed tests, and on YugabyteDB where the branch's
 # changes reach the database or the gate is the boundary's (test-integration.sh sends its suites at once, and a red in
@@ -175,6 +195,21 @@ else
     start_pool integration "$REPO_ROOT/scripts/test-integration.sh" -rs
 fi
 
+# off the pool route the unit suite runs here, before the other local steps and alone (the header says why)
+if [ -n "$unit_here" ]; then
+    collect_pool
+    echo ""
+    echo "=== Tests (unit suite, here: ${unit_here}) ==="
+    unit_status=0
+    "$REPO_ROOT/scripts/test.sh" || unit_status=$?
+    if [ "$unit_status" -ne 0 ] && [ "$unit_status" -ne 2 ]; then
+        collect_pool
+        echo "" >&2
+        echo "=== unit suite failed (exit ${unit_status}); stopping the gate ===" >&2
+        exit "$unit_status"
+    fi
+fi
+
 local_step "Lint" "$REPO_ROOT/scripts/lint.sh"
 local_step "Typecheck" "$REPO_ROOT/scripts/typecheck.sh"
 # CI runs this too; it stays local because it overlays the MCP SDK floors on the locked environment.
@@ -194,7 +229,11 @@ collect_pool wait
 if [ "$unit_status" -eq 2 ] || [ "${integration_status:-0}" -eq 2 ] || [ -n "$integration_skipped" ]; then
     echo ""
     if [ "$unit_status" -eq 2 ]; then
-        echo "=== Unit suite NOT run: testament gave no verdict (exit 2). ===" >&2
+        if [ -n "$unit_here" ]; then
+            echo "=== Unit suite NOT run: test.sh gave no verdict here (exit 2; its message above says why). ===" >&2
+        else
+            echo "=== Unit suite NOT run: testament gave no verdict (exit 2). ===" >&2
+        fi
     fi
     if [ "${integration_status:-0}" -eq 2 ]; then
         echo "=== Integration suite NOT run: testament gave no verdict (exit 2). ===" >&2

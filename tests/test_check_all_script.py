@@ -1,7 +1,8 @@
 """behavioural tests for ``scripts/check-all.sh``: its steps at once, a red ending it, a suite given no verdict.
 
 The unit and integration suites run on the testament pool, so check-all sends them first and runs lint, typecheck
-and the local suites (the MCP SDK floors, the OpenTelemetry floor, the sidecar) while they run. A red anywhere ends
+and the local suites (the MCP SDK floors, the OpenTelemetry floor, the sidecar) while they run. Off the pool route
+``test.sh`` runs the unit suite on this machine, so check-all runs it first and alone, before any local step. A red anywhere ends
 the gate at once with its status and stops the pool runs still going. The manifest is ``fallback = "pool-only"``, so
 when the pool can't take the unit suite ``test.sh`` exits 2 instead of running it here, and the integration suite
 (``test-integration.sh``, also on the pool) does the same: check-all then runs everything else and fails at the end,
@@ -301,6 +302,79 @@ def test_the_pool_suites_run_while_the_local_steps_do(tmp_path: Path) -> None:
     )
     assert run.returncode == 0, run.output
     assert "All checks passed" in run.output
+
+
+#: the steps that always run on this machine
+_LOCAL_STEPS = ("lint.sh", "typecheck.sh", "test-mcp-floor.sh", "test-otel-floor.sh", "test-sidecar.sh")
+
+#: the routes that keep test.sh's whole-suite run on this machine: (extra environment, testament on PATH)
+_OFF_THE_POOL = [
+    pytest.param({}, False, id="no-testament"),
+    pytest.param({"CI": "true"}, True, id="ci"),
+    pytest.param({"TESTAMENT": "off"}, True, id="testament-off"),
+    pytest.param({"THREETEARS_LIVE_CLAUDE_CLI": "1"}, True, id="environment-gate"),
+]
+
+
+@pytest.mark.parametrize(("env", "testament"), _OFF_THE_POOL)
+def test_off_the_pool_route_the_unit_suite_ends_before_any_local_step_starts(
+    tmp_path: Path, env: dict[str, str], testament: bool
+) -> None:
+    """test.sh runs the suite here (four workers, then the loop_timing tests serially), so it must not share the
+    cores with lint, strict mypy and the local suites: it runs first and alone, and ends before any of them starts.
+
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :param env: extra environment for the run
+    :ptype env: dict[str, str]
+    :param testament: whether a ``testament`` is on PATH
+    :ptype testament: bool
+    :return: nothing
+    :rtype: None
+    """
+    log = tmp_path / "ran.txt"
+    run = _check_all(
+        tmp_path,
+        test_sh_exit=0,
+        testament=testament,
+        env=env,
+        bodies={"test.sh": f'sleep 1\necho "test.sh ended" >> "{log}"'},
+    )
+    assert run.returncode in (0, 2), run.output
+    ended = run.ran.index("test.sh ended")
+    assert all(run.ran.index(step) > ended for step in _LOCAL_STEPS), run.ran
+    assert "Tests (unit suite, here: " in run.output
+
+
+@pytest.mark.parametrize(
+    ("code", "ran", "returncode"),
+    [
+        pytest.param(1, ["test.sh"], 1, id="red"),
+        pytest.param(2, ["test.sh", *_LOCAL_STEPS], 2, id="no-verdict"),
+    ],
+)
+def test_off_the_pool_route_the_unit_suite_keeps_its_status_rules(
+    tmp_path: Path, code: int, ran: list[str], returncode: int
+) -> None:
+    """run here, a red unit suite still ends the gate at once, and exit 2 still lets the rest run and fails at the end.
+
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :param code: test.sh's exit status
+    :ptype code: int
+    :param ran: the steps that should run, in order
+    :ptype ran: list[str]
+    :param returncode: the gate's exit status
+    :ptype returncode: int
+    :return: nothing
+    :rtype: None
+    """
+    run = _check_all(tmp_path, test_sh_exit=code, testament=False)
+    assert run.returncode == returncode, run.output
+    assert run.ran == ran
+    assert ("unit suite failed (exit 1)" in run.output) is (code == 1)
+    assert ("Unit suite NOT run: test.sh gave no verdict here" in run.output) is (code == 2)
+    assert "All checks passed" not in run.output
 
 
 def test_the_boundary_gate_asks_for_the_yugabytedb_suites(tmp_path: Path) -> None:
