@@ -452,7 +452,8 @@ tests run again on YugabyteDB, beside the PostgreSQL ones and over the same path
 
 They cost about three times the whole unit suite a run, so `test-integration.sh` sends them only when they can find
 something the PostgreSQL run cannot: when the branch's changes reach the database (SQL, a migration, a backend or DDL
-module, the database test harness, an integration test; `scripts/gate_scope.py` holds the list and reads the branch
+module, the database test harness, an integration test or a test helper one imports, or `uv.lock` moving a database
+package: asyncpg, SQLAlchemy, pgvector or testcontainers; `scripts/gate_scope.py` holds the list and reads the branch
 against the nearest of `origin/develop`, `origin/evals/main` and `origin/main`), when asked (`--yugabyte`), and at the
 boundary (`check-all.sh --boundary`, before a PR into develop or main). It says which, and why, on every run. SQL
 composed inside a package's collection or store modules outside those paths is not seen; the boundary and CI's nightly

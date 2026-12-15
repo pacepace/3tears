@@ -44,9 +44,13 @@ GitHub's shared runner, and a serial `check` that stops at the unit verdict befo
    `origin/evals/main` and `origin/main`, plus staged, unstaged and untracked changes) touch any of: a `migrations/`
    directory under a package's `src/`, `packages/core/src/threetears/core/{backends,ddl,testing}/`,
    `tests/pg_template.py`, `tests/require_services.py`, `tests/integration/`, a package's `tests/integration/`, any
-   `*.sql`, `.testament.toml`, or a test file marking a test `integration` wherever it lives (read by
-   `scripts/integration_marks.py`). The nearest base, not develop, because an evals branch is thousands of commits past
-   develop and would always match. When it cannot tell, the suites run. Known gap: SQL composed in a package's
+   `*.sql`, `.testament.toml`, a test file marking a test `integration` wherever it lives (read by
+   `scripts/integration_marks.py`), a module under a `tests/` directory that an integration test or its conftest
+   imports, directly or through other test-side modules (read by `scripts/integration_areas.py`'s import reading, the
+   one its areas use), or `uv.lock` moving the locked version of a database package (asyncpg, sqlalchemy, pgvector,
+   testcontainers: what the backends, DDL and harness import) against the merge base's lock. A lock change alone is
+   not enough: commits touch the lock dozens of times a month. The nearest base, not develop, because an evals branch
+   is thousands of commits past develop and would always match. When it cannot tell, the suites run. Known gap: SQL composed in a package's
    collection modules outside those paths; the nightly and boundary runs cover it. The nightly runs only once
    `yugabyte-nightly.yml` reaches develop, which this plan does not merge into. Until then, this plan's merge into
    evals/main runs `check-all.sh --boundary`, and the gap stands between boundaries.

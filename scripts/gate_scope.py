@@ -17,10 +17,22 @@ The branch's changes are what it holds past the NEAREST long-lived branch (``ori
 ``origin/main``: the one HEAD is fewest commits past), plus anything staged, unstaged or untracked. Nearest, not
 develop: a branch cut from ``evals/main`` holds thousands of commits develop lacks, and every one of them would count.
 
-A changed test file counts when it marks a test ``integration`` wherever it lives, read by
-``scripts/integration_marks.py`` (the one reading of that mark the suite's own selection uses). What it cannot see: SQL
-composed inside a package's collection or store modules outside the paths below. The boundary run catches those, and
-CI's nightly over develop and evals/main once its workflow is on develop (docs/testing.md, "YugabyteDB at the boundary").
+What reaches the database:
+
+- a path :func:`reaches_database` names: a backend, the DDL, the testing harness, any ``*.sql``, a migration under a
+  package's ``src/``, an integration test directory, ``tests/pg_template.py``, ``tests/require_services.py``,
+  ``.testament.toml``;
+- a changed test file marking a test ``integration`` wherever it lives, read by ``scripts/integration_marks.py`` (the
+  one reading of that mark the suite's own selection uses);
+- a changed module under a ``tests/`` directory that an integration test or its conftest imports, directly or through
+  other test-side modules (:func:`helpers_integration_tests_load`, through ``scripts/integration_areas.py``'s import
+  reading, the one its areas use);
+- ``uv.lock`` moving a database package's locked version (:data:`DATABASE_DISTRIBUTIONS`, compared against the merge
+  base's lock): commits touch the lock dozens of times a month, so its change alone is not enough.
+
+What it cannot see: SQL composed inside a package's collection or store modules outside those paths. The boundary run
+catches those, and CI's nightly over develop and evals/main once its workflow is on develop (docs/testing.md,
+"YugabyteDB at the boundary").
 
 Standard library only, and no syntax newer than Python 3.11: the script runs whatever ``python3`` is on PATH.
 """
@@ -30,6 +42,7 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+import tomllib
 from pathlib import Path, PurePosixPath
 from types import ModuleType
 
@@ -46,6 +59,12 @@ _DATABASE_PREFIXES = (
 
 #: single files that reach the database
 _DATABASE_FILES = frozenset({".testament.toml", "tests/pg_template.py", "tests/require_services.py"})
+
+#: the distributions whose locked version moving reaches the database, by the name ``uv.lock`` gives them: the driver
+#: the backends speak to it through (``asyncpg``), the SQL layer the collections compile their DDL and statements with
+#: for the PostgreSQL dialect (``sqlalchemy``), the vector column type and codec (``pgvector``), and the containers the
+#: harness starts it in (``testcontainers``). Grown when a backend imports another.
+DATABASE_DISTRIBUTIONS = frozenset({"asyncpg", "pgvector", "sqlalchemy", "testcontainers"})
 
 
 def reaches_database(path: str) -> bool:
@@ -68,19 +87,23 @@ def reaches_database(path: str) -> bool:
     return "tests" in parts and "integration" in parts[parts.index("tests") :]
 
 
-def _integration_marks() -> ModuleType:
-    """``scripts/integration_marks.py``, loaded from beside this file (``python3 -I`` puts no script directory on the
-    import path).
+def _beside(name: str) -> ModuleType:
+    """``scripts/<name>.py``, loaded from beside this file (``python3 -I`` puts no script directory on the import path).
 
+    :param name: the script's module name (``integration_marks``)
+    :ptype name: str
     :return: the module
     :rtype: ModuleType
     :raises ImportError: the file is missing or cannot be loaded
     """
-    spec = importlib.util.spec_from_file_location("integration_marks", Path(__file__).with_name("integration_marks.py"))
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
     if spec is None or spec.loader is None:
-        raise ImportError("scripts/integration_marks.py cannot be loaded")
+        raise ImportError(f"scripts/{name}.py cannot be loaded")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except FileNotFoundError as error:
+        raise ImportError(f"scripts/{name}.py cannot be loaded ({error})") from error
     return module
 
 
@@ -114,18 +137,87 @@ def nearest_base() -> str | None:
     return min(ahead)[2] if ahead else None
 
 
-def changed_since(base: str) -> list[str]:
-    """Every path this branch changed past ``base``: its commits, and what is staged, unstaged or untracked.
+def changed_since(fork: str) -> list[str]:
+    """Every path this branch changed past ``fork``: its commits, and what is staged, unstaged or untracked.
 
-    :param base: a long-lived branch's ref
-    :ptype base: str
+    :param fork: the commit the branch left its long-lived branch at (their merge base)
+    :ptype fork: str
     :return: the paths, each once, sorted; a rename counts both its paths
     :rtype: list[str]
     """
-    fork = _git("merge-base", base, "HEAD").strip()
     tracked = _git("diff", "--name-only", "--no-renames", fork).splitlines()
     untracked = _git("ls-files", "--others", "--exclude-standard").splitlines()
     return sorted({path for path in [*tracked, *untracked] if path})
+
+
+def _locked_versions(lock: str) -> dict[str, list[str]]:
+    """The versions a ``uv.lock`` locks each of :data:`DATABASE_DISTRIBUTIONS` at (more than one when markers split it).
+
+    :param lock: the lock's text
+    :ptype lock: str
+    :return: each locked database distribution's versions, sorted
+    :rtype: dict[str, list[str]]
+    :raises ValueError: the text is no TOML
+    :raises KeyError: an entry names no distribution
+    """
+    versions: dict[str, list[str]] = {}
+    for entry in tomllib.loads(lock).get("package", []):
+        if entry["name"] in DATABASE_DISTRIBUTIONS:
+            versions.setdefault(entry["name"], []).append(str(entry.get("version", "")))
+    return {name: sorted(found) for name, found in versions.items()}
+
+
+def moved_database_packages(root: Path, fork: str) -> list[str]:
+    """The database distributions whose locked version differs between ``fork``'s ``uv.lock`` and the worktree's.
+
+    Only these: commits touch the lock dozens of times a month, and a bump elsewhere cannot make the database behave
+    differently. A ``pyproject.toml`` change moves what runs only through the lock, so the lock is what is read.
+
+    :param root: the repository root
+    :ptype root: Path
+    :param fork: the commit the branch left its long-lived branch at
+    :ptype fork: str
+    :return: each moved one as ``name before -> after`` (``absent`` for none), sorted by name
+    :rtype: list[str]
+    :raises subprocess.CalledProcessError: the fork holds no ``uv.lock``
+    :raises OSError: the worktree's ``uv.lock`` cannot be read
+    :raises ValueError: either lock is no TOML
+    :raises KeyError: an entry names no distribution
+    """
+    before = _locked_versions(_git("show", f"{fork}:uv.lock"))
+    after = _locked_versions((root / "uv.lock").read_text(encoding="utf-8"))
+    return [
+        f"{name} {', '.join(before.get(name, [])) or 'absent'} -> {', '.join(after.get(name, [])) or 'absent'}"
+        for name in sorted(DATABASE_DISTRIBUTIONS)
+        if before.get(name) != after.get(name)
+    ]
+
+
+def helpers_integration_tests_load(root: Path, paths: list[str]) -> list[str]:
+    """The changed test-side modules among ``paths`` an integration test loads, directly or through other test-side
+    modules: the integration suite's files (its ``default_selection`` in ``.testament.toml``, and the ``conftest.py``
+    files above them), followed through their imports by ``scripts/integration_areas.py``, the reading its areas use.
+
+    :param root: the repository root
+    :ptype root: Path
+    :param paths: the changed paths, relative to the root
+    :ptype paths: list[str]
+    :return: those an integration test loads, in the order given
+    :rtype: list[str]
+    :raises ImportError: ``scripts/integration_areas.py`` cannot be loaded
+    :raises OSError: ``.testament.toml`` or a test file cannot be read
+    :raises ValueError: ``.testament.toml`` is no TOML, or a test file is not UTF-8
+    :raises KeyError: ``.testament.toml`` declares no integration suite selection
+    :raises SyntaxError: a test file this interpreter cannot parse
+    """
+    candidates = [path for path in paths if path.endswith(".py") and "tests" in PurePosixPath(path).parts]
+    if not candidates:
+        return []
+    areas = _beside("integration_areas")
+    manifest = tomllib.loads((root / ".testament.toml").read_text(encoding="utf-8"))
+    selection = manifest["suites"]["integration"]["default_selection"]
+    loaded = set(areas.test_side_closure(root, areas.suite_files(root, selection)))
+    return [path for path in candidates if root / path in loaded]
 
 
 def decide() -> tuple[bool, str]:
@@ -138,16 +230,29 @@ def decide() -> tuple[bool, str]:
         base = nearest_base()
         if base is None:
             return True, f"no long-lived branch ({', '.join(LONG_LIVED)}) to compare this branch against"
-        paths = changed_since(base)
+        root = Path(_git("rev-parse", "--show-toplevel").strip())
+        fork = _git("merge-base", base, "HEAD").strip()
+        paths = changed_since(fork)
     except (subprocess.CalledProcessError, FileNotFoundError, ValueError) as error:
         return True, f"could not tell what this branch changed ({error})"
     touched = [path for path in paths if reaches_database(path)]
     if not touched:
         tests = [path for path in paths if PurePosixPath(path).name.startswith("test_") and path.endswith(".py")]
         try:
-            touched = [str(found) for found in _integration_marks().integration_files(tests)]
+            touched = [str(found) for found in _beside("integration_marks").integration_files(tests)]
         except ImportError as error:
             return True, f"could not read which changed tests are integration tests ({error})"
+    if not touched:
+        try:
+            touched = helpers_integration_tests_load(root, paths)
+        except (ImportError, OSError, ValueError, KeyError, SyntaxError) as error:
+            return True, f"could not read which test helpers the integration tests load ({error!r})"
+    if not touched and "uv.lock" in paths:
+        try:
+            moved = moved_database_packages(root, fork)
+        except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError) as error:
+            return True, f"could not read the database packages' locked versions ({error!r})"
+        touched = [f"uv.lock moves {'; '.join(moved)}"] if moved else []
     if touched:
         more = f" and {len(touched) - 1} more" if len(touched) > 1 else ""
         return True, f"this branch's changes since {base} reach the database ({touched[0]}{more})"

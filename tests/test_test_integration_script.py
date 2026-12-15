@@ -147,7 +147,7 @@ def repo(tmp_path: Path) -> Path:
     for name in ("test.sh", "test-integration.sh"):
         shutil.copy(_REPO_ROOT / "scripts" / name, root / "scripts" / name)
         (root / "scripts" / name).chmod(0o755)
-    for helper in ("integration_marks.py", "gate_scope.py"):
+    for helper in ("integration_marks.py", "gate_scope.py", "integration_areas.py"):
         shutil.copy(_REPO_ROOT / "scripts" / helper, root / "scripts" / helper)
     (root / ".testament.toml").write_text(_MANIFEST)
     for directory in (_CORE_DIR, _SUITE_DIR, _NATS_DIR, "packages/models/tests"):
@@ -1156,6 +1156,159 @@ class TestTheYugabyteDBSuitesRunWhereTheChangeReachesTheDatabase:
         run = _yugabyte_run(repo, [*args, "--dry-run"], env=env)
         assert _suites_sent(run) == _YUGABYTE_ORDER
         assert f"the YugabyteDB suites run: {why}" in run.stderr
+
+
+def _lock(versions: dict[str, str]) -> str:
+    """A ``uv.lock`` locking each distribution at its version, as uv writes one ``[[package]]`` entry per package.
+
+    :param versions: each distribution's locked version
+    :ptype versions: dict[str, str]
+    :return: the lock's text
+    :rtype: str
+    """
+    entries = [
+        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\nsource = {{ registry = "https://pypi.org/simple" }}\n'
+        for name, version in versions.items()
+    ]
+    return 'version = 1\nrevision = 3\nrequires-python = ">=3.14"\n' + "".join(entries)
+
+
+#: the lock the miniature repo's base holds
+_BASE_LOCK = {"asyncpg": "0.31.0", "sqlalchemy": "2.1.3", "httpx": "0.28.0", "pytest": "9.0.1"}
+
+
+def _lock_branch(repo: Path, moved: dict[str, str]) -> None:
+    """Commit the miniature repo with :data:`_BASE_LOCK` as ``origin/develop``, then commit the lock with ``moved``.
+
+    :param repo: the miniature repo root
+    :ptype repo: Path
+    :param moved: the versions the branch locks instead
+    :ptype moved: dict[str, str]
+    :return: nothing
+    :rtype: None
+    """
+    (repo / "uv.lock").write_text(_lock(_BASE_LOCK))
+    _branch(repo, [])
+    (repo / "uv.lock").write_text(_lock({**_BASE_LOCK, **moved}))
+    _git(repo, "commit", "-q", "-am", "lock")
+
+
+class TestALockChangeReachesTheDatabaseWhenADatabasePackageMoves:
+    """``uv.lock`` changes most weeks, so its change alone runs no YugabyteDB suite; a database package's locked version
+    moving does, since the driver or SQL layer is the change most likely to behave differently there."""
+
+    @pytest.mark.parametrize(
+        ("moved", "named"),
+        [
+            pytest.param({"asyncpg": "0.32.0"}, "asyncpg 0.31.0 -> 0.32.0", id="the-driver"),
+            pytest.param({"sqlalchemy": "2.1.4", "httpx": "0.28.1"}, "sqlalchemy 2.1.3 -> 2.1.4", id="the-sql-layer"),
+            pytest.param({"pgvector": "0.5.0"}, "pgvector absent -> 0.5.0", id="one-newly-locked"),
+        ],
+    )
+    def test_a_database_package_s_bump_runs_both(self, repo: Path, moved: dict[str, str], named: str) -> None:
+        """Flips if a branch that only moves a database package in the lock skips YugabyteDB, or the gate does not say
+        which package moved.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param moved: the versions the branch locks
+        :ptype moved: dict[str, str]
+        :param named: what the gate's reason names
+        :ptype named: str
+        :return: nothing
+        :rtype: None
+        """
+        _lock_branch(repo, moved)
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert f"reach the database (uv.lock moves {named})" in run.stderr
+
+    def test_an_unrelated_package_s_bump_runs_neither(self, repo: Path) -> None:
+        """Flips if every lock change runs YugabyteDB.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _lock_branch(repo, {"httpx": "0.28.1", "pytest": "9.0.2"})
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == ["integration", "integration_timing"]
+        assert "nothing this branch changed since origin/develop reaches the database" in run.stderr
+
+    def test_a_lock_it_cannot_read_at_the_base_runs_both(self, repo: Path) -> None:
+        """Flips if a lock the base never held (so no version to compare against) skips YugabyteDB on a guess.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [])
+        (repo / "uv.lock").write_text(_lock({"httpx": "0.28.1"}))
+        _git(repo, "add", "uv.lock")
+        _git(repo, "commit", "-q", "-m", "lock")
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert "the YugabyteDB suites run: could not read the database packages' locked versions" in run.stderr
+
+
+#: an integration test in the suite's selection, importing a helper of another package's tests by its absolute name
+#: and one of its own package's by a relative one
+_IMPORTING_TEST = (
+    _MARKED + "\nfrom packages.core.tests.dialect_support import pg_dialect\nfrom ..jobs_support import make_job\n"
+)
+
+
+class TestAHelperAnIntegrationTestImportsReachesTheDatabase:
+    """a test-side module an integration test imports, directly or through another, is part of that test: its change
+    can change what the test does on a database, though it is no ``test_*.py`` and lies in no integration directory."""
+
+    @pytest.mark.parametrize(
+        "helper",
+        [
+            pytest.param("packages/core/tests/dialect_support.py", id="imported-directly"),
+            pytest.param("packages/scheduled-jobs/tests/jobs_support.py", id="imported-relatively"),
+            pytest.param("tests/schema_support.py", id="through-another-helper"),
+        ],
+    )
+    def test_a_changed_helper_runs_both(self, repo: Path, helper: str) -> None:
+        """Flips if a change to a helper an integration test loads skips YugabyteDB.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param helper: the one path the branch changes
+        :ptype helper: str
+        :return: nothing
+        :rtype: None
+        """
+        (repo / f"{_SUITE_DIR}/test_jobs.py").write_text(_IMPORTING_TEST)
+        (repo / "packages/core/tests/dialect_support.py").write_text("from tests.schema_support import columns\n")
+        (repo / "packages/scheduled-jobs/tests/jobs_support.py").write_text("make_job = 1\n")
+        (repo / "tests").mkdir(exist_ok=True)
+        (repo / "tests/schema_support.py").write_text("columns = 1\n")
+        _branch(repo, [helper], unmarked=(helper,))
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert f"reach the database ({helper})" in run.stderr
+
+    def test_a_helper_only_a_unit_test_imports_runs_neither(self, repo: Path) -> None:
+        """Flips if any changed module under ``tests/`` runs YugabyteDB, not only one an integration test loads.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        helper = "packages/scheduled-jobs/tests/unit_support.py"
+        (repo / "packages/scheduled-jobs/tests/test_unit.py").write_text("from .unit_support import x\n")
+        _branch(repo, [helper], unmarked=(helper,))
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == ["integration", "integration_timing"]
 
 
 def _changed_since(run: _Run) -> list[list[str]]:
