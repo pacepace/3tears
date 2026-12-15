@@ -89,6 +89,7 @@ from threetears.core.collections.generation import split_generation_token, tenan
 from threetears.core.collections.l2_degrade import degrade_l2
 from threetears.core.collections.undeclared_tables import is_undeclared_table
 from threetears.core.frozen_state import EMPTY, HashedMap, hashed_map, with_entry, without_entry
+from threetears.core.loop_turns import LoopTurns
 from threetears.core.exceptions import (
     ChangeLogKeyRefusedError,
     GenerationUnavailableError,
@@ -385,6 +386,7 @@ def _chain_break(
     keys: tuple[str, ...] | None,
     low: int,
     held_from: int,
+    turns: LoopTurns | None = None,
 ) -> str | None:
     """why a walk of one table's records after ``low`` misses one, judged by each key's chain (plan 2 T7b, option B:
     the owner's ruling), or ``None`` when it misses none.
@@ -417,6 +419,9 @@ def _chain_break(
     :param held_from: how far the log has aged out, plus one (:attr:`~threetears.nats.change_log.ChangeLogState.
         held_from`)
     :ptype held_from: int
+    :param turns: on a thread (:func:`_walk_read`), its turns with the caller's loop, taken a record at a time; None on
+        the loop itself, for a walk below :data:`_INLINE_BODIES` records
+    :ptype turns: LoopTurns | None
     :return: ``aged_out`` where a missed record lies below where the log aged out, :data:`RECORD_DROPPED` where it
         lies within it; ``None`` when nothing is missed
     :rtype: str | None
@@ -426,6 +431,8 @@ def _chain_break(
     # each key met: its last record in the walk and whether that names its own previous one (function-local)
     met: dict[str, tuple[int, bool]] = {}
     for entry in entries:
+        if turns is not None:
+            turns.take()
         prev = stored_prev(entry.value)
         at, names = met.get(entry.key, (low, True))
         if entry.seq not in resets:
@@ -437,6 +444,163 @@ def _chain_break(
         met[entry.key] = (entry.seq, prev is not None)
     tails = [met.get(key, (low, True))[0] for key in keys] if keys is not None else [at for at, _ in met.values()]
     return "aged_out" if any(at + 1 < held_from for at in tails) else None
+
+
+#: below this many records a walk's bodies are read on the event loop, from it on on a thread taking turns with it
+#: (:func:`_walk_read`, :mod:`threetears.core.loop_turns`). Why (cobalt dev, 2026-12-15): a writer's start, its quiet
+#: pass and a copy's catch-up walked the records since the last fold (thousands) and read every body with pydantic on
+#: the loop in one turn: 9 of 10 loop stalls of 50-230 ms were that read (``read_epoch_change_body``, its
+#: ``_names_its_reach``, ``stored_prev``). Measured 2026-12-15 (macOS arm64, Python 3.14, pydantic 2): a body of 236
+#: bytes reads in 6.5-7.1 us (validating the stored form 3.0, building the record 3.9; ``model_construct`` alone 3.5,
+#: so a record checked in a worker process and built again here would still hold the loop half the time); 5,000
+#: bodies held one turn 32-36 ms. On a plain thread (``asyncio.to_thread``) the loop waited on the interpreter lock
+#: 18-25 ms at a time, the read being Python throughout; on a thread taking turns the longest turn was 1.5 ms over the
+#: whole read (37.5 ms of wall, against 32 on the loop). A thread's round trip is 24-26 us, about four bodies: below 64
+#: bodies (about 0.45 ms, :data:`threetears.core.loop_turns._HOLD_SECONDS`) the read stays where it is
+_INLINE_BODIES: Final = 64
+
+
+def _read_bodies(
+    entries: Sequence[ChangeLogEntry], tokens: Sequence[str], table_name: str, turns: LoopTurns | None
+) -> list[EpochChange]:
+    """each entry's record, read as :func:`~threetears.core.collections.epoch_change.read_epoch_change_body` reads
+    it, at its token; on a thread taking ``turns`` a record at a time (a record is bounded, 256 KiB; a walk of them is
+    not), or on the loop with ``turns`` None.
+
+    :param entries: the log's entries
+    :ptype entries: Sequence[ChangeLogEntry]
+    :param tokens: each entry's epoch, in order
+    :ptype tokens: Sequence[str]
+    :param table_name: the table every one must be of
+    :ptype table_name: str
+    :param turns: the thread's turns with the caller's loop; None on the loop itself
+    :ptype turns: LoopTurns | None
+    :return: the records, in order; built here and handed back whole, never shared while built
+    :rtype: list[EpochChange]
+    :raises GenerationUnavailableError: when one is malformed, or another table's
+    """
+    read: list[EpochChange] = []  # function-local, handed back whole
+    for entry, token in zip(entries, tokens, strict=True):
+        if turns is not None:
+            turns.take()
+        read.append(read_epoch_change_body(entry.value, table_name, token))
+    return read
+
+
+def _read_turns(
+    entries: Sequence[ChangeLogEntry], tokens: Sequence[str], table_name: str, loop: asyncio.AbstractEventLoop
+) -> list[EpochChange]:
+    """:func:`_read_bodies` on a thread, taking turns with ``loop``.
+
+    :param entries: the log's entries
+    :ptype entries: Sequence[ChangeLogEntry]
+    :param tokens: each entry's epoch, in order
+    :ptype tokens: Sequence[str]
+    :param table_name: the table every one must be of
+    :ptype table_name: str
+    :param loop: the caller's event loop, handed the turns
+    :ptype loop: asyncio.AbstractEventLoop
+    :return: the records, in order
+    :rtype: list[EpochChange]
+    :raises GenerationUnavailableError: when one is malformed, or another table's
+    """
+    return _read_bodies(entries, tokens, table_name, LoopTurns(loop))
+
+
+@dataclass(frozen=True, slots=True)
+class _WalkRead:
+    """what a walk's records say (:func:`_walk_read`): built on one thread and handed back whole.
+
+    :ivar changes: the records of this reader's database, in the log's order
+    :ivar resets: the sequences of the resets among every record read
+    :ivar skipped: the newest sequence walked past as another database's, 0 for none
+    :ivar last: the newest sequence read, the mark's for none
+    :ivar broken: :func:`_chain_break`'s answer
+    """
+
+    changes: tuple[EpochChange, ...]
+    resets: tuple[int, ...]
+    skipped: int
+    last: int
+    broken: str | None
+
+
+def _of_another_database(change: EpochChange, database: str | None) -> bool:
+    """whether ``change`` was written in another database than a reader's ``database``: it names one, and not this one.
+
+    :param change: a record of a table the reader follows
+    :ptype change: EpochChange
+    :param database: the reader's database; None reads every record as its own
+    :ptype database: str | None
+    :return: whether a walk skips it
+    :rtype: bool
+    """
+    return database is not None and change.database is not None and change.database != database
+
+
+def _walk_read(
+    walked: Sequence[Sequence[ChangeLogEntry]],
+    table_name: str,
+    incarnation: str,
+    database: str | None,
+    keys: tuple[str, ...] | None,
+    low: int,
+    held_from: int,
+    loop: asyncio.AbstractEventLoop | None,
+) -> _WalkRead:
+    """a walk's records read and judged (:meth:`EpochGenerationReader.changes_after`): every key's records merged by
+    the log's sequence, every body read, the resets found, another database's records walked past and each key's chain
+    judged. On a thread taking turns with ``loop`` a record at a time, or on the loop itself with ``loop`` None (a walk
+    below :data:`_INLINE_BODIES` records).
+
+    :param walked: each key's records, each ascending
+    :ptype walked: Sequence[Sequence[ChangeLogEntry]]
+    :param table_name: the table
+    :ptype table_name: str
+    :param incarnation: the log's incarnation, each record's token's
+    :ptype incarnation: str
+    :param database: the reader's database; None reads every record as its own
+    :ptype database: str | None
+    :param keys: the keys read, or ``None`` for the wildcard (:func:`_chain_break`)
+    :ptype keys: tuple[str, ...] | None
+    :param low: the mark the walk is after
+    :ptype low: int
+    :param held_from: how far the log has aged out, plus one
+    :ptype held_from: int
+    :param loop: the caller's event loop, handed the turns; None when run on it
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :return: what the records say
+    :rtype: _WalkRead
+    :raises GenerationUnavailableError: when a record is malformed, or another table's
+    """
+    turns = LoopTurns(loop) if loop is not None else None
+    entries = sorted((entry for each in walked for entry in each), key=lambda entry: entry.seq)  # function-local
+    read = _read_bodies(entries, [_token(incarnation, entry.seq) for entry in entries], table_name, turns)
+    changes: list[EpochChange] = []  # function-local, handed back whole
+    resets: list[int] = []  # function-local
+    skipped = 0
+    for entry, change in zip(entries, read, strict=True):
+        if change.whole_table and change.reason == RESET_REASON:
+            resets.append(entry.seq)
+        if _of_another_database(change, database):
+            # WHY (2026-11-16): another database's table of this name (the hub's and identity-core's
+            # coordination_revocations); its keys, truncates and brackets are not this database's rows. Walked
+            # past, so the mark still reaches the head (its link in its key's chain is judged all the same)
+            _other_database_records().labels(table=table_name).inc()
+            skipped = entry.seq
+            continue
+        changes.append(change)
+    # judged by each key's chain, not by the log's age alone (plan 2 T7b, option B): a walk past where the log aged
+    # out is complete when every key's records link back to the mark, and one within it misses a record whose
+    # successor names it, which age alone never told
+    broken = _chain_break(entries, frozenset(resets), keys, low, held_from, turns)
+    return _WalkRead(
+        changes=tuple(changes),
+        resets=tuple(resets),
+        skipped=skipped,
+        last=entries[-1].seq if entries else low,
+        broken=broken,
+    )
 
 
 async def _records_between(log: ChangeLogLike, after: int, upto: int, key: str) -> list[ChangeLogEntry]:
@@ -611,16 +775,6 @@ class _ChangeLogReading:
         :rtype: str | None
         """
         return self._database
-
-    def _another_databases(self, change: EpochChange) -> bool:
-        """whether ``change`` was written in another database than this reader's: it names one, and not this one.
-
-        :param change: a record of a table this reader follows
-        :ptype change: EpochChange
-        :return: whether a walk skips it
-        :rtype: bool
-        """
-        return self._database is not None and change.database is not None and change.database != self._database
 
     async def _newest(self, table_name: str, held_from: int = 0) -> ChangeLogEntry | None:
         """the newest record of ``table_name`` among the keys this reader reads, that the log holds within its age.
@@ -861,11 +1015,24 @@ class _ChangeLogReading:
         except KvError as exc:
             raise GenerationUnavailableError(f"the changes of {table_name!r} could not be read: {exc}") from exc
         after = await self._state() if any(seq not in found for seq in wanted) else state
+        # each epoch asked that the log holds, read as change reads it: a pass of hundreds read on a thread taking
+        # turns with the loop (_INLINE_BODIES' why); function-local
+        held = [
+            (token, entry)
+            for token, seq in zip(tokens, seqs, strict=True)
+            if seq is not None and (entry := found.get(seq)) is not None
+        ]
+        bodies = ([entry for _, entry in held], [token for token, _ in held], table_name)
+        if len(held) < _INLINE_BODIES:
+            read = _read_bodies(*bodies, None)
+        else:
+            read = await asyncio.to_thread(_read_turns, *bodies, asyncio.get_running_loop())
+        records = dict(zip((token for token, _ in held), read, strict=True))  # function-local
         answers: list[EpochChange | None] = []
         for token, seq in zip(tokens, seqs, strict=True):
-            entry = None if seq is None else found.get(seq)
-            if entry is not None:
-                answers.append(read_epoch_change_body(entry.value, table_name, token))
+            record = records.get(token)
+            if record is not None:
+                answers.append(record)
             elif seq is None or after is None or after.incarnation != state.incarnation or seq < after.held_from:
                 # never held, or retention took it (or the log went) between the reads: the follower is behind
                 answers.append(None)
@@ -910,8 +1077,6 @@ class _ChangeLogReading:
         # record_missing, three readers took it as a wait that ends on its own and held on it for ever; its own reason
         # is final everywhere
         reason = RECORD_DROPPED if within_age else "aged_out"
-        changes: list[EpochChange] = []
-        seq = low[1]
         try:
             # each key this reader reads, read through its own filtered consumer, merged by the log's sequence
             log = self._log()
@@ -922,32 +1087,25 @@ class _ChangeLogReading:
             return EpochWalk(changes=(), complete=False, first_missing=_token(state.incarnation, low[1] + 1))
         except KvError as exc:
             raise GenerationUnavailableError(f"the epochs of {table_name!r} could not be read: {exc}") from exc
-        ordered = sorted((entry for entries in walked for entry in entries), key=lambda entry: entry.seq)
-        resets: list[int] = []  # function-local
-        skipped = 0
-        for entry in ordered:
-            seq = entry.seq
-            change = read_epoch_change_body(entry.value, table_name, _token(state.incarnation, seq))
-            if change.whole_table and change.reason == RESET_REASON:
-                resets.append(seq)
-            if self._another_databases(change):
-                # WHY (2026-11-16): another database's table of this name (the hub's and identity-core's
-                # coordination_revocations); its keys, truncates and brackets are not this database's rows. Walked
-                # past, so the mark still reaches the head (its link in its key's chain is judged all the same)
-                _other_database_records().labels(table=table_name).inc()
-                skipped = seq
-                continue
-            changes.append(change)
-        # judged by each key's chain, not by the log's age alone (plan 2 T7b, option B): a walk past where the log aged
-        # out is complete when every key's records link back to the mark, and one within it misses a record whose
-        # successor names it, which age alone never told
-        broken = _chain_break(
-            ordered,
-            frozenset(resets),
-            None if self._tenants is None else self._keys(table_name),
-            low[1],
-            state.held_from,
-        )
+        keys = None if self._tenants is None else self._keys(table_name)
+        if sum(len(entries) for entries in walked) < _INLINE_BODIES:
+            read = _walk_read(
+                walked, table_name, state.incarnation, self._database, keys, low[1], state.held_from, None
+            )
+        else:
+            # thousands of records since a fold are read on a thread taking turns with the loop (_INLINE_BODIES' why)
+            read = await asyncio.to_thread(
+                _walk_read,
+                walked,
+                table_name,
+                state.incarnation,
+                self._database,
+                keys,
+                low[1],
+                state.held_from,
+                asyncio.get_running_loop(),
+            )
+        broken, seq = read.broken, read.last
         complete = broken is None
         if broken is not None:
             reason = broken
@@ -956,14 +1114,14 @@ class _ChangeLogReading:
             complete = False
         first_missing = None if complete else _token(state.incarnation, low[1] + 1)
         return EpochWalk(
-            changes=tuple(changes),
+            changes=read.changes,
             complete=complete,
             first_missing=first_missing,
             reason=reason,
-            resets=tuple(resets),
+            resets=read.resets,
             # read and skipped, said only where every chain read is intact: a skipped record past a broken link
             # vouches nothing of what the break lost (EpochWalk.skipped_to)
-            skipped_to=skipped if broken is None else 0,
+            skipped_to=read.skipped if broken is None else 0,
         )
 
     async def continues(self, incarnation: str) -> tuple[str, int | None] | LogRestoring | None:

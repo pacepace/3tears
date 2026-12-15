@@ -219,6 +219,7 @@ from threetears.core.collections.epoch_change import (
     LogRestoring,
 )
 from threetears.core.collections.generation import split_generation_token
+from threetears.core.loop_turns import LoopTurns
 from threetears.core.process_workers import JobCost, ProcessWorkers, job_cost, job_costs, with_job_costs
 from threetears.core.utils.atomic_write import atomic_write_sync
 from threetears.interfaces.errors import PicklesWhole
@@ -236,6 +237,7 @@ __all__ = [
     "append_delta_list_job",
     "begin_delta_list_job",
     "delta_file_ranges_at",
+    "delta_list_entries",
     "delta_list_entry",
     "delta_list_entry_at",
     "delta_list_gap",
@@ -427,6 +429,57 @@ def delta_list_entry(position: int, change: EpochChange) -> _Entry:
         None,
         *_tail(change.delta_file_keys_only, change.delta_file_owed),
     )
+
+
+#: below this many records a walk's entries are made on the event loop, from it on on a thread taking turns with it
+#: (:func:`delta_list_entries`). Why (cobalt dev, 2026-12-15): the writer's list round made one entry a record of the
+#: walk since its list's end, thousands after a burst, in one turn of the loop (one of the 50-230 ms stalls). Measured
+#: 2026-12-15 (macOS arm64, Python 3.14): an entry takes 0.36 us, a thread's round trip 24-26 us; 1,024 entries are
+#: about 0.37 ms, under :data:`threetears.core.loop_turns._HOLD_SECONDS`
+_INLINE_ENTRIES: Final = 1024
+
+
+def _entries_made(first: int, changes: Sequence[EpochChange], turns: LoopTurns | None) -> tuple[_Entry, ...]:
+    """:func:`delta_list_entry` of each record, at ``first`` and on; taking ``turns`` a record at a time on a thread.
+
+    :param first: the first record's list position
+    :ptype first: int
+    :param changes: the records, in the log's order
+    :ptype changes: Sequence[EpochChange]
+    :param turns: the thread's turns with the caller's loop; None on the loop itself
+    :ptype turns: LoopTurns | None
+    :return: the entries, built here and handed back whole
+    :rtype: tuple[tuple, ...]
+    """
+    made: list[_Entry] = []  # function-local
+    for position, change in enumerate(changes, first):
+        if turns is not None:
+            turns.take()
+        made.append(delta_list_entry(position, change))
+    return tuple(made)
+
+
+def _entries_in_turns(
+    first: int, changes: Sequence[EpochChange], loop: asyncio.AbstractEventLoop
+) -> tuple[_Entry, ...]:
+    """:func:`_entries_made` on a thread, taking turns with ``loop``."""
+    return _entries_made(first, changes, LoopTurns(loop))
+
+
+async def delta_list_entries(first: int, changes: Sequence[EpochChange]) -> tuple[_Entry, ...]:
+    """each record's entry (:func:`delta_list_entry`), at ``first`` and on: on a thread taking turns with the running
+    loop from :data:`_INLINE_ENTRIES` records on, on the loop below.
+
+    :param first: the first record's list position
+    :ptype first: int
+    :param changes: the records, in the log's order (a walk's)
+    :ptype changes: Sequence[EpochChange]
+    :return: the entries, in order
+    :rtype: tuple[tuple, ...]
+    """
+    if len(changes) < _INLINE_ENTRIES:
+        return _entries_made(first, changes, None)
+    return await asyncio.to_thread(_entries_in_turns, first, changes, asyncio.get_running_loop())
 
 
 def _tail(keys_only: bool, owed: str | None) -> tuple[Any, ...]:
