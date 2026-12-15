@@ -16,11 +16,19 @@ from typing import Any, cast
 import pytest
 
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
-from threetears.evals.kernel.candidate_kind import CandidateKind, CandidateOutput, CellSink, CellSpanWindow, VariantConfig
+from threetears.evals.kernel.candidate_kind import (
+    CandidateKind,
+    CandidateOutput,
+    CellSink,
+    CellSpanWindow,
+    VariantConfig,
+)
 from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.identity import IDENTITY_VERSION, DerivedVariantIdentity, compute_variant_key
 from threetears.evals.kernel.provider import withhold_failure_detail
-from threetears.evals.kernel.unit_rubric import unit_dim_readings
+from threetears.evals.kernel.judge_cases import JudgeCase
+from threetears.evals.kernel.unit_rubric import render_unit, unit_dim_readings, unit_judge_evidence
+from threetears.evals.run.judge_kind import author_judge_case
 from threetears.evals.run.judge_service import JudgeService
 from threetears.evals.run.runner import RunnerOptions, judge_requests, run_one_result
 from threetears.evals.run.judge_service import JudgeContext
@@ -134,10 +142,13 @@ def _template(*, rubric: bool = False) -> EvalTemplate:
     )
 
 
+_CASE_EVIDENCE = JudgeEvidence(case_material="the summer timetable: first 06:40, last 22:10", artifact="reply")
+
+
 def _output(cut: ClaimEvidence | None = _CUT) -> CandidateOutput:
     return CandidateOutput(
         output=[{"answer": "the timetable"}],
-        judge_evidence=JudgeEvidence(case_material="the summer timetable: first 06:40, last 22:10", artifact="reply"),
+        judge_evidence=_CASE_EVIDENCE,
         claim_evidence=cut,
     )
 
@@ -229,9 +240,53 @@ def test_every_units_call_is_priced_into_the_phases_one_hold() -> None:
         variation={},
         goal_outcomes=[],
         judged_artifact=JudgedArtifact.DOCUMENT,
-        judge_evidence=_output().judge_evidence,
+        judge_evidence=_CASE_EVIDENCE,
     )
 
     requests = judge_requests(template=template, judge_service=_service(_FakeUnitJudge()), context=context, units=_CUT)
 
     assert [(request.dim_id, request.unit) for request in requests] == [(_RUBRIC_DIM, None), (_DIM, 0), (_DIM, 1)]
+
+
+def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_unit() -> None:
+    """Calibrated through judge cases like any dimension: a case whose output is one unit as its judge reads it, over the
+    cell's case material, is keyed to the same label and asked by the same config as the run's call on that unit."""
+    template = _template()
+    service = _service(_FakeUnitJudge())
+    evidence = _CASE_EVIDENCE
+    run_call = service.unit_requests(
+        template.unit_rubric,
+        JudgeContext(
+            case_id="c",
+            intent=template.intent,
+            variation={},
+            goal_outcomes=[],
+            judged_artifact=JudgedArtifact.DOCUMENT,
+            judge_evidence=evidence,
+        ),
+        {unit: unit_judge_evidence(evidence, _CUT, unit) for unit in (0, 1)},
+    )[1]
+    authored = author_judge_case(
+        template,
+        _DIM,
+        output=render_unit([segment for segment in _SEGMENTS if segment.unit == 1]),
+        case_material=evidence.case_material,
+        expected="fail",
+        note="noon is not the last ferry",
+        author="rater@example.org",
+    )
+    case = JudgeCase.from_authored(authored)
+    case_call = service.dimension_request(
+        authored.criterion,
+        JudgeContext(
+            case_id="case",
+            intent=case.intent,
+            variation={},
+            goal_outcomes=[],
+            judged_artifact=case.judged_artifact,
+            judge_evidence=case.evidence,
+        ),
+    )
+
+    assert (case_call.label_key, case_call.judge_config_id) == (run_call.label_key, run_call.judge_config_id)
+    assert (case_call.system_prompt, case_call.user_prompt) == (run_call.system_prompt, run_call.user_prompt)

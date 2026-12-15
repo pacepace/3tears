@@ -38,7 +38,9 @@ _CLAIMS = ClaimEvidence(
 _EVIDENCE = JudgeEvidence(subject="a timetable desk", case_material="the summer timetable", artifact="the whole reply")
 
 
-def _unit(unit: int, *, score: int | None = None, cannot_tell: str | None = None, error: str | None = None) -> UnitScore:
+def _unit(
+    unit: int, *, score: int | None = None, cannot_tell: str | None = None, error: str | None = None
+) -> UnitScore:
     judged = None if score is None else RubricScore(dim=_DIM, scale="pass_fail", axis="capability", score=score)
     return UnitScore(unit=unit, score=judged, cannot_tell=cannot_tell, error=error)
 

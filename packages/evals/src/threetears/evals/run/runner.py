@@ -99,7 +99,7 @@ from threetears.evals.kernel.claims.grading import (
     stored_claim_tallies,
 )
 from threetears.evals.kernel.claims.web import SearchBill, query_price, search_bill, send_search
-from threetears.evals.kernel.unit_rubric import cut_units
+from threetears.evals.kernel.unit_rubric import cut_units, unit_judge_evidence
 from threetears.evals.kernel.covariates import (
     count_delivered_turns,
     count_dropped_tool_calls,
@@ -929,7 +929,8 @@ def _judge_record(
         # Every call that returned is billed in the judge rows, the unit dimensions' with the dims'.
         usage=fold_judge_outcomes(list(outcomes)).usage if unit_outcomes else folded.usage,
         judge_cut_short=folded.cut_short,
-        set_aside=set_aside,
+        # The cap setting aside unit calls alone is the units' to record (each one's error), never the cell's.
+        set_aside=set_aside and (bool(cut) or not unit_calls),
         unit_scores=_unit_scores(phase, unit_outcomes, unfinished=unfinished),
         unit_evidence=phase.units if phase.unit_dims else None,
     )
@@ -2473,10 +2474,11 @@ async def _judge_one_call_at_a_time(
     :param sink: The cell's sink, which keeps each call in the cell's spend.
     :return: The phase's record; a dim not asked because the cap was reached names it.
     """
-    for dim in (*phase.dims, *phase.unit_calls):
+    unit_calls = phase.unit_calls
+    for dim in (*phase.dims, *unit_calls):
         # A dim the judge already failed makes the cell the judge's fault, which a re-judge recovers; it is excluded
         # as that, never filed under the cap, though the cap keeps the dims after it unasked and names itself on them.
-        unit_calls = phase.unit_calls
+        # A unit's failed call is the unit's alone, and faults no cell.
         judge_faulted = bool(fold_judge_outcomes([pair for pair in settled if pair[0] not in unit_calls]).errors)
         if not hold.may_send(judge_faulted=judge_faulted):
             return _judge_record(phase, settled, unfinished=_JUDGING_SET_ASIDE, set_aside=not judge_faulted)
@@ -4527,7 +4529,11 @@ def judge_requests(
         ),
         *[judge_service.dimension_request(dim, context) for dim in template.rubric],
         *(
-            judge_service.unit_requests(template.unit_rubric, context, units)
+            judge_service.unit_requests(
+                template.unit_rubric,
+                context,
+                {unit: unit_judge_evidence(context.judge_evidence, units, unit) for unit in cut_units(units)},
+            )
             if units is not None and template.unit_rubric
             else []
         ),

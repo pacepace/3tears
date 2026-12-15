@@ -49,6 +49,7 @@ from threetears.evals.analysis.agreement import (
     judge_key,
     judge_key_of,
     judge_self_agreement,
+    unit_judge_keys,
 )
 from threetears.evals.analysis.judge_kind_readings import JudgeKindReading, JudgeKindReadings
 from threetears.evals.kernel.evidence_tiers import (
@@ -182,7 +183,7 @@ def _criterion_of(template: EvalTemplate, key: JudgeKey) -> str | None:
     if key.rubric_dim in (TRANSCRIPT_DIM_ID, OUTCOME_DIM_ID):
         # A reserved axis's criterion is the engine's own, asked on 1-5 (as a judge case freezes it).
         return judge_criterion_digest(key.rubric_dim, key.scale, None) if key.scale == "ordinal" else None
-    criteria = [dim for dim in template.rubric if dim.name == key.rubric_dim]
+    criteria = [dim for dim in (*template.rubric, *template.unit_rubric) if dim.name == key.rubric_dim]
     if len(criteria) != 1 or criteria[0].scale != key.scale:
         return None  # not in the rubric, named twice, or moved to another scale since the score was given
     return judge_criterion_digest(key.rubric_dim, key.scale, criteria[0])
@@ -217,6 +218,14 @@ def judged_criteria(
                     criteria[key] = None
                 else:
                     criteria.setdefault(key, digest)
+            # A unit dimension's judges, one per judge that scored any of its units, asked the dimension's criterion.
+            for dim in result.unit_scores:
+                for key in unit_judge_keys(result, dim):
+                    digest = _criterion_of(template, key) if readable and template is not None else None
+                    if key in criteria and criteria[key] != digest:
+                        criteria[key] = None
+                    else:
+                        criteria.setdefault(key, digest)
     return criteria
 
 
@@ -395,7 +404,7 @@ def judges_tiers(
         for result in results
         for score in (*result.rubric_scores, result.transcript_score, result.outcome_score)
         if score is not None and (key := judge_key(result, score.dim)) is not None
-    }
+    } | {key for result in results for dim in result.unit_scores for key in unit_judge_keys(result, dim)}
     results_by_run: dict[str, list[ResultView]] = {}
     for result in results:
         results_by_run.setdefault(result.eval_run_id, []).append(result)

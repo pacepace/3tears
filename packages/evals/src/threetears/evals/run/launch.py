@@ -4707,8 +4707,7 @@ def _judge_configs(
         if template.unit_rubric:
             raise ValueError(
                 "an unjudged kind renders no judge evidence, whose case material a unit dimension reads each unit "
-                "against; its template declares "
-                + ", ".join(repr(dim.name) for dim in template.unit_rubric)
+                "against; its template declares " + ", ".join(repr(dim.name) for dim in template.unit_rubric)
             )
         if template.claim_criteria:
             # A kind graded by code scores no dimension; its template's claim criteria are graded by the judge alone,

@@ -963,6 +963,28 @@ class JudgedArm(EvalDocumentModel):
             "and the mean."
         ),
     )
+    # A unit dimension's two counts, left out of the document while 0 as the claim counts are, so a bundle with no unit
+    # dimension serializes, and is fingerprinted, as it did.
+    n_unit_lost: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a unit dimension's rate: cells a unit's failed call lost the reading on (it raised, was cut off with "
+            "its cell, or the cost cap left it unasked), left out of `n` and the mean, and counted as unread by the "
+            "test that withholds a reading whose arms left different shares of cells unread."
+        ),
+    )
+    n_units: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a unit dimension's rate: the units its judge scored over the cells counted in `n`, the rate's own n. "
+            "Each cell's rate is the share of its scored units that pass, and the mean is over cells, so a cell of "
+            "many units weighs as one of few."
+        ),
+    )
     n_claim_pending: int = Field(
         default=0,
         ge=0,
@@ -1178,6 +1200,14 @@ class JudgedMeasure(EvalDocumentModel):
         description=(
             "The claim criterion this reading is one of, where it is a claim reading (a rate or a share of a cell's "
             "claims, never a score); None for a rubric dimension or a dual-score axis."
+        ),
+    )
+    unit_dim: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The unit dimension this reading is the rate of, where it is one (the share of a cell's units its judge "
+            "passed, each unit judged on its own segments); None for every other judged reading."
         ),
     )
     reader_name: str | None = Field(

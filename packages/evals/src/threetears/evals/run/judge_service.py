@@ -79,7 +79,6 @@ from threetears.evals.schema.models import (
     JudgeCutShort,
     JudgedArtifact,
     JudgeEvidence,
-    ClaimEvidence,
     LabelKey,
     RoleUsage,
     RubricDim,
@@ -98,7 +97,6 @@ from threetears.evals.schema.completion import BoundCompletionClient, FailureOwn
 from threetears.evals.kernel.capped_completion import call_ceiling
 from threetears.evals.kernel.usage_capture import CallUsage, RoleUsageLedger, blended_cost
 from threetears.evals.kernel.claims.web import QUERY_UNIT, SearchBill
-from threetears.evals.kernel.unit_rubric import cut_units, unit_judge_evidence
 from threetears.evals.run.judge import (
     CANNOT_TELL,
     JUDGE_CALL_ATTEMPTS,
@@ -831,7 +829,7 @@ class JudgeService:
         )
 
     def unit_requests(
-        self, dims: Sequence[RubricDim], context: JudgeContext, claims: ClaimEvidence
+        self, dims: Sequence[RubricDim], context: JudgeContext, units: Mapping[int, JudgeEvidence]
     ) -> list[JudgeRequest]:
         """Each unit-scoped dimension's calls over one cell, one per unit of its cut, built and not sent.
 
@@ -841,22 +839,16 @@ class JudgeService:
         id and label key are a rubric dimension's, and a judge case over the same evidence asks the same call.
 
         :param dims: The template's unit dimensions (``EvalTemplate.unit_rubric``).
-        :param context: The cell's judge context, whose evidence's subject and case material each unit is read against.
-        :param claims: The cell's claim evidence, whose segments the host cut into units.
+        :param context: The cell's judge context, whose variation and goal outcomes each call reads.
+        :param units: What the judge reads of each unit, by its index (``unit_judge_evidence``).
         :return: Each call, the dimensions in order and each one's units in order, carrying its unit.
         """
-        units = cut_units(claims)
         return [
             self.dimension_request(
-                dim,
-                replace(
-                    context,
-                    judged_artifact=JudgedArtifact.DOCUMENT,
-                    judge_evidence=unit_judge_evidence(context.judge_evidence, claims, unit),
-                ),
+                dim, replace(context, judged_artifact=JudgedArtifact.DOCUMENT, judge_evidence=units[unit])
             )._replace(unit=unit)
             for dim in dims
-            for unit in units
+            for unit in sorted(units)
         ]
 
     def unit_judge_config_ids(self, dims: Sequence[RubricDim]) -> dict[str, str]:

@@ -32,7 +32,9 @@ def _dim(name: str = _DIM, scale: Any = "pass_fail") -> RubricDim:
 
 
 def _template(**fields: Any) -> EvalTemplate:
-    return EvalTemplate(scope_id="u", name="ferry answers", intent="answer timetable questions", candidate_kind="k", **fields)
+    return EvalTemplate(
+        scope_id="u", name="ferry answers", intent="answer timetable questions", candidate_kind="k", **fields
+    )
 
 
 def _score(dim: str = _DIM, score: int = 1) -> RubricScore:
@@ -99,7 +101,9 @@ def test_units_are_numbered_in_order_once_each() -> None:
 
 def test_a_result_refuses_a_unit_score_given_on_another_dimension() -> None:
     scores = UnitDimScores(
-        segmentation="answers-v1", judge_config_id="builtin:abc", units=(UnitScore(unit=0, score=_score("ferry.other")),)
+        segmentation="answers-v1",
+        judge_config_id="builtin:abc",
+        units=(UnitScore(unit=0, score=_score("ferry.other")),),
     )
 
     with pytest.raises(ValidationError, match="holds scores given on 'ferry.other'"):
