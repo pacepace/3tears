@@ -607,3 +607,10 @@ grant the memo class (`testament cache serve2 --project 3tears --suite default -
 on #1447's branch, not file it and merge past. (2) Resolve evals/main's conflicts with develop now, against #1447's
 tip, on a separate prep branch, leaving `evals/main` untouched until #1447 lands; the PR into develop is opened, not
 merged. Owner: "Yes to all".
+
+**2026-12-15 (evals/main is the core branch).** We do not merge into `develop` or `main`; `evals/main` is the core evals
+branch, and main or develop is merged back into it instead. This supersedes the 2026-12-15 #1509/#1447 merge ruling and
+the prep ruling's "PR into develop": the prep branch `merge/develop-into-evals-main` (which carries evals/main, develop,
+main, #1447 and #1509) is merged into `evals/main` with a merge commit, and no PR into develop is opened. Owner: "For
+1447 we can merge main or develop back into evals/main, but we can't merge to develop or main. We're working on
+evals/main as our core evals branch."
