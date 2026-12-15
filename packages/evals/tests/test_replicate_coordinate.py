@@ -24,6 +24,7 @@ from threetears.evals.analysis.bundle.schema import host_declarations_digest
 from threetears.evals.analysis.cells import Cell, pool_observations
 from threetears.evals.analysis.reads import bisect_runs
 from threetears.evals.kernel import EvalStorage, ValidationFailedError
+from threetears.evals.kernel.campaign import SweepArmArguments
 from threetears.evals.kernel.host import HostProfile
 from threetears.evals.kernel.host.sweepables import (
     CORE_SWEEPABLES,
@@ -33,6 +34,7 @@ from threetears.evals.kernel.host.sweepables import (
     SweepableRegistry,
 )
 from threetears.evals.kernel.identity import derive_context_identity, derive_variant_identity
+from threetears.evals.ops import OpsHost, SweepArguments, SweepArm, job_poll, sweep_launch
 from threetears.evals.run import LaunchHost, start_run
 from threetears.evals.schema import REPLICATE, EvalResult, EvalRun, replicate_of
 from threetears.evals.storage import InMemoryDocumentStore
@@ -333,3 +335,79 @@ class TestNoConfoundIsRegisteredOnApparatusOnly:
         bench = _apparatus(no_confound="set up again on purpose")
         with pytest.raises(RegistrationError, match="is named as a role pin but declares no_confound"):
             SweepableRegistry([bench], roles=[RolePins(name="bench", pins=("bench_lamp",))])
+
+
+# =============================================================================
+# A sweep declares it
+# =============================================================================
+
+
+def _sweeping() -> tuple[OpsHost, EvalStorage]:
+    storage = EvalStorage(InMemoryDocumentStore())
+    storage.save_template(toyhost_template())
+    launch, _client = toyhost_launch_host(storage=storage)
+    return OpsHost(launch=launch), storage
+
+
+def _sweep(*arms: SweepArm, **overrides: Any) -> SweepArguments:
+    return SweepArguments(
+        template_id=toyhost_template().id,
+        subject_id=TOYHOST_SUBJECT.subject_id,
+        campaign_name="the control run twice",
+        campaign_behavior="extraction accuracy",
+        k_runs=1,
+        arms=list(arms),
+        **overrides,
+    )
+
+
+_CONTROL = SweepArm(model=RUN_MODELS[0], label="A", overlays={"prompt_style": "terse"})
+_CANDIDATE = SweepArm(model=RUN_MODELS[0], label="B", overlays={"prompt_style": "verbose"})
+
+
+@pytest.mark.parametrize("schedule", ["interleaved", "sequential"])
+async def test_a_sweep_runs_the_control_twice_beside_a_candidate_as_three_runs_of_two_arms(schedule: str) -> None:
+    host, storage = off_loop(_sweeping)
+    twice = _CONTROL.model_copy(update={"label": "A again", "replicate": 2})
+
+    (job,) = (
+        await sweep_launch(
+            host, _sweep(_CONTROL, twice, _CANDIDATE, arm_schedule=schedule), TOYHOST_SCOPE, created_by="agent:test"
+        )
+    ).jobs
+    async with asyncio.timeout(20):
+        while not (status := await job_poll(host, job.job_id, TOYHOST_SCOPE)).done:
+            await asyncio.sleep(0.005)
+
+    assert status.state == "completed"
+    campaign = off_loop(storage.load_campaign, job.target_id, TOYHOST_SCOPE)
+    assert campaign is not None
+    runs = off_loop(storage.load_eval_runs, campaign.run_ids, TOYHOST_SCOPE)
+    assert [replicate_of(run.apparatus_settings) for run in runs] == [1, 2, 1]
+    assert [run.apparatus_settings[REPLICATE] for run in runs] == [1, 2, 1], "every run records it"
+    profile = host.launch.eval_host.profile
+    variants = [derive_variant_identity(run=run, profile=profile).variant_key for run in runs]
+    assert variants[0] == variants[1] != variants[2], "the control run twice is one arm"
+    contexts = [run.context_key for run in runs]
+    assert contexts[0] == contexts[2] != contexts[1], "the second set-up is a context of its own"
+
+
+def test_two_arms_that_are_one_condition_are_refused_with_the_remedy_that_runs_one_twice() -> None:
+    with pytest.raises(ValueError, match="one arm measured twice.*set replicate=2 on the second"):
+        _sweep(_CONTROL, _CONTROL.model_copy(update={"label": "again"}))
+    assert _sweep(_CONTROL, _CONTROL.model_copy(update={"label": "again", "replicate": 2})).arms[1].replicate == 2
+
+
+@pytest.mark.parametrize("given", [0, True, "2"])
+def test_a_sweep_arm_s_replicate_names_a_set_up(given: object) -> None:
+    with pytest.raises(ValueError):
+        SweepArm(model=RUN_MODELS[0], replicate=given)
+
+
+def test_a_sweep_records_an_arm_set_up_again_and_leaves_a_first_set_up_out() -> None:
+    """So a sweep taken up again launches the arm as it would have, and one stored before reads as its first."""
+    assert "replicate" not in SweepArmArguments().model_dump()
+    again = SweepArmArguments(replicate=2)
+    assert again.model_dump()["replicate"] == 2
+    assert SweepArmArguments.model_validate(again.model_dump()) == again
+    assert SweepArmArguments.model_validate({}).replicate == 1
