@@ -6,6 +6,38 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, agent-acl, agent-tools, conversations, langgraph, agent-audit: every platform table a consumer declares, as its migrations build it
+
+**Added:** a consumer that holds its database to SQLAlchemy metadata (alembic autogenerate, a schema drift guard)
+had to copy the platform's tables by hand, and the copies lagged every migration (metallm's: 73 differences against
+0.97.0). Each table now has one declaration that builds what its migrations build, held there by a parity test that
+builds the migrations in one schema and the declaration in another and compares the catalogs: columns with their
+types, lengths, nullability, defaults and generation expressions, every constraint by name and definition, every
+index by name and definition (`threetears.core.testing.catalog_parity`, new; the skills and wake parity tests now
+use it too).
+
+- the five access tables: `threetears.agent.acl.l3_tables.register_acl_tables`, with
+  `threetears.agent.tools.namespace_columns.add_tool_columns` for the columns and index the tools platform
+  migrations add to `namespaces`;
+- `folders` and `conversations`: `to_sqlalchemy_table` of their collections' schemas, which now say the whole table.
+  `Column(max_length=)` (new) declares `VARCHAR(n)`, and `TableSchema(checks=)` with `CheckDef` (new) a named
+  `CHECK`; `conversations` declares its lengths, `message_count`'s default, the folder foreign key and both pair
+  checks, `folders` its two unique indexes;
+- `checkpoints` and `checkpoint_writes`: `threetears.langgraph.l3_tables.register_checkpoint_tables`;
+- `audit_events`: `threetears.agent.audit.l3_tables.audit_events_table`.
+
+The last two take the consumer's `l1_eviction` (no 3tears collection caches their rows), and need the new `tables`
+extra of `3tears-langgraph` / `3tears-agent-audit` (SQLAlchemy). Each declaration is the table after its package's
+held contract step.
+
+**Changed:** `conversations` writes a missing `message_count` as the column's default, 0, as the table always did; a
+`folders` read by owner ordered by name is now served by `uq_folders_agent_user_name`, so on YugabyteDB it carries
+that index's hint. The no-whole-reads walk reads an SQLAlchemy index's `postgresql_where=text(...)` and accepts a
+stamped table's partial key written `col IS NOT NULL AND NOT gone`.
+
+**Consumers:** register these in place of hand-written copies; a consumer still on the pre-contract schema
+(`held_contract=False`) holds the indexes the contract step drops beside them until it applies the step.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until

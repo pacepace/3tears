@@ -97,6 +97,9 @@ pytest_plugins = [
 # workspace installs them all, a narrower environment skips what it lacks
 import freezegun  # noqa: E402
 
+# imported here, before pytest loads it as a plugin (pytest_plugins above): marked for assertion rewriting first, or
+# the plugin's asserts run unrewritten and every session warns that the module was already imported
+pytest.register_assert_rewrite("tests.clock_isolation")
 from tests.clock_isolation import resolve_lazy_names  # noqa: E402
 
 try:

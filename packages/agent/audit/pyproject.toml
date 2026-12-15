@@ -33,6 +33,11 @@ dependencies = [
     "pydantic>=2.0",
 ]
 
+[project.optional-dependencies]
+# threetears.agent.audit.l3_tables: audit_events as a SQLAlchemy Table, for a consumer that holds its database to
+# SQLAlchemy metadata. Optional because the persister writes the table with SQL and never needs it.
+tables = ["sqlalchemy"]
+
 [project.urls]
 Repository = "https://github.com/pacepace/3tears"
 

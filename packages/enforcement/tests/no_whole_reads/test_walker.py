@@ -2786,6 +2786,59 @@ def test_a_keyset_pager_whose_pins_and_order_hold_no_primary_key_is_named(tmp_pa
     assert ordered == {"tied_page", "tied_set", "tied_drain", "tied_fill", "tied_platform_names"}, found
 
 
+_STAMPED_PARTIAL_KEY = """
+    from threetears.core.collections.schema_backed import TableSchema
+    from threetears.core.ddl.row_epoch import ROW_STAMPED
+    from threetears.core.keyed import Sort, keyset_page
+    from sqlalchemy import Column, Index, MetaData, Table, Text, Uuid, text
+
+    GROUPS = TableSchema(name="groups", primary_key="group_id", columns=[], row_epoch=ROW_STAMPED)
+    GROUPS_DDL = (
+        "CREATE UNIQUE INDEX uq_groups_customer_name ON groups (customer_id, name) "
+        "WHERE customer_id IS NOT NULL AND NOT gone;"
+    )
+    NOTES_DDL = (
+        "CREATE TABLE notes (note_id UUID PRIMARY KEY, owner_id UUID, title TEXT, gone BOOLEAN);"
+        "CREATE UNIQUE INDEX uq_notes_owner_title ON notes (owner_id, title) WHERE owner_id IS NOT NULL AND NOT gone;"
+    )
+
+    async def stamped_by_name(c, customer_id, cols, cursor):
+        return await keyset_page(
+            c, "groups", columns=cols, by={"customer_id": customer_id}, order=[Sort("name")], limit=5, cursor=cursor
+        )
+
+    TAGS = Table(
+        "tags",
+        MetaData(),
+        Column("tag_id", Uuid(), primary_key=True),
+        Column("owner_id", Uuid()),
+        Column("label", Text()),
+        Index("uq_tags_owner_label", "owner_id", "label", unique=True, postgresql_where=text("owner_id IS NOT NULL")),
+    )
+
+    async def declared_by_sqlalchemy(c, owner_id, cols, cursor):
+        return await keyset_page(
+            c, "tags", columns=cols, by={"owner_id": owner_id}, order=[Sort("label")], limit=5, cursor=cursor
+        )
+
+    async def unstamped_by_title(c, owner_id, cols, cursor):
+        return await keyset_page(
+            c, "notes", columns=cols, by={"owner_id": owner_id}, order=[Sort("title")], limit=5, cursor=cursor
+        )
+"""
+
+
+def test_a_stamped_tables_partial_key_may_also_say_not_gone(tmp_path: Path) -> None:
+    """Flips if a stamped table's partial unique index whose predicate adds the live guard (``... IS NOT NULL AND NOT
+    gone``, as acl v008 rebuilt ``uq_groups_customer_name``) stops counting as a key of a read pinning its column, or
+    if a table that is not stamped gets the same allowance: only a stamped table's keyed reads add ``NOT gone``. Also
+    flips if a SQLAlchemy ``Index(..., postgresql_where=text(...))``'s predicate goes unread: the partial key it
+    declares is a key all the same."""
+    found = _symbols(_config(tmp_path, {"groups.py": _STAMPED_PARTIAL_KEY}))
+    ordered = {function for function, symbol in found if symbol.startswith("non-unique-order")}
+    assert ordered == {"unstamped_by_title"}, found
+
+
 _CONSTANT_TABLE = """
     from threetears.core.collections.schema_backed import Index, TableSchema
     from threetears.core.keyed import delete_before

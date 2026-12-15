@@ -38,6 +38,9 @@ dependencies = [
 # threetears.langgraph.nats_l2: the checkpoint L2 cache over NATS KV. Optional because a saver
 # with no L2, or another L2, never needs a NATS client.
 nats = ["3tears-nats>=0.97.0,<0.98.0"]
+# threetears.langgraph.l3_tables: the checkpoint tables as SQLAlchemy Tables, for a consumer that holds its database
+# to SQLAlchemy metadata. Optional because the saver reads and writes them with SQL and never needs it.
+tables = ["sqlalchemy"]
 # threetears.langgraph.middleware_written_tool_calls: WrittenToolCallMiddleware reads written tool
 # calls with threetears.models.written_tool_calls. Optional because the saver never needs the model
 # providers' SDKs.
