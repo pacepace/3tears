@@ -635,3 +635,11 @@ shared reason `split` on coordinate `rig` (the reading-state vocabulary every co
 to rerun on one cell); an arm set up again with no first set-up at all reads `insufficient` with `not_recorded`. Both
 rows are added to design-judges.md §4.2's table. #842 is certified once under the current staleness rule before it
 merges. Owner: "Yes to the 842 proposal".
+
+**2026-12-15 (the statistics certificate's trigger).** Told that 54 certification runs since 2026-11-17 (about 20 hours
+of pool time) never found a failing claim, because a byte change in any deciding file makes the certificate stale even
+when no reading's numbers move, the owner said yes to replacing that trigger with a behaviour fingerprint: each
+certified reading run on fixed seeded inputs, its outputs hashed, checked in seconds; a full certification runs only
+when the fingerprint moves, at tags and consumer pins too. This amends the 2026-12-10 (late) ruling's items (1) and
+(2). Filed as a backlog item, built after #842. #842 itself is certified once under the current rule. Owner: "Also yes
+to the certifica fix and certify 842".
