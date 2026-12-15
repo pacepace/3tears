@@ -224,7 +224,7 @@ def _scopes_let_go(backend: SharedCopyBackend, table: str, column: str, values: 
     """a per-scope reload of ``values`` staging no part: its publish takes their parts out of the version whole
     (``shared_copy._reloaded``), reading none of their rows, every other part kept as the version held it."""
     scope = ReloadScope(column, frozenset(values))
-    let_go = Reloaded(table=table, parts=(), located=None, scope=scope, rule=backend.rules[table])
+    let_go = Reloaded(table=table, parts=(), located=(), scope=scope, rule=backend.rules[table])
     return StagedReload(reloads=(let_go,), rows=0, written_bytes=0, worker=0, segment=None)
 
 
