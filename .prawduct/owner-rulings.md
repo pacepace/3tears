@@ -375,3 +375,6 @@ develop as perf/test-long-poles-develop) folds into the test-speed PR or stays a
 cleaner" (fold it in). Asked (2) whether its evals-line part (copy-follower keys off the loop, the held-cap and
 100,000-key tests at scale) is carried into evals/main with the evals branch, #1461 closing once both parts land, the
 owner: "yes carry into evals/main".
+
+**2026-12-15 (test-speed PR review).** The owner: when the test-speed PR to develop is ready, do not merge it; give
+the owner its URL, and the owner gets it reviewed.
