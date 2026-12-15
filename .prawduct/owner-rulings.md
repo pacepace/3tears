@@ -655,3 +655,10 @@ in-flight whole-suite evidence run finishes as started. Owner: "1 yes".
 evals/main merge of develop and main, the testament memo) into `integrate/discodon-search-extract`, run the whole
 suite (a consumer pin), keep the statistics certificate current for every file, tag, push, and send Discodon the tag
 and SHA, so the Kairo campaign can declare its A/A arm. Owner: "1 yes".
+
+**2026-12-15 (trafilatura's clock).** The lazy trafilatura import the testament session asked for is dropped: it breaks
+the 2026-10-24 ruling against function-level imports in serving code, and testament does not list the import-time read
+it would remove. Instead, trafilatura never reads the clock: the search leaf's caller takes today's date where it
+already reads the time and passes it into trafilatura's date settings (and htmldate's, if it reads the clock too), so
+testament's `set_date_params` cause goes wherever it happens. Built on a branch off develop and opened as a PR into
+develop, not merged by us. Owner: "1 yes".
