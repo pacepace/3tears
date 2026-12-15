@@ -188,6 +188,11 @@ is answered with that record (found) only when the record is a full job's (it wr
 retried write, or another replica's full of the version, whose positions the answer says and a claim judges);
 otherwise (a version's changes, its full rebuilt by merge or not, or a full of another definition) it is refused, :class:`VersionListedOtherwiseError`
 (a :class:`VersionOvertakenError`), naming both positions, nothing written and nothing deleted.
+
+**A version below the live one is refused, never answered from its old record.** A full or a delta asked at a version
+below the one ``live.json`` names is refused (:class:`VersionOvertakenError`) before its record is looked for, though
+an old record of that number stands: answering it would leave ``live.json`` where it is while the caller takes its
+write for done. Only the live version itself is answered from its record.
 """
 
 from __future__ import annotations
@@ -1272,9 +1277,27 @@ def _finish(directory: Path, record: dict[str, Any], fits: Callable[[Mapping[str
     return _answer(directory, record, existed=existed, times=times)
 
 
+def _refuse_below_live(set_name: str, cut: str, version: int, live: int | None) -> None:
+    """refuse a full's or a delta's write asked at a version below the cut's live one (``live``, from ``live.json``;
+    None before the cut's first version), before any record of it is read (:func:`_already`). A version equal to the
+    live one is not refused here: a retried or another replica's write of it is answered with its record, found.
+
+    WHY before :func:`_already` (dev, 2026-12-15, a reset and reload beside a finished set): a consumer numbered a cut's
+    next version at 30145 while its listing stood at 30149 and 30151. The old record ``versions/30145.json`` was
+    answered as this write's, found; ``live.json`` did not move, and the caller's claim failed the cut far from here
+    ("the listing does not reach what the advance answered"). A number below the listing's is a misnumbering, and is
+    refused where it is asked, saying what it is. Memory only: ``live`` is the ``live.json`` the writer read.
+
+    :raises VersionOvertakenError: when ``version`` is below ``live``; nothing written, nothing moved
+    """
+    if live is not None and version < live:
+        raise VersionOvertakenError(set_name, cut, version, live)
+
+
 def _already(directory: Path, version: int, fits: Callable[[Mapping[str, Any]], None] | None = None) -> str | None:
     """the version's record when a writer finished it already (its gzip stored and live moved to it too, should that
-    writer have died before either), said to be found (:data:`ALREADY_EXISTED_KEY`), else None. ``fits``, when given,
+    writer have died before either), said to be found (:data:`ALREADY_EXISTED_KEY`), else None. Asked only of a
+    version at or past the live one (:func:`_refuse_below_live` refuses one below first). ``fits``, when given,
     is asked of the record found first and raises when it is not this call's write (a full's, :func:`_same_full`),
     before anything is stored or moved. Blocking."""
     path = directory / _VERSIONS / f"{version}.json"
@@ -1492,26 +1515,29 @@ def write_file_set_full_job(
     def fits(found: Mapping[str, Any]) -> None:
         _same_full(directory, set_name, cut, version, found, reached, rules)
 
-    done = _already(directory, version, fits)
-    if done is not None:
-        return done
     live = _read_json(directory / _LIVE)
     previous = None if live is None else int(live["live"]["version"])
-    if previous is not None and version <= previous:
-        raise VersionOvertakenError(set_name, cut, version, previous)
-    with _given(handoff, lent) as given:
-        named = dict(tables)
-        rows = {}
-        for name, rule in rules.items():
-            held = given[named[name]] if name in named else rule.full_schema.empty_table()
-            typed = held.select([field.name for field in rule.full_schema]).cast(rule.full_schema)
-            typed = typed.take(pa.array(last_rows(typed, rule.key), pa.int64())) if typed.num_rows else typed
-            rows[name] = _ordered(typed, rule)
-        full = _positioned(_defined(_saved(directory, "full", version, version, rows), rules, rules), None, reached)
-    # a reset's full carries the first view before it as any version does: stale until the caller writes this
-    # version's own, never missing (the module's "A first view carried")
-    carried = _carried_first(directory, live)
-    return _finish(directory, _record(version, previous, data_time, [full], [full], None, reached, carried), fits)
+    _refuse_below_live(set_name, cut, version, previous)
+    done = _already(directory, version, fits)
+    if done is None:
+        if previous is not None and version <= previous:
+            raise VersionOvertakenError(set_name, cut, version, previous)
+        with _given(handoff, lent) as given:
+            named = dict(tables)
+            rows = {}
+            for name, rule in rules.items():
+                held = given[named[name]] if name in named else rule.full_schema.empty_table()
+                typed = held.select([field.name for field in rule.full_schema]).cast(rule.full_schema)
+                typed = typed.take(pa.array(last_rows(typed, rule.key), pa.int64())) if typed.num_rows else typed
+                rows[name] = _ordered(typed, rule)
+            saved = _saved(directory, "full", version, version, rows)
+            full = _positioned(_defined(saved, rules, rules), None, reached)
+        # a reset's full carries the first view before it as any version does: stale until the caller writes this
+        # version's own, never missing (the module's "A first view carried")
+        carried = _carried_first(directory, live)
+        record = _record(version, previous, data_time, [full], [full], None, reached, carried)
+        done = _finish(directory, record, fits)
+    return done
 
 
 def _same_full(
@@ -1772,7 +1798,8 @@ def write_file_set_version_job(
     version's ``reached``; a full rebuilt here, ``reached`` alone; the record and the live chain, ``start`` and
     ``reached``. No data file's bytes change with them.
 
-    A version already recorded is answered with its record and nothing written: a second writer stops.
+    A version already recorded is answered with its record and nothing written: a second writer stops. A version
+    below the live one is refused first, never answered from its old record (:func:`_refuse_below_live`).
 
     :param root: the delta files' root
     :ptype root: str
@@ -1814,67 +1841,73 @@ def write_file_set_version_job(
     """
     _require_arrow()
     directory = file_set_dir(Path(root), set_name, cut)
-    done = _already(directory, version)
-    if done is not None:
-        return done
     live = _read_json(directory / _LIVE)
-    if live is None:
-        raise LookupError(f"file set {set_name}/{cut} has no full yet: write one before its deltas")
-    previous = int(live["live"]["version"])
-    if version <= previous:
-        raise VersionOvertakenError(set_name, cut, version, previous)
-    rules = _rules(plans)
-    # decided before anything is saved, so a refused version leaves no file unlisted (the 2026-12-10 dev log: 252
-    # cuts each saved a delta, read their whole full and failed its cast, the delta orphaned)
-    chain, unfit = _fitted(directory, live["live"]["files"], rules)
-    if unfit:
-        raise FileSetRedefinedError(set_name, cut, version, unfit)
-    cleared = dict(clears)
-    unchanged = sorted(set(cleared) - {name for name, _, _ in changes})
-    if unchanged:
-        raise ValueError(f"file set {set_name}/{cut}: prefixes cleared from {unchanged}, which no change names")
-    with _given(handoff, lent) as given:
-        delta = {}
-        for name, rows_name, deletes_name in changes:
-            if name not in rules:
-                raise ValueError(f"file set {set_name}/{cut}: a change to {name!r}, which it does not declare")
-            rows = None if rows_name is None else given[rows_name]
-            deletes = None if deletes_name is None else given[deletes_name]
-            prefixes = _cleared([given[held] for held in cleared.get(name, ())], rules[name])
-            delta[name] = _Change(_delta_rows(rows, deletes, rules[name]), prefixes)
-        saved = _defined(_saved_changes(directory, "d", previous, version, delta, rules), rules, delta)
-        written = [_positioned(saved, start, reached)]
-    chain.append(written[0])
-    full = chain[0]
-    # a bundle for each level whose group the new file filled: singles since the last bundle, then bundles since the
-    # last second-level one, marked or not (a bundle of a marked file is marked: _saved_changes)
-    for level in (1, 2)[:levels]:
-        kind = f"b{level}"
-        since = max(
-            (int(entry["to"]) for entry in chain if _LEVELS.get(entry["kind"]) == level), default=int(full["to"])
-        )
-        group = [entry for entry in chain if _LEVELS.get(entry["kind"]) == level - 1 and int(entry["from"]) >= since]
-        if len(group) < fan_out:
-            break
-        bundle = _combine_files(directory, group, rules)
-        begins = int(group[0]["from"])
-        entry = _defined(_saved_changes(directory, kind, begins, version, bundle, rules), rules, bundle)
-        # a bundle starts where its first delta did and reaches where this version does
-        entry = _positioned(entry, None if reached is None else _pairs_of(group[0], _START_KEY), reached)
-        written.append(entry)
-        chain.append(entry)
-    since_full = sum(int(entry["bytes"]) for entry in chain if _LEVELS.get(entry["kind"]) == 0)
-    if since_full >= full_share * int(full["bytes"]):
-        rows = _merged_full(directory, full, _cover(chain, int(full["to"]), version), rules)
-        entry = _positioned(_defined(_saved(directory, "full", version, version, rows), rules, rules), None, reached)
-        written.append(entry)
-        chain = [entry]
-        log.info(
-            "file set full rebuilt by merge",
-            extra={"extra_data": {"set": set_name, "cut": cut, "version": version, "bytes": entry["bytes"]}},
-        )
-    carried = _carried_first(directory, live)
-    return _finish(directory, _record(version, previous, data_time, written, chain, start, reached, carried))
+    _refuse_below_live(set_name, cut, version, None if live is None else int(live["live"]["version"]))
+    done = _already(directory, version)
+    if done is None:
+        if live is None:
+            raise LookupError(f"file set {set_name}/{cut} has no full yet: write one before its deltas")
+        previous = int(live["live"]["version"])
+        if version <= previous:
+            raise VersionOvertakenError(set_name, cut, version, previous)
+        rules = _rules(plans)
+        # decided before anything is saved, so a refused version leaves no file unlisted (the 2026-12-10 dev log: 252
+        # cuts each saved a delta, read their whole full and failed its cast, the delta orphaned)
+        chain, unfit = _fitted(directory, live["live"]["files"], rules)
+        if unfit:
+            raise FileSetRedefinedError(set_name, cut, version, unfit)
+        cleared = dict(clears)
+        unchanged = sorted(set(cleared) - {name for name, _, _ in changes})
+        if unchanged:
+            raise ValueError(f"file set {set_name}/{cut}: prefixes cleared from {unchanged}, which no change names")
+        with _given(handoff, lent) as given:
+            delta = {}
+            for name, rows_name, deletes_name in changes:
+                if name not in rules:
+                    raise ValueError(f"file set {set_name}/{cut}: a change to {name!r}, which it does not declare")
+                rows = None if rows_name is None else given[rows_name]
+                deletes = None if deletes_name is None else given[deletes_name]
+                prefixes = _cleared([given[held] for held in cleared.get(name, ())], rules[name])
+                delta[name] = _Change(_delta_rows(rows, deletes, rules[name]), prefixes)
+            saved = _defined(_saved_changes(directory, "d", previous, version, delta, rules), rules, delta)
+            written = [_positioned(saved, start, reached)]
+        chain.append(written[0])
+        full = chain[0]
+        # a bundle for each level whose group the new file filled: singles since the last bundle, then bundles since the
+        # last second-level one, marked or not (a bundle of a marked file is marked: _saved_changes)
+        for level in (1, 2)[:levels]:
+            kind = f"b{level}"
+            since = max(
+                (int(entry["to"]) for entry in chain if _LEVELS.get(entry["kind"]) == level), default=int(full["to"])
+            )
+            group = [
+                entry for entry in chain if _LEVELS.get(entry["kind"]) == level - 1 and int(entry["from"]) >= since
+            ]
+            if len(group) < fan_out:
+                break
+            bundle = _combine_files(directory, group, rules)
+            begins = int(group[0]["from"])
+            entry = _defined(_saved_changes(directory, kind, begins, version, bundle, rules), rules, bundle)
+            # a bundle starts where its first delta did and reaches where this version does
+            entry = _positioned(entry, None if reached is None else _pairs_of(group[0], _START_KEY), reached)
+            written.append(entry)
+            chain.append(entry)
+        since_full = sum(int(entry["bytes"]) for entry in chain if _LEVELS.get(entry["kind"]) == 0)
+        if since_full >= full_share * int(full["bytes"]):
+            rows = _merged_full(directory, full, _cover(chain, int(full["to"]), version), rules)
+            entry = _positioned(
+                _defined(_saved(directory, "full", version, version, rows), rules, rules), None, reached
+            )
+            written.append(entry)
+            chain = [entry]
+            log.info(
+                "file set full rebuilt by merge",
+                extra={"extra_data": {"set": set_name, "cut": cut, "version": version, "bytes": entry["bytes"]}},
+            )
+        carried = _carried_first(directory, live)
+        record = _record(version, previous, data_time, written, chain, start, reached, carried)
+        done = _finish(directory, record)
+    return done
 
 
 def write_file_set_first_job(
