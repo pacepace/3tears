@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a host's claim reader sees the items a cell's extraction dropped
+
+**Added:** `ClaimView.dropped`, each item a cell's extraction dropped (#1478), as a `ViewedDroppedClaim`
+(`threetears.evals.kernel.host`, provisional): the model's text and excerpt, its tags, its unit and segment, and the
+failure that dropped it. It defaults to empty, so a view a host builds itself still constructs.
+
+**Changed:** launch reads each claim reader on a third synthetic cell, one whose only listed item was dropped, and
+refuses a reader that fails there.
+
+**Consumers:** a cell with drops is graded over the claims kept, so a host reading counted per unit or as a share over
+`view.claims` alone is over a smaller population than the judge listed. Withhold it on a cell with `view.dropped`, or
+count the drops as the grounded share does, and raise the measure's `definition_revision`.
+
 ### evals: an extracted claim no repair fixes is dropped and counted, not the criterion lost (#1478)
 
 **Changed:** an item the claim extraction lists whose excerpt is not in its segment, or whose `restates` quote names
