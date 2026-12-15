@@ -90,7 +90,8 @@ A three-tier data object framework. A uv-workspace monorepo of independently ver
 The layout, every script and how each runs: [docs/dev-workflow.md](docs/dev-workflow.md).
 
 **Always use the scripts** (`./scripts/test.sh`, `test-integration.sh`, `lint.sh`, `typecheck.sh`, `check-all.sh`).
-Never run pytest, ruff or mypy directly. Before a PR: `./scripts/check-all.sh` and `./scripts/test-integration.sh -rs`.
+Never run pytest, ruff or mypy directly. Before a PR: `./scripts/check-all.sh` (it runs the integration suite), or
+`./scripts/check-all.sh --boundary` before a PR into `develop` or `main`, which runs it on YugabyteDB whatever changed.
 
 **When the pool can't take a run** (`test.sh` exits 2, "testament gave no verdict"), stop and tell the person. Never
 rerun a unit-suite package or the whole unit suite with `TESTAMENT=off`, never run `ci-unit-tests.sh` or raw `pytest`

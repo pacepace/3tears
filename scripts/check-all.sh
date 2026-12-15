@@ -4,37 +4,147 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# Run all checks: lint, typecheck, tests, and the dependency-version suites CI's check job runs
-echo "=== Lint ==="
-"$REPO_ROOT/scripts/lint.sh"
-
-echo ""
-echo "=== Typecheck ==="
-"$REPO_ROOT/scripts/typecheck.sh"
-
-echo ""
-echo "=== Tests ==="
-# Exit 2 from test.sh means testament gave no verdict: the pool, this machine's key or its testament
-# release stopped the run (the manifest is pool-only). The suites below don't use the pool, so they
-# still run, and this gate fails at the end saying the unit suite did not run. A failing test (any
-# other status) stops the gate here, as before. docs/testing.md, "When the pool is down".
-unit_status=0
-"$REPO_ROOT/scripts/test.sh" || unit_status=$?
-if [ "$unit_status" -ne 0 ] && [ "$unit_status" -ne 2 ]; then
-    exit "$unit_status"
+# Run all checks: lint, typecheck, tests, and the dependency-version suites CI's check job runs.
+#
+# Usage: ./scripts/check-all.sh [--boundary]
+#   --boundary   the gate before a pull request into develop or main: the integration suite runs on YugabyteDB too,
+#                whatever the branch changed. Without it, the YugabyteDB suites run only when the branch's changes
+#                reach the database (scripts/test-integration.sh, scripts/gate_scope.py).
+#
+# The unit and integration suites run on the testament pool, so this machine only waits for them: they are sent
+# first, and run while lint, typecheck and the local suites (the MCP SDK floors, the OpenTelemetry floor, the
+# sidecar) run here one after another, since those share this machine's cores. Each pool run writes to a log of its
+# own, printed whole when it ends. A red anywhere ends the gate at once with its status, and stops what is still
+# running, so a failure is not held behind the slowest suite.
+BOUNDARY=""
+for arg in "$@"; do
+    case "$arg" in
+        --boundary) BOUNDARY=1 ;;
+        *)
+            echo "check-all.sh: unknown argument '$arg' (usage: ./scripts/check-all.sh [--boundary])" >&2
+            exit 2
+            ;;
+    esac
+done
+if [ -n "$BOUNDARY" ]; then
+    export THREETEARS_GATE=boundary
 fi
 
-# The integration suite, on the pool only: on PostgreSQL, then again on YugabyteDB (each with its speed tests;
-# test-integration.sh runs the four suites in turn, and a red in any outranks another's no verdict). The same rule:
-# exit 2 is no verdict, reported at the end; any other failure stops the gate here. Where the pool route is not taken (no testament, CI, TESTAMENT=off),
-# test-integration.sh would run the suite here through testcontainers -- about an hour, or, without Docker,
-# every test skipped and the gate green -- so the gate does not run it, and fails at the end saying so. A
-# local run stays a choice made with test-integration.sh itself. The docker and secrets tests
-# (`test-integration.sh --here`) are not part of the gate: they need Docker or a credential, and a change
-# that touches what they cover runs them on purpose (CLAUDE.md, "Scripts").
-echo ""
-echo "=== Tests (integration suite on PostgreSQL and YugabyteDB, on the pool) ==="
-integration_status=0
+LOGS="$(mktemp -d "${TMPDIR:-/tmp}/check-all.XXXXXX")"
+#: the pool runs still going, by name: their pids
+POOL_NAMES=()
+POOL_PIDS=()
+
+# stop process $1 and everything it started, children first (test.sh starts testament, which holds the pool's run)
+stop_tree() {
+    local child
+    for child in $(pgrep -P "$1" 2>/dev/null); do
+        stop_tree "$child"
+    done
+    kill "$1" 2>/dev/null || true
+}
+cleanup() {
+    local pid
+    for pid in ${POOL_PIDS+"${POOL_PIDS[@]}"}; do
+        [ -z "$pid" ] || stop_tree "$pid"
+    done
+    rm -rf "$LOGS"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# start pool run $1 (its name) as the command after it, its output and exit status to its own files
+start_pool() {
+    local name="$1"
+    shift
+    (
+        status=0
+        "$@" >"$LOGS/${name}.log" 2>&1 || status=$?
+        echo "$status" >"$LOGS/${name}.status"
+    ) &
+    POOL_NAMES+=("$name")
+    POOL_PIDS+=("$!")
+}
+
+# Exit 2 from a pool run means testament gave no verdict: the pool, this machine's key or its testament release
+# stopped the run (the manifest is pool-only). The gate goes on, and fails at the end saying which suite did not run.
+# Any other non-zero status is a red: the gate stops at once with it. docs/testing.md, "When the pool is down".
+unit_status=""
+integration_status=""
+
+# print a finished pool run's log and record its status; a red ends the gate
+finish_pool() {
+    local index="$1" name="${POOL_NAMES[$1]}" status
+    status="$(cat "$LOGS/${name}.status")"
+    wait "${POOL_PIDS[$index]}" 2>/dev/null || true
+    # reaped: its pid may be reused, so the exit trap must not signal it
+    POOL_PIDS[index]=""
+    echo ""
+    case "$name" in
+        unit) echo "=== Tests (unit suite, on the pool): exit ${status} ===" ;;
+        integration) echo "=== Tests (integration suite, on the pool): exit ${status} ===" ;;
+    esac
+    cat "$LOGS/${name}.log"
+    case "$name" in
+        unit) unit_status="$status" ;;
+        integration) integration_status="$status" ;;
+    esac
+    if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+        echo "" >&2
+        echo "=== ${name} suite failed (exit ${status}); stopping the gate ===" >&2
+        exit "$status"
+    fi
+}
+
+# print every pool run that has finished; with $1 = wait, block until all have
+collect_pool() {
+    local index pending
+    while :; do
+        pending=""
+        for index in "${!POOL_NAMES[@]}"; do
+            [ -n "${POOL_PIDS[$index]}" ] || continue
+            if [ -e "$LOGS/${POOL_NAMES[$index]}.status" ]; then
+                finish_pool "$index"
+            else
+                pending=1
+            fi
+        done
+        if [ -z "$pending" ] || [ "${1:-}" != "wait" ]; then
+            return 0
+        fi
+        sleep 1
+    done
+}
+
+# a local step: run it here, its output as it comes; a red ends the gate (after any pool run that already finished
+# red, which collect_pool reports first)
+local_step() {
+    local title="$1" status=0
+    shift
+    collect_pool
+    echo ""
+    echo "=== ${title} ==="
+    "$@" || status=$?
+    if [ "$status" -ne 0 ]; then
+        collect_pool
+        echo "" >&2
+        echo "=== ${title} failed (exit ${status}); stopping the gate ===" >&2
+        exit "$status"
+    fi
+}
+
+echo "=== Tests (unit suite, on the pool): sent ==="
+start_pool unit "$REPO_ROOT/scripts/test.sh"
+
+# The integration suite, on the pool only: on PostgreSQL with its speed tests, and on YugabyteDB where the branch's
+# changes reach the database or the gate is the boundary's (test-integration.sh sends its suites at once, and a red in
+# any outranks another's no verdict). Where the pool route is not taken (no testament, CI, TESTAMENT=off),
+# test-integration.sh would run the suite here through testcontainers -- about an hour, or, without Docker, every test
+# skipped and the gate green -- so the gate does not run it, and fails at the end saying so. A local run stays a choice
+# made with test-integration.sh itself. The docker and secrets tests (`test-integration.sh --here`) are not part of the
+# gate: they need Docker or a credential, and a change that touches what they cover runs them on purpose (CLAUDE.md,
+# "Scripts").
 integration_skipped=""
 if ! command -v testament >/dev/null 2>&1; then
     integration_skipped="testament is not on PATH"
@@ -44,38 +154,34 @@ elif [ "${TESTAMENT:-}" = "off" ]; then
     integration_skipped="TESTAMENT=off"
 fi
 if [ -n "$integration_skipped" ]; then
-    echo "not run: ${integration_skipped}" >&2
+    echo "=== Tests (integration suite): not run: ${integration_skipped} ===" >&2
 else
-    "$REPO_ROOT/scripts/test-integration.sh" -rs || integration_status=$?
-    if [ "$integration_status" -ne 0 ] && [ "$integration_status" -ne 2 ]; then
-        exit "$integration_status"
-    fi
+    echo "=== Tests (integration suite, on the pool): sent ==="
+    start_pool integration "$REPO_ROOT/scripts/test-integration.sh" -rs
 fi
 
+local_step "Lint" "$REPO_ROOT/scripts/lint.sh"
+local_step "Typecheck" "$REPO_ROOT/scripts/typecheck.sh"
 # CI's check job runs this; it stays local because it overlays the MCP SDK floors on the locked environment.
-echo ""
-echo "=== Tests (the MCP packages at their SDK floors) ==="
-"$REPO_ROOT/scripts/test-mcp-floor.sh" -q
-
+local_step "Tests (the MCP packages at their SDK floors)" "$REPO_ROOT/scripts/test-mcp-floor.sh" -q
 # CI's check job runs this; it stays local because it pins observe's OpenTelemetry floors in an isolated env.
-echo ""
-echo "=== Tests (observe at its OpenTelemetry floor) ==="
-"$REPO_ROOT/scripts/test-otel-floor.sh" -q
-
+local_step "Tests (observe at its OpenTelemetry floor)" "$REPO_ROOT/scripts/test-otel-floor.sh" -q
 # The sidecar has its own venv (nodriver is AGPL and never enters the workspace one), so the
 # workspace suite carries --ignore for it. Ruff still formats its source, and mypy still does not
 # check it, which left a window where an autofix could write a syntax error that every gate
 # reported as clean. This closes it.
-echo ""
-echo "=== Tests (nodriver sidecar) ==="
-"$REPO_ROOT/scripts/test-sidecar.sh"
+local_step "Tests (nodriver sidecar)" "$REPO_ROOT/scripts/test-sidecar.sh"
 
-if [ "$unit_status" -eq 2 ] || [ "$integration_status" -eq 2 ] || [ -n "$integration_skipped" ]; then
+echo ""
+echo "=== Waiting for the pool runs ==="
+collect_pool wait
+
+if [ "$unit_status" -eq 2 ] || [ "${integration_status:-0}" -eq 2 ] || [ -n "$integration_skipped" ]; then
     echo ""
     if [ "$unit_status" -eq 2 ]; then
         echo "=== Unit suite NOT run: testament gave no verdict (exit 2). ===" >&2
     fi
-    if [ "$integration_status" -eq 2 ]; then
+    if [ "${integration_status:-0}" -eq 2 ]; then
         echo "=== Integration suite NOT run: testament gave no verdict (exit 2). ===" >&2
     fi
     if [ -n "$integration_skipped" ]; then

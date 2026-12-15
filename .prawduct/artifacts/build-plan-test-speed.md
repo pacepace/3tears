@@ -41,10 +41,13 @@ GitHub's shared runner, and a serial `check` that stops at the unit verdict befo
 
 **Decisions (mine, flagged for the boundary review):**
 1. "Touches a database path": the branch's own changes (commits past the nearest of `origin/develop`,
-   `origin/evals/main` and `origin/main`, plus uncommitted changes) touch any of: a `migrations/` directory under a
-   package's `src/`, `packages/core/src/threetears/core/backends/`, `packages/core/src/threetears/core/ddl/`,
-   `tests/pg_template.py`, `tests/integration/`, any `*.sql`, or `.testament.toml`. The nearest base, not develop,
-   because an evals branch is thousands of commits past develop and would always match.
+   `origin/evals/main` and `origin/main`, plus staged, unstaged and untracked changes) touch any of: a `migrations/`
+   directory under a package's `src/`, `packages/core/src/threetears/core/{backends,ddl,testing}/`,
+   `tests/pg_template.py`, `tests/require_services.py`, `tests/integration/`, a package's `tests/integration/`, any
+   `*.sql`, `.testament.toml`, or a test file marking a test `integration` wherever it lives (read by
+   `scripts/integration_marks.py`). The nearest base, not develop, because an evals branch is thousands of commits past
+   develop and would always match. When it cannot tell, the suites run. Known gap: SQL composed in a package's
+   collection modules outside those paths; the nightly and boundary runs cover it.
 2. The rule lives in one place (a function in `scripts/test-integration.sh` that `--dry-run` prints), so a test can
    hold it without the pool.
 3. The release-records reds (`test_api_surface`'s newest-tag checks, the changelog ledger) are **not** changed. My

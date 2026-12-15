@@ -37,7 +37,11 @@ package run stays a path, which also works locally.
 
 Run everything at the gates: before you open a PR (`./scripts/check-all.sh`, which runs
 `./scripts/test.sh` and the suites below that it does not), and on the integration branch before it
-merges into `develop`. CI runs everything on every PR as well.
+merges into `develop` (`./scripts/check-all.sh --boundary`, which adds the YugabyteDB suites whatever
+changed). CI runs everything on every PR as well. check-all sends the unit and integration suites to
+the pool first and runs lint, typecheck and the local suites while they run: they wait on the pool's
+runners, not this machine, so one after another only adds their waits up. A red anywhere ends it at
+once with its status and stops what is still running.
 
 `check-all.sh` also runs the two suites CI's `check` job runs beside the unit suite:
 `./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp
@@ -395,8 +399,16 @@ it covers two suites out of three.
 ### On YugabyteDB
 
 The platform runs on YugabyteDB, and 3tears supports PostgreSQL and YugabyteDB equally, so the suite and its speed
-tests run again on YugabyteDB, after the PostgreSQL ones and over the same paths: `[suites.integration_yugabyte]` and
-`[suites.integration_yugabyte_timing]` (exclusive, as above). They set `THREETEARS_TEST_ENGINE=yugabyte`, and each test
+tests run again on YugabyteDB, beside the PostgreSQL ones and over the same paths: `[suites.integration_yugabyte]` and
+`[suites.integration_yugabyte_timing]` (exclusive, as above).
+
+They cost about three times the whole unit suite a run, so `test-integration.sh` sends them only when they can find
+something the PostgreSQL run cannot: when the branch's changes reach the database (SQL, a migration, a backend or DDL
+module, the database test harness, an integration test; `scripts/gate_scope.py` holds the list and reads the branch
+against the nearest of `origin/develop`, `origin/evals/main` and `origin/main`), when asked (`--yugabyte`), and at the
+boundary (`check-all.sh --boundary`, before a PR into develop or main). It says which, and why, on every run. SQL
+composed inside a package's collection or store modules outside those paths is not seen; the boundary and CI's nightly
+YugabyteDB run over develop and evals/main take it. They set `THREETEARS_TEST_ENGINE=yugabyte`, and each test
 process's `db_container` is then a one-node YugabyteDB cluster of its own, started as child processes by
 `threetears.core.testing.services.running_yugabyte`:
 
@@ -415,8 +427,9 @@ the integration tests that never reach `db_container` (directly or through a fix
 PostgreSQL run leaves out. The cluster's tcmalloc runs without per-CPU caches (they corrupt its heap on some arm64
 kernels, yugabyte-db #33458); a start whose servers run them fails.
 
-`test-integration.sh` exits with the first red of the four suites; a red outranks another suite's no verdict (2), and
-with no red a 2 is the run's. A run of one suite: `./scripts/test.sh --suite integration_yugabyte <paths>`.
+`test-integration.sh` sends its suites to the pool at once and prints each one's output whole when it ends. It exits
+with the first red of the suites in their order (integration, its timing suite, then the YugabyteDB pair); a red
+outranks another suite's no verdict (2), and with no red a 2 is the run's. A run of one suite: `./scripts/test.sh --suite integration_yugabyte <paths>`.
 
 Off the pool, a run naming YugabyteDB names its server: `THREETEARS_TEST_ENGINE=yugabyte
 THREETEARS_TEST_POSTGRES_URL=postgresql://yugabyte@127.0.0.1:5433/<database>` against a local `yugabyted`.
