@@ -368,3 +368,10 @@ merged. Changes the develop PR needs are made on the develop branch and merged i
 and closes them (B), or waits for them (C), the owner: "path B is better". Asked (2) whether #1461 (core and
 enforcement long poles, stacked on the evals mega-PR #1447) moves onto develop as a follow-up so it is not blocked on
 evals, the owner: "agreed".
+
+**2026-12-15 (#1461's two parts).** Most of #1461 changes code that exists only on the evals line. Asked (1) whether its
+develop part (the private-binding and public-API scan speed-ups and the worker-process testament declines, moved onto
+develop as perf/test-long-poles-develop) folds into the test-speed PR or stays a follow-up PR, the owner: "yes A is
+cleaner" (fold it in). Asked (2) whether its evals-line part (copy-follower keys off the loop, the held-cap and
+100,000-key tests at scale) is carried into evals/main with the evals branch, #1461 closing once both parts land, the
+owner: "yes carry into evals/main".
