@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### mcp: a tool over a `functools.partial` reads its annotations in the wrapped function's module, and a module's source is parsed once
+
+**Fixed** (hub CI, 2026-12-14). A handler that was a `functools.partial` has no `__globals__`, and its module is
+`functools`, so a text annotation was read by `functools`' imports: all of `functools.py` parsed and walked once per
+tool, on the event loop (the hub's start held it 0.64 s in one turn, 50 tools = 50 parses), and a `CallContext` imported
+for type checking went unfound. `McpTool` now sees through `partial`, `partialmethod` and nested partials to the wrapped
+function and reads its module, and reads each module's imports from its source at most once per process. No caller
+change; a bound method or plain function is read as before.
+
 ### core: every timestamptz column a copy and its delta files hold is in one spelling, its key's or not
 
 **Fixed** (cobalt dev, 2026-12-14; owner ruling the same day). A column outside the key kept the spelling of the path
