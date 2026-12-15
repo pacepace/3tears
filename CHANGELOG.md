@@ -19,6 +19,13 @@ its fake clock.
 package's public names (tab completion, introspection) sees a lazily served one only after it is read: read `__all__`. `threetears.mcp` lists its grant-store
 names only where its `grants` extra is installed.
 
+### models: a subscription chat model's class is built once a process (#1548)
+
+`create_subscription_chat` built a new pydantic subclass of `ClaudeCodeChatModel` on every call, about 0.3 s of CPU
+spent on the caller's event loop each time. The class is now built once a process, and it reads
+`claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
+or swapped after a model was made is the one that model runs.
+
 ### core: the loop-stall guard counts no time a turn spends in a module's first import
 
 `threetears.core.testing.loop_stall` takes the CPU a turn spends running an import that loads a module off that turn
