@@ -361,7 +361,9 @@ shared; the shape is the host's.
 **Rejected: opaque inputs.** An engine whose inputs are bare hashes writes analyses saying "component 3
 moved". So a registration carries prose, and apparatus that is a dimension of the rig without `confounds` prose
 is refused: "a bare name is a label". An apparatus input taken out of the rig (`no_rig_coordinate`, the spend
-ceiling) states why instead, and splits no cell. The same rule applies one level out: an engine-owned field meaning repeats to one consumer
+ceiling) states why instead, and splits no cell. One the engine declares (`no_confound`, the `replicate` an arm is set
+up again at) is the mirror: it splits a cell only where a run recorded it above its first level, states why no
+confound scan reads it, and is left out of the host declarations digest, so adding it moved no stored fingerprint. The same rule applies one level out: an engine-owned field meaning repeats to one consumer
 and a retrieval window to another became `intended_repetitions`, and the engine's caveat kinds are open
 to host additions.
 

@@ -41,6 +41,7 @@ from datetime import datetime
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
+from threetears.evals.analysis.aa_check import AaPair, aa_checks, aa_pairs
 from threetears.evals.analysis.aspects import aspect_view
 from threetears.evals.analysis.agreement import (
     judge_agreement,
@@ -98,6 +99,7 @@ from threetears.evals.schema.models import (
     CalibrationRating,
     EvalResult,
     MeasureDeclaration,
+    replicate_of,
 )
 from threetears.evals.analysis.bundle.caps import (
     capped,
@@ -129,6 +131,7 @@ from threetears.evals.analysis.bundle.measures import (
 )
 from threetears.evals.analysis.bundle.design import (
     read_apparatus_levels,
+    read_unconfounded_levels,
     group_runs_by_arm,
     campaign_design,
     declared_level_names,
@@ -391,6 +394,11 @@ def assemble_context_bundle(
 ) -> AnalysisContextBundle:
     """Assemble the closed context bundle for a campaign's runs.
 
+    **Its A/A checks are the campaign's.** An arm set up again is read as one family over every aspect
+    (:func:`~threetears.evals.analysis.aa_check.aa_checks`), so a bundle holds its checks where that family is this
+    aspect's alone, a campaign of one aspect; a campaign of several fills every aspect's in
+    :func:`assemble_aspects`, and an aspect of it assembled here alone holds none.
+
     Loads the campaign's member runs + their results from the campaign's own
     ``scope_id`` — the only scope its members can live in — composes the ``reporting`` lenses
     over them, derives the coverage map and telemetry rollup, pulls the subject's
@@ -430,6 +438,49 @@ def assemble_context_bundle(
         :data:`~threetears.evals.analysis.reads.BUNDLE_READ_BUDGET` results by their matrices (refused before any
         result is read), or their read returned more than it.
     """
+    bundle, pairs = _assembled(campaign, aspect=aspect, storage=storage, insights_as_of=insights_as_of, profile=profile)
+    if len(campaign.aspects) <= 1 and pairs:
+        (bundle.checks,) = aa_checks([pairs])
+    return bundle
+
+
+def assemble_aspects(
+    campaign: EvalCampaign,
+    *,
+    storage: CampaignReadStore,
+    insights_as_of: str | None = None,
+    profile: HostProfile,
+) -> list[AnalysisContextBundle]:
+    """Assemble every aspect's bundle of a campaign, in its order, each holding its A/A checks: each aspect as
+    :func:`assemble_context_bundle` assembles it, and every arm set up again read as one family over every aspect
+    (:func:`~threetears.evals.analysis.aa_check.aa_checks`), corrected here once.
+
+    :param campaign: The campaign.
+    :param storage: Eval storage — the read surface for runs, results, and insights.
+    :param insights_as_of: The insight ledger's cutoff, as :func:`assemble_context_bundle` reads it.
+    :param profile: The host whose vocabulary this reads.
+    :return: The aspects' bundles, in the campaign's order.
+    """
+    assembled = [
+        _assembled(campaign, aspect=aspect.label, storage=storage, insights_as_of=insights_as_of, profile=profile)
+        for aspect in campaign.aspects
+    ]
+    if any(pairs for _bundle, pairs in assembled):
+        for (bundle, _pairs), checks in zip(assembled, aa_checks([pairs for _bundle, pairs in assembled]), strict=True):
+            bundle.checks = checks
+    return [bundle for bundle, _pairs in assembled]
+
+
+def _assembled(
+    campaign: EvalCampaign,
+    *,
+    aspect: str | None,
+    storage: CampaignReadStore,
+    insights_as_of: str | None,
+    profile: HostProfile,
+) -> tuple[AnalysisContextBundle, list[AaPair]]:
+    """One aspect's bundle, as :func:`assemble_context_bundle` documents it, with no A/A check, and its arms set up
+    again, tested and not yet corrected."""
     view = aspect_view(campaign, aspect)
     declared = view.declared
     declared_design = declared.design if declared is not None else None
@@ -468,6 +519,14 @@ def assemble_context_bundle(
     refuse_pooled_revisions((run.template_id for run in runs), templates.get, what=f"campaign {view.name!r}")
     # When the campaign's design froze: its earliest member run, archived ones included.
     first_run_at = min((run.created_at for run in loaded.values()), default=None)
+    # An arm set up again on purpose (a replicate above 1) is read against its first set-up by the A/A check alone:
+    # pooled into the arm it would split it over two rigs, which leaves the arm no reading, so every lens below reads
+    # the first set-ups and the check reads the rest (`aa_checks`).
+    # Every resolved member is listed as one (the bundle's `run_ids`), the second set-ups too, so whoever counts a
+    # campaign's runs counts every run it holds.
+    member_ids = [run.id for run in runs]
+    again = [run for run in runs if replicate_of(run.apparatus_settings) > 1]
+    runs = [run for run in runs if replicate_of(run.apparatus_settings) == 1]
     # Before any lens reads a descriptor: each host measure is read as its runs were launched to read it, not as
     # whoever reads the campaign now declares it, so every lens below reads one set of declarations.
     profile, launch_declarations = _as_launched(runs, profile)
@@ -479,7 +538,7 @@ def assemble_context_bundle(
     # then in the same call as the resolved members': one read of results however many runs the campaign holds.
     read_archived = bool(declared_control.variant_keys and archived)
     every_result: dict[str, list[ResultView]] = {
-        run_id: [] for run_id in (*run_ids, *(archived if read_archived else ()))
+        run_id: [] for run_id in (*run_ids, *(archived if read_archived else ()), *(run.id for run in again))
     }
     # Held to the read tier's budget before any result is read, as the aggregates are: the bundle holds every result it
     # reads at once, so past its budget it is refused, never assembled in part. The estimate is each run's matrix, off
@@ -515,7 +574,7 @@ def assemble_context_bundle(
         [result.scored_at for run_id in run_ids for result in every_result[run_id]]
     )
     results_by_run: dict[str, list[ResultView]] = {
-        run_id: sorted(every_result[run_id], key=lambda r: r.id) for run_id in run_ids
+        run_id: sorted(every_result[run_id], key=lambda r: r.id) for run_id in (*run_ids, *(run.id for run in again))
     }
     # Before anything reads them: a classifier's failure is a miss in every rate, not absent from them all.
     results_by_run = failures_as_misses(results_by_run)
@@ -531,6 +590,8 @@ def assemble_context_bundle(
         run_id: withhold_contended_latency(run_results, profile.measures)
         for run_id, run_results in results_by_run.items()
     }
+    # The runs set up again keep their results apart, read as the first set-ups' are, by the A/A check alone.
+    again_results = {run.id: results_by_run.pop(run.id) for run in again}
     results = [result for run in runs for result in results_by_run[run.id]]
 
     # ``archived_run_ids=None`` is true here, not a default: archived members were removed
@@ -620,7 +681,10 @@ def assemble_context_bundle(
     # The cell algebra, over observations rather than runs. Independent of `design`, which is
     # the point: a cell is what pools, and pooling must not depend on whether anyone designated
     # a control.
-    apparatus_classes = classify_apparatus(runs, apparatus_levels)
+    # A run set up again on purpose (a replicate above 1) is a class of its own; every other run keeps its class.
+    apparatus_classes = classify_apparatus(
+        runs, apparatus_levels, read_unconfounded_levels(runs, results_by_run, profile=profile)
+    )
     observations, variant_index = observations_of(
         runs, results_by_run, apparatus_classes, scope_id=scope_id, profile=profile
     )
@@ -714,7 +778,7 @@ def assemble_context_bundle(
         behavior=view.behavior,
         template_id=view.template_id,
         scope_id=scope_id,
-        run_ids=run_ids,
+        run_ids=member_ids,
         unresolved_run_ids=unresolved,
         archived_run_ids=archived,
         model_versions=model_versions(runs, projection.records),
@@ -1003,6 +1067,48 @@ def assemble_context_bundle(
         redrawn=redrawn_cells(results),
         first_result_at=first_result_at,
     )
+    pairs: list[AaPair] = []
+    if again:
+        pairs = aa_pairs(
+            declared,
+            control=design.control_arm.variant_key if design.control_arm is not None else None,
+            first=runs,
+            again=again,
+            results_by_run={**results_by_run, **again_results},
+            class_of_run={
+                **{run_id: klass.apparatus_class_id for run_id, klass in apparatus_classes.items()},
+                **{
+                    run_id: klass.apparatus_class_id
+                    for run_id, klass in classify_apparatus(
+                        again,
+                        read_apparatus_levels(again, again_results, profile=profile),
+                        read_unconfounded_levels(again, again_results, profile=profile),
+                    ).items()
+                },
+            },
+            records=[
+                *projection.records,
+                *project_score_records(
+                    again,
+                    [result for run in again for result in again_results[run.id]],
+                    known_run_ids={run.id for run in again},
+                    archived_run_ids=None,
+                    profile=profile,
+                ).records,
+            ],
+            served={
+                result_id: served_level(reading)
+                for result_id, reading in served_models(
+                    [*results, *(result for run in again for result in again_results[run.id])],
+                    attested_served_models([*runs, *again]),
+                ).items()
+            },
+            catalog=bundle.measure_catalog,
+            measures_judged=bundle.judged_measures,
+            profile=profile,
+            run_margins=bundle.run_margins,
+            rubric_threshold=profile.bars.pass_threshold(view.behavior),
+        )
     # The judge checked against itself, in the judge's own table only: each judged arm's re-score noise and each
     # paired judged contrast's share of it, filled last so no other section copies them.
     bundle.judged_measures, bundle.multiple_comparisons = with_rescore_noise(
@@ -1092,7 +1198,7 @@ def assemble_context_bundle(
         retracted_insights=retracted,
         claim_reads=claim_reads,
     )
-    return bundle
+    return bundle, pairs
 
 
 def _checked_claim_reads(reads: Sequence[ClaimRead], results: Sequence[ResultView]) -> list[ClaimRead]:
@@ -1369,6 +1475,7 @@ def _run_margins(runs: Sequence[EvalRun]) -> tuple[dict[str, float], str | None]
 
 
 __all__ = [
+    "assemble_aspects",
     "assemble_context_bundle",
     "CampaignReadStore",
     "MeasureCollection",

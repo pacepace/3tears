@@ -50,6 +50,7 @@ from threetears.evals.ops import (
 )
 from threetears.evals.run import EvalLaunch, LaunchSettings
 from threetears.evals.schema import (
+    REPLICATE,
     LatencyMetrics,
     CaseSetRef,
     EvalRun,
@@ -813,9 +814,15 @@ def _results(
 
 
 def _completed_slots(
-    storage: EvalStorage, schedule: EvalSchedule, *, later_judge: str, concurrent: bool = False
+    storage: EvalStorage,
+    schedule: EvalSchedule,
+    *,
+    later_judge: str,
+    concurrent: bool = False,
+    later_settings: dict[str, Any] | None = None,
 ) -> None:
-    """A completed slot with its run, then a launched slot whose launch has just completed a costlier run."""
+    """A completed slot with its run, then a launched slot whose launch has just completed a costlier run, recorded
+    with ``later_settings`` as its apparatus settings where given."""
     earlier = make_eval_run(
         id="run-a",
         scope_id=_WATCH_SCOPE,
@@ -832,6 +839,7 @@ def _completed_slots(
         judge_model=later_judge,
         launch_group_id="launch-b",
         created_at="2026-11-29T06:00:00+00:00",
+        **({"apparatus_settings": later_settings} if later_settings is not None else {}),
     )
     for run, cost in ((earlier, 0.01), (later, 0.05)):
         storage.save_eval_run(run)
@@ -934,12 +942,20 @@ async def _settle_watched(
     thresholds: dict[str, MeasureThreshold] | None = None,
     store: InMemoryDocumentStore | None = None,
     concurrent: bool = False,
+    later_settings: dict[str, Any] | None = None,
 ) -> tuple[_Alerts, _Outcomes]:
     clock = _Clock(_START.replace(hour=6, minute=40))
     host = _host(clock, store=store)
     storage = host.eval_host.storage
     schedule = off_loop(_watched_schedule, storage, measures, thresholds or {})
-    off_loop(_completed_slots, storage, schedule, later_judge=later_judge, concurrent=concurrent)
+    off_loop(
+        _completed_slots,
+        storage,
+        schedule,
+        later_judge=later_judge,
+        concurrent=concurrent,
+        later_settings=later_settings,
+    )
     if hand_run_between:
         off_loop(_hand_run_between, storage)
     alerts, outcomes = _Alerts(), _Outcomes()
@@ -1179,6 +1195,30 @@ async def test_a_moved_judge_is_reported_as_a_boundary_and_no_regression_is_read
     (boundary,) = outcomes.outcomes
     assert boundary.outcome == "boundary" and boundary.run_ids == ["run-b"]
     assert "judge_model" in boundary.reason
+
+
+async def test_a_run_recording_its_first_set_up_draws_no_boundary_from_one_stored_before_it_was_recorded() -> None:
+    """Every launch now records ``replicate: 1``; the schedule's previous run, stored before, records none. Both are
+    the arm's first set-up, so no boundary is drawn and the regression is still watched across them."""
+    alerts, outcomes = await _settle_watched(
+        measures=("cost_usd",), later_judge="judge-a", later_settings={REPLICATE: 1}
+    )
+
+    assert [outcome.outcome for outcome in outcomes.outcomes] == []
+    assert [(alert.measure, alert.run_id, alert.previous_run_id) for alert in alerts.alerts] == [
+        ("cost_usd", "run-b", "run-a")
+    ]
+
+
+async def test_a_moved_host_setting_still_draws_a_boundary() -> None:
+    """The replicate at 1 is the only setting left out: a host's own setting moved is a boundary as before."""
+    alerts, outcomes = await _settle_watched(
+        measures=("cost_usd",), later_judge="judge-a", later_settings={REPLICATE: 1, "grader_version": "v2"}
+    )
+
+    assert alerts.alerts == []
+    (boundary,) = outcomes.outcomes
+    assert boundary.outcome == "boundary" and "apparatus_settings" in boundary.reason
 
 
 def test_a_declaration_names_a_valid_cadence() -> None:

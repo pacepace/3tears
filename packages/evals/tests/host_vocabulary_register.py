@@ -24,6 +24,7 @@ __all__ = ["CEILINGS"]
 CEILINGS: dict[str, dict[str, int]] = {
     "__init__.py": {},
     "analysis/__init__.py": {},
+    "analysis/aa_check.py": {},
     "analysis/agreement.py": {},
     "analysis/blind_read.py": {},
     "analysis/claim_read.py": {},

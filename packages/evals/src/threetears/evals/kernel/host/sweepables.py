@@ -19,7 +19,8 @@ reads its whole vocabulary from one import.
 **The list is the host's; the algebra is the engine's.** This module ships the *classification*
 (``lever`` / ``apparatus`` / ``label``), the same/differs/unknown algebra, and the registration
 rules. It does not ship the inputs. :data:`SHARED_CORE` holds only what every LLM product has —
-models, a judge, a simulator, a cost ceiling — and everything else arrives from a host adapter.
+models, a judge, a simulator, a cost ceiling, which set-up of its arm a run is — and everything else arrives from a
+host adapter.
 The test is not "is this product-specific" but *would a second product have this concept under a
 different name, or not at all?*
 
@@ -64,7 +65,7 @@ from threetears.evals.schema.values import (
     Scale,
     SweepableValue,
 )
-from threetears.evals.schema.models import ROLE_MODEL_ORIGINS
+from threetears.evals.schema.models import REPLICATE, ROLE_MODEL_ORIGINS, replicate_of
 
 if TYPE_CHECKING:
     from threetears.evals.kernel.result_reading import ResultView
@@ -226,6 +227,22 @@ class Sweepable:
     Prose rather than a bool for the reason :attr:`no_own_coordinate` is: taking an input out of the rig is how a
     host stops the engine from naming a difference in it, so saying why has to cost a sentence. Valid on
     ``apparatus`` only, and refused beside :attr:`confounds`, which nothing would read.
+    """
+
+    no_confound: str | None = None
+    """Why this ``apparatus`` input is a coordinate of the rig that no confound scan names: the mirror of
+    :attr:`no_rig_coordinate`.
+
+    An input carrying this splits a cell and is never a rival explanation: it is set on purpose to make a run a test
+    setup of its own, so two runs that differ in it are read against each other as a check of the rig, never as a
+    difference that clouds a comparison. It enters the apparatus class where a run recorded it, and only there: its
+    blank (the reader's ``None``) is its first level, which every run made before the input existed was, so a run that
+    never moved it keeps the class it always had. No confound list, coverage row, divergence, factor-aliasing read or
+    bisection names it, and the host declarations digest leaves it out, since the partition it makes is carried by
+    the runs themselves. The engine's ``replicate`` is the case it exists for (:data:`REPLICATE`).
+
+    Prose for the reason :attr:`no_rig_coordinate` is. Valid on ``apparatus`` only, and refused beside
+    :attr:`confounds`, :attr:`no_rig_coordinate` and :attr:`indeterminate_when_blank`, which would each contradict it.
     """
 
     open_family: str | None = None
@@ -422,11 +439,13 @@ class Sweepable:
     def rig_dimension(self) -> bool:
         """Whether this input is a dimension of the rig: apparatus, and not taken out of it by
         :attr:`no_rig_coordinate`. The one rule the apparatus class, the confound scans and the host declarations
-        digest read, so none can disagree about which inputs split a cell.
+        digest read, so none can disagree about which inputs split a cell. An input carrying :attr:`no_confound` is
+        not one: it enters the class only where a run recorded it, through
+        :attr:`SweepableRegistry.unconfounded_coordinates`, and nothing that reads these names it.
 
         :return: True for a rig dimension.
         """
-        return self.role == "apparatus" and self.no_rig_coordinate is None
+        return self.role == "apparatus" and self.no_rig_coordinate is None and self.no_confound is None
 
 
 @dataclass(frozen=True)
@@ -631,6 +650,11 @@ class SweepableRegistry(HostAttributed):
                 defects.append(
                     f"{name} is named as a role pin but is not apparatus — a role pin is the rig, and only apparatus states why it confounds"
                 )
+            elif pinned.no_confound is not None:
+                defects.append(
+                    f"{name} is named as a role pin but declares no_confound — a role pin names who filled a seat, which "
+                    "a confound scan reads"
+                )
             elif pinned.no_rig_coordinate is not None:
                 defects.append(
                     f"{name} is named as a role pin but declares no_rig_coordinate — a role pin identifies who filled a "
@@ -785,6 +809,8 @@ class SweepableRegistry(HostAttributed):
         :param declared: The declaration to check.
         :return: One message per defect, empty when the declaration is well-formed.
         """
+        if declared.no_confound is not None:
+            return SweepableRegistry._unconfounded_defects(declared)
         if declared.no_rig_coordinate is None:
             return []
         if declared.role != "apparatus":
@@ -800,6 +826,38 @@ class SweepableRegistry(HostAttributed):
                 "is no dimension of the rig, so the reason would never be read"
             ]
         return []
+
+    @staticmethod
+    def _unconfounded_defects(declared: Sweepable) -> list[str]:
+        """Check a ``no_confound`` coordinate is on apparatus, says why, and carries nothing that contradicts it.
+
+        :param declared: A declaration carrying ``no_confound``.
+        :return: One message per defect, empty when the declaration is well-formed.
+        """
+        name = declared.name
+        assert declared.no_confound is not None  # the caller reads it first
+        if declared.role != "apparatus":
+            return [
+                f"{name!r} is a {declared.role} and declares no_confound — only apparatus is a coordinate of the rig, "
+                "so the waiver says nothing"
+            ]
+        defects: list[str] = []
+        if not declared.no_confound.strip():
+            defects.append(
+                f"{name!r} declares no_confound blank — taking an input out of the confound scans states why"
+            )
+        if declared.confounds:
+            defects.append(f"{name!r} declares no_confound and a confound reason — no scan would ever read the reason")
+        if declared.no_rig_coordinate is not None:
+            defects.append(
+                f"{name!r} declares no_confound and no_rig_coordinate — one keeps it in the rig and the other takes it out"
+            )
+        if declared.indeterminate_when_blank:
+            defects.append(
+                f"{name!r} declares no_confound and indeterminate_when_blank — its blank is its first level, which every "
+                "run before it was, never an absence"
+            )
+        return defects
 
     @staticmethod
     def _mechanism_defects(declared: Sweepable) -> list[str]:
@@ -963,6 +1021,15 @@ class SweepableRegistry(HostAttributed):
         :return: The rig's dimensions.
         """
         return tuple(declared for declared in self._declarations if declared.rig_dimension)
+
+    @property
+    def unconfounded_coordinates(self) -> tuple[Sweepable, ...]:
+        """Every declaration carrying :attr:`Sweepable.no_confound`, in reporting order: coordinates of the rig that
+        enter a run's apparatus class only where the run recorded them, and that no confound scan reads.
+
+        :return: Those declarations; the engine's ``replicate`` among them.
+        """
+        return tuple(declared for declared in self._declarations if declared.no_confound is not None)
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -1531,6 +1598,13 @@ def _is_blank(value: Any) -> bool:
     return isinstance(value, Collection) and len(value) == 0
 
 
+def _replicate(run: EvalRun, _results: Sequence[ResultView]) -> int | None:
+    """Which set-up of its arm a run is, where it is not the first: ``None`` for a run at replicate 1 or recording
+    none, which keeps the class it always had (:attr:`Sweepable.no_confound`)."""
+    replicate = replicate_of(run.apparatus_settings)
+    return None if replicate == 1 else replicate
+
+
 def _max_cost_usd(run: EvalRun, _results: Sequence[ResultView]) -> float | str | None:
     """The spend ceiling in force for a run: the number, :data:`UNCAPPED_SPEND`, or blank.
 
@@ -2006,6 +2080,19 @@ CORE_SWEEPABLES: tuple[Sweepable, ...] = (
         ),
         indeterminate_when_blank=True,
         result_level=True,
+    ),
+    # Which set-up of its arm a run is (`LaunchRequest.replicate`): the arm set up again under the same settings, so
+    # the two runs are two cells and one is read against the other as the A/A check. A coordinate of the rig, never a
+    # rival explanation, so no confound scan reads it; and a run at its first set-up keeps the class it always had.
+    Sweepable(
+        name=REPLICATE,
+        role="apparatus",
+        read=_replicate,
+        reader_prose="which set-up of its arm the run is: the arm run twice, to check the test setup against itself",
+        no_confound=(
+            "a second set-up of an arm is launched on purpose to be read against the first as a check of the test "
+            "setup, so the two differ by design and never cloud a comparison"
+        ),
     ),
     # Indeterminate when blank ONLY for the genuine absence. A null ``max_cost_usd`` has two causes —
     # "the run was uncapped" and "the run's writer recorded no ceiling" — and ``max_cost_usd_origin``

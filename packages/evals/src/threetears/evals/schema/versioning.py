@@ -708,7 +708,14 @@ CORE_SCHEMA_VERSION: int = 15
 #:   tolerance, keeps them and writes them back; it reads the grounded share without the dropped items in its
 #:   denominator, the upper side of what this build reads, and no drop count.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 33
+#: - **v15.34** — a sweep records which set-up of its arm each arm launches as: ``SweepArmArguments.replicate`` (an
+#:   integer from 1, default 1, left out while 1), so a sweep taken up again launches an arm set up again as an A/A
+#:   check as the sweep would have, and an arm stored before it reads as its first set-up, which it was. In no identity,
+#:   key, label key or digest: the run it launches records its replicate on ``EvalRun.apparatus_settings``, which is
+#:   where every read takes it from. An older build reads it under its newer-minor tolerance and writes it back; one
+#:   taking such a sweep up launches the arm as its first set-up.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 34
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

@@ -231,8 +231,22 @@ the simulator model and the request settings it was asked for and sent with (`si
 `simulator_sent_settings`). The per-run cost ceiling (`max_cost_usd`) is declared apparatus too, so a kind can seat
 it, but it is no dimension of the rig (`no_rig_coordinate`): a cap decides when a run may stop, not what it measured,
 so runs that differ only in their cap are one rig and the bisection states the difference as a plain fact.
+Which set-up of its arm a run is (`replicate`) is the opposite case: a coordinate of the rig no confound scan reads
+(`no_confound`). Every launch records it (1 unless the launch set the arm up again), and a run above 1 is a cell of its
+own, read only against its arm's first set-up by the [A/A check](#aa-check), never pooled into the arm and never named
+as a confound, since the two set-ups differ on purpose.
 *Example:* the v1 runs were judged by judge-a and the v2 runs by judge-b: the rig moved, so the report will not pool
 them as one condition.
+
+#### A/A check
+The control (or a candidate) run twice: launched again with `replicate=2`, in the same launch group as the arms it
+should speak for, and its second set-up read against its first on every reading the contrasts read, paired by case, as
+one two-sided family. Whatever separates the two is the test setup's, so a reading where they separated sets aside every
+`improved` contrast the check covers (`identical_arms_separated`), and a quiet check raises nothing. It is `met` only
+where the two are shown equivalent at the reading's declared margin; at a handful of cases it is `undecided`, which is
+no proof the setup is sound. Readers see "the control run twice" and "A/A check".
+*Example:* the control run twice moved field accuracy by 25 points between its two set-ups, so the candidate's
+"improved" field accuracy is set aside: the setup alone moves it that far.
 
 #### Apparatus class
 One configuration of the rig as recorded on the runs (`ApparatusClass`). Two observations pool only when
