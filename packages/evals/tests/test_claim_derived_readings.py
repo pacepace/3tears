@@ -67,6 +67,7 @@ from threetears.evals.kernel.host import (
     MeasureRegistry,
     ProfileRegistrationError,
     ViewedClaim,
+    ViewedDroppedClaim,
 )
 from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.host.measures import MeasureRegistrationError
@@ -91,6 +92,7 @@ from threetears.evals.schema import ClaimCut, ClaimEvidence, CutReread, EvalResu
 from threetears.evals.schema.models import (
     ClaimCriterion,
     ClaimTally,
+    DroppedClaim,
     EvalTemplate,
     EvalTestCase,
     JudgedArtifact,
@@ -533,7 +535,44 @@ async def test_a_grade_internal_field_moves_nothing_a_reader_sees() -> None:
     )
 
     assert claim_view(moved, _SHOW_EVIDENCE) == claim_view(grade, _SHOW_EVIDENCE)
-    assert {field.name for field in fields(ClaimView)} == {"claims", "segments", "session"}
+    assert {field.name for field in fields(ClaimView)} == {"claims", "segments", "session", "dropped"}
+
+
+async def test_the_view_carries_the_items_the_extraction_dropped_each_in_its_segments_unit_under_the_evidence() -> None:
+    judge = _FakeListingJudge(listings=[_announced("Lowland Air", "Copper Bells")])
+    _, trace = await _cell(_host(), judge, _template())
+    dropped = DroppedClaim(
+        segment=2,
+        claim="Copper Bells was a cover",
+        excerpt="a cover of Copper Bells",
+        scope="world",
+        specific=True,
+        hedged=False,
+        attributed=False,
+        failure="its excerpt is not in segment 2",
+    )
+    grade = trace.claim_grades[_SHOW].model_copy(update={"dropped": (dropped,)})
+    recut = _SHOW_EVIDENCE.model_copy(
+        update={"segments": tuple(segment.model_copy(update={"unit": 0}) for segment in _SHOW_SEGMENTS)}
+    )
+
+    as_graded = claim_view(grade, _SHOW_EVIDENCE)
+    assert as_graded.dropped == (
+        ViewedDroppedClaim(
+            text="Copper Bells was a cover",
+            excerpt="a cover of Copper Bells",
+            scope="world",
+            specific=True,
+            hedged=False,
+            attributed=False,
+            unit=1,
+            segment=2,
+            failure="its excerpt is not in segment 2",
+        ),
+    )
+    assert len(as_graded.claims) == 2, "a dropped item is in none of the claims"
+    assert [item.unit for item in claim_view(grade, recut).dropped] == [0], "a re-cut moves a drop's unit as a claim's"
+    assert claim_view(trace.claim_grades[_SHOW], _SHOW_EVIDENCE).dropped == ()
 
 
 def _derivation_of(reader: ClaimReader) -> Mapping[str, ClaimDerivation]:
@@ -555,6 +594,20 @@ def test_launch_refuses_a_reader_that_fails_on_a_synthetic_cell_by_name_before_a
         refuse_unsound_claim_readers(
             _template(), profile=_profile({_SHOW: lambda view: {_ORDER: 2.0}, _TABLE: game_state})
         )
+
+
+def test_launch_refuses_a_reader_that_fails_only_on_a_cell_with_a_dropped_item() -> None:
+    def reads_each_drops_segment_as_a_track(view: ClaimView) -> Mapping[str, float | bool]:
+        return {
+            _NAMED: float(
+                len(view.claims) + sum(int(view.segments[item.segment].tags["break"]) for item in view.dropped)
+            )
+        }
+
+    profile = _profile({_SHOW: reads_each_drops_segment_as_a_track, _TABLE: game_state})
+
+    with pytest.raises(ValidationFailedError, match=r"raised KeyError.*reads_each_drops_segment_as_a_track.*1 dropped"):
+        refuse_unsound_claim_readers(_template(), profile=profile)
 
 
 def _flaky(failing: set[int]) -> ClaimReader:

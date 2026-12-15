@@ -78,6 +78,7 @@ from threetears.evals.kernel.host.measures import (
     MeasureRereader,
     MeasureRereadRequest,
     ViewedClaim,
+    ViewedDroppedClaim,
     ViewedSegment,
 )
 from threetears.evals.kernel.host.profile import (
@@ -199,6 +200,7 @@ __all__ = [
     "UnsupportedSchemaError",
     "VariantLeverReader",
     "ViewedClaim",
+    "ViewedDroppedClaim",
     "ViewedSegment",
     "When",
     "WorldCapability",
