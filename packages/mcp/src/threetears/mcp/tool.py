@@ -20,8 +20,10 @@ from __future__ import annotations
 import annotationlib
 import ast
 import builtins
+import functools
 import inspect
 import re
+import sys
 import types
 import typing
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -297,6 +299,34 @@ class _ModuleNames:
     imported: frozenset[str]
 
 
+def _underlying(handler: Any) -> Any:
+    """the function ``handler`` calls in the end: decorators unwrapped, and every ``functools.partial`` and
+    ``functools.partialmethod`` (nested too) seen through to the function it wraps.
+
+    a partial has no ``__globals__``, and ``inspect.getmodule`` of one is ``functools``: its annotations were read
+    by ``functools``' imports, all of ``functools.py`` parsed and walked per tool (a hub start held its event loop
+    0.64 s in one turn, 50 tools = 50 parses), and a ``CallContext`` imported for type checking went unfound. The
+    wrapped function's own module is where its annotations were written. A bound method is kept: it answers its
+    function's ``__globals__`` and module.
+
+    :param handler: the tool's handler
+    :ptype handler: Any
+    :return: the function the handler wraps, or the handler when it wraps none
+    :rtype: Any
+    """
+    target = inspect.unwrap(handler)
+    # a partialmethod read through an instance is a partial over a bound method, or (over a callable with no
+    # ``__get__``) a bound method of a functools-made function that carries the partialmethod as ``__partialmethod__``
+    while isinstance(target, (functools.partial, functools.partialmethod)) or isinstance(
+        getattr(target, "__partialmethod__", None), functools.partialmethod
+    ):
+        wrapper = (
+            target if isinstance(target, (functools.partial, functools.partialmethod)) else target.__partialmethod__
+        )
+        target = inspect.unwrap(wrapper.func)
+    return target
+
+
 def _module_names(handler: ToolHandler) -> _ModuleNames:
     """read the handler's module's imports, so an annotation it could not evaluate is read by them.
 
@@ -309,9 +339,30 @@ def _module_names(handler: ToolHandler) -> _ModuleNames:
     :return: the names that mean the call context there, and every name an import binds
     :rtype: _ModuleNames
     """
+    module = inspect.getmodule(_underlying(handler))
+    name = module.__name__ if module is not None else None
+    return _IMPORTS.get(name, lambda: _imports_of(name)) if name is not None else _imports_of(None)
+
+
+#: each module's imports, by its dotted name, read from its source once for the life of the process. Every tool over a
+#: handler in one module reads the same imports, and a server rebuilds its tools at start and at every change:
+#: unmemoised, each tool parsed and walked the whole module's source on the event loop (50 tools = 50 parses; the
+#: hub's start held the loop 0.64 s in one turn). A loaded module's imports are fixed, so its name is the key.
+#: BuildOnce: two threads building tools over one module at once still parse it once
+_IMPORTS: BuildOnce[str, _ModuleNames] = BuildOnce()
+
+
+def _imports_of(module_name: str | None) -> _ModuleNames:
+    """what the module named ``module_name`` binds by import, read from its source.
+
+    :param module_name: the module's dotted name, ``None`` for a handler with no module
+    :ptype module_name: str | None
+    :return: the names that mean the call context there, and every name an import binds
+    :rtype: _ModuleNames
+    """
     context = set(_QUALIFIED_CONTEXT_NAMES)
     imported: set[str] = set()
-    module = inspect.getmodule(inspect.unwrap(handler))
+    module = sys.modules.get(module_name) if module_name is not None else None
     try:
         tree = ast.parse(inspect.getsource(module)) if module is not None else None
     except OSError, TypeError, SyntaxError:
@@ -473,7 +524,7 @@ def _evaluated(handler: ToolHandler, annotation: Any) -> tuple[Any, bool]:
         text = annotation
     else:
         return annotation, True
-    module_globals = getattr(inspect.unwrap(handler), "__globals__", {})
+    module_globals = getattr(_underlying(handler), "__globals__", {})
     try:
         return eval(text, module_globals), True  # noqa: S307 -- the handler's own annotation, in its own module
     except NameError, AttributeError, TypeError, SyntaxError:
