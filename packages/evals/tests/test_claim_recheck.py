@@ -19,13 +19,21 @@ from typing import Any, cast
 import pytest
 from pydantic import ValidationError
 
+from threetears.evals.analysis.claim_read import GradedCell
 from threetears.evals.actions import Caller, MountedTool, eval_catalogue, standard_tools
 from threetears.evals.kernel.claims.grading import criterion_fingerprint, criterion_steps, grade_tally
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.schema import WebBudget, WebPage, WebSearchResult
 from threetears.evals.schema.completion import CompletionClient
 from threetears.evals.schema.out_of_run_spend import OutOfRunSpend
-from threetears.evals.schema.models import ClaimCriterion, EvalTrace, PageBudget, RepairBudget, eval_trace_doc_id
+from threetears.evals.schema.models import (
+    ClaimCriterion,
+    ClaimGrade,
+    EvalTrace,
+    PageBudget,
+    RepairBudget,
+    eval_trace_doc_id,
+)
 from packages.evals.tests.claim_read_support import graded_cell
 from packages.evals.tests.fixtures.toyhost.run import toyhost_template
 from packages.evals.tests.off_loop import off_loop
@@ -140,14 +148,39 @@ class _World:
     port: _FakeWebSearch
 
 
-def _world(*, port: _FakeWebSearch | None = None, web_search: bool = True) -> _World:
+#: A fingerprint no build of today computes: a grade stored under an older definition of the criterion.
+_OLDER_FINGERPRINT = "f" * 64
+
+
+def _skipped(grade: ClaimGrade) -> ClaimGrade:
+    """``grade`` as its run's web step left it past the cell's budget: each unverifiable claim nominated by the judge
+    and read ``skipped_cap``, never searched."""
+    claims = [
+        claim.model_copy(update={"suspect": True, "nominated_by": "judge", "web": "skipped_cap"})
+        if claim.verdict == "unverifiable"
+        else claim
+        for claim in grade.claims
+    ]
+    return ClaimGrade.model_validate({**grade.model_dump(), "claims": [c.model_dump() for c in claims]})
+
+
+def _world(*, port: _FakeWebSearch | None = None, web_search: bool = True, pre_spread: bool = False) -> _World:
     """The toy corpus campaign graded under a claim criterion with no web budget: each run records the judge, and
-    every cell holds three claims (:data:`VERDICTS`), its trace the grade and the evidence."""
+    every cell holds three claims (:data:`VERDICTS`), its trace the grade and the evidence.
+
+    ``pre_spread``: graded instead as a build before the web budget was spread across units stored it, under a
+    criterion with a web budget: its unverifiable claims read ``skipped_cap``, its tally holds no per-unit web reach
+    (``web_units``), and its fingerprint is one today's definition does not compute."""
     fixture = off_loop(ops_fixture)
     storage = fixture.host.eval_host.storage
-    template = toyhost_template().model_copy(update={"claim_criteria": [CRITERION]})
+    criterion = CRITERION.model_copy(update={"web": WEB}) if pre_spread else CRITERION
+    template = toyhost_template().model_copy(update={"claim_criteria": [criterion]})
     off_loop(storage.save_template, template)
-    fingerprint = criterion_fingerprint(CRITERION, *criterion_steps(CRITERION, cast(CompletionClient, _FakeWebJudge())))
+    fingerprint = (
+        _OLDER_FINGERPRINT
+        if pre_spread
+        else criterion_fingerprint(CRITERION, *criterion_steps(CRITERION, cast(CompletionClient, _FakeWebJudge())))
+    )
     shelves = 0
     for run_id in fixture.campaign.run_ids:
         run = off_loop(storage.load_eval_run, run_id, TOYHOST_SCOPE)
@@ -161,6 +194,8 @@ def _world(*, port: _FakeWebSearch | None = None, web_search: bool = True) -> _W
             cell = graded_cell(
                 run_id, f"shelf {shelves}", list(VERDICTS), case_id=result.test_case_id, fingerprint=fingerprint
             )
+            if pre_spread:
+                cell = GradedCell(cell.run_id, cell.result_id, cell.case_id, _skipped(cell.grade), cell.evidence)
             trace = EvalTrace(
                 id=eval_trace_doc_id(result.id),
                 scope_id=TOYHOST_SCOPE,
@@ -169,7 +204,9 @@ def _world(*, port: _FakeWebSearch | None = None, web_search: bool = True) -> _W
                 claim_evidence=cell.evidence,
                 claim_grades={CRITERION.name: cell.grade},
             )
-            tally = grade_tally(cell.grade, cell.evidence, CRITERION, derivation=None, cut=None)
+            tally = grade_tally(cell.grade, cell.evidence, criterion, derivation=None, cut=None)
+            if pre_spread:
+                tally = tally.model_copy(update={"web_units": ()})
             stored = result.model_copy(
                 update={
                     "claim_tallies": {CRITERION.name: tally},
@@ -274,6 +311,28 @@ async def test_a_recheck_reads_each_arms_unverifiable_claims_on_the_web_beside_t
     assert all(spend.priced_ceiling_usd is not None for spend in spends), "each priced as it was sent"
     assert reading["cost_usd"] is not None and abs(reading["cost_usd"] - sum(s.cost_usd or 0 for s in spends)) < 1e-9
     assert all(judge.closed for judge in world.judges), "the judge's client is released"
+
+
+async def test_a_recheck_reads_a_grade_stored_before_the_web_budget_was_spread_as_it_is() -> None:
+    world = _world(pre_spread=True)
+    before = _stored(world)
+    assert all(
+        "web_units" not in result["claim_tallies"][CRITERION.name]
+        and result["claim_fingerprints"][CRITERION.name] == _OLDER_FINGERPRINT
+        for result, _ in before
+    ), "stored as a build before the spread wrote it"
+    assert all(
+        [claim["web"] for claim in trace["claim_grades"][CRITERION.name]["claims"]]
+        == ["skipped_cap", "none", "skipped_cap"]
+        for _, trace in before
+    )
+
+    reading = await _reading(world)
+
+    assert reading["cells"] and all(
+        cell["supported"] == [0] and cell["contradicted"] == [2] for cell in reading["cells"]
+    ), "a claim its run's budget skipped is asked about"
+    assert _stored(world) == before, "nothing stored is rewritten"
 
 
 async def test_a_budget_reaching_fewer_claims_than_a_cell_holds_leaves_the_rest_unverifiable_and_skipped() -> None:
