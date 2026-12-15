@@ -269,3 +269,12 @@ every lazy-name resolver, at the cost of `dir()` and tab completion no longer li
 deriving the lazy surface from `__all__`/`TYPE_CHECKING` instead of `dir()`, and a lazy name first read under a
 running freeze failing in that test rather than being guarded. The owner: "1 yes". Chunk 08 of
 `build-plan-test-speed.md`.
+
+**2026-12-15 (test speed to develop).** Asked whether to merge `chore/test-speed` into evals/main and push once the
+boundary gate and cumulative review pass, the owner asked whether the branch is specific to evals: "If it's against
+develop in general we should open it and propose it for merge independently of evals/main". It is not evals-specific
+(CI, the gate scripts, `.testament.toml`, the root conftest, the lazy packages). Its own commits are replayed onto
+`chore/test-speed-develop`, cut from develop, and proposed to develop as a pull request, which the owner merges. Where
+the evals line differs, develop keeps its own: the held-cap test fix does not apply (develop has no held-cap tests),
+and evals' `providers` and `testing` roots are not lazy there. This amends the 2026-12-15 (test speed) ruling's
+"not granted: merging into develop" to "proposed to develop for the owner to merge".
