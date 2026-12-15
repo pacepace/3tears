@@ -37,9 +37,17 @@ package run stays a path, which also works locally.
 
 Run everything at the gates: before you open a PR (`./scripts/check-all.sh`, which runs
 `./scripts/test.sh` and the suites below that it does not), and on the integration branch before it
-merges into `develop`. CI runs everything on every PR as well.
+merges into `develop` (`./scripts/check-all.sh --boundary`, which adds the YugabyteDB suites whatever
+changed). CI runs everything on every PR as well. check-all sends the unit and integration suites to
+the pool first and runs lint, typecheck and the local suites while they run: they wait on the pool's
+runners, not this machine, so one after another only adds their waits up. A red ends it with its
+status and stops what is still running: a local red at once, a pool red when the local step running
+as it arrives ends. Off the pool route (no testament, CI, `TESTAMENT=off`, or one of `test.sh`'s
+environment gates set) `test.sh` runs the unit suite on this machine, so check-all runs it first and
+alone, before lint: beside the local steps on the same cores, the loop-stall guard and the
+`loop_timing` tests would fail at random.
 
-`check-all.sh` also runs the two suites CI's `check` job runs beside the unit suite:
+`check-all.sh` also runs the two suites CI's `static` job runs beside the unit suite:
 `./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp
 extra on exactly the mcp and fastmcp floors they declare, overlaid on the locked environment; 3tears
 supports MCP SDK 2.x only) and `./scripts/test-otel-floor.sh` (observe's OpenTelemetry tests at its
@@ -175,10 +183,29 @@ package at a time, on a machine with Docker) is for the person to choose: an age
 CI's unit + enforcement suite takes one of two routes, and `check` is green only when the route
 that ran to a verdict passed:
 
-- **The testament pool**, one job, `unit (testament pool)`, running
-  `./scripts/ci-unit-pool.sh run` and then `./scripts/ci-unit-pool.sh run loop_timing`. GitHub's
-  runner only waits.
+- **The testament pool**: `unit (testament pool)` (`unit-pool`) runs `./scripts/ci-unit-pool.sh run`,
+  and beside it `loop_timing (testament pool)` (`loop-timing`) runs
+  `./scripts/ci-unit-pool.sh run loop_timing`. GitHub's runners only wait.
 - **The GitHub shards** (above), otherwise.
+
+The jobs, and what `check` (the one required status) reads:
+
+| Job | Needs | Runs | `check` |
+|---|---|---|---|
+| `route` | nothing | chooses the unit route | reads its choice |
+| `unit-pool` | `route`, on the pool route | the unit suite on the pool | reads its verdict |
+| `loop-timing` | `route`, on the pool route | the `loop_timing` suite on the pool, or its fallback | reads its verdict after a pool verdict on the unit suite |
+| `unit` (the shards) | `route` and `unit-pool` | the whole suite, when route chose the shards or the pool was lost | reads its verdict then |
+| `static` | nothing | lint, typecheck, the CHANGELOG check, the OpenTelemetry and MCP floors | red unless it succeeded |
+| `check` | all of the above | the verdicts, then the attribution check on a pull request | |
+| `yugabyte` | `route`, on the pool route, a pull request into develop or main | the integration suite and its speed tests on YugabyteDB | not read: reported only |
+| `integration` | nothing | the integration tests against service containers | not read: reported only |
+
+`static` and the unit route start together, so a lint or type error reaches a pull request in
+minutes rather than after the unit verdict, and `check` reports every red it can see in one round:
+its `static` step and the attribution step run whatever the unit verdict ended. A doc-only pull
+request runs every job's `scope` step (`./scripts/ci-scope.sh`), which skips the rest of its steps,
+and the job still succeeds.
 
 The `route` job chooses, with `./scripts/ci-unit-pool.sh route`. It takes the shards, without
 asking the pool, when the repo variable `TESTAMENT_CI` is `off`; when no `TESTAMENT_KEY` secret
@@ -202,15 +229,16 @@ OOMs its xdist workers (`ci-unit-tests.sh`'s header) and takes about two hours.
 | passes | failed: a test failed or errored, nothing collected, or any other refusal (`forbidden`, `upgrade_required`, ...) | the pool only | red |
 | passes | unreachable: `coordinator_unreachable`, `connection_lost`, `batches_lost` or `no_runner`, and no test failed; or the client could not be had, so nothing ran | the pool, then the shards | the shards' verdict |
 | passes | the job broke, timed out (75 min) or was cancelled | the pool only | red |
-| passes | passed or failed, and the `loop_timing` suite failed, or gave no verdict and its fallback on the job's runner failed or never ran | the pool, then the fallback if any | red |
-| passes | passed, and the `loop_timing` suite gave no verdict and its fallback passed | the pool, then the fallback | green, with a warning naming the fallback |
+| passes | passed or failed, and the `loop_timing` suite failed, or gave no verdict and its fallback on `loop-timing`'s runner failed or never ran | the pool, and beside it `loop-timing` (its fallback if any) | red |
+| passes | passed, and the `loop_timing` suite gave no verdict and its fallback passed | the pool, and beside it `loop-timing` and its fallback | green, with a warning naming the fallback |
+| passes | unreachable, whatever `loop-timing` ended | the pool, `loop-timing` beside it, then the shards | the shards' verdict alone: they run the `loop_timing` tests too (in `rest`) |
 | `route` itself broke | | nothing | red |
 
 A retryable ending (`coordinator_unreachable`, `connection_lost`, `batches_lost`) runs once more
 before it counts. A fallback found during the run starts the shards only once `unit-pool` ends, so
 that run takes the pool's time plus the shards'. A fallback is never silent: `route` or
-`unit (testament pool)` says why in an annotation and its job summary, and `check` names the route
-that ran and why in both, and how the `loop_timing` suite ended. `tests/test_ci_unit_pool_script.py`
+`unit (testament pool)` or `loop_timing (testament pool)` says why in an annotation and its job
+summary, and `check` names the route that ran and why in both, and how the `loop_timing` suite ended. `tests/test_ci_unit_pool_script.py`
 pins the script's choices and `tests/enforcement/test_ci_unit_shards.py` runs `check`'s verdict
 against each row.
 
@@ -233,12 +261,14 @@ serving an earlier passing result on the same tree. Every difference from the sh
 - **`loop_timing`** runs in its own pool suite. Its tests bound the event loop's lateness by wall
   clock, and in a batch beside other work they fail on the runner's load, not the code (#1140).
   The unit run passes `-m "not loop_timing"`, which testament narrows the manifest's expression
-  with rather than replacing it, and the same `unit (testament pool)` job then runs
+  with rather than replacing it, and the `loop_timing (testament pool)` job beside it runs
   `./scripts/ci-unit-pool.sh run loop_timing`: `testament run --suite loop_timing --fresh
   --no-cache --no-fallback`, every package's and `tests/`' loop_timing tests, each batch alone on a
-  quiet runner (`exclusive`), where the loop-stall guard holds them to exactly 0.25 s. It runs after
-  a unit verdict, passed or failed, so one failure does not hide the other; when the pool is lost
-  during the unit run it is skipped, since the shards run these tests in `rest`.
+  quiet runner (`exclusive`), where the loop-stall guard holds them to exactly 0.25 s. It starts
+  with the unit run, not after it, so the unit run's minutes and this suite's wait for a quiet
+  runner overlap, and one failure does not hide the other. It cannot know whether the unit run will
+  lose the pool; when it does, the shards run these tests in `rest`, and `check` reads the shards'
+  verdict, not this job's.
   Why not GitHub's runner (2026-11-30): the tests are calibrated for a quiet host, and on GitHub's
   shared 2-4 core runner one absolute bound cannot be met.
   `test_copy_follower_stage_speed.py`'s wire-speed test took 12.95 s there against its 12.23 s
@@ -246,7 +276,7 @@ serving an earlier passing result on the same tree. Every difference from the sh
   **When the pool gives the suite no verdict** (lost, or `runners_loaded`: no quiet runner within the
   coordinator's wait), the job runs the tests serially on its own runner instead
   (`./scripts/ci-unit-tests.sh --loop-timing`), in a step named "FALLBACK", and that run's result is
-  the job's. It is a shared runner, so a bound can miss there for the runner's sake. `check` is red
+  `loop-timing`'s. It is a shared runner, so a bound can miss there for the runner's sake. `check` is red
   unless the suite passed on the pool or its fallback passed; a suite that never ran is red, never a
   pass.
 - **`long_simulation`** tests are left out of the pool's unit suite, and the shards collect them. Each is one shard
@@ -266,7 +296,7 @@ serving an earlier passing result on the same tree. Every difference from the sh
   the pins to the versions the tests name).
 - **The split.** The pool batches by its own planner; the shards split evals by
   `.test_durations` and the rest by package.
-- **Limits.** A pool batch stops at `batch_timeout_s` (30 min); the pool job at 75 min. A shard has
+- **Limits.** A pool batch stops at `batch_timeout_s` (30 min); each pool job at 75 min. A shard has
   no per-batch limit.
 - **Nothing collected** is a failure on the pool (testament's exit 5); a shard session tolerates it
   (a session of only integration tests).
@@ -294,6 +324,28 @@ to `https://testament.rodeo.illuminati.org/`; an Actions variable `TESTAMENT_CON
 longer needs it. The pool's address is the Actions variable `TESTAMENT_COORDINATOR`. Integration,
 lint, typecheck, the MCP-floor and OpenTelemetry-floor suites and the attribution check stay on
 GitHub either way.
+
+**YugabyteDB at the boundary.** The per-merge gate leaves the YugabyteDB suites out (owner ruling
+2026-12-15, test speed). CI runs them in two places, both on the pool and neither part of `check`'s
+verdict, since GitHub's runners have no YugabyteDB to stand in when the pool cannot take the run:
+
+- ci.yml's `yugabyte` job, on a pull request into `develop` or `main` (on the pool route only, and
+  skipping its steps for a doc-only change);
+- `.github/workflows/yugabyte-nightly.yml`, every night over `develop` and `evals/main`, one matrix
+  entry a ref, each checked out by name (a schedule runs against the default branch, and runs the
+  workflow file as the default branch holds it). `TESTAMENT_CI=off` keeps it off the pool, and with
+  nothing to fall back to it does not run. GitHub reads a schedule only from the default branch, so
+  the nightly does not run until this file reaches `develop`. Until then, a change outside the
+  database paths reaches YugabyteDB only through `check-all.sh --boundary` or a pull request into
+  `develop` or `main`.
+
+Each runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
+`run integration_yugabyte_timing` whatever the first ended: `testament run --suite <suite> --fresh
+--no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
+`test-integration.sh`'s paths do, every area of it (no `--changed-since`). Two differences from the unit route: the cache stays on, so a ref
+that has not moved since the last night is served its tree's result rather than spending the
+suite's whole cost again; and a run the pool gives no verdict (lost, or `runners_loaded` for the
+timing suite) is red, not measured, never a pass, since nothing falls back.
 
 ### Where the unit suite's time goes
 
@@ -485,8 +537,17 @@ it covers two suites out of three.
 ### On YugabyteDB
 
 The platform runs on YugabyteDB, and 3tears supports PostgreSQL and YugabyteDB equally, so the suite and its speed
-tests run again on YugabyteDB, after the PostgreSQL ones and over the same paths: `[suites.integration_yugabyte]` and
-`[suites.integration_yugabyte_timing]` (exclusive, as above). They set `THREETEARS_TEST_ENGINE=yugabyte`, and each test
+tests run again on YugabyteDB, beside the PostgreSQL ones and over the same paths: `[suites.integration_yugabyte]` and
+`[suites.integration_yugabyte_timing]` (exclusive, as above).
+
+They cost about three times the whole unit suite a run, so `test-integration.sh` sends them only when they can find
+something the PostgreSQL run cannot: when the branch's changes reach the database (SQL, a migration, a backend or DDL
+module, the database test harness, an integration test or a test helper one imports, or `uv.lock` moving a database
+package: asyncpg, SQLAlchemy, pgvector or testcontainers; `scripts/gate_scope.py` holds the list and reads the branch
+against the nearest of `origin/develop`, `origin/evals/main` and `origin/main`), when asked (`--yugabyte`), and at the
+boundary (`check-all.sh --boundary`, before a PR into develop or main). It says which, and why, on every run. SQL
+composed inside a package's collection or store modules outside those paths is not seen; the boundary and CI's nightly
+YugabyteDB run over develop and evals/main take it. They set `THREETEARS_TEST_ENGINE=yugabyte`, and each test
 process's `db_container` is then a one-node YugabyteDB cluster of its own, started as child processes by
 `threetears.core.testing.services.running_yugabyte`:
 
@@ -505,11 +566,39 @@ the integration tests that never reach `db_container` (directly or through a fix
 PostgreSQL run leaves out. The cluster's tcmalloc runs without per-CPU caches (they corrupt its heap on some arm64
 kernels, yugabyte-db #33458); a start whose servers run them fails.
 
-`test-integration.sh` exits with the first red of the four suites; a red outranks another suite's no verdict (2), and
-with no red a 2 is the run's. A run of one suite: `./scripts/test.sh --suite integration_yugabyte <paths>`.
+`test-integration.sh` sends its suites to the pool at once and prints each one's output whole when it ends. It exits
+with the first red of the suites in their order (integration, its timing suite, then the YugabyteDB pair); a red
+outranks another suite's no verdict (2), and with no red a 2 is the run's. A run of one suite: `./scripts/test.sh --suite integration_yugabyte <paths>`.
 
 Off the pool, a run naming YugabyteDB names its server: `THREETEARS_TEST_ENGINE=yugabyte
 THREETEARS_TEST_POSTGRES_URL=postgresql://yugabyte@127.0.0.1:5433/<database>` against a local `yugabyted`.
+
+### The areas a change reaches
+
+The four integration suites talk to live services, so testament's cache never serves them; what narrows them is a
+declared area. Each suite has one area per package the integration suite selects, plus `tests/integration`, written
+into `.testament.toml` by `python3 scripts/integration_areas.py` and never by hand
+(`tests/enforcement/test_integration_areas_match_the_graph.py` fails, naming the command, when the file and the
+package graph disagree).
+
+A whole run of `test-integration.sh` on the pool sends each suite `--changed-since` the nearest long-lived branch (the
+one `scripts/gate_scope.py` reads the YugabyteDB answer against), and testament runs an area when the branch's changes,
+committed or not, touch:
+
+- its package, or a package it loads: its `pyproject.toml` dependencies and extras, transitively; every package
+  registering a `threetears.collections` entry point, which `load_declared_collections()` imports at runtime; and what
+  its integration tests import. Those entry points reach most of the tree, so a change to core, agent/memory or any
+  package they load runs every area;
+- anything no area claims and `[selection] ignore` does not list: `conftest.py`, `tests/pg_template.py`,
+  `tests/require_services.py`, `uv.lock`, `pyproject.toml`, `.testament.toml`, the scripts, a new package. Those run
+  every area.
+
+`ignore` lists what no area can load: the docs, `*.md`, the governance records (`.prawduct/`, `.claude/`), and the
+packages outside every area's inputs (evals, enforcement). A change touching only those runs nothing, and the gate
+passes, saying "no integration area reaches this change". Every area runs with `--all`, at the boundary
+(`check-all.sh --boundary`), when no long-lived branch can be read, and in CI (`ci-unit-pool.sh` sends no
+`--changed-since`); a package or named paths run as named. `testament time --suite integration --by area` reports by
+these areas, and `--depth 1` rolls the agent family up as `agent`.
 
 ### A skip is not a pass
 

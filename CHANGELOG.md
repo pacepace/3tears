@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
+
+**Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,
+`security` and `utils`, `threetears.nats`, `threetears.mcp`, `threetears.evals`, and
+`threetears.agent`'s `identity`, `intention`, `knowledge`, `memory` and `tools`) no longer define `__dir__`, so `dir()`
+lists the names a package holds and a lazily served one appears once it is first read. freezegun's start reads every
+name `dir()` lists of every loaded module, so each listed name was imported by whichever freeze read it first, under
+its fake clock.
+
+**Consumers:** imports, attribute access and `__all__` are unchanged. Code or tooling that read `dir()` to enumerate a
+package's public names (tab completion, introspection) sees a lazily served one only after it is read: read `__all__`. `threetears.mcp` lists its grant-store
+names only where its `grants` extra is installed.
+
+### core: the loop-stall guard counts no time a turn spends in a module's first import
+
+`threetears.core.testing.loop_stall` takes the CPU a turn spends running an import that loads a module off that turn
+before judging it, and a stall it reports names the import seconds it left out. A first import is paid once a process
+by whichever test reaches the module first, so with lazy packages no longer resolved ahead of the tests, which test
+paid it depended on what ran before it: two integration tests stalled importing `threetears.langgraph.middleware`
+(`langchain.agents`, ~1.3 s cold) on slow runners. An import of a module already loaded is never taken off.
+
 ### evals: the control run twice, read against itself as an A/A check (#842)
 
 **Added:** an arm can be set up twice in one campaign and its second set-up read against its first as a check of the

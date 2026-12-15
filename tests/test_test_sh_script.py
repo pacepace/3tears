@@ -5,8 +5,8 @@ whole evals package beside the file, so a one-file run took minutes and people s
 the script with a raw ``pytest`` or ``TESTAMENT=off``. And ``TESTAMENT=off`` went local without
 saying why. These tests pin both: named test paths run alone on either route, and
 ``TESTAMENT=off`` demands ``TESTAMENT_OFF_REASON`` unless the run was going local anyway.
-Testament's ``--area`` and ``--not-area`` reach ``testament run`` ahead of the pytest selection,
-and a local run, which knows no areas, refuses them.
+Testament's ``--area``, ``--not-area`` and ``--changed-since`` reach ``testament run`` ahead of the pytest
+selection, and a local run, which knows no areas, refuses them.
 
 Self-contained: the script is staged in a miniature repo under ``tmp_path`` (it derives
 REPO_ROOT from its own location), and ``testament`` and ``uv`` are stand-in executables on PATH
@@ -553,7 +553,8 @@ class TestTestamentOffNeedsAReason:
 
 
 class TestAreasGoToTestament:
-    """``--area`` and ``--not-area`` are testament's flags: they go ahead of the pytest selection."""
+    """``--area``, ``--not-area`` and ``--changed-since`` are testament's flags: they go ahead of the pytest
+    selection."""
 
     @pytest.mark.parametrize(
         ("args", "argv"),
@@ -574,6 +575,16 @@ class TestAreasGoToTestament:
                 ["evals", _EVALS_FILE, "--area", "evals"],
                 [*_POOL, "--area", "evals", "--", _EVALS_FILE],
                 id="with-a-test-path",
+            ),
+            pytest.param(
+                ["--changed-since", "origin/develop", "-q"],
+                [*_POOL, "--changed-since", "origin/develop", "--", "-q"],
+                id="changed-since",
+            ),
+            pytest.param(
+                ["--changed-since=origin/evals/main"],
+                [*_POOL, "--changed-since=origin/evals/main", "--"],
+                id="changed-since-joined",
             ),
         ],
     )
@@ -606,6 +617,19 @@ class TestAreasGoToTestament:
         assert run.argv == []
         assert "--area needs an area name" in run.stderr
 
+    def test_changed_since_without_its_ref_runs_nothing(self, repo: Path) -> None:
+        """Flips if ``--changed-since`` last on the line reaches testament with no ref, or pytest as a path.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["-q", "--changed-since"])
+        assert run.returncode == 2
+        assert run.argv == []
+        assert "--changed-since needs a git ref" in run.stderr
+
     @pytest.mark.parametrize(
         ("args", "env", "testament"),
         [
@@ -615,6 +639,7 @@ class TestAreasGoToTestament:
             pytest.param(
                 ["--not-area", "evals"], {"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"}, True, id="off"
             ),
+            pytest.param(["--changed-since", "origin/develop"], {"CI": "true"}, True, id="changed-since-ci"),
         ],
     )
     def test_a_local_run_refuses_them(self, repo: Path, args: list[str], env: dict[str, str], testament: bool) -> None:

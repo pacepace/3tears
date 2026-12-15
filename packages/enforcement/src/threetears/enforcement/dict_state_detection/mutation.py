@@ -67,7 +67,13 @@ from threetears.enforcement.common import Violation, iter_python_files, parse_py
 from threetears.enforcement.dict_state_detection.call_scope import call_scoped_classes
 from threetears.enforcement.dict_state_detection.config import DictStateAllowlistEntry
 
-__all__ = ["find_mutated_state_violations", "find_stale_immutable_debts", "is_non_serving", "without_call_scoped"]
+__all__ = [
+    "find_mutated_state_violations",
+    "find_serving_state_violations",
+    "find_stale_immutable_debts",
+    "is_non_serving",
+    "without_call_scoped",
+]
 
 _CATEGORY = "dict_state_detection.mutated_in_place"
 _STALE_CATEGORY = "dict_state_detection.stale_immutable_debt"
@@ -726,23 +732,51 @@ def find_mutated_state_violations(
     :return: the violations, root-major, then file, then line
     :rtype: list[Violation]
     """
+    _kept, mutated = find_serving_state_violations([], roots, repo_root, widened=widened, non_serving=non_serving)
+    return mutated
+
+
+def find_serving_state_violations(
+    init_violations: list[Violation],
+    roots: tuple[Path, ...],
+    repo_root: Path,
+    *,
+    widened: bool = False,
+    non_serving: tuple[Path, ...] = (),
+) -> tuple[list[Violation], list[Violation]]:
+    """``init_violations`` and every change in place under ``roots``, each less the state of call-scoped classes when
+    ``widened``: :func:`without_call_scoped` and :func:`find_mutated_state_violations` over the same ``roots``, with
+    one parse of them and one call-scope index between the two, not one each.
+
+    :param init_violations: ``Class.attr`` violations (the ``__init__`` walker's, say) to drop the call-scoped ones of;
+        kept whole when not ``widened``
+    :ptype init_violations: list[Violation]
+    :param roots: the trees (directories or single modules) where state is immutable, and where a class's uses are
+        looked for
+    :ptype roots: tuple[Path, ...]
+    :param repo_root: the repo's root (kept for parity with the sibling walkers)
+    :ptype repo_root: Path
+    :param widened: see :func:`find_mutated_state_violations`
+    :ptype widened: bool
+    :param non_serving: see :func:`find_mutated_state_violations`
+    :ptype non_serving: tuple[Path, ...]
+    :return: ``init_violations`` left, and the changes in place (root-major, then file, then line)
+    :rtype: tuple[list[Violation], list[Violation]]
+    """
     _ = repo_root
     rules = _WIDE if widened else _NARROW
-    parsed: list[tuple[Path, ast.Module]] = []
-    for root in roots:
-        modules = [root] if root.is_file() else list(iter_python_files(root))
-        for module_path in modules:
-            tree = parse_python_file(module_path)
-            if tree is not None:
-                parsed.append((module_path, tree))
-    violations: list[Violation] = []
+    parsed = _parsed(roots)
+    mutated: list[Violation] = []
     for module_path, tree in parsed:
         if not is_non_serving(module_path, non_serving):
-            violations.extend(_scan_module(tree, module_path, rules))
+            mutated.extend(_scan_module(tree, module_path, rules))
     if not widened:
-        return violations
-    scoped = call_scoped_classes(tree for _, tree in parsed)
-    return [violation for violation in violations if not _call_scoped(violation.symbol, scoped)]
+        return init_violations, mutated
+    found = [*init_violations, *mutated]
+    if not found:
+        return init_violations, mutated
+    scoped = call_scoped_classes((tree for _, tree in parsed), among=_holders(found))
+    return _unscoped(init_violations, scoped), _unscoped(mutated, scoped)
 
 
 def without_call_scoped(violations: list[Violation], roots: tuple[Path, ...]) -> list[Violation]:
@@ -758,13 +792,48 @@ def without_call_scoped(violations: list[Violation], roots: tuple[Path, ...]) ->
     """
     if not violations:
         return violations
-    trees: list[ast.Module] = []
+    scoped = call_scoped_classes((tree for _, tree in _parsed(roots)), among=_holders(violations))
+    return _unscoped(violations, scoped)
+
+
+def _parsed(roots: tuple[Path, ...]) -> list[tuple[Path, ast.Module]]:
+    """every module under ``roots`` (directories or single modules) that parses, with its tree.
+
+    :param roots: the trees
+    :ptype roots: tuple[Path, ...]
+    :return: each module's path and tree, root-major
+    :rtype: list[tuple[Path, ast.Module]]
+    """
+    parsed: list[tuple[Path, ast.Module]] = []
     for root in roots:
         for module_path in [root] if root.is_file() else list(iter_python_files(root)):
             tree = parse_python_file(module_path)
             if tree is not None:
-                trees.append(tree)
-    scoped = call_scoped_classes(trees)
+                parsed.append((module_path, tree))
+    return parsed
+
+
+def _holders(violations: list[Violation]) -> frozenset[str]:
+    """the classes whose state ``violations`` are on: the only ones a call-scope question need be asked about.
+
+    :param violations: ``Class.attr`` violations (``A/B.x`` for a field name shared by several)
+    :ptype violations: list[Violation]
+    :return: the class names
+    :rtype: frozenset[str]
+    """
+    return frozenset(holder for violation in violations for holder in violation.symbol.rsplit(".", 1)[0].split("/"))
+
+
+def _unscoped(violations: list[Violation], scoped: frozenset[str]) -> list[Violation]:
+    """``violations`` less those whose every holder is call-scoped.
+
+    :param violations: ``Class.attr`` violations
+    :ptype violations: list[Violation]
+    :param scoped: the call-scoped classes
+    :ptype scoped: frozenset[str]
+    :return: the violations left
+    :rtype: list[Violation]
+    """
     return [violation for violation in violations if not _call_scoped(violation.symbol, scoped)]
 
 

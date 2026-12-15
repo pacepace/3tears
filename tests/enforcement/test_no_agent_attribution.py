@@ -133,9 +133,14 @@ class TestTheGate:
         (step,) = gate
         assert "github.event.pull_request.base.sha" in step["run"]
         assert "github.event.pull_request.head.sha" in step["run"]
-        # not skipped with the suite for a documentation-only PR
+        # not skipped with the suite for a documentation-only PR, nor after a red verdict earlier in the job
         assert "steps.scope" not in str(step.get("if", ""))
-        assert step.get("if") == "github.event_name == 'pull_request'"
+        assert step.get("if") == "always() && github.event_name == 'pull_request'"
+        # the range's base is in the clone: a full-depth checkout ahead of it, run under the same condition
+        checkout = [s for s in steps[: steps.index(step)] if str(s.get("uses", "")).startswith("actions/checkout@")]
+        assert len(checkout) == 1, "the attribution step needs the job's checkout ahead of it"
+        assert checkout[0]["with"]["fetch-depth"] == 0
+        assert checkout[0].get("if") == step.get("if")
 
     def test_every_exemption_is_a_full_hash(self) -> None:
         entries = [line for line in _EXEMPTIONS.read_text().splitlines() if line and not line.startswith("#")]

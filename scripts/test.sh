@@ -36,8 +36,10 @@ fi
 EXTRA_ARGS=("$@")
 
 # `--area NAME` and `--not-area NAME` (repeatable; see .testament.toml's [suites.default.areas]) are testament's,
-# not pytest's: they go to `testament run` ahead of the pytest selection. Only the pool knows the
-# areas, so a run that would go local refuses them below rather than running more than was asked.
+# not pytest's: they go to `testament run` ahead of the pytest selection. So does `--changed-since REF`, which runs
+# only the suite's areas the changes since REF reach (scripts/test-integration.sh sends it to the integration
+# suites). Only the pool knows the areas, so a run that would go local refuses them below rather than running more
+# than was asked.
 # `--suite NAME` is testament's too: the manifest's suite the run goes to, in place of `default`
 # (scripts/test-integration.sh passes `--suite integration`). A suite is a pool thing as well, so a
 # run that would go local refuses any suite but `default`, whose local form is this script's own.
@@ -58,14 +60,17 @@ for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
         continue
     fi
     case "$arg" in
-        --area | --not-area) area_flag="$arg" ;;
-        --area=* | --not-area=*) AREA_ARGS+=("$arg") ;;
+        --area | --not-area | --changed-since) area_flag="$arg" ;;
+        --area=* | --not-area=* | --changed-since=*) AREA_ARGS+=("$arg") ;;
         --suite) suite_flag=1 ;;
         --suite=*) SUITE="${arg#--suite=}" ;;
         *) PYTEST_ARGS+=("$arg") ;;
     esac
 done
-if [ -n "$area_flag" ]; then
+if [ "$area_flag" = "--changed-since" ]; then
+    echo "test.sh: --changed-since needs a git ref (the branch to read the changes against)" >&2
+    exit 2
+elif [ -n "$area_flag" ]; then
     echo "test.sh: ${area_flag} needs an area name (see [suites.default.areas] in .testament.toml)" >&2
     exit 2
 fi
@@ -229,7 +234,7 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
         exit 2
     fi
     if [ ${#AREA_ARGS[@]} -gt 0 ]; then
-        echo "test.sh: --area and --not-area select on the testament pool, and ${needs_local_process} keeps this run local; name test files instead" >&2
+        echo "test.sh: --area and --not-area select on the testament pool (as --changed-since does), and ${needs_local_process} keeps this run local; name test files instead" >&2
         exit 2
     fi
     if [ "$SUITE" != "default" ]; then
@@ -288,7 +293,7 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
 fi
 
 if [ ${#AREA_ARGS[@]} -gt 0 ]; then
-    echo "test.sh: --area and --not-area select on the testament pool, and this run is local; name a package or test paths instead (\`--not-area evals\` is roughly \`--ignore=packages/evals\`)" >&2
+    echo "test.sh: --area and --not-area select on the testament pool (as --changed-since does), and this run is local; name a package or test paths instead (\`--not-area evals\` is roughly \`--ignore=packages/evals\`)" >&2
     exit 2
 fi
 if [ "$SUITE" != "default" ]; then

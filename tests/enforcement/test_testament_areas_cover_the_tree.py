@@ -12,7 +12,10 @@ pool-free form of ``areas check --strict`` over the files in this tree:
 - no test file is matched by two areas (the first would take it, hiding the second's glob);
 - every glob matches some test file;
 - every suite that collects the unit tree (``loop_timing`` beside ``default``) divides it by the same areas,
-  so a path's area is the same in either. The integration suite selects its own paths and keeps its own areas.
+  so a path's area is the same in either. The integration suites keep their own areas, one per package, generated
+  from the package graph (``scripts/integration_areas.py``; held by ``test_integration_areas_match_the_graph.py``),
+  though three of them collect ``packages/`` and ``tests/`` too: they select by marker, and run only integration
+  tests.
 
 Globs match as testament matches them: ``fnmatch`` against the file's repo-relative path, where
 ``*`` crosses ``/``. ``packages/scrape/sidecar`` is skipped, as the root pytest config skips it.
@@ -21,12 +24,27 @@ Globs match as testament matches them: ``fnmatch`` against the file's repo-relat
 from __future__ import annotations
 
 import fnmatch
+import importlib.util
 import os
 import tomllib
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MANIFEST = _REPO_ROOT / ".testament.toml"
+
+
+def _integration_suites() -> tuple[str, ...]:
+    """The suites whose areas ``scripts/integration_areas.py`` generates.
+
+    :return: their names
+    :rtype: tuple[str, ...]
+    """
+    spec = importlib.util.spec_from_file_location("integration_areas", _REPO_ROOT / "scripts" / "integration_areas.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return tuple(module.SUITES)
+
 
 #: trees pytest never collects (the root pyproject's ``--ignore``), relative to the repo root
 _IGNORED = ("packages/scrape/sidecar",)
@@ -58,9 +76,13 @@ def test_every_suite_over_the_unit_tree_divides_into_the_unit_suite_s_areas() ->
     """a suite collecting the unit tree with other areas (or none) would report and select its tests by another map."""
     suites = tomllib.loads(_MANIFEST.read_text())["suites"]
     unit_tree = suites["default"]["default_selection"]
+    generated = _integration_suites()
     over_the_unit_tree = {
-        name: _areas_of(declared) for name, declared in suites.items() if declared.get("default_selection") == unit_tree
+        name: _areas_of(declared)
+        for name, declared in suites.items()
+        if declared.get("default_selection") == unit_tree and name not in generated
     }
+    assert set(over_the_unit_tree) >= {"default", "loop_timing"}, over_the_unit_tree
     assert all(list(areas.items()) == list(_areas().items()) for areas in over_the_unit_tree.values()), (
         over_the_unit_tree
     )

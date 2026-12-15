@@ -188,12 +188,3 @@ def __getattr__(name: str) -> object:
             "install 3tears-mcp[grants]",
         ) from _GRANT_STORE_ERROR
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    """the module's names, the grant store's included even when its extra is not installed.
-
-    :return: sorted attribute names
-    :rtype: list[str]
-    """
-    return sorted(set(globals()) | _GRANT_STORE_NAMES)

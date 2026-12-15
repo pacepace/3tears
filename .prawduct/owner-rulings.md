@@ -662,3 +662,73 @@ it would remove. Instead, trafilatura never reads the clock: the search leaf's c
 already reads the time and passes it into trafilatura's date settings (and htmldate's, if it reads the clock too), so
 testament's `set_date_params` cause goes wherever it happens. Built on a branch off develop and opened as a PR into
 develop, not merged by us. Owner: "1 yes".
+
+**2026-12-15 (test speed).** After an investigation of slow gates (CI 6 -> 31 min median, pass rate 3-9%; the
+`integration_yugabyte` suite ~47-51k test-s a full run against the unit suite's ~16.7k), the owner said "yes to all
+recs": (1) the YugabyteDB suites (`integration_yugabyte`, `integration_yugabyte_timing`) leave the per-merge gate
+(`check-all.sh`) and run at the develop/main boundary, nightly, and on branches touching SQL or the database
+backends; their per-test cost is then profiled and fixed. (2) The unit suite retries a failure once on another runner
+(`[suites.default.retry] failed = 1`), reported as flaky, and the worst flakes are fixed or quarantined, starting with
+`test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it` (21%). (3) Production-size
+and Chromium render-check tests move to a suite run at the develop/main boundary, not on every merge into
+`evals/main`; done after (1) and (2). Also granted as direction: the gate's pool suites run concurrently rather than
+in series, CI's lint/typecheck run as their own job and loop_timing beside the unit suite, main is merged back into
+develop promptly after a release tag, and the two always-red CI integration tests are fixed or removed. Not granted:
+merging into `develop` or `main`, a release.
+
+**2026-12-15 (testament areas).** After an investigation of testament areas (integration_yugabyte's cost is 78.8%
+agent and 0% evals, tier 2 serves no integration suite, and recorded footprints are too broad to select by), asked
+(1) whether to add a chunk declaring area inputs from the package dependency graph for the integration suites, the
+per-merge gate running them with `--changed-since` against the nearest long-lived branch, the unit suite left to tier
+2; (2) whether to file on testament's tracker the coordinator timeouts on `areas check` and `cacheability` and the
+unexplained breadth of the footprints. The owner: "1 yes", "2 yes and then send @testament a link". Chunk 07 of
+`build-plan-test-speed.md`.
+
+**2026-12-15 (tier-2 footprints).** testament's session traced the footprints' breadth (brookstalley/testament#1603)
+to the root conftest's `pytest_collection_finish`, which resolves every loaded package's lazy names outside any test,
+so each lazily served submodule joins every test's tier-2 closure. Asked whether to add a chunk narrowing that step,
+keeping the guarantee that no import runs under a frozen clock, starting with a measurement of the reruns the breadth
+costs. The owner: "1 yes". Chunk 08 of `build-plan-test-speed.md`.
+
+**2026-12-15 (lazy __dir__).** testament's session read its own code: import edges are kept per (project, importer
+blob, target) for 14 days and followed from every closure, so any pass resolving every lazy name (the session-wide
+one, or a per-test one) puts every lazy submodule in every closure that reaches the package's `__init__`; charging an
+edge to one test is unsound. Asked whether to drop `__dir__` from the 15 lazily served package `__init__`s and remove
+every lazy-name resolver, at the cost of `dir()` and tab completion no longer listing lazy names, 7 contract probes
+deriving the lazy surface from `__all__`/`TYPE_CHECKING` instead of `dir()`, and a lazy name first read under a
+running freeze failing in that test rather than being guarded. The owner: "1 yes". Chunk 08 of
+`build-plan-test-speed.md`.
+
+**2026-12-15 (test speed to develop).** Asked whether to merge `chore/test-speed` into evals/main and push once the
+boundary gate and cumulative review pass, the owner asked whether the branch is specific to evals: "If it's against
+develop in general we should open it and propose it for merge independently of evals/main". It is not evals-specific
+(CI, the gate scripts, `.testament.toml`, the root conftest, the lazy packages). Its own commits are replayed onto
+`chore/test-speed-develop`, cut from develop, and proposed to develop as a pull request, which the owner merges. Where
+the evals line differs, develop keeps its own: the held-cap test fix does not apply (develop has no held-cap tests),
+and evals' `providers` and `testing` roots are not lazy there. This amends the 2026-12-15 (test speed) ruling's
+"not granted: merging into develop" to "proposed to develop for the owner to merge".
+
+**2026-12-15 (test speed to evals/main).** Asked whether `chore/test-speed` should also merge into evals/main, or reach
+it only when develop next merges in, the owner: "yes, it should merge into evals/main so that work benefits". It merges
+into evals/main once the boundary gate (YugabyteDB included) and the cumulative Critic pass, beside the separate
+develop pull request of the replayed commits.
+
+**2026-12-15 (first imports and the loop-stall guard).** The boundary's YugabyteDB run failed two intention tests on
+loop stalls from importing `threetears.langgraph.middleware` (and `langchain.agents`, ~1.3 s cold) inside a test's loop
+turn: with Chunk 08's resolvers gone, the first test to read a lazy name pays its import, so which test stalls depends
+on its batch. Asked to choose between (A) the loop-stall guard counting no time spent running a module's first import,
+(B) fixing each test as it surfaces, and (C) restoring the resolver, the owner: "1 A". A second import of a module is a
+dict lookup, so excluding first-import time hides no recurring stall.
+
+**2026-12-15 (test speed: PR and merge goals).** The owner set four goals for landing the test-speed work: (1) improve
+3tears test performance for all users, starting with develop; (2) evals/main gets the benefits while the evals
+mega-PR to develop continues; (3) the develop improvements are not blocked waiting on evals; (4) one PR to develop per
+area: one PR for test improvements, and evals/main carries evals-specific test changes but not unrelated ones.
+
+**2026-12-15 (test speed: one lineage).** Replaces the earlier ruling to merge chore/test-speed into evals/main. The
+owner approved ("yes that's much improved"): chore/test-speed-develop, cut from develop, is the only test-speed
+branch. It gets the remaining fixes, its own boundary gate and Critic, and one PR into develop, merged by the owner
+whenever. After its gate it merges into evals/main too, so evals/main and develop carry the same commits. The
+evals-only pieces (the evals.providers and evals.testing lazy inits, the evals part of the retry-cap test, their
+CHANGELOG wording) go in a small chore/test-speed-evals branch into evals/main. chore/test-speed is retired, not
+merged. Changes the develop PR needs are made on the develop branch and merged into evals/main again.

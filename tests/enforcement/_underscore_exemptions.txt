@@ -243,3 +243,11 @@ packages/core/src/threetears/core/testing/_asyncio_internals.py:timed_handles#1:
 packages/core/src/threetears/core/testing/_asyncio_internals.py:timed_handles#2:_run
 # rationale: sys._current_frames (documented, CPython 3.14): Python has no public way to read another thread's current frame; the loop-stall guard's watcher samples the loop thread's stack with it while a long turn runs, to name what held the loop. this module is the one owner, and packages/core/tests/unit/testing/test_loop_stall.py pins it
 packages/core/src/threetears/core/testing/_interpreter_internals.py:thread_frames#0:_current_frames
+# rationale: importlib._bootstrap (CPython 3.14, the module behind every import statement): Python has no public event for an import ending (the audit hook's import event fires as one starts), and the loop-stall guard takes a module's first import off the turn that ran it (owner ruling 2026-12-15, first imports and the loop-stall guard). this module is the one owner, and packages/core/tests/unit/testing/test_loop_stall.py pins it
+packages/core/src/threetears/core/testing/_interpreter_internals.py:timed_first_imports#0:_bootstrap
+# rationale: importlib._bootstrap._find_and_load_unlocked (CPython 3.14): every import that loads a module runs it and an import of a loaded module never does, so wrapping it times exactly the first imports; timed_first_imports reads it to wrap it (sys.monitoring cannot see an import that raised: PY_UNWIND is not a local event)
+packages/core/src/threetears/core/testing/_interpreter_internals.py:timed_first_imports#0:_find_and_load_unlocked
+# rationale: importlib._bootstrap._find_and_load_unlocked: timed_first_imports puts its wrapper in place for the block (the read above names why)
+packages/core/src/threetears/core/testing/_interpreter_internals.py:timed_first_imports#1:_find_and_load_unlocked
+# rationale: importlib._bootstrap._find_and_load_unlocked: timed_first_imports puts the original back as the block ends, whatever it ended by
+packages/core/src/threetears/core/testing/_interpreter_internals.py:timed_first_imports#2:_find_and_load_unlocked
