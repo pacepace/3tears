@@ -614,3 +614,10 @@ the prep ruling's "PR into develop": the prep branch `merge/develop-into-evals-m
 main, #1447 and #1509) is merged into `evals/main` with a merge commit, and no PR into develop is opened. Owner: "For
 1447 we can merge main or develop back into evals/main, but we can't merge to develop or main. We're working on
 evals/main as our core evals branch."
+
+**2026-12-15 (one evals PR into develop).** Amends the ruling above: #1509 is merged into `evals/main`, and #1447 is
+updated to carry the whole evals line so there is one single evals PR into `develop` (opened and kept current, not
+merged by us). Done by retargeting #1509 at `evals/main` before evals/main takes the prep branch (GitHub then records
+#1509 merged), and by pushing evals/main's tip to #1447's branch `merge/main-0966-into-develop` (a fast-forward: its
+head is already in the prep branch), with #1447 retitled and described as the evals line. Owner: "Can we merge 1509 to
+evals/main and update 1447 so we have one single evals pr to develop?"
