@@ -12,8 +12,9 @@ packages (bumped in lock-step).
 located table (split by its scope column, keyed without it) whole from the writer's full published no `__located__`
 part, so the table's next change was refused (`MisshapenTableError: ... no locator part`) and the copy stopped
 following it. The reload worker stages the locator a part a scope value, as a cold start writes it; its publish took
-only a one-part locator file no staging writes. It now publishes every staged locator part through the same
-`_write_locator` a cold start uses, and a merge's read of the staged full finds them too. No per-change path changes.
+only a one-part locator file no staging writes. `Reloaded.located` now carries every staged locator part, and the
+publish writes them through the same `_write_locator` a cold start uses; a merge's read of the staged full finds them
+too. No per-change path changes.
 
 **Consumers (reports):** nothing to act on.
 
