@@ -295,3 +295,11 @@ dict lookup, so excluding first-import time hides no recurring stall.
 3tears test performance for all users, starting with develop; (2) evals/main gets the benefits while the evals
 mega-PR to develop continues; (3) the develop improvements are not blocked waiting on evals; (4) one PR to develop per
 area: one PR for test improvements, and evals/main carries evals-specific test changes but not unrelated ones.
+
+**2026-12-15 (test speed: one lineage).** Replaces the earlier ruling to merge chore/test-speed into evals/main. The
+owner approved ("yes that's much improved"): chore/test-speed-develop, cut from develop, is the only test-speed
+branch. It gets the remaining fixes, its own boundary gate and Critic, and one PR into develop, merged by the owner
+whenever. After its gate it merges into evals/main too, so evals/main and develop carry the same commits. The
+evals-only pieces (the evals.providers and evals.testing lazy inits, the evals part of the retry-cap test, their
+CHANGELOG wording) go in a small chore/test-speed-evals branch into evals/main. chore/test-speed is retired, not
+merged. Changes the develop PR needs are made on the develop branch and merged into evals/main again.
