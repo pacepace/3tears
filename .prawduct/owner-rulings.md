@@ -233,3 +233,16 @@ pin, paid pass, the owner's human review.
 asked (1) to close #1338 with option A dropped as not needed, (2) to file the wrong-relation contradiction (a true
 claim read unverifiable through a `contradicts` stance taken from another relation) as a verifier regression case,
 and (3) to file the restate drop for its own look, the owner said: "Yes to all recommendations".
+
+**2026-12-15 (test speed).** After an investigation of slow gates (CI 6 -> 31 min median, pass rate 3-9%; the
+`integration_yugabyte` suite ~47-51k test-s a full run against the unit suite's ~16.7k), the owner said "yes to all
+recs": (1) the YugabyteDB suites (`integration_yugabyte`, `integration_yugabyte_timing`) leave the per-merge gate
+(`check-all.sh`) and run at the develop/main boundary, nightly, and on branches touching SQL or the database
+backends; their per-test cost is then profiled and fixed. (2) The unit suite retries a failure once on another runner
+(`[suites.default.retry] failed = 1`), reported as flaky, and the worst flakes are fixed or quarantined, starting with
+`test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it` (21%). (3) Production-size
+and Chromium render-check tests move to a suite run at the develop/main boundary, not on every merge into
+`evals/main`; done after (1) and (2). Also granted as direction: the gate's pool suites run concurrently rather than
+in series, CI's lint/typecheck run as their own job and loop_timing beside the unit suite, main is merged back into
+develop promptly after a release tag, and the two always-red CI integration tests are fixed or removed. Not granted:
+merging into `develop` or `main`, a release.
