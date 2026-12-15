@@ -378,3 +378,10 @@ owner: "yes carry into evals/main".
 
 **2026-12-15 (test-speed PR review).** The owner: when the test-speed PR to develop is ready, do not merge it; give
 the owner its URL, and the owner gets it reviewed.
+
+**2026-12-15 (test-speed review past develop's release-record reds).** The Critic's verify-resolutions round on
+`chore/test-speed-develop` refused to start: the recorded test evidence carries 3 failures (test_api_surface x2,
+test_changelog_names_consumer_changes), red on develop itself until main's v0.96.7 records reach it with #1447, and
+the gate cannot mark a failure as outside the branch (unit suite 64,705 passed, 0 failed). Asked whether to run the
+round with `--force`, the 3 reds recorded as develop's, or hold the PR until #1447 or a records-only PR, the owner:
+"1 yes force". Not granted: forcing any later round past reds this branch causes.
