@@ -290,3 +290,8 @@ turn: with Chunk 08's resolvers gone, the first test to read a lazy name pays it
 on its batch. Asked to choose between (A) the loop-stall guard counting no time spent running a module's first import,
 (B) fixing each test as it surfaces, and (C) restoring the resolver, the owner: "1 A". A second import of a module is a
 dict lookup, so excluding first-import time hides no recurring stall.
+
+**2026-12-15 (test speed: PR and merge goals).** The owner set four goals for landing the test-speed work: (1) improve
+3tears test performance for all users, starting with develop; (2) evals/main gets the benefits while the evals
+mega-PR to develop continues; (3) the develop improvements are not blocked waiting on evals; (4) one PR to develop per
+area: one PR for test improvements, and evals/main carries evals-specific test changes but not unrelated ones.
