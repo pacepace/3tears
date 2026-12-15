@@ -220,13 +220,18 @@ class ChangeLogWindow(Protocol):
     async def log_state(self) -> Any:
         """the log's state (``first_seq``, ``last_seq``), or None when absent."""
 
-    async def epoch_at(self, seq: int) -> Any:
-        """the record at ``seq`` (its ``s_min``), or None."""
+    async def oldest_held(self, seq: int) -> Any:
+        """the first record held at or after ``seq`` (its ``s_min``), or None when none is."""
 
 
 async def held_window_floor(log_reader: ChangeLogWindow, state: Any) -> int | None:
     """F of the window ``state`` names: :func:`~threetears.core.ddl.row_epoch.cleanup_floor` of the lowest stamp of the
-    oldest record it holds, read by sequence. None for no log, an empty one, or an oldest record that names no stamp.
+    oldest record the log holds from the state's ``first_seq`` on, read by sequence. None for no log, an empty one, one
+    that holds no record from there on, or an oldest record that names no stamp.
+
+    Where the state's first record aged out before the read, the next one held answers (the owner's ruling 2026-12-15):
+    a newer front was appended later and its commit stamped no lower, so its F is the same or higher and still below
+    every restore from a mark the log holds.
 
     :param log_reader: the change log, read by sequence
     :ptype log_reader: ChangeLogWindow
@@ -238,7 +243,7 @@ async def held_window_floor(log_reader: ChangeLogWindow, state: Any) -> int | No
     # a stream never written reports first_seq=0, last_seq=0, and NATS refuses a read of sequence 0 (400): sequences
     # start at 1, so a window holds a record only from first_seq 1 up
     held = state is not None and state.first_seq >= 1 and state.last_seq >= state.first_seq
-    oldest = await log_reader.epoch_at(state.first_seq) if held else None
+    oldest = await log_reader.oldest_held(state.first_seq) if held else None
     s_min = None if oldest is None else oldest.s_min
     return None if s_min is None else cleanup_floor(int(s_min))
 

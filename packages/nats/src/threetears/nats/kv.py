@@ -4891,6 +4891,28 @@ class NatsChangeLog:
         js = self._client.jetstream_context()
         return await self._read(lambda: js.get_msg(self._stream, seq=seq), "record by sequence")
 
+    async def first_held(self, seq: int) -> ChangeLogEntry | None:
+        """the first record the log holds at or after ``seq``, of any key, in one message get, or ``None`` when it holds
+        none from ``seq`` on.
+
+        What the restore window's floor reads (``held_window_floor``): the log's oldest record may age out between a
+        state read and a read of its fixed sequence (about 1.5 records a second on cobalt dev), and the next record held
+        bounds the window as well (the owner's ruling 2026-12-15). Reads by sequence, so only the log's owner calls it,
+        as :meth:`at`. Key of the read: the log's sequence; one record.
+
+        :param seq: the sequence to look from
+        :ptype seq: int
+        :return: the record
+        :rtype: ChangeLogEntry | None
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the log cannot be read
+        """
+        js = self._client.jetstream_context()
+        every_key = f"$KV.{self._bucket}.>"
+        return await self._read(
+            lambda: js.get_msg(self._stream, seq=seq, subject=every_key, next=True), "first record held"
+        )
+
     async def oldest_unkept(self, seq: int) -> tuple[int | None, int]:
         """the oldest record at or after ``seq`` that was not appended kept, and how many records were read to find
         it: what the log's owner says the log has aged out through from (the sequence before it).

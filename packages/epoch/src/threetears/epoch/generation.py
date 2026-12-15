@@ -2610,6 +2610,35 @@ class EpochGenerationSource(_ChangeLogReading):
             return None
         return read_logged_epoch_change(entry.value, _token(state.incarnation, seq))
 
+    async def oldest_held(self, seq: int) -> EpochChange | None:
+        """the first record the log holds at or after ``seq`` under its current incarnation, of whichever table: the
+        oldest record of a window whose state named ``seq`` as its first, even where that one aged out since.
+
+        One message get from ``seq`` on (``NatsChangeLog.first_held``), not a read of ``seq`` alone: the log's front
+        ages out at about 1.5 records a second, and a fixed-sequence read after a state read missed it on 3 of 6
+        cleanup passes on cobalt dev (the owner's ruling 2026-12-15: the floor comes from whichever record is oldest
+        when read). The record's token names the sequence the log answered, never ``seq``.
+
+        :param seq: the sequence to look from (the state's ``first_seq``)
+        :ptype seq: int
+        :return: the record; ``None`` when the log is absent or holds none from ``seq`` on
+        :rtype: EpochChange | None
+        :raises GenerationUnavailableError: when the log cannot be read, or the record is malformed
+        """
+        state = await self._state()
+        if state is None:
+            return None
+        try:
+            entry = await self._log().first_held(seq)
+        except KvBucketNotFoundError:
+            # NOSILENT: the log went between the two reads; the caller's bound is then unknown and nothing is removed
+            return None
+        except KvError as exc:
+            raise GenerationUnavailableError(f"the oldest epoch from {seq} could not be read: {exc}") from exc
+        if entry is None:
+            return None
+        return read_logged_epoch_change(entry.value, _token(state.incarnation, entry.seq))
+
     async def raise_bound(self, *, rollups: bool) -> None:
         """raise a live log's bound to the one this source declares, and with ``rollups`` permit superseding appends.
 

@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats, epoch, core: the restore window's floor reads whichever record is oldest when it reads (`held_window_floor`)
+
+**Fixed** (owner's ruling 2026-12-15; cobalt dev: 3 of the last 6 cleanup passes refused). `held_window_floor` read the
+record at the state's `first_seq` by that sequence alone; the log's front ages out at about 1.5 records a second, so
+the record was often gone by the read and the floor came back unknown (the hub's broker then refused the cleanup
+delete: "was no longer held when read"). It now reads the first record held at or after `first_seq` in one message get
+(`NatsChangeLog.first_held`: `get_msg(seq, subject="$KV.<bucket>.>", next=True)`, as `oldest_unkept` reads), through
+`EpochGenerationSource.oldest_held`, whose token names the sequence the log answered. A newer front was appended later
+and stamped no lower, so its floor is the same or higher and the window's safety argument holds. A log holding no
+record from `first_seq` on still has no floor. `ChangeLogWindow` and the keeper's log protocol name `oldest_held` in
+place of `epoch_at`; the hub's broker reads it (hub `cleanup_window_bound`). `first_held` and `oldest_held` join the
+owner-only by-sequence reads (`tests/enforcement/test_pods_read_the_change_log_by_key.py`).
+
 ### epoch, core: a walk of the change log reads thousands of record bodies off the event loop
 
 **Fixed** (cobalt dev 2026-12-15: event-loop stalls of 50-230 ms, 9 of 10 stacks a change-log walk reading every

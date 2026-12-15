@@ -1698,6 +1698,19 @@ class FakeChangeLog:
         self._present_or_raise()
         return next((entry for entry in self._entries if entry.seq == seq), None)
 
+    async def first_held(self, seq: int) -> ChangeLogEntry | None:
+        """the first record held at or after ``seq``, of any key.
+
+        :param seq: the sequence to look from
+        :ptype seq: int
+        :return: the record, or ``None`` when none is held from ``seq`` on
+        :rtype: ChangeLogEntry | None
+        :raises KvReadRefusedError: when :attr:`granted_reads` is set: a pod's grant never names the message get
+        """
+        self._by_sequence_granted()
+        self._present_or_raise()
+        return next((entry for entry in self._entries if entry.seq >= seq), None)
+
     async def oldest_unkept(self, seq: int) -> tuple[int | None, int]:
         """the oldest record at or after ``seq`` that was not appended kept, and the records read to find it (each
         kept record passed, and the answer).
