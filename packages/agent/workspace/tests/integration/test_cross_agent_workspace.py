@@ -71,9 +71,10 @@ from packages.agent.workspace.tests.helpers.workspace_shims import FakeWorkspace
 # assignments from this test's singleton groups.
 _WORKSPACE_EDITOR_ROLE_ID = UUID("f3684adb-bc37-5e79-90b9-af9c814bb29e")
 
-#: this run's own stand-in for the hub's platform schema: made by the test and dropped by it, so it never touches a
-#: schema it did not create (the shared test database's other suites keep their own)
-_PLATFORM = f"ws_platform_{uuid4().hex[:12]}"
+#: the prefix of this run's own stand-in for the hub's platform schema; the test names it, makes it and drops it, so it
+#: never touches a schema it did not create (the shared test database's other suites, and another run of this one, keep
+#: their own)
+_PLATFORM_PREFIX = "ws_platform_"
 
 # canonical testcontainer harness from threetears.core; provides
 # the ``db_container`` fixture this file's ``pg_url`` alias wraps.
@@ -130,7 +131,7 @@ class _ConnStore:
         return [dict(row) for row in await self._conn.fetch(sql, *args)]
 
 
-async def _build_platform_schema(conn: asyncpg.Connection) -> None:
+async def _build_platform_schema(conn: asyncpg.Connection, platform: str) -> None:
     """create the unified rbac tables + seed ``WorkspaceEditor``.
 
     the tables come from agent-acl's migrations, so the seeded rows
@@ -139,11 +140,13 @@ async def _build_platform_schema(conn: asyncpg.Connection) -> None:
     the database is shared with sibling suites (notably
     ``packages/core/tests/integration/test_migration_rollback.py``,
     which stands up a ``platform`` schema of its own), so the tables
-    go in this run's own schema, :data:`_PLATFORM`, which the test
+    go in this run's own schema, ``platform``, which the test
     drops when it ends.
 
     :param conn: asyncpg connection
     :ptype conn: asyncpg.Connection
+    :param platform: this run's platform schema
+    :ptype platform: str
     """
     # v0.8.0 shard 04.6: every entity-table PK column was renamed
     # from bare ``id`` to ``<entity>_id``. The platform DDL here
@@ -153,9 +156,9 @@ async def _build_platform_schema(conn: asyncpg.Connection) -> None:
     # because group_members is not in the shard's rename list -- it
     # already has a separate ``member_id`` column carrying the
     # user/agent identifier.
-    await conn.execute(f'CREATE SCHEMA "{_PLATFORM}"')
+    await conn.execute(f'CREATE SCHEMA "{platform}"')
     # the five access tables as production has them: agent-acl's own migrations, so the test sees every column the access reads name (row_scope among them)
-    await conn.execute(f'SET search_path TO "{_PLATFORM}"')
+    await conn.execute(f'SET search_path TO "{platform}"')
     try:
         runner = MigrationRunner()
         register_acl(runner)
@@ -170,7 +173,7 @@ async def _build_platform_schema(conn: asyncpg.Connection) -> None:
     # ``read`` / ``write``.
     await conn.execute(
         f"""
-        INSERT INTO "{_PLATFORM}".roles (role_id, name, description, permissions, is_builtin, epoch)
+        INSERT INTO "{platform}".roles (role_id, name, description, permissions, is_builtin, epoch)
         VALUES ($1, 'WorkspaceEditor',
                 'Read and write on workspaces and workspace files.',
                 '{{"workspace": ["read", "write", "read_file_matching:**/*", "write_file_matching:**/*"], "workspace_file": ["read", "write"]}}'::jsonb,
@@ -259,10 +262,13 @@ class _SqlMembershipLoader:
 
     :param pool: asyncpg pool bound to the test database
     :ptype pool: asyncpg.Pool
+    :param platform: this run's platform schema
+    :ptype platform: str
     """
 
-    def __init__(self, pool: asyncpg.Pool) -> None:
+    def __init__(self, pool: asyncpg.Pool, platform: str) -> None:
         self._pool = pool
+        self._platform = platform
 
     async def load_for_user(
         self,
@@ -279,7 +285,7 @@ class _SqlMembershipLoader:
             rows = await conn.fetch(
                 f"""
                 SELECT group_id, member_type, member_id, customer_id
-                  FROM "{_PLATFORM}".group_members
+                  FROM "{self._platform}".group_members
                  WHERE member_type = 'user' AND member_id = $1
                 """,
                 user_id,
@@ -309,7 +315,7 @@ class _SqlMembershipLoader:
             rows = await conn.fetch(
                 f"""
                 SELECT group_id, member_type, member_id, customer_id
-                  FROM "{_PLATFORM}".group_members
+                  FROM "{self._platform}".group_members
                  WHERE member_type = 'agent' AND member_id = $1
                 """,
                 agent_id,
@@ -346,10 +352,13 @@ class _SqlGrantLoader:
 
     :param pool: asyncpg pool bound to the test database
     :ptype pool: asyncpg.Pool
+    :param platform: this run's platform schema
+    :ptype platform: str
     """
 
-    def __init__(self, pool: asyncpg.Pool) -> None:
+    def __init__(self, pool: asyncpg.Pool, platform: str) -> None:
         self._pool = pool
+        self._platform = platform
 
     async def load_assignments_for_groups(
         self,
@@ -372,7 +381,7 @@ class _SqlGrantLoader:
                 f"""
                 SELECT assignment_id, role_id, group_id, scope_type,
                        scope_namespace_id, scope_namespace_type, scope_customer_id
-                  FROM "{_PLATFORM}".role_assignments
+                  FROM "{self._platform}".role_assignments
                  WHERE group_id = ANY($1::uuid[])
                    AND (
                           (scope_type = 'namespace'
@@ -418,7 +427,7 @@ class _SqlGrantLoader:
             rows = await conn.fetch(
                 f"""
                 SELECT role_id, name, permissions, is_builtin
-                  FROM "{_PLATFORM}".roles
+                  FROM "{self._platform}".roles
                  WHERE role_id = ANY($1::uuid[])
                 """,
                 list(role_ids),
@@ -462,7 +471,7 @@ class _SqlGrantLoader:
             rows = await conn.fetch(
                 f"""
                 SELECT group_id, name, customer_id
-                  FROM "{_PLATFORM}".groups
+                  FROM "{self._platform}".groups
                  WHERE group_id = ANY($1::uuid[])
                 """,
                 list(group_ids),
@@ -477,7 +486,7 @@ class _SqlGrantLoader:
         return result
 
 
-def _build_sql_backed_acl_cache(pool: asyncpg.Pool) -> AclCache:
+def _build_sql_backed_acl_cache(pool: asyncpg.Pool, platform: str) -> AclCache:
     """build a real :class:`AclCache` backed by direct-SQL loaders.
 
     production wiring uses the same :class:`AclCache` fronted by
@@ -489,12 +498,14 @@ def _build_sql_backed_acl_cache(pool: asyncpg.Pool) -> AclCache:
 
     :param pool: asyncpg pool bound to the test database
     :ptype pool: asyncpg.Pool
+    :param platform: this run's platform schema
+    :ptype platform: str
     :return: cache instance with loaders wired
     :rtype: AclCache
     """
     return AclCache(
-        membership_loader=_SqlMembershipLoader(pool),
-        grant_loader=_SqlGrantLoader(pool),
+        membership_loader=_SqlMembershipLoader(pool, platform),
+        grant_loader=_SqlGrantLoader(pool, platform),
     )
 
 
@@ -739,6 +750,7 @@ class _SchemaBoundPool:
         self,
         pool: asyncpg.Pool,
         schema: str,
+        platform: str,
         namespaces: dict[str, str] | None = None,
     ) -> None:
         """capture the pool + schema + namespace -> schema mapping.
@@ -748,6 +760,8 @@ class _SchemaBoundPool:
         :param schema: owner agent schema name bound by default on
             each acquire (used for non-tx reads)
         :ptype schema: str
+        :param platform: this run's platform schema, second on every search_path
+        :ptype platform: str
         :param namespaces: optional mapping of workspace namespace
             name -> schema name used to resolve
             ``conn.transaction(namespace=...)`` to the right target
@@ -756,6 +770,7 @@ class _SchemaBoundPool:
         """
         self._pool = pool
         self._schema = schema
+        self.platform = platform
         self._namespaces = namespaces or {}
 
     @property
@@ -797,7 +812,7 @@ class _SchemaBoundPool:
         del namespace
         async with self._pool.acquire() as conn:
             await conn.execute(
-                f'SET search_path TO "{self._schema}", "{_PLATFORM}"',
+                f'SET search_path TO "{self._schema}", "{self.platform}"',
             )
             return await conn.fetchrow(query, *args)
 
@@ -821,7 +836,7 @@ class _SchemaBoundPool:
         del namespace
         async with self._pool.acquire() as conn:
             await conn.execute(
-                f'SET search_path TO "{self._schema}", "{_PLATFORM}"',
+                f'SET search_path TO "{self._schema}", "{self.platform}"',
             )
             return await conn.fetch(query, *args)
 
@@ -845,7 +860,7 @@ class _SchemaBoundPool:
         del namespace
         async with self._pool.acquire() as conn:
             await conn.execute(
-                f'SET search_path TO "{self._schema}", "{_PLATFORM}"',
+                f'SET search_path TO "{self._schema}", "{self.platform}"',
             )
             return await conn.execute(query, *args)
 
@@ -897,7 +912,7 @@ class _NamespaceTxWrapper:
             target_schema = self._pool.resolve_namespace_schema(namespace)
             # set search_path synchronously before tx.start; must be
             # wrapped in a thin async CM because SET must await.
-            return _NamespaceTxCM(self._conn, target_schema)
+            return _NamespaceTxCM(self._conn, target_schema, self._pool.platform)
         return self._conn.transaction()
 
     def __getattr__(self, name: str) -> Any:
@@ -914,16 +929,19 @@ class _NamespaceTxWrapper:
 class _NamespaceTxCM:
     """rebinds search_path on enter, then opens a real asyncpg tx."""
 
-    def __init__(self, conn: asyncpg.Connection, schema: str) -> None:
+    def __init__(self, conn: asyncpg.Connection, schema: str, platform: str) -> None:
         """capture conn + target schema.
 
         :param conn: connection
         :ptype conn: asyncpg.Connection
         :param schema: target schema to bind
         :ptype schema: str
+        :param platform: this run's platform schema
+        :ptype platform: str
         """
         self._conn = conn
         self._schema = schema
+        self._platform = platform
         self._tx: Any = None
 
     async def __aenter__(self) -> Any:
@@ -933,7 +951,7 @@ class _NamespaceTxCM:
         :rtype: Any
         """
         await self._conn.execute(
-            f'SET search_path TO "{self._schema}", "{_PLATFORM}"',
+            f'SET search_path TO "{self._schema}", "{self._platform}"',
         )
         self._tx = self._conn.transaction()
         return await self._tx.__aenter__()
@@ -982,7 +1000,7 @@ class _SchemaBoundAcquire:
         self._cm = self._pool.raw_pool.acquire()
         self._conn = await self._cm.__aenter__()
         await self._conn.execute(
-            f'SET search_path TO "{self._schema}", "{_PLATFORM}"',
+            f'SET search_path TO "{self._schema}", "{self._pool.platform}"',
         )
         return _NamespaceTxWrapper(self._conn, self._pool)
 
@@ -1016,6 +1034,7 @@ async def _seed_namespace_row(
     workspace_id: UUID,
     owner_agent_id: UUID,
     customer_id: UUID,
+    platform: str,
 ) -> None:
     """insert the paired platform.namespaces row for a workspace.
 
@@ -1027,11 +1046,13 @@ async def _seed_namespace_row(
     :ptype owner_agent_id: UUID
     :param customer_id: customer UUID
     :ptype customer_id: UUID
+    :param platform: this run's platform schema
+    :ptype platform: str
     """
     now = datetime.now(UTC)
     await conn.execute(
         f"""
-        INSERT INTO "{_PLATFORM}".namespaces (
+        INSERT INTO "{platform}".namespaces (
             row_scope, namespace_id, name, namespace_type, owner_agent_id, schema_name,
             customer_id, metadata, date_created, date_updated, epoch
         ) VALUES ('customer', $1, $2, 'workspace', $3, $4, $5, '{{}}'::jsonb, $6, $7, $8)
@@ -1054,6 +1075,7 @@ async def _grant_via_singleton_group(
     principal_type: str,
     principal_id: UUID,
     customer_id: UUID,
+    platform: str,
     role_id: UUID = _WORKSPACE_EDITOR_ROLE_ID,
 ) -> tuple[UUID, UUID]:
     """seed a singleton group + member + namespace-scope role assignment.
@@ -1072,6 +1094,8 @@ async def _grant_via_singleton_group(
     :ptype principal_id: UUID
     :param customer_id: customer UUID stamped on the group + member
     :ptype customer_id: UUID
+    :param platform: this run's platform schema
+    :ptype platform: str
     :param role_id: role UUID the assignment binds; defaults to the
         seeded ``WorkspaceEditor``
     :ptype role_id: UUID
@@ -1085,7 +1109,7 @@ async def _grant_via_singleton_group(
     now = datetime.now(UTC)
     await conn.execute(
         f"""
-        INSERT INTO "{_PLATFORM}".groups (
+        INSERT INTO "{platform}".groups (
             row_scope, group_id, customer_id, name, description, date_created, date_updated, epoch
         ) VALUES ('customer', $1, $2, $3, $4, $5, $6, $7)
         """,
@@ -1099,7 +1123,7 @@ async def _grant_via_singleton_group(
     )
     await conn.execute(
         f"""
-        INSERT INTO "{_PLATFORM}".group_members (
+        INSERT INTO "{platform}".group_members (
             id, group_id, member_type, member_id, customer_id, date_added, epoch
         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
         """,
@@ -1113,7 +1137,7 @@ async def _grant_via_singleton_group(
     )
     await conn.execute(
         f"""
-        INSERT INTO "{_PLATFORM}".role_assignments (
+        INSERT INTO "{platform}".role_assignments (
             row_scope, assignment_id, role_id, group_id, scope_type,
             scope_namespace_id, scope_namespace_type, scope_customer_id,
             granted_by, date_granted, customer_id, epoch
@@ -1316,6 +1340,8 @@ async def test_cross_agent_grantee_can_read_and_write(pg_url: str) -> None:
     from threetears.core.collections import init_connection
 
     # --- infra ---
+    # this run's own platform schema, named here rather than at import so the id is drawn by the test that needs it
+    platform = f"{_PLATFORM_PREFIX}{uuid4().hex[:12]}"
     pool = await asyncpg.create_pool(
         pg_url,
         min_size=1,
@@ -1325,7 +1351,7 @@ async def test_cross_agent_grantee_can_read_and_write(pg_url: str) -> None:
     assert pool is not None
     try:
         async with pool.acquire() as conn:
-            await _build_platform_schema(conn)
+            await _build_platform_schema(conn, platform)
 
         # --- identities ---
         customer_id = uuid4()
@@ -1356,6 +1382,7 @@ async def test_cross_agent_grantee_can_read_and_write(pg_url: str) -> None:
                 workspace_id=workspace_id,
                 owner_agent_id=agent_a,
                 customer_id=customer_id,
+                platform=platform,
             )
             # rbac-task-01 Phase 3: the unified evaluator intersects the
             # user and agent sides. to model the old "agent-wide write
@@ -1372,6 +1399,7 @@ async def test_cross_agent_grantee_can_read_and_write(pg_url: str) -> None:
                 principal_type="agent",
                 principal_id=agent_b,
                 customer_id=customer_id,
+                platform=platform,
             )
             await _grant_via_singleton_group(
                 conn,
@@ -1379,10 +1407,11 @@ async def test_cross_agent_grantee_can_read_and_write(pg_url: str) -> None:
                 principal_type="user",
                 principal_id=user_b,
                 customer_id=customer_id,
+                platform=platform,
             )
 
         # --- build tools ---
-        acl_cache = _build_sql_backed_acl_cache(pool)
+        acl_cache = _build_sql_backed_acl_cache(pool, platform)
         owner_schema = _schema_name(agent_a)
         # WS-ACL-06: expose the workspace namespace -> owner schema
         # mapping so grantee-side write_file_atomic calls that pass
@@ -1391,6 +1420,7 @@ async def test_cross_agent_grantee_can_read_and_write(pg_url: str) -> None:
         schema_pool = _SchemaBoundPool(
             pool,
             owner_schema,
+            platform,
             namespaces={f"workspace.{workspace_id}": owner_schema},
         )
         # the workspace collection is bound to the OWNER's schema;
@@ -1466,7 +1496,7 @@ async def test_cross_agent_grantee_can_read_and_write(pg_url: str) -> None:
         # assertion: new journal row in A's schema, actor_id == agent_b
         async with pool.acquire() as conn:
             await conn.execute(
-                f'SET search_path TO "{owner_schema}", "{_PLATFORM}"',
+                f'SET search_path TO "{owner_schema}", "{platform}"',
             )
             latest = await conn.fetchrow(
                 "SELECT actor_id, action, version FROM workspace_file_versions "
@@ -1541,5 +1571,5 @@ async def test_cross_agent_grantee_can_read_and_write(pg_url: str) -> None:
         assert u2_result.success is False, "same-customer user without grant should be denied"
     finally:
         async with pool.acquire() as conn:
-            await drop_schema(conn, _PLATFORM)
+            await drop_schema(conn, platform)
         await pool.close()

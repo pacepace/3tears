@@ -14,7 +14,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -61,7 +61,8 @@ pytest.importorskip("pyarrow")
 #: the most scopes a record names (epoch_change._EPOCH_SCOPES_MAX)
 _MOST = 256
 _FILE = "results/0123456789abcdef0123456789abcdef.arrow"
-_AT = datetime(2026, 11, 23, 3, 0, tzinfo=datetime.now().astimezone().tzinfo)
+#: an aware time at an offset other than UTC's, fixed rather than the host's own zone (which reads the clock)
+_AT = datetime(2026, 11, 23, 3, 0, tzinfo=timezone(timedelta(hours=-5)))
 _BRACKET = (_AT, _AT + timedelta(seconds=2))
 
 

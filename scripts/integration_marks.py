@@ -2,7 +2,9 @@
 
 ``scripts/test-integration.sh`` runs it (``python3 -I scripts/integration_marks.py PATH...``) to learn whether a
 local path still holds an integration test once the suite's paths are left out, and (``--process-only PATH...``)
-which of the suite's modules run only where the services are child processes, and
+which of the suite's modules run only where the services are child processes; ``scripts/test.sh`` runs it
+(``--release-tags PATH...``) to learn which of a run's files hold a test only the ``release`` suite runs, and
+(``--in-areas [--area NAME | --not-area NAME]... -- PATH...``) which of those an area run selects; and
 ``tests/enforcement/test_integration_suite_selection.py`` loads it to hold the pool's and the laptop's lists to every
 integration test in the tree. A test counts as marked when ``pytest.mark.<name>`` appears in a decorator or a
 ``pytestmark`` assignment, at module or class level: the word in a docstring or a string is no mark.
@@ -16,8 +18,10 @@ collection, and dropping one would let a test run nowhere.
 from __future__ import annotations
 
 import ast
+import fnmatch
 import sys
-from collections.abc import Iterator
+import tomllib
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 
@@ -147,6 +151,55 @@ def integration_files(roots: list[str]) -> Iterator[Path]:
     return marked_files(roots, "integration", keep_unreadable=True)
 
 
+def area_of(path: str, areas: dict[str, list[str]]) -> str:
+    """The unit suite's area a test file belongs to, as testament assigns it: the first area whose glob matches the
+    path (fnmatch, where ``*`` crosses ``/``), or ``(unassigned)``.
+
+    :param path: the file, repo-relative
+    :ptype path: str
+    :param areas: ``[suites.default.areas]``, in the manifest's order
+    :ptype areas: dict[str, list[str]]
+    :return: the area's name
+    :rtype: str
+    """
+    return next(
+        (name for name, globs in areas.items() if any(fnmatch.fnmatchcase(path, g) for g in globs)), "(unassigned)"
+    )
+
+
+def in_areas(args: Sequence[str], manifest: Path) -> Iterator[str]:
+    """The paths after ``--`` that ``--area`` / ``--not-area`` (each repeatable, ``--area X`` or ``--area=X``) select
+    from the unit suite's areas: those in a named area when any is named, less those in an excluded one.
+
+    :param args: the area options, ``--``, then the paths
+    :ptype args: Sequence[str]
+    :param manifest: ``.testament.toml``
+    :ptype manifest: Path
+    :return: the selected paths, in order
+    :rtype: Iterator[str]
+    :raises SystemExit: an option that is not ``--area`` or ``--not-area``, or one naming no area
+    """
+    split = list(args).index("--") if "--" in args else len(args)
+    options, paths = list(args[:split]), list(args[split + 1 :])
+    chosen: set[str] = set()
+    excluded: set[str] = set()
+    while options:
+        option = options.pop(0)
+        flag, joined, value = option.partition("=")
+        if flag not in ("--area", "--not-area"):
+            raise SystemExit(f"integration_marks.py --in-areas: {option!r} is not --area or --not-area")
+        if not joined:
+            value = options.pop(0) if options else ""
+        if not value:
+            raise SystemExit(f"integration_marks.py --in-areas: {flag} needs an area name")
+        (chosen if flag == "--area" else excluded).add(value)
+    areas = tomllib.loads(manifest.read_text(encoding="utf-8"))["suites"]["default"].get("areas", {})
+    for path in paths:
+        area = area_of(path, areas)
+        if (not chosen or area in chosen) and area not in excluded:
+            yield path
+
+
 if __name__ == "__main__":
     if sys.version_info < (3, 11):
         sys.exit(f"integration_marks.py needs Python 3.11 or later, not {sys.version.split()[0]}")
@@ -154,6 +207,13 @@ if __name__ == "__main__":
     # child processes (an unreadable one is not listed: leaving a test in the run is the safe side here)
     if sys.argv[1:2] == ["--process-only"]:
         listed = marked_files(sys.argv[2:], "process_only", keep_unreadable=False)
+    # `--release-tags PATH...`: the files marking a test `release_tags`, which only the pool's `release` suite runs
+    # (an unreadable one is listed: a release-suite run that finds nothing to collect costs a run, never a test)
+    elif sys.argv[1:2] == ["--release-tags"]:
+        listed = marked_files(sys.argv[2:], "release_tags", keep_unreadable=True)
+    # `--in-areas [--area NAME | --not-area NAME]... -- PATH...`: the paths an area run selects
+    elif sys.argv[1:2] == ["--in-areas"]:
+        listed = (Path(path) for path in in_areas(sys.argv[2:], Path(".testament.toml")))
     else:
         listed = integration_files(sys.argv[1:])
     for found_path in listed:

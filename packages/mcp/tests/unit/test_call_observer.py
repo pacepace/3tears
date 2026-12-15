@@ -14,7 +14,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import anyio
 import httpx2
@@ -45,7 +45,7 @@ _DEADLINE_S = 5
 _PROTOCOLS = pytest.mark.parametrize("modern", [False, True], ids=["2025-11-25", "2026-07-28"])
 _MODES = pytest.mark.parametrize("stateless", [True, False], ids=["stateless", "stateful"])
 
-_ALICE: UUID = uuid4()
+_ALICE = UUID("7c8c38be-acac-5338-b298-5c84312483f6")
 
 
 async def _resolve(token: str) -> Identity:

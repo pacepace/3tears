@@ -622,7 +622,12 @@ class _SlowCollectorServer(ThreadingHTTPServer):
 
 
 class _ReleaseOnGivingUp(logging.Handler):
-    """sets an event once shutdown logs that it stopped waiting on a flush."""
+    """sets an event once shutdown logs that it stopped waiting on a flush, and notes when, on the monotonic clock.
+
+    The flush worker logs that record on its own thread, so its ``created`` stamp and a wall-clock read in the test may
+    come from different clocks (testament pins the wall clock in the test's thread only); a duration is measured on
+    ``time.monotonic`` at both ends.
+    """
 
     def __init__(self, release: threading.Event) -> None:
         """watch for the record that sets ``release``.
@@ -632,9 +637,10 @@ class _ReleaseOnGivingUp(logging.Handler):
         """
         super().__init__()
         self.gave_up = release
+        self.gave_up_at: float | None = None
 
     def emit(self, record: logging.LogRecord) -> None:
-        """set the event on shutdown's giving-up record.
+        """set the event on shutdown's giving-up record, noting the monotonic time it arrived.
 
         :param record: any record the root logger handles
         :ptype record: logging.LogRecord
@@ -642,6 +648,8 @@ class _ReleaseOnGivingUp(logging.Handler):
         :rtype: None
         """
         if record.getMessage() == _GAVE_UP:
+            if self.gave_up_at is None:
+                self.gave_up_at = time.monotonic()
             self.gave_up.set()
 
 
@@ -674,14 +682,14 @@ class _SlowCollector(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def slow_log_export() -> Iterator[None]:
+def slow_log_export() -> Iterator[_ReleaseOnGivingUp]:
     """log export configured against a collector that takes longer to accept than shutdown waits.
 
     The collector holds each export until shutdown logs that it stopped waiting on the flush, so it is slower than
     shutdown's bound by construction, and is not waited out once that is shown.
 
-    :return: nothing
-    :rtype: Iterator[None]
+    :return: the handler that notes when shutdown gave up
+    :rtype: Iterator[_ReleaseOnGivingUp]
     """
     collector = _SlowCollectorServer()
     releasing = _ReleaseOnGivingUp(collector.release)
@@ -695,7 +703,7 @@ def slow_log_export() -> Iterator[None]:
     )
     try:
         assert init_telemetry(config) is True
-        yield
+        yield releasing
     finally:
         reset_telemetry()
         logging.root.removeHandler(releasing)
@@ -709,19 +717,19 @@ class TestShutdownFlushIsBounded:
 
     @pytest.mark.timeout(60)
     def test_shutdown_stops_waiting_on_a_log_flush_after_its_bound(
-        self, slow_log_export: None, caplog: pytest.LogCaptureFixture
+        self, slow_log_export: _ReleaseOnGivingUp, caplog: pytest.LogCaptureFixture
     ) -> None:
         logging.getLogger("threetears.observe.tests.app").warning("a record the collector is slow to take")
 
-        started = time.time()
+        started = time.monotonic()
         shutdown_telemetry()
 
-        gave_up = [
-            (record.created - started, getattr(record, "extra_data", {}).get("signal"))
+        signals = [
+            getattr(record, "extra_data", {}).get("signal")
             for record in caplog.records
             if record.getMessage() == _GAVE_UP
         ]
-        assert len(gave_up) == 1, gave_up
-        waited, signal = gave_up[0]
-        assert signal == "logs"
+        assert signals == ["logs"], signals
+        assert slow_log_export.gave_up_at is not None
+        waited = slow_log_export.gave_up_at - started
         assert waited < 2.0 + _FLUSH_GRACE_SECONDS, f"shutdown waited {waited:.2f}s on a flush bounded at 2s"
