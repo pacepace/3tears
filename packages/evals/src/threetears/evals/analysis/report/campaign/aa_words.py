@@ -19,7 +19,7 @@ from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.checks import Check
 from threetears.evals.analysis.style import judged_name, measure_name_of
 
-__all__ = ["aa_opens", "aa_sentences", "aa_separated"]
+__all__ = ["aa_checks_of", "aa_opens", "aa_replayed", "aa_sentences", "aa_separated"]
 
 #: What a result that decides nothing came to, by its reason: the cause, said as what the page tells the reader.
 _NOT_READ: Final[dict[str | None, str]] = {
@@ -36,13 +36,23 @@ def aa_separated(check: Check) -> bool:
     return check.result == "not_met" and check.reason == "identical_arms_separated"
 
 
-def aa_opens(checks: Sequence[Check]) -> bool:
-    """Whether any check is anything but ``met``: what the first screen carries.
+def aa_checks_of(bundle: AnalysisContextBundle) -> list[Check]:
+    """The aspect's A/A checks: its checks of the rig, the one filter every surface reads them through."""
+    return [check for check in bundle.checks if check.against == "identical_arms"]
 
-    :param checks: An aspect's checks of the rig.
+
+def aa_replayed(check: Check) -> bool:
+    """Whether the check could not be made because both set-ups replayed a recording."""
+    return check.state is not None and check.state.reason == "replayed"
+
+
+def aa_opens(bundle: AnalysisContextBundle) -> bool:
+    """Whether any of the aspect's A/A checks is anything but ``met``: what the first screen carries.
+
+    :param bundle: The aspect's evidence.
     :return: True where at least one did not show the setup level.
     """
-    return any(check.result != "met" for check in checks)
+    return any(check.result != "met" for check in aa_checks_of(bundle))
 
 
 def _reading(bundle: AnalysisContextBundle, reading: str | None) -> str | None:
@@ -75,7 +85,7 @@ def _says(check: Check) -> str:
         return "the arm's first set-ups ran under a rig that differs in more than the replicate, so they are not read"
     if check.reason == "identity_unrecorded" and check.coordinate is not None:
         return f"{_NOT_READ['identity_unrecorded']} (on {check.coordinate.replace('_', ' ')})"
-    if check.state is not None and check.state.reason == "replayed":
+    if aa_replayed(check):
         return _NOT_READ["replayed"]
     return _NOT_READ.get(check.reason, _NOT_READ[None])
 
@@ -85,23 +95,19 @@ def aa_sentences(bundle: AnalysisContextBundle, arm: Callable[[str], str], *, as
 
     :param bundle: The aspect's evidence, whose checks of the rig are stated.
     :param arm: Names an arm by its variant key.
-    :param aspect: What to call the aspect in each sentence; None for a sentence on the aspect's own page.
     :return: The sentences, ``met`` ones first, then the separated, then the rest; none where no arm was set up twice.
     """
     # Checks that read alike (one thing said, for the same arms) are one sentence naming their readings.
     groups: dict[tuple[str, tuple[str, ...]], tuple[Check, list[str]]] = {}
-    for check in bundle.checks:
-        if check.against != "identical_arms":
-            continue
+    for check in aa_checks_of(bundle):
         _, readings = groups.setdefault((_says(check), tuple(check.covers_arms)), (check, []))
         if (reading := _reading(bundle, check.reading)) is not None and reading not in readings:
             readings.append(reading)
-    where = f" on {aspect}" if aspect is not None else ""
     ordered = sorted(groups.values(), key=lambda held: (held[0].result != "met", not aa_separated(held[0])))
     said: list[str] = []
     for check, readings in ordered:
         on = f" on {_listed(readings)}" if readings else ""
         arms = [arm(variant) for variant in check.covers_arms]
         covering = f" It covers {_listed(arms)}." if arms else ""
-        said.append(f"The A/A check{where}{on}: {_says(check)}.{covering}")
+        said.append(f"The A/A check{on}: {_says(check)}.{covering}")
     return said

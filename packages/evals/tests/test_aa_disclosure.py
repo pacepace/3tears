@@ -15,8 +15,9 @@ import pytest
 
 from threetears.evals.analysis import AnalysisContextBundle, build_code_only_report
 from threetears.evals.analysis.checks import Check
+from threetears.evals.analysis.report.model import DisclosureBlock, TableBlock
 from threetears.evals.analysis.report.serialize import serialize_report
-from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.report_input import ReportInput, report_input_digest
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.schema.reading_states import StateOf
 from packages.evals.tests.campaign_page_support import aspect_fixture, page_of
@@ -95,12 +96,12 @@ async def test_every_result_but_met_is_on_the_first_screen_and_in_full_below(
 
 async def test_the_first_screen_line_names_the_aspect_and_the_detail_names_the_arms_it_covers() -> None:
     page = await page_of("billing", bundle=_with(UNDECIDED))
-    (line,) = [block for block in page.blocks if block.anchor == "caveat-aa"]
+    (line,) = [block for block in page.blocks if isinstance(block, DisclosureBlock) and block.anchor == "caveat-aa"]
     assert line.section == "warnings" and line.source == "apparatus" and "billing" in line.text
     (row,) = [
         row
         for block in page.blocks
-        if getattr(block, "name", None) == "test_setup"
+        if isinstance(block, TableBlock) and block.name == "test_setup"
         for row in block.rows
         if "A/A" in str(row["setup"].value)
     ]
@@ -128,8 +129,8 @@ def _read(**seeded: object) -> ReportInput:
     return report_input(campaign_bundle(bundle))
 
 
-def test_the_input_holds_every_check_and_a_met_one_raises_no_caveat() -> None:
-    read = _read(cases=80, seed="quiet", noise=0.2, margin=0.1) if False else _read(seed="quiet-standing")
+def test_the_input_holds_every_check_and_an_undecided_one_is_a_first_screen_reason() -> None:
+    read = _read(seed="quiet-standing")
 
     (aspect,) = read.aspects
     assert {check.result for check in aspect.aa} == {"undecided"}
@@ -138,13 +139,34 @@ def test_the_input_holds_every_check_and_a_met_one_raises_no_caveat() -> None:
     assert read.first_screen is not None and caveat.id in read.first_screen.reasons
 
 
+def test_a_met_check_is_held_on_the_input_and_raises_no_caveat() -> None:
+    read = _read(cases=80, seed="quiet", noise=0.2, margin=0.1)
+
+    (aspect,) = read.aspects
+    assert "met" in {check.result for check in aspect.aa}
+    assert {caveat.check for caveat in read.caveat_list or () if caveat.kind == "aa_check"} == {"undecided"}, (
+        "the met reading raises none; only the reading with no declared margin does"
+    )
+
+
+def test_the_checks_are_outside_the_input_s_digest() -> None:
+    held = _read(seed="quiet-standing")
+    bare = held.model_copy(update={"aspects": [aspect.model_copy(update={"aa": []}) for aspect in held.aspects]})
+
+    assert report_input_digest(held) == report_input_digest(bare)
+
+
 def test_a_separated_check_is_a_first_screen_reason_beside_no_improved_contrast() -> None:
     read = _read(drift=0.25, improvement=0.0, seed="separated-alone")
 
     assert not [contrast for contrast in read.contrasts if contrast.state is not None]
-    (caveat,) = [caveat for caveat in read.caveat_list or () if caveat.kind == "aa_check"]
-    assert caveat.reason == "identical_arms_separated"
-    assert read.first_screen is not None and caveat.id in read.first_screen.reasons
+    (separated,) = [
+        caveat
+        for caveat in read.caveat_list or ()
+        if caveat.kind == "aa_check" and caveat.reason == "identical_arms_separated"
+    ]
+    assert separated.check == "not_met"
+    assert read.first_screen is not None and separated.id in read.first_screen.reasons
 
 
 def test_an_input_over_no_second_set_up_is_as_it_was() -> None:
@@ -154,3 +176,23 @@ def test_an_input_over_no_second_set_up_is_as_it_was() -> None:
     assert read.aspects[0].aa == []
     assert "aa" not in read.model_dump(by_alias=True, mode="json", exclude_none=True)["aspects"][0]
     assert not [caveat for caveat in read.caveat_list or () if caveat.kind == "aa_check"]
+
+
+@pytest.mark.parametrize("form", ["markdown", "html"])
+def test_a_replicate_in_the_candidates_launch_group_with_no_contrast_separating_is_on_the_page(form: str) -> None:
+    """A sweep arm run twice (``replicate: 2``) in one launch group with its candidate, where no contrast separates:
+    nothing reads improved or is set aside, and the check is still stated, on the first screen and in full."""
+    bundle, _ = seeded_aa_campaign(improvement=0.0, seed="no-separation", groups=("launch-1", "launch-1", "launch-1"))
+    read = report_input(campaign_bundle(bundle))
+
+    assert not [contrast for contrast in read.contrasts if contrast.verdict in ("improved", "regressed")]
+    assert not [contrast for contrast in read.contrasts if contrast.state is not None], "nothing is set aside"
+    (aspect,) = read.aspects
+    assert aspect.aa and {check.result for check in aspect.aa} <= {"met", "undecided"}
+    assert read.first_screen is not None and any(reason.startswith("aa_check:") for reason in read.first_screen.reasons)
+
+    page = build_code_only_report(bundle, assembled_at=ASSEMBLED_AT)
+    (line,) = [block for block in page.blocks if getattr(block, "anchor", None) == "caveat-aa"]
+    assert line.section == "header"
+    said = serialize_report(page, form)  # type: ignore[arg-type]
+    assert "A/A check" in said and "It covers" in said and "an arm set up twice" in said

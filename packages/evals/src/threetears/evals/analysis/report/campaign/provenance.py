@@ -36,7 +36,13 @@ from typing import Final, Literal
 from threetears.evals.analysis.arms import arm_names, short_digest
 from threetears.evals.analysis.contention import reader_latency_sentence
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, CriterionKind, LateCriterion
-from threetears.evals.analysis.report.campaign.aa_words import aa_opens, aa_sentences, aa_separated
+from threetears.evals.analysis.report.campaign.aa_words import (
+    aa_checks_of,
+    aa_opens,
+    aa_replayed,
+    aa_sentences,
+    aa_separated,
+)
 from threetears.evals.analysis.report.campaign.common import named_arms
 from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.campaign.warnings import listed, where
@@ -182,17 +188,26 @@ def _lines(bundles: Sequence[AnalysisContextBundle], names: AspectNames | None =
         lines.append(("settings", _SETTINGS_LINE.format(where=where(unconfirmed, total))))
     if directional := [named(bundle.aspect) for bundle in bundles if _directional_sentences(bundle)]:
         lines.append(("judge", _JUDGE_LINE.format(where=where(directional, total))))
-    if opened := [bundle for bundle in bundles if aa_opens(bundle.checks)]:
+    if opened := [bundle for bundle in bundles if aa_opens(bundle)]:
         lines.append(("aa", _aa_line(opened, [named(bundle.aspect) for bundle in opened], total)))
     return lines
 
 
 def _aa_line(opened: Sequence[AnalysisContextBundle], names: Sequence[str], total: int) -> str:
     """The first screen's one line on the A/A checks that did not show the setup level: the aspects where one separated
-    (the setup alone moves a reading there), then those where it came out undecided or could not be read."""
-    parted = [(name, any(aa_separated(check) for check in bundle.checks)) for bundle, name in zip(opened, names)]
-    separated = [name for name, apart in parted if apart]
-    rest = [name for name, apart in parted if not apart]
+    (the setup alone moves a reading there), then those where none could be made because both set-ups replayed a
+    recording, then those where one came out undecided or does not speak for every arm."""
+    separated: list[str] = []
+    replayed: list[str] = []
+    rest: list[str] = []
+    for bundle, name in zip(opened, names, strict=True):
+        short = [check for check in aa_checks_of(bundle) if check.result != "met"]
+        if any(aa_separated(check) for check in short):
+            separated.append(name)
+        elif all(aa_replayed(check) for check in short):
+            replayed.append(name)
+        else:
+            rest.append(name)
     said = []
     if separated:
         said.append(
@@ -200,7 +215,9 @@ def _aa_line(opened: Sequence[AnalysisContextBundle], names: Sequence[str], tota
             "so the test setup alone moves those readings."
         )
     if rest:
-        said.append(f"The A/A check does not show the test setup level on {where(rest, total)}.")
+        said.append(f"The A/A check does not show the test setup level for every arm on {where(rest, total)}.")
+    if replayed:
+        said.append(f"The A/A check could not be made on {where(replayed, total)}: both set-ups replayed a recording.")
     return " ".join(said)
 
 

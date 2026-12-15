@@ -657,7 +657,11 @@ class CampaignReport(EvalDocumentModel):
                     "bundle_fingerprint": fold.report.source.bundle_fingerprint,
                     "bundle_schema_version": fold.report.bundle.schema_version,
                     "late_criteria": [late.to_dict() for late in fold.report.bundle.reading_scope.late_criteria],
-                    "aa": [check.model_dump(mode="json") for check in fold.report.bundle.checks],
+                    "aa": [
+                        check.model_dump(mode="json")
+                        for check in fold.report.bundle.checks
+                        if check.against == "identical_arms"
+                    ],
                 }
                 for fold in self.aspects
             ],

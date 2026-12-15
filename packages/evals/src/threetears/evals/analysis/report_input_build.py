@@ -459,7 +459,7 @@ class _Builder:
             pairs=[self.pair(pair) for pair in self.bundle.readings.pairs if pair.aspect == label],
             scoreboard=None if aspect is self.lead else self.scoreboard(aspect),
             looks=aspect.reading_scope.looks,
-            aa=list(aspect.checks),
+            aa=[check for check in aspect.checks if check.against == "identical_arms"],
             **_analyst_only(ANALYST_ASPECT_FIELDS, counted, lambda: self.how_trials_pass(aspect, depth)),
         )
 

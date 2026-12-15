@@ -150,7 +150,7 @@ from threetears.evals.analysis.separation import (
     level_share,
     stat_spread,
 )
-from threetears.evals.analysis.checks import Looks
+from threetears.evals.analysis.checks import Check, Looks
 from threetears.evals.analysis.significance import MeasuredRate, SeparationTest, looks_false_separation, plan_kept
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
 from threetears.evals.kernel.declaration import ArmDisposition, CampaignCall
@@ -935,33 +935,36 @@ def _checks(report_input: ReportInput) -> Iterator[CaveatEntry]:
 
 
 def _aa_checks(report_input: ReportInput) -> Iterator[CaveatEntry]:
-    """A caveat per aspect whose A/A check did not show the test setup level (anything but ``met``): an arm set up twice
-    that separated from itself, read undecided, or could not be read. A ``met`` check qualifies nothing.
+    """A caveat per aspect and reason whose A/A check did not show the test setup level (anything but ``met``): an arm
+    set up twice that separated from itself, read undecided, or could not be read. A ``met`` check qualifies nothing.
 
-    It names the readings the checks that fell short covered and the arms they speak for. A separated check's caveat is
-    silenced where the setup already set the same readings aside (:func:`~threetears.evals.analysis.first_screen.subsumed`).
+    Checks of one reason are one caveat, naming the readings they covered and the arms they speak for, so a separated
+    one lists only its separated readings and is silenced where the setup already set those aside
+    (:func:`~threetears.evals.analysis.first_screen.subsumed`). Its reach is the report's on an asked aspect, and
+    scoped on one no question asked about, as a looks caveat's is.
     """
+    asked = asked_aspects(report_input)
     for aspect in report_input.aspects:
-        short = [check for check in aspect.aa if check.result != "met"]
-        if not short:
-            continue
-        worst = next((check for check in short if check.reason == "identical_arms_separated"), short[0])
-        readings = list(
-            dict.fromkeys(f"{aspect.id}/{check.reading.partition(':')[2]}" for check in short if check.reading)
-        )
-        arms = sorted({arm for check in short for arm in check.covers_arms})
-        reason = worst.reason if worst.reason is not None else (worst.state.reason if worst.state else None)
-        yield _entry(
-            report_input,
-            f"aa_check:{aspect.id}",
-            "aa_check",
-            "report",
-            readings=readings,
-            arms=arms,
-            check=worst.result,
-            reason=reason,
-            coordinate=worst.coordinate if reason == "identity_unrecorded" else None,
-        )
+        by_reason: dict[Reason | None, list[Check]] = {}
+        for check in (check for check in aspect.aa if check.result != "met"):
+            reason = check.reason if check.reason is not None else (check.state.reason if check.state else None)
+            by_reason.setdefault(reason, []).append(check)
+        reach: CaveatReach = "report" if aspect.asked or not asked else "scoped"
+        for reason, short in by_reason.items():
+            readings = list(
+                dict.fromkeys(f"{aspect.id}/{check.reading.partition(':')[2]}" for check in short if check.reading)
+            )
+            yield _entry(
+                report_input,
+                f"aa_check:{aspect.id}:{reason or short[0].result}",
+                "aa_check",
+                reach,
+                readings=readings,
+                arms=sorted({arm for check in short for arm in check.covers_arms}),
+                check=short[0].result,
+                reason=reason,
+                coordinate=short[0].coordinate if reason == "identity_unrecorded" else None,
+            )
 
 
 #: The verdicts that claim something of a reading (a gain, a drop, a change within the margin, an equivalence): what a

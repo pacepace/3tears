@@ -33,9 +33,8 @@ printed nowhere.
    forms hold them.
 2. **JSON.** An aspect's JSON is its bundle, which already holds `checks`. A campaign's JSON gains `aspects[].aa` (the
    checks), so `CAMPAIGN_JSON_SHAPE` moves 6 to 7 (never reshape a shape; the two pins on 6 are updated).
-3. **Typed side.** `Aspect.aa` on the report input (left out while empty, so no existing input's document or digest
-   moves; `report-input/1` has no minor and every addition has been a left-out-when-empty field) and one caveat per
-   aspect, kind `aa_check`, class B (the evidence is not what it appears), reach `report`, raised for any check but
+3. **Typed side.** `Aspect.aa` on the report input (left out while empty, and outside the digest beside `looks`, being read off the bundle's checks; `report-input/1` has no minor and every addition has been a left-out-when-empty field) and one caveat per
+   aspect and reason, kind `aa_check`, class B (the evidence is not what it appears), reach `report`, raised for any check but
    `met`; it ranks by the existing rows (rank 2 where separated, the class B row otherwise), is silenced by the
    set-aside caveat on the same readings, and its remedy by reason, `add_cases` where it has none. This feeds the typed
    `first_screen`.
@@ -48,6 +47,7 @@ printed nowhere.
 
 ### Chunk 01: the A/A check on the page, the campaign JSON and the typed first screen
 
-- `report/campaign/aa_words.py` (new), `report/campaign/provenance.py`, `report/aspect/method.py`,
-  `report/model.py` (shape 7, `aa`), `report_input.py`, `report_input_build.py`, `caveats.py`.
-- Tests: `tests/test_aa_disclosure.py`; the two shape pins.
+- `packages/evals/src/threetears/evals/analysis/report/campaign/aa_words.py` (new), `packages/evals/src/threetears/evals/analysis/report/campaign/provenance.py`, `packages/evals/src/threetears/evals/analysis/report/aspect/method.py`,
+  `packages/evals/src/threetears/evals/analysis/report/model.py` (shape 7, `aa`), `packages/evals/src/threetears/evals/analysis/report/doc_page/words.py` (the caveat's label), `packages/evals/src/threetears/evals/analysis/report_input.py`,
+  `packages/evals/src/threetears/evals/analysis/report_input_build.py`, `packages/evals/src/threetears/evals/analysis/caveats.py`, `docs/eval-report-kit/schema/report-input.schema.json`.
+- Tests: `packages/evals/tests/test_aa_disclosure.py`; the two shape pins; the hot-path goldens' json entries.
