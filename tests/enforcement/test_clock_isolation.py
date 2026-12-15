@@ -224,6 +224,42 @@ print("cli imported" if "huggingface_hub.cli" in sys.modules else "cli not impor
 """
 
 
+_READ_UNDER_A_FREEZE = """
+import datetime
+
+from freezegun import freeze_time
+
+import lazy_probe  # noqa: F401
+import sys
+
+
+def test_reads_a_lazy_name_first_inside_a_freeze():
+    with freeze_time(datetime.datetime(2026, 1, 1)):
+        sys.modules["threetears.clock_isolation_probe"].Stamped
+"""
+
+
+def test_a_lazy_name_first_read_inside_a_freeze_fails_saying_why(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cost the 2026-12-15 lazy ``__dir__`` ruling accepted: a test whose own code reads a lazy name for the first
+    time inside a freeze imports its module under the fakes and fails. Its report says why and what to do, so its
+    author does not reach for a resolver ahead of every freeze.
+    """
+    monkeypatch.setenv("PYTHONPATH", str(_REPO_ROOT))
+    pytester.makeconftest(_CONFTEST)
+    pytester.makepyfile(
+        stamped_model=_STAMPED, lazy_probe=_LAZY_UNLISTED, test_read_under_a_freeze=_READ_UNDER_A_FREEZE
+    )
+    pytester.syspathinsert()
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:asyncio")
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(
+        ["*PydanticSchemaGenerationError*FakeDate*", "*frozen clock*", "*before the freeze starts*"],
+        consecutive=False,
+    )
+
+
 def test_a_freeze_does_not_import_huggingface_hubs_lazy_names(tmp_path: Path) -> None:
     """The freeze leaves ``huggingface_hub`` unread, so it starts no network call (tests/burndown CI, 2026-11-14:
     evals' test_three_arms_each_candidate... failed on its offline guard, a connect to huggingface.co made from

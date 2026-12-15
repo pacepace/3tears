@@ -61,7 +61,7 @@ def _lazily_serving() -> dict[str, set[str]]:
     for root in sorted([*_REPO_ROOT.glob("packages/*/src"), *_REPO_ROOT.glob("packages/agent/*/src")]):
         for path in sorted(root.rglob("*.py")):
             text = path.read_text(encoding="utf-8")
-            # parsed only where it could hold one: this runs at collection, in every batch that holds the file
+            # parsed only where it could hold one
             if "def __getattr__(" not in text:
                 continue
             defined = _defined(ast.parse(text))
@@ -70,11 +70,24 @@ def _lazily_serving() -> dict[str, set[str]]:
     return found
 
 
+#: The lazily serving packages a freeze is started over, one of each shape: core's (its collections, whose
+#: ``epoch_change`` is the incident), nats' (the root most tests reach), and an agent package's. A fixed list, not the
+#: scan, because a parametrization is computed at collection, outside any test, and code run there is keyed against
+#: every test of the process (``conftest.py``): the scan reads every source file. The scan test below holds each to
+#: still serve lazily, so the list cannot go stale unseen; the scan itself covers every module's ``__dir__``.
+_FROZEN_OVER = (
+    "packages/core/src/threetears/core/collections/__init__.py",
+    "packages/nats/src/threetears/nats/__init__.py",
+    "packages/agent/memory/src/threetears/agent/memory/__init__.py",
+)
+
+
 def test_no_package_serving_names_lazily_lists_them_in_dir() -> None:
     """A ``__dir__`` beside a module ``__getattr__`` lists names the module does not hold, the ones a freeze would read
     and import; the default ``dir()`` lists the names it holds."""
     serving = _lazily_serving()
-    assert "packages/core/src/threetears/core/collections/__init__.py" in serving, "the scan found no lazy package"
+    gone = [path for path in _FROZEN_OVER if path not in serving]
+    assert gone == [], f"a package the freeze test starts over no longer serves names lazily: {gone}"
     listing = sorted(path for path, defined in serving.items() if "__dir__" in defined)
     assert listing == [], f"a lazily serving module defines __dir__, so a freeze imports what it lists: {listing}"
 
@@ -107,7 +120,7 @@ def _fresh_copy(path: str, served: list[str]) -> types.ModuleType:
     return copy
 
 
-@pytest.mark.parametrize("path", sorted(_lazily_serving()))
+@pytest.mark.parametrize("path", _FROZEN_OVER)
 def test_a_freeze_start_reads_no_name_a_lazy_package_serves(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     """A freeze started with the package loaded and none of its names read asks its ``__getattr__`` for nothing, so it
     imports nothing under its fakes; a ``__dir__`` listing the lazy names has the freeze ask for every one."""
