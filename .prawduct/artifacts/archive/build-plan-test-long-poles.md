@@ -18,7 +18,14 @@ governed_by:
       - "inner-loop verification on testament (owner 2026-11-22) → conforms"
       - "no agent attribution (CLAUDE.md) → conforms"
 partition: "delegated, 2 delegates in isolated worktrees on Opus (01 enforcement, 02 core copy follower), main session integrates on perf/test-long-poles and runs the heavy run on the pool; the evals long poles ride the evals line (build-plan-evals-test-long-poles.md on perf/evals-test-long-poles off evals/main), 3 more delegates, also integrated by the main session"
+lifecycle: superseded
+archived: 2026-12-15
+superseded_by: "build-plan-test-speed.md: chunk 01 (the enforcement scans) and the worker-process declines fold into the test-speed PR; chunk 02 (the copy follower) landed on the evals line, where that code lives (owner ruling 2026-12-15, #1461's two parts)"
+unbuilt_at_archive: no review certifies 2 of 2 chunks (Chunk 01, Chunk 02) — the scope shipped; whether they were built is not recorded
+maintained: false
 ---
+
+> **Archived — no longer maintained.** This plan records what was built, not what will be. Do not edit it to reflect later changes; write those where they are true.
 
 # Build plan: test long poles (core and enforcement)
 

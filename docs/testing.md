@@ -134,7 +134,9 @@ wall-clock test leaves `loop_timing` nothing.
 
 What the release suite is sent: every marked file a named file or directory reaches (or a package's, or on a whole
 run the suite's own list), and the node ids named into marked files, as given. An `--area` or `--not-area` keeps the
-marked files in the areas it selects (`[suites.default.areas]`); the release suite has no areas of its own.
+marked files in the areas it selects (`[suites.default.areas]`); the release suite has no areas of its own. So a
+`--changed-since` goes to the unit suite alone, and the release suite runs what the run selects as it would without one,
+as testament runs a suite with no areas whole under `--changed-since`.
 
 One function in `scripts/test.sh` (`suite_verdict`) computes the table, and `tests/test_test_sh_script.py` runs it a
 row at a time. A run with more than one suite prints each status first ("default suite exit 5, release suite exit

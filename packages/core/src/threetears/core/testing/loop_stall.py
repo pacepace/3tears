@@ -21,7 +21,8 @@ synchronous socket read on the loop), and a loop that does not run its callbacks
 through :func:`~threetears.core.testing._interpreter_internals.timed_first_imports`. A first import is paid once a
 process, by whichever test first reaches the module: in a batch of tests, which one that is depends on what ran
 before it, never on the code under test, so counting it fails tests at random. A second import is a lookup in
-``sys.modules`` and is never taken off, so no recurring hold hides in it (owner ruling 2026-12-15, first imports and
+``sys.modules`` and is never taken off, nor is an import that raised (it leaves nothing in ``sys.modules``, so each
+attempt runs again), so no recurring hold hides in it (owner ruling 2026-12-15, first imports and
 the loop-stall guard). A stall names the import seconds it did not count.
 
 **How the culprit is named.** A watcher thread looks at each loop thread every :data:`_SAMPLE_EVERY_SECONDS`, reading
