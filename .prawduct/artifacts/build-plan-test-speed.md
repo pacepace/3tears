@@ -34,7 +34,8 @@ GitHub's shared runner, and a serial `check` that stops at the unit verdict befo
   requests into `develop` or `main`, reported (not a required status: GitHub's runners have no YugabyteDB to fall
   back to when the pool is unreachable).
 - The unit suite retries a failure once on another runner and reports it as flaky. The 21% flake is fixed at its
-  cause; each other flake in testament's report gets a backlog item.
+  cause on the evals line, where its test lives (not applicable on develop, owner ruling 2026-12-15, test speed to
+  develop); each other flake in testament's report gets a backlog item.
 - CI's integration job is green on a clean tree: its two always-red tests are fixed or moved to where they can hold.
 - (Later) the YugabyteDB suite's per-test cost is profiled and cut; production-size and Chromium render tests run in
   a boundary suite.
@@ -51,9 +52,10 @@ GitHub's shared runner, and a serial `check` that stops at the unit verdict befo
    testcontainers: what the backends, DDL and harness import) against the merge base's lock. A lock change alone is
    not enough: commits touch the lock dozens of times a month. The nearest base, not develop, because an evals branch
    is thousands of commits past develop and would always match. When it cannot tell, the suites run. Known gap: SQL composed in a package's
-   collection modules outside those paths; the nightly and boundary runs cover it. The nightly runs only once
-   `yugabyte-nightly.yml` reaches develop, which this plan does not merge into. Until then, this plan's merge into
-   evals/main runs `check-all.sh --boundary`, and the gap stands between boundaries.
+   collection modules outside those paths; the nightly and boundary runs cover it. The nightly runs once
+   `yugabyte-nightly.yml` reaches develop with this plan's PR (owner ruling 2026-12-15, test speed: one lineage).
+   Until then, each boundary merge (this branch's into evals/main included) runs `check-all.sh --boundary`, and the
+   gap stands between boundaries.
 2. The rule lives in one place, `scripts/gate_scope.py` (`test-integration.sh` runs it and prints its answer, dry run
    included), held by `tests/test_test_integration_script.py` over a miniature git repo, without the pool.
 3. The release-records reds (`test_api_surface`'s newest-tag checks, the changelog ledger) are **not** changed. My
@@ -65,7 +67,8 @@ GitHub's shared runner, and a serial `check` that stops at the unit verdict befo
    YugabyteDB at all, so this adds coverage rather than moving it.
 
 **Out of scope:** testament itself; the cacheability sweep (its own advisory, `/prawduct:janitor scope=tests`);
-merging into `develop` or `main`; a release.
+merging into `main`; a release. Merging into `develop` is the owner's, after review (owner ruling 2026-12-15,
+test-speed PR review).
 
 **Level:** Large across chunks (gate scripts, CI workflow, manifest, product code for one flake); each chunk medium.
 
@@ -101,6 +104,8 @@ merging into `develop` or `main`; a release.
 - `.testament.toml`: `[suites.default.retry] failed = 1`, with its why.
 - `packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it`
   (21% failure rate, 7 incidents in 7 days): root cause found and fixed in code or test, never by loosening its bound.
+  Not applicable on develop: the test exists only on the evals line, and its fix reaches evals/main with
+  chore/test-speed-evals (owner ruling 2026-12-15, test speed to develop).
 - Backlog items for the other flakes `testament report --suite default --since 7d` lists. Filed one per test: #1529 to
   #1541 (#1495 already held the report-forms key walk), and #1542 to #1544 for the three that passed only on the retry
   in the whole-suite run of 2026-12-15T16:18Z. Follow-ups: #1526 (the held-files and held-cap tests' cost), #1527
