@@ -201,6 +201,21 @@ def _make_conversation_pg_mock(store: dict[str, dict[str, Any]]) -> AsyncMock:
     return pg
 
 
+def _answering_postgres(rows: list[Any]) -> Any:
+    """a mock ``fetch`` that answers the YugabyteDB probe as Postgres and every other statement with ``rows``.
+
+    :param rows: what a read answers
+    :ptype rows: list[Any]
+    :return: the side effect
+    :rtype: Any
+    """
+
+    async def fetch(sql: str, *args: object) -> list[Any]:
+        return [{"v": "PostgreSQL 16.4"}] if sql.startswith("SELECT version()") else rows
+
+    return fetch
+
+
 def _make_pg_mock(store: dict[str, dict[str, Any]] | None = None) -> AsyncMock:
     """
     build a mock asyncpg pool backed by an in-memory dict.
@@ -478,7 +493,7 @@ class TestFolderFindByUser:
         orders by name ascending -- a generic, stable default; consumers
         re-sort by metadata themselves."""
         pg = _make_pg_mock()
-        pg.fetch = AsyncMock(return_value=[])
+        pg.fetch = AsyncMock(side_effect=_answering_postgres([]))
         collection = FolderCollection.__new__(FolderCollection)
         collection.l3_pool = pg
 
@@ -486,8 +501,11 @@ class TestFolderFindByUser:
         user_id = uuid7()
         await collection.find_by_user(agent_id, user_id)
 
-        pg.fetch.assert_called_once()
-        sql, *params = pg.fetch.call_args.args
+        # an ordered read an index serves asks the pool's database once (a YugabyteDB probe,
+        # keyed.yugabyte_index_hint): uq_folders_agent_user_name serves this one, and the read is the one
+        # statement besides it
+        (read,) = [call for call in pg.fetch.call_args_list if not call.args[0].startswith("SELECT version()")]
+        sql, *params = read.args
         assert 't."agent_id" = $1' in sql
         assert 't."user_id" = $2' in sql
         assert 'ORDER BY t."name" ASC' in sql
@@ -505,7 +523,7 @@ class TestFolderFindByUser:
         """
         data = _sample_folder_data()
         pg = _make_pg_mock()
-        pg.fetch = AsyncMock(return_value=[data])
+        pg.fetch = AsyncMock(side_effect=_answering_postgres([data]))
 
         collection = _BackendlessFolderCollection(pg)
 

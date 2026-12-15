@@ -1612,6 +1612,23 @@ def _info(call: ast.Call, values: _Values, key: str) -> str:
     return ""
 
 
+def _predicate(call: ast.Call, values: _Values) -> str:
+    """an index call's predicate: ``TableSchema``'s ``where="..."``, or SQLAlchemy's ``postgresql_where=text("...")``
+    (the text the ``text(...)`` call wraps). Empty when it has none, or one the walk cannot read.
+
+    :param call: the ``Index(...)`` call
+    :ptype call: ast.Call
+    :param values: the module's known values
+    :ptype values: _Values
+    :return: the predicate
+    :rtype: str
+    """
+    node = _keyword(call, "where") or _keyword(call, "postgresql_where")
+    if isinstance(node, ast.Call) and len(node.args) == 1 and (dotted(node.func) or "").rpartition(".")[2] == "text":
+        node = node.args[0]
+    return (values.text(node) if node is not None else None) or ""
+
+
 def _index_from_call(call: ast.Call, values: _Values, table: str, origin: str, *, local: bool) -> _DeclaredIndex | None:
     """the index an ``Index(...)`` / ``IndexDef(...)`` call declares.
 
@@ -1667,7 +1684,7 @@ def _index_from_call(call: ast.Call, values: _Values, table: str, origin: str, *
         "" if written is not None else _name_pattern(name_node),
         unique=getattr(_keyword(call, "unique"), "value", False) is True,
         partial=_keyword(call, "where") is not None or _keyword(call, "postgresql_where") is not None,
-        where=values.text(_keyword(call, "where")) or "",
+        where=_predicate(call, values),
         method=(values.text(_keyword(call, "using")) or "").lower(),
         speed=values.text(_keyword(call, "speed")) or _info(call, values, "speed"),
         ranged=bool(columns)

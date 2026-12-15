@@ -103,7 +103,13 @@ class FolderCollection(SchemaBackedCollection[Folder]):
             Column("date_updated", DATETIMETZ_TYPE),
         ],
         cas_column="date_updated",
-        indexes=(SchemaIndex("idx_folders_user", "agent_id", "user_id"),),
+        indexes=(
+            SchemaIndex("idx_folders_user", "agent_id", "user_id"),
+            # v008: a folder's name is unique within one owner
+            SchemaIndex("uq_folders_agent_user_name", "agent_id", "user_id", "name", unique=True),
+            # v009: the target of conversations.folder_id's foreign key, which the composite key cannot be
+            SchemaIndex("uq_folders_folder_id", "folder_id", unique=True),
+        ),
         l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
