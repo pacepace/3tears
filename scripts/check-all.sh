@@ -3,6 +3,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+# where test.sh and test-integration.sh will run their suites: the functions they route by themselves
+. "$REPO_ROOT/scripts/_route.sh"
 
 # Run all checks: lint, typecheck, tests, and the dependency-version suites CI runs beside them.
 #
@@ -118,7 +120,7 @@ collect_pool() {
     local index pending
     while :; do
         pending=""
-        for index in "${!POOL_NAMES[@]}"; do
+        for index in ${POOL_NAMES+"${!POOL_NAMES[@]}"}; do
             [ -n "${POOL_PIDS[$index]}" ] || continue
             if [ -e "$LOGS/${POOL_NAMES[$index]}.status" ]; then
                 finish_pool "$index"
@@ -155,18 +157,9 @@ local_step() {
     fi
 }
 
-# test.sh's own route for a whole-suite run (scripts/test.sh, "Anything else goes to the pool"): the pool where
+# test.sh's own route for a whole-suite run, by the function test.sh routes by (scripts/_route.sh): the pool where
 # testament is on PATH, outside CI, without TESTAMENT=off and with none of its environment gates set; here otherwise.
-unit_here=""
-if ! command -v testament >/dev/null 2>&1; then
-    unit_here="testament is not on PATH"
-elif [ -n "${CI:-}" ]; then
-    unit_here="CI is set"
-elif [ "${TESTAMENT:-}" = "off" ]; then
-    unit_here="TESTAMENT=off"
-elif env | grep -E '^(RECORD|THREETEARS_LIVE_[A-Za-z0-9_]*|TAVILY_API_KEY)=' >/dev/null; then
-    unit_here="an environment gate is set"
-fi
+unit_here="$(unit_route_off)"
 if [ -z "$unit_here" ]; then
     echo "=== Tests (unit suite, on the pool): sent ==="
     start_pool unit "$REPO_ROOT/scripts/test.sh"
@@ -180,14 +173,7 @@ fi
 # made with test-integration.sh itself. The docker and secrets tests (`test-integration.sh --here`) are not part of the
 # gate: they need Docker or a credential, and a change that touches what they cover runs them on purpose (CLAUDE.md,
 # "Scripts").
-integration_skipped=""
-if ! command -v testament >/dev/null 2>&1; then
-    integration_skipped="testament is not on PATH"
-elif [ -n "${CI:-}" ]; then
-    integration_skipped="CI is set"
-elif [ "${TESTAMENT:-}" = "off" ]; then
-    integration_skipped="TESTAMENT=off"
-fi
+integration_skipped="$(testament_route_off)"
 if [ -n "$integration_skipped" ]; then
     echo "=== Tests (integration suite): not run: ${integration_skipped} ===" >&2
 else

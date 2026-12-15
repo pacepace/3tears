@@ -147,7 +147,7 @@ def repo(tmp_path: Path) -> Path:
     for name in ("test.sh", "test-integration.sh"):
         shutil.copy(_REPO_ROOT / "scripts" / name, root / "scripts" / name)
         (root / "scripts" / name).chmod(0o755)
-    for helper in ("integration_marks.py", "gate_scope.py", "integration_areas.py"):
+    for helper in ("_route.sh", "integration_marks.py", "gate_scope.py", "integration_areas.py"):
         shutil.copy(_REPO_ROOT / "scripts" / helper, root / "scripts" / helper)
     (root / ".testament.toml").write_text(_MANIFEST)
     for directory in (_CORE_DIR, _SUITE_DIR, _NATS_DIR, "packages/models/tests"):

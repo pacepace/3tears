@@ -3,6 +3,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+# where the run goes (unit_route_off, env_gate_set): one definition, which check-all.sh reads too
+. "$REPO_ROOT/scripts/_route.sh"
 
 # Run tests for a specific package or all packages
 # Usage: ./scripts/test.sh [package] [test paths or node ids...] [extra pytest args...]
@@ -44,7 +46,9 @@ EXTRA_ARGS=("$@")
 # `--suite NAME` is testament's too: the manifest's suite the run goes to, in place of `default`
 # (scripts/test-integration.sh passes `--suite integration`). A suite is a pool thing as well, so a
 # run that would go local refuses any suite but `default`, whose local form is this script's own.
+# AREA_CUT_ARGS is AREA_ARGS less any `--changed-since`: the options that cut the release suite's marked files (below).
 AREA_ARGS=()
+AREA_CUT_ARGS=()
 PYTEST_ARGS=()
 SUITE="default"
 area_flag=""
@@ -52,6 +56,7 @@ suite_flag=""
 for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
     if [ -n "$area_flag" ]; then
         AREA_ARGS+=("$area_flag" "$arg")
+        [ "$area_flag" = "--changed-since" ] || AREA_CUT_ARGS+=("$area_flag" "$arg")
         area_flag=""
         continue
     fi
@@ -62,7 +67,11 @@ for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
     fi
     case "$arg" in
         --area | --not-area | --changed-since) area_flag="$arg" ;;
-        --area=* | --not-area=* | --changed-since=*) AREA_ARGS+=("$arg") ;;
+        --area=* | --not-area=*)
+            AREA_ARGS+=("$arg")
+            AREA_CUT_ARGS+=("$arg")
+            ;;
+        --changed-since=*) AREA_ARGS+=("$arg") ;;
         --suite) suite_flag=1 ;;
         --suite=*) SUITE="${arg#--suite=}" ;;
         *) PYTEST_ARGS+=("$arg") ;;
@@ -189,11 +198,12 @@ fi
 # test, test-live-claude-cli.sh records the Claude CLI batch), and CLAUDE_CODE_OAUTH_TOKEN is often set
 # for other reasons, which would send every run local.
 local_only=""
-# scripts/test-integration.sh clears the same names for its pool call (tests/test_test_integration_script.py
-# holds the two lists to each other).
-if env | grep -E '^(RECORD|THREETEARS_LIVE_[A-Za-z0-9_]*|TAVILY_API_KEY)=' >/dev/null; then
+if env_gate_set; then
     local_only="an environment gate is set"
 fi
+# why the run stays here (scripts/_route.sh: no testament, CI, TESTAMENT=off, an environment gate), or empty when it
+# goes to the pool; check-all.sh reads the same answer
+route_off="$(unit_route_off)"
 # a local run's own -m replaces the whole-suite run's `-m "not integration"` (pytest keeps the last)
 user_marks=""
 for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
@@ -247,7 +257,7 @@ done
 only_files=""
 if [ ${#TEST_PATHS[@]} -gt 0 ]; then
     only_files=1
-    for path in "${TEST_PATHS[@]}"; do
+    for path in ${TEST_PATHS+"${TEST_PATHS[@]}"}; do
         [[ "${path%%::*}" == *.py ]] || only_files=""
     done
 fi
@@ -255,7 +265,7 @@ fi
 # Anything else goes to the pool. TESTAMENT=off takes it local only with a stated reason
 # (TESTAMENT_OFF_REASON), because an unexplained local run is usually a slow run that need not be:
 # the usual cause was a single-file run that went to the pool as the whole package.
-if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ -z "$local_only" ] && [ "${TESTAMENT:-}" = "off" ]; then
+if [ "$route_off" = "TESTAMENT=off" ] && [ -z "$local_only" ]; then
     if [ -z "${TESTAMENT_OFF_REASON:-}" ]; then
         echo "test.sh: TESTAMENT=off needs a reason: drop it to run on the pool (\`./scripts/test.sh <package> <test file>\` runs just that file there), or say why with TESTAMENT_OFF_REASON=\"...\"" >&2
         exit 2
@@ -265,8 +275,7 @@ fi
 if command -v testament >/dev/null 2>&1 && [ -n "$local_only" ]; then
     echo "test.sh: running locally, not via testament: ${local_only}" >&2
 fi
-if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}" != "off" ] && [ -z "$local_only" ] &&
-    [ -n "$needs_local_process" ]; then
+if [ -z "$route_off" ] && [ -n "$needs_local_process" ]; then
     if [ -z "$only_files" ]; then
         echo "test.sh: ${needs_local_process} needs one local pytest process or this terminal, so the pool can't take this run, and it is wider than named test files: name the files (\`./scripts/test.sh <package> <test file> ${needs_local_process}\`), drop the flag to run it on the pool, or run it here on purpose with TESTAMENT=off TESTAMENT_OFF_REASON=\"...\"" >&2
         exit 2
@@ -282,7 +291,7 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
     echo "test.sh: running locally, not via testament: ${needs_local_process} needs one local pytest process or this terminal, and the run names only test files" >&2
     exec uv run pytest ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
 fi
-if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}" != "off" ] && [ -z "$local_only" ]; then
+if [ -z "$route_off" ]; then
     if [ "$SUITE" = "default" ]; then
         echo "test.sh: via testament, pool only (integration tests run with test-integration.sh; a package's loop_timing tests in their own suite after it; if the pool is down: docs/testing.md, \"When the pool is down\")" >&2
     else
@@ -311,7 +320,9 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
     # manifest ships tags to (a tag set joins its suite's cache key); the unit suite deselects them. They run after it
     # wherever the run's selection holds one: a package's marked files, the named paths' marked files, or the suite's
     # own list on a whole run, each cut to the areas an --area or --not-area names (the suite has no areas of its
-    # own). Not after a unit run the pool gave no verdict.
+    # own: AREA_CUT_ARGS). A --changed-since does not cut them: testament runs a suite with no areas whole under one
+    # (`testament run --help`), and the release suite takes the run's package or paths as it would without it. Not
+    # after a unit run the pool gave no verdict.
     if [ "$SUITE" = "default" ] && [ "$unit_status" -ne 2 ] && [ "$unit_status" -ne 75 ]; then
         release_paths=()
         release_options=()
@@ -321,23 +332,24 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
             marked_files="$(python3 -I scripts/integration_marks.py --release-tags "$TEST_PATH")"
         elif [ ${#TEST_PATHS[@]} -gt 0 ]; then
             named=()
-            for path in "${TEST_PATHS[@]}"; do
+            for path in ${TEST_PATHS+"${TEST_PATHS[@]}"}; do
                 named+=("$(test_file_of "$path")")
             done
-            marked_files="$(python3 -I scripts/integration_marks.py --release-tags "${named[@]}")"
-        elif [ ${#AREA_ARGS[@]} -gt 0 ]; then
+            marked_files="$(python3 -I scripts/integration_marks.py --release-tags ${named+"${named[@]}"})"
+        elif [ ${#AREA_CUT_ARGS[@]} -gt 0 ]; then
             marked_files="$(python3 -I scripts/integration_marks.py --release-tags packages tests)"
         else
             # a whole run: the suite's own default_selection, every marked file
             marked_files=""
             release_own_selection=1
         fi
-        if [ ${#AREA_ARGS[@]} -gt 0 ] && [ -n "$marked_files" ]; then
+        if [ ${#AREA_CUT_ARGS[@]} -gt 0 ] && [ -n "$marked_files" ]; then
             area_files=()
             while IFS= read -r marked; do
                 [ -n "$marked" ] && area_files+=("$marked")
             done <<<"$marked_files"
-            marked_files="$(python3 -I scripts/integration_marks.py --in-areas "${AREA_ARGS[@]}" -- "${area_files[@]}")"
+            marked_files="$(python3 -I scripts/integration_marks.py --in-areas ${AREA_CUT_ARGS+"${AREA_CUT_ARGS[@]}"} -- \
+                ${area_files+"${area_files[@]}"})"
         fi
         # a marked file goes whole when a named file or directory reaches it, else as the node ids named into it, as
         # given; two named paths may reach one file (a directory and a node id into it), which goes once
@@ -359,7 +371,7 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
             if [ -n "$whole" ] || [ ${#nodes[@]} -eq 0 ]; then
                 release_paths+=("$marked")
             else
-                release_paths+=("${nodes[@]}")
+                release_paths+=(${nodes+"${nodes[@]}"})
             fi
         done <<<"$marked_files"
         # the options, without the named paths
@@ -375,19 +387,19 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
     fi
     statuses=()
     summary=""
-    for entry in "${RAN[@]}"; do
+    for entry in ${RAN+"${RAN[@]}"}; do
         statuses+=("${entry#*:}")
         summary="${summary:+${summary}, }${entry%%:*} suite exit ${entry#*:}"
     done
     [ ${#RAN[@]} -gt 1 ] && echo "test.sh: ${summary}" >&2
-    pool_status="$(suite_verdict "${statuses[@]}")"
+    pool_status="$(suite_verdict ${statuses+"${statuses[@]}"})"
     # testament gave no verdict on the tests when the pool, the machine or the manifest stopped it.
     # From testament 0.46 a pool that couldn't serve the run (coordinator_unreachable, no_runner,
     # connection_lost, batches_lost, store_full) exits 75, and every other stop (env_build_failed,
     # machine_not_set_up, bad_manifest, a refusal) still exits 2; before 0.46 all of them exit 2.
     # This script keeps one answer for both, its own exit 2, which check-all.sh and the runbook read.
     # Say so last, where a long run's reader looks, since the banner above has scrolled away.
-    for status in "${statuses[@]}"; do
+    for status in ${statuses+"${statuses[@]}"}; do
         if [ "$pool_status" -eq 2 ] && [ "$status" -eq 75 ]; then
             echo "test.sh: testament exit 75: the pool could not serve this run." >&2
             break
