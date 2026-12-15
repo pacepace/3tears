@@ -6,7 +6,12 @@ branch: evals/aa-replicate-842
 base: evals/main
 partition: "One builder in the worktree .claude/wt/aa-replicate-842, cut at f0b07a983; each chunk one commit. The main session runs the Critic, the declared suites and the merge into evals/main."
 last_validated: 2026-12-15
+lifecycle: completed
+archived: 2026-12-15
+maintained: false
 ---
+
+> **Archived — no longer maintained.** This plan records what was built, not what will be. Do not edit it to reflect later changes; write those where they are true.
 
 # Build plan: an A/A control inside a campaign — a declared replicate and the A/A check (#842, judges C1)
 
