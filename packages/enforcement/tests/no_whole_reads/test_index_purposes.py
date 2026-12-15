@@ -153,6 +153,37 @@ def test_a_unique_index_no_read_uses_is_declared_by_the_rule_it_enforces(tmp_pat
     assert [finding for finding in after if "uq_items_ref" in finding] == [], after
 
 
+def test_a_generated_test_its_index_names_beside_its_ddl_is_kept(tmp_path: Path) -> None:
+    """Flips if a later run drops a generated plan test that the comment beside its index's DDL names (an index
+    declared inline, not in the ledger): the declaration would then name a test that no longer exists."""
+    _repo(tmp_path)
+    assert main([str(tmp_path), "support.py", "CONFIG", "--write"]) == 0
+    module = tmp_path / "tests/integration/test_index_plans_generated.py"
+    assert "async def test_items_by_kind(" in module.read_text(encoding="utf-8")
+    # the declaration moves from the ledger to beside the DDL
+    ledger = tmp_path / "_index_declarations.txt"
+    ledger.write_text(
+        "".join(line + "\n" for line in ledger.read_text(encoding="utf-8").splitlines() if "items_by_kind" not in line),
+        encoding="utf-8",
+    )
+    migration = tmp_path / "src/versions/v001.py"
+    migration.write_text(
+        migration.read_text(encoding="utf-8").replace(
+            'BY_KIND = "CREATE INDEX',
+            'BY_KIND = "-- purpose: src/items.py::Items.latest_of_kind\\n"'
+            ' "-- plan_test: tests/integration/test_index_plans_generated.py::test_items_by_kind\\n"'
+            ' "CREATE INDEX',
+        ),
+        encoding="utf-8",
+    )
+
+    assert main([str(tmp_path), "support.py", "CONFIG", "--write"]) == 0
+
+    assert "async def test_items_by_kind(" in module.read_text(encoding="utf-8")
+    entries = json.loads((tmp_path / "tests/integration/index_plan_manifest.json").read_text())
+    assert "items_by_kind" in {e["index"] for e in entries}
+
+
 def test_only_writes_the_named_indexes(tmp_path: Path) -> None:
     """Flips if ``--index`` does not keep the tool to the indexes it names (the rest of its verdicts printed, not
     written): an owner applies the proven ones and leaves an engine-red one for its drop proof."""
