@@ -61,14 +61,20 @@ def test_a_version_answers_each_tables_parts_whole_and_columns(store: SharedArro
 
 
 def test_parts_apart_names_only_what_a_change_rewrote(store: SharedArrowStore) -> None:
+    """v1 is read after v2 is current, so the test holds it, as :func:`version_files` asks: the sweep a publish leaves
+    retires every superseded version nobody holds, on the store's thread, so an unheld v1 was there or gone by when
+    that thread ran (the pool, 2026-12-14: FileNotFoundError). The sweep is waited for, so a v1 not held fails every
+    run."""
     store.publish("v1", {"results": Parts(schema=_SCHEMA, parts={"VA": _rows("VA", 1), "NC": _rows("NC", 2)})})
-    store.publish(
-        "v2",
-        {"results": Parts(schema=_SCHEMA, parts={"VA": _rows("VA", 3), "NC": None, "GA": _rows("GA", 4)})},
-        base="v1",
-    )
-    before = version_parts(store.root, "v1")["results"]
-    now = version_parts(store.root, "v2")["results"]
+    with store.lease("v1"):
+        store.publish(
+            "v2",
+            {"results": Parts(schema=_SCHEMA, parts={"VA": _rows("VA", 3), "NC": None, "GA": _rows("GA", 4)})},
+            base="v1",
+        )
+        store.settle()
+        before = version_parts(store.root, "v1")["results"]
+        now = version_parts(store.root, "v2")["results"]
     added, dropped = parts_apart(now, before)
     assert sorted(added.parts) == ["GA", "VA"]
     assert sorted(dropped.parts) == ["NC", "VA"]
