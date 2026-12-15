@@ -271,7 +271,7 @@ class TestASeparatedCheckSetsTheCoveredImprovementsAside:
         assert contrast.aa is not None and contrast.aa.result == "not_met"
         assert contrast.state is not None
         assert (contrast.state.state, contrast.state.reason) == ("set_aside", "identical_arms_separated")
-        raised = [caveat for caveat in read.caveat_list if caveat.reason == "identical_arms_separated"]
+        raised = [caveat for caveat in read.caveat_list or () if caveat.reason == "identical_arms_separated"]
         assert raised and {caveat.state for caveat in raised} == {"set_aside"}
         assert not shown_better(read, contrast.arm), "a set-aside improvement moves no standing"
 
@@ -282,7 +282,7 @@ class TestASeparatedCheckSetsTheCoveredImprovementsAside:
         assert contrast.verdict == "improved"
         assert contrast.aa is not None and contrast.aa.result == "undecided", "the check is carried beside it"
         assert contrast.state is None
-        assert not [caveat for caveat in read.caveat_list if caveat.reason == "identical_arms_separated"]
+        assert not [caveat for caveat in read.caveat_list or () if caveat.reason == "identical_arms_separated"]
         assert shown_better(read, contrast.arm)
 
     def test_a_contrast_the_check_does_not_cover_is_never_set_aside_by_it(self) -> None:
@@ -291,4 +291,4 @@ class TestASeparatedCheckSetsTheCoveredImprovementsAside:
         contrast = self._accuracy(read)
         assert contrast.aa is not None and (contrast.aa.result, contrast.aa.reason) == ("insufficient", "not_recorded")
         assert contrast.state is None
-        assert not [caveat for caveat in read.caveat_list if caveat.reason == "identical_arms_separated"]
+        assert not [caveat for caveat in read.caveat_list or () if caveat.reason == "identical_arms_separated"]
