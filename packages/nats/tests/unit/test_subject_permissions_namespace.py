@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from threetears.nats import result_delivery, subject_permissions, subjects
+from threetears.nats import result_delivery, subject_permissions, subjects, tool_events
 from threetears.nats.errors import NamespaceNotConfiguredError
 from threetears.nats.subject_permissions import (
     AgentBucketGrant,
@@ -63,6 +63,7 @@ _CASES = (
             "tool_namespaces": ("pentest.sqlmap",),
             "coordination_buckets": ("nonces", "quota-cells"),
             "epoch_change_grants": _EPOCH_GRANTS,
+            "tool_pod_event_grants": (_POD,),
         },
     ),
     _Case("tool_pod", Principal.TOOL_POD, {"pod_id": _POD}),
@@ -114,6 +115,7 @@ def _no_global_read(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subjects, "get_default_namespace", refuse)
     monkeypatch.setattr(subject_permissions, "get_default_namespace", refuse)
     monkeypatch.setattr(result_delivery, "get_default_namespace", refuse)
+    monkeypatch.setattr(tool_events, "get_default_namespace", refuse)
 
 
 def test_every_principal_kind_is_covered() -> None:

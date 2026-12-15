@@ -717,10 +717,28 @@ class TestANewVersionMapsOnlyWhatChanged:
     ) -> None:
         """Flips if the worker's read of v2 maps a file v1's kept mapping lends it.
 
-        v2's publish revokes v1, and the kept v1 mapping moves onto v2 on its own thread (:class:`_KeptVersions`),
-        mapping only t@S0; the read of v2 then takes the moved mapping and maps nothing again. The record starts before
-        the publish and the move is awaited (``settle``): a clear after the publish raced the move, which on a loaded
-        host mapped t@S0 first and left the list empty (#1374)."""
+        v1 stays leased (a reader still on it) until v2 is read: the sweep v2's publish runs then finds v1 read-held,
+        not held only cached, so it does not revoke v1, and the kept mapping's revoke thread does not move it onto v2
+        meanwhile (:class:`_KeptVersions`). Unleased, that move raced the read: on a loaded host it mapped t@S0 before
+        the list below was cleared and the read found v2 kept, mapping nothing (#1374)."""
+        store.publish("v1", {TABLE: _parts({f"S{index}": index for index in range(10)})})
+        with store.lease("v1"):
+            with read_version(store.root, "v1") as mapped:
+                assert mapped.tables[TABLE].num_rows == 10_000
+            store.publish(
+                "v2", {TABLE: Parts(schema=_table(0, rows=0).schema, parts={"S0": _table(7, 1_000)})}, base="v1"
+            )
+            mapped_files.clear()
+            with store.lease("v2"), read_version(store.root, "v2") as mapped:
+                column = mapped.tables[TABLE].column("a")
+                assert pa.compute.sum(column).as_py() == (sum(range(10)) + 7) * 1_000
+        assert sorted(name for _, name in mapped_files) == ["t@S0.arrow"], "only the changed files were mapped"
+
+    def test_a_workers_kept_version_moves_onto_the_next_mapping_only_what_changed(
+        self, store: SharedArrowStore, mapped_files: list[tuple[str, str]]
+    ) -> None:
+        """Flips if the kept v1 mapping's move onto v2 maps a file v1 lends it, or the read of v2 after the move maps
+        anything again. v1 is let go before v2 is published, so the store revokes it and the kept mapping moves."""
         store.publish("v1", {TABLE: _parts({f"S{index}": index for index in range(10)})})
         with store.lease("v1"), read_version(store.root, "v1") as mapped:
             assert mapped.tables[TABLE].num_rows == 10_000
