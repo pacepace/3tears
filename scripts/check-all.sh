@@ -14,8 +14,9 @@ cd "$REPO_ROOT"
 # The unit and integration suites run on the testament pool, so this machine only waits for them: they are sent
 # first, and run while lint, typecheck and the local suites (the MCP SDK floors, the OpenTelemetry floor, the
 # sidecar) run here one after another, since those share this machine's cores. Each pool run writes to a log of its
-# own, printed whole when it ends. A red anywhere ends the gate at once with its status, and stops what is still
-# running, so a failure is not held behind the slowest suite.
+# own, printed whole when it ends. A red ends the gate with its status and stops what is still running, so a failure
+# is not held behind the slowest suite: a local red at once, a pool red as soon as the local step running when it
+# arrives ends (those steps stream their output here, so none is cut short).
 BOUNDARY=""
 for arg in "$@"; do
     case "$arg" in
@@ -61,7 +62,9 @@ start_pool() {
     (
         status=0
         "$@" >"$LOGS/${name}.log" 2>&1 || status=$?
-        echo "$status" >"$LOGS/${name}.status"
+        # written whole, then moved into place: the gate polls for the file, and must never read it half-written
+        echo "$status" >"$LOGS/${name}.status.tmp"
+        mv "$LOGS/${name}.status.tmp" "$LOGS/${name}.status"
     ) &
     POOL_NAMES+=("$name")
     POOL_PIDS+=("$!")
@@ -77,6 +80,12 @@ integration_status=""
 finish_pool() {
     local index="$1" name="${POOL_NAMES[$1]}" status
     status="$(cat "$LOGS/${name}.status")"
+    case "$status" in
+        '' | *[!0-9]*)
+            echo "check-all.sh: the ${name} suite's run left no exit status ('${status}'); treating it as red" >&2
+            status=1
+            ;;
+    esac
     wait "${POOL_PIDS[$index]}" 2>/dev/null || true
     # reaped: its pid may be reused, so the exit trap must not signal it
     POOL_PIDS[index]=""

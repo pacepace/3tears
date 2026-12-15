@@ -48,8 +48,8 @@ GitHub's shared runner, and a serial `check` that stops at the unit verdict befo
    `scripts/integration_marks.py`). The nearest base, not develop, because an evals branch is thousands of commits past
    develop and would always match. When it cannot tell, the suites run. Known gap: SQL composed in a package's
    collection modules outside those paths; the nightly and boundary runs cover it.
-2. The rule lives in one place (a function in `scripts/test-integration.sh` that `--dry-run` prints), so a test can
-   hold it without the pool.
+2. The rule lives in one place, `scripts/gate_scope.py` (`test-integration.sh` runs it and prints its answer, dry run
+   included), held by `tests/test_test_integration_script.py` over a miniature git repo, without the pool.
 3. The release-records reds (`test_api_surface`'s newest-tag checks, the changelog ledger) are **not** changed. My
    investigation proposed judging them by the newest tag reachable from HEAD; that was tried and rejected
    (`test_the_main_tag_flow_follows_a_release_tagged_where_develop_cannot_reach_it`). The cure is the process the
@@ -74,8 +74,9 @@ merging into `develop` or `main`; a release.
   integration pool runs; exit rules unchanged.
 - Docs: `CLAUDE.md` "Before a PR" names `--boundary` for a PR into develop or main; `docs/dev-workflow.md` and
   `docs/testing.md` where they describe the gate.
-- Tests: `tests/enforcement/test_integration_suite_selection.py` still holds (both suite names in the script); new
-  enforcement tests drive `--dry-run` over a scratch git repo for the selection rule.
+- Tests: `tests/enforcement/test_integration_suite_selection.py` still holds (both suite names in the script); the
+  script harnesses (`tests/test_test_integration_script.py`, `tests/test_check_all_script.py`) drive the selection
+  rule over a miniature git repo, the suites running at once, and a red ending the gate.
 - Acceptance: a `--dry-run` on this branch with no database path touched lists no YugabyteDB suite and says why.
 
 ### Chunk 02: CI runs lint and timing beside the unit suite, and YugabyteDB at the boundary
@@ -98,13 +99,14 @@ merging into `develop` or `main`; a release.
 
 ### Chunk 04: CI's integration job green on a clean tree, and the release-records step
 
-- `packages/core/tests/integration/test_nearest_heavy_owner_live.py::test_without_the_iterative_scan_postgres_gets_fewer_rows_than_asked`
-  (`assert 10 < 10` on CI's `pgvector/pgvector:pg16`, 15 failures in 7 branches): find why CI's server returns all
-  rows (pgvector version, planner settings, data size) and fix the test's setup or the CI image so the claim holds.
-- `packages/core/tests/integration/test_keep_record_live.py::test_reads_by_key_at_night_size` (12 failures in 8
-  branches): a speed bound on GitHub's shared runner; mark it `loop_timing` if it is one (CI's integration job
-  deselects those; the pool's integration_timing suite runs it) or fix the cause.
-- `docs/releasing.md`: after a release tag, its release records reach develop at once (Decision 3).
+- CI's two always-red integration tests (`test_nearest_heavy_owner_live.py`'s iterative-scan test and
+  `test_keep_record_live.py`'s night-size read) need no change on this line: their fixes are already in its history,
+  730ec7c14 (the pgvector image pin and the scan settings the test sets itself) and e783b8c51 (#1509's keyset page
+  plan). Every CI failure was on a branch cut from develop, which lacks both. That is the release-records gap below.
+- `docs/releasing.md`: after a release tag, main merges back into develop at once, bringing the release's records and
+  any fix that landed on main alone (Decision 3). `CLAUDE.md`'s Releasing paragraph names the step.
+- Known red outside this plan: `test_reads_by_key_at_night_size` on YugabyteDB (2640 rows against 2360) until #1507
+  reaches the line.
 
 ### Chunk 05 (later session): the YugabyteDB suite's per-test cost
 

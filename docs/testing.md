@@ -40,8 +40,9 @@ Run everything at the gates: before you open a PR (`./scripts/check-all.sh`, whi
 merges into `develop` (`./scripts/check-all.sh --boundary`, which adds the YugabyteDB suites whatever
 changed). CI runs everything on every PR as well. check-all sends the unit and integration suites to
 the pool first and runs lint, typecheck and the local suites while they run: they wait on the pool's
-runners, not this machine, so one after another only adds their waits up. A red anywhere ends it at
-once with its status and stops what is still running.
+runners, not this machine, so one after another only adds their waits up. A red ends it with its
+status and stops what is still running: a local red at once, a pool red when the local step running
+as it arrives ends.
 
 `check-all.sh` also runs the two suites CI's `check` job runs beside the unit suite:
 `./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp
