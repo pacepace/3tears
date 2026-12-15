@@ -247,7 +247,7 @@ done
 only_files=""
 if [ ${#TEST_PATHS[@]} -gt 0 ]; then
     only_files=1
-    for path in "${TEST_PATHS[@]}"; do
+    for path in ${TEST_PATHS+"${TEST_PATHS[@]}"}; do
         [[ "${path%%::*}" == *.py ]] || only_files=""
     done
 fi
@@ -321,10 +321,10 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
             marked_files="$(python3 -I scripts/integration_marks.py --release-tags "$TEST_PATH")"
         elif [ ${#TEST_PATHS[@]} -gt 0 ]; then
             named=()
-            for path in "${TEST_PATHS[@]}"; do
+            for path in ${TEST_PATHS+"${TEST_PATHS[@]}"}; do
                 named+=("$(test_file_of "$path")")
             done
-            marked_files="$(python3 -I scripts/integration_marks.py --release-tags "${named[@]}")"
+            marked_files="$(python3 -I scripts/integration_marks.py --release-tags ${named+"${named[@]}"})"
         elif [ ${#AREA_ARGS[@]} -gt 0 ]; then
             marked_files="$(python3 -I scripts/integration_marks.py --release-tags packages tests)"
         else
@@ -337,7 +337,8 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
             while IFS= read -r marked; do
                 [ -n "$marked" ] && area_files+=("$marked")
             done <<<"$marked_files"
-            marked_files="$(python3 -I scripts/integration_marks.py --in-areas "${AREA_ARGS[@]}" -- "${area_files[@]}")"
+            marked_files="$(python3 -I scripts/integration_marks.py --in-areas ${AREA_ARGS+"${AREA_ARGS[@]}"} -- \
+                ${area_files+"${area_files[@]}"})"
         fi
         # a marked file goes whole when a named file or directory reaches it, else as the node ids named into it, as
         # given; two named paths may reach one file (a directory and a node id into it), which goes once
@@ -359,7 +360,7 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
             if [ -n "$whole" ] || [ ${#nodes[@]} -eq 0 ]; then
                 release_paths+=("$marked")
             else
-                release_paths+=("${nodes[@]}")
+                release_paths+=(${nodes+"${nodes[@]}"})
             fi
         done <<<"$marked_files"
         # the options, without the named paths
@@ -375,19 +376,19 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
     fi
     statuses=()
     summary=""
-    for entry in "${RAN[@]}"; do
+    for entry in ${RAN+"${RAN[@]}"}; do
         statuses+=("${entry#*:}")
         summary="${summary:+${summary}, }${entry%%:*} suite exit ${entry#*:}"
     done
     [ ${#RAN[@]} -gt 1 ] && echo "test.sh: ${summary}" >&2
-    pool_status="$(suite_verdict "${statuses[@]}")"
+    pool_status="$(suite_verdict ${statuses+"${statuses[@]}"})"
     # testament gave no verdict on the tests when the pool, the machine or the manifest stopped it.
     # From testament 0.46 a pool that couldn't serve the run (coordinator_unreachable, no_runner,
     # connection_lost, batches_lost, store_full) exits 75, and every other stop (env_build_failed,
     # machine_not_set_up, bad_manifest, a refusal) still exits 2; before 0.46 all of them exit 2.
     # This script keeps one answer for both, its own exit 2, which check-all.sh and the runbook read.
     # Say so last, where a long run's reader looks, since the banner above has scrolled away.
-    for status in "${statuses[@]}"; do
+    for status in ${statuses+"${statuses[@]}"}; do
         if [ "$pool_status" -eq 2 ] && [ "$status" -eq 75 ]; then
             echo "test.sh: testament exit 75: the pool could not serve this run." >&2
             break

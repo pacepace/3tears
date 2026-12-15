@@ -358,11 +358,11 @@ pool_run() {
     for attempt in 1 2; do
         code=0
         if [ "$name" = default ]; then
-            testament run --suite default "${options[@]}" \
+            testament run --suite default ${options+"${options[@]}"} \
                 --junit-xml "$junit" -- -m "not loop_timing" >"$envelope" || code=$?
         else
             # no selection: the suite's own expression and default_selection
-            testament run --suite "$name" "${options[@]}" \
+            testament run --suite "$name" ${options+"${options[@]}"} \
                 --junit-xml "$junit" >"$envelope" || code=$?
         fi
         verdict="$(classify "$code" "$envelope")"

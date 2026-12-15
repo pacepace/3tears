@@ -91,13 +91,13 @@ done
 set -- ${ARGS+"${ARGS[@]}"}
 
 if [ -n "$HERE" ]; then
-    HERE_CMD=(uv run pytest "${HERE_FILES[@]}" -m "docker or secrets" "$@")
+    HERE_CMD=(uv run pytest ${HERE_FILES+"${HERE_FILES[@]}"} -m "docker or secrets" "$@")
     if [ -n "$DRY_RUN" ]; then
-        echo "here: $(shell_words "${HERE_CMD[@]}")"
+        echo "here: $(shell_words ${HERE_CMD+"${HERE_CMD[@]}"})"
         exit 0
     fi
     echo "test-integration.sh --here: the docker and secrets tests, on this machine" >&2
-    exec "${HERE_CMD[@]}"
+    exec ${HERE_CMD+"${HERE_CMD[@]}"}
 fi
 
 PACKAGE=""
@@ -179,7 +179,7 @@ in_suite() {
 SELECTION=()
 for suite_path in ${SUITE_PATHS+"${SUITE_PATHS[@]}"}; do
     if [ ${#TEST_PATHS[@]} -gt 0 ]; then
-        for path in "${TEST_PATHS[@]}"; do
+        for path in ${TEST_PATHS+"${TEST_PATHS[@]}"}; do
             if [ "$suite_path" != "${path%%::*}" ] && under "$suite_path" "${path%%::*}"; then
                 SELECTION+=("$suite_path")
             fi
@@ -250,20 +250,20 @@ if [ -n "$pool_route" ]; then
         esac
     done < <(compgen -e)
     CMD=()
-    [ ${#GATES[@]} -eq 0 ] || CMD+=(env "${GATES[@]}")
-    CMD+=(./scripts/test.sh --suite integration ${CHANGED_ARGS+"${CHANGED_ARGS[@]}"} "${SELECTION[@]}" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
+    [ ${#GATES[@]} -eq 0 ] || CMD+=(env ${GATES+"${GATES[@]}"})
+    CMD+=(./scripts/test.sh --suite integration ${CHANGED_ARGS+"${CHANGED_ARGS[@]}"} ${SELECTION+"${SELECTION[@]}"} ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
     LABEL="on the pool"
 else
     # off the pool: the selection runs here, less the modules marked `process_only`, which check the pool's
     # child-process services (a module named on its own is collected, and tests/require_services.py would
     # deselect it, so it is not named at all)
     PROCESS_ONLY=()
-    listed="$(python3 -I scripts/integration_marks.py --process-only "${SELECTION[@]}")"
+    listed="$(python3 -I scripts/integration_marks.py --process-only ${SELECTION+"${SELECTION[@]}"})"
     while IFS= read -r file; do
         [ -n "$file" ] && PROCESS_ONLY+=("$file")
     done <<<"$listed"
     LOCAL=()
-    for path in "${SELECTION[@]}"; do
+    for path in ${SELECTION+"${SELECTION[@]}"}; do
         skip=""
         for file in ${PROCESS_ONLY+"${PROCESS_ONLY[@]}"}; do
             [ "$path" = "$file" ] && skip=1
@@ -274,7 +274,7 @@ else
         echo "test-integration.sh: what was selected runs only on the pool's process-mode services" >&2
         exit 5
     fi
-    CMD=(uv run pytest "${LOCAL[@]}" -m "integration and not docker and not secrets" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
+    CMD=(uv run pytest ${LOCAL+"${LOCAL[@]}"} -m "integration and not docker and not secrets" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
     LABEL="here"
 fi
 
@@ -301,7 +301,7 @@ if [ -n "$pool_route" ] && [ ${#FOLLOW_SUITES[@]} -gt 0 ]; then
     if [ -z "$yugabyte_run" ]; then
         KEPT_SUITES=()
         KEPT_LABELS=()
-        for index in "${!FOLLOW_SUITES[@]}"; do
+        for index in ${FOLLOW_SUITES+"${!FOLLOW_SUITES[@]}"}; do
             case "${FOLLOW_SUITES[$index]}" in
                 integration_yugabyte | integration_yugabyte_timing) ;;
                 *)
@@ -323,25 +323,25 @@ fi
 # the integration suite's command (CMD, on the pool route), sent to suite $1
 follow_cmd() {
     FOLLOW_CMD=()
-    [ ${#GATES[@]} -eq 0 ] || FOLLOW_CMD+=(env "${GATES[@]}")
-    FOLLOW_CMD+=(./scripts/test.sh --suite "$1" ${CHANGED_ARGS+"${CHANGED_ARGS[@]}"} "${SELECTION[@]}" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
+    [ ${#GATES[@]} -eq 0 ] || FOLLOW_CMD+=(env ${GATES+"${GATES[@]}"})
+    FOLLOW_CMD+=(./scripts/test.sh --suite "$1" ${CHANGED_ARGS+"${CHANGED_ARGS[@]}"} ${SELECTION+"${SELECTION[@]}"} ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
 }
 
 if [ -n "$DRY_RUN" ]; then
-    echo "${LABEL}: $(shell_words "${CMD[@]}")"
+    echo "${LABEL}: $(shell_words ${CMD+"${CMD[@]}"})"
     if [ -n "$pool_route" ]; then
         for index in ${FOLLOW_SUITES+"${!FOLLOW_SUITES[@]}"}; do
             follow_cmd "${FOLLOW_SUITES[$index]}"
-            echo "${LABEL}, ${FOLLOW_LABELS[$index]}: $(shell_words "${FOLLOW_CMD[@]}")"
+            echo "${LABEL}, ${FOLLOW_LABELS[$index]}: $(shell_words ${FOLLOW_CMD+"${FOLLOW_CMD[@]}"})"
         done
     fi
     exit 0
 fi
 if [ -z "$pool_route" ]; then
-    echo "test-integration.sh: the integration suite, here, through testcontainers: ${LOCAL[*]}" >&2
+    echo "test-integration.sh: the integration suite, here, through testcontainers: ${LOCAL+${LOCAL[*]}}" >&2
 fi
 if [ -z "$pool_route" ] || { [ ${#FOLLOW_SUITES[@]} -eq 0 ] && [ ${#CHANGED_ARGS[@]} -eq 0 ]; }; then
-    exec "${CMD[@]}"
+    exec ${CMD+"${CMD[@]}"}
 fi
 # on the pool: the suite and each follow-up suite over the same paths, all sent at once. They wait on the pool's
 # runners, not this machine, so one after another only adds their waits up: the timing suites each wait for a quiet
@@ -377,11 +377,11 @@ stop_runs() {
 trap stop_runs EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-SUITES=(integration "${FOLLOW_SUITES[@]}")
-echo "test-integration.sh: on the pool at once: ${SUITES[*]}" >&2
-for name in "${SUITES[@]}"; do
+SUITES=(integration ${FOLLOW_SUITES+"${FOLLOW_SUITES[@]}"})
+echo "test-integration.sh: on the pool at once: ${SUITES+${SUITES[*]}}" >&2
+for name in ${SUITES+"${SUITES[@]}"}; do
     follow_cmd "$name"
-    "${FOLLOW_CMD[@]}" >"$LOGS/${name}.log" 2>&1 &
+    ${FOLLOW_CMD+"${FOLLOW_CMD[@]}"} >"$LOGS/${name}.log" 2>&1 &
     PIDS+=("$!")
 done
 statuses=()
@@ -389,7 +389,7 @@ red=""
 none=""
 nothing=1
 no_area=""
-for index in "${!SUITES[@]}"; do
+for index in ${SUITES+"${!SUITES[@]}"}; do
     name="${SUITES[$index]}"
     code=0
     wait "${PIDS[$index]}" || code=$?
@@ -417,7 +417,7 @@ if [ -n "$nothing" ]; then
     exit 5
 fi
 if [ -n "$red" ] || [ -n "$none" ]; then
-    echo "test-integration.sh: suite exits: ${statuses[*]}" >&2
+    echo "test-integration.sh: suite exits: ${statuses+${statuses[*]}}" >&2
 fi
 if [ -n "$red" ]; then
     exit "$red"

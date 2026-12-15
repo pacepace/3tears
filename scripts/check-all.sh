@@ -118,7 +118,7 @@ collect_pool() {
     local index pending
     while :; do
         pending=""
-        for index in "${!POOL_NAMES[@]}"; do
+        for index in ${POOL_NAMES+"${!POOL_NAMES[@]}"}; do
             [ -n "${POOL_PIDS[$index]}" ] || continue
             if [ -e "$LOGS/${POOL_NAMES[$index]}.status" ]; then
                 finish_pool "$index"
