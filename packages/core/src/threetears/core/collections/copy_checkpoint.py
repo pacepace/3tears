@@ -76,6 +76,7 @@ from threetears.core.keyed import InlineDuckDB, WholeReads, run_inline
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, fetch_arrow_sized
 from threetears.core.cache.duckdb_binds import KEYS, run_joined
 from threetears.core.frozen_state import frozen, with_entries, with_entry, without_entries, without_entry
+from threetears.core.collections.generation import HeldMarks
 from threetears.core.sql_fragments import quote_identifier, unnest_key_join
 
 if TYPE_CHECKING:
@@ -1067,7 +1068,8 @@ class CopyCheckpoints:
 
         :param read: pins the state the checkpoint writes: an async context manager giving ``(state, stamp, marks)``,
             the state a :class:`~threetears.core.collections.copy_reads.PinnedCopy` its parts are read through in jobs
-            (:meth:`~threetears.core.collections.copy_follower.CopyFollower.current`)
+            (:meth:`~threetears.core.collections.copy_follower.CopyFollower.current`); marks given as a
+            :class:`~threetears.core.collections.generation.HeldMarks` are recorded as its ``resume``, the walk's
         :ptype read: Callable[[], AbstractAsyncContextManager[tuple[PinnedCopy, Any, Mapping[str, str | None]]]]
         :return: the checkpoint written; None when another replica holds the lock, the copy has no stamp yet, a later
             checkpoint got there first, or this replica could only rewrite whole what the newest holds
@@ -1198,7 +1200,10 @@ class CopyCheckpoints:
         taken: _Taken | None = None
         kind = "incremental" if self._incremental() else "full"
         try:
-            async with read() as (state, stamp, marks):
+            async with read() as (state, stamp, pinned):
+                # the walk's marks, never the data's: a restart walks the log from them, and a quiet table's is kept
+                # inside the log's retention where its newest record may have left it (HeldMarks' why, 2026-12-15)
+                marks = pinned.resume if isinstance(pinned, HeldMarks) else pinned
                 if stamp is None:
                     _writes().labels(kind=kind, outcome="skipped").inc()
                     return None

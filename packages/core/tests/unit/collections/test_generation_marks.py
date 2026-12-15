@@ -319,3 +319,82 @@ class TestManyWaitingAdvancesHeardInOneTurn:
         assert marks.pending(_TABLE) == ()
         assert marks.heard_in_full(_TABLE, "inc:4001")
         assert marks.judge(_TABLE, "inc:4001") is GenerationVerdict.CURRENT
+
+
+class TestAMarkAtItsDataFollowsTheTablesRecordsNotTheLogsHead:
+    """owner's ruling 2026-12-15: where the data stands (``held``) is the table's newest record at or before the walk's
+    mark (``recorded``), so two pods holding the same rows hold the same mark whatever head each vouched to; only a
+    record of the table moves it."""
+
+    def test_a_quiet_move_moves_the_walk_and_leaves_the_data_where_it_stood(self) -> None:
+        marks = _followed("inc:5")
+        marks.vouch(_TABLE, "inc:9")
+        assert marks.recorded(_TABLE) == "inc:9", "the walk stays inside the log's retention"
+        assert marks.held(_TABLE) == "inc:5"
+        assert marks.judge(_TABLE, "inc:5") is GenerationVerdict.CURRENT
+
+    def test_two_marks_vouched_to_different_heads_over_the_same_records_hold_the_same_data(self) -> None:
+        early, late = _followed("inc:5"), _followed("inc:5")
+        early.vouch(_TABLE, "inc:6")
+        late.vouch(_TABLE, "inc:8")
+        late.vouch(_TABLE, "inc:30")
+        assert early.recorded(_TABLE) != late.recorded(_TABLE)
+        assert early.held(_TABLE) == late.held(_TABLE) == "inc:5"
+
+    def test_a_record_heard_applied_or_walked_moves_the_data(self) -> None:
+        marks = _followed("inc:5")
+        marks.vouch(_TABLE, "inc:9")
+        marks.hear(_TABLE, "inc:10", 1)
+        assert marks.held(_TABLE) == "inc:10", "heard in full and next: the mark moved onto the record"
+        marks.vouch(_TABLE, "inc:14")
+        marks.applied(_TABLE, "inc:17")
+        assert marks.held(_TABLE) == "inc:10", "waiting behind a gap: not accounted yet"
+        marks.advance_to(_TABLE, "inc:20")
+        assert marks.held(_TABLE) == "inc:20" == marks.recorded(_TABLE)
+
+    def test_a_vouch_past_records_applied_stands_at_the_newest_of_them(self) -> None:
+        marks = _followed("inc:5")
+        marks.applied(_TABLE, "inc:7")
+        marks.applied(_TABLE, "inc:11")
+        marks.vouch(_TABLE, "inc:15")
+        assert marks.recorded(_TABLE) == "inc:15"
+        assert marks.held(_TABLE) == "inc:11"
+
+    def test_an_older_mark_of_the_walk_is_read_at_the_data_it_stood_at(self) -> None:
+        marks = _followed("inc:5")
+        marks.vouch(_TABLE, "inc:9")
+        marks.advance_to(_TABLE, "inc:12")
+        marks.vouch(_TABLE, "inc:20")
+        assert marks.held_at(_TABLE, "inc:7") == "inc:5", "a stamp taken before the record 12: at 5"
+        assert marks.held_at(_TABLE, "inc:9") == "inc:5"
+        assert marks.held_at(_TABLE, "inc:12") == "inc:12"
+        assert marks.held_at(_TABLE, "inc:18") == "inc:12"
+        assert marks.held_at(_TABLE, "other:9") == "other:9", "another log's mark is its own"
+        assert marks.held_at(_TABLE, None) is None
+
+    def test_an_adopted_floor_stands_at_the_tables_newest_record_once_read(self) -> None:
+        marks = GenerationMarks()
+        marks.follow(_TABLE)
+        marks.adopt_generation(_TABLE, "inc:40")  # a full's or a checkpoint's floor: a vouched position
+        marks.vouch(_TABLE, "inc:44")
+        assert marks.held(_TABLE) == "inc:40", "not known yet: it stays at the floor, never with the head"
+        marks.saw_newest(_TABLE, "inc:33")
+        assert marks.held(_TABLE) == "inc:33"
+        assert marks.held_at(_TABLE, "inc:40") == "inc:33", "the floor the copy's change was stamped at too"
+        marks.saw_newest(_TABLE, "inc:30")
+        assert marks.held(_TABLE) == "inc:33", "a record known is never lowered by an older read"
+
+    def test_a_read_naming_no_record_says_nothing_of_the_data(self) -> None:
+        marks = GenerationMarks()
+        marks.follow(_TABLE)
+        marks.adopt_generation(_TABLE, "inc:40")
+        marks.saw_newest(_TABLE, "inc:0")
+        marks.saw_newest(_TABLE, "inc:41")
+        assert marks.held(_TABLE) == "inc:40"
+
+    def test_a_new_log_forgets_the_old_ones_stretches(self) -> None:
+        marks = _followed("inc:5")
+        marks.vouch(_TABLE, "inc:9")
+        assert marks.continue_under(_TABLE, "inc", "new", 1)
+        assert marks.held(_TABLE) == "new:0" == marks.recorded(_TABLE)
+        assert marks.held_at(_TABLE, "inc:9") == "inc:9"
