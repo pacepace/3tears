@@ -6,14 +6,6 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-### core: a file-set write asked below the live version is refused, never answered from its old record
-
-**Fixed** (cobalt dev 2026-12-15, a reset and reload beside a finished set: a cut's next version numbered 30145 while
-its listing stood at 30151 was answered "found" from the old `versions/30145.json`, so `live.json` never moved and the
-caller's claim failed far from the cause). `write_file_set_full_job` and the delta write now refuse a version below
-the one `live.json` names (`VersionOvertakenError`) before any old record is looked for; the live version itself is
-still answered from its record, so a retried or another replica's write of it stays found.
-
 ### core, evals: a failed pool job or thread call no longer leaves its error in a reference cycle
 
 **Fixed** (reports b72c2161a found the shape in its own worker pool, 2026-12-15). A frame that held a future while
