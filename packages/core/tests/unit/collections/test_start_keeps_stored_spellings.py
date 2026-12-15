@@ -120,7 +120,7 @@ def _applied(store: SharedArrowStore, rule: PartRule, pages: Sequence[ChangePage
     assert segment is not None
     try:
         [(table, _part, name)] = [written for written in outcome.parts if written[0] == "feed"]
-        assert table == "feed"
+        assert table == "feed" and name is not None
         return segment.tables[name].select(_SCHEMA.names).combine_chunks()
     finally:
         segment.close()
@@ -146,6 +146,7 @@ def test_a_start_loading_a_fulls_part_file_into_rows_reads_no_instant_and_keeps_
     store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 28)
     stored = _stored()
     part = write_full_part(tmp_path / "volume", "feed", None, stored, "v1", key=_KEY)
+    assert part.file is not None
     path = tmp_path / "volume" / part.file
     page = part_files_page("feed", str(path), part.rows, path.stat().st_size)
     calls = _counted(monkeypatch)

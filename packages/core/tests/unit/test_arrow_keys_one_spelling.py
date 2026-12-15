@@ -10,6 +10,8 @@ write did not change its instant, so a respelling never moves a column token.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 pa = pytest.importorskip("pyarrow")
@@ -27,7 +29,7 @@ _SPELLINGS = (
 _ONE = "2026-11-03T23:59:00.000000+00:00"
 
 
-def _rows(values: list[str | None]) -> pa.Table:
+def _rows(values: list[str | None]) -> Any:
     return pa.table(
         {
             "state": ["VA"] * len(values),
