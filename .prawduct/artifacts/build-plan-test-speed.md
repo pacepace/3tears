@@ -1,0 +1,114 @@
+---
+artifact: build-plan
+version: 1
+scope: test-speed
+branch: chore/test-speed
+base: evals/main
+partition: "Chunks 01-04 in parallel: 01 by the main session on chore/test-speed; 02, 03 and 04 each by one Opus builder in an isolated worktree reset to chore/test-speed's tip after this plan's commit. The main session integrates their branches on chore/test-speed, runs the Critic per chunk and the boundary suite, and merges into evals/main. Chunks 05 and 06 follow in a later session, after 01-02 land (06 per the ruling's order)."
+last_validated: 2026-12-15
+---
+
+# Build plan: a shorter gate with fewer unrelated reds
+
+## Goals
+
+**Response taken:** Proceed, citing the owner's ruling of 2026-12-15 (test speed) in `.prawduct/owner-rulings.md`,
+which approved the recommendations of that day's investigation (measurements: `.prawduct/.handoff-notes.md`).
+
+**Problem:** a minor change takes hours to reach `evals/main`. The local gate (`scripts/check-all.sh`) runs six pool
+suites one after another, three of them waiting for an exclusive quiet runner, and the YugabyteDB integration suite
+costs about three times the whole unit suite per run. GitHub CI's median run went from 6 to 31 minutes and passes
+3-9% of the time, mostly on failures unrelated to the change: flakes with no retry, timing tests always red on
+GitHub's shared runner, and a serial `check` that stops at the unit verdict before lint and typecheck run.
+
+**Success:**
+- `check-all.sh` on a branch that touches no database path runs no YugabyteDB suite, and says so in one line naming
+  how to run it. On a branch that does, or with `--boundary`, it runs them as before.
+- The gate's independent steps run at the same time: lint and typecheck beside the pool suites, and the pool suites
+  beside one another. Each suite's output stays readable (not interleaved), and the exit rules are unchanged: a red
+  stops the gate red, a 2 (no verdict) is reported as "not run" at the end, a red outranks a 2.
+- CI: lint, typecheck and the dependency-floor suites run in a job of their own that does not wait for the unit
+  suite; the pool's `loop_timing` suite runs beside the unit suite, not after it; `check` stays the one required
+  status and still refuses any route that did not pass.
+- The YugabyteDB suites run on the pool at the boundary: nightly over `develop` and `evals/main`, and on pull
+  requests into `develop` or `main`, reported (not a required status: GitHub's runners have no YugabyteDB to fall
+  back to when the pool is unreachable).
+- The unit suite retries a failure once on another runner and reports it as flaky. The 21% flake is fixed at its
+  cause; each other flake in testament's report gets a backlog item.
+- CI's integration job is green on a clean tree: its two always-red tests are fixed or moved to where they can hold.
+- (Later) the YugabyteDB suite's per-test cost is profiled and cut; production-size and Chromium render tests run in
+  a boundary suite.
+
+**Decisions (mine, flagged for the boundary review):**
+1. "Touches a database path": the branch's own changes (commits past the nearest of `origin/develop`,
+   `origin/evals/main` and `origin/main`, plus uncommitted changes) touch any of: a `migrations/` directory under a
+   package's `src/`, `packages/core/src/threetears/core/backends/`, `packages/core/src/threetears/core/ddl/`,
+   `tests/pg_template.py`, `tests/integration/`, any `*.sql`, or `.testament.toml`. The nearest base, not develop,
+   because an evals branch is thousands of commits past develop and would always match.
+2. The rule lives in one place (a function in `scripts/test-integration.sh` that `--dry-run` prints), so a test can
+   hold it without the pool.
+3. The release-records reds (`test_api_surface`'s newest-tag checks, the changelog ledger) are **not** changed. My
+   investigation proposed judging them by the newest tag reachable from HEAD; that was tried and rejected
+   (`test_the_main_tag_flow_follows_a_release_tagged_where_develop_cannot_reach_it`). The cure is the process the
+   ruling grants: a release's records reach develop as soon as it is tagged. Chunk 04 writes that step into
+   `docs/releasing.md`.
+4. The YugabyteDB boundary job is not part of `check`'s verdict (Success, above). Before this plan no CI job ran
+   YugabyteDB at all, so this adds coverage rather than moving it.
+
+**Out of scope:** testament itself; the cacheability sweep (its own advisory, `/prawduct:janitor scope=tests`);
+merging into `develop` or `main`; a release.
+
+**Level:** Large across chunks (gate scripts, CI workflow, manifest, product code for one flake); each chunk medium.
+
+## Build Chunks
+
+### Chunk 01: the local gate runs YugabyteDB only when needed, and runs its steps at once
+
+- `scripts/test-integration.sh`: the follow-up suites run concurrently (each to its own log, printed whole when it
+  ends, in a fixed order); the YugabyteDB pair runs only under Decision 1, `--yugabyte`, or
+  `THREETEARS_GATE=boundary`; `--dry-run` prints whether it would and why.
+- `scripts/check-all.sh`: `--boundary` sets the gate to boundary; lint and typecheck run beside the unit and
+  integration pool runs; exit rules unchanged.
+- Docs: `CLAUDE.md` "Before a PR" names `--boundary` for a PR into develop or main; `docs/dev-workflow.md` and
+  `docs/testing.md` where they describe the gate.
+- Tests: `tests/enforcement/test_integration_suite_selection.py` still holds (both suite names in the script); new
+  enforcement tests drive `--dry-run` over a scratch git repo for the selection rule.
+- Acceptance: a `--dry-run` on this branch with no database path touched lists no YugabyteDB suite and says why.
+
+### Chunk 02: CI runs lint and timing beside the unit suite, and YugabyteDB at the boundary
+
+- `.github/workflows/ci.yml`: a `static` job (lint, typecheck, changelog check, OTel and MCP floors) with no `needs`
+  on the unit route; `unit-pool`'s `loop_timing` run moves to a job of its own beside `unit-pool`, its fallback kept;
+  `check` reads every one; the attribution step stays where it is.
+- A `yugabyte` boundary job (pull requests into develop or main) and a nightly schedule over `develop` and
+  `evals/main`, through `scripts/ci-unit-pool.sh run integration_yugabyte` (and its timing suite).
+- Tests: `test_ci_unit_shards.py` (the `check` verdict over every combination), `test_check_all_runs_ci_suites.py`
+  (reads the suites wherever they now run), `test_workflow_hardening.py`, `test_ci_doc_only_skip.py`,
+  `test_ci_cancels_superseded_runs.py`.
+
+### Chunk 03: retry once, and the worst flake fixed
+
+- `.testament.toml`: `[suites.default.retry] failed = 1`, with its why.
+- `packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it`
+  (21% failure rate, 7 incidents in 7 days): root cause found and fixed in code or test, never by loosening its bound.
+- Backlog items for the other flakes `testament report --suite default --since 7d` lists.
+
+### Chunk 04: CI's integration job green on a clean tree, and the release-records step
+
+- `packages/core/tests/integration/test_nearest_heavy_owner_live.py::test_without_the_iterative_scan_postgres_gets_fewer_rows_than_asked`
+  (`assert 10 < 10` on CI's `pgvector/pgvector:pg16`, 15 failures in 7 branches): find why CI's server returns all
+  rows (pgvector version, planner settings, data size) and fix the test's setup or the CI image so the claim holds.
+- `packages/core/tests/integration/test_keep_record_live.py::test_reads_by_key_at_night_size` (12 failures in 8
+  branches): a speed bound on GitHub's shared runner; mark it `loop_timing` if it is one (CI's integration job
+  deselects those; the pool's integration_timing suite runs it) or fix the cause.
+- `docs/releasing.md`: after a release tag, its release records reach develop at once (Decision 3).
+
+### Chunk 05 (later session): the YugabyteDB suite's per-test cost
+
+- Profile `agent/memory`, `agent/wake` and `agent/acl` integration files on YugabyteDB (median 36 s a test against
+  0.13 s on PostgreSQL) through `tests/pg_template.py`'s kept-schema path; cut the cost at its cause.
+
+### Chunk 06 (later session, after 01-02): production-size and render tests at the boundary
+
+- A suite (or mark) for production-size and Chromium render-check tests, run at the boundary and nightly, not on
+  every merge into `evals/main`; the enforcement tests that hold the suite selection updated with it.
