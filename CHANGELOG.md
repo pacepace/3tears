@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, evals: a failed pool job or thread call no longer leaves its error in a reference cycle
+
+**Fixed** (reports b72c2161a found the shape in its own worker pool, 2026-12-15). A frame that held a future while
+that future's error raised through it made error -> traceback -> frame -> future -> error, a cycle only a full
+collection frees, holding every local of every frame in it (a job's hand-off, its result's slot) until then.
+`ProcessWorkers` (a job's own error, a dead worker's `BrokenProcessPool`), `SharedArrowPool.run` (a job's error, a
+dead worker, a failed lease or reservation, a failed claim or replacement), a failed generation start, the store's
+awaitable calls (`_off_loop_awaited`), and the thread calls of the process memory reporter's `aclose`, the SQLite
+backend's `_to_the_end`, the copy follower's merge room, copy queries' lease, `FileSetWriter`'s hand-off, and evals'
+job leases, job work, launch groups, cassette flush and analysis writes each let go of the future (or the error's
+frames) before the error leaves. `tests/unit/test_pool_errors_leave_no_cycle.py` fails on any pool frame left in a
+cycle or any error the collector reports.
+
 ### nats, epoch, core: the restore window's floor reads whichever record is oldest when it reads (`held_window_floor`)
 
 **Fixed** (owner's ruling 2026-12-15; cobalt dev: 3 of the last 6 cleanup passes refused). `held_window_floor` read the

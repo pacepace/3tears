@@ -928,6 +928,10 @@ class MemoryReporter:
         except asyncio.CancelledError:
             running.add_done_callback(_said_if_close_failed)
             raise
+        finally:
+            # it holds the close's error, which raises through this frame: let go, or the two are a cycle only a full
+            # collection frees (frames_released's WHY)
+            del running
 
     def _run(self) -> None:
         """the reporter's thread: a sample every ``sample_seconds``, a report every ``report_seconds``, until closed.

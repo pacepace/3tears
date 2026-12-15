@@ -6997,6 +6997,10 @@ async def _off_loop_awaited[T](work: Callable[[], T], *, what: str, let_go: Call
     except asyncio.CancelledError:
         running.add_done_callback(functools.partial(_let_go_if_made, let_go=let_go, what=what))
         raise
+    finally:
+        # it holds the call's error, which raises through this frame: let go, or the two are a cycle only a full
+        # collection frees (SharedArrowPool.run's let-go)
+        del running
     return made
 
 
@@ -7044,6 +7048,10 @@ async def _abandoned(run: _Run, future: Future[Any]) -> None:
         raise
     except Exception as exc:  # noqa: BLE001 -- the job's own error is what its caller hears; contained, so it is counted
         contain(exc, log=log, what=what)
+    finally:
+        # it holds the discard's error, whose traceback holds this frame: let go, or the two are a cycle
+        # (SharedArrowPool.run's let-go)
+        del discarding
 
 
 def _close_claimed(claiming: asyncio.Future[Any]) -> None:
@@ -7408,6 +7416,13 @@ class SharedArrowPool:
             except asyncio.CancelledError:
                 submitting.add_done_callback(_abandon_submitted)
                 raise
+            finally:
+                # A future holds its error (its answer, a job's error), and that error raises through this frame:
+                # each future this frame holds is let go once it is done with, or error -> traceback -> this frame ->
+                # future -> error is a cycle only a full collection frees, holding every local of every frame in it
+                # (the job's hand-off, its result's slot) until then. Reports' pods printed "BufferError: Existing
+                # exports of data" finalizing such a cycle's pickled call (2026-12, frames_released's WHY)
+                del submitting
             # handed over (in the store's shared memory now): the caller's rows are not held here while the job runs, so
             # a caller that lets its own go holds none of them (a copy's reload stages its whole table so,
             # ``copy_reload.ReloadLane``)
@@ -7443,7 +7458,10 @@ class SharedArrowPool:
                     condemning.add_done_callback(
                         functools.partial(_said_if_failed, what="a shared Arrow worker's replacement could not begin")
                     )
-                    await asyncio.shield(condemning)
+                    try:
+                        await asyncio.shield(condemning)
+                    finally:
+                        del condemning  # it holds its error (the let-go above)
                 elif private > self._private_bytes:
                     # past its bound while the job ran, under it once what it freed went back: kept, its mapped version
                     # with it (_release_private's why)
@@ -7460,7 +7478,10 @@ class SharedArrowPool:
                     )
                     self._kept_in_place += 1
                 if error is not None:
-                    raise with_job_cost(error, cost)
+                    try:
+                        raise with_job_cost(error, cost)
+                    finally:
+                        del error  # the let-go above; the future goes below
                 segment = None
                 if run.slot is not None:
                     # the claim maps the result on a thread; a caller that stops waiting meanwhile has it closed there
@@ -7470,11 +7491,14 @@ class SharedArrowPool:
                     except asyncio.CancelledError:
                         claiming.add_done_callback(_close_claimed)
                         raise
+                    finally:
+                        del claiming  # it holds its error (the let-go above)
                 claimed = True
                 return JobResult(value=value, segment=segment, cost=cost, waited_seconds=waited)
             finally:
                 if not claimed:
                     await _abandoned(run, future)
+                del future  # it holds its answer, a job's error among it, or a dead worker's (the let-go above)
         finally:
             self._in_flight_jobs -= 1
             self._in_flight_bytes -= sent
@@ -7611,7 +7635,12 @@ class SharedArrowPool:
                         return pool, future
                 starting = self._replacement()
             waited = True
-            starting.result()
+            try:
+                starting.result()
+            finally:
+                # it holds a failed start's error, which raises through this frame: let go, or the two are a cycle
+                # (SharedArrowPool.run's let-go)
+                del starting
 
     def _retired(self, pool: ProcessPoolExecutor) -> bool:
         """whether ``pool`` is retired: broken (:meth:`_broken`), replaced, or failed at its start.
@@ -7691,6 +7720,9 @@ class SharedArrowPool:
             with self._lock:
                 self._starting = self._starter = None
             _STARTS_FAILED.labels(pool=self._name).inc()
+            # its traceback holds this frame, which holds ``starting``: handed to it with its frames let go, or the
+            # two are a cycle (frames_released's WHY); where it was raised stays on it as a note, and in the log
+            frames_released(exc)
             contain(exc, log=log, what=f"shared Arrow workers of {self._name!r} did not start", level="warning")
             starting.set_exception(exc)
             return
@@ -7766,8 +7798,10 @@ class SharedArrowPool:
             # one job a worker: no worker leaves its start before the last is forked (the barrier), so none is idle
             # while these are given, and each forks a worker
             probes = [pool.submit(_spawned) for _ in range(self._workers)]
-            for probe in probes:
-                probe.result(timeout=max(0.0, deadline - time.monotonic()))
+            # each taken off the list as it is waited for: no probe whose error raises through this frame is held by it,
+            # or the two are a cycle (SharedArrowPool.run's let-go)
+            while probes:
+                probes.pop().result(timeout=max(0.0, deadline - time.monotonic()))
         except BaseException:
             together.abort()
             for reader in readers:

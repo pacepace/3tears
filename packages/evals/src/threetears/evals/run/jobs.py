@@ -1025,19 +1025,24 @@ class EvalJobManager:
         # because the saves were synchronous on the loop. A launch cancelled while its runs were being
         # saved gets them settled rather than started, and then its cancellation back.
         saving = asyncio.ensure_future(run_blocking(self._blocking_executor, self._save_group, runs))
-        if await wait_through_cancellation(saving):
-            # A failed save has already settled what it saved; only a complete one needs settling here.
-            if saving.exception() is None:
-                await _finish_even_if_cancelled(
-                    run_blocking(
-                        self._blocking_executor,
-                        self._settle_unstarted,
-                        runs,
-                        "its launch was cancelled before it started",
+        try:
+            if await wait_through_cancellation(saving):
+                # A failed save has already settled what it saved; only a complete one needs settling here.
+                if saving.exception() is None:
+                    await _finish_even_if_cancelled(
+                        run_blocking(
+                            self._blocking_executor,
+                            self._settle_unstarted,
+                            runs,
+                            "its launch was cancelled before it started",
+                        )
                     )
-                )
-            raise asyncio.CancelledError
-        saving.result()
+                raise asyncio.CancelledError
+            saving.result()
+        finally:
+            # it holds the save's error, which raises through this frame: let go, or error -> traceback -> this
+            # frame -> future -> error is a cycle only a full collection frees, with every local of every frame in it
+            del saving
         slot = (
             _GroupSlot(self._semaphore, len(members), weight=self._max_concurrent, exclusive_turn=self._exclusive_turn)
             if measure_latency

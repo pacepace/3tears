@@ -439,12 +439,17 @@ class FileSetWriter:
             # hand-off the thread then made was never released: held in the store's room until the process ended
             handing = asyncio.ensure_future(asyncio.to_thread(self._handoff.hand, plain_tables))
             try:
-                await _wait_out(handing)
-            except asyncio.CancelledError:
-                if handing.exception() is None:
-                    await self._release(handing.result())
-                raise
-            handed = handing.result()
+                try:
+                    await _wait_out(handing)
+                except asyncio.CancelledError:
+                    if handing.exception() is None:
+                        await self._release(handing.result())
+                    raise
+                handed = handing.result()
+            finally:
+                # it holds the hand's error, which raises through this frame: let go, or the two are a cycle only a
+                # full collection frees (frames_released's WHY)
+                del handing
         try:
             plain = (
                 None if handed is None else (handed.root, handed.handoff_id, tuple(handed.tables), int(handed.nbytes))
@@ -462,11 +467,16 @@ class FileSetWriter:
         (:meth:`~threetears.core.shared_arrow.SharedArrowStore.release`)."""
         releasing = asyncio.ensure_future(asyncio.to_thread(self._handoff.release, handed))
         try:
-            await _wait_out(releasing)
-        except asyncio.CancelledError:
+            try:
+                await _wait_out(releasing)
+            except asyncio.CancelledError:
+                releasing.result()
+                raise
             releasing.result()
-            raise
-        releasing.result()
+        finally:
+            # it holds the release's error, which raises through this frame: let go, or the two are a cycle only a
+            # full collection frees (frames_released's WHY)
+            del releasing
 
     async def write_full(
         self,
