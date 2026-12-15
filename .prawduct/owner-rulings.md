@@ -621,3 +621,10 @@ merged by us). Done by retargeting #1509 at `evals/main` before evals/main takes
 #1509 merged), and by pushing evals/main's tip to #1447's branch `merge/main-0966-into-develop` (a fast-forward: its
 head is already in the prep branch), with #1447 retitled and described as the evals line. Owner: "Can we merge 1509 to
 evals/main and update 1447 so we have one single evals pr to develop?"
+
+**2026-12-15 (#842's A/A family; the testament memo).** (1) #842's A/A check reads its readings as one Holm family
+across every aspect, as design-judges.md C-8 states, not Holm per aspect with a Bonferroni split across aspects. (2)
+`chore/testament-memo` (`[cache] memo = [".cache/enforcement-scans/**"]`) merges into `evals/main` now and #1447
+follows, so memo-keyed results accrue toward the memo class's gate; from then on a testament client older than 0.113.0
+refuses the manifest on evals/main. (3) The memo class keeps the suite's 400,000-result target; it is not lowered.
+Owner: "1 yes ... 3. Yes 4. Yes".
