@@ -558,7 +558,8 @@ def test_the_real_checkout_follows_a_final_release() -> None:
 
 
 def test_the_main_tag_flow_follows_a_release_tagged_where_develop_cannot_reach_it() -> None:
-    """A release is tagged on main and develop never merges main back: develop follows it all the same.
+    """A release is tagged on main, where develop cannot reach it until main is merged back: develop follows it all
+    the same.
 
     Read by reachability, develop's newest tag stayed the release before, so the section it had renamed for the
     release and the unreleased section since it read as wrong the moment the release was tagged.
