@@ -82,6 +82,26 @@ _PACKAGES: dict[str, dict[str, Any]] = {
     "packages/lonely": {"name": "3tears-lonely", "deps": [], "module": "lonely", "collections": False},
     # imported by memory's unit test only, which the integration suites never run
     "packages/unitonly": {"name": "3tears-unitonly", "deps": [], "module": "unitonly", "collections": False},
+    # imported by maps' integration tests through a ``from`` import naming the package as an alias
+    "packages/aliased": {"name": "3tears-aliased", "deps": [], "module": "aliased", "collections": False},
+    "packages/agent/nested": {
+        "name": "3tears-agent-nested",
+        "deps": [],
+        "module": "agent/nested",
+        "collections": False,
+    },
+    "packages/agent/renamed": {
+        "name": "3tears-agent-renamed",
+        "deps": [],
+        "module": "agent/renamed",
+        "collections": False,
+    },
+    # imported only by test-side helpers maps' integration tests load: its own, another package's, the repo's
+    "packages/viahelper": {"name": "3tears-viahelper", "deps": [], "module": "viahelper", "collections": False},
+    "packages/deep": {"name": "3tears-deep", "deps": [], "module": "deep", "collections": False},
+    "packages/fromroot": {"name": "3tears-fromroot", "deps": [], "module": "fromroot", "collections": False},
+    # holds a test helper maps' integration tests load; nothing loads its own code
+    "packages/shapes": {"name": "3tears-shapes", "deps": [], "module": "shapes", "collections": False},
     # nothing loads it
     "packages/evals": {"name": "3tears-evals", "deps": ["3tears-observe"], "module": "evals", "collections": False},
 }
@@ -154,7 +174,20 @@ def workspace(tmp_path: Path) -> Path:
     (root / "packages/agent/wake/tests/integration/test_wakes.py").write_text("from . import helpers\n")
     (root / "packages/maps/tests/integration").mkdir(parents=True)
     (root / "packages/maps/tests/integration/test_tiles.py").write_text("")
+    (root / "packages/maps/tests/integration/test_aliases.py").write_text(
+        "from threetears import aliased\nfrom threetears.agent import nested\nimport threetears.agent.renamed as r\n"
+    )
+    # a helper beside the test, which loads another package's test helper, which loads a package
+    (root / "packages/maps/tests/integration/test_helped.py").write_text("from .tile_support import grid\n")
+    (root / "packages/maps/tests/integration/tile_support.py").write_text(
+        "import threetears.viahelper\nfrom packages.shapes.tests.support import shape\n"
+    )
+    (root / "packages/shapes/tests").mkdir(parents=True)
+    (root / "packages/shapes/tests/support.py").write_text("from threetears.deep import thing\n")
+    # a conftest loading a repo-root test helper
+    (root / "packages/maps/tests/conftest.py").write_text("from tests.root_support import thing\n")
     (root / "tests/integration").mkdir(parents=True)
+    (root / "tests/root_support.py").write_text("import threetears.fromroot\n")
     (root / "tests/integration/test_same_results.py").write_text(
         "import threetears.agent.memory.collections as memory\nfrom threetears.observe import log\n"
     )
@@ -247,6 +280,66 @@ class TestTheAreas:
         assert {"packages/lonely/**", "packages/agent/skills/**"} <= inputs
         assert "packages/unitonly/**" not in inputs
 
+    @pytest.mark.parametrize(
+        "package",
+        [
+            pytest.param("packages/aliased/**", id="from-threetears-import-a-package"),
+            pytest.param("packages/agent/nested/**", id="from-a-namespace-import-a-package"),
+            pytest.param("packages/agent/renamed/**", id="import-a-package-as-a-name"),
+        ],
+    )
+    def test_a_package_imported_by_an_alias_form_is_an_input(self, workspace: Path, package: str) -> None:
+        """Flips if a ``from`` import whose module is a namespace (``threetears``, ``threetears.agent``) is read by its
+        module alone, which no package owns, so the package it names is left out.
+
+        :param workspace: the miniature workspace
+        :ptype workspace: Path
+        :param package: the package the import names
+        :ptype package: str
+        :return: nothing
+        :rtype: None
+        """
+        made, _ = _made(workspace)
+        assert package in made["maps"].inputs
+
+    @pytest.mark.parametrize(
+        "package",
+        [
+            pytest.param("packages/viahelper/**", id="a-helper-beside-the-test"),
+            pytest.param("packages/deep/**", id="another-package-s-helper-through-it"),
+            pytest.param("packages/fromroot/**", id="a-repo-root-helper-a-conftest-loads"),
+        ],
+    )
+    def test_what_a_test_side_helper_imports_is_an_input(self, workspace: Path, package: str) -> None:
+        """Flips if the test-side modules an integration test or its conftest loads (relatively, or by an absolute name
+        rooted at the repo) are not followed, transitively, so a package only they import is left out.
+
+        :param workspace: the miniature workspace
+        :ptype workspace: Path
+        :param package: the package a helper imports
+        :ptype package: str
+        :return: nothing
+        :rtype: None
+        """
+        made, _ = _made(workspace)
+        assert package in made["maps"].inputs
+
+    def test_a_helper_in_another_package_s_tree_is_an_input_and_a_repo_root_one_stays_unclaimed(
+        self, workspace: Path
+    ) -> None:
+        """Flips if a helper in another package's tests (claimed by that package's area alone) does not select the area
+        that loads it, or a repo-root helper is claimed, which would stop its change running every area.
+
+        :param workspace: the miniature workspace
+        :ptype workspace: Path
+        :return: nothing
+        :rtype: None
+        """
+        made, _ = _made(workspace)
+        assert "packages/shapes/tests/support.py" in made["maps"].inputs
+        assert "packages/shapes/**" not in made["maps"].inputs
+        assert not [path for area in made.values() for path in area.inputs if path.startswith("tests/")]
+
     def test_the_repo_s_own_tests_take_what_they_import_and_its_dependencies(self, workspace: Path) -> None:
         """Flips if tests/integration, which has no pyproject of its own, gets no inputs past the runtime-loaded set.
 
@@ -293,7 +386,7 @@ class TestTheIgnoreList:
         :rtype: None
         """
         _, ignore = _made(workspace)
-        assert ignore == ["packages/evals/**", "packages/unitonly/**", *_AREAS.FIXED_IGNORE]
+        assert ignore == ["packages/evals/**", "packages/shapes/**", "packages/unitonly/**", *_AREAS.FIXED_IGNORE]
 
     @pytest.mark.parametrize(
         "path", ["conftest.py", "tests/pg_template.py", "tests/require_services.py", "uv.lock", ".testament.toml"]

@@ -19,6 +19,12 @@ load:
 - the packages its integration tests (the suite's paths in it, and the ``conftest.py`` files above them) import, and
   what those depend on: a test may import a package its own ``pyproject.toml`` never names (core's migration test
   reads agent/workspace's migrations). ``tests/integration`` has no ``pyproject.toml``, so its imports are all it has.
+  Read by :func:`imports`, so ``from threetears.agent import memory`` names ``threetears.agent.memory``, and through
+  the test-side modules they load, transitively (:func:`test_side_closure`: a helper beside a test, a package's
+  ``tests/support.py``, a repo-root ``tests/`` module), whose own imports count the same;
+- each such helper lying in another area's package tree, by its own path: that tree's area claims it, so without the
+  path its change would skip the area loading it. A repo-root ``tests/`` helper is never named: unclaimed, its change
+  runs every area.
 
 The paths no area claims run every area (testament's rule for an unclaimed path): the shared harness (``conftest.py``,
 ``tests/pg_template.py``, ``tests/require_services.py``, ``uv.lock``, ``.testament.toml``, ``pyproject.toml``), the
@@ -206,9 +212,50 @@ def closure(start: Iterable[str], packages: Mapping[str, Package]) -> set[str]:
     return reached
 
 
+def imports(path: Path) -> list[tuple[int, str]]:
+    """Every module ``path``'s source may import, as its level (0 for an absolute import, the dots of a relative one)
+    and its dotted name. ``import a.b as c`` is ``(0, "a.b")``. ``from a import b`` is both ``(0, "a")`` and
+    ``(0, "a.b")``, since ``b`` may be a module: ``from threetears.agent import memory`` names the package
+    ``threetears.agent.memory`` through its alias alone. ``from . import b`` is ``(1, "b")``.
+
+    The one reading of a file's imports: :func:`imported_packages` and :func:`test_side_closure` here, and
+    ``scripts/gate_scope.py`` through them.
+
+    An import is a statement, so only statement bodies are walked (a function's, a class's, an ``if``'s, a ``try``'s
+    handlers), never an expression: the same imports as ``ast.walk``, at a fraction of its cost.
+
+    :param path: a Python file
+    :ptype path: Path
+    :return: the imports
+    :rtype: list[tuple[int, str]]
+    :raises SyntaxError: a file this interpreter cannot parse (a guess here could leave an import out)
+    :raises UnicodeDecodeError: a file that is not UTF-8
+    """
+    found: list[tuple[int, str]] = []
+    pending: list[ast.AST] = list(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)).body)
+    while pending:
+        node = pending.pop()
+        for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+            nested = getattr(node, field, None)
+            if isinstance(nested, list):
+                pending.extend(nested)
+        if isinstance(node, ast.Import):
+            found.extend((0, alias.name) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module:
+                found.append((node.level, module))
+            found.extend(
+                (node.level, f"{module}.{alias.name}" if module else alias.name)
+                for alias in node.names
+                if alias.name != "*"
+            )
+    return found
+
+
 def imported_packages(files: Iterable[Path], packages: Mapping[str, Package]) -> set[str]:
     """The workspace packages ``files`` import, read from their source (absolute imports only: a relative one stays
-    inside its own package).
+    inside its own tree, and :func:`test_side_closure` follows it).
 
     :param files: Python files
     :ptype files: Iterable[Path]
@@ -217,24 +264,77 @@ def imported_packages(files: Iterable[Path], packages: Mapping[str, Package]) ->
     :return: canonical names
     :rtype: set[str]
     :raises SyntaxError: a file this interpreter cannot parse (a guess here could leave an area's input out)
+    :raises UnicodeDecodeError: a file that is not UTF-8
     """
     owners = {module: name for name, package in packages.items() for module in package.modules}
     reached: set[str] = set()
     for path in files:
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
-            if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                names = [node.module]
-            else:
+        for level, dotted in imports(path):
+            if level:
                 continue
-            for dotted in names:
-                parts = dotted.split(".")
-                # threetears.agent.memory before threetears.agent (a namespace, owned by no package)
-                owner = owners.get(".".join(parts[:3])) or owners.get(".".join(parts[:2]))
-                if owner is not None:
-                    reached.add(owner)
+            parts = dotted.split(".")
+            # threetears.agent.memory before threetears.agent (a namespace, owned by no package)
+            owner = owners.get(".".join(parts[:3])) or owners.get(".".join(parts[:2]))
+            if owner is not None:
+                reached.add(owner)
     return reached
+
+
+def _test_side_module(root: Path, importer: Path, level: int, dotted: str) -> Path | None:
+    """The test-side module an import loads: a file under a ``tests`` directory of the repo, reached relatively or by
+    an absolute name rooted at the repo (``packages.core.tests.dialect_support``, ``tests.pg_template``: pytest runs
+    with the repo root on its path).
+
+    :param root: the repo root
+    :ptype root: Path
+    :param importer: the importing file
+    :ptype importer: Path
+    :param level: the import's level
+    :ptype level: int
+    :param dotted: its dotted name
+    :ptype dotted: str
+    :return: the module's file, or None when it is no test-side module of this repo
+    :rtype: Path | None
+    """
+    base = PurePosixPath(importer.relative_to(root).parent.as_posix()) if level else PurePosixPath()
+    for _ in range(level - 1):
+        if not base.parts:
+            return None  # above the repo root
+        base = base.parent
+    target = base.joinpath(*dotted.split("."))
+    if "tests" not in target.parts:
+        return None  # no test-side module, so no file to look for (most imports: the cost is the lookup)
+    for candidate in (target.parent / f"{target.name}.py", target / "__init__.py"):
+        if (root / candidate).is_file():
+            return root / candidate
+    return None
+
+
+def test_side_closure(root: Path, files: Iterable[Path]) -> list[Path]:
+    """``files`` and every test-side module they import, transitively: a helper beside a test, a package's
+    ``tests/support.py``, a repo-root ``tests/`` module, and whatever those import in turn.
+
+    :param root: the repo root
+    :ptype root: Path
+    :param files: Python files (an area's integration tests and their conftests)
+    :ptype files: Iterable[Path]
+    :return: the files, each once, sorted
+    :rtype: list[Path]
+    :raises SyntaxError: a file this interpreter cannot parse
+    :raises UnicodeDecodeError: a file that is not UTF-8
+    """
+    reached: set[Path] = set()
+    pending = list(files)
+    while pending:
+        path = pending.pop()
+        if path in reached:
+            continue
+        reached.add(path)
+        for level, dotted in imports(path):
+            found = _test_side_module(root, path, level, dotted)
+            if found is not None:
+                pending.append(found)
+    return sorted(reached)
 
 
 def selected_trees(selection: Iterable[str], packages: Mapping[str, Package]) -> dict[str, list[str]]:
@@ -287,6 +387,24 @@ def test_files(root: Path, tree: str, selected: Iterable[str]) -> list[Path]:
     return sorted(found)
 
 
+def suite_files(root: Path, selection: Iterable[str]) -> list[Path]:
+    """The integration suite's files, read without the workspace: every one under its selected paths, and each
+    ``conftest.py`` above them short of the repo root's (the harness every suite loads).
+
+    :param root: the repo root
+    :ptype root: Path
+    :param selection: the integration suite's ``default_selection``
+    :ptype selection: Iterable[str]
+    :return: the files, each once, sorted
+    :rtype: list[Path]
+    """
+    found: set[Path] = set()
+    for raw in selection:
+        path = raw.rstrip("/")
+        found.update(test_files(root, PurePosixPath(path).parts[0], [path]))
+    return sorted(found)
+
+
 def _area_name(tree: str) -> str:
     """An area's name from its tree: ``packages/agent/memory`` is ``agent.memory``, ``tests/integration`` is
     ``tests.integration`` (dotted, so ``time --by area --depth 1`` rolls the agent family up as ``agent``).
@@ -297,6 +415,19 @@ def _area_name(tree: str) -> str:
     :rtype: str
     """
     return ".".join(PurePosixPath(tree.removeprefix("packages/")).parts)
+
+
+def _within(path: str, trees: Iterable[str]) -> bool:
+    """Whether ``path`` lies in one of ``trees``.
+
+    :param path: a path relative to the repo root
+    :ptype path: str
+    :param trees: directories relative to the repo root
+    :ptype trees: Iterable[str]
+    :return: True when it does
+    :rtype: bool
+    """
+    return any(path.startswith(f"{tree}/") for tree in trees)
 
 
 def areas(root: Path, selection: Iterable[str]) -> tuple[list[Area], list[str]]:
@@ -312,14 +443,24 @@ def areas(root: Path, selection: Iterable[str]) -> tuple[list[Area], list[str]]:
     packages = workspace(root)
     by_path = {package.path: name for name, package in packages.items()}
     loaded_at_runtime = {name for name, package in packages.items() if package.registers_collections}
+    trees = selected_trees(selection, packages)
+    claimed = [*(package.path for package in packages.values()), *trees]
     made: list[Area] = []
     reached: set[str] = set()
-    for tree, selected in selected_trees(selection, packages).items():
+    for tree, selected in trees.items():
         own = by_path.get(tree)
-        start = imported_packages(test_files(root, tree, selected), packages) | ({own} if own is not None else set())
+        files = test_side_closure(root, test_files(root, tree, selected))
+        start = imported_packages(files, packages) | ({own} if own is not None else set())
         names = closure(start | loaded_at_runtime, packages)
         reached |= names
-        inputs = tuple(sorted(f"{packages[name].path}/**" for name in names if name != own))
+        covered = [tree, *(packages[name].path for name in names)]
+        # a helper in another tree that no package input covers: that tree's area claims it, so this one names it
+        helpers = {
+            relative
+            for relative in (path.relative_to(root).as_posix() for path in files)
+            if _within(relative, claimed) and not _within(relative, covered)
+        }
+        inputs = tuple(sorted({f"{packages[name].path}/**" for name in names if name != own} | helpers))
         made.append(Area(name=_area_name(tree), tests=f"{tree}/**", inputs=inputs))
     outside = sorted(f"{package.path}/**" for name, package in packages.items() if name not in reached)
     return made, [*outside, *FIXED_IGNORE]
@@ -366,9 +507,11 @@ def block(made: list[Area], ignore: list[str]) -> str:
         "# suites. Under `testament run --changed-since REF` an area runs when a changed path lies in its tests' tree",
         "# or its inputs: the packages it depends on (pyproject dependencies and extras, transitively), and every",
         "# package registering a threetears.collections entry point with what those depend on, since",
-        "# load_declared_collections() imports them at runtime. A path no area claims and `ignore` does not list runs",
-        "# every area: the harness (conftest.py, tests/pg_template.py, tests/require_services.py, uv.lock, this file,",
-        "# pyproject.toml), the scripts, anything new. `ignore` lists only what no area's code can load.",
+        "# load_declared_collections() imports them at runtime, and what its integration tests and the test helpers they",
+        "# load import (a helper in another package's tree is named by its own path). A path no area claims and",
+        "# `ignore` does not list runs every area: the harness (conftest.py, tests/pg_template.py,",
+        "# tests/require_services.py, uv.lock, this file, pyproject.toml), the scripts, anything new. `ignore` lists",
+        "# only what no area's code can load.",
         "# scripts/integration_areas.py says why; tests/enforcement/test_integration_areas_match_the_graph.py holds",
         "# this block to the graph.",
     ]

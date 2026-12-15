@@ -326,9 +326,11 @@ env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THR
 # suites. Under `testament run --changed-since REF` an area runs when a changed path lies in its tests' tree
 # or its inputs: the packages it depends on (pyproject dependencies and extras, transitively), and every
 # package registering a threetears.collections entry point with what those depend on, since
-# load_declared_collections() imports them at runtime. A path no area claims and `ignore` does not list runs
-# every area: the harness (conftest.py, tests/pg_template.py, tests/require_services.py, uv.lock, this file,
-# pyproject.toml), the scripts, anything new. `ignore` lists only what no area's code can load.
+# load_declared_collections() imports them at runtime, and what its integration tests and the test helpers they
+# load import (a helper in another package's tree is named by its own path). A path no area claims and
+# `ignore` does not list runs every area: the harness (conftest.py, tests/pg_template.py,
+# tests/require_services.py, uv.lock, this file, pyproject.toml), the scripts, anything new. `ignore` lists
+# only what no area's code can load.
 # scripts/integration_areas.py says why; tests/enforcement/test_integration_areas_match_the_graph.py holds
 # this block to the graph.
 
