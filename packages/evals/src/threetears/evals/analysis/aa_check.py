@@ -3,9 +3,9 @@
 An arm launched again with ``replicate`` above 1 (the control run twice, or a candidate) is the same arm under a test
 setup set up again: whatever separates the two is the rig's, never the arm's. So the two are read against each other on
 every reading the aspect's contrasts read, through the functions those contrasts are read by
-(:func:`~threetears.evals.analysis.bundle.comparisons.identical_arms_family`), paired by case, as one two-sided family over
-every aspect (Holm's method within an aspect, each aspect at α over their number), and each reading's result is a :class:`~threetears.evals.analysis.checks.Check` of the rig
-(``instrument`` ``rig``, ``against`` ``identical_arms``):
+(:func:`~threetears.evals.analysis.bundle.comparisons.identical_arms_readings`), paired by case, and every reading of a
+pair on every aspect is corrected as one two-sided Holm family (:func:`aa_checks`). Each reading's result is a
+:class:`~threetears.evals.analysis.checks.Check` of the rig (``instrument`` ``rig``, ``against`` ``identical_arms``):
 
 - ``met``: the two are shown equivalent at the reading's declared margin (``paired_equivalence``); never without one.
 - ``undecided``: they did not separate, and equivalence is not shown.
@@ -24,15 +24,22 @@ set up again covers that candidate only. A candidate outside the group is named 
 (``not_recorded``), never left out.
 
 **The set-up a replicate is read against.** The arm's first set-ups under the same measurement context, the replicate
-left out of it: a second set-up whose rig differs from every first set-up in anything else is no A/A and is read
-against nothing, its check ``insufficient``, split on the rig.
+left out of it. Where there is none the pair is read against nothing, in one ``insufficient`` check: ``split`` on the
+rig where the arm's first set-ups ran under a rig that differs in anything else (rerun them on one rig), and
+``not_recorded`` where the arm has no first set-up at all (run it).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal
 
-from threetears.evals.analysis.bundle.comparisons import identical_arms_family
+from threetears.evals.analysis.bundle.comparisons import (
+    IdenticalArmsReadings,
+    identical_arms_family,
+    identical_arms_readings,
+)
 from threetears.evals.analysis.bundle.observations import measure_definition_levels
 from threetears.evals.analysis.bundle.schema import FamilyComparison, JudgedMeasure
 from threetears.evals.analysis.checks import Check
@@ -43,10 +50,10 @@ from threetears.evals.kernel.evidence_tiers import CriterionState
 from threetears.evals.kernel.identity import derive_context_identity
 from threetears.evals.kernel.metrics import MetricDescriptor
 from threetears.evals.kernel.result_reading import ResultView
-from threetears.evals.schema.models import REPLICATE, EvalRun, replicate_of
+from threetears.evals.schema.models import EvalRun, first_setup_settings, replicate_of
 from threetears.evals.schema.reading_states import Coordinate, Reason, StateOf
 
-__all__ = ["aa_checks", "check_reading"]
+__all__ = ["AaPair", "aa_checks", "aa_pairs", "check_reading"]
 
 
 def check_reading(kind: str, name: str) -> str:
@@ -69,7 +76,7 @@ def _context(run: EvalRun, profile: HostProfile) -> str:
     out of both alike, as the cells pool them."""
     first = run.model_copy(
         update={
-            "apparatus_settings": {name: value for name, value in run.apparatus_settings.items() if name != REPLICATE},
+            "apparatus_settings": first_setup_settings(run.apparatus_settings),
             "context_key": None,
             "context_components": None,
         }
@@ -109,7 +116,33 @@ def _result(
     return "undecided", None, None, None
 
 
-def aa_checks(
+@dataclass(frozen=True)
+class AaPair:
+    """One arm set up again on one aspect, tested against its first set-up and not yet corrected: what
+    :func:`aa_checks` corrects with the same pair's readings on every other aspect.
+
+    :ivar variant: The arm, by variant key.
+    :ivar replicate: Which set-up of it was read against the first.
+    :ivar covered: The arms, by key, whose contrasts the check speaks for.
+    :ivar uncovered: The candidates it names but does not speak for (launched in another group).
+    :ivar readings: The pair's tests; None where there is no first set-up to read it against.
+    :ivar missing: Why there is none: ``split`` (the arm's first set-ups ran under another rig) or ``not_recorded``
+        (the arm has no first set-up); None where ``readings`` holds the tests.
+    :ivar unrecorded: The coordinate either side left unrecorded, or None.
+    :ivar replayed: Whether both sides replayed a recording.
+    """
+
+    variant: str
+    replicate: int
+    covered: tuple[str, ...]
+    uncovered: tuple[str, ...]
+    readings: IdenticalArmsReadings | None
+    missing: Literal["split", "not_recorded"] | None = None
+    unrecorded: Coordinate | None = None
+    replayed: bool = False
+
+
+def aa_pairs(
     declared: AspectDeclaration | None,
     *,
     control: str | None,
@@ -124,9 +157,8 @@ def aa_checks(
     profile: HostProfile,
     run_margins: Mapping[str, float] | None,
     rubric_threshold: int,
-    aspects: int = 1,
-) -> list[Check]:
-    """Every A/A check an aspect's runs hold: each arm set up again, read against its first set-up on every reading.
+) -> list[AaPair]:
+    """Every arm an aspect's runs set up again, each tested against its first set-up on every reading, uncorrected.
 
     :param declared: What the campaign declared, as the aspect reads it: its question decides the readings.
     :param control: The control arm's variant key, or None where no control resolved.
@@ -142,10 +174,7 @@ def aa_checks(
     :param profile: The host whose vocabulary this reads.
     :param run_margins: The margins every member run declared alike on a core rate measure.
     :param rubric_threshold: The 1–5 level a judged dimension must reach for a trial to pass.
-    :param aspects: The campaign's aspects: the check is one family over every aspect, so each aspect's reading of
-        it is held at α over their number (:func:`~threetears.evals.analysis.bundle.comparisons.identical_arms_family`).
-    :return: One check per reading per arm set up again, in the order of the arm, its set-up and the reading; for the
-        control set up again, one per reading for the candidates it covers and one for those it does not.
+    :return: One pair per arm and set-up, in that order.
     """
     first_of: dict[str, list[EvalRun]] = {}
     for run in first:
@@ -155,8 +184,8 @@ def aa_checks(
     for run in again:
         if (variant := _variant(results_by_run.get(run.id, ()))) is not None:
             sets.setdefault((variant, replicate_of(run.apparatus_settings)), []).append(run)
-    checks: list[Check] = []
-    for (variant, _replicate), runs in sorted(sets.items()):
+    pairs: list[AaPair] = []
+    for (variant, replicate), runs in sorted(sets.items()):
         contexts = {_context(run, profile) for run in runs}
         firsts = [run for run in first_of.get(variant, []) if _context(run, profile) in contexts]
         groups = {run.launch_group_id for run in runs if run.launch_group_id is not None}
@@ -168,19 +197,12 @@ def aa_checks(
             shares = any(run.launch_group_id in groups for run in first_of.get(variant, []))
             covered, uncovered = ([variant], []) if shares else ([], [variant])
         if not firsts:
-            # Its rig differs from every first set-up's in more than its replicate: no A/A to read.
-            checks.append(
-                Check(
-                    instrument="rig",
-                    against="identical_arms",
-                    result="insufficient",
-                    reason="split",
-                    coordinate="rig",
-                    covers_arms=[*covered, *uncovered],
-                )
-            )
+            # No A/A to read: the arm's first set-ups ran under a rig that differs in more than the replicate (a
+            # split, rerun on one rig), or the arm has no first set-up at all (not recorded: run it).
+            missing: Literal["split", "not_recorded"] = "split" if first_of.get(variant) else "not_recorded"
+            pairs.append(AaPair(variant, replicate, tuple(covered), tuple(uncovered), None, missing))
             continue
-        family = identical_arms_family(
+        tested = identical_arms_readings(
             declared,
             ((variant, class_of_run[firsts[0].id]), [r for run in firsts for r in results_by_run.get(run.id, ())]),
             ((variant, class_of_run[runs[0].id]), [r for run in runs for r in results_by_run.get(run.id, ())]),
@@ -190,39 +212,90 @@ def aa_checks(
             profile=profile,
             run_margins=run_margins,
             rubric_threshold=rubric_threshold,
-            aspects=aspects,
         )
-        unrecorded = _unrecorded([*firsts, *runs], results_by_run, served)
-        replayed = all(run.cassette_mode == "replay" for run in (*firsts, *runs))
-        for comparison in family.comparisons:
-            result, reason, coordinate, state = _result(comparison, unrecorded=unrecorded, replayed=replayed)
-            read = Check(
+        pairs.append(
+            AaPair(
+                variant,
+                replicate,
+                tuple(covered),
+                tuple(uncovered),
+                tested,
+                unrecorded=_unrecorded([*firsts, *runs], results_by_run, served),
+                replayed=all(run.cassette_mode == "replay" for run in (*firsts, *runs)),
+            )
+        )
+    return pairs
+
+
+def aa_checks(aspects: Sequence[Sequence[AaPair]]) -> list[list[Check]]:
+    """Every A/A check of a campaign, each aspect's in its order: the one place the A/A readings are corrected.
+
+    **One family per pair over every aspect** (design-judges C-8; owner ruling 2026-12-15). An arm set up again is one
+    pair wherever the campaign reads it, so its readings on every aspect are corrected together, once, by Holm's method
+    (:func:`~threetears.evals.analysis.bundle.comparisons.identical_arms_family`); no aspect corrects its share first.
+    The aspects' own contrasts keep their per-aspect families.
+
+    :param aspects: Each aspect's pairs (:func:`aa_pairs`), in the campaign's order; empty for an aspect with none.
+    :return: Each aspect's checks, in the order given: per pair, in the order of the arm, its set-up and the reading;
+        for the control set up again, one per reading for the candidates it covers and one for those it does not.
+    """
+    families: dict[tuple[str, int], list[AaPair]] = {}
+    for pairs in aspects:
+        for pair in pairs:
+            if pair.readings is not None:
+                families.setdefault((pair.variant, pair.replicate), []).append(pair)
+    corrected: dict[int, list[FamilyComparison]] = {}
+    for members in families.values():
+        readings = [pair.readings for pair in members if pair.readings is not None]
+        for pair, comparisons in zip(members, identical_arms_family(readings), strict=True):
+            corrected[id(pair)] = comparisons
+    return [[check for pair in pairs for check in _pair_checks(pair, corrected.get(id(pair), []))] for pairs in aspects]
+
+
+def _pair_checks(pair: AaPair, comparisons: Sequence[FamilyComparison]) -> list[Check]:
+    """One pair's checks, off its corrected comparisons."""
+    covered, uncovered = list(pair.covered), list(pair.uncovered)
+    if pair.missing is not None:
+        return [
+            Check(
                 instrument="rig",
                 against="identical_arms",
-                result=result,
-                reason=reason,
-                coordinate=coordinate,
-                state=state,
-                covers_arms=covered,
-                delta=comparison.delta,
-                interval=comparison.interval,
-                p_adjusted=comparison.p_adjusted,
-                reading=check_reading(comparison.reading, comparison.name),
-                sample_cases=comparison.contrast.n_cases,
+                result="insufficient",
+                reason=pair.missing,
+                coordinate="rig" if pair.missing == "split" else None,
+                covers_arms=[*covered, *uncovered],
             )
-            if covered or not uncovered:
-                checks.append(read)
-            if uncovered:
-                # Its figures, beside a result that says it does not speak for these arms' contrasts.
-                checks.append(
-                    read.model_copy(
-                        update={
-                            "result": "insufficient",
-                            "reason": "not_recorded",
-                            "coordinate": None,
-                            "state": None,
-                            "covers_arms": uncovered,
-                        }
-                    )
+        ]
+    checks: list[Check] = []
+    for comparison in comparisons:
+        result, reason, coordinate, state = _result(comparison, unrecorded=pair.unrecorded, replayed=pair.replayed)
+        read = Check(
+            instrument="rig",
+            against="identical_arms",
+            result=result,
+            reason=reason,
+            coordinate=coordinate,
+            state=state,
+            covers_arms=covered,
+            delta=comparison.delta,
+            interval=comparison.interval,
+            p_adjusted=comparison.p_adjusted,
+            reading=check_reading(comparison.reading, comparison.name),
+            sample_cases=comparison.contrast.n_cases,
+        )
+        if covered or not uncovered:
+            checks.append(read)
+        if uncovered:
+            # Its figures, beside a result that says it does not speak for these arms' contrasts.
+            checks.append(
+                read.model_copy(
+                    update={
+                        "result": "insufficient",
+                        "reason": "not_recorded",
+                        "coordinate": None,
+                        "state": None,
+                        "covers_arms": uncovered,
+                    }
                 )
+            )
     return checks

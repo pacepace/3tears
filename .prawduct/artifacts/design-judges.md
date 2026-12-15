@@ -6,6 +6,13 @@ else here is built. Paths are under `packages/evals/src/threetears/evals/` unles
 
 Bound by `information-architecture.md` (same folder), cited below as IA with its rule ids (M, V, F, T).
 
+## Revision 3.2 (2026-12-15)
+
+Owner ruling on the A/A check's results when a replicate has nothing to be read against (#842, its build plan's
+Decision 7): two rows added to §4.2's results table, `insufficient` with `split` on the rig where the arm's first
+set-ups ran under another rig, and `insufficient` with `not_recorded` where the arm has no first set-up. Nothing else
+changed.
+
 ## Revision 3.1 (2026-11-14)
 
 The statistician's answers to S1 to S3 (`design-judges-review.md`, "Revision 3 follow-up"), all accepted, and two
@@ -552,6 +559,8 @@ speaks only for those contrasts.
 | `insufficient`, reason `not_recorded` | The candidate was launched in another group | None; one step down says the A/A does not cover it |
 | `insufficient`, reason `identity_unrecorded` | Either run has an unrecorded coordinate (S1) | **None: it sets nothing aside and is never read as quiet.** The difference and interval are shown one step down, labelled with the coordinate |
 | `not available`, reason `replayed` | Both sides replayed a cassette | None |
+| `insufficient`, reason `split`, coordinate `rig` | The arm has first set-ups, but none under the replicate's measurement context: its rig differs from theirs in more than the replicate | None; read against nothing. The remedy is to rerun on one rig (`rerun_on_one_cell`) |
+| `insufficient`, reason `not_recorded`, no coordinate | The arm set up again has no first set-up at all | None; read against nothing. The remedy is to run the arm's first set-up |
 
 Figures carried one step down: readings separated of m; each null difference with its interval, printed beside
 the real contrast on that reading with no marker (C-9); the largest absolute difference, worded as a maximum over

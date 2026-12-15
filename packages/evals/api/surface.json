@@ -561,6 +561,11 @@
       "signature": "Callable[[], datetime]",
       "tier": "host-contract"
     },
+    "threetears.evals.schema.comparable_settings": {
+      "kind": "function",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.schema.CompletenessSource": {
       "kind": "literal",
       "signature": "",
@@ -933,6 +938,11 @@
     },
     "threetears.evals.schema.Firings": {
       "kind": "dataclass",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.schema.first_setup_settings": {
+      "kind": "function",
       "signature": "",
       "tier": "provisional"
     },

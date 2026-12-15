@@ -223,6 +223,34 @@ def replicate_of(apparatus_settings: Mapping[str, Any]) -> int:
     return 1 if value is None else int(value)
 
 
+def comparable_settings(apparatus_settings: Mapping[str, Any]) -> dict[str, Any]:
+    """A run's apparatus settings as two runs are compared on them: the engine's ``replicate`` left out at 1.
+
+    The one rule every comparison of recorded settings reads (a run's measurement context, a schedule's boundary, a
+    price lens, a resumed launch, the A/A check): a run stored before the replicate was recorded holds none, a run
+    launched since holds ``replicate: 1``, and both are the arm's first set-up, so the two compare equal. A replicate
+    above 1 is kept, a set-up of its own. Only an exact ``1`` is left out: anything else is no first set-up, and a
+    caller that validates it (a launch) refuses it there.
+
+    :param apparatus_settings: A run's ``apparatus_settings``, or a launch's.
+    :return: A copy, without ``replicate`` where it is 1.
+    """
+    value = apparatus_settings.get(REPLICATE)
+    first = refused_replicate(value) is None and value == 1
+    return {name: held for name, held in apparatus_settings.items() if not (first and name == REPLICATE)}
+
+
+def first_setup_settings(apparatus_settings: Mapping[str, Any]) -> dict[str, Any]:
+    """The settings a run's arm was set up with the first time: :func:`comparable_settings` of the run's settings at
+    replicate 1, so the host's settings alone. Two set-ups of one arm hold the same; a launch taking a stored run up
+    again passes its replicate as its own argument.
+
+    :param apparatus_settings: A run's ``apparatus_settings``.
+    :return: A copy, without ``replicate``.
+    """
+    return comparable_settings({**apparatus_settings, REPLICATE: 1})
+
+
 def refused_replicate(value: object) -> str | None:
     """Why ``value`` is no replicate, or ``None`` where it is one: a whole number from 1, never a bool.
 
@@ -9704,6 +9732,8 @@ class EvalCassette(EvalDocumentModel):
 __all__ = [
     "EVAL_DOC_TYPES",
     "REPLICATE",
+    "comparable_settings",
+    "first_setup_settings",
     "refused_replicate",
     "replicate_of",
     "KnownModelRoleOrigin",

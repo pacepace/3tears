@@ -88,7 +88,7 @@ from threetears.evals.kernel.host.bars import pass_threshold_label
 
 from threetears.evals.kernel.metrics import describe_reported_measure, holds_host_measure, measure_title, reads_as_rate
 
-from threetears.evals.schema.models import REPLICATE, EvalRun, EvalTemplate, RubricScale
+from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale, first_setup_settings
 from threetears.evals.schema.store_port import GroupMeasure
 
 
@@ -927,12 +927,7 @@ def detectable_effects(
         )
     # The host's settings alone: a replicate is a second set-up of one arm, and moves no effect a test could detect.
     launched = {
-        run.id: (
-            run.candidate_model,
-            run.overlays,
-            {name: value for name, value in run.apparatus_settings.items() if name != REPLICATE},
-        )
-        for run in runs
+        run.id: (run.candidate_model, run.overlays, first_setup_settings(run.apparatus_settings)) for run in runs
     }
     effects = [
         _detectable_effect(
@@ -1612,8 +1607,8 @@ def _launch_differences(run: EvalRun, quote: ArmQuote) -> list[str]:
         # The host's settings alone: which set-up of its arm a run was moves nothing it spends.
         (
             "apparatus settings",
-            {name: value for name, value in run.apparatus_settings.items() if name != REPLICATE},
-            dict(quote.apparatus_settings),
+            first_setup_settings(run.apparatus_settings),
+            first_setup_settings(quote.apparatus_settings),
         ),
     ]
     return [f"{name} ({there!r} there, {here!r} here)" for name, there, here in pairs if there != here]

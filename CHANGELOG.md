@@ -10,30 +10,39 @@ packages (bumped in lock-step).
 
 **Added:** an arm can be set up twice in one campaign and its second set-up read against its first as a check of the
 test setup. `start_run(replicate=...)` and `LaunchRequest.replicate` (a whole number from 1, default 1) say which set-up
-of its arm a run is, and `SweepArm.replicate` declares it on a sweep's arm (recorded on
-`SweepArmArguments.replicate`, core minor 15.34, so a sweep taken up again launches it as it would have). Every launched
-run records it in `EvalRun.apparatus_settings["replicate"]`; a stored run with none reads as replicate 1
-(`threetears.evals.schema.replicate_of`, `REPLICATE`, `refused_replicate`, provisional). The engine declares it as a
-core sweepable flagged `Sweepable.no_confound` (registry: `SweepableRegistry.unconfounded_coordinates`): it enters a
-run's measurement context and apparatus class only above 1, so a campaign with the control, the control run twice and
-a candidate holds three cells, and no confound scan, coverage row, divergence, aliasing read, seat check or bisection
-names it.
+of its arm a run is, and `SweepArm.replicate` declares it on a sweep's arm (recorded on `SweepArmArguments.replicate`,
+core minor 15.34, so a sweep taken up again launches it as it would have). Every launched run records it in
+`EvalRun.apparatus_settings["replicate"]`; a stored run with none reads as replicate 1
+(`threetears.evals.schema.replicate_of`, `REPLICATE`, `refused_replicate`, provisional). Two runs' settings are compared
+through `comparable_settings` (the replicate left out at 1, so a run stored before it was recorded and one launched
+since are one set-up), and `first_setup_settings` gives a run's arm's settings at its first set-up: a schedule's
+boundary, the price and detectable-effects lenses, a resumed launch and the context digest all read them. The engine
+declares it as a core sweepable flagged `Sweepable.no_confound` (registry:
+`SweepableRegistry.unconfounded_coordinates`): it enters a run's measurement context and apparatus class only above 1,
+so a campaign with the control, the control run twice and a candidate holds three cells, and no confound scan, coverage
+row, divergence, aliasing read, seat check or bisection names it.
 
 The bundle reads each arm over its first set-ups, and a run above replicate 1 only in the A/A check
-(`analysis/aa_check.py`): on every reading the aspect's contrasts read, paired by case, two-sided, Holm within an
-aspect and each aspect at α over the campaign's aspects. Each reading's result is a `Check` of the rig in the bundle's
-`checks` (`against: identical_arms`): `met` only by an equivalence reading at a declared margin, `undecided`, `not_met`
-for `identical_arms_separated`, `insufficient` for `not_recorded` (a candidate launched in another launch group) or
-`identity_unrecorded`, and `not available` for `replayed`. In the report input each contrast carries the check covering
-it (`Contrast.aa`); a covered `improved` contrast beside a separated check is set aside (`Contrast.state`), raised as a
-caveat and moves no standing, and a quiet check raises nothing.
+(`analysis/aa_check.py`): on every reading the aspect's contrasts read, paired by case, two-sided, every reading of a
+pair on every aspect corrected as one Holm family (`assemble_aspects` assembles a campaign's aspects together for it; an
+aspect assembled alone holds its checks only in a campaign of one aspect). Each reading's result is a `Check` of the rig
+in the bundle's `checks` (`against: identical_arms`): `met` only by an equivalence reading at a declared margin,
+`undecided`, `not_met` for `identical_arms_separated`, `insufficient` for `not_recorded` (a candidate launched in
+another launch group) or `identity_unrecorded`, `split` on the rig for a set-up whose arm's first set-ups ran under
+another rig, `not_recorded` for one whose arm has no first set-up, and `not available` for `replayed`. A second set-up
+is listed in the bundle's `run_ids` with every member, though no arm's figures read it. In the report input each
+contrast carries the check covering it (`Contrast.aa`; where the control and the candidate were both set up again, a
+separated check wins over the other); a covered `improved` contrast beside a separated check is set aside
+(`Contrast.state`), raised as a caveat and moves no standing, and a quiet check raises nothing.
 
 **Changed:** two sweep arms that set every setting alike are still refused, the remedy now naming `replicate=2`.
 
 **Consumers:** a host that compares a launched run's `apparatus_settings` to a value it set should expect the engine's
-`replicate` beside its own settings, and leave it out of a launch's `apparatus_settings` (a launch refuses it there and
-names the argument). No stored identity, golden key, cell or bundle fingerprint moves, and `IDENTITY_VERSION` stays 25.
-The quick path's `Eval(replicate_control=True)` is not in this release.
+`replicate` beside its own settings, and compare through `comparable_settings`. A launch given a stored run's settings
+whole takes `replicate: 1` as the first set-up it makes; above 1 it refuses, naming `SweepArm.replicate` and
+`LaunchRequest.replicate`. A kind's contract need not seat `replicate`: every kind's rig holds it. No stored identity,
+golden key, cell or bundle fingerprint moves, and `IDENTITY_VERSION` stays 25. The quick path's
+`Eval(replicate_control=True)` is not in this release.
 
 ### evals: a second cancel is never lost to a renewal's timing, and a cancelled re-grade releases its guard
 

@@ -1885,7 +1885,17 @@ def multiple_comparisons(
     )
 
 
-def identical_arms_family(
+class IdenticalArmsReadings(NamedTuple):
+    """One arm's second set-up read against its first on every reading, each tested and not yet corrected: what
+    :func:`identical_arms_family` corrects, with every other pair of the campaign, as one family.
+
+    :ivar tested: The readings' tests, in reading order, each uncorrected.
+    """
+
+    tested: tuple[_Tested, ...]
+
+
+def identical_arms_readings(
     declared: AspectDeclaration | None,
     first: tuple[CellKey, Sequence[ResultView]],
     again: tuple[CellKey, Sequence[ResultView]],
@@ -1896,22 +1906,15 @@ def identical_arms_family(
     profile: HostProfile,
     run_margins: Mapping[str, float] | None = None,
     rubric_threshold: int,
-    aspects: int = 1,
-) -> ComparisonFamily:
-    """Read an arm's second set-up against its first, as the A/A check reads it: on every reading the aspect's contrasts
-    read, through the functions they are read by, as one family.
-
-    **One family over every aspect.** The two set-ups are read on every aspect of the campaign that holds them, and
-    whether either separated anywhere is the one question the check answers, so its error is held over all of them:
-    each aspect's family is read at α over the campaign's ``aspects`` (a union bound across them, Holm within each, as
-    a plan of looks is read at α over its looks), which holds the error of the whole at α.
+) -> IdenticalArmsReadings:
+    """Test an arm's second set-up against its first, as the A/A check reads it: on every reading the aspect's contrasts
+    read, through the functions they are read by, each test uncorrected until :func:`identical_arms_family` corrects
+    every pair of the campaign together.
 
     The readings are the question's family's (:func:`multiple_comparisons`): the merit axes it asks about and, where a
     question is asked, the overall pass rate, except where the pair's pass rate is its one check case for case; with no
     question, every reading on a merit axis. Each is tested paired by case where the two share two cases, as every
     contrast is (:func:`_compare`), with the equivalence test at the reading's declared margin where it declares one.
-    The family is corrected by Holm's method over every reading, with no question's primary and no side asked about,
-    so a separation either way is one: the two set-ups are one arm, and no direction is better.
 
     :param declared: What the campaign declared, as the aspect reads it.
     :param first: The arm's first set-up, its cell and results.
@@ -1922,8 +1925,7 @@ def identical_arms_family(
     :param profile: The host whose vocabulary this reads.
     :param run_margins: The margins every member run declared alike on a core rate measure.
     :param rubric_threshold: The 1–5 level a judged dimension must reach for a trial to pass.
-    :param aspects: The campaign's aspects, over which the family's error is held.
-    :return: The family, its comparisons the first set-up as control and the second as contrast.
+    :return: The pair's tests, the first set-up as control and the second as contrast.
     """
     axes = question_axes(declared)
     readings = _family_readings(axes or [], catalog, measures_judged)
@@ -1975,7 +1977,26 @@ def identical_arms_family(
             value_range=range_of(reading),
         )
         tested.append(one._replace(rate=_is_rate(reading, catalog, judged_ranges)))
-    return _corrected_family(None, [], tested, looks=aspects)
+    return IdenticalArmsReadings(tuple(tested))
+
+
+def identical_arms_family(pairs: Sequence[IdenticalArmsReadings]) -> list[list[FamilyComparison]]:
+    """Correct every A/A pair of a campaign as one family: the one owner of the A/A check's correction.
+
+    **One Holm family over every aspect** (design-judges C-8; owner ruling 2026-12-15). Whether the arms set up twice
+    separated anywhere is the one question the check answers, so every reading of every pair, on every aspect, is
+    corrected together by :func:`_corrected_family`, the step the contrasts' families are corrected by: Holm's method
+    over every reading, each interval at ``1 − α/m`` over the ``m`` readings tested, no question's primary and no side
+    asked about, so a separation either way is one. No pair is corrected on its own first, and the aspects' contrasts
+    keep their own per-aspect families: only the A/A readings are pooled here.
+
+    :param pairs: Every pair's tests, from :func:`identical_arms_readings`, in the campaign's order.
+    :return: Each pair's comparisons, corrected, in the order given; the first set-up as control and the second as
+        contrast.
+    """
+    family = _corrected_family(None, [], [one for pair in pairs for one in pair.tested])
+    corrected = iter(family.comparisons)
+    return [[next(corrected) for _ in pair.tested] for pair in pairs]
 
 
 def _rig(key: CellKey, rigs: Mapping[str, str] | None) -> str:
@@ -2512,7 +2533,9 @@ __all__ = [
     "LATE_QUESTION_SENTENCE",
     "REREAD_SENTENCE",
     "PlanningReading",
+    "IdenticalArmsReadings",
     "identical_arms_family",
+    "identical_arms_readings",
     "multiple_comparisons",
     "read_by_bet",
     "undo_lowering_ignored",

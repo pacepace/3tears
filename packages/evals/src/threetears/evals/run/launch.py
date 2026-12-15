@@ -76,6 +76,8 @@ from threetears.evals.schema.models import (
     replicate_of,
     resolve_effective_judges,
     scored_dim_ids,
+    comparable_settings,
+    first_setup_settings,
 )
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.out_of_run import AdmittedGeneration, OutOfRunBudget, plan_variation_calls
@@ -1757,15 +1759,19 @@ def _validated_apparatus_settings(
     :raises ValidationFailedError: A setting the kind does not honour, or a value that is not a string, a bool
         or a finite number.
     """
+    # A run records its replicate beside the host's settings, so a launch set up "as the runs were launched" carries
+    # it here. At 1 it is the arm's first set-up, which is what a launch makes, so it is read as every recorded
+    # setting is compared (`comparable_settings`) and left out; any other value is the engine's to set, never a kind's.
+    apparatus_settings = comparable_settings(apparatus_settings) if apparatus_settings else apparatus_settings
     if not apparatus_settings:
         return dict(launchable.apparatus_settings)
     if REPLICATE in apparatus_settings:
-        # A run records its replicate beside the host's settings, so a launch set up "as the runs were launched" can
-        # carry it here; it is the engine's, set by the launch's own argument and read by no kind's launcher.
         raise ValidationFailedError(
-            f"{REPLICATE!r} is no apparatus setting of a kind: it is which set-up of its arm the run is, and the "
-            "launch's own argument",
-            remedy=f"leave {REPLICATE!r} out of apparatus_settings and pass replicate={apparatus_settings[REPLICATE]!r}",
+            f"{REPLICATE!r} is no apparatus setting of a kind: it is which set-up of its arm the run is, set by the "
+            f"engine, and {apparatus_settings[REPLICATE]!r} is no first set-up",
+            remedy=f"leave {REPLICATE!r} out of apparatus_settings; to set an arm up again, declare it on a sweep's "
+            f"arm (SweepArm.replicate={apparatus_settings[REPLICATE]!r}) or launch it with "
+            f"LaunchRequest.replicate={apparatus_settings[REPLICATE]!r}",
         )
     if unhonoured := sorted(set(apparatus_settings) - set(launchable.apparatus_settings)):
         honoured = ", ".join(sorted(launchable.apparatus_settings)) or "none"
@@ -2367,7 +2373,7 @@ async def admit_resumed_run(
         cassette_corpus_id=run.cassette_corpus_id,
         overlays=run.overlays,
         # The host's settings alone: the run's replicate is the engine's, carried back as the launch's own argument.
-        apparatus_settings={name: value for name, value in run.apparatus_settings.items() if name != REPLICATE},
+        apparatus_settings=first_setup_settings(run.apparatus_settings),
         max_cost_usd=resuming.max_cost_usd,
         max_metered_calls=run.max_metered_calls if run.max_metered_calls_origin == "chosen" else None,
         scope_id=run.scope_id,

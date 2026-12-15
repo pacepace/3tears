@@ -27,11 +27,14 @@ from typing import Any
 import pytest
 
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
+from threetears.evals.analysis.bundle.assemble import assemble_aspects
+from threetears.evals.analysis.caveats import REMEDY_OF_REASON
 from threetears.evals.analysis.answer import shown_better
 from threetears.evals.analysis.checks import Check
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel import CampaignArm
+from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.host import HostProfile, MeasureRegistry
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.schema import REPLICATE, EvalResult, EvalRun
@@ -79,22 +82,69 @@ def seeded_aa_campaign(
     again: Mapping[str, Any] | None = None,
     every: Mapping[str, Any] | None = None,
     margin: float | None = None,
+    control_again: bool = True,
+    candidate_drift: float | None = None,
+    again_model: str = CONTROL,
 ) -> tuple[AnalysisContextBundle, dict[tuple[str, str], dict[str, float]]]:
+    runs, results, written, campaign = _seeded(
+        cases=cases,
+        drift=drift,
+        improvement=improvement,
+        noise=noise,
+        seed=seed,
+        groups=groups,
+        again=again,
+        every=every,
+        control_again=control_again,
+        candidate_drift=candidate_drift,
+        again_model=again_model,
+    )
+    bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=_profile(margin))
+    return bundle, written
+
+
+def _seeded(
+    *,
+    cases: int,
+    drift: float,
+    improvement: float,
+    noise: float,
+    seed: str,
+    groups: tuple[str, str, str],
+    again: Mapping[str, Any] | None,
+    every: Mapping[str, Any] | None,
+    control_again: bool,
+    candidate_drift: float | None,
+    again_model: str = CONTROL,
+    label: str = "b",
+) -> tuple[list[EvalRun], dict[str, list[EvalResult]], dict[tuple[str, str], dict[str, float]], EvalCampaign]:
     """The control, the control set up again and a candidate, over ``cases`` cases, assembled.
 
     The candidate moves field_accuracy by ``improvement`` and the second set-up by ``drift``; ``noise`` scales each
-    observation's own noise around its case's level. ``groups`` is each run's launch group, ``again`` the second
-    set-up's other fields and ``every`` every run's.
+    observation's own noise around its case's level. ``groups`` is the launch group of the control's first set-up, its
+    second and the candidate's set-ups, ``again`` the control's second set-up's other fields and ``every`` every
+    run's. ``control_again`` False leaves the control's second set-up out; ``candidate_drift`` sets the candidate up
+    a second time too, moved that far again from its first. ``again_model`` is the model the second set-up runs, the
+    control's unless another arm's is named.
 
     :return: The bundle, and each side's per-case means as written, by (side, reading).
     """
     rng = random.Random(seed)
     levels = {index: (rng.gauss(0.0, 0.08), rng.gauss(0.0, 1.0)) for index in range(cases)}
-    sides = (("first", CONTROL, 1, 0.0), ("again", CONTROL, 2, drift), ("candidate", CANDIDATE, 1, improvement))
+    sides = [
+        ("first", CONTROL, 1, 0.0, groups[0]),
+        *([("again", again_model, 2, drift, groups[1])] if control_again else []),
+        ("candidate", CANDIDATE, 1, improvement, groups[2]),
+        *(
+            [("candidate-again", CANDIDATE, 2, improvement + candidate_drift, groups[2])]
+            if candidate_drift is not None
+            else []
+        ),
+    ]
     runs: list[EvalRun] = []
     results: dict[str, list[EvalResult]] = {}
     written: dict[tuple[str, str], dict[str, float]] = {}
-    for (side, model, replicate, shift), group in zip(sides, groups, strict=True):
+    for side, model, replicate, shift, group in sides:
         run = make_eval_run(
             **{
                 "status": "completed",
@@ -118,7 +168,7 @@ def seeded_aa_campaign(
                     written[(side, reading)][case] += value / 2
                 members.append(
                     make_eval_result(
-                        id=f"{side}-{case}-{repeat}",
+                        id=f"{label}-{side}-{case}-{repeat}",
                         eval_run_id=run.id,
                         scope_id=run.scope_id,
                         model=model,
@@ -132,7 +182,7 @@ def seeded_aa_campaign(
                 )
         results[run.id] = members
     campaign = make_aspect_campaign(
-        label="b",
+        label=label,
         run_ids=[run.id for run in runs],
         design=minimal_aspect_design(merit_axes=["quality"]),
         question="is the candidate better?",
@@ -145,8 +195,7 @@ def seeded_aa_campaign(
         subject_id=runs[0].subject_snapshot.subject_id,
         subject_kind="s",
     )
-    bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=_profile(margin))
-    return bundle, written
+    return runs, results, written, campaign
 
 
 def _on(bundle: AnalysisContextBundle, reading: str) -> list[Check]:
@@ -252,6 +301,84 @@ class TestEachResult:
         assert {cell.n_observations for cell in bundle.cells} == {60, 120}, "two runs of one set-up pool as before"
 
 
+class TestASecondSetUpWithNothingToReadAgainst:
+    """A pair with no first set-up under its context is read against nothing, in one ``insufficient`` check whose
+    reason says which absence it is (owner ruling 2026-12-15)."""
+
+    def test_first_set_ups_under_another_rig_are_a_split_on_the_rig(self) -> None:
+        bundle, _ = seeded_aa_campaign(again={"apparatus_settings": {REPLICATE: 2, "grader_version": "v2"}})
+
+        (check,) = bundle.checks
+        assert (check.result, check.reason, check.coordinate) == ("insufficient", "split", "rig")
+        assert REMEDY_OF_REASON["split"] == "rerun_on_one_cell"
+
+    def test_an_arm_with_no_first_set_up_is_not_recorded(self) -> None:
+        bundle, _ = seeded_aa_campaign(again_model="third-model")
+
+        (check,) = bundle.checks
+        assert (check.result, check.reason, check.coordinate) == ("insufficient", "not_recorded", None)
+        assert check.covers_arms == [fixture_variant_key("third-model")], "named, and spoken for by nothing"
+
+
+class TestOneFamilyOverEveryAspect:
+    """The control run twice on two aspects is one pair: its readings on both are corrected together, once, and the
+    aspects' contrasts keep their own families."""
+
+    def _two_aspects(self, drifts: tuple[float, float]) -> tuple[EvalCampaign, ToyhostStorage, list[Any]]:
+        parts = [
+            _seeded(
+                cases=30,
+                drift=drift,
+                improvement=0.25,
+                noise=1.0,
+                seed=f"two-{label}",
+                groups=("launch-1", "launch-1", "launch-1"),
+                again=None,
+                every=None,
+                control_again=True,
+                candidate_drift=None,
+                label=label,
+            )
+            for label, drift in zip(("a", "b"), drifts, strict=True)
+        ]
+        (runs_a, results_a, written_a, campaign_a), (runs_b, results_b, written_b, campaign_b) = parts
+        campaign = campaign_a.model_copy(update={"aspects": [*campaign_a.aspects, *campaign_b.aspects]})
+        storage = ToyhostStorage([*runs_a, *runs_b], {**results_a, **results_b})
+        return campaign, storage, [written_a, written_b]
+
+    def test_each_aspect_s_checks_are_one_holm_family_over_both(self) -> None:
+        campaign, storage, written = self._two_aspects((0.0, 0.25))
+
+        bundles = assemble_aspects(campaign, storage=storage, profile=_profile())
+
+        names = sorted(READINGS)
+        expected = iter(
+            family_verdicts(
+                [(held[("first", name)], held[("again", name)], READINGS[name]) for held in written for name in names],
+                value_ranges=[RANGES.get(name) for _ in written for name in names],
+            )
+        )
+        for bundle in bundles:
+            for check, name in zip(sorted(bundle.checks, key=lambda c: c.reading or ""), names, strict=True):
+                rule = next(expected)
+                assert check.reading == f"measure:{name}"
+                assert check.p_adjusted == pytest.approx(rule.p_adjusted, rel=1e-9, abs=1e-12), (bundle.aspect, name)
+        assert _on(bundles[1], "field_accuracy")[0].result == "not_met", "the drifted aspect separates"
+
+    def test_the_aspects_contrasts_keep_their_own_families_and_one_assembled_alone_holds_no_check(self) -> None:
+        campaign, storage, _ = self._two_aspects((0.0, 0.25))
+
+        together = assemble_aspects(campaign, storage=storage, profile=_profile())
+        alone = [
+            assemble_context_bundle(campaign, aspect=label, storage=storage, profile=_profile()) for label in ("a", "b")
+        ]
+
+        for joined, single in zip(together, alone, strict=True):
+            assert joined.multiple_comparisons == single.multiple_comparisons
+            assert single.checks == [], "the family is the campaign's: an aspect read alone cannot hold it"
+            assert joined.checks
+
+
 class TestASeparatedCheckSetsTheCoveredImprovementsAside:
     """What a check of the rig does to the contrasts it covers, in the report input every reader reads."""
 
@@ -292,3 +419,46 @@ class TestASeparatedCheckSetsTheCoveredImprovementsAside:
         assert contrast.aa is not None and (contrast.aa.result, contrast.aa.reason) == ("insufficient", "not_recorded")
         assert contrast.state is None
         assert not [caveat for caveat in read.caveat_list or () if caveat.reason == "identical_arms_separated"]
+
+    def test_a_candidate_run_twice_alone_sets_its_own_improvement_aside(self) -> None:
+        read = self._read(control_again=False, candidate_drift=-0.25)
+
+        contrast = self._accuracy(read)
+        assert contrast.aa is not None and contrast.aa.covers_arms == [fixture_variant_key(CANDIDATE)]
+        assert contrast.state is not None and contrast.state.reason == "identical_arms_separated"
+        assert not shown_better(read, contrast.arm)
+
+    @pytest.mark.parametrize(
+        "groups",
+        [("launch-1", "launch-1", "launch-1"), ("launch-1", "launch-1", "launch-2")],
+        ids=["the control's check is quiet", "the control's check is in another launch group"],
+    )
+    def test_the_candidate_s_own_separated_check_is_not_hidden_by_the_control_s(
+        self, groups: tuple[str, str, str]
+    ) -> None:
+        """Both arms run twice and two checks cover the candidate's contrast: the control's, quiet or not covering it
+        in its launch group, and the candidate's own, separated. The separated one is the contrast's check."""
+        bundle, _ = seeded_aa_campaign(drift=0.0, candidate_drift=-0.25, groups=groups, seed="both-twice")
+        covering = [
+            check
+            for check in bundle.checks
+            if check.reading == "measure:field_accuracy" and fixture_variant_key(CANDIDATE) in check.covers_arms
+        ]
+        assert sorted(check.result for check in covering) == sorted(
+            ["not_met", "undecided" if groups[2] == "launch-1" else "insufficient"]
+        ), "two checks cover the candidate"
+
+        contrast = self._accuracy(report_input(campaign_bundle(bundle)))
+
+        assert contrast.aa is not None and contrast.aa.reason == "identical_arms_separated"
+        assert contrast.state is not None and contrast.state.reason == "identical_arms_separated"
+
+
+class TestEveryRunIsCounted:
+    def test_a_second_set_up_is_listed_among_the_bundle_s_runs(self) -> None:
+        """Read only by the A/A check, but a member of the campaign all the same: whoever counts its runs counts it."""
+        bundle, _ = seeded_aa_campaign()
+
+        assert len(bundle.run_ids) == 3
+        assert len(bundle.run_summaries) == 2, "the arms are summarised over their first set-ups"
+        assert len(campaign_bundle(bundle).run_ids) == 3

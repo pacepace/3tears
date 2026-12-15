@@ -1272,22 +1272,31 @@ def _pass_rule_sentence(rule: PassRule) -> str:
 
 
 def _aa_check(checks: Sequence[Check], comparison: FamilyComparison) -> Check | None:
-    """The A/A check covering a contrast: the check of the rig on its reading that speaks for its arm, or None where
-    no arm was set up again.
+    """The A/A check covering a contrast: of the checks of the rig on its reading that speak for its arm, the one that
+    says most against the contrast, or None where no arm was set up again.
+
+    Two checks cover a candidate's contrast where the control and the candidate were each set up again in its launch
+    group, and the control's may be quiet while the candidate's own separated. So the rule is fixed, never the order
+    the checks were listed in: a separated check (``not_met``, ``identical_arms_separated``) wins over any other, since
+    one set-up moving the reading is enough to say the setup alone moves it that far; then ``met``, which shows the rig
+    held; then ``undecided``; then any other (``insufficient``, ``not available``). Within a rank, the first listed.
 
     :param checks: The aspect's checks of the rig.
     :param comparison: The contrast.
     :return: The check, or None.
     """
     reading = check_reading(comparison.reading, comparison.name)
-    return next(
-        (
-            check
-            for check in checks
-            if check.reading == reading and comparison.contrast.variant_key in check.covers_arms
-        ),
-        None,
-    )
+    covering = [
+        check for check in checks if check.reading == reading and comparison.contrast.variant_key in check.covers_arms
+    ]
+    return min(covering, key=_says_against, default=None)
+
+
+def _says_against(check: Check) -> int:
+    """A covering check's rank, least first: separated, then met, then undecided, then the rest (:func:`_aa_check`)."""
+    if check.result == "not_met" and check.reason == "identical_arms_separated":
+        return 0
+    return {"met": 1, "undecided": 2}.get(check.result, 3)
 
 
 def _set_aside_by(aa: Check | None, comparison: FamilyComparison) -> StateOf | None:

@@ -2,21 +2,22 @@
 
 | Claim | Set-up | Passes when |
 |---|---|---|
-| An honest rig rarely separates | No difference between the two set-ups; 7, 12, 20 and 40 cases; k 1 and 3; nine readings over three aspects (each aspect a pass rate, a rate on 0 to 1 and an unbounded measure); 2,000 campaigns a row | Any reading separated in at most 5% of campaigns (plus four Monte Carlo standard errors) |
-| The cost of the set-aside | An honest rig and a candidate with a true improvement on one reading (the count, by a case-level sd); 7 to 40 cases, k 3; 1,000 campaigns a row | Of the campaigns that found the improvement, the A/A check set it aside in at most 5% (plus four standard errors) |
-| What the set-aside buys | The rig drifted between the control's launch and the launch of the candidate and the control run twice, by half a case-level sd on the count, enough to fake an improvement; 7, 12, 20 and 40 cases, k 3; 1,000 campaigns a row | Both firing rates recorded: how often the drift faked an improvement, and how often the A/A check set the fake aside. No bar |
+| An honest rig rarely separates | No difference between the two set-ups; 7, 12, 20 and 40 cases; k 1 and 3; nine readings over three aspects (each aspect a pass rate, a rate on 0 to 1 and an unbounded measure), one Holm family; 2,000 campaigns a row | Any reading separated in at most 5% of campaigns (plus four Monte Carlo standard errors) |
+| The cost of the set-aside | An honest rig and a candidate with a true improvement on one reading (the first aspect's count, by a case-level sd), the A/A family over all three aspects; 7 to 40 cases, k 3; 1,000 campaigns a row | Of the campaigns that found the improvement, the A/A check set it aside in at most 5% (plus four standard errors) |
+| What the set-aside buys | The rig drifted between the control's launch and the launch of the candidate and the control run twice, by half a case-level sd on the first aspect's readings, enough to fake an improvement on its count, the other aspects still; 7, 12, 20 and 40 cases, k 3; 1,000 campaigns a row | Both firing rates recorded: how often the drift faked an improvement, and how often the A/A check set the fake aside. No bar |
 
-Each A/A family is the rule ``identical_arms_family`` reads by: every reading of an aspect, paired by case, two-sided,
-Holm within the aspect, the aspect read at α over the campaign's three aspects, so the family over all nine readings
-holds α. It is composed from the engine's public statistics (:func:`~packages.evals.tests.simulation_support.family_verdicts`,
-at ``alpha`` α/3) because thousands of bundles would take minutes; ``TestTheRuleIsTheEngines`` pins
-``identical_arms_family`` to it, and ``test_aa_check.py`` pins the checks a bundle publishes to the same rule.
+Each A/A family is the rule ``identical_arms_family`` reads by (design-judges C-8, owner ruling 2026-12-15): every
+reading of the pair on every aspect, paired by case, two-sided, corrected as one Holm family at α. It is composed from
+the engine's public statistics (:func:`~packages.evals.tests.simulation_support.family_verdicts`, over the nine readings
+at α) because thousands of bundles would take minutes; ``TestTheRuleIsTheEngines`` pins ``identical_arms_family`` to it
+over two aspects' readings, and ``test_aa_check.py`` pins the checks a bundle publishes to the same rule.
 
-**What the drift rows record** (seeded, as run): the drift faked an improvement in 53%, 91%, 100% and 100% of
-campaigns at 7, 12, 20 and 40 cases, and the A/A check set aside 39%, 80%, 99% and 100% of those fakes. Close to the
-bar at small sizes, so said plainly: at 7 cases the check, reading one pair at α over three aspects, misses most of a
-drift the candidate's own contrast is fooled by about half the time; it is a guard against a gross rig fault there, not
-a proof the rig is sound. From 20 cases it catches nearly every fake.
+**What the drift rows record** (seeded, as run): the drift faked an improvement in 52%, 90%, 100% and 100% of
+campaigns at 7, 12, 20 and 40 cases, and the A/A check set aside 38%, 79%, 99% and 100% of those fakes. On these draws
+the per-aspect split this family replaced set aside exactly as many (196, 708, 983 and 1,000): one drifted reading is
+the family's smallest p, read at α over the nine readings either way. Close to the bar at small sizes, so said plainly:
+at 7 cases the check misses most of a drift the candidate's own contrast is fooled by about half the time; it is a
+guard against a gross rig fault there, not a proof the rig is sound. From 20 cases it catches nearly every fake.
 """
 
 from __future__ import annotations
@@ -27,14 +28,14 @@ import random
 
 import pytest
 
-from threetears.evals.analysis.bundle.comparisons import identical_arms_family
+from threetears.evals.analysis.bundle.comparisons import identical_arms_family, identical_arms_readings
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from packages.evals.tests.factories import make_eval_result
 from packages.evals.tests.simulation_support import FamilyVerdict, at_most, family_verdicts
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.test_aa_check import seeded_aa_campaign
 
-#: The campaign's aspects: the A/A family is held at α over all of them, so each is read at α over their number.
+#: The campaign's aspects: the A/A family is one Holm family over all of their readings.
 ASPECTS = 3
 SEPARATED = ("improved", "regressed")
 
@@ -68,13 +69,20 @@ def _aspect(rng: random.Random, cases: int, repeats: int, shifts: tuple[float, .
     return readings
 
 
-def _aa(readings: list[list[dict[str, float]]], first: int, again: int) -> list[FamilyVerdict]:
-    """One aspect's A/A family, side ``again`` read against side ``first`` on every reading, at α over the aspects."""
+def _aa(aspects: list[list[list[dict[str, float]]]], first: int, again: int) -> list[FamilyVerdict]:
+    """The A/A family: side ``again`` read against side ``first`` on every reading of every aspect, as one Holm family
+    at α. Reading ``r`` of aspect ``a`` is at ``a * 3 + r``."""
     return family_verdicts(
-        [(by_side[first], by_side[again], True) for by_side in readings],
-        value_ranges=list(RANGES),
-        alpha=SIGNIFICANCE_ALPHA / ASPECTS,
+        [(by_side[first], by_side[again], True) for readings in aspects for by_side in readings],
+        value_ranges=list(RANGES) * len(aspects),
     )
+
+
+def _campaign(
+    rng: random.Random, cases: int, repeats: int, shifts: tuple[float, ...], *, moved: tuple[float, ...] | None = None
+) -> list[list[list[dict[str, float]]]]:
+    """The campaign's three aspects: the first moved by ``moved`` where given, the others by ``shifts``."""
+    return [_aspect(rng, cases, repeats, moved if index == 0 and moved is not None else shifts) for index in range(3)]
 
 
 def _contrast(readings: list[list[dict[str, float]]], control: int, candidate: int) -> list[FamilyVerdict]:
@@ -93,11 +101,7 @@ class TestAnHonestRigRarelySeparates:
         rng = random.Random(f"aa-honest-{cases}-{repeats}")
         separated = 0
         for _ in range(self.REPLICATES):
-            if any(
-                verdict.verdict in SEPARATED
-                for _ in range(ASPECTS)
-                for verdict in _aa(_aspect(rng, cases, repeats, (0.0, 0.0)), 0, 1)
-            ):
+            if any(verdict.verdict in SEPARATED for verdict in _aa(_campaign(rng, cases, repeats, (0.0, 0.0)), 0, 1)):
                 separated += 1
         assert separated / self.REPLICATES <= at_most(SIGNIFICANCE_ALPHA, self.REPLICATES), (
             f"{cases} cases, k {repeats}: an honest rig separated in {separated} of {self.REPLICATES} campaigns"
@@ -112,13 +116,13 @@ class TestTheSetAsideRarelyCostsATrueImprovement:
         rng = random.Random(f"aa-cost-{cases}")
         found = lost = 0
         for _ in range(self.REPLICATES):
-            # Sides: the control, the control set up again, a candidate truly better on the count.
-            readings = _aspect(rng, cases, 3, (0.0, 0.0, 0.0))
-            improved = _aspect_with_improvement(readings)
-            if _contrast(improved, 0, 2)[2].verdict != "improved":
+            # Sides: the control, the control set up again, a candidate truly better on the first aspect's count.
+            aspects = _campaign(rng, cases, 3, (0.0, 0.0, 0.0))
+            aspects[0] = _aspect_with_improvement(aspects[0])
+            if _contrast(aspects[0], 0, 2)[2].verdict != "improved":
                 continue
             found += 1
-            if _aa(improved, 0, 1)[2].verdict in SEPARATED:
+            if _aa(aspects, 0, 1)[2].verdict in SEPARATED:
                 lost += 1
         assert found, f"{cases} cases: the improvement was never found, so nothing was at stake"
         assert lost / found <= at_most(SIGNIFICANCE_ALPHA, found), f"{cases} cases: {lost} of {found} lost"
@@ -143,11 +147,11 @@ class TestWhatTheSetAsideBuys:
         faked = caught = 0
         for _ in range(self.REPLICATES):
             # The control's first set-up launched alone; its second set-up and the candidate, which is no better,
-            # launched together on a rig that drifted.
-            readings = _aspect(rng, cases, 3, (0.0, self.DRIFT, self.DRIFT))
-            if _contrast(readings, 0, 2)[2].verdict == "improved":
+            # launched together on a rig that drifted, on the first aspect; the other two held still.
+            aspects = _campaign(rng, cases, 3, (0.0, 0.0, 0.0), moved=(0.0, self.DRIFT, self.DRIFT))
+            if _contrast(aspects[0], 0, 2)[2].verdict == "improved":
                 faked += 1
-                if _aa(readings, 0, 1)[2].verdict in SEPARATED:
+                if _aa(aspects, 0, 1)[2].verdict in SEPARATED:
                     caught += 1
         record_property("faked_improvement_rate", faked / self.REPLICATES)
         record_property("set_aside_of_faked", caught / faked if faked else None)
@@ -155,48 +159,55 @@ class TestWhatTheSetAsideBuys:
 
 
 class TestTheRuleIsTheEngines:
-    """``identical_arms_family`` reads its two set-ups by the rule the rows above run, at α over the campaign's
-    aspects: on a seeded pair, every comparison carries the rule's adjusted p and verdict."""
+    """``identical_arms_family`` corrects a pair's readings on every aspect by the rule the rows above run: on two
+    aspects' seeded readings, every comparison carries the rule's adjusted p and verdict over all four together."""
 
     @pytest.mark.parametrize("drift", [0.0, 0.2])
-    def test_on_three_aspects_each_reading_is_the_rule_at_alpha_over_three(self, drift: float) -> None:
-        bundle, written = seeded_aa_campaign(drift=drift, seed=f"rule-{drift}")
-        sides = {}
-        for side in ("first", "again"):
-            sides[side] = [
-                make_eval_result(
-                    id=f"{side}-{case}",
-                    eval_run_id=side,
-                    model="control-model",
-                    test_case_id=case,
-                    goal_state_outcomes=[],
-                    rubric_scores=[],
-                    cost_usd=None,
-                    host_measures={name: written[(side, name)][case] for name in ("field_accuracy", "fields_stripped")},
+    def test_two_aspects_readings_are_one_family_at_alpha(self, drift: float) -> None:
+        held = [seeded_aa_campaign(drift=drift, seed=f"rule-{drift}-{aspect}") for aspect in ("a", "b")]
+        names = ("field_accuracy", "fields_stripped")
+        pairs = []
+        for bundle, written in held:
+            first, again = (
+                [
+                    make_eval_result(
+                        id=f"{side}-{case}",
+                        eval_run_id=side,
+                        model="control-model",
+                        test_case_id=case,
+                        goal_state_outcomes=[],
+                        rubric_scores=[],
+                        cost_usd=None,
+                        host_measures={name: written[(side, name)][case] for name in names},
+                    )
+                    for case in written[(side, "field_accuracy")]
+                ]
+                for side in ("first", "again")
+            )
+            pairs.append(
+                identical_arms_readings(
+                    None,
+                    (("v", "first"), first),
+                    (("v", "again"), again),
+                    [],
+                    catalog=bundle.measure_catalog,
+                    measures_judged=[],
+                    profile=toyhost_profile(),
+                    rubric_threshold=4,
                 )
-                for case in written[(side, "field_accuracy")]
-            ]
-        family = identical_arms_family(
-            None,
-            (("v", "first"), sides["first"]),
-            (("v", "again"), sides["again"]),
-            [],
-            catalog=bundle.measure_catalog,
-            measures_judged=[],
-            profile=toyhost_profile(),
-            rubric_threshold=4,
-            aspects=ASPECTS,
-        )
-        names = [comparison.name for comparison in family.comparisons]
-        assert names == ["field_accuracy", "fields_stripped"], "the family holds exactly the seeded readings"
+            )
+
+        corrected = identical_arms_family(pairs)
+
+        assert [[comparison.name for comparison in one] for one in corrected] == [list(names), list(names)]
         expected = family_verdicts(
             [
                 (written[("first", name)], written[("again", name)], comparison.higher_is_better)
-                for name, comparison in zip(names, family.comparisons, strict=True)
+                for (_bundle, written), one in zip(held, corrected, strict=True)
+                for name, comparison in zip(names, one, strict=True)
             ],
-            value_ranges=[(0.0, 1.0), None],
-            alpha=SIGNIFICANCE_ALPHA / ASPECTS,
+            value_ranges=[(0.0, 1.0), None, (0.0, 1.0), None],
         )
-        for comparison, rule in zip(family.comparisons, expected, strict=True):
+        for comparison, rule in zip([c for one in corrected for c in one], expected, strict=True):
             assert comparison.p_adjusted == pytest.approx(rule.p_adjusted, rel=1e-9, abs=1e-12), comparison.name
             assert comparison.verdict == rule.verdict, comparison.name

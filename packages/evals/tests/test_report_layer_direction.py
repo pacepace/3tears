@@ -202,6 +202,7 @@ _PRESENTATION_TREES = frozenset({"report", "analyst"})
 #: The numbers modules directly in ``analysis/``.
 _NUMBERS_MODULES = frozenset(
     {
+        "aa_check",
         "agreement",
         "answer",
         "arms",

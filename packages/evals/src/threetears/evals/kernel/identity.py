@@ -69,7 +69,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.values import SweepableValue
-from threetears.evals.schema.models import REPLICATE, ContextComponents, replicate_of
+from threetears.evals.schema.models import ContextComponents, comparable_settings
 
 if TYPE_CHECKING:
     from threetears.evals.kernel.host.profile import HostProfile
@@ -404,15 +404,7 @@ def compute_context_components(
         # Sorted for the reason ``effective_judges`` is: the order dimensions were declared in is
         # the registry's business and must not split an otherwise identical world.
         world=None if world_placements is None else canonical_digest(dict(sorted(world_placements.items()))),
-        apparatus_settings=canonical_digest(
-            dict(
-                sorted(
-                    (name, value)
-                    for name, value in apparatus_settings.items()
-                    if not (name == REPLICATE and replicate_of(apparatus_settings) == 1)
-                )
-            )
-        ),
+        apparatus_settings=canonical_digest(dict(sorted(comparable_settings(apparatus_settings).items()))),
         # The MAP, for the reason `subject_state` is one: a surface names which measure's definition moved. Sorted,
         # though the key's digest sorts it again, so the stored component reads in one order.
         measure_definitions=dict(sorted(measure_definitions.items())) if measure_definitions else None,

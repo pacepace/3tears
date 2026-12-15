@@ -141,11 +141,30 @@ async def test_a_replicate_that_names_no_set_up_is_refused_before_anything_is_la
 
 
 async def test_the_replicate_is_no_host_apparatus_setting() -> None:
-    """A launch sets it as its own argument; named as a host's setting it is refused as one the kind does not read."""
+    """A launch sets it as its own argument; named as a host's setting above 1 it is refused, the remedy naming the
+    doors that set an arm up again."""
     host, _storage = off_loop(_launching)
 
-    with pytest.raises(ValidationFailedError, match=REPLICATE):
+    with pytest.raises(ValidationFailedError, match=REPLICATE) as refused:
         await _launch(host, apparatus_settings={REPLICATE: 2})
+
+    assert refused.value.remedy is not None
+    assert "SweepArm.replicate=2" in refused.value.remedy and "LaunchRequest.replicate=2" in refused.value.remedy
+
+
+async def test_a_launch_set_up_as_a_stored_run_was_launched_takes_its_settings_whole() -> None:
+    """A caveat's step says to set ``apparatus_settings`` as the arm's runs were launched; a stored run's settings now
+    hold ``replicate: 1``, which a launch reads as every recorded setting is compared and leaves out: the new run is
+    more of the same arm, in the same context."""
+    host, storage = off_loop(_launching)
+    first = await _launch(host)
+    stored = off_loop(storage.load_eval_run, first.id, TOYHOST_SCOPE)
+    assert stored is not None and stored.apparatus_settings[REPLICATE] == 1
+
+    again = await _launch(host, apparatus_settings=dict(stored.apparatus_settings))
+
+    assert again.apparatus_settings == stored.apparatus_settings
+    assert again.context_key == stored.context_key
 
 
 @pytest.mark.parametrize("given", [0, True, "2", 1.5])

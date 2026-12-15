@@ -26,7 +26,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
-from threetears.evals.analysis.bundle.assemble import CampaignReadStore, assemble_context_bundle
+from threetears.evals.analysis.bundle.assemble import CampaignReadStore, assemble_aspects, assemble_context_bundle
 from threetears.evals.analysis.bundle.insights import superseding_insights
 from threetears.evals.analysis.campaign_bundle import (
     CampaignBundle,
@@ -798,12 +798,8 @@ def _assembled_campaign_bundle(
     :return: The campaign bundle.
     """
     with phase_logged("assemble_context_bundle", scope_id=campaign.scope_id, campaign_id=campaign.id):
-        bundles = [
-            assemble_context_bundle(
-                campaign, aspect=aspect.label, storage=storage, profile=profile, insights_as_of=insights_as_of
-            )
-            for aspect in campaign.aspects
-        ]
+        # Every aspect at once: an arm set up again is read as one family over every aspect it holds.
+        bundles = assemble_aspects(campaign, storage=storage, profile=profile, insights_as_of=insights_as_of)
         arms, spellings = campaign_arms_spelled(storage, campaign, profile=profile)
         readings = campaign_readings(campaign, {bundle.aspect: bundle for bundle in bundles}, arms=arms)
         # A run belongs to one aspect at most (the campaign refuses one held twice), so the aspects' counts add.
