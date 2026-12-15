@@ -650,3 +650,8 @@ suite: nothing outside `packages/evals` imports `threetears.evals`, so such a ch
 suite stays for a merge of `develop` or `main` into `evals/main`, for cutting a Discodon tag or pin (Discodon pins
 evals-line SHAs before develop sees them), and for any branch touching a file outside `packages/evals`. #842's
 in-flight whole-suite evidence run finishes as started. Owner: "1 yes".
+
+**2026-12-15 (.24 for #842).** Cut `discodon-search-extract.24`: merge `evals/main` (#842's A/A replicate, the
+evals/main merge of develop and main, the testament memo) into `integrate/discodon-search-extract`, run the whole
+suite (a consumer pin), keep the statistics certificate current for every file, tag, push, and send Discodon the tag
+and SHA, so the Kairo campaign can declare its A/A arm. Owner: "1 yes".
