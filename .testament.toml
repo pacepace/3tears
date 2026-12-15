@@ -71,6 +71,15 @@ command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loo
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
 
+# A failed test is run once more, alone, on another runner. One that passes there is reported as flaky (the run's
+# `report.flaky`, `verdict_reason` `passed_flaky`, and testament's history of the test), never hidden; one that fails
+# again is a red. Why: a merge's gate went red on a test the change never touched, failing on one runner and passing
+# on the next, and the person rerunning the whole suite to clear it learned nothing a retry does not say. A flake is
+# still a defect, fixed at its cause: `testament report --suite default` ranks them. Only this suite: an exclusive
+# suite (the timing suites) is never retried, since a timing test red under load measured the load.
+[suites.default.retry]
+failed = 1
+
 # Areas divide the one suite for reporting and selection without splitting it: `testament run
 # --area core` or `--not-area evals`, `testament time --by area`, `trend --by area`. They join no
 # cache or environment key and change no batching. Order matters: a test belongs to the FIRST area
