@@ -10,6 +10,12 @@ How: ``multiprocessing.connection.wait``, which both threads wait in, is replace
 on one more descriptor besides its own; :meth:`UnheardDeaths.hold` makes it ready, which wakes both out of the wait
 they are in and parks them, and :meth:`UnheardDeaths.hear` lets them wait again, when they hear what they missed.
 Every other caller of ``wait`` (another generation's threads, a process's ``is_alive``) waits as before.
+
+The threads held are the pool's own, picked by identity: the executor thread of the pool's current generation
+(:attr:`SharedArrowPool.generation <threetears.core.shared_arrow.SharedArrowPool.generation>`), never any executor
+thread alive. A process holds others: a serving process's module-wide pools (``ProcessWorkers``) live as long as it
+does, and so do a test process's once an earlier test used one; picked by kind, the hold found two executors and
+failed (3tears pool, 2026-12-08 to 2026-12-15, four runs).
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
 from threetears.core._process_pool_internals import a_worker_died, executor_of, jobs_taken
+from threetears.core.shared_arrow import SharedArrowPool
 
 __all__ = ["UnheardDeaths"]
 
@@ -29,12 +36,13 @@ class UnheardDeaths:
     """a pool's generation's threads, held from hearing a death between :meth:`hold` and :meth:`hear`; a context
     manager, ``wait`` replaced for its block.
 
-    :param pool: the pool's name (its watch thread is named for it)
-    :ptype pool: str
+    :param pool: the pool (its current generation's executor, and its watch, named for the pool, are what is held)
+    :ptype pool: SharedArrowPool
     """
 
-    def __init__(self, pool: str) -> None:
-        self._watch = f"shared-arrow-watch-{pool}"
+    def __init__(self, pool: SharedArrowPool) -> None:
+        self._pool = pool
+        self._watch = f"shared-arrow-watch-{pool.name}"
         self._control, self._poke = os.pipe()
         self._heard = threading.Event()
         self._parked = threading.Semaphore(0)
@@ -45,6 +53,8 @@ class UnheardDeaths:
         self._wait = multiprocessing.connection.wait
 
     def _listens(self, thread: threading.Thread) -> bool:
+        # any executor's thread waits on the control descriptor too: which generation is the pool's is known only
+        # at hold, and a thread not held is woken once and waits again as before
         return executor_of(thread) is not None or thread.name == self._watch
 
     def gated(self, objects: Any, timeout: float | None = None) -> list[Any]:
@@ -76,10 +86,13 @@ class UnheardDeaths:
         :rtype: None
         :raises AssertionError: when the two threads are not found, or do not park within 30 s
         """
-        held = frozenset(thread for thread in threading.enumerate() if self._listens(thread))
-        executors = [executor for executor in map(executor_of, held) if executor is not None]
-        assert len(held) == 2 and len(executors) == 1, f"one executor's thread and the watch, not {held}"
-        self._held, self._executor = held, executors[0]
+        executor = self._pool.generation
+        assert executor is not None, "the pool has a generation"
+        held = frozenset(
+            thread for thread in threading.enumerate() if thread.name == self._watch or executor_of(thread) is executor
+        )
+        assert len(held) == 2, f"the generation's executor thread and the watch, not {held}"
+        self._held, self._executor = held, executor
         os.write(self._poke, b"x")
         for _ in held:
             assert self._parked.acquire(timeout=30), "a held thread parked"

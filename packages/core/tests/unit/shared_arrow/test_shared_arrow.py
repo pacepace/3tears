@@ -33,6 +33,7 @@ import pyarrow as pa
 import pytest
 
 from packages.core.tests.unit.shared_arrow import jobs
+from threetears.core.processes import start_worker_server
 from threetears.core.testing.unheard_deaths import UnheardDeaths
 from threetears.core.shared_arrow import (
     MappedVersion,
@@ -1042,6 +1043,26 @@ def _held(store: SharedArrowStore, version: str) -> bool:
     return False
 
 
+@pytest.fixture(params=["alone", "beside another executor"])
+def beside(request: pytest.FixtureRequest) -> Iterator[None]:
+    """the process alone, or with another executor alive beside the pool, its thread started: as a serving process
+    holds its module-wide pools (``ProcessWorkers``, keyed reads' and delta saves' among them) for its whole life, and
+    as a test process holds them once an earlier test used one (the hold found one such, 3tears pool 2026-12-15).
+
+    :return: nothing
+    :rtype: None
+    """
+    if request.param == "alone":
+        yield
+        return
+    other = ProcessPoolExecutor(max_workers=1, mp_context=start_worker_server())
+    try:
+        other.submit(os.getpid).result()
+        yield
+    finally:
+        other.shutdown(wait=True)
+
+
 class TestADeadWorkersPoolIsReplaced:
     async def test_a_worker_dead_between_jobs_has_its_pool_replaced_and_what_it_held_swept(
         self, store: SharedArrowStore, single: SharedArrowPool, caplog: pytest.LogCaptureFixture
@@ -1067,13 +1088,13 @@ class TestADeadWorkersPoolIsReplaced:
         await _until(lambda: store.versions() == ("v2",), "the dead worker's v1 swept")
 
     async def test_a_job_given_after_its_worker_died_unheard_runs_on_the_replacement(
-        self, store: SharedArrowStore, single: SharedArrowPool
+        self, store: SharedArrowStore, single: SharedArrowPool, beside: None
     ) -> None:
         # the worker dies idle, and neither the executor's thread nor the pool's watch has heard it when the next job
         # is given (CI 2026-12-08, a loaded host): the pool must not take the job on, which the executor would fail
         # whole with BrokenProcessPool once it heard; the job goes to the replacement, as run() says
         # the executor's thread and the watch held deaf (UnheardDeaths): the case _died leaves open elsewhere
-        with UnheardDeaths("single") as deaf:
+        with UnheardDeaths(single) as deaf:
             try:
                 store.publish("v1", {TABLE: _table(1)})
                 dead = (await single.run(jobs.process_id)).value
