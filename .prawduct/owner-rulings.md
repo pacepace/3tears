@@ -246,3 +246,11 @@ and Chromium render-check tests move to a suite run at the develop/main boundary
 in series, CI's lint/typecheck run as their own job and loop_timing beside the unit suite, main is merged back into
 develop promptly after a release tag, and the two always-red CI integration tests are fixed or removed. Not granted:
 merging into `develop` or `main`, a release.
+
+**2026-12-15 (testament areas).** After an investigation of testament areas (integration_yugabyte's cost is 78.8%
+agent and 0% evals, tier 2 serves no integration suite, and recorded footprints are too broad to select by), asked
+(1) whether to add a chunk declaring area inputs from the package dependency graph for the integration suites, the
+per-merge gate running them with `--changed-since` against the nearest long-lived branch, the unit suite left to tier
+2; (2) whether to file on testament's tracker the coordinator timeouts on `areas check` and `cacheability` and the
+unexplained breadth of the footprints. The owner: "1 yes", "2 yes and then send @testament a link". Chunk 07 of
+`build-plan-test-speed.md`.
