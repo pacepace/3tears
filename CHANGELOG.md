@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### search: a request made outside a connection scope reads the trust store off the event loop
+
+**Fixed** (3tears CI on 82cd33bfb, two search tests failing the loop-stall limit on a busy runner).
+`StandaloneTransport` builds a client for each call made outside `connection_scope()`, and each client read and parsed
+the CA bundle on the loop (2.7-6.8 ms measured on macOS arm64, more on a loaded host). It is now built on a worker
+thread. Answers unchanged.
+
 ### core: a file-set write asked below the live version is refused, never answered from its old record
 
 **Fixed** (cobalt dev 2026-12-15, a reset and reload beside a finished set: a cut's next version numbered 30145 while
@@ -47,7 +54,8 @@ record body with pydantic on the loop). `EpochGenerationReader.changes_after` (a
 copy's catch-up) and `changes_of` now read the bodies, find the resets and judge each key's chain on a thread taking
 turns with the loop (`threetears.core.loop_turns.LoopTurns`, a turn every 0.5 ms of the interpreter lock) from 64
 records on; below that, on the loop as before. The writer's list round makes its entries the same way from 1,024
-records on (`delta_list.delta_list_entries`, used by `DeltaFolds._advance_list`). Answers unchanged.
+records on (`delta_list.delta_list_entries`, used by `DeltaFolds._advance_list`). Answers unchanged. One record's
+entry made by hand, for a test or a sample standing in for the fold, is `threetears.core.testing.delta_lists.delta_list_entry`.
 
 Measured (macOS arm64, Python 3.14): a body reads in 6.5-7.1 us; 5,000 held one turn 32-36 ms on the loop, 18-25 ms at
 a time on a plain thread (Python throughout, so the lock), and at most 1.5 ms on the turn-taking thread. A worker
@@ -4914,7 +4922,7 @@ the list holds is never `aged_out`; otherwise it answers `before_list`, `no_list
 `delta_list_position` adopts a token-only position once. A deleting fold thins blocks whose files are all gone, in the
 same delete step.
 
-Also new: `DeltaListAt`, `DeltaListRange`, `DeltaListMismatchError`, `delta_list_entry`, `delta_list_gap`,
+Also new: `DeltaListAt`, `DeltaListRange`, `DeltaListMismatchError`, `delta_list_gap`,
 `append_delta_list_job`, `delta_list_head_job` and `thin_delta_list_job`.
 
 **Consumers:** additive. A consumer further back than the log reads its range from the list.
