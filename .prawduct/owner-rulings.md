@@ -628,3 +628,10 @@ across every aspect, as design-judges.md C-8 states, not Holm per aspect with a 
 follows, so memo-keyed results accrue toward the memo class's gate; from then on a testament client older than 0.113.0
 refuses the manifest on evals/main. (3) The memo class keeps the suite's 400,000-result target; it is not lowered.
 Owner: "1 yes ... 3. Yes 4. Yes".
+
+**2026-12-15 (#842: no A/A to read).** Asked what the long-term answer is for all future consumers, the owner accepted
+the proposal: an arm set up again whose first set-up exists only under another rig reads `insufficient` with the
+shared reason `split` on coordinate `rig` (the reading-state vocabulary every consumer already reads, whose remedy is
+to rerun on one cell); an arm set up again with no first set-up at all reads `insufficient` with `not_recorded`. Both
+rows are added to design-judges.md §4.2's table. #842 is certified once under the current staleness rule before it
+merges. Owner: "Yes to the 842 proposal".
