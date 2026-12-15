@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### epoch, core: a walk of the change log reads thousands of record bodies off the event loop
+
+**Fixed** (cobalt dev 2026-12-15: event-loop stalls of 50-230 ms, 9 of 10 stacks a change-log walk reading every
+record body with pydantic on the loop). `EpochGenerationReader.changes_after` (a writer's start, its quiet pass, a
+copy's catch-up) and `changes_of` now read the bodies, find the resets and judge each key's chain on a thread taking
+turns with the loop (`threetears.core.loop_turns.LoopTurns`, a turn every 0.5 ms of the interpreter lock) from 64
+records on; below that, on the loop as before. The writer's list round makes its entries the same way from 1,024
+records on (`delta_list.delta_list_entries`, used by `DeltaFolds._advance_list`). Answers unchanged.
+
+Measured (macOS arm64, Python 3.14): a body reads in 6.5-7.1 us; 5,000 held one turn 32-36 ms on the loop, 18-25 ms at
+a time on a plain thread (Python throughout, so the lock), and at most 1.5 ms on the turn-taking thread. A worker
+process was measured and not taken: rebuilding each record from its answer (`model_construct`) costs 3.5 us of the
+6.5 on the loop. The lasting fix is a walk that hands its callers Arrow rather than a record object each: a design
+for the owner.
+
 ### core: a copy's marks follow the data it holds, not the log's head (`GenerationMarks.held`, `HeldMarks`)
 
 **Changed** (owner's ruling 2026-12-15; cobalt dev 2026-12-15: two replicas at identical data held 951388 and 951416

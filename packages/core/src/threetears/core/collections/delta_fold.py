@@ -332,7 +332,7 @@ from threetears.core.collections.delta_list import (
     _trusted_reach,
     append_delta_list_job,
     begin_delta_list_job,
-    delta_list_entry,
+    delta_list_entries,
     delta_list_gap,
     delta_list_head_job,
     thin_delta_list_job,
@@ -4249,7 +4249,7 @@ class DeltaFolds:
                 # the owner hears an owed file as its list follows its tables' records by key (no other read): written
                 # before the list moves past it, so a failed write is met again by the next round's walk
                 await self._confirm_owed(name, walk.changes)
-                entries = [delta_list_entry(position + index, change) for index, change in enumerate(walk.changes, 1)]
+                entries = list(await delta_list_entries(position + 1, walk.changes))
                 passed = walk.changes[-1].token if walk.changes else None
             elif walk.reason in ("aged_out", RECORD_DROPPED):
                 # WHY (owner's ruling 2026-12-04): a record the log dropped is gone for good, as one retention took: a
