@@ -31,6 +31,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from types import FrameType
+from typing import Any
 
 __all__ = ["thread_frames", "timed_first_imports"]
 
@@ -55,7 +56,8 @@ def timed_first_imports(record: Callable[[float], None]) -> Iterator[None]:
     :return: nothing; the block
     :rtype: Iterator[None]
     """
-    bootstrap = importlib._bootstrap  # type: ignore[attr-defined]
+    # untyped: its stub lists only part of what it holds, and a module's type takes no assignment
+    bootstrap: Any = importlib._bootstrap
     original = bootstrap._find_and_load_unlocked
     local = threading.local()
 
