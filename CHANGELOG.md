@@ -6,6 +6,40 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### conversations: a request recorded or answered inside the caller's transaction, and one pending request per key
+
+**Added:** `RequestBroker.record(new, *, within=None)` and `RequestBroker.answer(..., within=None)` take a
+`CallerTransaction` the caller opened. The request's rows, its answer and its settle are written on that
+transaction's connection and commit or roll back with the caller's own rows; the audit events and the listeners'
+events wait for the commit (`after_commit`), so a rolled-back caller announces nothing. A second answer or a
+duplicate key the database refuses there rolls back a savepoint of its own and leaves the caller's transaction
+usable. A request found overdue is still expired on the store's own connection, and a held call is refused
+`held_in_transaction` (it runs once, and its effects could not roll back with the caller).
+
+**Added:** `NewRequest.dedupe_key` (and `ConversationRequest.dedupe_key`). While a request with a key is pending in a
+tenant, recording another with the same key is refused `duplicate_pending`, with the pending one in the new
+`RequestRefused.existing_request_id`. The key is freed when the request settles, expires or is withdrawn. A message
+is never pending, so a key on one is refused `dedupe_needs_answer`. `CollectionRequestStore.pending_with_key` finds
+the pending request for a key. The stores raise the new `DuplicatePendingError` (a `StaleRequestError`).
+
+**Migration:** `conversation_requests` v004 adds the nullable `dedupe_key` column and the partial unique index
+`uq_conv_requests_pending_dedupe` on `(customer_id, dedupe_key) WHERE status = 'pending' AND dedupe_key IS NOT NULL`.
+Both are `IF NOT EXISTS`; every earlier row has no key.
+
+**Consumers:** nothing to change. A store of your own: `RequestStore.insert`, `get`, `replace`, `add_answer` and
+`answers` gained a keyword `conn`, but the broker passes it only when its caller passes `within`; a store without the
+parameter keeps working for every call made without `within`. `MemoryRequestStore` refuses a `conn` with
+`ValueError`: it cannot roll back with a caller.
+
+### enforcement: `index_purposes --write` keeps a generated plan test an index's DDL comment names
+
+**Fixed:** a `--write` run kept a previously generated plan test only while the ledger named it, so it deleted every
+generated test whose index is declared inline (`-- plan_test:` beside its DDL): on develop, seven of
+`tests/integration/test_index_plans_generated.py`'s tests, which the request and waiting-message migrations name. A
+test named either way is now kept.
+
+**Consumers:** nothing to change.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until

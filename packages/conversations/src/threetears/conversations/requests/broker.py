@@ -22,11 +22,21 @@ something runs on approval, and it runs through the consumer's own
 
 every change is a compare-and-set on the row's version, re-read and re-decided
 when it loses, so any number of workers may call any method at once.
+
+**joining a caller's transaction.** :meth:`RequestBroker.record` and
+:meth:`RequestBroker.answer` take ``within``, a
+:class:`~threetears.core.collections.CallerTransaction` the caller opened: the
+request's rows are written on its connection and commit or roll back with the
+caller's own, and the audit events and the listeners' events are held until it
+commits (``after_commit``), so a rolled-back caller announces nothing. the store
+is handed ``conn=within.conn`` only when ``within`` is given; without it every
+store call is made exactly as before, with no ``conn``, so a store written before
+the parameter existed keeps working for every caller that does not pass ``within``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol
@@ -68,9 +78,10 @@ from threetears.conversations.requests.model import (
     RequestStatus,
 )
 from threetears.conversations.requests.policies import policy_for
-from threetears.conversations.requests.store import RequestStore, StaleRequestError
+from threetears.conversations.requests.store import DuplicatePendingError, RequestStore, StaleRequestError
 from threetears.conversations.requests.words import read_yes_no
 from threetears.conversations.requests.yolo import YoloLedger, YoloSwitch
+from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.observe import contain, get_logger
 
 __all__ = [
@@ -92,6 +103,38 @@ _WITHDRAWN_MESSAGE: Final[str] = "The request was withdrawn, so the call was not
 
 #: decision types an approval answer may carry.
 _DECISION_TYPES: Final[frozenset[str]] = frozenset({"approve", "edit", "reject", "respond"})
+
+
+def _joined(within: CallerTransaction | None) -> dict[str, Any]:
+    """
+    the keywords a store call takes for a caller's transaction: ``conn`` only when there is one.
+
+    no ``conn`` at all, rather than ``conn=None``, when ``within`` is absent: a store written before the
+    parameter existed is then called exactly as it always was.
+
+    :param within: the caller's transaction, or ``None``
+    :ptype within: CallerTransaction | None
+    :return: ``{"conn": within.conn}``, or ``{}``
+    :rtype: dict[str, Any]
+    """
+    return {} if within is None else {"conn": within.conn}
+
+
+async def _once_committed(within: CallerTransaction | None, step: Callable[[], Awaitable[None]]) -> None:
+    """
+    run ``step`` now, or, inside a caller's transaction, once it has committed; never after a rollback.
+
+    :param within: the caller's transaction, or ``None``
+    :ptype within: CallerTransaction | None
+    :param step: what announces the change
+    :ptype step: Callable[[], Awaitable[None]]
+    :return: nothing
+    :rtype: None
+    """
+    if within is None:
+        await step()
+    else:
+        within.after_commit(step)
 
 
 class HeldCallRunner(Protocol):
@@ -295,7 +338,7 @@ class RequestBroker:
 
     # ------------------------------------------------------------------ record
 
-    async def record(self, new: NewRequest) -> ConversationRequest:
+    async def record(self, new: NewRequest, *, within: CallerTransaction | None = None) -> ConversationRequest:
         """
         record a request and one delivery row per recipient.
 
@@ -304,9 +347,14 @@ class RequestBroker:
 
         :param new: what to record
         :ptype new: NewRequest
+        :param within: a transaction the caller opened, for the request to commit or roll back with; its events
+            are announced once it commits. ``None`` writes and announces at once, as always
+        :ptype within: CallerTransaction | None
         :return: the stored request
         :rtype: ConversationRequest
-        :raises RequestRefused: for a request that could never settle (see the codes in the design note)
+        :raises RequestRefused: for a request that could never settle (see the codes in the design note);
+            ``duplicate_pending`` when its ``dedupe_key`` is held by a pending request, named in
+            ``existing_request_id``
         """
         now = self._clock()
         request = await self._build(new, now)
@@ -327,19 +375,35 @@ class RequestBroker:
             for recipient in request.recipients
         ]
         try:
-            await self._store.insert(request, deliveries)
+            await self._store.insert(request, deliveries, **_joined(within))
+        except DuplicatePendingError as exc:
+            raise RequestRefused(
+                "duplicate_pending",
+                f"request {exc.existing_request_id} with the same dedupe key is still pending",
+                existing_request_id=exc.existing_request_id,
+            ) from exc
         except StaleRequestError as exc:
             raise RequestRefused("request_exists", f"request {request.request_id} is already recorded") from exc
-        await self._emit(request_event(event_type=EVENT_REQUEST_CREATED, request=request, now=now, by=request.asker))
-        if request.kind is RequestKind.APPROVAL and self._legacy_events:
-            await self._emit(legacy_requested_event(request=request, now=now))
-        await self._announce(
-            RequestEvent(kind="recorded", request=request, deliveries=tuple(deliveries), by=request.asker)
-        )
-        log.info(
-            "conversation request recorded",
-            extra={"request_id": str(request.request_id), "kind": request.kind.value, "status": request.status.value},
-        )
+
+        async def announce() -> None:
+            await self._emit(
+                request_event(event_type=EVENT_REQUEST_CREATED, request=request, now=now, by=request.asker)
+            )
+            if request.kind is RequestKind.APPROVAL and self._legacy_events:
+                await self._emit(legacy_requested_event(request=request, now=now))
+            await self._announce(
+                RequestEvent(kind="recorded", request=request, deliveries=tuple(deliveries), by=request.asker)
+            )
+            log.info(
+                "conversation request recorded",
+                extra={
+                    "request_id": str(request.request_id),
+                    "kind": request.kind.value,
+                    "status": request.status.value,
+                },
+            )
+
+        await _once_committed(within, announce)
         return request
 
     async def record_auto_approved(
@@ -453,6 +517,8 @@ class RequestBroker:
             raise RequestRefused("timeout_cannot_approve", "an approval needs someone to say yes")
         if new.expires_at is not None and new.expires_at <= now:
             raise RequestRefused("already_expired", "expires_at is not in the future")
+        if new.dedupe_key is not None and new.kind is RequestKind.MESSAGE:
+            raise RequestRefused("dedupe_needs_answer", "a message is never pending, so a dedupe key holds nothing")
         shape = new.answer_shape or AnswerShape(
             type={
                 RequestKind.APPROVAL: AnswerShapeType.APPROVE_REJECT,
@@ -509,6 +575,7 @@ class RequestBroker:
             date_created=now,
             version=now,
             closers=tuple(new.closers),
+            dedupe_key=new.dedupe_key,
         )
         policy_for(request.policy, request.policy_args).check_request(request)
         return request
@@ -542,9 +609,15 @@ class RequestBroker:
         value: Any = None,
         text: str | None = None,
         details: Mapping[str, Any] | None = None,
+        within: CallerTransaction | None = None,
     ) -> AnswerResult:
         """
         take one answer, and settle the request if its policy says so.
+
+        with ``within`` the request is read, answered and settled on the caller's transaction, and the audit and
+        listener events wait for its commit. a request found overdue is still expired on the store's own
+        connection (that stands whatever the caller does next), and a held call is refused: it runs once, and its
+        effects could not roll back with the caller.
 
         give ``decisions`` (an approval's HITL decisions), ``value`` (a question's
         answer) or ``text`` (typed words, read as the shape needs). words that read
@@ -566,13 +639,21 @@ class RequestBroker:
         :ptype text: str | None
         :param details: the app's own part of the answer
         :ptype details: Mapping[str, Any] | None
+        :param within: a transaction the caller opened, for the answer and the settle to commit or roll back with;
+            ``None`` writes and announces at once, as always
+        :ptype within: CallerTransaction | None
         :return: what the answer did
         :rtype: AnswerResult
         :raises RequestRefused: ``not_found``, ``not_pending``, ``no_answer_expected``, ``asker_cannot_answer``,
             ``agent_cannot_approve``, ``not_an_addressee``, ``answer_does_not_fit``, ``stale_call``,
-            ``already_answered``, ``edit_needs_single_approver``, or the verifier's ``answerer_unproved``
+            ``already_answered``, ``edit_needs_single_approver``, ``held_in_transaction``, or the verifier's
+            ``answerer_unproved``
         """
-        request = await self._require(customer_id, request_id)
+        request = await self._require(customer_id, request_id, within=within)
+        if within is not None and request.held:
+            raise RequestRefused(
+                "held_in_transaction", "a held call runs once and cannot roll back with a caller's transaction"
+            )
         answerer = await self._verifier.verify(proof, request)
         now = self._clock()
         if request.is_open and request.expires_at is not None and request.expires_at <= now:
@@ -616,20 +697,24 @@ class RequestBroker:
             revision=request.revision,
             details=dict(details or {}),
         )
-        if not await self._store.add_answer(answer):
+        if not await self._store.add_answer(answer, **_joined(within)):
             raise RequestRefused("already_answered", f"{answerer.address} has answered this request")
         first = normalized_decisions[0].get("type") if normalized_decisions else None
-        await self._emit(
-            request_event(
-                event_type=EVENT_REQUEST_ANSWERED,
-                request=request,
-                now=now,
-                by=answerer.address,
-                decision=str(first) if first is not None else None,
+
+        async def announce() -> None:
+            await self._emit(
+                request_event(
+                    event_type=EVENT_REQUEST_ANSWERED,
+                    request=request,
+                    now=now,
+                    by=answerer.address,
+                    decision=str(first) if first is not None else None,
+                )
             )
-        )
-        await self._announce(RequestEvent(kind="answered", request=request, answer=answer, by=answerer.address))
-        return await self._settle(customer_id, request_id, answer)
+            await self._announce(RequestEvent(kind="answered", request=request, answer=answer, by=answerer.address))
+
+        await _once_committed(within, announce)
+        return await self._settle(customer_id, request_id, answer, within=within)
 
     async def answer_typed_reply(
         self,
@@ -730,7 +815,9 @@ class RequestBroker:
         if "approve" in kinds and await self._held_runner.is_stale(request):
             raise RequestRefused("stale_call", "what this call would change has changed; it can only be declined")
 
-    async def _settle(self, customer_id: UUID, request_id: UUID, answer: Answer) -> AnswerResult:
+    async def _settle(
+        self, customer_id: UUID, request_id: UUID, answer: Answer, *, within: CallerTransaction | None = None
+    ) -> AnswerResult:
         """
         let the policy read every answer, and stamp the request if it is decided.
 
@@ -743,15 +830,17 @@ class RequestBroker:
         :ptype request_id: UUID
         :param answer: the answer just stored
         :ptype answer: Answer
+        :param within: the caller's transaction the answer joined, read and written on; ``None`` for the store's own
+        :ptype within: CallerTransaction | None
         :return: what the answer did
         :rtype: AnswerResult
         :raises StaleRequestError: when every attempt lost its race
         """
         for _ in range(_SETTLE_ATTEMPTS):
-            request = await self._require(customer_id, request_id)
+            request = await self._require(customer_id, request_id, within=within)
             if not request.is_open:
                 return AnswerResult(request=request, settled=True, answer=answer)
-            answers = _current(request, await self._store.answers(customer_id, request_id))
+            answers = _current(request, await self._store.answers(customer_id, request_id, **_joined(within)))
             verdict = policy_for(request.policy, request.policy_args).decide(request, answers)
             if not verdict.settled or verdict.status is None:
                 return AnswerResult(request=request, settled=False, answer=answer)
@@ -770,11 +859,15 @@ class RequestBroker:
                 version=now,
             )
             try:
-                stored = await self._store.replace(changed, expected=request.version)
+                stored = await self._store.replace(changed, expected=request.version, **_joined(within))
             except StaleRequestError:
                 log.info("a request changed while it settled; deciding again", extra={"request_id": str(request_id)})
                 continue
-            await self._after_settled(stored, by=answer.answerer, now=now, answer=answer)
+
+            async def announce(stored: ConversationRequest = stored, now: datetime = now) -> None:
+                await self._after_settled(stored, by=answer.answerer, now=now, answer=answer)
+
+            await _once_committed(within, announce)
             ran = False
             if stored.held and stored.status is RequestStatus.APPROVED:
                 await self._run_held(stored)
@@ -1451,7 +1544,9 @@ class RequestBroker:
         """
         return await self._store.open_requests(customer_id, conversation_id)
 
-    async def _require(self, customer_id: UUID, request_id: UUID) -> ConversationRequest:
+    async def _require(
+        self, customer_id: UUID, request_id: UUID, *, within: CallerTransaction | None = None
+    ) -> ConversationRequest:
         """
         read one request or refuse.
 
@@ -1459,11 +1554,14 @@ class RequestBroker:
         :ptype customer_id: UUID
         :param request_id: the request
         :ptype request_id: UUID
+        :param within: a caller's transaction to read it in, its own uncommitted writes included; ``None`` for the
+            store's own read
+        :ptype within: CallerTransaction | None
         :return: the request
         :rtype: ConversationRequest
         :raises RequestRefused: ``not_found``
         """
-        request = await self._store.get(customer_id, request_id)
+        request = await self._store.get(customer_id, request_id, **_joined(within))
         if request is None:
             raise RequestRefused("not_found", f"no request {request_id}")
         return request

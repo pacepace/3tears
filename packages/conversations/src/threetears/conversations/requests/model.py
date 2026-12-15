@@ -144,18 +144,24 @@ class RequestRefused(Exception):
     :ptype code: str
     :param message: human-readable reason
     :ptype message: str
+    :param existing_request_id: the request standing in the way, for a refusal that has one
+        (``duplicate_pending``: the pending request with the same ``dedupe_key``)
+    :ptype existing_request_id: UUID | None
     """
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, existing_request_id: UUID | None = None) -> None:
         """
-        keep the code and the message.
+        keep the code, the message and the request in the way.
 
         :param code: stable refusal code
         :ptype code: str
         :param message: human-readable reason
         :ptype message: str
+        :param existing_request_id: the request standing in the way, or ``None``
+        :ptype existing_request_id: UUID | None
         """
         self.code = code
+        self.existing_request_id = existing_request_id
         super().__init__(f"{code}: {message}")
 
 
@@ -520,6 +526,9 @@ class NewRequest:
     :ivar made_against: a held call's view of the value it would replace
     :ivar request_id: an id the app keeps, or ``None`` for a new one
     :ivar closers: who besides the asker and the addressees may close it (any address form)
+    :ivar dedupe_key: the app's key for "the same request": while one request with this key is pending in the tenant,
+        recording another is refused (``duplicate_pending``, naming the pending one); ``None`` for no such rule.
+        a message is never pending, so it takes none
     """
 
     customer_id: UUID
@@ -542,6 +551,7 @@ class NewRequest:
     made_against: Any = None
     request_id: UUID | None = None
     closers: Sequence[Address] = ()
+    dedupe_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -583,6 +593,7 @@ class ConversationRequest:
     :ivar closed_by: who closed it (done with it, whatever its status), or ``None`` while it is not
     :ivar date_closed: when it was closed
     :ivar close_note: what was done about it, in the closer's words
+    :ivar dedupe_key: the app's key for "the same request", or ``None``: no two pending in a tenant share one
     """
 
     customer_id: UUID
@@ -617,6 +628,7 @@ class ConversationRequest:
     closed_by: Address | None = None
     date_closed: datetime | None = None
     close_note: str | None = None
+    dedupe_key: str | None = None
 
     @property
     def is_open(self) -> bool:

@@ -45,7 +45,7 @@ class TestRequestTablesMigration:
         assert agent.depends_on == ()
         platform = register_requests(MigrationRunner(), scope=MigrationScope.PLATFORM)
         assert platform.scope is MigrationScope.PLATFORM
-        assert set(platform.versions) == {1, 2, 3}
+        assert set(platform.versions) == {1, 2, 3, 4}
 
     @pytest.mark.asyncio
     async def test_v002_adds_the_life_columns_idempotently(self) -> None:
@@ -70,6 +70,20 @@ class TestRequestTablesMigration:
             "idx_conv_request_deliveries_unread",
         ):
             assert index in joined
+
+    @pytest.mark.asyncio
+    async def test_v004_adds_the_dedupe_key_and_its_pending_unique_index_idempotently(self) -> None:
+        store = _RecordingStore()
+        await register_requests(MigrationRunner()).versions[4](store)  # type: ignore[arg-type]
+        assert store.executed == [
+            "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS dedupe_key TEXT",
+            store.executed[1],
+        ]
+        index = store.executed[1]
+        assert "CREATE UNIQUE INDEX IF NOT EXISTS uq_conv_requests_pending_dedupe" in index
+        assert index.endswith(
+            "ON conversation_requests (customer_id, dedupe_key) WHERE status = 'pending' AND dedupe_key IS NOT NULL"
+        )
 
     @pytest.mark.asyncio
     async def test_creates_three_tables_idempotently_and_unqualified(self) -> None:
