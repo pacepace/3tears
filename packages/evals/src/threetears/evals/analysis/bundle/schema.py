@@ -71,6 +71,7 @@ from threetears.evals.kernel.declaration import (
     ARM_PRESENTATION_FIELDS,
     ASPECT_PRESENTATION_FIELDS,
     LEVEL_PRESENTATION_FIELDS,
+    PASS_RATE_READING,
     RateDrop,
 )
 from threetears.evals.kernel.covariates import REASONING_RATIO_KEY
@@ -1962,7 +1963,7 @@ SEPARATED_VERDICTS: frozenset[ComparisonVerdict] = frozenset({"improved", "regre
 ComparisonReading = Literal["measure", "judged", "trial"]
 
 #: The ``trial`` reading's one name: whether a trial passed, read per case as the share of its usable trials that did.
-TRIAL_PASS_NAME = "passed"
+TRIAL_PASS_NAME = PASS_RATE_READING
 
 
 class ComparedCell(EvalDocumentModel):
@@ -2379,6 +2380,17 @@ class ComparisonFamily(EvalDocumentModel):
             "the first result, where a lean picked after the readings were seen would be a second look."
         ),
     )
+    primary_readings: list[str] = Field(
+        default_factory=list,
+        # Left out of the document while empty, so a family whose design declares none serializes as it did.
+        exclude_if=lambda readings: not readings,
+        description=(
+            "The readings the aspect's design declared its question is decided on (`AspectDesign.primary_readings`), "
+            "as it names them: this family is the contrasts on those alone, corrected together, and every other "
+            "reading it would have held is in `multiple_comparisons.exploratory`. Empty where none is declared, and "
+            "the family is every reading on the asked axes."
+        ),
+    )
     advice_bar: float | None = Field(
         default=None,
         gt=1.0,
@@ -2478,12 +2490,25 @@ class MultipleComparisons(EvalDocumentModel):
             "arms is tested and none may be claimed. None when families exist."
         ),
     )
+    # Left out of the document while unset, so a bundle whose design declares no primary readings serializes, and is
+    # fingerprinted, as it did.
+    exploratory: ComparisonFamily | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Where the aspect's design declares its primary readings (`families[0].primary_readings`): every other "
+            "reading the question's family would have held, each contrast against the control, corrected by Holm's "
+            "method as a family of its own at the same alpha. Reported as exploratory, a lead and never a decision: "
+            "no verdict, gate or call reads it. None where none are declared."
+        ),
+    )
 
 
 #: What a criterion is: ``aspect``, the aspect put to the campaign's question; ``control``, the arm every other arm is
-#: read against; ``margin``; ``bar``, one of the aspect's absolute bars; ``guardrail``, the margin of one of its judged
-#: guardrails; ``floor``, one of its floors.
-CriterionKind = Literal["aspect", "control", "margin", "bar", "guardrail", "floor"]
+#: read against; ``margin``; ``bar``, one of the aspect's absolute bars; ``primary_reading``, one of the readings its
+#: question is declared to be decided on; ``guardrail``, the margin of one of its judged guardrails; ``floor``, one of
+#: its floors.
+CriterionKind = Literal["aspect", "control", "margin", "bar", "primary_reading", "guardrail", "floor"]
 
 
 class LateCriterion(EvalDocumentModel):
@@ -2498,17 +2523,18 @@ class LateCriterion(EvalDocumentModel):
     """
 
     # Spelled out rather than through `CriterionKind`, which is this module's shorthand and no public name.
-    criterion: Literal["aspect", "control", "margin", "bar", "guardrail", "floor"] = Field(
+    criterion: Literal["aspect", "control", "margin", "bar", "primary_reading", "guardrail", "floor"] = Field(
         description=(
             "Which kind of criterion: `aspect` (the aspect put to the campaign's question), `control`, `margin`, "
-            "`bar`, `guardrail` (a judged guardrail's margin) or `floor`."
+            "`bar`, `primary_reading` (a reading the question is declared to be decided on), `guardrail` (a judged "
+            "guardrail's margin) or `floor`."
         )
     )
     name: str | None = Field(
         default=None,
         description=(
-            "Which one: a bar's measure, a guardrail's dimension, a floor's key (`Floor.key`). None for the aspect, the "
-            "control and the margin."
+            "Which one: a bar's measure, a primary reading as the design names it, a guardrail's dimension, a floor's "
+            "key (`Floor.key`). None for the aspect, the control and the margin."
         ),
     )
     # The two below are left out of the document when unset, so a criterion that is no floor serializes as before.
@@ -2574,7 +2600,7 @@ class ReadingScope(EvalDocumentModel):
         description=(
             "Each criterion this aspect's readings are judged by that was set after its first result was stored "
             "(`first_result_at`), or carries no time: the aspect itself and its control where a question asks it, "
-            "then its margin and bars, its guardrails' margins where no question does (under one they carry the "
+            "then its margin and bars, its primary readings where a question asks it, its guardrails' margins where no question does (under one they carry the "
             "aspect's time, which its entry names), and its floors. Every page, listing and page JSON reading this "
             "aspect names each once. It changes no reading. Empty when every criterion came first, or no result with "
             "an orderable time is stored yet."
@@ -2709,7 +2735,7 @@ def asks_a_question(declared: AspectDeclaration | None) -> bool:
 def late_criteria(declared: AspectDeclaration | None, first_result_at: str | None) -> list[LateCriterion]:
     """Each criterion ``declared`` judges the aspect's readings by that was set after the first of them was stored,
     or carries no time, in the order a page names them: the aspect and its control (where a question asks it), its
-    margin, its bars, its guardrails' margins (where no question asks it: under one they carry the aspect's time, which
+    margin, its bars, its primary readings (where a question asks it), its guardrails' margins (where no question asks it: under one they carry the aspect's time, which
     its line names), its floors.
 
     **Disclosed, never enforced** (owner, 2026-10-21 and 2026-10-23): a criterion set once its readings were visible
@@ -2751,6 +2777,10 @@ def late_criteria(declared: AspectDeclaration | None, first_result_at: str | Non
     if declared.margin is not None:
         timed.append(("margin", None, declared.margin_declared_at))
     timed += [("bar", bar.measure_id, asked) for bar in declared.design.bars]
+    # A primary reading scopes the question's decision family, so it is timed only under a question, and at the
+    # aspect's time, as its bars are: it is declared with them.
+    if asked_aspect:
+        timed += [("primary_reading", reading, asked) for reading in declared.design.primary_readings]
     if not asked_aspect:
         timed += [("guardrail", guard.dimension, asked) for guard in declared.design.guardrail_margins]
     timed += [("floor", floor.key, floor.declared_at or asked) for floor in declared.floors]
@@ -3350,6 +3380,9 @@ class AnalysisContextBundle(EvalDocumentModel):
     # Unmoved by case places: each trial's `case_place` (#1209) is additive and optional, read off the member runs'
     # frozen case lists, which the evidence already holds, and no part of a version 2 pre-image (`_ADDED_SINCE_V2`).
     # Nor is `case_lists_differ`, written only when those lists differ, a top-level field outside `_V2_FIELDS`.
+    # Unmoved by primary readings: `multiple_comparisons.exploratory`, a family's `primary_readings` and a late
+    # criterion of kind `primary_reading` are written only where the aspect's design declares primary readings, so a
+    # bundle whose design declares none is this shape byte for byte and its fingerprint stays put.
     schema_version: int = Field(
         default=66, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
     )

@@ -66,6 +66,7 @@ from threetears.evals.analysis.significance import (
 from threetears.evals.schema.campaign_upgrade import aware_instant
 from threetears.evals.kernel.declaration import (
     JUDGED_MERIT_AXIS,
+    PASS_RATE_READING,
     AspectDesign,
     MembershipChange,
     axis_in_question_scope,
@@ -79,6 +80,7 @@ from threetears.evals.kernel.metrics import (
     classifier_label_of,
     describe_reported_measure,
     goal_check_measure,
+    goal_check_of,
     is_latency_measure,
     materiality,
     reads_as_rate,
@@ -147,6 +149,12 @@ if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime i
 _NO_QUESTION_FAMILY = (
     "This campaign asks no question of this aspect, so every comparison it holds — each contrast against the "
     "control, on every reading on a merit axis — is corrected as one family."
+)
+#: Opens the exploratory family of an aspect whose design declares its primary readings.
+_EXPLORATORY_FAMILY = (
+    "Exploratory: these are the readings the question's axes cover beyond the primary readings its design declared. "
+    "They are corrected as a family of their own, apart from the decision, so a difference among them is a lead for "
+    "a later question and decides nothing."
 )
 _NO_CONTROL_TO_COMPARE_AGAINST = (
     "No control resolved, so there is no arm for a contrast to be tested against and no separation between arms is "
@@ -935,12 +943,20 @@ def _family_disclosure(
     looks: int | None = None,
     rereadable: bool = False,
     redrawn: RedrawnCells = RedrawnCells(),
+    exploratory: bool = False,
 ) -> str:
     """The sentence a writer quotes about one family, composed from what the family holds: under a plan of ``looks``
     looks, ``alpha`` is the level each look reads at, and what the intervals hold together is stated over the plan.
     It says how many of the comparison's cells recorded no answer and ran or run again (:func:`redrawn_sentence`),
-    where any did; and where the bet read it (``rereadable``), it closes on :data:`REREAD_SENTENCE`."""
-    asked = "the campaign holds" if campaign_wide else "this question asks about"
+    where any did; and where the bet read it (``rereadable``), it closes on :data:`REREAD_SENTENCE`. An aspect's
+    exploratory family beside its declared primary readings (``exploratory``) opens on :data:`_EXPLORATORY_FAMILY`."""
+    asked = (
+        "the campaign holds"
+        if campaign_wide
+        else "these exploratory readings hold"
+        if exploratory
+        else "this question asks about"
+    )
     if family_size == 0:
         sentence = f"No comparison {asked} carried a p, so it supports no separation between arms."
     else:
@@ -971,6 +987,8 @@ def _family_disclosure(
         sentence += f" {redrawn_sentence(*redrawn)}"
     if rereadable:
         sentence += f" {REREAD_SENTENCE}"
+    if exploratory:
+        return f"{_EXPLORATORY_FAMILY} {sentence}"
     return f"{_NO_QUESTION_FAMILY} {sentence}" if campaign_wide else sentence
 
 
@@ -1341,6 +1359,7 @@ def _corrected_family(
     redrawn: RedrawnCells = RedrawnCells(),
     primary: str | None = None,
     lean: Literal["better", "worse"] | None = None,
+    exploratory: bool = False,
 ) -> ComparisonFamily:
     """Correct one family's tests together, and read each comparison's verdict and interval off the result.
 
@@ -1396,6 +1415,8 @@ def _corrected_family(
         setting, not on the t test). None reads at α.
     :param rereadable: Whether the aspect is a quick-path comparison, read again as cases are appended, so the comparisons the mixture bet read are
         corrected as above and the disclosure says what that lets a reader do (:data:`REREAD_SENTENCE`).
+    :param exploratory: Whether this is the exploratory family beside an aspect's declared primary readings, which its
+        disclosure says (:data:`_EXPLORATORY_FAMILY`); corrected exactly as any other family, on its own.
     :return: The corrected family.
     """
     if primary is not None and rereadable and aspect is not None:
@@ -1537,16 +1558,58 @@ def _corrected_family(
             looks=planned,
             rereadable=rereadable and any(one.bet_samples is not None for one in tested),
             redrawn=redrawn,
+            exploratory=exploratory,
         ),
     )
 
 
 def _question_primary(declared: AspectDeclaration | None) -> str | None:
     """The reading an asked question is decided on: its first grader's (the design's ``measure_order``, which an eval
-    files in the order it lists its graders); None where no question is asked or no order is filed."""
+    files in the order it lists its graders); None where no question is asked or no order is filed, and where the
+    design declares its primary readings (:func:`_declared_primaries`), which then decide it instead."""
     if declared is None or not asks_a_question(declared) or not declared.design.measure_order:
         return None
+    if declared.design.primary_readings:
+        return None
     return declared.design.measure_order[0]
+
+
+def _declared_primaries(declared: AspectDeclaration | None) -> tuple[str, ...]:
+    """The readings an asked question is declared to be decided on (``AspectDesign.primary_readings``), in declared
+    order; empty where none is declared or no question is asked, where every asked reading is in the decision family."""
+    if declared is None or not asks_a_question(declared):
+        return ()
+    return tuple(declared.design.primary_readings)
+
+
+def _names_a_primary(reading: tuple[ComparisonReading, str], primaries: Collection[str]) -> str | None:
+    """The declared primary reading ``reading`` is, as the design names it, or None: the overall pass rate by
+    :data:`~threetears.evals.kernel.declaration.PASS_RATE_READING`, a goal-state check by its verbatim text (or the
+    name the bundle reads its rate under), and any other measure or judged dimension by its name."""
+    kind, name = reading
+    if kind == "trial":
+        return PASS_RATE_READING if PASS_RATE_READING in primaries else None
+    if name in primaries:
+        return name
+    check = goal_check_of(name) if kind == "measure" else None
+    return check if check is not None and check in primaries else None
+
+
+def _primary_disclosure_of(family: ComparisonFamily, primaries: Sequence[str], untested: Sequence[str]) -> str:
+    """The decision family's disclosure, opened by the readings its question was declared to be decided on and closed
+    by any of them no contrast carried."""
+    listed = ", ".join(primaries)
+    sentence = (
+        f"The question is decided on the primary readings its design declared ({listed}) alone; every other reading "
+        f"it asks about is exploratory, corrected in a family of its own, and decides nothing. {family.disclosure}"
+    )
+    if untested:
+        one = len(untested) == 1
+        sentence += (
+            f" {', '.join(untested)} {'was' if one else 'were'} declared primary and no contrast carried "
+            f"{'it' if one else 'them'}, so the question is decided without {'it' if one else 'them'}."
+        )
+    return sentence
 
 
 def _question_lean(
@@ -1678,6 +1741,13 @@ def multiple_comparisons(
     The guardrails are read over the same pairs and the same per-case values, and kept out of every
     family: each is decided on its own (:func:`_guardrails`), so no capability gain can offset one.
 
+    **A design declaring its primary readings is decided on those alone** (``AspectDesign.primary_readings``, under an
+    asked question): the question's family is the contrasts on the readings it names (the pass rate only where it
+    names it), corrected together, and every other reading the family would have held is read in the aspect's
+    exploratory family (``MultipleComparisons.exploratory``), corrected by Holm's method on its own, at the same α,
+    and never part of the decision. Each family's intervals are at ``1 − α/m`` over its own ``m``. A primary reading no
+    contrast carried is named in the decision family's disclosure. With none declared, nothing here changes.
+
     **The overall pass rate joins the question's family whenever a question is asked**, with a margin (how far the
     pass rate may fall) or with none (a superiority question, its drop read against zero): either way the pass rate is
     a hypothesis the question asks and its family grows by one, every adjusted p in it moving with it, so a gate and a
@@ -1720,8 +1790,9 @@ def multiple_comparisons(
     :param redrawn: How many of the comparison's cells recorded no answer and ran or run again, and how many of those
         were cut while they ran (:func:`~threetears.evals.analysis.bundle.trials.redrawn_cells`), which every family
         says where any did (:func:`redrawn_sentence`).
-    :return: The aspect's question's family; the exploratory family over every reading when no question is
-        asked; or none, with the reason, when no control resolved. Beside it, every guardrail decided for each arm
+    :return: The aspect's question's family (with declared primary readings, those alone, and the rest in
+        ``exploratory``); the exploratory family over every reading when no question is asked; or none, with the
+        reason, when no control resolved. Beside it, every guardrail decided for each arm
         against the control, and the floors' per-case values; with no control, each pair of arms' pass rate per case
         instead (:func:`_choice_contrasts`), what a choice reads.
     """
@@ -1790,11 +1861,8 @@ def multiple_comparisons(
             return _measure_range(catalog[name])
         return _TRIAL_PASS_RANGE if kind == "trial" else judged_ranges.get(name)
 
-    families = []
-    for family_aspect, axes in scopes:
-        readings = _family_readings(axes, catalog, measures_judged)
-        if pass_rate_asked and family_aspect is not None:
-            readings[("trial", TRIAL_PASS_NAME)] = True
+    def tested_on(readings: dict[tuple[ComparisonReading, str], bool]) -> list[_Tested]:
+        """Every contrast against the control on ``readings``, one family's, each tested and uncorrected."""
         tested: list[_Tested] = []
         for reading in sorted(readings):
             for control_key, contrast_key in sorted(pairs, key=lambda pair: (pair[0][1], pair[1][0])):
@@ -1841,16 +1909,60 @@ def multiple_comparisons(
                         rate=_is_rate(reading, catalog, judged_ranges),
                     )
                 )
-        family = _corrected_family(
-            family_aspect,
-            axes,
-            tested,
-            looks=planned_looks,
-            rereadable=reread_order is not None,
-            redrawn=redrawn,
-            primary=_question_primary(declared) if family_aspect is not None else None,
-            lean=_question_lean(declared, first_result_at),
-        )
+        return tested
+
+    primaries = _declared_primaries(declared)
+    families = []
+    exploratory: ComparisonFamily | None = None
+    for family_aspect, axes in scopes:
+        readings = _family_readings(axes, catalog, measures_judged)
+        if pass_rate_asked and family_aspect is not None:
+            readings[("trial", TRIAL_PASS_NAME)] = True
+        if primaries and family_aspect is not None:
+            # Declared primary readings are the decision family; every other asked reading is a lead, corrected in a
+            # family of its own and never in the decision's.
+            decided = {reading: higher for reading, higher in readings.items() if _names_a_primary(reading, primaries)}
+            leads = {reading: higher for reading, higher in readings.items() if reading not in decided}
+            tested = tested_on(decided)
+            carried = {_names_a_primary((one.comparison.reading, one.comparison.name), primaries) for one in tested}
+            family = _corrected_family(
+                family_aspect,
+                axes,
+                tested,
+                looks=planned_looks,
+                rereadable=reread_order is not None,
+                redrawn=redrawn,
+                lean=_question_lean(declared, first_result_at),
+            )
+            family = family.model_copy(
+                update={
+                    "primary_readings": list(primaries),
+                    "disclosure": _primary_disclosure_of(
+                        family, primaries, [name for name in primaries if name not in carried]
+                    ),
+                }
+            )
+            exploratory = _corrected_family(
+                family_aspect,
+                axes,
+                tested_on(leads),
+                looks=planned_looks,
+                rereadable=reread_order is not None,
+                redrawn=redrawn,
+                exploratory=True,
+            )
+        else:
+            tested = tested_on(readings)
+            family = _corrected_family(
+                family_aspect,
+                axes,
+                tested,
+                looks=planned_looks,
+                rereadable=reread_order is not None,
+                redrawn=redrawn,
+                primary=_question_primary(declared) if family_aspect is not None else None,
+                lean=_question_lean(declared, first_result_at),
+            )
         if reread_order is not None:
             family = _advised(family, tested, _question_advice(declared))
         families.append(family)
@@ -1879,7 +1991,7 @@ def multiple_comparisons(
         if values[control_key].get(reading) and values[contrast_key].get(reading)
     ]
     return (
-        MultipleComparisons(families=families),
+        MultipleComparisons(families=families, exploratory=exploratory),
         _guardrails_of(guardrail_readings, checks),
         [contrast for contrast in floor_contrasts if contrast is not None],
     )
@@ -2097,8 +2209,10 @@ def reading_scope(
 
     The same rule the family is scoped by (:func:`~threetears.evals.kernel.declaration.axis_in_question_scope` over
     :func:`~threetears.evals.analysis.bundle.schema.question_axes`), so a reading is exploratory exactly when the
-    family could not test it. A criterion set after the aspect's first result labels nothing: it is disclosed with its
-    time (:func:`~threetears.evals.analysis.bundle.schema.late_criteria`). ``looks`` is :func:`aspect_looks`'.
+    family could not test it; where the design declares its primary readings, every reading that is none of them is
+    exploratory too, as the decision family tests only those (:func:`multiple_comparisons`). A criterion set after the
+    aspect's first result labels nothing: it is disclosed with its time
+    (:func:`~threetears.evals.analysis.bundle.schema.late_criteria`). ``looks`` is :func:`aspect_looks`'.
     """
     late = late_criteria(declared, first_result_at)
     axes = question_axes(declared)
@@ -2106,6 +2220,7 @@ def reading_scope(
         return ReadingScope(
             questions_declared=False, late_criteria=late, disclosure=exploratory_disclosure(declared), looks=looks
         )
+    primaries = _declared_primaries(declared)
     return ReadingScope(
         questions_declared=True,
         late_criteria=late,
@@ -2113,12 +2228,20 @@ def reading_scope(
         exploratory_measures=sorted(
             name
             for name, descriptor in catalog.items()
-            if not descriptor.guardrail and not axis_in_question_scope(descriptor.merit_axis, axes)
+            if not descriptor.guardrail
+            and (
+                not axis_in_question_scope(descriptor.merit_axis, axes)
+                or (primaries and not _names_a_primary(("measure", name), primaries))
+            )
         ),
         exploratory_dimensions=sorted(
             measure.name
             for measure in measures_judged
-            if measure.axis == "capability" and not axis_in_question_scope(JUDGED_MERIT_AXIS, axes)
+            if measure.axis == "capability"
+            and (
+                not axis_in_question_scope(JUDGED_MERIT_AXIS, axes)
+                or (primaries and not _names_a_primary(("judged", measure.name), primaries))
+            )
         ),
     )
 

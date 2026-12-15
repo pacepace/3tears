@@ -185,6 +185,7 @@ _LATE_NOUNS: dict[CriterionKind, str] = {
     "control": "control",
     "margin": "margin",
     "bar": "bar",
+    "primary_reading": "primary reading",
     "guardrail": "guardrail margin",
     "floor": "floor",
 }
@@ -714,10 +715,13 @@ def _aspects_cell(names: Sequence[str], total: int) -> str:
 
 
 def _criterion_words(bundle: AnalysisContextBundle, late: LateCriterion, forms: PageForms) -> str:
-    """Which criterion of its kind ``late`` is, as a row names it: a bar by its measure, a guardrail by its dimension,
-    a floor by what it says, in the page's forms."""
+    """Which criterion of its kind ``late`` is, as a row names it: a bar by its measure, a primary reading as its
+    design names it (a measure by its name), a guardrail by its dimension, a floor by what it says, in the page's
+    forms."""
     if late.criterion == "bar" and late.name is not None:
         return measure_name_of(bundle, late.name)
+    if late.criterion == "primary_reading" and late.name is not None:
+        return measure_name_of(bundle, late.name) if late.name in bundle.measure_catalog else late.name
     if late.criterion == "guardrail" and late.name is not None:
         return judged_name(late.name)
     if late.criterion == "floor" and bundle.declared is not None:
@@ -728,8 +732,13 @@ def _criterion_words(bundle: AnalysisContextBundle, late: LateCriterion, forms: 
 
 
 def _criterion_noun(kind: CriterionKind, what: str) -> str:
-    """A criterion as its row names it: ``aspect``, ``control``, ``margin``, ``bar on cost``, ``guardrail margin on
-    tone``, ``floor that no pass rate drops by more than 10 points``."""
+    """A criterion as its row names it: ``aspect``, ``control``, ``margin``, ``bar on cost``, ``primary reading
+    accuracy``, ``guardrail margin on tone``, ``floor that no pass rate drops by more than 10 points``."""
     if kind in ("aspect", "control", "margin") or not what:
         return kind
-    return {"bar": f"bar on {what}", "guardrail": f"guardrail margin on {what}", "floor": f"floor that {what}"}[kind]
+    return {
+        "bar": f"bar on {what}",
+        "primary_reading": f"primary reading {what}",
+        "guardrail": f"guardrail margin on {what}",
+        "floor": f"floor that {what}",
+    }[kind]
