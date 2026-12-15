@@ -206,10 +206,13 @@ class TestLazySurface:
         shadowed = [n for n in nats_pkg.__all__ if isinstance(getattr(nats_pkg, n, None), ModuleType)]
         assert not shadowed, f"public names shadowed by their submodule: {shadowed}"
 
-    def test_dir_advertises_the_lazy_names(self) -> None:
-        """tab-completion and introspection should see the deferred surface."""
-        listed = set(dir(nats_pkg))
-        assert _declared_lazy_names() <= listed
+    def test_dir_lists_only_the_names_it_holds(self) -> None:
+        """``dir()`` lists no lazily served name before it is read: freezegun's start reads every name ``dir()`` lists
+        of every loaded module, so a listed one is imported, on the fake clock, by whichever freeze reads it first
+        (``tests/enforcement/test_lazy_names_unlisted.py``). It replaces the check that ``dir()`` listed the lazy
+        names, so nothing here sees what tab completion and introspection offer before a name is read: only the
+        names the package holds."""
+        assert set(dir(nats_pkg)) == set(vars(nats_pkg))
 
 
 class TestSubmoduleNameCollision:

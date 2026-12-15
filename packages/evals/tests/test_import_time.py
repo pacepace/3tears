@@ -75,11 +75,16 @@ def test_each_ladder_name_is_served_from_the_module_defining_it(name: str) -> No
 
 
 def test_the_root_declares_the_ladder_and_no_more_than_ten_names_of_it() -> None:
+    """The root's ``__all__`` is the ladder and at most ten names of it, and the root holds each.
+
+    Each name is read by name: ``dir()`` lists a lazily served one only once read (a freeze's start reads every name
+    ``dir()`` lists, ``tests/enforcement/test_lazy_names_unlisted.py``).
+    """
     ladder = [name for name in threetears.evals.__all__ if name not in PACKAGE_METADATA]
 
     assert sorted(ladder) == sorted(LADDER)
     assert len(ladder) <= 10
-    assert set(LADDER) <= set(dir(threetears.evals))
+    assert all(hasattr(threetears.evals, name) for name in LADDER)
 
 
 def test_a_name_the_root_does_not_serve_is_refused_as_any_module_refuses_it() -> None:

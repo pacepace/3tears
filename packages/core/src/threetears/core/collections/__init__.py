@@ -104,10 +104,6 @@ def __getattr__(name: str) -> object:
     return value
 
 
-def __dir__() -> list[str]:
-    return sorted({*globals(), "DerivedCollection"})
-
-
 __all__ = [
     "SalienceDecay",
     "BOOL_TYPE",

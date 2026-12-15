@@ -417,12 +417,3 @@ def __getattr__(name: str) -> object:
     value: object = getattr(import_extras_module(module_name), attr)
     globals()[name] = value
     return value
-
-
-def __dir__() -> list[str]:
-    """include lazy attributes in ``dir()`` output.
-
-    :return: sorted union of materialized globals and lazy names
-    :rtype: list[str]
-    """
-    return sorted(set(globals()) | set(_LAZY))

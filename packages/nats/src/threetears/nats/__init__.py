@@ -14,7 +14,7 @@ deliberately eager: those modules cost nothing.
 
 .. note::
    when this package requires python >= 3.15, delete ``_LAZY_SUBMOD_ATTRS``,
-   ``_LazyReexportModule``, ``__getattr__``, ``__dir__`` and the
+   ``_LazyReexportModule``, ``__getattr__`` and the
    ``TYPE_CHECKING`` block, and simply prefix each of those plain imports with PEP
    810's ``lazy`` keyword instead. ``_LazyReexportModule`` goes with them:
    a ``lazy from`` binds the name at the import statement, restoring the
@@ -437,10 +437,6 @@ def __getattr__(name: str) -> object:
     value = getattr(module, name)
     globals()[name] = value  # cache: __getattr__ will not fire again for this name
     return value
-
-
-def __dir__() -> list[str]:
-    return sorted({*globals(), *_LAZY_ATTR_TO_SUBMOD})
 
 
 __all__ = [

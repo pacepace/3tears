@@ -112,10 +112,13 @@ class TestLazySurfaceConsistency:
         else:
             raise AssertionError("expected AttributeError")
 
-    def test_dir_includes_lazy_names(self) -> None:
-        listing = dir(core)
-        assert "DataStore" in listing
-        assert "BaseCollection" in listing
+    def test_dir_lists_only_the_names_it_holds(self) -> None:
+        """``dir()`` lists no lazily served name before it is read: freezegun's start reads every name ``dir()`` lists
+        of every loaded module, so a listed one is imported, on the fake clock, by whichever freeze reads it first
+        (``tests/enforcement/test_lazy_names_unlisted.py``). It replaces the check that ``dir()`` listed the lazy
+        names, so nothing here sees what tab completion and introspection offer before a name is read: only the
+        names the package holds."""
+        assert set(dir(core)) == set(vars(core))
 
 
 class TestImportCost:
@@ -165,6 +168,7 @@ class TestLazySubpackageConsistency:
         with pytest.raises(AttributeError, match="definitely_not_an_attribute"):
             getattr(package, "definitely_not_an_attribute")
 
-    def test_dir_includes_lazy_names(self, package_name: str) -> None:
+    def test_dir_lists_only_the_names_it_holds(self, package_name: str) -> None:
+        """as the core package's own test, for each lazy subpackage."""
         package = importlib.import_module(package_name)
-        assert set(package.__all__) <= set(dir(package))
+        assert set(dir(package)) == set(vars(package))

@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
+
+**Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,
+`security` and `utils`, `threetears.nats`, `threetears.mcp`, `threetears.evals`, and
+`threetears.agent`'s `identity`, `intention`, `knowledge`, `memory` and `tools`) no longer define `__dir__`, so `dir()`
+lists the names a package holds and a lazily served one appears once it is first read. freezegun's start reads every
+name `dir()` lists of every loaded module, so each listed name was imported by whichever freeze read it first, under
+its fake clock.
+
+**Consumers:** imports, attribute access and `__all__` are unchanged. Code or tooling that read `dir()` to enumerate a
+package's public names (tab completion, introspection) sees a lazily served one only after it is read: read `__all__`. `threetears.mcp` lists its grant-store
+names only where its `grants` extra is installed.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until

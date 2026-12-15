@@ -57,10 +57,17 @@ def __getattr__(name: str) -> object:
         globals()[name] = value          # cache: __getattr__ fires once per name
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_LAZY))
 ```
+
+No `__dir__`: `dir()` lists only the names the package holds, and a lazily
+served name appears once read. Amended 2026-12-15: the pattern first had a
+`__dir__` listing every `_LAZY` name, for tab completion. freezegun's start
+reads every name `dir()` lists of every loaded module, so each listed name
+was imported by whichever freeze read it first, on the fake clock, and the
+test suite resolved every one at the session's start to stop that. That
+import ran outside any test, so testament keyed every unit test on every
+lazily served module. `tests/enforcement/test_lazy_names_unlisted.py`
+holds every lazy package to this.
 
 Rationale:
 
