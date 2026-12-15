@@ -44,7 +44,7 @@ runners, not this machine, so one after another only adds their waits up. A red 
 status and stops what is still running: a local red at once, a pool red when the local step running
 as it arrives ends.
 
-`check-all.sh` also runs the two suites CI's `check` job runs beside the unit suite:
+`check-all.sh` also runs the two suites CI's `static` job runs beside the unit suite:
 `./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp
 extra on exactly the mcp and fastmcp floors they declare, overlaid on the locked environment; 3tears
 supports MCP SDK 2.x only) and `./scripts/test-otel-floor.sh` (observe's OpenTelemetry tests at its
