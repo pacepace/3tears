@@ -64,7 +64,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from types import MappingProxyType
 from typing import Any, NamedTuple, Self
@@ -79,6 +79,7 @@ from threetears.evals.schema.models import (
     JudgeCutShort,
     JudgedArtifact,
     JudgeEvidence,
+    ClaimEvidence,
     LabelKey,
     RoleUsage,
     RubricDim,
@@ -97,6 +98,7 @@ from threetears.evals.schema.completion import BoundCompletionClient, FailureOwn
 from threetears.evals.kernel.capped_completion import call_ceiling
 from threetears.evals.kernel.usage_capture import CallUsage, RoleUsageLedger, blended_cost
 from threetears.evals.kernel.claims.web import QUERY_UNIT, SearchBill
+from threetears.evals.kernel.unit_rubric import cut_units, unit_judge_evidence
 from threetears.evals.run.judge import (
     CANNOT_TELL,
     JUDGE_CALL_ATTEMPTS,
@@ -565,6 +567,9 @@ class JudgeRequest(NamedTuple):
     #: rendered from; ``None`` where it names nothing, and the call is keyed by its prompt. Bound around the call, so
     #: a recorded replay matches it on these and a word printed differently on the page moves no recording.
     input_key: Mapping[str, Any] | None = None
+    #: The unit of the cell's cut the call asks about, for a unit-scoped dimension's call
+    #: (:meth:`JudgeService.unit_requests`); ``None`` for a call about the whole cell.
+    unit: int | None = None
 
 
 def _criterion(dim_id: str, scale: RubricScale) -> dict[str, Any]:
@@ -824,6 +829,44 @@ class JudgeService:
             document=context.judged_artifact is JudgedArtifact.DOCUMENT,
             inputs=_asked(context, include_goal_outcomes=True),
         )
+
+    def unit_requests(
+        self, dims: Sequence[RubricDim], context: JudgeContext, claims: ClaimEvidence
+    ) -> list[JudgeRequest]:
+        """Each unit-scoped dimension's calls over one cell, one per unit of its cut, built and not sent.
+
+        Each is the dimension's ordinary call (:meth:`dimension_request`) over what its judge reads of one unit
+        (:func:`~threetears.evals.kernel.unit_rubric.unit_judge_evidence`), worded as a document whatever the kind
+        declares: a unit is text read against the cell's case material, never a transcript. So its criterion, config
+        id and label key are a rubric dimension's, and a judge case over the same evidence asks the same call.
+
+        :param dims: The template's unit dimensions (``EvalTemplate.unit_rubric``).
+        :param context: The cell's judge context, whose evidence's subject and case material each unit is read against.
+        :param claims: The cell's claim evidence, whose segments the host cut into units.
+        :return: Each call, the dimensions in order and each one's units in order, carrying its unit.
+        """
+        units = cut_units(claims)
+        return [
+            self.dimension_request(
+                dim,
+                replace(
+                    context,
+                    judged_artifact=JudgedArtifact.DOCUMENT,
+                    judge_evidence=unit_judge_evidence(context.judge_evidence, claims, unit),
+                ),
+            )._replace(unit=unit)
+            for dim in dims
+            for unit in units
+        ]
+
+    def unit_judge_config_ids(self, dims: Sequence[RubricDim]) -> dict[str, str]:
+        """What asks each unit-scoped dimension's units: its config's id and reply format, or the built-in prompt's
+        identity, as its calls are worded (a document's).
+
+        :param dims: The template's unit dimensions.
+        :return: ``{dim: config id or builtin id}``.
+        """
+        return self.judge_config_ids(dims, judged_artifact=JudgedArtifact.DOCUMENT)
 
     def floor_requests(
         self, rubric: Sequence[RubricDim], *, intent: str, judged_artifact: JudgedArtifact
