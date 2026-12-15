@@ -250,7 +250,8 @@ fi
 # database cannot behave differently there than on PostgreSQL, which the suite above always runs. So they run when
 # asked (--yugabyte), at the boundary (THREETEARS_GATE=boundary: check-all.sh --boundary, before a pull request into
 # develop or main), or when this branch's changes reach the database (scripts/gate_scope.py says which paths do and
-# why it compares against the nearest long-lived branch). CI's nightly run takes them over develop and evals/main.
+# why it compares against the nearest long-lived branch). CI's nightly takes them over develop and evals/main, once its
+# workflow is on develop (docs/testing.md, "YugabyteDB at the boundary").
 if [ -n "$pool_route" ] && [ ${#FOLLOW_SUITES[@]} -gt 0 ]; then
     yugabyte_run=""
     if [ -n "$YUGABYTE" ]; then

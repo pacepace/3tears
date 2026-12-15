@@ -17,8 +17,8 @@ develop: a branch cut from ``evals/main`` holds thousands of commits develop lac
 
 A changed test file counts when it marks a test ``integration`` wherever it lives, read by
 ``scripts/integration_marks.py`` (the one reading of that mark the suite's own selection uses). What it cannot see: SQL
-composed inside a package's collection or store modules outside the paths below. The nightly run over develop and
-evals/main covers those within a day.
+composed inside a package's collection or store modules outside the paths below. The boundary run catches those, and
+CI's nightly over develop and evals/main once its workflow is on develop (docs/testing.md, "YugabyteDB at the boundary").
 
 Standard library only, and no syntax newer than Python 3.11: the script runs whatever ``python3`` is on PATH.
 """
