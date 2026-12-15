@@ -63,6 +63,18 @@ steps = [["uv", "sync", "--frozen", "--extra", "vision", "--quiet"]]
 # Release tags (and the trees they point at) go with the tree, so tests that read a release from git run on the pool.
 tags = ["v[0-9]*"]
 
+# The enforcement gates' scan memo (gitignored), which a test's reads and writes no longer leave without a tier-2 key
+# (`no_key2 (untracked)`). It is a memo store as testament means one: on every lookup it re-reads and re-hashes the
+# tracked files an entry was built from and keys the entry by their content, never a name, timestamp or version
+# (threetears.enforcement.common.scan_cache: ScanCache.memoised through ScanInputs.key, ScanCache.per_file by each
+# file's bytes, ImportIndex by each module's bytes), under a key of the code that computed it; a partial or corrupt
+# store reads as empty. Those tracked reads key the result, so the memo's own reads add nothing a key needs. A store
+# that trusts its own entries would let tier 2 serve a stale pass: never list one here. Results keyed past it are a
+# tier-2 class of their own, granted apart (`testament cache serve2 --memo`). Owner ruling 2026-12-15. Needs testament
+# 0.113.0 or later on the pool and every client: an older one refuses this manifest.
+[cache]
+memo = [".cache/enforcement-scans/**"]
+
 # The unit suite. `default_for_paths`: a path that more than one suite could take (each collects
 # packages/ and tests/, split by marker) runs here, as do options with no path (`-- -k foo`).
 [suites.default]
