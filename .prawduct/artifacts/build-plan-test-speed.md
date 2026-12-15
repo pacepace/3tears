@@ -4,7 +4,7 @@ version: 1
 scope: test-speed
 branch: chore/test-speed
 base: evals/main
-partition: "Chunks 01-04 in parallel: 01 by the main session on chore/test-speed; 02, 03 and 04 each by one Opus builder in an isolated worktree reset to chore/test-speed's tip after this plan's commit. The main session integrates their branches on chore/test-speed, runs the Critic per chunk and the boundary suite, and merges into evals/main. Chunks 05 and 06 follow in a later session, after 01-02 land (06 per the ruling's order)."
+partition: "Chunks 01-04 in parallel: 01 by the main session on chore/test-speed; 02, 03 and 04 each by one Opus builder in an isolated worktree reset to chore/test-speed's tip after this plan's commit. The main session integrates their branches on chore/test-speed, runs the Critic per chunk and the boundary suite, and merges into evals/main. Chunks 05 and 06 follow in a later session, after 01-02 land (06 per the ruling's order). Chunk 07 (owner ruling 2026-12-15, testament areas) by one Opus builder in an isolated worktree once Chunk 01's review clears, since it changes the same gate script."
 last_validated: 2026-12-15
 ---
 
@@ -117,3 +117,29 @@ merging into `develop` or `main`; a release.
 
 - A suite (or mark) for production-size and Chromium render-check tests, run at the boundary and nightly, not on
   every merge into `evals/main`; the enforcement tests that hold the suite selection updated with it.
+
+### Chunk 07: the integration suites run only the areas a change reaches
+
+Owner ruling 2026-12-15 (testament areas). Tier 2 serves no integration suite (it never has a prior: these tests talk to
+live services), so a declared area is the only change-based selection they can have. The unit suite stays on tier 2.
+
+- `.testament.toml`: the `integration`, `integration_timing`, `integration_yugabyte` and `integration_yugabyte_timing`
+  suites get table-form areas, one per package that holds integration tests (plus the repo's own `tests/integration`).
+  Each area's `inputs` is the package's own tree, plus every intra-family package it depends on transitively (read from
+  each `pyproject.toml`'s `dependencies`), plus every package registering a `threetears.collections` entry point.
+  `threetears.core.collections.load_declared_collections()` imports those modules at runtime, with no edge in the
+  source. Each suite's `[selection] ignore` lists the paths no area's inputs reach: `packages/evals/**`, docs, and the
+  governance records. A shared harness path (`conftest.py`, `tests/pg_template.py`, `uv.lock`, `.testament.toml`) is
+  deliberately left unclaimed, so changing it runs every area.
+- The areas are generated, never hand-edited: a script writes them from the pyproject files, and an enforcement test
+  fails when `.testament.toml` and the dependency graph disagree. The suites' `time --by area` reports keep working.
+- `scripts/test-integration.sh`: the per-merge gate passes `--changed-since <merge-base with the nearest long-lived
+  branch>`, the same base `scripts/gate_scope.py` finds. `THREETEARS_GATE=boundary` (`check-all.sh --boundary`), a
+  new `--all`, and CI's integration and YugabyteDB jobs run every area. A change that selects no test is a pass
+  that says so, never an exit-5 red.
+- Tests: the generator against a fixture graph (a transitive dependency, an entry-point package, an ignored package);
+  the enforcement test; `tests/test_test_integration_script.py` for `--changed-since` on the per-merge path and its
+  absence at the boundary, under `--all`, and on a docs-only change.
+- Verification: `testament areas check --suite integration` over a window it can read (`--since 1d`). It is
+  informational only, because its footprints read the batch process, not the test
+  (brookstalley/testament#1603). The boundary and nightly full runs catch anything the declared inputs miss.
