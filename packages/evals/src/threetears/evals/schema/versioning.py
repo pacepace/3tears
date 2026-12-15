@@ -725,7 +725,14 @@ CORE_SCHEMA_VERSION: int = 15
 #:   digest; a bundle's tally fingerprint leaves the field out while empty. A tally stored before it reads empty, and a
 #:   re-tally of its grade fills it. An older build reads it under its newer-minor tolerance and writes it back.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 35
+#: - **v15.36** — an out-of-run ledger row can be a provider's unit other than a model call:
+#:   ``OutOfRunSpend.provider_unit`` (default None, left out while None), ``query`` for a search a claims re-check
+#:   sent to the host's web search port, the row's ``model`` then naming the port's identity. A row with one carries no
+#:   tokens. Its cost, ceiling and cap read as every row's, so an out-of-run total counts it as it counts a call. In no
+#:   identity, key, label key or digest. A row stored before it is a model call, as it always was. An older build reads
+#:   it under its newer-minor tolerance and writes it back.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 36
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

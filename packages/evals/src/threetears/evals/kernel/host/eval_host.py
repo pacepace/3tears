@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from threetears.evals.schema.completion import BoundCompletionClient, ModelListing, ProviderFailureDescriber
     from threetears.evals.schema.models import EvalTemplate
     from threetears.evals.kernel.storage import EvalStorage
+    from threetears.evals.schema.web_search import WebSearch
 
 #: The apparatus roles the engine asks a host for a completion client in. ``judge`` scores a cell,
 #: ``simulator`` plays the other side of a conversation, ``analysis`` was the retired memo writer's (the engine asks
@@ -310,6 +311,10 @@ class EvalHost:
         authored judge case's verdict is its author's label). ``None`` for a host that vouches for no
         one, and those operations then refuse every call: the engine never takes a verdict as a person's on a
         caller's word.
+    :ivar web_search: The host's web search port (:class:`~threetears.evals.schema.WebSearch`), which an engine
+        operation searching the web after a run reads from here: a claims re-check
+        (:func:`~threetears.evals.ops.claim_rechecks.claim_recheck`). A run's own claims grading takes its port from
+        the run's wiring, not from here. ``None`` for a host that offers no search, and those operations then refuse.
     """
 
     profile: HostProfile
@@ -321,6 +326,7 @@ class EvalHost:
     clients: CompletionClients | None = None
     template_checks: TemplateChecks | None = None
     attests_person: AttestsPerson | None = None
+    web_search: WebSearch | None = None
 
     def completion_clients(self, purpose: str) -> CompletionClients:
         """The host's client factory, or a refusal naming what needed one.

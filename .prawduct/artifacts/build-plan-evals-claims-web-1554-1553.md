@@ -102,17 +102,17 @@ re-check stores each claim's outcome by result and claim position, so a host can
    or the truth step again and never reads the run's grade's windows. Its web step is `WebChecker.check`, so the
    budget is spread across units as in Chunk 01. The cell's stored grade is read only; nothing on the result or the
    trace is written.
-9. **Stored as a new core type** `eval_claim_recheck` (`ClaimRecheck`, core minor 15.36): one document per re-check
-   per cell, holding the re-check's id (its job's), the result, run, arm (variant key) and criterion, the grade's
-   fingerprint and evidence digest, the judge model, the search port's identity, the web budget and the web step's
-   definition digest, each re-checked claim (its place, the grade's web state, the new outcome) and the web records
-   and calls the step made, its `web_loss`, and what it cost. Per cell, so a document is bounded by the budget's own
-   window bound (`CLAIM_WINDOW_BYTES`), never by how many cells a re-check spans. Not reachable from a campaign's
-   export (listed as not reachable, with why): it is a reading of the instrument after the fact, which no analysis
-   reads.
-10. **The reading is per arm** (`claim_recheck_get`, and the job's result): per variant key, the cells and claims
-    re-checked, moved to supported (the web stated it true, which a grade reads `true_ungrounded`), moved to
-    contradicted, and left unverifiable, that last split into inconclusive, skipped (the budget or the cap) and lost.
+9. **The reading is the job's result, not a new core type** (revised while building, from a new
+   `eval_claim_recheck` doc type at 15.36): an action job's record (`EvalActionJob`, a Kept core type every build
+   reads) already stores its typed result, and `job_poll` serves it, so the re-check's reading (`ClaimRecheckReading`)
+   is stored there beside the grades and never over them, with no new doc type, storage door or export rule. It holds,
+   per cell, the result, run and arm, the web step's definition digest, and each claim asked about by its place in the
+   grade under its outcome; not the web records' windows, which would make one document grow with the campaign. A host
+   measuring the re-check against claims whose truth it knows joins on (result, claim place). No `claim_recheck_get`:
+   the action is polled as `claim_read_repeat` and `result_regrade_claims` are.
+10. **The reading is per arm**: per variant key, the cells and claims re-checked, moved to supported (the web stated
+    it true, which a grade reads `true_ungrounded`), moved to contradicted, and left unverifiable, that last split into
+    inconclusive, skipped (the budget or the cap) and lost.
 11. **The search port is the host's** (`EvalHost.web_search`, optional, default None): the action layer had none, and
     a re-check with no port is refused by name before anything is read or spent.
 12. **Priced and capped as out-of-run spend:** the caller names `max_recheck_cost_usd`, refused above the host's
@@ -124,17 +124,23 @@ re-check stores each claim's outcome by result and claim position, so a host can
     search as a row whose `model` is the port's identity and whose new `provider_unit` is `query` (core 15.36), as a
     run's own ledger counts a search.
 
+13. **Flat parameters**: the catalogue takes no nested model, so the web budget is five `recheck_*` parameters, built
+    into a `WebBudget` (refused by name when no criterion could declare it).
+14. **The jobs conformance kit holds the action to a happy path** (every engine spend action has one): a graded copy of
+    the sample's run, as `claim_read_repeat`'s, re-checked on the host's own port. A host running the kit with no
+    `EvalHost.web_search` sees that case refused until it wires one; the CHANGELOG says so to consumers.
+
 - `packages/evals/src/threetears/evals/kernel/claims/recheck.py` (new): the re-checkable claims, a cell's worst case,
-  and one cell's re-check.
-- `packages/evals/src/threetears/evals/schema/claim_recheck.py` (new), `schema/doc_types.py`, `schema/versioning.py`,
-  `schema/out_of_run_spend.py` (`provider_unit`), `kernel/storage.py` (save and query), `kernel/out_of_run.py`
-  (a search admitted and ledgered), `kernel/host/eval_host.py` (`web_search`).
-- `packages/evals/src/threetears/evals/ops/claim_rechecks.py` (new): `claim_recheck` (the job) and `claim_recheck_get`.
-- `packages/evals/src/threetears/evals/actions/claim_reads.py`: the actions `claim_recheck` and `claim_recheck_get`.
-- Pins, the core fixture of the new type, the surface snapshot and generated docs, `MIGRATIONS.toml`, `CHANGELOG.md`.
-- Tests (scripted judge and search, nothing paid): only unverifiable claims are searched, a conflict never; the reading
-  per arm; the run's grade, result and trace are byte for byte as before; refused with no port, past the cap, or a cap
-  above the host's; each call and search ledgered; a budget stop reads skipped.
+  one cell's re-check, and how each outcome reads.
+- `packages/evals/src/threetears/evals/ops/claim_rechecks.py` (new): `claim_recheck` (the job) and the reading's models.
+- `packages/evals/src/threetears/evals/actions/claim_reads.py`: the `claim_recheck` action and its happy path.
+- `schema/out_of_run_spend.py` (`provider_unit`), `schema/versioning.py` (15.36), `kernel/out_of_run.py`
+  (`admit_search`, `ledger_search`), `kernel/host/eval_host.py` (`web_search`).
+- Pins, the surface snapshot and generated docs, `MIGRATIONS.toml`, `CHANGELOG.md`; the conformance host's search port.
+- Tests (`packages/evals/tests/test_claim_recheck.py`, scripted judge and search, nothing paid): only unverifiable
+  claims are searched, a claim case evidence decided never; the reading per arm; the runs' results and traces as
+  before; refused with no port, an unpriced port, past the cap, or a cap above the host's; each call and search
+  ledgered under its purpose; a budget reaching fewer claims leaves the rest skipped; a search's row carries no tokens.
 - Critic: cumulative, over both chunks.
 
 ## Verification

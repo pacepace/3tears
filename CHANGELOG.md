@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: unverifiable claims re-checked on the web after the run, as a reading of their own (#1553)
+
+**Added:** the `claim_recheck` action (spend, a job). Over a campaign's runs (or one aspect's) or named runs, it asks
+the web again about every world claim a stored grade reads `unverifiable` (skipped by the run's web budget or not),
+except one case evidence both supports and contradicts, under a judge (`recheck_judge`) and a web budget
+(`recheck_queries_per_claim`, `recheck_claims_per_cell`, `recheck_results_per_query`, `recheck_page_chars`,
+`recheck_window_chars`) the caller names. The claims are the stored grade's, as listed; only the web step runs, spread
+across each cell's units. Its job's result (`job_poll`) is the reading: per arm, the claims moved to supported (a page
+stated it true), moved to contradicted (a page stated it false) and left unverifiable (inconclusive, skipped, lost),
+and per cell which claims, by their place in the grade, so a host can set it against claims whose truth it knows. The
+runs' own grades, results and traces are never written. It is priced at its worst case and refused past
+`max_recheck_cost_usd` (itself at most the host's out-of-run cap) before any call or search; each call and each search
+is then admitted at its own price, ledgered as out-of-run spend under `judge` (the run's own judge) or `second_judge`,
+a search as a row of the port's `query` unit (`OutOfRunSpend.provider_unit`, core minor 15.36). The search port is the
+host's: `EvalHost.web_search` (optional, default None); a host with none is refused by name.
+
+**Consumers:** a host offering the re-check builds its `EvalHost` with `web_search=<its search port>`. The jobs
+conformance kit holds every engine spend action to a happy path, and `claim_recheck.happy_path` needs that port: a host
+running the kit without one sees that case refused until it wires one.
+
 ### evals: a cell's web budget is spread across its units (#1554)
 
 **Changed:** a claim criterion's web budget (`WebBudget.max_checked_per_cell`) was spent on a cell's nominated claims
