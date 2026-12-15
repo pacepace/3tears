@@ -155,6 +155,7 @@ campaign = await run_blocking(  # a store write, so it runs off the event loop t
 | `aspects[].design.axes` (required) | The levers and levels you meant to compare. Each declared axis gets a row in `bundle.coverage`, `unswept` if it held one level; compare the row's `levels` with yours. | every declared aspect |
 | `aspects[].design.held_fixed` (required) | Whether the cases held the stimulus fixed, and whether the rig was commissioned or found. | every declared aspect |
 | `aspects[].design.merit_axes` | Which axes the question asks about on this aspect: they set the aspect's Holm family. Omitted, the question asks about every axis. | a scoped question |
+| `aspects[].design.primary_readings` | The readings the question is decided on, declared before the results: each a measure key, a goal-state check's verbatim text, a judged dimension, or `passed` for the pass rate, on an asked merit axis. The decision family (`bundle.multiple_comparisons.families`) is then those alone, Holm-corrected together; every other reading on the asked axes is reported as exploratory in `bundle.multiple_comparisons.exploratory`, corrected by Holm as a family of its own, and decides nothing. A name no family on those axes could hold, or one on a campaign asking no question, is refused, listing the names offered. Omitted, every reading on the asked axes and the pass rate is the decision family. | a question resting on a few readings |
 | `aspects[].design.intended_repetitions` | The repeats per case you meant each cell to get. A cell that falls short is named in `bundle.short_cells`. | the frontier, and any cell you want checked |
 | `aspects[].design.bars`, `merit_priority` | Thresholds tighter than the host's, and the tie-break order between merit axes. | a bar verdict, a tie-break |
 | `aspects[].design.crossing`, `skipped_cells` | Which combinations of levels (cells) you meant to run: `full`, or `star` (each axis's first level is the centre; cells moving more than one axis from it are skipped), less any `skipped_cells`. `bundle.declared_crossing` then reads a skipped cell as `skipped_by_design`, never a gap, and an unrun cell you meant to run as `not_run`. With neither, no cell is read either way. | a partial grid |
@@ -163,7 +164,7 @@ campaign = await run_blocking(  # a store write, so it runs off the event loop t
 **A criterion set after its readings is said, not demoted; data age is never a defect.** What pre-registration
 guards against is criterion selection: a margin, floor, bar, control or aspect chosen once the readings it judges
 could be seen. Each is dated where it is stored (the aspect's `asked_at`, which also dates its bars and a margin or
-floor declared with it; `margin_declared_at`; `Floor.declared_at`; the control's `named_at`) and read against the
+floor declared with it, and its primary readings; `margin_declared_at`; `Floor.declared_at`; the control's `named_at`) and read against the
 first stored result of its aspect. One set later reads as one set before, since the operator is trusted to have
 fixed it in good faith, and every page saying the aspect's readings names it once with its time
 (`reading_scope.late_criteria`); one stored by an older build with no time says its time is not recorded. When the

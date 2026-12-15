@@ -6,7 +6,7 @@ the contrasts table and its rows (:func:`contrast_rows`).
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from threetears.evals.analysis.bundle.schema import (
     AnalysisContextBundle,
@@ -767,6 +767,7 @@ def contrast_verdicts(
     *,
     arm_labels: Mapping[str, str] | None = None,
     forms: PageForms,
+    exploratory: bool = False,
 ) -> list[Verdict]:
     """Each contrast the bundle tested against the control as a typed verdict, in the contrasts table's row order.
 
@@ -774,11 +775,15 @@ def contrast_verdicts(
     outcome is the test's, and the words state no difference, as a rate on so few cases states none. ``arm_labels``
     name the arms as :func:`build_code_only_report` does; ``forms`` are the aspect page's
     (:meth:`~threetears.evals.analysis.report.forms.PageForms.of_bundle`), which state each margin the words name.
+    ``exploratory`` reads the aspect's exploratory family beside its declared primary readings
+    (``MultipleComparisons.exploratory``) instead, for the page's exploratory table alone: no verdict line, first
+    screen or call reads a lead.
     """
     arm = _cell_namer(surface, _arm_names(bundle, labels=arm_labels))
     rulers = report_rulers(surface, bundle.measure_catalog)
     verdicts = []
-    for family in bundle.multiple_comparisons.families:
+    leads = bundle.multiple_comparisons.exploratory
+    for family in ([leads] if leads is not None else []) if exploratory else bundle.multiple_comparisons.families:
         for comparison in family.comparisons:
             heading = reading_heading(
                 surface,
@@ -903,34 +908,33 @@ def _contrast_words(
     )
 
 
-def _comparison_blocks(
+class _ContrastRows(NamedTuple):
+    """The rows one set of families lays out in the contrasts table, and what the section says of them."""
+
+    #: The rows of contrasts that can resolve, and their statistics, row for row.
+    shown: list[dict[str, TableCell]]
+    statistics: list[dict[str, TableCell]]
+    #: The fewest usable cases of each contrast left out under the case floor.
+    under: list[int]
+    #: Whether a row brackets a claim reading's grounded share.
+    bracketed: bool
+    #: What every shown interval guarantees, one entry per guarantee.
+    levels: set[str | None]
+
+
+def _contrast_table_rows(
     bundle: AnalysisContextBundle,
     surface: DecisionSurface,
+    families: Sequence[ComparisonFamily],
     verdicts: Sequence[Verdict],
     charts: _ChartLedger,
-    arm: Callable[[str], str],
     rulers: Rulers,
     forms: PageForms,
-) -> list[ReportBlock]:
-    """The contrasts that can resolve, as one table of each arm's value beside the control's, with their statistics
-    folded away.
-
-    Each row is a reading: the control's figure with its interval, then the arm's, then the change with its interval
-    drawn in the row (the ``change`` cell carries it, and HTML draws it as a glyph on one scale per unit), the
-    interval as text, the verdict and the cases. Two arms, and each arm's figure heads its own column, so a row reads
-    across; more, and each row is one reading on one arm, the control's figure repeated, since a column per arm and a
-    change per arm would not stay legible at three or four.
-
-    A contrast with a side under the case floor is never a row: when none can resolve, the section is one line, and
-    otherwise one line counts the ones left out. A reading one side carries on no trial is no contrast at all, and the
-    methods count it. The level the intervals hold at is said once, in the column's header, where every shown row
-    holds at one level; where families differ, each cell says its own.
-    """
-    comparisons = bundle.multiple_comparisons
-    if not comparisons.families:
-        if comparisons.withheld:
-            return [DisclosureBlock(section="contrasts", source="comparisons", text=comparisons.withheld)]
-        return []
+    *,
+    exploratory: bool = False,
+) -> _ContrastRows:
+    """The contrasts table's rows over ``families``, each comparison beside its typed verdict, in order; an
+    ``exploratory`` family's statistics name it so, where a question's say which question."""
     typed = iter(verdicts)
     claimed = _claim_arms(bundle)
     bracketed = False
@@ -940,11 +944,11 @@ def _comparison_blocks(
     # What every shown interval guarantees: one guarantee, and the header says it; more, and each cell says its own.
     levels = {
         _family_guarantee(bundle, family, forms)
-        for family in comparisons.families
+        for family in families
         for comparison in family.comparisons
         if family.interval_level is not None and comparison.interval is not None and forms.small_n(comparison) is None
     }
-    for family in comparisons.families:
+    for family in families:
         for comparison in family.comparisons:
             verdict = next(typed)
             if min(comparison.control.n_cases, comparison.contrast.n_cases) == 0:
@@ -1015,7 +1019,9 @@ def _comparison_blocks(
             )
             statistics.append(
                 {
-                    "question": TableCell(value="Q1" if family.aspect is not None else "campaign-wide"),
+                    "question": TableCell(
+                        value="exploratory" if exploratory else "Q1" if family.aspect is not None else "campaign-wide"
+                    ),
                     "reading": TableCell(value=heading),
                     "contrast": TableCell(value=verdict.arm),
                     "control_mean": forms.ruled_level_cell(
@@ -1034,6 +1040,44 @@ def _comparison_blocks(
                     "p_adjusted": _fixed_cell(forms.p(comparison.p_adjusted)),
                 }
             )
+    return _ContrastRows(shown, statistics, under, bracketed, levels)
+
+
+def _comparison_blocks(
+    bundle: AnalysisContextBundle,
+    surface: DecisionSurface,
+    verdicts: Sequence[Verdict],
+    charts: _ChartLedger,
+    arm: Callable[[str], str],
+    rulers: Rulers,
+    forms: PageForms,
+    leads_read: Sequence[Verdict] = (),
+) -> list[ReportBlock]:
+    """The contrasts that can resolve, as one table of each arm's value beside the control's, with their statistics
+    folded away.
+
+    Each row is a reading: the control's figure with its interval, then the arm's, then the change with its interval
+    drawn in the row (the ``change`` cell carries it, and HTML draws it as a glyph on one scale per unit), the
+    interval as text, the verdict and the cases. Two arms, and each arm's figure heads its own column, so a row reads
+    across; more, and each row is one reading on one arm, the control's figure repeated, since a column per arm and a
+    change per arm would not stay legible at three or four.
+
+    A contrast with a side under the case floor is never a row: when none can resolve, the section is one line, and
+    otherwise one line counts the ones left out. A reading one side carries on no trial is no contrast at all, and the
+    methods count it. The level the intervals hold at is said once, in the column's header, where every shown row
+    holds at one level; where families differ, each cell says its own.
+
+    Where the aspect's design declares its primary readings, the leads (``MultipleComparisons.exploratory``, typed in
+    ``leads_read`` by :func:`contrast_verdicts`) follow in a table of their own, titled as exploratory, with their own
+    level and their family's disclosure: they are corrected apart from the decision and decide nothing.
+    """
+    comparisons = bundle.multiple_comparisons
+    if not comparisons.families:
+        if comparisons.withheld:
+            return [DisclosureBlock(section="contrasts", source="comparisons", text=comparisons.withheld)]
+        return []
+    laid = _contrast_table_rows(bundle, surface, comparisons.families, verdicts, charts, rulers, forms)
+    shown, under, bracketed = laid.shown, laid.under, laid.bracketed
     blocks: list[ReportBlock] = []
     # A withheld claim reading is in no family, so no row tests it: the section says it ranks nothing, and why.
     if withheld := [
@@ -1073,64 +1117,28 @@ def _comparison_blocks(
             )
         )
     if shown:
-        control = _control_key(bundle)
-        guaranteed = [
-            family
-            for family in comparisons.families
-            if family.interval_level is not None and any(c.interval is not None for c in family.comparisons)
-        ]
-        interval_head = (
-            _family_guarantee(bundle, guaranteed[0], forms, noun="interval")
-            if len(levels) == 1 and guaranteed
-            else None
-        ) or "Interval"
-        candidates = list(dict.fromkeys(str(row["contrast"].value) for row in shown))
-        controls = list(dict.fromkeys(str(row["control_label"].value) for row in shown))
-        # Two arms: each arm's figure heads its own column, and an arm column would only repeat the header.
-        two_arms = len(candidates) == 1 and len(controls) == 1
-        columns = [
-            TableColumn(key="reading", header="Reading", term="reading"),
-            *([] if two_arms else [TableColumn(key="contrast", header="Arm")]),
-            TableColumn(key="control", header=f"▸ {controls[0]}" if len(controls) == 1 else "Control", term="control"),
-            TableColumn(key="arm", header=candidates[0] if two_arms else "Value", term="arm mean"),
-            TableColumn(key="change", header="Change", term="change"),
-            TableColumn(key="interval", header=interval_head, term="interval"),
-            TableColumn(key="verdict", header="Verdict", term="verdict"),
-            TableColumn(key="cases", header="Cases", term="cases"),
-        ]
-        blocks += [
-            TableBlock(
-                section="contrasts",
-                name="comparisons",
-                title=f"Against {arm(control)}" if control is not None else "Against the control",
-                columns=columns,
-                rows=[{column.key: row[column.key] for column in columns} for row in shown],
-                order="by declared question, then as the bundle tested them"
-                + ("" if two_arms else "; one row per reading on each arm, the control's figure repeated"),
-                total_rows=len(shown),
-                key_columns=1 if two_arms else 2,
-            ),
-            TableBlock(
-                section="contrasts",
-                name="comparison_statistics",
-                title="Statistics",
-                columns=[
-                    TableColumn(key="question", header="Question"),
-                    TableColumn(key="reading", header="Reading", term="reading"),
-                    TableColumn(key="contrast", header="Arm"),
-                    TableColumn(key="control_mean", header="Control mean", term="control mean"),
-                    TableColumn(key="arm_mean", header="Arm mean", term="arm mean"),
-                    TableColumn(key="hedges_g", header="Hedges' g", term="Hedges' g"),
-                    TableColumn(key="pairing_r", header="Pairing r", term="pairing r"),
-                    TableColumn(key="p_adjusted", header="Adjusted p", term="adjusted p"),
-                ],
-                rows=statistics,
-                order="row for row as the contrasts above",
-                total_rows=len(statistics),
-                details=True,
-            ),
-        ]
+        blocks += _contrasts_tables(bundle, comparisons.families, laid, arm, forms)
     blocks.extend(_note(disclosure_words(family.disclosure)) for family in comparisons.families)
+    if comparisons.exploratory is not None:
+        leads = _contrast_table_rows(
+            bundle, surface, [comparisons.exploratory], leads_read, charts, rulers, forms, exploratory=True
+        )
+        bracketed |= leads.bracketed
+        if leads.shown:
+            blocks += _contrasts_tables(bundle, [comparisons.exploratory], leads, arm, forms, exploratory=True)
+        if leads.under:
+            blocks.append(
+                DisclosureBlock(
+                    section="contrasts",
+                    source="comparisons",
+                    text=(
+                        f"{len(leads.under)} exploratory contrast{'s are' if len(leads.under) != 1 else ' is'} not "
+                        f"shown: a side has under {MIN_CASES} usable cases."
+                    ),
+                    term="case floor",
+                )
+            )
+        blocks.append(_note(disclosure_words(comparisons.exploratory.disclosure)))
     if shown:
         blocks.extend(_note(line) for line in _plan_lines(bundle, surface, forms))
     if bracketed:
@@ -1154,6 +1162,80 @@ def _comparison_blocks(
         blocks.append(_note(bundle.run_margins_withheld))
     blocks += [_note(text) for text in bundle.launch_declarations]
     return blocks
+
+
+def _contrasts_tables(
+    bundle: AnalysisContextBundle,
+    families: Sequence[ComparisonFamily],
+    laid: _ContrastRows,
+    arm: Callable[[str], str],
+    forms: PageForms,
+    *,
+    exploratory: bool = False,
+) -> list[ReportBlock]:
+    """The contrasts table over ``laid``'s rows and its statistics folded beneath it; ``exploratory`` titles them as
+    an aspect's leads, beside its declared primary readings, under names of their own."""
+    shown, statistics, levels = laid.shown, laid.statistics, laid.levels
+    control = _control_key(bundle)
+    guaranteed = [
+        family
+        for family in families
+        if family.interval_level is not None and any(c.interval is not None for c in family.comparisons)
+    ]
+    interval_head = (
+        _family_guarantee(bundle, guaranteed[0], forms, noun="interval") if len(levels) == 1 and guaranteed else None
+    ) or "Interval"
+    candidates = list(dict.fromkeys(str(row["contrast"].value) for row in shown))
+    controls = list(dict.fromkeys(str(row["control_label"].value) for row in shown))
+    # Two arms: each arm's figure heads its own column, and an arm column would only repeat the header.
+    two_arms = len(candidates) == 1 and len(controls) == 1
+    columns = [
+        TableColumn(key="reading", header="Reading", term="reading"),
+        *([] if two_arms else [TableColumn(key="contrast", header="Arm")]),
+        TableColumn(key="control", header=f"▸ {controls[0]}" if len(controls) == 1 else "Control", term="control"),
+        TableColumn(key="arm", header=candidates[0] if two_arms else "Value", term="arm mean"),
+        TableColumn(key="change", header="Change", term="change"),
+        TableColumn(key="interval", header=interval_head, term="interval"),
+        TableColumn(key="verdict", header="Verdict", term="verdict"),
+        TableColumn(key="cases", header="Cases", term="cases"),
+    ]
+    against = f"against {arm(control)}" if control is not None else "against the control"
+    return [
+        TableBlock(
+            section="contrasts",
+            name="exploratory_comparisons" if exploratory else "comparisons",
+            title=f"Exploratory readings {against}" if exploratory else against[:1].upper() + against[1:],
+            columns=columns,
+            rows=[{column.key: row[column.key] for column in columns} for row in shown],
+            order=(
+                "as the bundle tested them, apart from the decision"
+                if exploratory
+                else "by declared question, then as the bundle tested them"
+            )
+            + ("" if two_arms else "; one row per reading on each arm, the control's figure repeated"),
+            total_rows=len(shown),
+            key_columns=1 if two_arms else 2,
+        ),
+        TableBlock(
+            section="contrasts",
+            name="exploratory_comparison_statistics" if exploratory else "comparison_statistics",
+            title="Exploratory statistics" if exploratory else "Statistics",
+            columns=[
+                TableColumn(key="question", header="Question"),
+                TableColumn(key="reading", header="Reading", term="reading"),
+                TableColumn(key="contrast", header="Arm"),
+                TableColumn(key="control_mean", header="Control mean", term="control mean"),
+                TableColumn(key="arm_mean", header="Arm mean", term="arm mean"),
+                TableColumn(key="hedges_g", header="Hedges' g", term="Hedges' g"),
+                TableColumn(key="pairing_r", header="Pairing r", term="pairing r"),
+                TableColumn(key="p_adjusted", header="Adjusted p", term="adjusted p"),
+            ],
+            rows=statistics,
+            order="row for row as the contrasts above",
+            total_rows=len(statistics),
+            details=True,
+        ),
+    ]
 
 
 def contrast_rows(
