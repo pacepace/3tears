@@ -278,3 +278,8 @@ develop in general we should open it and propose it for merge independently of e
 the evals line differs, develop keeps its own: the held-cap test fix does not apply (develop has no held-cap tests),
 and evals' `providers` and `testing` roots are not lazy there. This amends the 2026-12-15 (test speed) ruling's
 "not granted: merging into develop" to "proposed to develop for the owner to merge".
+
+**2026-12-15 (test speed to evals/main).** Asked whether `chore/test-speed` should also merge into evals/main, or reach
+it only when develop next merges in, the owner: "yes, it should merge into evals/main so that work benefits". It merges
+into evals/main once the boundary gate (YugabyteDB included) and the cumulative Critic pass, beside the separate
+develop pull request of the replayed commits.
