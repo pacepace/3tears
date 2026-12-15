@@ -107,6 +107,7 @@ def test_the_nightly_runs_both_suites_over_develop_and_evals_main() -> None:
     workflow = _load("yugabyte-nightly.yml")
     # YAML 1.1 reads the bare key `on` as the boolean true
     triggers = workflow.get("on", workflow.get(True))
+    assert triggers is not None, "yugabyte-nightly.yml declares no trigger"
     assert set(triggers) == {"schedule"} and triggers["schedule"], triggers
     (job,) = workflow["jobs"].values()
     assert job["if"] == "vars.TESTAMENT_CI != 'off'", "TESTAMENT_CI=off keeps every CI run off the pool"
