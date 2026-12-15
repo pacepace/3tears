@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# CI's unit + enforcement suite on the testament pool: ci.yml's `route` and `unit (testament pool)` jobs.
+# CI's suites on the testament pool: ci.yml's `route`, `unit (testament pool)`, `loop_timing (testament pool)` and
+# `yugabyte` jobs, release.yml's `unit` job, and yugabyte-nightly.yml.
 #
 #   ./scripts/ci-unit-pool.sh route              choose the route: the pool if it answers a probe, else the GitHub shards
 #   ./scripts/ci-unit-pool.sh run                run the unit suite (`default`) on the pool; say whether it passed,
 #                                                failed, or was lost
 #   ./scripts/ci-unit-pool.sh run loop_timing    the same for the loop_timing suite, each batch alone on a quiet runner
+#   ./scripts/ci-unit-pool.sh run integration_yugabyte          the integration suite on YugabyteDB
+#   ./scripts/ci-unit-pool.sh run integration_yugabyte_timing   its speed tests, each batch alone on a quiet runner
 #
 # The same tests `./scripts/ci-unit-tests.sh` runs on GitHub's runners: .testament.toml's unit suite
 # (`default`) selects packages/ and tests/ with -m "not integration and not loop_timing and not docker
@@ -46,8 +49,9 @@
 #   narrows, never replaces (the client sends -m "(<the suite's expression>) and (not
 #   loop_timing)"). On a shared runner they run beside other batches,
 #   and a bound on the code becomes a bound on the machine (#1140; run 43087460269: two of them
-#   22 ms late). ci.yml's `unit (testament pool)` job runs them after this, in their own suite
-#   (`run loop_timing`, below), unless the pool was lost and the shards run them.
+#   22 ms late). ci.yml's `loop_timing (testament pool)` job runs them beside this one, in their own
+#   suite (`run loop_timing`, below); when the pool is lost here the shards run them, and `check` reads
+#   the shards' verdict, not that job's.
 # The outcome, from testament's exit code and its envelope (classify, below):
 #   passed       exit 0
 #   failed       exit 1 (a test failed), any failed or errored test in the report whatever the
@@ -75,6 +79,21 @@
 # cannot be met (2026-11-30: test_copy_follower_stage_speed.py's wire-speed test took 12.95 s there
 # against its 12.23 s bound, 8.0 s on the pool's runner).
 #
+# THE YUGABYTEDB RUNS (`run integration_yugabyte`, `run integration_yugabyte_timing`; the same outputs and
+# classification):
+#   testament run --suite <suite> --fresh --no-fallback --json=summary
+# The manifest's integration suite and its speed tests again on YugabyteDB, the boundary's suites: ci.yml's `yugabyte`
+# job on a pull request into develop or main, and yugabyte-nightly.yml over develop and evals/main. No selection: the
+# suites' own expressions over their default_selection (packages/ and tests/) are what test-integration.sh's paths
+# select, since every plain integration test lies under one of those paths
+# (tests/enforcement/test_integration_suite_selection.py). The timing suite is `exclusive`, so no quiet runner ends it
+# `runners_loaded` (no verdict), as for loop_timing. Two differences from the unit and loop_timing runs:
+# - the cache stays on (no --no-cache): neither run is a required check, and a nightly over a ref that has not moved
+#   would otherwise spend the suite's whole cost (tens of thousands of test-seconds) to learn what the last night
+#   already did; testament keys a served result by the tree it ran on.
+# - `unreachable` exits 1, not 0: GitHub's runners have no YugabyteDB, so nothing falls back, and a job that took no
+#   verdict is red (not measured), never a pass.
+#
 # Environment:
 #   TESTAMENT_KEY          a client key: the owner mints it in the testament console (People, your
 #                          own page, "+ New client key", named ci-3tears) and stores it as the
@@ -86,8 +105,8 @@
 #   TESTAMENT_PROBE_TIMEOUT  `route`: seconds the probe may take before it counts as no answer (default 60)
 #   EVENT_NAME HEAD_REPO REPO   `route`: the event, the pull request's head repo, and this repo
 #   OUT                    `run`: where the envelope and JUnit report go (default: a new temporary directory);
-#                          the default suite's are envelope.json and unit.xml, loop_timing's
-#                          loop_timing-envelope.json and loop_timing.xml
+#                          the default suite's are envelope.json and unit.xml, every other suite's
+#                          <suite>-envelope.json and <suite>.xml (loop_timing-envelope.json, loop_timing.xml, ...)
 #
 # THE CLIENT. testament is private and not on PyPI. The console serves its current release's wheel
 # at /api/v1/cli/wheel to any client key, the same build its runners run, and names its sha256 in
@@ -101,8 +120,9 @@ mode="${1:-}"
 suite="${2:-default}"
 case "$mode:$#:$suite" in
     route:1:default | run:1:default | run:2:default | run:2:loop_timing) ;;
+    run:2:integration_yugabyte | run:2:integration_yugabyte_timing) ;;
     *)
-        echo "usage: $0 route | run [default|loop_timing]" >&2
+        echo "usage: $0 route | run [default|loop_timing|integration_yugabyte|integration_yugabyte_timing]" >&2
         exit 2
         ;;
 esac
@@ -117,7 +137,7 @@ output() { printf '%s=%s\n' "$1" "$(oneline "$2")" >>"${GITHUB_OUTPUT:-/dev/null
 
 # an annotation on the run's page: level (notice|warning|error) and message, titled for the suite
 annotate_title="unit route"
-[ "$suite" = loop_timing ] && annotate_title="loop_timing route"
+[ "$suite" = default ] || annotate_title="${suite} route"
 annotate() {
     local message
     message="$(oneline "${*:2}")"
@@ -304,29 +324,45 @@ run() {
     OUT="${OUT:-$(mktemp -d)}"
     mkdir -p "$OUT"
 
-    local outcome retry verdict code attempt envelope title heading
-    if [ "$suite" = loop_timing ]; then
-        envelope="$OUT/loop_timing-envelope.json"
-        title="loop_timing (testament pool)"
-        heading="### loop_timing (testament pool, each batch alone on a quiet runner)"
-    else
-        envelope="$OUT/envelope.json"
-        title="unit (testament pool)"
-        heading="### unit + enforcement (testament pool)"
-    fi
+    local outcome retry verdict code attempt envelope junit title heading
+    local options=(--fresh --no-cache --no-fallback --json=summary)
+    case "$suite" in
+        default)
+            envelope="$OUT/envelope.json"
+            junit="$OUT/unit.xml"
+            title="unit (testament pool)"
+            heading="### unit + enforcement (testament pool)"
+            ;;
+        *)
+            envelope="$OUT/${suite}-envelope.json"
+            junit="$OUT/${suite}.xml"
+            title="${suite} (testament pool)"
+            ;;
+    esac
+    case "$suite" in
+        loop_timing) heading="### loop_timing (testament pool, each batch alone on a quiet runner)" ;;
+        integration_yugabyte) heading="### integration_yugabyte (testament pool, on YugabyteDB)" ;;
+        integration_yugabyte_timing)
+            heading="### integration_yugabyte_timing (testament pool, on YugabyteDB, each batch alone on a quiet runner)"
+            ;;
+    esac
+    # the YugabyteDB suites keep the cache (THE YUGABYTEDB RUNS, above)
+    case "$suite" in
+        integration_yugabyte*) options=(--fresh --no-fallback --json=summary) ;;
+    esac
     if ! install_client; then
         outcome=unreachable
         why="the client could not be had: ${why}"
     else
         for attempt in 1 2; do
             code=0
-            if [ "$suite" = loop_timing ]; then
-                # no selection: the suite's own expression and default_selection (packages/, tests/)
-                testament run --suite loop_timing --fresh --no-cache --no-fallback --json=summary \
-                    --junit-xml "$OUT/loop_timing.xml" >"$envelope" || code=$?
+            if [ "$suite" = default ]; then
+                testament run --suite default "${options[@]}" \
+                    --junit-xml "$junit" -- -m "not loop_timing" >"$envelope" || code=$?
             else
-                testament run --suite default --fresh --no-cache --no-fallback --json=summary \
-                    --junit-xml "$OUT/unit.xml" -- -m "not loop_timing" >"$envelope" || code=$?
+                # no selection: the suite's own expression and default_selection (packages/, tests/)
+                testament run --suite "$suite" "${options[@]}" \
+                    --junit-xml "$junit" >"$envelope" || code=$?
             fi
             verdict="$(classify "$code" "$envelope")"
             outcome="${verdict%% *}"
@@ -347,6 +383,11 @@ run() {
         passed:*)
             summary "" "**Passed on the pool.**"
             exit 0
+            ;;
+        unreachable:integration_yugabyte*)
+            annotate error "the pool gave no verdict on the ${suite} suite (${why}): GitHub's runners have no YugabyteDB to fall back to, so it is not measured, never a pass; re-run when the pool answers"
+            summary "" "**No verdict from the pool** (${why}): GitHub's runners have no YugabyteDB to fall back to, so this suite is not measured, and the job is red rather than a pass. Re-run when the pool answers."
+            exit 1
             ;;
         unreachable:loop_timing)
             annotate warning "the pool gave no verdict on the loop_timing suite (${why}): running them serially on this shared GitHub runner instead, as the fallback"

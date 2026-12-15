@@ -42,6 +42,10 @@ jobs:
   # - `unit`, the GitHub shards, otherwise, AND when `unit-pool` reports the pool lost during its run
   #   (outcome `unreachable`: never a test failure, which fails CI on the pool's verdict).
   # A job's `if:` cannot read a secret, so `route` turns everything it decided into outputs.
+  # Beside the unit route run `loop-timing` (the pool's loop_timing suite, on the pool route) and
+  # `static` (lint, typecheck, the CHANGELOG check, the dependency floors), which waits for nothing;
+  # `check`, the one required status, reads all of them. `yugabyte` (a pull request into develop or
+  # main) and `integration` report beside it and are not read by it.
   # docs/testing.md, "CI on the testament pool".
   route:
     runs-on: ubuntu-latest
@@ -76,10 +80,9 @@ jobs:
 
   # The suite on the testament pool: .testament.toml's unit suite selects what ci-unit-tests.sh runs
   # (packages/ and tests/, -m "not integration and not loop_timing", less `docker` and `secrets`,
-  # which the shards skip or leave out too); the loop_timing tests run after it in the pool's own
-  # `loop_timing` suite, or serially on this job's runner when the pool gives that suite no verdict.
-  # Its outcome is passed, failed or unreachable; the last runs the shards below, whose verdict
-  # `check` then reads.
+  # which the shards skip or leave out too); the loop_timing tests run beside it, in `loop-timing`
+  # below. Its outcome is passed, failed or unreachable; the last runs the shards below, whose
+  # verdict `check` then reads.
   unit-pool:
     name: unit (testament pool)
     needs: route
@@ -89,11 +92,6 @@ jobs:
     outputs:
       outcome: ${{ steps.pool.outputs.outcome }}
       why: ${{ steps.pool.outputs.why }}
-      # the loop_timing suite's outcome (passed, failed or unreachable) and, after `unreachable`,
-      # how the serial fallback on this runner ended; `check` refuses a pool verdict without either
-      timing: ${{ steps.timing.outputs.outcome }}
-      timing_why: ${{ steps.timing.outputs.why }}
-      timing_fallback: ${{ steps.timing_fallback.outcome }}
     steps:
       # fetch-depth 0: the scope step diffs against the PR base, and the client sends the worktree
       # as a commit whose objects it walks, with the release tags the manifest asks for.
@@ -125,18 +123,62 @@ jobs:
           OUT: ${{ runner.temp }}/testament
         run: ./scripts/ci-unit-pool.sh run
 
-      # The event loop's wall-clock tests, which the pool run leaves out (`-m "not loop_timing"`):
-      # beside other batches they fail on the machine's load, not the code (#1140). They run in the
-      # pool's `loop_timing` suite, each batch alone on a quiet runner (.testament.toml, `exclusive`),
-      # where the loop-stall guard holds them to exactly 0.25 s with no host factor. Not on this
-      # runner (2026-11-30): they are calibrated for a quiet host, and on GitHub's shared 2-4 core
-      # runner one absolute bound cannot be met (test_copy_follower_stage_speed.py's wire-speed
-      # test: 12.95 s here against its 12.23 s bound, 8.0 s on the pool's runner). After a pool
-      # verdict whether it passed or failed, so one failure does not hide the other; not after
-      # `unreachable`, when the shards run the whole suite, these tests included (in `rest`).
+      # the envelope and JUnit report, for reading a run after the fact: never the verdict, so an
+      # artifact-service outage does not fail the check (run 43094188951 lost ten minutes and the job to one)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.scope.outputs.needed == 'true'
+        continue-on-error: true
+        with:
+          name: testament-unit
+          path: ${{ runner.temp }}/testament
+          if-no-files-found: ignore
+
+  # The event loop's wall-clock tests, which the pool's unit run leaves out (`-m "not loop_timing"`):
+  # beside other batches they fail on the machine's load, not the code (#1140). They run in the
+  # pool's `loop_timing` suite, each batch alone on a quiet runner (.testament.toml, `exclusive`),
+  # where the loop-stall guard holds them to exactly 0.25 s with no host factor. Not on a GitHub
+  # runner (2026-11-30): they are calibrated for a quiet host, and on GitHub's shared 2-4 core
+  # runner one absolute bound cannot be met (test_copy_follower_stage_speed.py's wire-speed test:
+  # 12.95 s there against its 12.23 s bound, 8.0 s on the pool's runner).
+  # A job of its own beside `unit-pool`, not a step after it: the two suites share no state, and
+  # in series the unit run's minutes and this suite's wait for a quiet runner added up. It cannot
+  # know whether `unit-pool` will lose the pool; when it does, the shards run the whole suite, these
+  # tests included (in `rest`), and `check` reads the shards' verdict and not this job's.
+  # Its outcome is passed, failed or unreachable, as unit-pool's.
+  loop-timing:
+    name: loop_timing (testament pool)
+    needs: route
+    if: needs.route.outputs.pool == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    outputs:
+      # the suite's outcome and, after `unreachable`, how the serial fallback on this runner ended;
+      # `check` refuses a pool verdict without either
+      outcome: ${{ steps.timing.outputs.outcome }}
+      why: ${{ steps.timing.outputs.why }}
+      fallback: ${{ steps.timing_fallback.outcome }}
+    steps:
+      # fetch-depth 0: as unit-pool's (the scope step's diff, and the commit the client sends)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether this change needs the suite
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: ./scripts/ci-scope.sh
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: steps.scope.outputs.needed == 'true'
+        with:
+          version: "latest"
+
       - name: Test loop_timing (on the testament pool, each batch alone on a quiet runner)
         id: timing
-        if: "!cancelled() && steps.scope.outputs.needed == 'true' && steps.pool.outputs.outcome != 'unreachable'"
+        if: steps.scope.outputs.needed == 'true'
         env:
           TESTAMENT_KEY: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.TESTAMENT_KEY || '' }}
           TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
@@ -162,13 +204,12 @@ jobs:
         if: "!cancelled() && steps.scope.outputs.needed == 'true' && steps.timing.outputs.outcome == 'unreachable'"
         run: ./scripts/ci-unit-tests.sh --loop-timing -v
 
-      # the envelope and JUnit report, for reading a run after the fact: never the verdict, so an
-      # artifact-service outage does not fail the check (run 43094188951 lost ten minutes and the job to one)
+      # the envelope and JUnit report, for reading a run after the fact; never the verdict (as above)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.scope.outputs.needed == 'true'
         continue-on-error: true
         with:
-          name: testament-unit
+          name: testament-loop-timing
           path: ${{ runner.temp }}/testament
           if-no-files-found: ignore
 
@@ -262,9 +303,10 @@ jobs:
         run: ./scripts/ci-unit-tests.sh --shard ${{ matrix.shard }} -v
 
   check:
-    # the required status: it reports whatever the unit route did, so it never waits on a check
-    # that cannot arrive, and it is red unless the route that ran to a verdict passed.
-    needs: [route, unit, unit-pool]
+    # the required status: it reports whatever the unit route and `static` did, so it never waits on
+    # a check that cannot arrive, and it is red unless the route that ran to a verdict passed and
+    # `static` passed. The YugabyteDB job below is not read here: it is reported, not required.
+    needs: [route, unit, unit-pool, loop-timing, static]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -274,8 +316,9 @@ jobs:
       # anything but success (failure, cancelled, or skipped because the run broke before it
       # started) means the suite did not pass. A `route` that never decided fails here too.
       # After a pool verdict, the loop_timing suite must have one too: passed on the pool, or no
-      # verdict there and its fallback on unit-pool's own runner succeeded. Anything else (failed,
-      # skipped, never ran) is red, so a skipped suite never reads as a pass.
+      # verdict there and its fallback on loop-timing's own runner succeeded. Anything else (failed,
+      # skipped, never ran) is red, so a skipped suite never reads as a pass. After `unreachable`
+      # the shards ran the loop_timing tests (in `rest`), and loop-timing's verdict is not read.
       # tests/enforcement/test_ci_unit_shards.py runs this step against every combination.
       - name: The unit suite passed
         env:
@@ -285,9 +328,9 @@ jobs:
           POOL_RESULT: ${{ needs.unit-pool.result }}
           POOL_OUTCOME: ${{ needs.unit-pool.outputs.outcome }}
           POOL_WHY: ${{ needs.unit-pool.outputs.why }}
-          TIMING: ${{ needs.unit-pool.outputs.timing }}
-          TIMING_WHY: ${{ needs.unit-pool.outputs.timing_why }}
-          TIMING_FALLBACK: ${{ needs.unit-pool.outputs.timing_fallback }}
+          TIMING: ${{ needs.loop-timing.outputs.outcome }}
+          TIMING_WHY: ${{ needs.loop-timing.outputs.why }}
+          TIMING_FALLBACK: ${{ needs.loop-timing.outputs.fallback }}
         run: |
           level=notice
           case "$ROUTE" in
@@ -327,14 +370,32 @@ jobs:
             exit 1
           fi
           if [ -n "$timing_bad" ]; then
-            echo "::error::loop_timing: ${timing//%/%25}; see unit (testament pool)."
+            echo "::error::loop_timing: ${timing//%/%25}; see loop_timing (testament pool)."
             exit 1
           fi
           echo "$ran passed."
 
-      # fetch-depth 0 because the scope step below diffs against the PR base,
-      # which a shallow clone does not have.
+      # Lint, typecheck, the CHANGELOG check and the dependency floors run in `static`, beside the
+      # unit route rather than after it. Read whatever the unit verdict above ended (`always()`), so
+      # one red does not hide the other. `static` runs for every event and, for a doc-only PR, skips
+      # its steps and still succeeds, as the unit jobs do; anything but success (failure, cancelled,
+      # or skipped because the run broke) is red.
+      # tests/enforcement/test_ci_unit_shards.py runs this step against every result.
+      - name: Lint, typecheck and the dependency floors passed
+        if: always()
+        env:
+          STATIC_RESULT: ${{ needs.static.result }}
+        run: |
+          if [ "$STATIC_RESULT" != "success" ]; then
+            echo "::error title=static::static (lint, typecheck, the CHANGELOG check, the OpenTelemetry and MCP floors) finished '${STATIC_RESULT:-not run}'; see the static job."
+            exit 1
+          fi
+          echo "static passed."
+
+      # fetch-depth 0: the attribution step below reads the PR's base..head range, which a shallow
+      # clone does not have. `always()`, as that step's.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: always() && github.event_name == 'pull_request'
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -344,15 +405,30 @@ jobs:
       # prose alone did not hold it. Every commit the PR adds is read; a commit already on the base
       # is never examined (landed history stays landed), and the commits that landed with a trailer
       # before this step existed are exempt by hash in scripts/attribution-exemptions.txt. Runs for
-      # a documentation-only PR too: its commits carry trailers as readily as any other.
+      # a documentation-only PR too: its commits carry trailers as readily as any other. And after
+      # a red verdict above (`always()`), so a PR learns of a trailer in the same round.
       # tests/enforcement/test_no_agent_attribution.py fails if this step goes away.
       - name: Refuse agent attribution in the PR's commits
-        if: github.event_name == 'pull_request'
+        if: always() && github.event_name == 'pull_request'
         run: ./scripts/check-attribution.sh '${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}'
+
+  # Lint, typecheck, the CHANGELOG check and the dependency-floor suites: nothing here reads the unit
+  # suite, so the job waits for nothing and its failures reach a PR in minutes, not after the unit
+  # route's verdict. `check` above is red unless it succeeded.
+  static:
+    name: static (lint, typecheck, CHANGELOG, dependency floors)
+    runs-on: ubuntu-latest
+    steps:
+      # fetch-depth 0 because the scope step below diffs against the PR base, and the CHANGELOG
+      # check reads the PR's base..head range; a shallow clone has neither.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
       # A documentation-only PR runs no lint, typecheck or suite. Why the skip lives in the jobs
       # rather than in a `paths-ignore:` on the trigger, and how a change is classified, is in
-      # scripts/ci-scope.sh -- one classifier, shared with the unit shards above.
+      # scripts/ci-scope.sh -- one classifier, shared with the unit jobs above.
       - name: Decide whether this change needs the suite
         id: scope
         env:
@@ -384,6 +460,7 @@ jobs:
         if: steps.scope.outputs.needed == 'true'
         run: ./scripts/typecheck.sh
 
+
       # The hub and reports read only the CHANGELOG when they re-pin, so a change they must act on (a name a
       # consumer outside this repo calls, new or changed; a new migration) is refused unless the Unreleased
       # section names it or a commit in the PR says why. What it holds and cannot see: scripts/check_changelog.py.
@@ -409,6 +486,70 @@ jobs:
       - name: Test the MCP packages at their declared SDK floors
         if: steps.scope.outputs.needed == 'true'
         run: ./scripts/test-mcp-floor.sh -q
+
+  # The integration suite and its speed tests again on YugabyteDB, the database the platform runs on, on a pull
+  # request into develop or main: the boundary, where `scripts/check-all.sh --boundary` runs them too. The per-merge
+  # gate leaves them out (owner ruling 2026-12-15, test speed): a full run costs about three times the unit suite.
+  # yugabyte-nightly.yml runs the same over develop and evals/main every night.
+  # Reported, not part of `check`'s verdict: GitHub's runners have no YugabyteDB, so nothing can stand in when the
+  # pool cannot take the run, and a required status would hold a merge to the pool's health. On the pool route only
+  # (`route` withholds it from a fork's pull request, as it does the key); a doc-only PR skips its steps.
+  # Each suite is red unless it passed on the pool, no verdict included (scripts/ci-unit-pool.sh, THE YUGABYTEDB RUNS).
+  yugabyte:
+    name: integration on YugabyteDB (testament pool; reported, not required)
+    needs: route
+    if: github.event_name == 'pull_request' && (github.base_ref == 'develop' || github.base_ref == 'main') && needs.route.outputs.pool == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      # fetch-depth 0: as unit-pool's (the scope step's diff, and the commit the client sends)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether this change needs the suite
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: ./scripts/ci-scope.sh
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: steps.scope.outputs.needed == 'true'
+        with:
+          version: "latest"
+
+      - name: Test integration on YugabyteDB (testament pool)
+        id: yugabyte
+        if: steps.scope.outputs.needed == 'true'
+        env:
+          TESTAMENT_KEY: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.TESTAMENT_KEY || '' }}
+          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
+          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
+          TESTAMENT_BRANCH: ${{ github.head_ref || github.ref_name }}
+          OUT: ${{ runner.temp }}/testament
+        run: ./scripts/ci-unit-pool.sh run integration_yugabyte
+
+      # whatever the suite above ended, so one failure does not hide the other
+      - name: Test integration speed tests on YugabyteDB (testament pool, each batch alone on a quiet runner)
+        id: yugabyte_timing
+        if: "!cancelled() && steps.scope.outputs.needed == 'true'"
+        env:
+          TESTAMENT_KEY: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.TESTAMENT_KEY || '' }}
+          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
+          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
+          TESTAMENT_BRANCH: ${{ github.head_ref || github.ref_name }}
+          OUT: ${{ runner.temp }}/testament
+        run: ./scripts/ci-unit-pool.sh run integration_yugabyte_timing
+
+      # the envelopes and JUnit reports, for reading a run after the fact; never the verdict
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.scope.outputs.needed == 'true'
+        continue-on-error: true
+        with:
+          name: testament-yugabyte
+          path: ${{ runner.temp }}/testament
+          if-no-files-found: ignore
 
   # The `integration` marker, which nothing ran until 2026-08-18.
   #

@@ -81,7 +81,7 @@ def test_there_are_workflows_to_check() -> None:
     :return: nothing
     :rtype: None
     """
-    assert {path.name for path in _WORKFLOWS} >= {"ci.yml", "release.yml"}
+    assert {path.name for path in _WORKFLOWS} >= {"ci.yml", "release.yml", "yugabyte-nightly.yml"}
 
 
 @pytest.mark.parametrize("path", _WORKFLOWS, ids=lambda path: path.name)

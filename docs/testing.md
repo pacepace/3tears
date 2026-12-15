@@ -176,10 +176,29 @@ package at a time, on a machine with Docker) is for the person to choose: an age
 CI's unit + enforcement suite takes one of two routes, and `check` is green only when the route
 that ran to a verdict passed:
 
-- **The testament pool**, one job, `unit (testament pool)`, running
-  `./scripts/ci-unit-pool.sh run` and then `./scripts/ci-unit-pool.sh run loop_timing`. GitHub's
-  runner only waits.
+- **The testament pool**: `unit (testament pool)` (`unit-pool`) runs `./scripts/ci-unit-pool.sh run`,
+  and beside it `loop_timing (testament pool)` (`loop-timing`) runs
+  `./scripts/ci-unit-pool.sh run loop_timing`. GitHub's runners only wait.
 - **The GitHub shards** (above), otherwise.
+
+The jobs, and what `check` (the one required status) reads:
+
+| Job | Needs | Runs | `check` |
+|---|---|---|---|
+| `route` | nothing | chooses the unit route | reads its choice |
+| `unit-pool` | `route`, on the pool route | the unit suite on the pool | reads its verdict |
+| `loop-timing` | `route`, on the pool route | the `loop_timing` suite on the pool, or its fallback | reads its verdict after a pool verdict on the unit suite |
+| `unit` (the shards) | `route` and `unit-pool` | the whole suite, when route chose the shards or the pool was lost | reads its verdict then |
+| `static` | nothing | lint, typecheck, the CHANGELOG check, the OpenTelemetry and MCP floors | red unless it succeeded |
+| `check` | all of the above | the verdicts, then the attribution check on a pull request | |
+| `yugabyte` | `route`, on the pool route, a pull request into develop or main | the integration suite and its speed tests on YugabyteDB | not read: reported only |
+| `integration` | nothing | the integration tests against service containers | not read: reported only |
+
+`static` and the unit route start together, so a lint or type error reaches a pull request in
+minutes rather than after the unit verdict, and `check` reports every red it can see in one round:
+its `static` step and the attribution step run whatever the unit verdict ended. A doc-only pull
+request runs every job's `scope` step (`./scripts/ci-scope.sh`), which skips the rest of its steps,
+and the job still succeeds.
 
 The `route` job chooses, with `./scripts/ci-unit-pool.sh route`. It takes the shards, without
 asking the pool, when the repo variable `TESTAMENT_CI` is `off`; when no `TESTAMENT_KEY` secret
@@ -203,15 +222,16 @@ OOMs its xdist workers (`ci-unit-tests.sh`'s header) and takes about two hours.
 | passes | failed: a test failed or errored, nothing collected, or any other refusal (`forbidden`, `upgrade_required`, ...) | the pool only | red |
 | passes | unreachable: `coordinator_unreachable`, `connection_lost`, `batches_lost` or `no_runner`, and no test failed; or the client could not be had, so nothing ran | the pool, then the shards | the shards' verdict |
 | passes | the job broke, timed out (75 min) or was cancelled | the pool only | red |
-| passes | passed or failed, and the `loop_timing` suite failed, or gave no verdict and its fallback on the job's runner failed or never ran | the pool, then the fallback if any | red |
-| passes | passed, and the `loop_timing` suite gave no verdict and its fallback passed | the pool, then the fallback | green, with a warning naming the fallback |
+| passes | passed or failed, and the `loop_timing` suite failed, or gave no verdict and its fallback on `loop-timing`'s runner failed or never ran | the pool, and beside it `loop-timing` (its fallback if any) | red |
+| passes | passed, and the `loop_timing` suite gave no verdict and its fallback passed | the pool, and beside it `loop-timing` and its fallback | green, with a warning naming the fallback |
+| passes | unreachable, whatever `loop-timing` ended | the pool, `loop-timing` beside it, then the shards | the shards' verdict alone: they run the `loop_timing` tests too (in `rest`) |
 | `route` itself broke | | nothing | red |
 
 A retryable ending (`coordinator_unreachable`, `connection_lost`, `batches_lost`) runs once more
 before it counts. A fallback found during the run starts the shards only once `unit-pool` ends, so
 that run takes the pool's time plus the shards'. A fallback is never silent: `route` or
-`unit (testament pool)` says why in an annotation and its job summary, and `check` names the route
-that ran and why in both, and how the `loop_timing` suite ended. `tests/test_ci_unit_pool_script.py`
+`unit (testament pool)` or `loop_timing (testament pool)` says why in an annotation and its job
+summary, and `check` names the route that ran and why in both, and how the `loop_timing` suite ended. `tests/test_ci_unit_pool_script.py`
 pins the script's choices and `tests/enforcement/test_ci_unit_shards.py` runs `check`'s verdict
 against each row.
 
@@ -235,12 +255,14 @@ serving an earlier passing result on the same tree. Every difference from the sh
 - **`loop_timing`** runs in its own pool suite. Its tests bound the event loop's lateness by wall
   clock, and in a batch beside other work they fail on the runner's load, not the code (#1140).
   The unit run passes `-m "not loop_timing"`, which testament narrows the manifest's expression
-  with rather than replacing it, and the same `unit (testament pool)` job then runs
+  with rather than replacing it, and the `loop_timing (testament pool)` job beside it runs
   `./scripts/ci-unit-pool.sh run loop_timing`: `testament run --suite loop_timing --fresh
   --no-cache --no-fallback`, every package's and `tests/`' loop_timing tests, each batch alone on a
-  quiet runner (`exclusive`), where the loop-stall guard holds them to exactly 0.25 s. It runs after
-  a unit verdict, passed or failed, so one failure does not hide the other; when the pool is lost
-  during the unit run it is skipped, since the shards run these tests in `rest`.
+  quiet runner (`exclusive`), where the loop-stall guard holds them to exactly 0.25 s. It starts
+  with the unit run, not after it, so the unit run's minutes and this suite's wait for a quiet
+  runner overlap, and one failure does not hide the other. It cannot know whether the unit run will
+  lose the pool; when it does, the shards run these tests in `rest`, and `check` reads the shards'
+  verdict, not this job's.
   Why not GitHub's runner (2026-11-30): the tests are calibrated for a quiet host, and on GitHub's
   shared 2-4 core runner one absolute bound cannot be met.
   `test_copy_follower_stage_speed.py`'s wire-speed test took 12.95 s there against its 12.23 s
@@ -248,7 +270,7 @@ serving an earlier passing result on the same tree. Every difference from the sh
   **When the pool gives the suite no verdict** (lost, or `runners_loaded`: no quiet runner within the
   coordinator's wait), the job runs the tests serially on its own runner instead
   (`./scripts/ci-unit-tests.sh --loop-timing`), in a step named "FALLBACK", and that run's result is
-  the job's. It is a shared runner, so a bound can miss there for the runner's sake. `check` is red
+  `loop-timing`'s. It is a shared runner, so a bound can miss there for the runner's sake. `check` is red
   unless the suite passed on the pool or its fallback passed; a suite that never ran is red, never a
   pass.
 - **`docker` and `secrets`** are left out on the pool; the shards collect them. Every `docker` test
@@ -264,7 +286,7 @@ serving an earlier passing result on the same tree. Every difference from the sh
   the pins to the versions the tests name).
 - **The split.** The pool batches by its own planner; the shards split evals by
   `.test_durations` and the rest by package.
-- **Limits.** A pool batch stops at `batch_timeout_s` (30 min); the pool job at 75 min. A shard has
+- **Limits.** A pool batch stops at `batch_timeout_s` (30 min); each pool job at 75 min. A shard has
   no per-batch limit.
 - **Nothing collected** is a failure on the pool (testament's exit 5); a shard session tolerates it
   (a session of only integration tests).
@@ -292,6 +314,25 @@ to `https://testament.rodeo.illuminati.org/`; an Actions variable `TESTAMENT_CON
 longer needs it. The pool's address is the Actions variable `TESTAMENT_COORDINATOR`. Integration,
 lint, typecheck, the MCP-floor and OpenTelemetry-floor suites and the attribution check stay on
 GitHub either way.
+
+**YugabyteDB at the boundary.** The per-merge gate leaves the YugabyteDB suites out (owner ruling
+2026-12-15, test speed). CI runs them in two places, both on the pool and neither part of `check`'s
+verdict, since GitHub's runners have no YugabyteDB to stand in when the pool cannot take the run:
+
+- ci.yml's `yugabyte` job, on a pull request into `develop` or `main` (on the pool route only, and
+  skipping its steps for a doc-only change);
+- `.github/workflows/yugabyte-nightly.yml`, every night over `develop` and `evals/main`, one matrix
+  entry a ref, each checked out by name (a schedule runs against the default branch, and runs the
+  workflow file as the default branch holds it). `TESTAMENT_CI=off` keeps it off the pool, and with
+  nothing to fall back to it does not run.
+
+Each runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
+`run integration_yugabyte_timing` whatever the first ended: `testament run --suite <suite> --fresh
+--no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
+`test-integration.sh`'s paths do. Two differences from the unit route: the cache stays on, so a ref
+that has not moved since the last night is served its tree's result rather than spending the
+suite's whole cost again; and a run the pool gives no verdict (lost, or `runners_loaded` for the
+timing suite) is red, not measured, never a pass, since nothing falls back.
 
 ### Where the unit suite's time goes
 

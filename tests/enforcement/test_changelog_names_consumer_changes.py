@@ -293,7 +293,9 @@ class TestTheRange:
 class TestTheGate:
     def test_ci_runs_the_check_over_every_pull_requests_range(self) -> None:
         workflow = yaml.safe_load(_WORKFLOW.read_text())
-        steps = workflow["jobs"]["check"]["steps"]
+        # `static`, ci.yml's job for the checks that need no unit verdict; `check` (the required status) needs it
+        assert "static" in workflow["jobs"]["check"]["needs"], "check must be red unless the CHANGELOG check passed"
+        steps = workflow["jobs"]["static"]["steps"]
         gate = [step for step in steps if "scripts/check_changelog.py" in str(step.get("run", ""))]
         assert len(gate) == 1, "no CI step refuses a consumer-facing change the CHANGELOG does not name"
         (step,) = gate

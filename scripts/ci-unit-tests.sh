@@ -5,8 +5,9 @@
 #   ./scripts/ci-unit-tests.sh --shard <name> [extra pytest args...]   one piece, e.g. --shard evals-2 -v
 #   ./scripts/ci-unit-tests.sh --loop-timing [extra pytest args...]    only the serial loop_timing session
 #
-# --loop-timing is not a shard: on the pool route the testament pool runs every other test, and the
-# `unit (testament pool)` job then runs this on its own runner (scripts/ci-unit-pool.sh, `-m`).
+# --loop-timing is not a shard: on the pool route the testament pool runs these tests in its own
+# `loop_timing` suite, and ci.yml's `loop_timing (testament pool)` job runs this on its own runner only
+# when the pool gives that suite no verdict (scripts/ci-unit-pool.sh, THE LOOP_TIMING RUN).
 #
 # Without --shard every session below runs, one after another (local use). CI runs the shards as
 # parallel jobs instead, so the gate takes as long as its slowest shard rather than their sum:

@@ -13,6 +13,9 @@ it, not by reading it:
 - ``run loop_timing``: the same for the manifest's ``loop_timing`` suite (each batch alone on a quiet
   runner). Its ``unreachable`` (no verdict, ``runners_loaded`` among the causes) makes ci.yml run the
   tests serially on its own shared runner as the fallback.
+- ``run integration_yugabyte`` and ``run integration_yugabyte_timing``: the boundary's YugabyteDB suites,
+  with the same classification. Nothing falls back for them (GitHub's runners have no YugabyteDB), so
+  their ``unreachable`` exits 1: not measured, never a pass. The pool's cache stays on for them.
 
 Self-contained: the script is staged in a miniature repo under ``tmp_path`` (it derives REPO_ROOT
 from its own location), and ``curl``, ``uv`` and ``testament`` are stand-in executables that serve
@@ -597,6 +600,134 @@ class TestTheLoopTimingRun:
         assert run.testament == []
 
 
+_YUGABYTE_SUITES = [
+    pytest.param("integration_yugabyte", id="yugabyte"),
+    pytest.param("integration_yugabyte_timing", id="yugabyte-timing"),
+]
+
+
+class TestTheYugabyteRuns:
+    """``run integration_yugabyte[_timing]`` runs the boundary's suites, and no verdict is red, never a pass."""
+
+    @pytest.mark.parametrize("suite", _YUGABYTE_SUITES)
+    @pytest.mark.parametrize(
+        ("answers", "outcome", "exit_code", "runs"),
+        [
+            pytest.param([_PASSED], "passed", 0, 1, id="passed"),
+            pytest.param([_FAILED], "failed", 1, 1, id="a-test-failed"),
+            pytest.param([_RUNNERS_LOADED_75, _PASSED], "passed", 0, 2, id="no-quiet-runner-then-passed"),
+            pytest.param([_RUNNERS_LOADED_75, _RUNNERS_LOADED_75], "unreachable", 1, 2, id="no-quiet-runner-twice"),
+            pytest.param([_LOST, _LOST], "unreachable", 1, 2, id="connection-lost-twice"),
+            pytest.param([_NO_RUNNER], "unreachable", 1, 1, id="no-runner"),
+            pytest.param([_NOTHING_COLLECTED], "failed", 1, 1, id="nothing-collected"),
+        ],
+    )
+    def test_the_outcome(
+        self,
+        stage: _Stage,
+        suite: str,
+        answers: list[tuple[int, dict[str, object] | None]],
+        outcome: str,
+        exit_code: int,
+        runs: int,
+    ) -> None:
+        """each ending's outcome and attempts as for the other suites; only ``passed`` exits 0.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param suite: the YugabyteDB suite
+        :ptype suite: str
+        :param answers: what each run answers
+        :ptype answers: list[tuple[int, dict[str, object] | None]]
+        :param outcome: the outcome it must report
+        :ptype outcome: str
+        :param exit_code: the status it must exit with
+        :ptype exit_code: int
+        :param runs: how many times it must run the suite
+        :ptype runs: int
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(*answers)
+        run = stage.go("run", suite)
+        assert run.outputs.get("outcome") == outcome, run.stdout
+        assert run.returncode == exit_code, run.stdout
+        assert len(run.testament) == runs, run.testament
+
+    @pytest.mark.parametrize("suite", _YUGABYTE_SUITES)
+    def test_the_run_is_the_suite_fresh_whole_and_cached(self, stage: _Stage, suite: str) -> None:
+        """the suite by name, a cold container, no local fallback, no selection of its own, and the cache on.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param suite: the YugabyteDB suite
+        :ptype suite: str
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_PASSED)
+        run = stage.go("run", suite)
+        args = run.testament[0].split()
+        assert args[0] == "run"
+        assert {"--fresh", "--no-fallback", "--json=summary"} <= set(args)
+        assert "--no-cache" not in args, "a nightly over a ref that has not moved is served its tree's result"
+        assert args[args.index("--suite") + 1] == suite, args
+        assert "--" not in args, args
+        assert args[args.index("--junit-xml") + 1].endswith(f"/{suite}.xml"), args
+        assert (stage.root / "out" / f"{suite}-envelope.json").exists()
+        assert f"### {suite} (testament pool, on YugabyteDB" in run.summary
+
+    @pytest.mark.parametrize("suite", _YUGABYTE_SUITES)
+    def test_no_verdict_is_red_and_says_nothing_falls_back(self, stage: _Stage, suite: str) -> None:
+        """no verdict is an error under the suite's own title: nothing stands in, so it is never a pass.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param suite: the YugabyteDB suite
+        :ptype suite: str
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_RUNNERS_LOADED_75, _RUNNERS_LOADED_75)
+        run = stage.go("run", suite)
+        assert run.returncode == 1
+        assert f"::error title={suite} route::the pool gave no verdict on the {suite} suite" in run.stdout
+        assert "no YugabyteDB to fall back to" in run.stdout
+        assert "shared GitHub runner" not in run.stdout + run.summary, "no serial run stands in for these suites"
+        assert "GitHub shards" not in run.stdout + run.summary
+        assert "No verdict from the pool" in run.summary and "runners_loaded" in run.outputs["why"]
+
+    @pytest.mark.parametrize("suite", _YUGABYTE_SUITES)
+    def test_a_test_failure_is_named(self, stage: _Stage, suite: str) -> None:
+        """a failure is an error annotation under the suite's own title.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param suite: the YugabyteDB suite
+        :ptype suite: str
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_FAILED)
+        run = stage.go("run", suite)
+        assert f"::error title={suite} (testament pool)::2 test(s) failed or errored" in run.stdout
+        assert "Failed on the pool" in run.summary
+
+    def test_a_client_that_cannot_be_had_is_red(self, stage: _Stage) -> None:
+        """the console down means nothing ran: no verdict, and with nothing to fall back to, red.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.unreachable_console()
+        run = stage.go("run", "integration_yugabyte")
+        assert run.outputs.get("outcome") == "unreachable", run.stdout
+        assert run.returncode == 1
+        assert run.testament == []
+
+
 class TestTheClientDownload:
     """the client is installed only from an https console, only when the download checks out."""
 
@@ -847,11 +978,13 @@ class TestTheRoute:
         pytest.param(["probe"], id="unknown-mode"),
         pytest.param(["run", "integration"], id="unknown-suite"),
         pytest.param(["route", "loop_timing"], id="route-takes-no-suite"),
+        pytest.param(["route", "integration_yugabyte"], id="route-takes-no-yugabyte-suite"),
+        pytest.param(["run", "integration_timing"], id="not-a-ci-suite"),
         pytest.param(["run", "loop_timing", "extra"], id="too-many"),
     ],
 )
 def test_an_unknown_mode_is_refused(stage: _Stage, args: list[str]) -> None:
-    """the script takes ``route``, or ``run`` with ``default`` or ``loop_timing``, and nothing else.
+    """the script takes ``route``, or ``run`` with ``default``, ``loop_timing`` or a YugabyteDB suite, and nothing else.
 
     :param stage: the staged script
     :ptype stage: _Stage
