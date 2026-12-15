@@ -24,7 +24,9 @@ the pending request for a key. The stores raise the new `DuplicatePendingError` 
 
 **Migration:** `conversation_requests` v004 adds the nullable `dedupe_key` column and the partial unique index
 `uq_conv_requests_pending_dedupe` on `(customer_id, dedupe_key) WHERE status = 'pending' AND dedupe_key IS NOT NULL`.
-Both are `IF NOT EXISTS`; every earlier row has no key.
+Both are `IF NOT EXISTS`; every earlier row has no key. `register_requests` registers v004 and
+`ConversationRequestsCollection`'s schema declares the column and the index, so a consumer that registers the request
+tables gets both on its next migration run and changes nothing else.
 
 **Consumers:** nothing to change. A store of your own: `RequestStore.insert`, `get`, `replace`, `add_answer` and
 `answers` gained a keyword `conn`, but the broker passes it only when its caller passes `within`; a store without the
