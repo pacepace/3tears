@@ -1435,3 +1435,57 @@ async def test_forget_with_no_checkpoint_is_nothing() -> None:
     copy, store, pointers = _Copy(), _Store(), _Pointers()
     assert await _checkpoints(copy, store, pointers, "a").forget([_VOTES]) is None
     assert "copy-ckpt-lock" not in pointers.entries
+
+
+# --- a start's parts are rows the pod holds ------------------------------------------------------------
+
+
+class _StagesStored:
+    """the copy a checkpoint loads into, that tells stored rows from rows newly written (as ``SharedCopyStages``
+    does): each part it is handed, by how."""
+
+    def __init__(self, copy: _Copy) -> None:
+        self._backend: DuckDBBackend = copy.backend
+        self.stored: list[int] = []
+        self.written: list[int] = []
+
+    def stage_stored_rows(self, stage: str, table: str, rows: Any, key: Sequence[str]) -> int:
+        self.stored.append(rows.num_rows)
+        return int(self._backend.stage_rows(stage, table, rows, key))
+
+    def stage_rows(self, stage: str, table: str, rows: Any, key: Sequence[str], *, unique_keys: bool = False) -> int:
+        self.written.append(rows.num_rows)
+        return int(self._backend.stage_rows(stage, table, rows, key, unique_keys=unique_keys))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._backend, name)
+
+
+def _loading(stages: _StagesStored, store: _Store, pointers: _Pointers) -> CopyCheckpoints:
+    """the checkpoints a fresh replica loads, into ``stages``."""
+    return CopyCheckpoints(
+        name="copy",
+        tables=_tables(),
+        backend=stages,
+        store=store,
+        pointers=pointers,
+        retire=store.retire,
+        owner="b",
+        part_rows=40,
+    )
+
+
+async def test_a_checkpoint_stages_its_parts_as_rows_the_pod_holds() -> None:
+    """Flips if a checkpoint stages its parts as rows newly written: a start would then respell every instant column
+    of every table it loads (owner's ruling, 2026-12-14: rows the pod holds keep their text;
+    ``test_start_keeps_stored_spellings``)."""
+    _, _, store, pointers = await _written_world()
+    fresh = _Copy()
+    stages = _StagesStored(fresh)
+    checkpoints = _loading(stages, store, pointers)
+    staged = await checkpoints.stage()
+    fresh.load(staged)
+    assert staged.missing == {}
+    assert sum(stages.stored) == staged.rows > 0, "every part's rows staged as stored rows"
+    assert sum(stages.written) == 0, f"a checkpoint's rows staged as rows newly written: {stages.written}"
+    assert fresh.held(_VOTES)

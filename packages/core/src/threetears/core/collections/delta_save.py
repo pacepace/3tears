@@ -161,7 +161,8 @@ def _planned(deltas: Mapping[str, TableDelta]) -> tuple[tuple[tuple[Any, ...], .
     :param deltas: table -> its delta
     :ptype deltas: Mapping[str, TableDelta]
     :return: each table's ``(name, key, schema IPC, defaults, prefixes, segments, (prefix scopes, scope column),
-        (copy-only prefixes, their scopes), clears' stamps or None, whether it is a load request's own)``;
+        (copy-only prefixes, their scopes), clears' stamps or None, whether it is a load request's own, its
+        ``timestamptz`` text columns)``;
         the large tables, read-only
     :rtype: tuple[tuple, Mapping[str, pyarrow.Table]]
     """
@@ -211,6 +212,8 @@ def _planned(deltas: Mapping[str, TableDelta]) -> tuple[tuple[tuple[Any, ...], .
                 delta.stamped_epochs(),
                 # a load request's own delta, its rows the whole change of its record (TableDelta.loaded)
                 delta.loaded,
+                # its timestamptz columns held as text, each written in one spelling (TableDelta.instants)
+                tuple(sorted(delta.instants)),
             )
         )
     return tuple(plans), MappingProxyType(large)
@@ -382,7 +385,7 @@ def save_delta_job(
         for name, key, schema_bytes, defaults, prefixes, segments, (
             prefix_scopes,
             scope_column,
-        ), copied, epochs, loaded in plans:
+        ), copied, epochs, loaded, instants in plans:
             schema = pa_ipc.read_schema(pa.py_buffer(schema_bytes))
             types = {field.name: field.type for field in schema}
             resolved: list[tuple[Any, ...]] = []
@@ -410,6 +413,7 @@ def save_delta_job(
                 copy_prefix_scopes=copied[1],
                 prefix_epochs=epochs,
                 load=loaded,
+                instants=instants,
             )
             saved.append((name, write_table_file(base, name, write_id, table)))
     except BaseException:

@@ -1,5 +1,6 @@
 """A change to a table keyed by an instant costs the change's rows, not the table's: each of the change's key texts is
-spelled once as the copy keeps it (``shared_copy._respelled`` -> ``arrow_keys.stored_instants``), and no held row is
+read once as an instant and spelled as the copy keeps it (``shared_copy._respelled`` ->
+``arrow_keys.instants_respelled`` -> ``arrow_keys.utc_micros``, the one reading of an instant), and no held row is
 spelled again, at the night's size of reports' ``result_snapshots_by_id`` (948,033 rows at the 2026-11-12 capture).
 
 Flips if a change's apply respells the held rows (a cost of the table) or makes a Python object a row. That the
@@ -19,7 +20,6 @@ pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
 
 from threetears.core import arrow_keys  # noqa: E402
-from threetears.core.collections import shared_copy  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.epoch_change import key_text  # noqa: E402
 from threetears.core.collections.shared_copy import (  # noqa: E402
@@ -96,13 +96,13 @@ async def test_a_five_row_change_beside_the_night_spells_five_keys(
         await backend.close()
     pages = _change(held)
     spelled: list[int] = []  # the values each call to the copy's respelling was given
-    real = arrow_keys.stored_instants  # what shared_copy binds, read from its own module
+    real = arrow_keys.utc_micros  # the reading every respelling the copy makes calls (arrow_keys.instants_respelled)
 
     def counted(values: Any) -> Any:
         spelled.append(len(values))
         return real(values)
 
-    monkeypatch.setattr(shared_copy, "stored_instants", counted)
+    monkeypatch.setattr(arrow_keys, "utc_micros", counted)
     current = store.current
     assert current is not None
     plan = ApplyPlan(
@@ -127,11 +127,79 @@ async def test_a_five_row_change_beside_the_night_spells_five_keys(
     segment = store.claim(slot)
     assert segment is not None
     try:
-        # the change's five keys spelled, each once; never a held row
-        assert sum(spelled) == 5, spelled
+        # the change's four upserted keys read once, in one call; the deleted key, named in the one spelling already,
+        # is checked and kept, never read; never a held row
+        assert spelled == [4], spelled
         # the one state's part rewritten, no other
         assert [(table, part) for table, part, _ in outcome.parts] == [("snaps", "S07")]
         # Arrow and NumPy over the part's rows, never a Python object a held row (18,589 rows in the part)
+        assert peak < 1 << 20, f"{peak} bytes of Python objects"
+    finally:
+        segment.close()
+
+
+#: the night's snapshots with an instant outside the key too (reports' ``upload_timestamp``), held as an export spells it
+_UPLOADED = pa.schema([*_SCHEMA, pa.field("upload_timestamp", pa.string())])
+_BOTH = {"snaps": frozenset({"source_timestamp", "upload_timestamp"})}
+
+
+async def test_a_five_row_change_beside_the_night_spells_its_own_instants_outside_the_key_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """an instant outside the key costs the change's rows as the key's does: the five rows' texts spelled, and each
+    written row's held text read beside it to keep an unchanged instant's spelling (``arrow_keys.held_spellings``),
+    never the part's or the table's"""
+    store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
+    backend = SharedCopyBackend(store, {"snaps": _UPLOADED}, {"snaps": _RULE}, pack_below=0, instants=_BOTH)
+    night = _night()
+    held = night.append_column("upload_timestamp", night["source_timestamp"])
+    try:
+        await backend.apply([ChangePage(ROWS, "snaps", held)])
+    finally:
+        await backend.close()
+    upserts = _change(night)[0].rows
+    # the rail's upload text of each row: two the same instant as held, two a minute later
+    rail = [
+        key_text(text, instant=True).replace(".000000+00:00", "Z") for text in upserts["source_timestamp"].to_pylist()
+    ]
+    later = [text.replace(":00Z", ":59Z") for text in rail[2:]]
+    rows = upserts.append_column("upload_timestamp", pa.array([*rail[:2], *later], pa.string()))
+    spelled: list[int] = []
+    real = arrow_keys.utc_micros
+
+    def counted(values: Any) -> Any:
+        spelled.append(len(values))
+        return real(values)
+
+    monkeypatch.setattr(arrow_keys, "utc_micros", counted)
+    current = store.current
+    assert current is not None
+    plan = ApplyPlan(
+        root=str(store.root),
+        schemas=(("snaps", _UPLOADED),),
+        rules=(("snaps", _RULE),),
+        pages=((ROWS, "snaps"),),
+        whole=frozenset(),
+        hooks=None,
+        instants=tuple(_BOTH.items()),
+    )
+    slot = store.reserve(256 << 20)
+    with store.handing({"p0": rows}) as handed, handed.mapped() as tables:
+        with read_version(store.root, current.name) as version:
+            context = JobContext(version=version, result=slot, tables=tables)
+            tracemalloc.start()
+            try:
+                outcome = apply_job(context, plan)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+    segment = store.claim(slot)
+    assert segment is not None
+    try:
+        # each of the change's two instant columns spelled once (4 rows each), then its written rows' upload texts
+        # beside the held rows they replace (4 and 4): a cost of the change, never of the part's 18,589 rows
+        assert max(spelled) <= 4 and sum(spelled) <= 16, spelled
+        assert [(table, part) for table, part, _ in outcome.parts] == [("snaps", "S07")]
         assert peak < 1 << 20, f"{peak} bytes of Python objects"
     finally:
         segment.close()

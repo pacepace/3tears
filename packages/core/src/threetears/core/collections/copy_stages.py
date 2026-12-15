@@ -82,6 +82,7 @@ from threetears.core.collections.shared_copy import (
     LEAVE,
     PARTS,
     ROWS,
+    STORED,
     TRIM,
     Applied,
     ApplyHooks,
@@ -317,6 +318,29 @@ class SharedCopyStages:
         self._known(table)
         with self._lock:
             self._added(_named(stage), table, [ChangePage(ROWS, table, rows)] if rows.num_rows else [])
+        return int(rows.num_rows)
+
+    def stage_stored_rows(self, stage: str, table: str, rows: Any, key: Annotated[Sequence[str], DeclaredKey]) -> int:
+        """add rows of ``table`` the pod reads back from its own files (a checkpoint's part) to ``stage``: a page of
+        stored rows (``shared_copy.STORED``), applied as a rows page is with its text as stored. Why (owner's ruling,
+        2026-12-14): only rows newly written take an instant's one spelling; a start loading what it holds pays no pass
+        over a column for it.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table
+        :ptype table: str
+        :param rows: the rows
+        :ptype rows: pyarrow.Table
+        :param key: the table's key columns
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :return: the rows staged
+        :rtype: int
+        :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
+        """
+        self._known(table)
+        with self._lock:
+            self._added(_named(stage), table, [ChangePage(STORED, table, rows)] if rows.num_rows else [])
         return int(rows.num_rows)
 
     def stage_part_file(
@@ -772,7 +796,7 @@ class SharedCopyStages:
             and is_reload_stage(change.rows)
             and rows is not None
             and not rows.prepared
-            and all(page.kind in (ROWS, PARTS) for page in rows.pages)
+            and all(page.kind in (ROWS, STORED, PARTS) for page in rows.pages)
             for change, _keys, rows in held
         )
         if not reloadable:
@@ -845,7 +869,7 @@ class SharedCopyStages:
             and is_reload_stage(change.rows)
             and rows is not None
             and not rows.prepared
-            and all(page.kind in (ROWS, PARTS) for page in rows.pages)
+            and all(page.kind in (ROWS, STORED, PARTS) for page in rows.pages)
         ):
             raise LookupError(f"the reload of {change.table!r} is not a whole reload's rows: it is read again")
         named = frozenset(_named(stage) for stage in states)

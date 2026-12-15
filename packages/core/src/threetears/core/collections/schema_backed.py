@@ -258,6 +258,7 @@ __all__ = [
     "schema_datetime_columns",
     "schema_field_types",
     "rail_arrow_types",
+    "rail_instant_columns",
     "spans_partitions",
 ]
 
@@ -621,6 +622,23 @@ def rail_arrow_types(columns: Sequence[Any]) -> dict[str, Any]:
                 f"column {name!r} ({kind}): the rail answers it otherwise than one Arrow type; read it with fetch"
             )
     return types
+
+
+def rail_instant_columns(columns: Sequence[Any]) -> frozenset[str]:
+    """the ``timestamptz`` columns (``DATETIMETZ_TYPE``) the rail answers as text (:func:`rail_arrow_types`: every one
+    but a ``date_*`` column, an instant in Arrow): those a delta file, a rebuild's rows and a copy hold in one spelling
+    (``arrow_keys.instants_respelled``), its key's or not.
+
+    :param columns: the columns, each with ``name`` and ``column_type``
+    :ptype columns: Sequence[Column]
+    :return: their names
+    :rtype: frozenset[str]
+    """
+    return frozenset(
+        column.name
+        for column in columns
+        if column.column_type == DATETIMETZ_TYPE and not column.name.startswith(_DATED_PREFIX)
+    )
 
 
 # what a delta file may hold of a column's database default (docs/design-pod-delta-files.md, decision 20): the file is
@@ -3520,6 +3538,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             # the writer draws every write's epoch of a versioned table, so its deletes and clears are stamped as L3
             # records them, and its file says so when every one is (2026-12-05, TableDelta.stamped)
             stamps=self.schema.versioned,
+            instants=rail_instant_columns(self.schema.columns),
         )
 
     def _refuse_unfiled(self, writer: str) -> None:

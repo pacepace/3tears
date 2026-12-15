@@ -259,7 +259,7 @@ from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.collections.epoch_reads import epoch_range
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.owed_holds import OwedHold
-from threetears.core.collections.schema_backed import rail_arrow_types, sql_cast
+from threetears.core.collections.schema_backed import rail_arrow_types, rail_instant_columns, sql_cast
 from threetears.core.collections.volume_fulls import current_full_manifest
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, epoch_wall_ms
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
@@ -2438,6 +2438,8 @@ def _rebuilt_delta(table: FollowedTable) -> TableDelta:
         key=tuple(table.key),
         stamps=versioned_table(table.name, l3=True) is not None,
         from_l3=True,
+        # L3's rows answer an instant ``...Z``: the file holds the one spelling a write's file does
+        instants=rail_instant_columns(table.columns),
     )
 
 
