@@ -66,7 +66,7 @@ taken as a short page, and the read steps past its last row.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Annotated, Any, Final
 
@@ -776,7 +776,8 @@ async def _planned(l3: Any, newest: _Newest | None) -> _Newest | None:
     WHY read before each page and not once a read: a page judges the floor as it stands when the page is read, as the
     subquery did. A copy or refill streaming a table across a reset would otherwise answer, on its later pages, keys
     whose only versions the reset hides, beside the rows written after it. The read is one seek of the run markers'
-    key.
+    key. WHY read again after it (:func:`_at_one_floor`): the floor and the page are two statements, and a reset
+    committed between them would leave the page judged by the floor before it and its rows read after it.
 
     :param l3: the reader
     :ptype l3: Any
@@ -805,6 +806,38 @@ async def _page_floor(l3: Any, newest: _Newest) -> int | None:
     if statement is None:
         return None
     return int((await l3.fetch(statement))[0][RESET_FLOOR])
+
+
+async def _at_one_floor[T](l3: Any, newest: _Newest, read: Callable[[int | None], Awaitable[T]]) -> T:
+    """one versioned page, read under the reset floor that stood when its rows were read: ``read`` is handed the floor
+    read just before it (:func:`_page_floor`), and is read again under the new one while the floor read just after it
+    has moved.
+
+    WHY: on PostgreSQL the floor and the page are two statements (:func:`_planned`), each seeing what was committed
+    when it began (READ COMMITTED). A reset committed between them would leave the page cut at the floor before it,
+    over rows read after it: a key whose only versions the reset hides, beside rows written after the reset, an answer
+    the table never held, where the subquery judged both at one instant. A floor read after the page that matches the
+    one before it says no reset committed between them, so the page saw that floor. A run markers' floor only rises,
+    so each read again follows a reset committed during the one before; the loop ends when resets stop landing
+    mid-page. A page that reads the floor in its own statement (YugabyteDB), or a table with no reset markers, reads no
+    floor either side and is read once.
+
+    :param l3: the reader
+    :ptype l3: Any
+    :param newest: the page's newest form
+    :ptype newest: _Newest
+    :param read: reads the page cut at the floor it is handed
+    :ptype read: Callable[[int | None], Awaitable[T]]
+    :return: what ``read`` answered under the floor that stood
+    :rtype: T
+    """
+    floor = await _page_floor(l3, newest)
+    while True:
+        answered = await read(floor)
+        after = await _page_floor(l3, newest)
+        if after == floor:
+            return answered
+        floor = after
 
 
 @dataclass(frozen=True)
@@ -964,16 +997,16 @@ class _DictReads:
     async def _newest_page(self, statement: _KeysetStatement, cursor: Sequence[Any] | None, rows: int) -> _Read:
         """a versioned page: every key it read, the kept ones handed over without the page's own columns."""
         assert statement.newest is not None
-        floor = await _page_floor(self._l3, statement.newest)
-        if self._paged:
-            with bounded_read(await _page_bounds(self._l3)):
-                answered = await self._l3.fetch_page(*statement.page(cursor, rows=rows, floor=floor))
-            page, fits = answered.rows, _next_rows(answered, len(answered.rows), rows)
-            cut = answered.truncated
-        else:
+
+        async def at(floor: int | None) -> tuple[Any, int, bool]:
+            if self._paged:
+                with bounded_read(await _page_bounds(self._l3)):
+                    answered = await self._l3.fetch_page(*statement.page(cursor, rows=rows, floor=floor))
+                return answered.rows, _next_rows(answered, len(answered.rows), rows), answered.truncated
             sender = await _sender(self._l3, statement)
-            page = await sender.fetch(*statement.page(cursor, rows=rows, floor=floor))
-            fits, cut = rows, False
+            return await sender.fetch(*statement.page(cursor, rows=rows, floor=floor)), rows, False
+
+        page, fits, cut = await _at_one_floor(self._l3, statement.newest, at)
         read = page[:rows]
         more = (cut or len(page) > rows) and bool(read)
         versions = sum(int(row[NEWEST_VERSIONS]) for row in read)
@@ -1056,15 +1089,22 @@ class _ArrowReads:
         own filter and sum, no row made a Python object)."""
         types = {**self._types, _KEPT: flag_type(), NEWEST_VERSIONS: counted_type()}
         assert statement.newest is not None
-        floor = await _page_floor(self._l3, statement.newest)
-        if self._paged:
-            with bounded_read(await _page_bounds(self._l3)):
-                answered = await self._l3.fetch_arrow_page(*statement.page(cursor, rows=rows, floor=floor), types=types)
-            page, fits, cut = answered.rows, _next_rows(answered, answered.rows.num_rows, rows), answered.truncated
-        else:
+
+        async def at(floor: int | None) -> tuple[Any, int, bool]:
+            if self._paged:
+                with bounded_read(await _page_bounds(self._l3)):
+                    answered = await self._l3.fetch_arrow_page(
+                        *statement.page(cursor, rows=rows, floor=floor), types=types
+                    )
+                return answered.rows, _next_rows(answered, answered.rows.num_rows, rows), answered.truncated
             sender = await _sender(self._l3, statement)
-            page = await l3_fetch_arrow(sender, *statement.page(cursor, rows=rows, floor=floor), types=types)
-            fits, cut = rows, False
+            return (
+                await l3_fetch_arrow(sender, *statement.page(cursor, rows=rows, floor=floor), types=types),
+                rows,
+                False,
+            )
+
+        page, fits, cut = await _at_one_floor(self._l3, statement.newest, at)
         read = page.slice(0, rows)
         more = (cut or page.num_rows > rows) and read.num_rows > 0
         last = self.last(read, statement.key) if read.num_rows else None

@@ -14,7 +14,9 @@ stops at the page's `LIMIT`. Two conditions misled its estimate: the cursor name
 and the expansion are YugabyteDB's), and the reset floor, a subquery whose value it cannot see. 24,000 versions read as
 97,437 rows. A versioned read on Postgres now names its cursor by the row comparison alone and reads the table's reset
 floor just before each page (one seek of the run markers' key), naming it in the page as a number: 25,521 rows for the
-same read (#1502). What a page answers is unchanged, and YugabyteDB statements are unchanged.
+same read (#1502). It reads the floor again just after the page, and reads the page again under the new floor when a
+reset committed between the two, so a page still answers as of one floor, as the subquery did. YugabyteDB statements
+are unchanged.
 
 **Added:** `threetears.interfaces.keyed.keys.reset_floor` (the statement reading a table's reset floor, answered in
 `RESET_FLOOR`) and `newest_relation(..., floor=)`.

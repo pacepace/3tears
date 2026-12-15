@@ -507,7 +507,8 @@ class TestFillPages:
         reader = _L3(db)
         older = await read_keyset_pages(reader, select, ["state", "id"], where={"v": 2}, page_size=1, table=_TABLE)
         assert older.rows == []
-        page = reader.statements[-1]
+        # the last page, not the last statement: a PostgreSQL page is followed by its floor read again
+        page = [sql for sql in reader.statements if "SELECT DISTINCT ON" in sql][-1]
         chosen = page[page.index("SELECT DISTINCT ON") : page.index(") AS n")]
         assert '"v"' not in chosen and '"v" = $1' in page
         newest = await read_keyset_pages(_L3(db), select, ["state", "id"], where={"v": 3}, page_size=1, table=_TABLE)

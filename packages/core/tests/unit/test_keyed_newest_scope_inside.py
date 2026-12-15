@@ -214,13 +214,14 @@ class TestReadsJudgeTheScopeInside:
             reader, _TABLE, names, ["race_id", "geo_id"], where={"state": "PA"}, where_any=where_any
         )
         assert _read(rows) == {(1, "a"): 2}
-        chosen = _chosen(reader.statements[-1])
+        # the last page, not the last statement: a PostgreSQL page is followed by its floor read again
+        chosen = _chosen([sql for sql in reader.statements if "SELECT DISTINCT ON" in sql][-1])
         assert '"state" = $1' in chosen and '"geo_id" = ANY(' in chosen
         arrow = await read_l3_arrow(
             reader, _TABLE, _COLUMNS, ["race_id", "geo_id"], where={"state": "PA"}, where_any=where_any
         )
         assert _read(arrow.to_pylist()) == {(1, "a"): 2}
-        assert '"state" = $1' in _chosen(reader.statements[-1])
+        assert '"state" = $1' in _chosen([sql for sql in reader.statements if "SELECT DISTINCT ON" in sql][-1])
 
     async def test_a_keyset_page_of_a_state(self, db: duckdb.DuckDBPyConnection) -> None:
         """Flips if a key-ordered page of a state leaves the state pin outside its DISTINCT ON."""
