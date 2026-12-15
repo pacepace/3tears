@@ -11,10 +11,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from importlib import import_module
 
 from freezegun import freeze_time
-
-from tests.clock_isolation import resolve_lazy_names
 
 #: The instant every fixed stamp and frozen clock in the suite reads. A datetime, not an ISO string: freezegun parses
 #: a string with dateutil, and that parse reads the wall clock. Its microsecond is set so it is spelled as a clock
@@ -30,8 +29,9 @@ def frozen_clock(*, step_seconds: float = 0.0) -> Iterator[None]:
     """The wall clock held at :data:`FIXED_INSTANT` while the block runs.
 
     The event loop keeps its own clock, so a timeout or a sleep still ends. Reading the frozen clock reads no clock.
-    Every lazy ``threetears`` name is resolved first (:func:`tests.clock_isolation.resolve_lazy_names`), so the
-    freeze imports nothing under its fakes, at import time as well as in a test.
+    The freeze imports nothing: a lazy package lists in ``dir()`` only the names it holds, so its start reads none it
+    serves lazily (``tests/enforcement/test_lazy_names_unlisted.py``). A name the block itself reads first from a lazy
+    package is imported under the fakes, so a block that needs one imports it before the freeze.
 
     :param step_seconds: How far each read moves the clock on, for a test that orders documents by their stamps;
         ``0`` holds it still.
@@ -39,6 +39,10 @@ def frozen_clock(*, step_seconds: float = 0.0) -> Iterator[None]:
     :return: Nothing; the clock is frozen until the block ends.
     :rtype: Iterator[None]
     """
-    resolve_lazy_names()
+    # The quick path reads describe_failure, and Model where a file names one, from the providers root, which serves
+    # both lazily, as it builds each run: read here, on the real clock, a block's first run imports nothing under the
+    # fakes (Model's module brings negotiation and testing with it).
+    providers = import_module("threetears.evals.providers")
+    providers.describe_failure, providers.Model
     with freeze_time(FIXED_INSTANT, real_asyncio=True, auto_tick_seconds=step_seconds):
         yield

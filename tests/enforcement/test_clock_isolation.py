@@ -13,7 +13,8 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # a lazy package whose name, read, imports a module declaring a pydantic ``date`` field: what ``threetears.evals``
-# serving ``Model`` is. It is loaded at import, as a test module of another package loads it at collection.
+# serving ``Model`` is. It is loaded at import, as a test module of another package loads it at collection. Its
+# ``__dir__`` lists the lazy name, as the workspace's lazy packages did until 2026-12-15: the incident's shape.
 _LAZY = """
 import datetime
 import importlib
@@ -40,6 +41,9 @@ lazy.__getattr__ = _serve
 lazy.__dir__ = lambda: ["Stamped"]
 sys.modules[lazy.__name__] = lazy
 """
+
+#: The same package in the workspace's shape since 2026-12-15: ``dir()`` lists only the names it holds.
+_LAZY_UNLISTED = _LAZY.replace('lazy.__dir__ = lambda: ["Stamped"]\n', "")
 
 _TESTS = """
 import datetime
@@ -91,7 +95,7 @@ def _start_and_never_stop():
 
 
 def _start_that_raises():
-    # a lazy package loaded inside the test, after setup resolved the names: the freeze's walk imports it
+    # a lazy package listing its lazy name in dir(), loaded inside the test: the freeze's walk imports it
     late = types.ModuleType("threetears.clock_isolation_late")
 
     def _serve(name):
@@ -145,18 +149,19 @@ class Stamped(BaseModel):
 """
 
 
-def _session(pytester: pytest.Pytester, leak: str = "_start_and_never_stop") -> None:
+def _session(pytester: pytest.Pytester, leak: str = "_start_and_never_stop", lazy: str = _LAZY) -> None:
     pytester.makepyfile(
         stamped_model=_STAMPED,
         late_model=_STAMPED.replace("Stamped", "Late"),
-        lazy_probe=_LAZY,
+        lazy_probe=lazy,
         test_clock=_TESTS.replace("LEAK_SHAPE", leak),
     )
     pytester.syspathinsert()
 
 
 def test_without_the_plugin_the_freeze_raises_and_stays_frozen(pytester: pytest.Pytester) -> None:
-    """The control, in its own process since the clock it leaves frozen never thaws: the probe is the incident."""
+    """The control, in its own process since the clock it leaves frozen never thaws: the probe is the incident, a lazy
+    package listing its lazy name in ``dir()`` with nothing resolving it."""
     _session(pytester)
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:asyncio", "-k", "lazy_package")
     result.assert_outcomes(failed=1)
@@ -173,12 +178,14 @@ def test_a_freeze_imports_nothing_under_the_fake_and_a_leak_blames_only_its_test
 ) -> None:
     """In its own process too, since the leak is left unrepaired; the plugin is found from the repo root.
 
-    The freezes enclosing a class on purpose, and a clock a test monkeypatches, pass; of the two leak shapes, each
-    blames the test that leaked it at teardown, and the tests after it at setup, by the leaker's name.
+    The lazy package lists in ``dir()`` only the names it holds, as the workspace's do, and nothing resolves its names
+    ahead of a freeze: the freezes after it import nothing. The freezes enclosing a class on purpose, and a clock a
+    test monkeypatches, pass; of the two leak shapes, each blames the test that leaked it at teardown, and the tests
+    after it at setup, by the leaker's name.
     """
     monkeypatch.setenv("PYTHONPATH", str(_REPO_ROOT))
     pytester.makeconftest(_CONFTEST)
-    _session(pytester, leak)
+    _session(pytester, leak, _LAZY_UNLISTED)
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:asyncio")
     headers = sorted(line.strip("_ ") for line in result.stdout.lines if line.lstrip("_ ").startswith("ERROR at "))
     assert headers == [
