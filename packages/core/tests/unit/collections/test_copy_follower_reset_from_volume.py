@@ -375,6 +375,29 @@ def _entry(
     return FullTable(version=version, parts=parts)
 
 
+async def _publish(
+    volume: Path,
+    *,
+    term: int,
+    tables: dict[str, tuple[Sequence[tuple[Any, ...]], str]],
+    epochs: dict[str, int | None] | None = None,
+) -> None:
+    """the writer's full at ``term``: each table's ``(rows, version)`` written as :func:`_entry` writes it (with the
+    table's row epoch in ``epochs``, if any), then the manifest. The part files are written in a thread, off the loop
+    the stall guard watches (two tables' parts in one turn held it past the guard's limit on a slow runner); no copy
+    sees them until the manifest names them. The rows are taken on the loop (an L3 read shares the copy's connection),
+    and the manifest is published on it, in the caller's turn as before: what the caller does next on the loop still
+    lands with it."""
+    stamps = epochs or {}
+    entries = await asyncio.to_thread(
+        lambda: {
+            name: _entry(volume, name, list(rows), version, stamps.get(name))
+            for name, (rows, version) in tables.items()
+        }
+    )
+    publish_full_manifest(volume, term=term, tables=entries)
+
+
 class _World:
     def __init__(
         self,
@@ -434,16 +457,22 @@ class _World:
 
     async def started(self) -> None:
         """L3 and the writer's first full at inc:1; the copy starts from it (``plain`` read whole, a cold start)."""
-        rows = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
-        for name in (_RESET, _OTHER, _PLAIN):
-            self.l3.put(name, rows, 3 if self.stamped and name == _RESET else None)
-        # on a thread: the writer's files written and fsynced held the loop 0.067 s of its CPU on the reference runner
-        # (monad-1, 2026-12-11), the largest turn of a test of this world there
-        await asyncio.to_thread(self._first_full, rows)
+        # the setup's DuckDB statements and part files run in a thread: together they held the loop past the
+        # loop-stall guard's limit on a slow runner (threetears.core.testing.loop_stall)
+        await asyncio.to_thread(self._seeded)
         await self.follower.start()
         assert await self.follower.catch_up()
         assert self.same()
         self.l3.statements = dict.fromkeys(self.l3.statements, 0)
+
+    def _seeded(self) -> None:
+        """L3's rows and the writer's first full at inc:1, before the copy starts."""
+        rows = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
+        for name in (_RESET, _OTHER, _PLAIN):
+            self.l3.put(name, rows, 3 if self.stamped and name == _RESET else None)
+        # the writer's files written and fsynced held the loop 0.067 s of its CPU on the reference runner (monad-1,
+        # 2026-12-11), the largest turn of a test of this world there: on this thread too
+        self._first_full(rows)
 
     def _first_full(self, rows: list[tuple[str, int, int]]) -> None:
         """the writer's first full at inc:1 published on the volume (file writes: run on a thread, never on the loop).
@@ -586,18 +615,21 @@ async def _held_past_a_gone_file(
     world.write(_RESET, [("IL", 2, 402)])
     world.write(_RESET, [("VA", 1, 501)])
     assert await world.follower.catch_up()
-    parts = tuple(
-        write_full_part(world.volume, _RESET, f"state:{state}", _part_rows(rows), covered_at)
-        for state, rows in (("IL", il), ("VA", va))
-    )
-    publish_full_manifest(
-        world.volume,
-        term=2,
-        tables={
+    other, other_at = world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"
+
+    def entries() -> dict[str, FullTable]:
+        parts = tuple(
+            write_full_part(world.volume, _RESET, f"state:{state}", _part_rows(rows), covered_at)
+            for state, rows in (("IL", il), ("VA", va))
+        )
+        return {
             _RESET: FullTable(version=covered_at, parts=parts),
-            _OTHER: _entry(world.volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
-        },
-    )
+            _OTHER: _entry(world.volume, _OTHER, other, other_at),
+        }
+
+    # the writer's part files are written in a thread, off the loop the stall guard watches; the manifest that names
+    # them is published on the loop, in this turn as before
+    publish_full_manifest(world.volume, term=2, tables=await asyncio.to_thread(entries))
     return epoch, va
 
 
@@ -663,12 +695,12 @@ async def test_a_loads_covered_file_reloads_only_the_states_its_prefixes_name_fr
     )
     world.lock.commit("state:VA")
     await world.follower.catch_up()
-    publish_full_manifest(
+    await _publish(
         world.volume,
         term=2,
         tables={
-            _RESET: _entry(world.volume, _RESET, world.l3.held(_RESET), token),
-            _OTHER: _entry(world.volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (world.l3.held(_RESET), token),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     for _ in range(500):
@@ -758,17 +790,19 @@ async def test_a_table_whose_full_is_not_split_by_state_is_reloaded_whole(
     _too_big(world, _RESET, [("VA", 0, 300)], [], ["state:VA", EVERY_STATE_NAMED])
     await world.follower.catch_up()
     version = f"inc:{world.log.count[_RESET]}"
-    publish_full_manifest(
-        _volume,
-        term=2,
-        tables={
+    reset_rows, other, other_at = world.l3.held(_RESET), world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"
+    # the writer's part files are written in a thread, off the loop the stall guard watches; the manifest that
+    # names them is published on the loop, in this turn as before
+    entries = await asyncio.to_thread(
+        lambda: {
             _RESET: FullTable(
                 version=version,
-                parts=(write_full_part(_volume, _RESET, None, _part_rows(world.l3.held(_RESET)), version),),
+                parts=(write_full_part(_volume, _RESET, None, _part_rows(reset_rows), version),),
             ),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
-        },
+            _OTHER: _entry(_volume, _OTHER, other, other_at),
+        }
     )
+    publish_full_manifest(_volume, term=2, tables=entries)
     read = _parts_read(monkeypatch, world)
 
     await world.reloaded(_RESET)
@@ -881,13 +915,14 @@ async def test_a_running_copy_hearing_a_reset_of_an_opted_in_table_reads_no_l3_a
     assert world.copy(_RESET) == old
     # the writer's rebuild, at the reset: L3 as the reset left it, before the later write; stamped, its parts in the
     # fold's columns carrying an epoch the fold held (7, below the later write's)
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at, 7 if stamped else None),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (_AFTER_RESET, reset_at),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
+        epochs={_RESET: 7 if stamped else None},
     )
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
@@ -938,14 +973,10 @@ async def test_a_table_waiting_for_a_file_holds_changes_up_to_its_cap_then_waits
     assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET]
 
     newest = f"inc:{world.log.count[_RESET]}"
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
-        tables={
-            _RESET: _entry(
-                _volume, _RESET, [(state, geo, votes) for state, geo, votes in world.l3.held(_RESET)], newest
-            )
-        },
+        tables={_RESET: ([(state, geo, votes) for state, geo, votes in world.l3.held(_RESET)], newest)},
     )
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
@@ -964,18 +995,16 @@ async def test_a_full_holding_the_table_from_before_the_reset_is_not_taken(_volu
     world.lock.commit("state:VA")
     await world.follower.catch_up()
     # a newer manifest (term 2), the reset table in it still at the version before the reset
-    publish_full_manifest(
-        _volume, term=2, tables={name: _entry(_volume, name, world.l3.held(_OTHER), "inc:1") for name in _OPTED}
-    )
+    await _publish(_volume, term=2, tables={name: (world.l3.held(_OTHER), "inc:1") for name in _OPTED})
     await asyncio.sleep(0.05)
     assert "from before the reset" in world.follower.status().waiting_for_full[_RESET]
     assert world.copy(_RESET) == old
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), "inc:1"),
+            _RESET: (_AFTER_RESET, reset_at),
+            _OTHER: (world.l3.held(_OTHER), "inc:1"),
         },
     )
     await world.reloaded(_RESET)
@@ -1001,12 +1030,12 @@ async def test_a_schema_change_of_an_opted_in_table_waits_for_its_full_and_reads
     world.write(_RESET, [("VA", 1, 222)])
     assert await world.follower.catch_up()
     assert world.copy(_RESET) == old
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), f"inc:{world.log.count[_RESET]}"),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), "inc:1"),
+            _RESET: (world.l3.held(_RESET), f"inc:{world.log.count[_RESET]}"),
+            _OTHER: (world.l3.held(_OTHER), "inc:1"),
         },
     )
     await world.reloaded(_RESET)
@@ -1048,12 +1077,12 @@ async def test_a_cleared_prefix_heard_while_a_reset_table_waits_is_held_for_its_
     world.clear(_RESET, "VA")
     await world.follower.catch_up()
     assert _RESET in world.follower.status().waiting_for_full
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, reset_rows, reset_at),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (reset_rows, reset_at),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     await world.reloaded(_RESET)
@@ -1091,12 +1120,12 @@ async def test_a_copy_whose_log_was_replaced_reads_no_l3_and_reloads_the_table_f
     assert await world.follower.catch_up()
     assert world.same(_OTHER, _PLAIN)
     # the writer's recovery: the kept full and one recovery delta, published at the new log's generation; then a commit
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), recovered_at),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (world.l3.held(_RESET), recovered_at),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     world.write(_RESET, [("VA", 3, 333)])
@@ -1108,25 +1137,32 @@ async def test_a_copy_whose_log_was_replaced_reads_no_l3_and_reloads_the_table_f
     assert world.registry.generation_marks.recorded(_RESET) == f"new:{world.log.count[_RESET]}"
 
 
-def _recovered(world: _World, at: str, folded: tuple[str, ...]) -> None:
+async def _recovered(world: _World, at: str, folded: tuple[str, ...]) -> None:
     """the writer's recovery of ``results`` (decision 28) published at ``at``: each state in ``folded`` (those its
     leftover delta files reach) written again as L3 holds it, every other part kept as it is, its file and fingerprint,
-    carried to ``at`` (``delta_fold.recovery_round``); ``tallies`` as the current full holds it."""
+    carried to ``at`` (``delta_fold.recovery_round``); ``tallies`` as the current full holds it. The part files are
+    written in a thread, off the loop the stall guard watches; L3 is read (its connection is the copy's too) and the
+    manifest published on the loop, in the caller's turn as before."""
     current = current_full_manifest(world.volume)
     assert current is not None
     held = current.tables[_RESET]
-    parts = tuple(
-        write_full_part(
-            world.volume,
-            _RESET,
-            part.scope,
-            _part_rows([r for r in world.l3.held(_RESET) if f"state:{r[0]}" == part.scope]),
-            at,
+    in_l3 = world.l3.held(_RESET)
+
+    def parts_of() -> tuple[Any, ...]:
+        return tuple(
+            write_full_part(
+                world.volume,
+                _RESET,
+                part.scope,
+                _part_rows([r for r in in_l3 if f"state:{r[0]}" == part.scope]),
+                at,
+            )
+            if part.scope in folded
+            else dataclasses.replace(part, version=at)
+            for part in held.parts
         )
-        if part.scope in folded
-        else dataclasses.replace(part, version=at)
-        for part in held.parts
-    )
+
+    parts = await asyncio.to_thread(parts_of)
     publish_full_manifest(
         world.volume,
         term=current.term + 1,
@@ -1158,7 +1194,7 @@ async def test_a_copy_whose_log_was_lost_reloads_only_the_states_the_recovered_f
     recovered_at = world.log.lose(_RESET, "new")
     await world.follower.catch_up()
     assert _RESET in world.follower.status().waiting_for_full
-    _recovered(world, recovered_at, ("state:VA",))
+    await _recovered(world, recovered_at, ("state:VA",))
 
     with caplog.at_level("WARNING"):
         await world.reloaded(_RESET)
@@ -1200,7 +1236,7 @@ async def test_a_recovered_fulls_moved_state_lands_in_a_pass_with_its_later_chan
     assert await world.follower.catch_up()
     before = {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}
     published, wrong = _judging(world, before)
-    _recovered(world, recovered_at, ("state:VA",))
+    await _recovered(world, recovered_at, ("state:VA",))
     # after the recovery: kept, folded onto VA's part before it is shown
     world.write(_RESET, [("VA", 3, 333)])
     await world.reloaded(_RESET)
@@ -1241,7 +1277,7 @@ async def test_a_copy_whose_log_was_lost_with_no_change_since_reads_no_part_and_
     recovered_at = world.log.lose(_RESET, "new")
     await world.follower.catch_up()
     assert _RESET in world.follower.status().waiting_for_full
-    _recovered(world, recovered_at, ())
+    await _recovered(world, recovered_at, ())
 
     await world.reloaded(_RESET)
     assert read == [], "a part the copy holds as it is was read off the volume"
@@ -1342,10 +1378,10 @@ async def test_a_copy_missing_a_record_waits_for_the_recovered_full_and_applies_
     await world.follower.catch_up()
     assert world.l3.statements[_RESET] == 0
     assert _RESET in world.follower.status().waiting_for_full
-    publish_full_manifest(  # a full at the mark, from before the hole: never taken
+    await _publish(  # a full at the mark, from before the hole: never taken
         _volume,
         term=2,
-        tables={name: _entry(_volume, name, world.l3.held(name), "inc:1") for name in _OPTED},
+        tables={name: (world.l3.held(name), "inc:1") for name in _OPTED},
     )
     world.write(_OTHER, [("IL", 9, 9)])
     assert await world.follower.catch_up()
@@ -1353,12 +1389,12 @@ async def test_a_copy_missing_a_record_waits_for_the_recovered_full_and_applies_
     await asyncio.sleep(0.05)
     assert _RESET in world.follower.status().waiting_for_full
     # the writer's recovery, at the generation past the hole
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), lost),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (world.l3.held(_RESET), lost),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     await world.reloaded(_RESET)
@@ -1545,12 +1581,12 @@ async def test_a_table_waiting_for_its_full_after_a_reset_keeps_serving_its_rows
         row for row in world.l3.held(_OTHER) if row[0] == "TX"
     ]
     assert world.same(_PLAIN)
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (_AFTER_RESET, reset_at),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     await world.reloaded(_RESET)
@@ -1578,12 +1614,12 @@ async def test_a_table_waiting_for_the_writers_recovery_of_a_lost_log_keeps_serv
     assert await world.follower.catch_up()
     assert world.same(_OTHER, _PLAIN)
     _current_with(world, before)
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), recovered_at),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (world.l3.held(_RESET), recovered_at),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     await world.reloaded(_RESET)
@@ -1784,12 +1820,12 @@ async def test_a_second_reset_heard_while_the_full_stages_raises_the_bar_and_nev
         return found
 
     monkeypatch.setattr(VolumeFulls, "stage", staged)
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, first, first_at),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (first, first_at),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     for _ in range(500):
@@ -1800,12 +1836,12 @@ async def test_a_second_reset_heard_while_the_full_stages_raises_the_bar_and_nev
     assert reset, "the full was never staged"
     assert _RESET in world.follower.status().waiting_for_full, "the second reset's bar was lost"
     assert world.copy(_RESET) != first, "the full from before the second reset was applied"
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=3,
         tables={
-            _RESET: _entry(_volume, _RESET, second, reset[0]),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (second, reset[0]),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     await world.reloaded(_RESET)
@@ -1861,14 +1897,14 @@ async def _waiting_for_full(world: _World) -> list[tuple[Any, ...]]:
     return old
 
 
-def _publish_reset_full(world: _World, term: int) -> None:
-    reset_at = f"inc:{world.log.count[_RESET]}"
-    publish_full_manifest(
+async def _publish_reset_full(world: _World, term: int) -> None:
+    """the writer's full of the reset table and ``other`` as L3 holds them (:func:`_publish`)."""
+    await _publish(
         world.volume,
         term=term,
         tables={
-            _RESET: _entry(world.volume, _RESET, world.l3.held(_RESET), reset_at),
-            _OTHER: _entry(world.volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (world.l3.held(_RESET), f"inc:{world.log.count[_RESET]}"),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
 
@@ -1886,7 +1922,7 @@ async def test_another_tables_change_applies_while_a_reset_table_stages_its_full
     slow = _SlowFull(world, monkeypatch)
     published: list[Any] = []
     world.follower.on_change(published.append)
-    _publish_reset_full(world, term=2)
+    await _publish_reset_full(world, term=2)
     try:
         await slow.staging()
         # TX: a state the reset table held no row of, so not held for its reload (the owner's ruling of 2026-12-14)
@@ -1923,7 +1959,7 @@ async def test_a_change_to_the_reset_table_heard_while_its_full_stages_is_applie
     old = await _waiting_for_full(world)
     other_before = world.copy(_OTHER)
     slow = _SlowFull(world, monkeypatch)
-    _publish_reset_full(world, term=2)
+    await _publish_reset_full(world, term=2)
     try:
         await slow.staging()
         world.write(_RESET, [("VA", 1, 9191), ("IL", 3, 33)])
@@ -1971,7 +2007,7 @@ async def test_a_backend_that_prepares_a_reload_does_it_outside_the_pass_lock_on
 
     monkeypatch.setattr(world.published, "prepare_staged", prepare_staged, raising=False)
     assert isinstance(world.published, PreparesStaged)
-    _publish_reset_full(world, term=2)
+    await _publish_reset_full(world, term=2)
     try:
         for _ in range(1000):
             if entered.is_set():
@@ -2347,12 +2383,12 @@ async def test_a_reset_tables_reload_and_its_next_large_pass_judge_their_keys_in
     # held by its file, never by its keys (decision 58): no key is left to judge one at a time
     assert world.follower.status().held_files[_RESET] == 1
     assert _held_keys(world) == 0
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (_AFTER_RESET, reset_at),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     COPY_WORKERS.jobs.clear()
@@ -2506,12 +2542,12 @@ async def test_a_lost_epoch_log_is_counted_as_a_lost_log_reload_and_said_at_warn
         assert _RESET in world.follower.status().waiting_for_full
         assert _counted(before) == {}
         # the writer's recovery wrote every part again: the copy reloads the whole table
-        publish_full_manifest(
+        await _publish(
             _volume,
             term=2,
             tables={
-                _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), recovered_at),
-                _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+                _RESET: (world.l3.held(_RESET), recovered_at),
+                _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
             },
         )
         await world.reloaded(_RESET)
@@ -2524,12 +2560,12 @@ async def test_a_lost_epoch_log_is_counted_as_a_lost_log_reload_and_said_at_warn
     await world.follower.catch_up()
     assert _OTHER in world.follower.status().waiting_for_full
     assert _counted(other, _OTHER) == {}
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=3,
         tables={
-            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), f"new:{world.log.count[_RESET]}"),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (world.l3.held(_RESET), f"new:{world.log.count[_RESET]}"),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     await world.reloaded(_OTHER)
@@ -2649,12 +2685,12 @@ async def test_a_reload_from_the_volume_that_fails_looks_again_only_after_a_doub
     await world.follower.catch_up()
     # the writer's full past the refused record: the table's reload reads VA's part off the volume, and fails
     monkeypatch.setattr(volume_fulls, "read_full_part", failing)
-    publish_full_manifest(
+    await _publish(
         world.volume,
         term=2,
         tables={
-            _RESET: _entry(world.volume, _RESET, world.l3.held(_RESET), f"inc:{world.log.count[_RESET]}"),
-            _OTHER: _entry(world.volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (world.l3.held(_RESET), f"inc:{world.log.count[_RESET]}"),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     async with asyncio.timeout(10):
@@ -2684,12 +2720,12 @@ async def test_a_refused_prefix_record_reloads_only_the_state_its_prefix_names_f
     # an IL write after it, held while the table waits, which the full holds too (past the refused record's epoch)
     world.write(_RESET, [("IL", 9, 909)])
     await world.follower.catch_up()
-    publish_full_manifest(
+    await _publish(
         world.volume,
         term=2,
         tables={
-            _RESET: _entry(world.volume, _RESET, world.l3.held(_RESET), f"inc:{world.log.count[_RESET]}"),
-            _OTHER: _entry(world.volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (world.l3.held(_RESET), f"inc:{world.log.count[_RESET]}"),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
 
@@ -2742,12 +2778,12 @@ async def test_a_reload_from_the_volume_is_reached_only_while_a_table_waits_for_
     reset_at = world.log.reset(_RESET)
     world.lock.commit("state:VA", "state:IL", "state:TX")
     await world.follower.catch_up()
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _RESET: (_AFTER_RESET, reset_at),
+            _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
     await world.reloaded(_RESET)
@@ -2779,7 +2815,9 @@ async def test_a_reload_from_the_volume_keeps_its_budget(_volume: Path) -> None:
         # the writer's full written off the loop: building 100,000 rows' parts from Python is the test's, not the copy's
         tables = {
             _RESET: await asyncio.to_thread(_entry, _volume, _RESET, rows, reset_at),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            _OTHER: await asyncio.to_thread(
+                _entry, _volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"
+            ),
         }
         began = time.perf_counter()
         publish_full_manifest(_volume, term=term, tables=tables)
@@ -2845,12 +2883,12 @@ async def test_a_reset_told_again_with_no_token_after_its_record_still_takes_the
     world.registry.drop_table(_RESET, reason="the writer's own reset", why="reset")
     await world.follower.catch_up()
     assert world.copy(_RESET) == old
-    publish_full_manifest(
+    await _publish(
         _volume,
         term=2,
         tables={
-            _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at),
-            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), "inc:1"),
+            _RESET: (_AFTER_RESET, reset_at),
+            _OTHER: (world.l3.held(_OTHER), "inc:1"),
         },
     )
     await world.reloaded(_RESET)
@@ -3015,7 +3053,7 @@ async def test_a_label_never_names_an_epoch_while_rows_of_a_later_moment_are_rea
             while _RESET in world.follower.status().waiting_for_file:
                 await asyncio.sleep(0.01)
     else:
-        _publish_reset_full(world, term=2)
+        await _publish_reset_full(world, term=2)
         await world.reloaded(_RESET)
     assert await world.follower.catch_up()
     stamp = world.follower.status().stamp
@@ -3058,7 +3096,7 @@ async def test_a_reset_tables_states_keep_their_label_from_before_the_reset_unti
         )
         assert [row for row in copy if row[0] == "TX"] == [row for row in world.l3.held(name) if row[0] == "TX"]
 
-    _publish_reset_full(world, term=2)
+    await _publish_reset_full(world, term=2)
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
     stamp = world.follower.status().stamp
@@ -3104,7 +3142,7 @@ async def test_a_staged_full_is_shown_only_in_the_version_that_lands_it_with_its
     world.write(_PLAIN, [("VA", 1, 112), ("IL", 2, 213)])
     await world.follower.catch_up()
     assert [row for row in world.copy(_OTHER) if row[0] == "VA"] == [row for row in before[_OTHER] if row[0] == "VA"]
-    _publish_reset_full(world, term=2)
+    await _publish_reset_full(world, term=2)
     # after the full: kept, folded onto it before it is shown
     world.write(_RESET, [("VA", 2, 902), ("VA", 7, 907)])
     await world.reloaded(_RESET)
@@ -3142,7 +3180,7 @@ async def test_a_state_mid_change_stays_staged_under_its_old_label_while_quiet_s
     await _waiting_for_full(world)
     world.write(_OTHER, [("VA", 1, 711), ("IL", 1, 811)])
     await world.follower.catch_up()
-    _publish_reset_full(world, term=2)
+    await _publish_reset_full(world, term=2)
     await world.reloaded(_RESET)
     _moves_between_reads(world, "IL")
     assert await world.follower.catch_up()
@@ -3175,7 +3213,7 @@ async def test_a_table_changing_every_pass_lands_each_state_at_its_first_quiet_p
     before = {name: world.copy(name) for name in (_RESET, _OTHER, _PLAIN)}
     published, wrong = _judging(world, before)
     await _waiting_for_full(world)
-    _publish_reset_full(world, term=2)
+    await _publish_reset_full(world, term=2)
     await world.reloaded(_RESET)
     for round_ in range(3):
         world.write(_RESET, [("VA", 10 + round_, 1000 + round_)])
@@ -3212,7 +3250,7 @@ async def test_a_clear_heard_after_the_full_folds_onto_the_staged_full_and_lands
     published, wrong = _judging(world, before)
     await _waiting_for_full(world)
     world.write(_RESET, [("VA", 7, 707)])
-    _publish_reset_full(world, term=2)
+    await _publish_reset_full(world, term=2)
     # after the full: VA cleared, then written again
     world.clear(_RESET, "VA")
     world.write(_RESET, [("VA", 9, 909)])
@@ -3927,10 +3965,10 @@ async def test_a_table_past_its_held_cap_waits_for_and_asks_for_only_the_states_
 
     # the writer folded VA past the newest change heard; IL's part stays at the version it was folded at
     held = world.l3.held(_RESET)
-    publish_full_manifest(
-        _volume,
-        term=2,
-        tables={
+    # the writer's part files are written in a thread, off the loop the stall guard watches; the manifest that
+    # names them is published on the loop, in this turn as before
+    entries = await asyncio.to_thread(
+        lambda: {
             _RESET: FullTable(
                 version=newest,
                 parts=(
@@ -3940,8 +3978,9 @@ async def test_a_table_past_its_held_cap_waits_for_and_asks_for_only_the_states_
                     ),
                 ),
             )
-        },
+        }
     )
+    publish_full_manifest(_volume, term=2, tables=entries)
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
     assert world.same(_RESET)
@@ -4054,10 +4093,10 @@ async def test_a_lost_file_merged_into_a_held_past_cap_wait_whose_states_are_not
 
     newest = f"inc:{world.log.count[_RESET]}"
     held = world.l3.held(_RESET)
-    publish_full_manifest(
-        _volume,
-        term=2,
-        tables={
+    # the writer's part files are written in a thread, off the loop the stall guard watches; the manifest that
+    # names them is published on the loop, in this turn as before
+    entries = await asyncio.to_thread(
+        lambda: {
             _RESET: FullTable(
                 version=newest,
                 parts=(
@@ -4067,8 +4106,9 @@ async def test_a_lost_file_merged_into_a_held_past_cap_wait_whose_states_are_not
                     ),
                 ),
             )
-        },
+        }
     )
+    publish_full_manifest(_volume, term=2, tables=entries)
     read = _parts_read(monkeypatch, world)
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
@@ -4167,13 +4207,13 @@ async def test_a_table_behind_on_notes_naming_a_whole_write_reloads_from_the_ful
     assert await world.follower.catch_up(), "a table waiting for its full held the others back"
     assert world.same(_OTHER, _PLAIN)
     # a full past the copy's mark but before the generation it read: never taken
-    _recovered(world, past_mark, ("state:VA",))
+    await _recovered(world, past_mark, ("state:VA",))
     await asyncio.sleep(0.05)
     assert _RESET in world.follower.status().waiting_for_full
     assert read == []
     assert (_RESET, frozenset({EVERY_STATE}), behind_at) in asks.states, asks.states
     # the writer's fold at the generation read: VA folded again, IL's part carried as it was
-    _recovered(world, behind_at, ("state:VA",))
+    await _recovered(world, behind_at, ("state:VA",))
     with caplog.at_level("WARNING"):
         await world.reloaded(_RESET)
     assert read == ["state:VA"], "only the state the full folded again is read off the volume"
@@ -4211,7 +4251,7 @@ async def test_a_table_waiting_past_whole_notes_whose_log_is_then_lost_reloads_f
     recovered_at = world.log.lose(_RESET, "new")
     await world.follower.catch_up()
     assert _RESET in world.follower.status().waiting_for_full
-    _recovered(world, recovered_at, ("state:VA",))
+    await _recovered(world, recovered_at, ("state:VA",))
     await world.reloaded(_RESET)
     assert read == ["state:VA"]
     world.write(_RESET, [("IL", 3, 333)])
@@ -4254,17 +4294,22 @@ async def test_a_start_from_the_full_stages_and_applies_one_table_at_a_time(
     monkeypatch.setattr(world.published, "apply_staged", counted_apply)
     reset_rows = [("VA", i, 10 + i) for i in range(30)] + [("IL", i, 20 + i) for i in range(30)]
     other_rows = [("VA", i, 30 + i) for i in range(20)] + [("IL", i, 40 + i) for i in range(20)]
-    world.l3.put(_RESET, reset_rows)
-    world.l3.put(_OTHER, other_rows)
-    world.l3.put(_PLAIN, other_rows)
-    publish_full_manifest(
-        _volume,
-        term=1,
-        tables={
-            _RESET: _entry(_volume, _RESET, reset_rows, "inc:1"),
-            _OTHER: _entry(_volume, _OTHER, other_rows, "inc:1"),
-        },
-    )
+
+    def seeded() -> None:
+        world.l3.put(_RESET, reset_rows)
+        world.l3.put(_OTHER, other_rows)
+        world.l3.put(_PLAIN, other_rows)
+        publish_full_manifest(
+            _volume,
+            term=1,
+            tables={
+                _RESET: _entry(_volume, _RESET, reset_rows, "inc:1"),
+                _OTHER: _entry(_volume, _OTHER, other_rows, "inc:1"),
+            },
+        )
+
+    # the setup's DuckDB statements and part files run in a thread, off the loop the stall guard watches
+    await asyncio.to_thread(seeded)
     await world.follower.start()
     assert await world.follower.catch_up()
 
@@ -4320,13 +4365,17 @@ async def test_a_start_with_no_writer_applies_committed_loads_from_their_later_r
     asks = _NoWriter()
     world = _World(_volume, recreate=asks)
     rows = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
-    for name in (_RESET, _OTHER, _PLAIN):
-        world.l3.put(name, rows)
-    publish_full_manifest(_volume, term=1, tables={name: _entry(_volume, name, rows, "inc:1") for name in _OPTED})
-    for load in range(6):
-        state = ("VA", "IL")[load % 2]
-        _committed_load(world, state, [(state, 100 + load, load), (state, 200 + load, load)])
 
+    def seeded() -> None:
+        for name in (_RESET, _OTHER, _PLAIN):
+            world.l3.put(name, rows)
+        publish_full_manifest(_volume, term=1, tables={name: _entry(_volume, name, rows, "inc:1") for name in _OPTED})
+        for load in range(6):
+            state = ("VA", "IL")[load % 2]
+            _committed_load(world, state, [(state, 100 + load, load), (state, 200 + load, load)])
+
+    # the setup's DuckDB statements and part and delta files run in a thread, off the loop the stall guard watches
+    await asyncio.to_thread(seeded)
     await world.follower.start()
     assert await world.follower.catch_up(), world.follower.status()
 
@@ -4375,29 +4424,33 @@ async def test_a_start_waits_for_no_load_intent_the_full_it_loaded_covers(_volum
     asks = _NoWriter()
     world = _World(_volume, recreate=asks)
     rows = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
-    for name in (_RESET, _OTHER, _PLAIN):
-        world.l3.put(name, rows)
-    loaded = [("VA", 400, 1), ("VA", 401, 2)]
-    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
-    delta.clears([{"state": "VA"}])
-    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in loaded], list(_NAMES))
-    file = write_delta_file(_volume, delta, "v5-load")
-    intent = world.log.intent(_RESET, [{"state": "VA"}], file, _LOADER)
-    world.lock.commit("state:VA")
-    world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = 'VA'")  # noqa: S608
-    world.l3.put(_RESET, loaded)
-    held = [r for r in rows if r[0] == "IL"]
-    # VA's part folded the load (at its epoch), IL's is older: the copy catches up from IL's and walks the intent
-    entry = FullTable(
-        version=intent,
-        parts=(
-            write_full_part(_volume, _RESET, "state:IL", _part_rows(held), "inc:1"),
-            write_full_part(_volume, _RESET, "state:VA", _part_rows(loaded), intent),
-        ),
-        folded_below=6,
-    )
-    publish_full_manifest(_volume, term=1, tables={_RESET: entry, _OTHER: _entry(_volume, _OTHER, rows, "inc:1")})
 
+    def seeded() -> None:
+        for name in (_RESET, _OTHER, _PLAIN):
+            world.l3.put(name, rows)
+        loaded = [("VA", 400, 1), ("VA", 401, 2)]
+        delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+        delta.clears([{"state": "VA"}])
+        delta.rows([dict(zip(_NAMES, row, strict=True)) for row in loaded], list(_NAMES))
+        file = write_delta_file(_volume, delta, "v5-load")
+        intent = world.log.intent(_RESET, [{"state": "VA"}], file, _LOADER)
+        world.lock.commit("state:VA")
+        world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = 'VA'")  # noqa: S608
+        world.l3.put(_RESET, loaded)
+        held = [r for r in rows if r[0] == "IL"]
+        # VA's part folded the load (at its epoch), IL's is older: the copy catches up from IL's and walks the intent
+        entry = FullTable(
+            version=intent,
+            parts=(
+                write_full_part(_volume, _RESET, "state:IL", _part_rows(held), "inc:1"),
+                write_full_part(_volume, _RESET, "state:VA", _part_rows(loaded), intent),
+            ),
+            folded_below=6,
+        )
+        publish_full_manifest(_volume, term=1, tables={_RESET: entry, _OTHER: _entry(_volume, _OTHER, rows, "inc:1")})
+
+    # the setup's DuckDB statements and part and delta files run in a thread, off the loop the stall guard watches
+    await asyncio.to_thread(seeded)
     await world.follower.start()
     assert await world.follower.catch_up(), world.follower.status()
 
@@ -4469,9 +4522,14 @@ async def test_a_start_whose_full_is_swept_part_way_applies_each_table_once(
     equal to L3, reading nothing of the opted-in tables from L3."""
     world = _World(_volume)
     rows = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
-    for name in (_RESET, _OTHER, _PLAIN):
-        world.l3.put(name, rows)
-    publish_full_manifest(_volume, term=1, tables={name: _entry(_volume, name, rows, "inc:1") for name in _OPTED})
+
+    def seeded() -> None:
+        for name in (_RESET, _OTHER, _PLAIN):
+            world.l3.put(name, rows)
+        publish_full_manifest(_volume, term=1, tables={name: _entry(_volume, name, rows, "inc:1") for name in _OPTED})
+
+    # the setup's DuckDB statements and part files run in a thread, off the loop the stall guard watches
+    await asyncio.to_thread(seeded)
     applied: list[str] = []
     apply_staged = world.published.apply_staged
 
@@ -4481,9 +4539,7 @@ async def test_a_start_whose_full_is_swept_part_way_applies_each_table_once(
         if applied == [_RESET]:
             # the writer folds twice while the start applies: two fulls of the same rows, the first one's parts swept
             for _ in range(2):
-                publish_full_manifest(
-                    _volume, term=1, tables={name: _entry(_volume, name, rows, "inc:1") for name in _OPTED}
-                )
+                await _publish(_volume, term=1, tables={name: (rows, "inc:1") for name in _OPTED})
             for file in volume_fulls.deletable_full_files(_volume):
                 (_volume / file).unlink()
         return done
@@ -4531,9 +4587,7 @@ async def test_a_table_past_its_held_cap_whose_states_are_not_known_asks_the_wri
     assert asks.states[-1] == (_RESET, frozenset({EVERY_STATE}), newest), asks.states
 
     # the writer folded every state of the table past the newest change heard
-    publish_full_manifest(
-        _volume, term=2, tables={_RESET: _entry(_volume, _RESET, list(world.l3.held(_RESET)), newest)}
-    )
+    await _publish(_volume, term=2, tables={_RESET: (list(world.l3.held(_RESET)), newest)})
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
     assert world.same(_RESET)
@@ -4552,22 +4606,31 @@ async def test_a_start_takes_no_key_of_a_state_its_part_already_holds(
     equal to L3, reading nothing of the opted-in table from L3."""
     world = _World(_volume)
     base = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
-    for name in (_RESET, _OTHER, _PLAIN):
-        world.l3.put(name, base)
-    for step in range(2, 11):  # inc:2 .. inc:10, each touching both states
-        world.write(_RESET, [("VA", 100 + step, step), ("IL", 100 + step, step)])
+
+    def written() -> None:
+        for name in (_RESET, _OTHER, _PLAIN):
+            world.l3.put(name, base)
+        for step in range(2, 11):  # inc:2 .. inc:10, each touching both states
+            world.write(_RESET, [("VA", 100 + step, step), ("IL", 100 + step, step)])
+
+    def published() -> None:
+        held = world.l3.held(_RESET)
+        va = [r for r in held if r[0] == "VA"]
+        il = [r for r in base if r[0] == "IL"] + [("IL", 102, 2)]
+        entry = FullTable(
+            version="inc:2",
+            parts=(
+                write_full_part(_volume, _RESET, "state:IL", _part_rows(il), "inc:2"),
+                write_full_part(_volume, _RESET, "state:VA", _part_rows(va), "inc:10"),
+            ),
+        )
+        publish_full_manifest(_volume, term=1, tables={_RESET: entry, _OTHER: _entry(_volume, _OTHER, base, "inc:1")})
+
+    # the setup's DuckDB statements and part and delta files run in a thread: together on the loop they held it
+    # 0.329 s against a 0.250 s limit on a slow runner (threetears.core.testing.loop_stall)
+    await asyncio.to_thread(written)
     assert await world.log.current(_RESET) == "inc:10"
-    held = world.l3.held(_RESET)
-    va = [r for r in held if r[0] == "VA"]
-    il = [r for r in base if r[0] == "IL"] + [("IL", 102, 2)]
-    entry = FullTable(
-        version="inc:2",
-        parts=(
-            write_full_part(_volume, _RESET, "state:IL", _part_rows(il), "inc:2"),
-            write_full_part(_volume, _RESET, "state:VA", _part_rows(va), "inc:10"),
-        ),
-    )
-    publish_full_manifest(_volume, term=1, tables={_RESET: entry, _OTHER: _entry(_volume, _OTHER, base, "inc:1")})
+    await asyncio.to_thread(published)
     staged: dict[str, int] = {"VA": 0, "IL": 0}
     stage_rows = world.published.stage_rows
 
@@ -4624,13 +4687,13 @@ async def test_a_reload_pins_its_full_so_a_writer_publishing_past_it_sweeps_no_p
     await world.follower.catch_up()
     assert _RESET in world.follower.status().waiting_for_full
 
-    def full(term: int) -> None:
-        publish_full_manifest(
+    async def full(term: int) -> None:
+        await _publish(
             _volume,
             term=term,
             tables={
-                _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at),
-                _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+                _RESET: (_AFTER_RESET, reset_at),
+                _OTHER: (world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
             },
         )
 
@@ -4643,7 +4706,7 @@ async def test_a_reload_pins_its_full_so_a_writer_publishing_past_it_sweeps_no_p
             # the writer's back fill: a fold round publishes past the full the reload took, then sweeps with the pins
             # it read, three times before the reload reads its first part
             for term in (3, 4, 5):
-                full(term)
+                await full(term)
                 pins = (await reader.positions()).pinned_fulls()
                 for file in deletable_full_files(_volume, pinned=pins):
                     (_volume / file).unlink(missing_ok=True)
@@ -4654,7 +4717,15 @@ async def test_a_reload_pins_its_full_so_a_writer_publishing_past_it_sweeps_no_p
             missed.append(str(exc))
             raise
 
-    full(2)
+    # on the loop, as before: an await here would let the copy start the reload before ``stage`` is patched
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
     taken = current_full_manifest(_volume)
     assert taken is not None
     monkeypatch.setattr(volume_fulls.VolumeFulls, "stage", staging)
@@ -6350,7 +6421,7 @@ async def test_a_wait_joined_by_a_covered_file_or_a_refused_partition_still_asks
     await world.follower.catch_up()
     # the writer's fold past every change: VA folded again, IL's part carried as it was
     read.clear()
-    _recovered(world, f"inc:{world.log.count[_RESET]}", ("state:VA",))
+    await _recovered(world, f"inc:{world.log.count[_RESET]}", ("state:VA",))
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
     assert read == ["state:VA"], "only the part the full moved is read off the volume"
@@ -6380,7 +6451,7 @@ async def test_a_joined_wait_whose_log_is_then_lost_reloads_from_the_recovered_f
             break
         await asyncio.sleep(0.01)
     assert asks.fulls == [_RESET], "the lost log's wait asks the writer once to recover the table"
-    _recovered(world, recovered_at, ("state:VA", "state:IL"))
+    await _recovered(world, recovered_at, ("state:VA", "state:IL"))
     await world.reloaded(_RESET)
     world.write(_RESET, [("IL", 3, 333)])
     assert await world.follower.catch_up()
@@ -6441,7 +6512,7 @@ async def test_a_wait_standing_when_the_log_is_lost_is_replaced_by_the_wait_for_
             break
         await asyncio.sleep(0.01)
     assert asks.fulls == [_RESET], f"the lost log's wait never replaced the {why} wait"
-    _recovered(world, recovered_at, ("state:VA", "state:IL"))
+    await _recovered(world, recovered_at, ("state:VA", "state:IL"))
     await world.reloaded(_RESET)
     world.write(_RESET, [("IL", 3, 333)])
     assert await world.follower.catch_up()
@@ -6855,12 +6926,12 @@ async def test_a_copy_hearing_a_restored_record_reads_nothing_from_l3_and_reload
     assert world.same(_OTHER, _PLAIN)
     # a full past the copy's mark but before the restored record: never taken
     read.clear()
-    _recovered(world, past_mark, ("state:VA",))
+    await _recovered(world, past_mark, ("state:VA",))
     await asyncio.sleep(0.05)
     assert _RESET in world.follower.status().waiting_for_full
     assert read == []
     # the writer's recovery, at the restored record
-    _recovered(world, at, ("state:VA", "state:IL"))
+    await _recovered(world, at, ("state:VA", "state:IL"))
     await world.reloaded(_RESET)
     assert asks.fulls == [_RESET], "asked once a wait"
     for _ in range(3):
@@ -6896,13 +6967,13 @@ async def test_a_copy_waiting_for_a_lost_log_raises_its_bar_to_a_restored_record
     # the hole stays at the missing record; a later walk, once it is read again, meets the restored one
     world.log.records[(_RESET, lost)] = EpochChange(table=_RESET, token=lost, rows=[ChangedRow(ids=["VA", "1"])])
     await world.follower.catch_up()
-    _recovered(world, lost, ("state:VA",))
+    await _recovered(world, lost, ("state:VA",))
     # the status says why the look refused that full, naming the wait's bar: the restored record's epoch
     said = await _refused_full_at(world, _RESET, lost)
     assert said.endswith(f"from before the lost epoch log at {at}"), said
     assert _RESET in world.follower.status().waiting_for_full, "a full before the restored record was taken"
     # a full held at exactly the record's epoch is taken: the bar includes the record itself
-    _recovered(world, at, ("state:VA",))
+    await _recovered(world, at, ("state:VA",))
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
     assert world.same()
