@@ -63,6 +63,18 @@ steps = [["uv", "sync", "--frozen", "--extra", "vision", "--quiet"]]
 # Release tags (and the trees they point at) go with the tree, so tests that read a release from git run on the pool.
 tags = ["v[0-9]*"]
 
+# The enforcement gates' scan memo (gitignored), which a test's reads and writes no longer leave without a tier-2 key
+# (`no_key2 (untracked)`). It is a memo store as testament means one: on every lookup it re-reads and re-hashes the
+# tracked files an entry was built from and keys the entry by their content, never a name, timestamp or version
+# (threetears.enforcement.common.scan_cache: ScanCache.memoised through ScanInputs.key, ScanCache.per_file by each
+# file's bytes, ImportIndex by each module's bytes), under a key of the code that computed it; a partial or corrupt
+# store reads as empty. Those tracked reads key the result, so the memo's own reads add nothing a key needs. A store
+# that trusts its own entries would let tier 2 serve a stale pass: never list one here. Results keyed past it are a
+# tier-2 class of their own, granted apart (`testament cache serve2 --memo`). Owner ruling 2026-12-15. Needs testament
+# 0.113.0 or later on the pool and every client: an older one refuses this manifest.
+[cache]
+memo = [".cache/enforcement-scans/**"]
+
 # The unit suite. `default_for_paths`: a path that more than one suite could take (each collects
 # packages/ and tests/, split by marker) runs here, as do options with no path (`-- -k foo`).
 [suites.default]
@@ -122,6 +134,12 @@ adapter = "pytest"
 command = ["uv", "run", "--frozen", "pytest", "-m", "loop_timing and not integration and not docker and not secrets"]
 default_selection = ["packages/", "tests/"]
 exclusive = true
+# `docker-heavy`: the capacity label the pool's big machines declare. The suite holds
+# test_copy_start_prod_shape.py, which builds a start at cobalt prod's shape and refuses under 12 GiB free. On
+# markpace-mbp (no such label; its Docker had 6.0 to 6.6 GiB free) it refused 10 runs of 10, 2026-12-03 to 12-04; on
+# brooks-14th-mbp and brooks-nas (both labelled) it passed 7 of 7. With no labelled quiet runner the suite ends
+# unavailable, as above, never a pass.
+requires = ["docker-heavy"]
 
 [suites.loop_timing.areas]
 evals = ["packages/evals/**"]
@@ -218,6 +236,7 @@ default_selection = [
     "packages/nats/tests/integration/test_agent_bucket_grant_live.py",
     "packages/nats/tests/integration/test_agent_table_grant_live.py",
     "packages/nats/tests/integration/test_an_existing_durable_follows_its_code_live.py",
+    "packages/nats/tests/integration/test_change_log_rollup_live.py",
     "packages/nats/tests/integration/test_connection_kick_live.py",
     "packages/nats/tests/integration/test_credential_refusal_live.py",
     "packages/nats/tests/integration/test_credential_renewal_live.py",

@@ -51,6 +51,7 @@ from threetears.core.data.migrations import (
     parse_ddl_to_expected,
     snapshot_live_schema,
 )
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 
 # the agent packages' migrations are imported here at the module's top, never inside a test: importing them loads
 # threetears.langgraph (langchain's agents and middleware), ~0.7 s of CPU that held the test's event loop past
@@ -74,7 +75,7 @@ def db_image() -> str:
     image trips on that statement. pgvector/pgvector:pg16 matches
     the image the production service uses for its migration_db fixture.
     """
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 @pytest.fixture(scope="module")

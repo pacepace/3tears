@@ -37,6 +37,16 @@ The widened walk (``widened=True``; Pace's ruling of 2026-11-24, opt-in per repo
   through a name bound to it or to an entry of it; reported as ``(module).NAME``. A constant built at import and never
   changed after stays fine.
 
+Every walk, narrow or widened, also closes gap (e): state reached through an object's attribute dict. A value read out
+of ``x.__dict__`` or ``vars(x)`` (``x.__dict__.setdefault(k, {})``, ``x.__dict__[k]``, ``x.__dict__.get(k)``,
+``vars(x)[k]``, ``vars(x).setdefault(k, [])``; through a name bound to the attribute dict too) is the attribute ``k``
+of ``x`` -- an application's ``request.app.state``, a module, any object another coroutine or thread reaches -- and is
+refused when it, an entry of it, or a name bound to either is changed in place, in any function: a method, or a
+module-level function in a module with no other shared state. Reported as ``(x.__dict__).k``. What stays fine:
+reading the attribute dict, building a new value from it (``dict(x.__dict__)``, ``{**vars(x)}``, ``.copy()``), a
+local container never read out of one, and setting an attribute through it (``x.__dict__[k] = v``,
+``x.__dict__.setdefault(k, v)``, ``vars(x).update(...)``), which replaces the attribute whole as ``setattr`` does.
+
 An ``asyncio.Queue`` (the approved hand-off between coroutines, Pace 2026-11-23) is no container here: ``put_nowait``
 / ``get_nowait`` on one hand an item over, in order, behind whatever bound its owner keeps, so a FIFO hand-off holds
 one rather than a deque it pops.
@@ -119,6 +129,10 @@ _MODULE_HOLDER = "(module)"
 
 #: the reads that hand back an entry of a dict (bound to a name, a change of the name is a change of the entry)
 _ENTRY_READS: frozenset[str] = frozenset({"get", "setdefault"})
+
+#: gap (e): what a name bound to an object's attribute dict itself (``ns = x.__dict__``) is held as among a function's
+#: aliases: never state of its own (``ns[k] = v`` sets an attribute whole), only where an attribute is read from
+_ATTRIBUTE_DICT = "(attribute dict)"
 
 
 @dataclass(frozen=True)
@@ -330,6 +344,67 @@ def _class_fields(cls: ast.ClassDef, rules: _Rules) -> frozenset[str]:
     return frozenset(found)
 
 
+def _attribute_dict(node: ast.expr, aliases: dict[str, str]) -> str | None:
+    """gap (e): the object whose attribute dict ``node`` is (``x`` of ``x.__dict__`` / ``vars(x)``, or of a name bound
+    to one), as source text; None for anything else.
+
+    :param node: the expression
+    :ptype node: ast.expr
+    :param aliases: the function's names bound to state or to an attribute dict
+    :ptype aliases: dict[str, str]
+    :return: the object's source text
+    :rtype: str | None
+    """
+    found: str | None = None
+    if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+        found = ast.unparse(node.value)
+    elif (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "vars"
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        found = ast.unparse(node.args[0])
+    elif isinstance(node, ast.Name) and aliases.get(node.id, "").startswith(f"{_ATTRIBUTE_DICT}:"):
+        found = aliases[node.id].removeprefix(f"{_ATTRIBUTE_DICT}:")
+    return found
+
+
+def _attribute_read(node: ast.expr, aliases: dict[str, str]) -> str | None:
+    """gap (e): the attribute ``node`` reads out of an object's attribute dict, or of an entry of it, as
+    ``(x.__dict__).k``: ``x.__dict__[k]``, ``x.__dict__.get(k)``, ``x.__dict__.setdefault(k, ...)`` (``vars(x)`` the
+    same), and ``...[j]`` beneath one. None for anything else, the attribute dict itself among them.
+
+    :param node: the expression
+    :ptype node: ast.expr
+    :param aliases: the function's names bound to state or to an attribute dict
+    :ptype aliases: dict[str, str]
+    :return: the attribute, or None
+    :rtype: str | None
+    """
+    found: str | None = None
+    current: ast.expr | None = node
+    while found is None and current is not None:
+        holder: str | None = None
+        key: ast.expr | None = None
+        if isinstance(current, ast.Subscript):
+            holder, key = _attribute_dict(current.value, aliases), current.slice
+        elif (
+            isinstance(current, ast.Call)
+            and isinstance(current.func, ast.Attribute)
+            and current.func.attr in _ENTRY_READS
+            and current.args
+        ):
+            holder, key = _attribute_dict(current.func.value, aliases), current.args[0]
+        if holder is not None and key is not None:
+            name = key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else ast.unparse(key)
+            found = f"({holder}.__dict__).{name}"
+        # an entry beneath an attribute read is the attribute changed: walk out through the subscripts
+        current = current.value if isinstance(current, ast.Subscript) else None
+    return found
+
+
 def _reached(node: ast.expr, scope: _Scope, aliases: dict[str, str], rules: _Rules) -> str | None:
     """the state ``node`` is, or is an entry of (through subscripts, or a name bound to either), as ``Class.attr``.
 
@@ -344,23 +419,21 @@ def _reached(node: ast.expr, scope: _Scope, aliases: dict[str, str], rules: _Rul
     :return: the state's ``Class.attr``, or None
     :rtype: str | None
     """
+    found = _attribute_read(node, aliases)
     while isinstance(node, ast.Subscript):
         node = node.value
-    if isinstance(node, ast.Name):
-        if node.id in aliases:
-            return aliases[node.id]
-        return f"{_MODULE_HOLDER}.{node.id}" if node.id in scope.module else None
-    if not isinstance(node, ast.Attribute):
-        return None
-    if isinstance(node.value, ast.Name) and node.value.id in rules.receivers:
-        name = _receiver_attr(node, rules)
-        if name is not None and name in scope.own:
-            return f"{scope.owner}.{name}"
-        return None
-    for attr, holders in scope.shared:
-        if attr == node.attr:
-            return f"{holders}.{attr}"
-    return None
+    if found is None and isinstance(node, ast.Name):
+        if node.id in aliases and not aliases[node.id].startswith(_ATTRIBUTE_DICT):
+            found = aliases[node.id]
+        elif node.id in scope.module:
+            found = f"{_MODULE_HOLDER}.{node.id}"
+    elif found is None and isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name) and node.value.id in rules.receivers:
+            name = _receiver_attr(node, rules)
+            found = f"{scope.owner}.{name}" if name is not None and name in scope.own else None
+        else:
+            found = next((f"{holders}.{attr}" for attr, holders in scope.shared if attr == node.attr), None)
+    return found
 
 
 def _entry_of(node: ast.expr, scope: _Scope, aliases: dict[str, str], rules: _Rules) -> str | None:
@@ -377,9 +450,13 @@ def _entry_of(node: ast.expr, scope: _Scope, aliases: dict[str, str], rules: _Ru
     :return: the state's ``Class.attr``, or None
     :rtype: str | None
     """
+    found: str | None = None
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _ENTRY_READS:
-        return _reached(node.func.value, scope, aliases, rules)
-    return _reached(node, scope, aliases, rules)
+        found = _reached(node.func.value, scope, aliases, rules)
+    if found is None:
+        # gap (e): ``x.__dict__.setdefault(k, {})`` is no state's entry, it is the attribute ``k`` itself
+        found = _reached(node, scope, aliases, rules)
+    return found
 
 
 def _changed(stmt: ast.AST, scope: _Scope, aliases: dict[str, str], rules: _Rules) -> str | None:
@@ -398,16 +475,20 @@ def _changed(stmt: ast.AST, scope: _Scope, aliases: dict[str, str], rules: _Rule
     """
     if isinstance(stmt, (ast.Assign, ast.Delete)):
         for target in stmt.targets:
+            # the container a subscript changes is what it subscripts: ``x.__dict__[k] = v`` sets an attribute
+            # whole, ``x.__dict__[k][j] = v`` changes the attribute ``k`` in place (gap (e))
             if isinstance(target, ast.Subscript):
-                name = _reached(target, scope, aliases, rules)
+                name = _reached(target.value, scope, aliases, rules)
                 if name is not None:
                     return name
     elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Subscript):
-        return _reached(stmt.target, scope, aliases, rules)
+        return _reached(stmt.target.value, scope, aliases, rules)
     elif isinstance(stmt, ast.AugAssign):
         # a name bound to an entry is rebound by an augmented assignment (``count += 1``), never changed in place
         target = stmt.target
-        if isinstance(target, (ast.Subscript, ast.Attribute)):
+        if isinstance(target, ast.Subscript):
+            return _reached(target.value, scope, aliases, rules)
+        if isinstance(target, ast.Attribute):
             return _reached(target, scope, aliases, rules)
         if isinstance(target, ast.Name) and target.id in scope.module and target.id not in aliases:
             # gap (d): ``global X`` then ``X += ...`` changes a module-level container in place
@@ -438,10 +519,19 @@ def _scan_function(
     """
     aliases: dict[str, str] = {}
     for stmt in ast.walk(function):
+        bound: tuple[ast.Name, ast.expr] | None = None
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            name = _entry_of(stmt.value, scope, aliases, rules)
-            if name is not None:
-                aliases[stmt.targets[0].id] = name
+            bound = (stmt.targets[0], stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            # ``locks: dict[...] = x.__dict__.setdefault(k, {})`` binds as a bare assignment does
+            bound = (stmt.target, stmt.value)
+        if bound is not None:
+            holder = _attribute_dict(bound[1], aliases)
+            name = _entry_of(bound[1], scope, aliases, rules)
+            if holder is not None:
+                aliases[bound[0].id] = f"{_ATTRIBUTE_DICT}:{holder}"
+            elif name is not None:
+                aliases[bound[0].id] = name
     kinds = "dict, set, list or deque" if rules.widened else "dict or set"
     found: list[Violation] = []
     for stmt in ast.walk(function):
@@ -583,16 +673,12 @@ def _scan_module(tree: ast.Module, module_path: Path, rules: _Rules) -> list[Vio
     if shared:
         for function in _module_functions(tree.body):
             violations.extend(_scan_function(function, _Scope(None, frozenset(), shared), module_path, rules))
-    if not rules.widened:
-        return violations
-    state = _module_state(tree, rules)
-    if state:
-        units = [*_module_functions(tree.body), *(method for cls in classes for method in _methods(cls))]
-        for function in units:
-            reached = state - _locally_bound(function)
-            if reached:
-                scope = _Scope(None, frozenset(), (), module=reached)
-                violations.extend(_scan_function(function, scope, module_path, rules))
+    units = [*_module_functions(tree.body), *(method for cls in classes for method in _methods(cls))]
+    state = _module_state(tree, rules) if rules.widened else frozenset()
+    for function in units:
+        reached = state - _locally_bound(function)
+        # gap (e), in every walk: with nothing else to reach, a function still reaches attribute dicts
+        violations.extend(_scan_function(function, _Scope(None, frozenset(), (), module=reached), module_path, rules))
     # a function nested in a class nested in a function is walked from both; each change counts once
     seen: set[tuple[int, str]] = set()
     unique: list[Violation] = []

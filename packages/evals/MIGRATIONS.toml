@@ -58,7 +58,7 @@
 
 [[release]]
 version = "0.97.0"
-since = "v0.96.5"
+since = "v0.96.7"
 summary = """
 Outside 3tears-evals: the conversation request system, the turn line, written tool calls and the 0.97.0 contract step.
 In 3tears-evals: a large stored analysis or report snapshot is kept in parts, runs may be scheduled, their watched
@@ -582,8 +582,10 @@ through the declared name that carries it.
 version = "0.96.7"
 since = "v0.96.6"
 summary = """
-A nats fix only: the client's reply routes are dropped when a request is handed on, answered or unsubscribed, and
-aged out when never answered. No public name of 3tears-evals moved or was removed, and no judge wording changed.
+In code, a nats fix only: a request this process never answers no longer keeps its reply route for the life of the
+process. Its CHANGELOG section also names core, epoch and interfaces work that shipped in 0.96.6's code but was left
+out of 0.96.6's notes. In 3tears-evals only the version moved. No public name of 3tears-evals moved or was removed, and no judge wording
+changed.
 """
 notes = []
 

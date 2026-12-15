@@ -1,16 +1,24 @@
-"""The shared plan check reads rows scanned and looped scans out of a plan; a budget is a multiple of its baseline."""
+"""The shared plan check reads rows scanned and looped scans out of a plan; a budget is a multiple of its baseline;
+a loop-lateness baseline ticks beside its load."""
 
 from __future__ import annotations
 
 import asyncio
 import resource
+import time
 from typing import Any
 
 import pytest
 
 from threetears.core.testing import calibrate
-from threetears.core.testing.calibrate import best_seconds_interleaved, budget_problem
-from threetears.core.testing.loop_lateness import CouldNotMeasure
+from threetears.core.testing.calibrate import (
+    HOST_MAY_BE_LATE,
+    bare_loop_lateness,
+    bare_loop_lateness_beside,
+    best_seconds_interleaved,
+    budget_problem,
+)
+from threetears.core.testing.loop_lateness import CouldNotMeasure, HostTicker, Tick, hold_the_loop, trusted
 from threetears.core.testing.plans import StatementPlan, looped_seq_scans, plan_problems, rows_scanned
 
 
@@ -187,3 +195,145 @@ async def test_a_disk_wait_inside_between_leaves_the_measurement_trusted(monkeyp
 
     with pytest.raises(CouldNotMeasure):
         await best_seconds_interleaved(nothing, waits, runs=3, between=between)
+
+
+# -- the loop-lateness baselines. Each times this host, so each runs apart (``loop_timing``). A bound that a busy host
+# could break from above (a lateness under a bound) is judged only over a quiet host (``trusted``); a bound a busy host
+# can only help (a lateness at least a planted hold, a run count, a call's length) is taken as it comes.
+
+#: what a load holds the loop for, where it holds it
+_HELD = 0.1
+
+#: the most a ticker beside a load that holds no loop may be late on a quiet host: half :data:`_HELD`, so a hold of the
+#: loop is never read as none
+_NOT_HELD = _HELD / 2
+
+
+async def _holding_the_loop() -> None:
+    """a load on the loop itself: it holds the loop for :data:`_HELD` between two turns."""
+    await asyncio.sleep(0.01)
+    hold_the_loop(_HELD)
+    await asyncio.sleep(0.01)
+
+
+@pytest.mark.loop_timing
+async def test_a_load_that_holds_the_loop_is_lateness_of_the_ticker_beside_it() -> None:
+    """Flips if the ticker does not run beside the load: a load that holds the loop 100 ms makes it that late."""
+    late = await bare_loop_lateness_beside(_holding_the_loop, at_least=0.0)
+    assert late >= _HELD - 0.01, f"{late * 1000:.1f} ms late beside {_HELD * 1000:.0f} ms held"
+
+
+@pytest.mark.loop_timing
+async def test_a_load_off_the_loop_is_no_lateness_by_itself() -> None:
+    """Flips if awaiting off-loop work counts as the loop's lateness: a thread sleeping 300 ms leaves the ticker on time
+    on a quiet host."""
+
+    async def measure() -> tuple[float, list[Tick], list[Tick]]:
+        with HostTicker() as host:
+            began = time.perf_counter()
+            late = await bare_loop_lateness_beside(lambda: asyncio.to_thread(time.sleep, 0.3), at_least=0.0)
+            ended = time.perf_counter()
+        return late, [(began, ended)], host.ticks
+
+    late, _, _ = await trusted(measure, lambda taken: (taken[1], taken[2]), host_may_be_late=HOST_MAY_BE_LATE)
+    assert late < _NOT_HELD, f"{late * 1000:.1f} ms late beside a thread that held no loop"
+
+
+@pytest.mark.loop_timing
+async def test_the_lateness_is_measured_only_while_the_load_runs() -> None:
+    """Flips if the ticker ticks on past the load's end: the call returns as the load ends, and the loop held 100 ms
+    from 50 ms after that is no lateness of it."""
+
+    async def measure() -> tuple[float, float, list[Tick], list[Tick]]:
+        ended = asyncio.Event()
+
+        async def load() -> None:
+            await asyncio.sleep(0.3)
+            ended.set()
+
+        async def after() -> None:
+            await ended.wait()
+            await asyncio.sleep(0.05)
+            hold_the_loop(_HELD)
+
+        with HostTicker() as host:
+            holding = asyncio.create_task(after())
+            began = time.perf_counter()
+            late = await bare_loop_lateness_beside(load, at_least=0.0)
+            returned = time.perf_counter()
+            await holding
+        return late, returned - began, [(began, returned)], host.ticks
+
+    late, took, _, _ = await trusted(measure, lambda taken: (taken[2], taken[3]), host_may_be_late=HOST_MAY_BE_LATE)
+    assert late < _NOT_HELD, f"{late * 1000:.1f} ms late: the hold after the load was counted"
+    assert took < 0.35, f"returned {took * 1000:.0f} ms after a 300 ms load began"
+
+
+@pytest.mark.loop_timing
+async def test_a_load_shorter_than_the_floor_runs_again_until_its_runs_reach_it() -> None:
+    """Flips if a short load is ticked beside once (a baseline over too few ticks) or run past the floor, or if a load
+    is not run at all when it alone reaches the floor."""
+    runs = 0
+
+    async def load() -> None:
+        nonlocal runs
+        runs += 1
+        await asyncio.sleep(0.05)
+
+    began = time.perf_counter()
+    await bare_loop_lateness_beside(load, at_least=0.2)
+    took = time.perf_counter() - began
+    assert 2 <= runs <= 5 and took >= 0.2, (runs, took)
+
+    runs = 0
+    await bare_loop_lateness_beside(load, at_least=0.04)
+    assert runs == 1
+
+
+@pytest.mark.loop_timing
+async def test_a_load_that_raises_propagates_its_error_and_leaves_no_task() -> None:
+    """Flips if a load's error is swallowed or answered as a lateness, or a task outlives the call."""
+    before = asyncio.all_tasks()
+
+    async def load() -> None:
+        await asyncio.sleep(0.01)
+        raise LookupError("the load failed")
+
+    with pytest.raises(LookupError, match="the load failed"):
+        await bare_loop_lateness_beside(load)
+    assert asyncio.all_tasks() == before
+
+
+@pytest.mark.loop_timing
+async def test_cancelling_the_measurement_cancels_the_load_and_leaves_no_task() -> None:
+    """Flips if a cancelled measurement leaves its load running, or a task outlives it."""
+    before = asyncio.all_tasks()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def load() -> None:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    measuring = asyncio.create_task(bare_loop_lateness_beside(load))
+    await started.wait()
+    measuring.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await measuring
+    assert cancelled.is_set()
+    assert asyncio.all_tasks() == before
+
+
+@pytest.mark.loop_timing
+async def test_the_bare_baseline_still_ticks_its_seconds_beside_its_threads() -> None:
+    """Flips if sharing the ticker changed the bare baseline: it ticks for the seconds asked beside its busy threads,
+    answers the worst wake as a lateness, and leaves no task behind."""
+    before = asyncio.all_tasks()
+    began = time.perf_counter()
+    late = await bare_loop_lateness(1, 0.2)
+    took = time.perf_counter() - began
+    assert took >= 0.2 and late >= 0.0, (took, late)
+    assert asyncio.all_tasks() == before

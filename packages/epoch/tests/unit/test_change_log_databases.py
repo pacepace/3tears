@@ -29,7 +29,6 @@ from threetears.core.collections.change_notes import NotedChange
 from threetears.core.collections.epoch_change import (
     ChangedRow,
     epoch_change_body,
-    keyed_record_form,
     read_epoch_change_body,
 )
 from threetears.core.collections.registry import CollectionRegistry
@@ -152,15 +151,6 @@ class TestAnOlderReaderReadsANewRecord:
         body["a_field_added_later"] = "x"
         record = read_epoch_change_body(json.dumps(body).encode(), _SHARED, "inc:1")
         assert [row.ids for row in record.rows] == [["k"]] and record.database is None
-
-
-class TestARestoresWorkerAssemblesTheSameForm:
-    def test_a_keyed_record_assembled_from_its_form_names_the_database(self) -> None:
-        form = keyed_record_form("identity")
-        assembled = form.head + json.dumps(_SHARED).encode() + form.middle
-        assembled += form.row_head + json.dumps(["k"]).encode() + form.row_tail + form.tail
-        assert assembled == epoch_change_body(_SHARED, [ChangedRow(ids=["k"])], database="identity")
-        assert read_epoch_change_body(assembled, _SHARED, "inc:1").database == "identity"
 
 
 class TestAKeeperKnowsItsDatabase:

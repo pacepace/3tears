@@ -6,7 +6,12 @@ branch: evals/extraction-drops-1478
 base: evals/main
 partition: "One chunk, one Opus builder in an isolated worktree reset to this branch's tip; the main session integrates on evals/extraction-drops-1478, runs the Critic, the evals suite, the statistics certification, merges into evals/main and the Discodon integration line, and cuts discodon-search-extract.22."
 last_validated: 2026-12-14
+lifecycle: completed
+archived: 2026-12-15
+maintained: false
 ---
+
+> **Archived — no longer maintained.** This plan records what was built, not what will be. Do not edit it to reflect later changes; write those where they are true.
 
 # Build plan: an unrepairable extracted claim is dropped and counted, not the cell's criterion lost (#1478)
 

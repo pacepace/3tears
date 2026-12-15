@@ -588,3 +588,70 @@ now, by lowering its gate target to about its current count (407,505 could-have-
 declared path (3tears' `.cache/**`) don't key a result, for stores that revalidate their tracked inputs on every
 lookup. Owner: "yes great idea". (2) File per-package parametrization of the per-file enforcement gates, built after
 tier 2 is confirmed. Owner: "yes file".
+
+**2026-12-13 (#1502: Postgres keyset pages).** The owner said "yes file and fix" and, on a 0.96.8, "Not yet, open
+PR against develop": the fix to the versioned keyset read's Postgres plan (`test_reads_by_key_at_night_size`, red
+since 0.96.6) lands by its own PR into develop and is merged into #1447's branch; no release-line patch for now.
+Plan: `.prawduct/artifacts/build-plan-keyset-postgres-page-plan.md`.
+
+**2026-12-14 (stranded local branches).** The 9 `wip/*-20261214` branches, `chore/suite-report` and
+`worktree-agent-a092d22137dd44bf1` are pushed to origin as they are, then deleted locally. Owner: "yes push then delete".
+
+**2026-12-15 (merges and memo grant).** (1) Merge #1509 (#1502's keyset fix) and #1447 (main 0.96.6 into develop) into
+`develop`; #1447's remaining reds (#1511, #1508, #1514) stay filed apart. (2) When the pool runs the testament
+release carrying #1586, add `[cache] memo = [".cache/enforcement-scans/**"]` to `.testament.toml`, run a census and
+grant the memo class (`testament cache serve2 --project 3tears --suite default --memo`). Owner: "Yes to both please".
+
+**2026-12-15 (#1447's reload red; evals/main prep).** (1) Fix #1447's new unit red
+`test_volume_full_reload_pieces` (its async test builds the fulls on the loop and trips the stall guard, ~1 run in 3)
+on #1447's branch, not file it and merge past. (2) Resolve evals/main's conflicts with develop now, against #1447's
+tip, on a separate prep branch, leaving `evals/main` untouched until #1447 lands; the PR into develop is opened, not
+merged. Owner: "Yes to all".
+
+**2026-12-15 (evals/main is the core branch).** We do not merge into `develop` or `main`; `evals/main` is the core evals
+branch, and main or develop is merged back into it instead. This supersedes the 2026-12-15 #1509/#1447 merge ruling and
+the prep ruling's "PR into develop": the prep branch `merge/develop-into-evals-main` (which carries evals/main, develop,
+main, #1447 and #1509) is merged into `evals/main` with a merge commit, and no PR into develop is opened. Owner: "For
+1447 we can merge main or develop back into evals/main, but we can't merge to develop or main. We're working on
+evals/main as our core evals branch."
+
+**2026-12-15 (one evals PR into develop).** Amends the ruling above: #1509 is merged into `evals/main`, and #1447 is
+updated to carry the whole evals line so there is one single evals PR into `develop` (opened and kept current, not
+merged by us). Done by retargeting #1509 at `evals/main` before evals/main takes the prep branch (GitHub then records
+#1509 merged), and by pushing evals/main's tip to #1447's branch `merge/main-0966-into-develop` (a fast-forward: its
+head is already in the prep branch), with #1447 retitled and described as the evals line. Owner: "Can we merge 1509 to
+evals/main and update 1447 so we have one single evals pr to develop?"
+
+**2026-12-15 (#842's A/A family; the testament memo).** (1) #842's A/A check reads its readings as one Holm family
+across every aspect, as design-judges.md C-8 states, not Holm per aspect with a Bonferroni split across aspects. (2)
+`chore/testament-memo` (`[cache] memo = [".cache/enforcement-scans/**"]`) merges into `evals/main` now and #1447
+follows, so memo-keyed results accrue toward the memo class's gate; from then on a testament client older than 0.113.0
+refuses the manifest on evals/main. (3) The memo class keeps the suite's 400,000-result target; it is not lowered.
+Owner: "1 yes ... 3. Yes 4. Yes".
+
+**2026-12-15 (#842: no A/A to read).** Asked what the long-term answer is for all future consumers, the owner accepted
+the proposal: an arm set up again whose first set-up exists only under another rig reads `insufficient` with the
+shared reason `split` on coordinate `rig` (the reading-state vocabulary every consumer already reads, whose remedy is
+to rerun on one cell); an arm set up again with no first set-up at all reads `insufficient` with `not_recorded`. Both
+rows are added to design-judges.md §4.2's table. #842 is certified once under the current staleness rule before it
+merges. Owner: "Yes to the 842 proposal".
+
+**2026-12-15 (the statistics certificate's trigger).** Told that 54 certification runs since 2026-11-17 (about 20 hours
+of pool time) never found a failing claim, because a byte change in any deciding file makes the certificate stale even
+when no reading's numbers move, the owner said yes to replacing that trigger with a behaviour fingerprint: each
+certified reading run on fixed seeded inputs, its outputs hashed, checked in seconds; a full certification runs only
+when the fingerprint moves, at tags and consumer pins too. This amends the 2026-12-10 (late) ruling's items (1) and
+(2). Filed as a backlog item, built after #842. #842 itself is certified once under the current rule. Owner: "Also yes
+to the certifica fix and certify 842".
+
+**2026-12-15 (test scope for evals/main).** A branch whose diff stays inside `packages/evals` (plus the root CHANGELOG
+and `.prawduct/`) merges into `evals/main` on the evals package's tests plus `tests/enforcement/`, not the whole unit
+suite: nothing outside `packages/evals` imports `threetears.evals`, so such a change can break only those. The whole
+suite stays for a merge of `develop` or `main` into `evals/main`, for cutting a Discodon tag or pin (Discodon pins
+evals-line SHAs before develop sees them), and for any branch touching a file outside `packages/evals`. #842's
+in-flight whole-suite evidence run finishes as started. Owner: "1 yes".
+
+**2026-12-15 (.24 for #842).** Cut `discodon-search-extract.24`: merge `evals/main` (#842's A/A replicate, the
+evals/main merge of develop and main, the testament memo) into `integrate/discodon-search-extract`, run the whole
+suite (a consumer pin), keep the statistics certificate current for every file, tag, push, and send Discodon the tag
+and SHA, so the Kairo campaign can declare its A/A arm. Owner: "1 yes".

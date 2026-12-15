@@ -534,3 +534,141 @@ def test_the_runner_honours_non_serving_roots_in_every_walk(tmp_path: Path, monk
             non_serving_roots=(tooling,),
         )
         run_dict_state_enforcement(scoped)
+
+
+#: gap (e): the hub's customer-users re-sync locks before 2026-12-03, in small: a dict kept on the application's state
+#: through its attribute dict, then changed in place, in a module-level function of a module with no other shared state
+_APP_STATE_LOCKS = """\
+import asyncio
+
+
+async def resync(request, customer_id):
+    locks: dict = request.app.state.__dict__.setdefault("customer_users_resync_locks", {})
+    async with locks.setdefault(customer_id, asyncio.Lock()):
+        pass
+"""
+
+
+def test_gap_e_the_app_state_locks_are_refused_in_every_walk(tmp_path: Path) -> None:
+    expected = [(6, "(request.app.state.__dict__).customer_users_resync_locks")]
+    assert _found(tmp_path / "narrow", _APP_STATE_LOCKS) == expected
+    assert _widened(tmp_path / "widened", _APP_STATE_LOCKS) == expected
+
+
+#: gap (e): each shape of a value read out of an object's attribute dict and changed in place (one per function)
+_ATTRIBUTE_DICT_CHANGES = """\
+def setdefault_then_entry(holder, key, value):
+    holder.__dict__.setdefault("seen", {})[key] = value
+
+
+def setdefault_then_method(holder, key):
+    holder.__dict__.setdefault("seen", set()).add(key)
+
+
+def subscript_then_method(holder, item):
+    holder.__dict__["pending"].append(item)
+
+
+def subscript_then_entry_deleted(holder, key):
+    del holder.__dict__["seen"][key]
+
+
+def vars_subscript_then_entry(holder, key, value):
+    vars(holder)["seen"][key] = value
+
+
+def vars_setdefault_then_method(holder, item):
+    vars(holder).setdefault("pending", []).append(item)
+
+
+def get_then_alias(holder, key):
+    seen = holder.__dict__.get("seen")
+    seen.pop(key)
+
+
+def alias_of_the_attribute_dict(holder, key, value):
+    attributes = vars(holder)
+    seen = attributes.setdefault("seen", {})
+    seen[key] = value
+
+
+def an_entry_of_the_attribute(holder, key, item):
+    holder.__dict__["by_key"][key].append(item)
+
+
+def augmented_entry(holder, key):
+    holder.__dict__["counts"][key] += 1
+
+
+class Service:
+    def remember(self, key, value):
+        self.__dict__.setdefault("_seen", {})[key] = value
+"""
+
+
+def test_gap_e_each_shape_is_refused_in_every_walk(tmp_path: Path) -> None:
+    expected = [
+        (2, "(holder.__dict__).seen"),
+        (6, "(holder.__dict__).seen"),
+        (10, "(holder.__dict__).pending"),
+        (14, "(holder.__dict__).seen"),
+        (18, "(holder.__dict__).seen"),
+        (22, "(holder.__dict__).pending"),
+        (27, "(holder.__dict__).seen"),
+        (33, "(holder.__dict__).seen"),
+        (37, "(holder.__dict__).by_key"),
+        (41, "(holder.__dict__).counts"),
+        (46, "(self.__dict__)._seen"),
+    ]
+    assert sorted(_found(tmp_path / "narrow", _ATTRIBUTE_DICT_CHANGES)) == expected
+    assert sorted(_widened(tmp_path / "widened", _ATTRIBUTE_DICT_CHANGES)) == expected
+
+
+#: gap (e)'s look-alikes: reading an attribute dict, building a new value from it, a local container, and setting an
+#: attribute whole through it; none changes a value another holder of the object can see
+_ATTRIBUTE_DICT_LOOK_ALIKES = """\
+def reads(holder, key):
+    return holder.__dict__.get("seen", {}).get(key), vars(holder)["seen"], key in holder.__dict__
+
+
+def copies(holder, key, value):
+    attributes = dict(holder.__dict__)
+    attributes[key] = value
+    merged = {**vars(holder)}
+    merged.setdefault(key, value)
+    copied = holder.__dict__.copy()
+    copied.pop(key, None)
+    return attributes, merged, copied
+
+
+def local_only(key, value):
+    seen = {}
+    seen[key] = value
+    seen.setdefault(key, []).append(value)
+    return seen
+
+
+def sets_an_attribute_whole(holder, key, value):
+    holder.__dict__["seen"] = {key: value}
+    holder.__dict__.setdefault("pending", ())
+    vars(holder).update(counts={})
+    del holder.__dict__["stale"]
+    holder.__dict__["total"] += 1
+    attributes = holder.__dict__
+    attributes["seen"] = frozenset()
+
+
+def rebinds_a_name_read_from_it(holder):
+    count = holder.__dict__["count"]
+    count += 1
+    return count
+
+
+def locals_namespace(key, value):
+    vars()[key] = value
+"""
+
+
+def test_gap_e_look_alikes_pass_in_every_walk(tmp_path: Path) -> None:
+    assert _found(tmp_path / "narrow", _ATTRIBUTE_DICT_LOOK_ALIKES) == []
+    assert _widened(tmp_path / "widened", _ATTRIBUTE_DICT_LOOK_ALIKES) == []

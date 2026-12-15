@@ -61,6 +61,7 @@ from threetears.evals.schema.models import (
     DEFAULT_JUDGE_TEMPERATURE,
     DEFAULT_LAUNCH_K_RUNS,
     GOAL_CHECK_PROOF_RULES,
+    REPLICATE,
     ApparatusSettingValue,
     CaseSet,
     CaseSetRef,
@@ -71,8 +72,12 @@ from threetears.evals.schema.models import (
     JudgedArtifact,
     KnownModelRoleOrigin,
     KnownRoleModelOrigin,
+    refused_replicate,
+    replicate_of,
     resolve_effective_judges,
     scored_dim_ids,
+    comparable_settings,
+    first_setup_settings,
 )
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.out_of_run import AdmittedGeneration, OutOfRunBudget, plan_variation_calls
@@ -1255,6 +1260,10 @@ class LaunchRequest:
     :ivar margins: The margins the launch declared on core rate measures, already checked
         (:func:`~threetears.evals.kernel.metrics.run_margin_refusal`), which the run records
         (``EvalRun.declared_margins``); empty when it declared none.
+    :ivar replicate: Which set-up of its arm the run is (:data:`~threetears.evals.schema.models.REPLICATE`), already
+        checked a whole number from 1: ``1`` the first, ``2`` the arm set up again under the same settings, so its run
+        is a cell of its own and is read against the first as the A/A check, never pooled with it. It sets nothing up
+        a launcher reads: :func:`launch_run` records it on the run's ``apparatus_settings``, beside the host's own.
     :ivar resuming: For a stored run taken up again, the run and what it already holds
         (:class:`~threetears.evals.run.resume.RunResumption`): the launcher freezes the run's own cases
         (:meth:`cases_or`), and :func:`launch_run` hands the group the stored run in place of the one it assembles,
@@ -1292,6 +1301,7 @@ class LaunchRequest:
     measure_latency: bool = False
     generation: AdmittedGeneration | None = None
     resuming: RunResumption | None = None
+    replicate: int = 1
 
     def cases_or(self, template_cases: Sequence[EvalTestCase]) -> list[EvalTestCase]:
         """The cases this arm freezes: a run taken up again's own, else the case set's when the launch names one,
@@ -1749,8 +1759,20 @@ def _validated_apparatus_settings(
     :raises ValidationFailedError: A setting the kind does not honour, or a value that is not a string, a bool
         or a finite number.
     """
+    # A run records its replicate beside the host's settings, so a launch set up "as the runs were launched" carries
+    # it here. At 1 it is the arm's first set-up, which is what a launch makes, so it is read as every recorded
+    # setting is compared (`comparable_settings`) and left out; any other value is the engine's to set, never a kind's.
+    apparatus_settings = comparable_settings(apparatus_settings) if apparatus_settings else apparatus_settings
     if not apparatus_settings:
         return dict(launchable.apparatus_settings)
+    if REPLICATE in apparatus_settings:
+        raise ValidationFailedError(
+            f"{REPLICATE!r} is no apparatus setting of a kind: it is which set-up of its arm the run is, set by the "
+            f"engine, and {apparatus_settings[REPLICATE]!r} is no first set-up",
+            remedy=f"leave {REPLICATE!r} out of apparatus_settings; to set an arm up again, declare it on a sweep's "
+            f"arm (SweepArm.replicate={apparatus_settings[REPLICATE]!r}) or launch it with "
+            f"LaunchRequest.replicate={apparatus_settings[REPLICATE]!r}",
+        )
     if unhonoured := sorted(set(apparatus_settings) - set(launchable.apparatus_settings)):
         honoured = ", ".join(sorted(launchable.apparatus_settings)) or "none"
         raise ValidationFailedError(
@@ -2052,6 +2074,7 @@ async def start_run(
     arm_schedule: ArmSchedule | None = None,
     spend_mode: SpendMode = "apparatus",
     schedule: ScheduleStamp | None = None,
+    replicate: int = 1,
 ) -> list[EvalRun]:
     """Refuse what no kind can run, admit the launch, and dispatch each arm to its kind's launcher.
 
@@ -2142,7 +2165,10 @@ async def start_run(
         ``launch_group``, whose caller built the group with its own.
     :param schedule: The schedule that launched it, recorded beside the mode (``EvalRun.schedule``); ``None`` for a
         launch no schedule made. Ignored with ``launch_group``.
-
+    :param replicate: Which set-up of its arm each run is: ``1`` (the default) the first, ``2`` the arm set up again
+        under the same settings (the control run twice, an A/A). Every run records it in its ``apparatus_settings``
+        (``replicate``); one above 1 is a measurement context and a cell of its own, read against the first set-up as
+        a check of the rig and never pooled with it. It sets nothing a launcher reads.
 
     **Every arm is priced before any launcher runs, by one rule.** Before calling the launcher this asks
     the kind what each arm will run (:attr:`LaunchableKind.plan_arm` — the template's stored cases it
@@ -2169,8 +2195,8 @@ async def start_run(
         kind with no launcher, a launch argument that kind cannot honour, an overlay the kind's
         model refuses (named by field), an apparatus setting the kind does not honour, an arm
         predicted above its cap or unpriceable under an inherited one, a plan the kind refuses to make,
-        a margin on a measure that is not a core rate measure or that is not between 0 and 1, or any
-        refusal the kind's launcher makes.
+        a margin on a measure that is not a core rate measure or that is not between 0 and 1, a ``replicate`` that
+        is not a whole number from 1, or any refusal the kind's launcher makes.
     """
     # Admitted, then started: the host's settings are read ONCE for the whole launch (in admit_launch), so a hot
     # reload part-way cannot refuse, after its generation was paid for, a launch admitted under the figures it
@@ -2203,6 +2229,7 @@ async def start_run(
             arm_schedule=arm_schedule,
             spend_mode=spend_mode,
             schedule=schedule,
+            replicate=replicate,
         )
     ).start()
 
@@ -2236,6 +2263,7 @@ async def admit_launch(
     spend_mode: SpendMode = "apparatus",
     schedule: ScheduleStamp | None = None,
     launch_id: str | None = None,
+    replicate: int = 1,
 ) -> AdmittedLaunch:
     """The first half of :func:`start_run`: every refusal it makes and every arm priced — no launcher run, nothing
     spent.
@@ -2288,6 +2316,7 @@ async def admit_launch(
         spend_mode=spend_mode,
         schedule=schedule,
         launch_id=launch_id,
+        replicate=replicate,
     )
 
 
@@ -2343,7 +2372,8 @@ async def admit_resumed_run(
         cassette_mode=run.cassette_mode,
         cassette_corpus_id=run.cassette_corpus_id,
         overlays=run.overlays,
-        apparatus_settings=run.apparatus_settings,
+        # The host's settings alone: the run's replicate is the engine's, carried back as the launch's own argument.
+        apparatus_settings=first_setup_settings(run.apparatus_settings),
         max_cost_usd=resuming.max_cost_usd,
         max_metered_calls=run.max_metered_calls if run.max_metered_calls_origin == "chosen" else None,
         scope_id=run.scope_id,
@@ -2355,6 +2385,7 @@ async def admit_resumed_run(
         arm_schedule=run.arm_schedule,
         resuming=resuming,
         attach=attach,
+        replicate=replicate_of(run.apparatus_settings),
     )
 
 
@@ -2559,6 +2590,7 @@ async def _admit_run(
     spend_mode: SpendMode = "apparatus",
     schedule: ScheduleStamp | None = None,
     launch_id: str | None = None,
+    replicate: int = 1,
 ) -> AdmittedLaunch:
     """:func:`admit_launch` under a settings snapshot its caller read.
 
@@ -2576,6 +2608,8 @@ async def _admit_run(
     # Only a schedule's tick spends in monitoring mode, which its day cap bounds; a hand launch stating it would spend
     # under no day cap at all.
     refuse_monitoring_without_a_schedule(spend_mode, schedule)
+    if (refused := refused_replicate(replicate)) is not None:
+        raise ValidationFailedError(refused, remedy="pass replicate=1 for an arm's first set-up, 2 to set it up again")
     mode = _refuse_launch_arguments(
         host,
         settings,
@@ -2641,6 +2675,8 @@ async def _admit_run(
         )
         if declared_margins:
             requests = [replace(request, margins=declared_margins) for request in requests]
+        if replicate != 1:
+            requests = [replace(request, replicate=replicate) for request in requests]
         # Every arm priced before the first launcher runs, whether it generates or not: a launcher is what
         # pays for the generation the arms share and what builds an arm's clients, so pricing an arm after
         # it would refuse a launch already billed. Priced exactly once, here.
@@ -4199,7 +4235,8 @@ async def launch_run(host: LaunchHost, request: LaunchRequest, wiring: KindWirin
                 rubric_scales={dim.name: dim.scale for dim in template.rubric},
                 overlays=freeze(request.overlays),
                 kind_spec=freeze(request.kind_spec),
-                apparatus_settings=dict(request.apparatus_settings),
+                # The host's settings, and the engine's own record of which set-up of its arm this run is.
+                apparatus_settings={**request.apparatus_settings, REPLICATE: request.replicate},
                 declared_margins=dict(request.margins),
                 # How the host declared each of its measures to be read, as this run launched under it: a later
                 # reader's host may declare them otherwise, and a stored comparison is read on these.

@@ -468,3 +468,159 @@ def test_the_source_check_refuses_a_paged_call_other_than_recorded(
     changed = _paged_module(tmp_path, monkeypatch, call)
     with pytest.raises(AssertionError, match="as the manifest records it"):
         assert_source_says(tmp_path, {**paged, "path": changed["path"]})
+
+
+def _spread_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head: str, call: str, rules: str = "") -> str:
+    """an importable module under ``src/`` (the source check evaluates a spread there) whose ``Reader.one`` makes
+    ``call`` below ``head``, and beside it, when given, a rules module it may import (``from <name>_rules import ...``,
+    ``<rules>`` written there); the module's repo-relative path. ``{rules}`` in ``head`` names the rules module."""
+    (tmp_path / "src").mkdir(exist_ok=True)
+    # a name of its own in the process (the test's directory, and the modules already written there)
+    directory = re.sub(r"\W", "_", tmp_path.name)
+    name = f"spread_{directory}_{len(list((tmp_path / 'src').iterdir()))}"
+    if rules:
+        (tmp_path / "src" / f"{name}_rules.py").write_text(rules, encoding="utf-8")
+    (tmp_path / "src" / f"{name}.py").write_text(
+        f"{head.replace('{rules}', f'{name}_rules')}\n\nclass Reader:\n"
+        f"    async def one(self, conn, agent_id):\n        return await {call}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path / "src"))
+    return f"src/{name}.py"
+
+
+def _spread_call(by: str) -> str:
+    return f"read_row(conn, 'agents', by={by}, columns=('id', 'name'), records=True)"
+
+
+@pytest.mark.parametrize(
+    ("head", "by", "rules"),
+    [
+        ("RULE = {'is_deleted': False}", "{'id': self.key(agent_id), **RULE}", ""),
+        (
+            "from typing import Final\nRULE: Final = {'is_deleted': False}",
+            "{'id': self.key(agent_id), **RULE}",
+            "",
+        ),
+        (
+            "from {rules} import RULE",
+            "{'id': self.key(agent_id), **RULE}",
+            "from collections.abc import Mapping\nfrom types import MappingProxyType\nfrom typing import Any, Final\n"
+            "RULE: Final[Mapping[str, Any]] = MappingProxyType({'is_deleted': False})\n",
+        ),
+        ("import {rules} as rules", "{'id': self.key(agent_id), **rules.RULE}", "RULE = {'is_deleted': False}\n"),
+        ("RULE = {'is_deleted': True}", "{'id': self.key(agent_id), **RULE, 'is_deleted': False}", ""),
+        ("RULE = {'is_deleted': False}", "{'id': self.key(agent_id), 'is_deleted': True, **RULE}", ""),
+    ],
+    ids=["same-module", "final", "imported-final-proxy", "module-attribute", "written-after-wins", "spread-after-wins"],
+)
+def test_the_source_check_reads_pins_spread_from_a_shared_constant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head: str, by: str, rules: str
+) -> None:
+    """Flips if pins spread into a call from a module constant (its own, ``Final``, imported, or named through its
+    module) are not read, or not merged as Python merges them (the last value written for a key wins)."""
+    path = _spread_modules(tmp_path, monkeypatch, head, _spread_call(by), rules)
+    assert_source_says(tmp_path, {**_ENTRY, "path": path})
+
+
+@pytest.mark.parametrize(
+    ("head", "by"),
+    [
+        ("RULE = {'is_deleted': True}", "{'id': self.key(agent_id), **RULE}"),
+        ("RULE = {'is_deleted': 0}", "{'id': self.key(agent_id), **RULE}"),
+        ("RULE = {'is_deleted': False}", "{'id': self.key(agent_id), **RULE, 'is_deleted': True}"),
+        ("RULE = {'is_deleted': False, 'name': 'x'}", "{'id': self.key(agent_id), **RULE}"),
+        ("RULE = {'id': 'k', 'is_deleted': False}", "{**RULE}"),
+        ("RULE = {'is_deleted': False}", "{**RULE, 'id': self.key(agent_id)}"),
+    ],
+    ids=["other-value", "other-type", "overridden", "extra-pin", "argument-from-constant", "other-order"],
+)
+def test_the_source_check_refuses_spread_pins_other_than_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head: str, by: str
+) -> None:
+    """Flips if a spread constant pinning another value (or ``0`` for ``False``), losing to a later key, pinning a
+    column more, standing in for a call's argument, or putting the pins in another order passes."""
+    path = _spread_modules(tmp_path, monkeypatch, head, _spread_call(by))
+    with pytest.raises(AssertionError, match="as the manifest records it"):
+        assert_source_says(tmp_path, {**_ENTRY, "path": path})
+
+
+@pytest.mark.parametrize(
+    ("head", "by", "why"),
+    [
+        ("def rule():\n    return {'is_deleted': False}", "{'id': self.key(agent_id), **rule()}", "not a module-level"),
+        ("RULE = {'is_deleted': False}", "{'id': self.key(agent_id), **self.RULE}", "a local or a parameter"),
+        ("RULE = {'is_deleted': False}", "{'id': self.key(agent_id), **{'is_deleted': False}}", "not a module-level"),
+        ("", "{'id': self.key(agent_id), **MISSING}", "not in its module's namespace"),
+        ("RULE = ('is_deleted',)", "{'id': self.key(agent_id), **RULE}", "not a mapping of column names"),
+    ],
+    ids=["a-call", "a-parameter", "a-dict-display", "not-there", "not-a-mapping"],
+)
+def test_the_source_check_fails_naming_a_spread_it_cannot_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head: str, by: str, why: str
+) -> None:
+    """Flips if a spread the check cannot read as a module constant's mapping of columns (a call, a parameter's
+    attribute, a name not there, a tuple) passes, or fails without naming the spread and why."""
+    path = _spread_modules(tmp_path, monkeypatch, head, _spread_call(by))
+    spread = by.split("**", 1)[1].removesuffix("}")
+    with pytest.raises(AssertionError, match=re.escape(f"the spread **{spread}") + f".*{re.escape(why)}"):
+        assert_source_says(tmp_path, {**_ENTRY, "path": path})
+
+
+#: a repo's credential rules as a shared module writes them: read-only mappings over enum values, a status set
+#: named beside them (the hub's ``aibots.hub.security.credential_rules``)
+_CREDENTIAL_RULES = """\
+from collections.abc import Mapping
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Any, Final
+
+from threetears.core.keyed import AnyOf
+
+
+class AgentStatus(StrEnum):
+    ACTIVE = "active"
+    PENDING_GRANTS = "pending_grants"
+
+
+_STATUSES: Final[tuple[str, ...]] = (AgentStatus.ACTIVE.value, AgentStatus.PENDING_GRANTS.value)
+AGENT_RULE: Final[Mapping[str, Any]] = MappingProxyType({"is_deleted": False, "status": AnyOf(_STATUSES, cast=None)})
+POD_RULE: Final[Mapping[str, Any]] = MappingProxyType({"status": AgentStatus.ACTIVE.value})
+"""
+
+_AUTH_PIN: dict[str, Any] = {"cast": None, "param": None, "params": []}
+
+
+@pytest.mark.parametrize(
+    ("table", "rule", "pins"),
+    [
+        (
+            "agents",
+            "AGENT_RULE",
+            [
+                {**_AUTH_PIN, "column": "is_deleted", "kind": "literal", "literal": False},
+                {**_AUTH_PIN, "column": "status", "kind": "anylit", "literal": ["active", "pending_grants"]},
+            ],
+        ),
+        ("tool_pods", "POD_RULE", [{**_AUTH_PIN, "column": "status", "kind": "literal", "literal": "active"}]),
+    ],
+    ids=["agent-auth", "tool-pod-auth"],
+)
+def test_the_source_check_reads_an_auth_read_spreading_a_shared_credential_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, table: str, rule: str, pins: list[dict[str, Any]]
+) -> None:
+    """Flips if an auth read pinning its key and spreading a shared credential rule (``by={"id": agent_uuid,
+    **AGENT_RULE}``, the rule imported, read-only, over enum values) is not found as the manifest records it."""
+    call = f"read_row(self.l3_pool, {table!r}, by={{'id': agent_id, **{rule}}}, records=True)"
+    path = _spread_modules(tmp_path, monkeypatch, "from {rules} import " + rule, call, _CREDENTIAL_RULES)
+    entry = {
+        "path": path,
+        "function": "Reader.one",
+        "table": table,
+        "helper": "read_row",
+        "shape": "point",
+        "columns": None,
+        "pins": [{**_AUTH_PIN, "column": "id", "kind": "param", "param": 1}, *pins],
+        "args": ["agent_id"],
+    }
+    assert_source_says(tmp_path, entry)

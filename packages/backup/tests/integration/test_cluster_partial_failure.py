@@ -30,6 +30,7 @@ from uuid import uuid4
 import asyncpg
 import pytest
 from pydantic import SecretStr
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 from threetears.core.testing.services import require_services, running_postgres
 
 from threetears.backup.cluster import ClusterBackup, ClusterBackupError
@@ -72,7 +73,7 @@ async def cluster(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[tup
     :yield: (admin dsn, the cluster backup, the name of the sick database)
     :rtype: AsyncIterator[tuple[str, ClusterBackup, str]]
     """
-    with running_postgres("pgvector/pgvector:pg16") as admin_dsn:
+    with running_postgres(PGVECTOR_IMAGE) as admin_dsn:
         parsed = urlsplit(admin_dsn)
         healthy = f"healthy_{uuid4().hex[:8]}"
         sick = f"sick_{uuid4().hex[:8]}"

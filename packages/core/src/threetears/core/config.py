@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Final, Protocol, runtime_checkable
 
 __all__ = [
     "DEFAULT_BRIDGE_LOOP_START_TIMEOUT_SECONDS",
@@ -11,6 +11,7 @@ __all__ = [
     "DEFAULT_EGRESS_HEALTH_TIMEOUT_SECONDS",
     "DEFAULT_HTTP_TIMEOUT_SECONDS",
     "DEFAULT_L1_LEDGER_DRAIN_TIMEOUT_SECONDS",
+    "DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS",
     "DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS",
     "DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS",
     "POOL_START_RETRY_FIRST_DELAY_SECONDS",
@@ -50,6 +51,15 @@ DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS = 30.0
 # used to fail a whole pool start with nothing retried. 10s matches what the hub L3 pool had
 # already set by hand; a healthy connect, TLS and auth included, takes milliseconds.
 DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS = 10.0
+
+# the longest a caller waits to GET a connection from a PostgreSQL pool the platform helper built
+# (:func:`threetears.core.utils.pg_pool_kwargs.create_pool_with_startup_timeout`) when it names no
+# ``timeout=`` of its own. asyncpg's own default is no limit at all: with every connection held, a
+# request waited on the pool's queue for ever, with no error, no log line and no metric (owner ruling
+# 2026-12-03). 30s is the bound a statement already runs under on the platform's pools (the hub L3
+# pool's ``command_timeout=30``), so a caller waits for a connection no longer than it would wait for
+# the statement it is about to send. A caller's explicit ``pool.acquire(timeout=...)`` always wins.
+DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS: Final = 30.0
 
 # the pause between pool-start attempts: the first, and the ceiling it doubles up to. a pause
 # never runs past the startup budget (``threetears.observe.retry_bounded`` clamps it).

@@ -205,6 +205,62 @@ def _finite_setting(value: str | bool | int | float) -> str | bool | int | float
 #: context. Strict, so ``"1"`` and ``1`` stay two levels rather than one coerced into the other.
 ApparatusSettingValue = Annotated[StrictStr | StrictBool | StrictInt | StrictFloat, AfterValidator(_finite_setting)]
 
+#: The engine's own key in :attr:`EvalRun.apparatus_settings`: which set-up of its arm a run is. ``1`` is the first
+#: set-up; a launch at ``2`` (``LaunchRequest.replicate``) sets the arm up a second time, under the same settings, so
+#: the two runs are two cells and one can be read against the other as a check of the rig (the A/A check). A declared
+#: set-up, never a repeat (``k_runs`` repeats within one run) and never a simulation's draw. Every launch records it; a
+#: run stored before it was recorded is the first set-up, since no run made before then could be a declared second.
+REPLICATE: Final = "replicate"
+
+
+def replicate_of(apparatus_settings: Mapping[str, Any]) -> int:
+    """Which set-up of its arm a run is, from its recorded apparatus settings.
+
+    :param apparatus_settings: A run's ``apparatus_settings``.
+    :return: The recorded replicate; ``1`` where none is recorded, the first set-up.
+    """
+    value = apparatus_settings.get(REPLICATE)
+    return 1 if value is None else int(value)
+
+
+def comparable_settings(apparatus_settings: Mapping[str, Any]) -> dict[str, Any]:
+    """A run's apparatus settings as two runs are compared on them: the engine's ``replicate`` left out at 1.
+
+    The one rule every comparison of recorded settings reads (a run's measurement context, a schedule's boundary, a
+    price lens, a resumed launch, the A/A check): a run stored before the replicate was recorded holds none, a run
+    launched since holds ``replicate: 1``, and both are the arm's first set-up, so the two compare equal. A replicate
+    above 1 is kept, a set-up of its own. Only an exact ``1`` is left out: anything else is no first set-up, and a
+    caller that validates it (a launch) refuses it there.
+
+    :param apparatus_settings: A run's ``apparatus_settings``, or a launch's.
+    :return: A copy, without ``replicate`` where it is 1.
+    """
+    value = apparatus_settings.get(REPLICATE)
+    first = refused_replicate(value) is None and value == 1
+    return {name: held for name, held in apparatus_settings.items() if not (first and name == REPLICATE)}
+
+
+def first_setup_settings(apparatus_settings: Mapping[str, Any]) -> dict[str, Any]:
+    """The settings a run's arm was set up with the first time: :func:`comparable_settings` of the run's settings at
+    replicate 1, so the host's settings alone. Two set-ups of one arm hold the same; a launch taking a stored run up
+    again passes its replicate as its own argument.
+
+    :param apparatus_settings: A run's ``apparatus_settings``.
+    :return: A copy, without ``replicate``.
+    """
+    return comparable_settings({**apparatus_settings, REPLICATE: 1})
+
+
+def refused_replicate(value: object) -> str | None:
+    """Why ``value`` is no replicate, or ``None`` where it is one: a whole number from 1, never a bool.
+
+    :param value: A replicate as a caller gave it.
+    :return: The refusal, worded for a caller; ``None`` for a replicate.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return f"replicate is a whole number from 1 (1 is the arm's first set-up), not {value!r}"
+    return None
+
 
 #: What a RUN did with a dimension, computed from that run's own record and nothing else.
 #:
@@ -4500,7 +4556,10 @@ class EvalRun(CoreDocumentModel):
             "the host declares, so one template can be run at two of them and compared. Each is a launch "
             "argument the kind declares it honours (``LaunchableKind.apparatus_settings``). Hashed into the "
             "measurement context: two runs whose rig was set up differently are not repetitions of one "
-            "condition. Empty when the launch set none, which is a level."
+            "condition. Empty when the launch set none, which is a level. Beside them, the engine's own "
+            "``replicate`` (:data:`REPLICATE`): which set-up of its arm the run is, recorded by every launch, 1 "
+            "unless the launch set the arm up again; the context leaves out a replicate of 1, so a first set-up "
+            "keys as a run that recorded none."
         ),
     )
     declared_margins: dict[str, float] = Field(
@@ -5206,6 +5265,17 @@ class EvalRun(CoreDocumentModel):
         if labels != sorted(set(labels)):
             raise ValueError(f"run labels are stored sorted and each once; got {labels!r}")
         return labels
+
+    @field_validator("apparatus_settings")
+    @classmethod
+    def _replicate_is_a_set_up(cls, settings: dict[str, Any]) -> dict[str, Any]:
+        """Refuse a recorded replicate that names no set-up of the arm.
+
+        :raises ValueError: ``apparatus_settings`` records a replicate that is not a whole number from 1.
+        """
+        if REPLICATE in settings and (problem := refused_replicate(settings[REPLICATE])) is not None:
+            raise ValueError(problem)
+        return settings
 
     @model_validator(mode="after")
     def _current_holding_ends_with_the_run(self) -> Self:
@@ -9661,6 +9731,11 @@ class EvalCassette(EvalDocumentModel):
 
 __all__ = [
     "EVAL_DOC_TYPES",
+    "REPLICATE",
+    "comparable_settings",
+    "first_setup_settings",
+    "refused_replicate",
+    "replicate_of",
     "KnownModelRoleOrigin",
     "KnownRoleModelOrigin",
     "KnownCostCapOrigin",

@@ -32,6 +32,7 @@ from threetears.core.collections.base import BaseCollection
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
@@ -48,7 +49,7 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(scope="session")
 def db_image() -> str:
     """pin pgvector/pg16; this suite exercises the ``vector`` codec path."""
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 @pytest.fixture(scope="module")

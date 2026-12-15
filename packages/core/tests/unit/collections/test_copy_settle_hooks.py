@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.ipc as ipc
 import pytest
 from prometheus_client import REGISTRY
 
@@ -238,6 +239,76 @@ class TestLetGo:
             assert after.num_rows == 160
             left = after.filter(pc.equal(after["state"], "VA"))
             assert sorted(set(left["run_id"].to_pylist())) == [2, 3]
+        finally:
+            await backend.close()
+
+
+def _written_rows(store: SharedArrowStore, version: str, table: str, parts: Any) -> int:
+    """the rows of the parts a change wrote (``Applied.parts``' True), read from its version."""
+    files = held_parts(store.root, version, table)
+    written = [part for part, wrote in (parts.get(table) or {}).items() if wrote]
+    with read_version(store.root, version):  # held while its parts are read
+        return sum(ipc.open_file(str(files[part])).read_all().num_rows for part in written)
+
+
+#: the backfill: each state's newest run first, then 24 older runs newest first, two states a change
+_BACKFILL = [30, *range(29, 5, -1)]
+
+
+class TestLeaveOut:
+    """the change's own rows its hooks would let go at once are never written (``LeaveOutHooks``): a backfill's older
+    runs (reports, 2026-12-06: 8.54M rows written then let go in a whole load, the let-go version ~3 GiB, 105 s)."""
+
+    async def test_a_backfill_holds_after_each_change_what_write_then_let_go_holds(
+        self, store: SharedArrowStore, tmp_path: Path
+    ) -> None:
+        """Flips if leaving out changes what the copy holds: after every change of a newest-first backfill (a newer run
+        and an older one in one change among them, and a held run written again), the copy holds exactly the rows the
+        write and its let-go leave."""
+        reference_store = SharedArrowStore(tmp_path / "reference", max_bytes=1 << 30)
+        leaving = await _backend(store, [("by_run", RUN_SCHEMA, BY_RUN)], hooks=copy_hooks.LeavesOutOlderRuns())
+        writing = await _backend(reference_store, [("by_run", RUN_SCHEMA, BY_RUN)], hooks=copy_hooks.KeepsNewestRun())
+        try:
+            changes = [pa.concat_tables([_run_rows(s, run, 20) for s in ("GA", "VA")]) for run in _BACKFILL]
+            # a newer run and an older one in one change; the newest run written again; an older run again
+            changes += [
+                pa.concat_tables([_run_rows("VA", 31, 20), _run_rows("VA", 4, 20), _run_rows("GA", 3, 20)]),
+                _run_rows("VA", 31, 20),
+                _run_rows("GA", 29, 20),
+            ]
+            for at, rows in enumerate(changes):
+                await leaving.apply([ChangePage(ROWS, "by_run", rows)])
+                await writing.apply([ChangePage(ROWS, "by_run", rows)])
+                kept = _held(store, "by_run", RUN_SCHEMA)
+                assert kept.equals(_held(reference_store, "by_run", RUN_SCHEMA)), at
+            assert sorted(set(zip(kept["state"].to_pylist(), kept["run_id"].to_pylist(), strict=True))) == [
+                ("GA", 30),
+                ("VA", 31),
+            ]
+        finally:
+            await leaving.close()
+            await writing.close()
+
+    async def test_a_change_whose_rows_are_all_let_go_writes_none_and_publishes_no_let_go(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips on a copy that writes a backfill's older runs and lets them go after (no ``leave_out``): over 24
+        backfill changes every row is let go as it lands, so none is written and no let-go version is published;
+        the rows written are the rows kept."""
+        backend = await _backend(store, [("by_run", RUN_SCHEMA, BY_RUN)], hooks=copy_hooks.LeavesOutOlderRuns())
+        try:
+            written = 0
+            for run in _BACKFILL:
+                rows = pa.concat_tables([_run_rows(s, run, 20) for s in ("GA", "VA")])
+                applied = await backend.apply([ChangePage(ROWS, "by_run", rows)])
+                if run == _BACKFILL[0]:
+                    written += _written_rows(store, applied.version, "by_run", applied.parts)
+                    continue
+                assert applied.let_go is None, run
+                assert not any((applied.parts.get("by_run") or {}).values()), (run, applied.parts)
+                assert applied.written_bytes == 0, run
+            kept = _held(store, "by_run", RUN_SCHEMA)
+            assert written == kept.num_rows == 40
         finally:
             await backend.close()
 

@@ -101,6 +101,19 @@ class ReceiptBacklog:
                 self._changed.notify_all()
             return result
 
+    def take_held(self) -> tuple[_NatsMsg, ...]:
+        """take every message still held, without waiting: what a subscription dropped never dispatched.
+
+        :return: the held messages, oldest first
+        :rtype: tuple[nats.aio.msg.Msg, ...]
+        """
+        taken: list[_NatsMsg] = []  # function-local, frozen into the tuple returned
+        while not self._held.empty():
+            msg, _received = self._held.get_nowait()
+            self._bytes -= len(msg.data)
+            taken.append(msg)
+        return tuple(taken)
+
     async def close(self) -> None:
         """mark that no more messages will arrive.
 

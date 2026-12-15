@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -99,6 +99,9 @@ class ChangeLogState:
     :ivar cleanup_floor: the restore window's cleanup floor F as the log's owner last published it for this
         incarnation (:data:`CHANGE_LOG_CLEANUP_FLOOR_METADATA`), at most one keeper mark old; ``None`` when it
         published none
+    :ivar open_to_writers: whether the log takes every key's append. False only between a declaration with an
+        anchor and its opening: the log then holds its anchor and refuses every other append as absent, so a writer
+        waiting for a restored log waits on
     """
 
     first_seq: int
@@ -111,6 +114,7 @@ class ChangeLogState:
     max_age: timedelta | None = None
     restoring: str | None = None
     cleanup_floor: int | None = None
+    open_to_writers: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +146,7 @@ class ChangeLogLike(Protocol):
         first_seq: int | None = None,
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
+        anchor: tuple[str, bytes] | None = None,
     ) -> ChangeLogState: ...
 
     async def state(self) -> ChangeLogState | None: ...
@@ -150,7 +155,9 @@ class ChangeLogLike(Protocol):
 
     async def label_cleanup_floor(self, floor: int) -> ChangeLogState: ...
 
-    async def append(self, key: str, value: bytes, *, msg_id: str) -> int: ...
+    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False) -> int: ...
+
+    async def raise_bound(self, max_bytes: int, *, rollups: bool) -> dict[str, tuple[Any, Any]]: ...
 
     async def last(self, key: str) -> ChangeLogEntry | None: ...
 

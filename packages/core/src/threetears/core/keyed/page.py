@@ -431,7 +431,8 @@ async def copy_keyed(
 
     For a pass that parses the text where it judges it (``pyarrow.csv`` in a worker process). A ``NULL`` is an
     unquoted empty field; ``force_quote`` columns are quoted always, so their empty strings stay apart from ``NULL``.
-    asyncpg only (``copy_from_query``).
+    asyncpg only (``copy_from_query``). The rows a batch of keys names (its columns Arrow arrays, never an
+    :class:`~threetears.core.keyed.AnyOf` over one): :func:`~threetears.core.keyed.copy_keyed_batch`.
 
     :param conn: an asyncpg connection or pool
     :ptype conn: Any

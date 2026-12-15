@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import dataclasses
+import errno
 import os
 import shutil
 from collections.abc import Iterator
@@ -52,6 +53,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     current_full_manifest,
     deletable_full_files,
     publish_full_manifest,
+    state_groups,
     write_full_part,
 )
 
@@ -207,9 +209,15 @@ def test_the_highest_term_wins_over_an_older_terms_newer_sequence(tmp_path: Path
 async def test_a_start_loads_every_part_and_reports_each_parts_version(tmp_path: Path) -> None:
     """Flips if a part's rows do not reach the copy, or a part's version is not reported (the follower would apply
     deltas a part already holds), or the table's mark is not its oldest version."""
-    va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 3), "inc:7")
-    il = write_full_part(tmp_path, _TABLE, "state:IL", _rows("IL", 2), "inc:4")
-    publish_full_manifest(tmp_path, term=3, tables={_TABLE: FullTable(version="inc:6", parts=(va, il))})
+
+    def published() -> FullPart:
+        va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 3), "inc:7")
+        il = write_full_part(tmp_path, _TABLE, "state:IL", _rows("IL", 2), "inc:4")
+        publish_full_manifest(tmp_path, term=3, tables={_TABLE: FullTable(version="inc:6", parts=(va, il))})
+        return va
+
+    # the writer's part files and manifest are written in a thread, off the loop the stall guard watches
+    va = await asyncio.to_thread(published)
     backend = _backend()
     staged = await _stage(tmp_path, backend)
     assert _held(backend) == sorted([("VA", i, 1) for i in range(3)] + [("IL", i, 1) for i in range(2)])
@@ -217,7 +225,7 @@ async def test_a_start_loads_every_part_and_reports_each_parts_version(tmp_path:
     assert staged.marks == {_TABLE: "inc:4"}
     assert staged.rows == 5
     # a part is Arrow IPC, closed by its checksum
-    part = read_volume_file(tmp_path / va.file)
+    part = read_volume_file(tmp_path / va.whole_file)
     assert part.schema.metadata[b"threetears.full.version"] == b"inc:7"
     assert part.num_rows == 3
 
@@ -236,10 +244,15 @@ async def test_staging_some_states_replaces_only_their_rows_and_reports_only_the
     held = pa.concat_tables([_rows("VA", 5, votes=9), _rows("IL", 1, votes=9), _rows("OH", 2, votes=9)])
     backend.stage_rows(f"{STAGE_PREFIX}seed__rows", _TABLE, held, _KEY)
     backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=f"{STAGE_PREFIX}seed__rows")], mark=1)
-    va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 3), "inc:7")
-    il = write_full_part(tmp_path, _TABLE, "state:IL", _rows("IL", 2), "inc:4")
-    oh = write_full_part(tmp_path, _TABLE, "state:OH", _rows("OH", 4), "inc:8")
-    publish_full_manifest(tmp_path, term=3, tables={_TABLE: FullTable(version="inc:6", parts=(va, il, oh))})
+
+    def published() -> None:
+        va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 3), "inc:7")
+        il = write_full_part(tmp_path, _TABLE, "state:IL", _rows("IL", 2), "inc:4")
+        oh = write_full_part(tmp_path, _TABLE, "state:OH", _rows("OH", 4), "inc:8")
+        publish_full_manifest(tmp_path, term=3, tables={_TABLE: FullTable(version="inc:6", parts=(va, il, oh))})
+
+    # the writer's part files and manifest are written in a thread, off the loop the stall guard watches
+    await asyncio.to_thread(published)
     staged = await VolumeFulls(tmp_path, [_FOLLOWED]).stage(
         backend,
         stage_name=lambda name: f"{STAGE_PREFIX}{name}__full",
@@ -302,7 +315,8 @@ async def test_each_part_a_copy_loads_is_checked_and_counted_by_outcome_with_its
     by outcome (``volume_fulls_part_checks_total``) with its seconds (``volume_fulls_part_check_seconds``): ok for each
     part loaded, rows_differ, unreadable and missing for a part that fails the start."""
     ok = _part_checks("ok")
-    _full(tmp_path, 1, VA=3, IL=2)
+    # the writer's part files and manifest are written in a thread, off the loop the stall guard watches
+    await asyncio.to_thread(lambda: _full(tmp_path, 1, VA=3, IL=2))
     await _stage(tmp_path, _backend())
     assert _part_checks("ok") == (ok[0] + 2, ok[1] + 2)
     va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 3), "inc:6")
@@ -312,7 +326,7 @@ async def test_each_part_a_copy_loads_is_checked_and_counted_by_outcome_with_its
     with pytest.raises(ValueError, match="its manifest says 4"):
         await VolumeFulls(tmp_path, [_FOLLOWED]).stage(_backend())
     assert _part_checks("rows_differ") == (differ[0] + 1, differ[1] + 1)
-    damaged = tmp_path / va.file
+    damaged = tmp_path / va.whole_file
     body = bytearray(damaged.read_bytes())
     body[len(body) // 2] ^= 0xFF
     damaged.write_bytes(bytes(body))
@@ -345,15 +359,21 @@ async def test_a_delta_named_as_a_part_loads_its_rows_never_its_delete_markers(t
 async def test_a_reader_of_the_old_manifest_keeps_reading_its_parts_after_a_new_publish(tmp_path: Path) -> None:
     """Flips if a publish changes a file in place, or the writer's sweep deletes a part the previous manifest names:
     a copy that took the old manifest before the publish could not finish loading it."""
-    _full(tmp_path, 1, VA=3, IL=2)
-    old = current_full_manifest(tmp_path)
-    assert old is not None
-    # the writer folds VA: a new part for it, IL's part named again, then deletes what it may
-    il = next(p for p in old.tables[_TABLE].parts if p.scope == "state:IL")
-    va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 4, votes=2), "inc:6")
-    publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:6", parts=(va, il))})
-    for file in deletable_full_files(tmp_path):
-        (tmp_path / file).unlink()
+
+    def folded() -> Any:
+        _full(tmp_path, 1, VA=3, IL=2)
+        old = current_full_manifest(tmp_path)
+        assert old is not None
+        # the writer folds VA: a new part for it, IL's part named again, then deletes what it may
+        il = next(p for p in old.tables[_TABLE].parts if p.scope == "state:IL")
+        va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 4, votes=2), "inc:6")
+        publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:6", parts=(va, il))})
+        for file in deletable_full_files(tmp_path):
+            (tmp_path / file).unlink()
+        return old
+
+    # the writer's part files and manifest are written in a thread, off the loop the stall guard watches
+    old = await asyncio.to_thread(folded)
     # the reader that took the old manifest loads every part it names
     backend = _backend()
     staged = await VolumeFulls(tmp_path, [_FOLLOWED]).stage(backend, manifest=old)
@@ -369,18 +389,63 @@ async def test_a_reader_of_the_old_manifest_keeps_reading_its_parts_after_a_new_
 async def test_deletable_excludes_the_current_and_previous_manifests_files_and_a_reused_delta(tmp_path: Path) -> None:
     """Flips if the deletable list names a file the current or the previous manifest names, or a covered delta that a
     manifest names as a part, or leaves out a part or manifest neither names."""
-    first = _full(tmp_path, 1, VA=1)
-    second = _full(tmp_path, 1, VA=2)
-    reused = tmp_path / _TABLE / "w2.arrow"
-    reused.parent.mkdir(parents=True)
-    with reused.open("wb") as sink:
-        write_volume_file(sink, _rows("VA", 3))
-    part = FullPart(scope="state:VA", file=f"{_TABLE}/w2.arrow", version="inc:9", rows=3)
-    third = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:9", parts=(part,))})
+
+    def published() -> tuple[Any, Any, Any]:
+        first = _full(tmp_path, 1, VA=1)
+        second = _full(tmp_path, 1, VA=2)
+        reused = tmp_path / _TABLE / "w2.arrow"
+        reused.parent.mkdir(parents=True)
+        with reused.open("wb") as sink:
+            write_volume_file(sink, _rows("VA", 3))
+        part = FullPart(scope="state:VA", file=f"{_TABLE}/w2.arrow", version="inc:9", rows=3)
+        third = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:9", parts=(part,))})
+        return first, second, third
+
+    # the writer's part files and manifest are written in a thread, off the loop the stall guard watches
+    first, second, third = await asyncio.to_thread(published)
     assert third.previous == second.name
     deletable = set(deletable_full_files(tmp_path, covered_deltas=[f"{_TABLE}/w1.arrow", f"{_TABLE}/w2.arrow"]))
     assert deletable == {f".fulls/manifests/{first.name}", *first.files(), f"{_TABLE}/w1.arrow"}
     assert not deletable & (second.files() | third.files())
+
+
+def _eio_at(monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None:
+    """the volume answers EIO (an outage, not an answer) to a lookup of each of ``paths``; every other lookup as it is."""
+    unreachable = {os.fspath(path) for path in paths}
+    real_stat = os.stat
+
+    def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(path) in unreachable:
+            raise OSError(errno.EIO, "Input/output error", os.fspath(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+
+
+def test_deletable_lists_nothing_when_the_volume_fails_the_previous_manifest_s_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the deletable list takes the previous manifest for gone when the volume fails its lookup (EIO) and
+    lists the parts it names, which a copy that took it is still reading: only "no such file" is gone. A volume error
+    lists nothing that round (when in doubt, keep)."""
+    first = _full(tmp_path, 1, VA=1)
+    second = _full(tmp_path, 1, VA=2)
+    assert second.previous == first.name
+    _eio_at(monkeypatch, tmp_path / ".fulls" / "manifests" / first.name)
+    assert deletable_full_files(tmp_path) == []
+
+
+def test_no_full_is_read_from_a_manifests_directory_the_volume_fails_to_look_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a volume error on the manifests directory's lookup (EIO) reads as no full published: a copy then
+    waits for a full or loads otherwise, and a writer publishes one naming no previous, past a higher term's. Only
+    "no such directory" is no full; any other error is raised."""
+    _full(tmp_path, 1, VA=1)
+    _eio_at(monkeypatch, tmp_path / ".fulls" / "manifests")
+    with pytest.raises(OSError) as raised:
+        current_full_manifest(tmp_path)
+    assert raised.value.errno == errno.EIO
 
 
 # --- waiting for the full -----------------------------------------------------------------------
@@ -436,6 +501,94 @@ async def test_no_manifest_waits_saying_so_and_never_reads_l3_then_loads_the_ful
     assert follower.status().phase is FollowerPhase.FOLLOWING
     assert _held(backend) == [("VA", i, 1) for i in range(3)]
     assert registry.generation_marks.recorded(_TABLE) == "inc:5"
+    assert l3.statements == 0
+
+
+async def test_a_start_whose_look_meets_a_volume_error_on_the_manifests_looks_again_and_loads_the_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a volume error (EIO: an outage, not an answer) on the manifests directory's lookup during a copy's
+    start fails the start: the error left the start, and every table it had applied was applied again by the next
+    one. It is one more failed look: the copy waits saying so, looks again at the volume's pace, and loads the full
+    once the volume answers, never reading L3."""
+    _full(tmp_path, 1, VA=3)
+    manifests = os.fspath(tmp_path / ".fulls" / "manifests")
+    real_stat = os.stat
+    failed: list[str] = []
+
+    def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(path) == manifests and not failed:
+            failed.append(manifests)
+            raise OSError(errno.EIO, "Input/output error", manifests)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    l3, backend, registry = _L3(), _backend(), CollectionRegistry()
+    registry.follow_generation(_TABLE)
+
+    async def generation(table: str) -> str:
+        return "inc:5"
+
+    published = PublishedCopy(backend)
+    follower = CopyFollower(
+        registry,
+        [_FOLLOWED],
+        published,
+        l3,
+        settled=lambda: asyncio.sleep(0, result=0),
+        generation=generation,
+        changes=None,
+        stamp_table="scope_epochs",
+        fulls=VolumeFulls(tmp_path, [_FOLLOWED], poll_seconds=0.01),
+        queries=published.queries,
+    )
+    assert await asyncio.wait_for(follower.start(), 5) is False
+    assert failed == [manifests], "the volume's error was met by a look"
+    assert follower.status().phase is FollowerPhase.FOLLOWING
+    assert _held(backend) == [("VA", i, 1) for i in range(3)]
+    assert l3.statements == 0
+
+
+async def test_a_start_whose_stage_of_the_full_meets_a_volume_error_looks_again_and_loads_the_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a volume error (EIO) raised while a copy's start stages the full (a part's read) fails the start rather
+    than counting one more failed look: the copy looks again at the volume's pace and loads the full, never reading
+    L3."""
+    _full(tmp_path, 1, VA=3)
+    real_stage = VolumeFulls.stage
+    failed: list[int] = []
+
+    async def stage(self: VolumeFulls, *args: Any, **kwargs: Any) -> Any:
+        if not failed:
+            failed.append(errno.EIO)
+            raise OSError(errno.EIO, "Input/output error", os.fspath(tmp_path / ".fulls" / "parts"))
+        return await real_stage(self, *args, **kwargs)
+
+    monkeypatch.setattr(VolumeFulls, "stage", stage)
+    l3, backend, registry = _L3(), _backend(), CollectionRegistry()
+    registry.follow_generation(_TABLE)
+
+    async def generation(table: str) -> str:
+        return "inc:5"
+
+    published = PublishedCopy(backend)
+    follower = CopyFollower(
+        registry,
+        [_FOLLOWED],
+        published,
+        l3,
+        settled=lambda: asyncio.sleep(0, result=0),
+        generation=generation,
+        changes=None,
+        stamp_table="scope_epochs",
+        fulls=VolumeFulls(tmp_path, [_FOLLOWED], poll_seconds=0.01),
+        queries=published.queries,
+    )
+    assert await asyncio.wait_for(follower.start(), 5) is False
+    assert failed == [errno.EIO], "the volume's error was met by the stage"
+    assert follower.status().phase is FollowerPhase.FOLLOWING
+    assert _held(backend) == [("VA", i, 1) for i in range(3)]
     assert l3.statements == 0
 
 
@@ -619,3 +772,30 @@ async def test_a_column_added_in_place_makes_the_writer_start_fresh_once_and_the
         held = sorted(cursor.execute(f"SELECT state, geo_id, votes, source FROM {_TABLE}").fetchall())
     assert held == [("VA", g, 1, f"s{g}") for g in range(3)]
     assert copy_l3.statements == 0
+
+
+def test_states_are_cut_into_groups_by_their_parts_rows_each_state_whole_and_a_larger_one_alone() -> None:
+    """Flips if a reload's states are cut into groups whose parts hold more rows than the bound (a state larger alone
+    excepted, a group of its own), a state is split or left out, or the cut is not the same for the same ask: the rows
+    are the manifest's, nothing read (2026-12-05: 51 states, 5,706,290 rows reloaded as one change killed the apply
+    worker)."""
+    rows = {"state:AK": 4, "state:AL": 4, "state:AR": 3, "state:AZ": 25, "state:CA": 6, "state:CO": 0}
+    parts = tuple(
+        FullPart(scope=scope, file=f"{scope}.arrow", version="inc:2", rows=count)
+        for scope, count in rows.items()
+        if count
+    )
+    # a state cut in two pieces of one part each counts both
+    parts = (*parts, FullPart(scope="state:CA", file="ca-2.arrow", version="inc:2", rows=3))
+    entry = FullTable(version="inc:2", parts=parts)
+
+    groups = state_groups(entry, frozenset(rows) | {"state:CT"}, 10)
+
+    assert groups == (
+        frozenset({"state:AK", "state:AL"}),
+        frozenset({"state:AR"}),
+        frozenset({"state:AZ"}),
+        frozenset({"state:CA", "state:CO", "state:CT"}),
+    )
+    assert groups == state_groups(entry, frozenset(rows) | {"state:CT"}, 10)
+    assert state_groups(entry, frozenset(), 10) == ()

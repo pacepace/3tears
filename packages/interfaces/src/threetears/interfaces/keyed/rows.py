@@ -28,6 +28,7 @@ from threetears.interfaces.keyed.filters import (
     Derived,
     Fragment,
     Lock,
+    Pin,
     Selected,
     batched_join_hint,
     by_conditions,
@@ -41,6 +42,7 @@ from threetears.interfaces.keyed.keys import (
     NEWEST_VERSIONS,
     VersionedTable,
     newest_lateral,
+    index_scan_hint,
     newest_relation,
 )
 
@@ -123,6 +125,20 @@ KeyColumns: TypeAlias = Annotated[tuple[str, ...], DeclaredKey]
 KeyValues: TypeAlias = Annotated[Mapping[str, Any], DeclaredKey]
 
 
+def _key_column(column: str, alias: str = "t") -> str:
+    """one key column as a keyed statement names it: a column of ``alias`` (``t."col"``), or a :class:`Pin` of an
+    expression of the row in its own parentheses (``(metadata->>'tool_pod_id')``), as an expression index holds it.
+
+    :param column: the key column, or the pinned expression
+    :ptype column: str
+    :param alias: the table's alias
+    :ptype alias: str
+    :return: the column as the statement names it
+    :rtype: str
+    """
+    return f"({column})" if isinstance(column, Pin) else f"{alias}.{quote_identifier(column)}"
+
+
 def declared_key(statement: str, *, key: Sequence[str]) -> str:
     """a statement over a relation named at run time, with the key its reads are bound by declared where it is
     written: ``declared_key(f"SELECT ... FROM {q(layer.table)} WHERE {q(layer.version_column)} = $1 ...",
@@ -185,7 +201,22 @@ class KeyBatch:
     logic holds, or any key list in a process with no Arrow: its values bound as one list). The i-th key is each
     column's i-th value.
 
-    :param columns: the key columns, TRUSTED identifiers, in key order
+    :param columns: the key columns, TRUSTED identifiers, in key order; a read's may be a :class:`Pin` of a TRUSTED
+        expression of the row instead (an expression index's key: ``Pin.expr("metadata->>'tool_pod_id'")``), named in
+        its own parentheses as the index holds it, its values bound as a column's are. Not in a write's batch, nor a
+        versioned table's (each names its rows by its key columns). The expression is not added to the columns read:
+        a caller grouping the rows by it reads it as a :class:`Selected` (``Selected("metadata->>'tool_pod_id'",
+        "tool_pod_id")``)::
+
+            read_keyed(
+                l3, "namespaces",
+                keys=KeyBatch((Pin.expr("metadata->>'tool_pod_id'"),), [pod_ids]),
+                columns=["namespace_id", "name", Selected("metadata->>'tool_pod_id'", "tool_pod_id")],
+                by={"namespace_type": "tool_provider", "row_scope": "platform"},
+            )
+            # SELECT ... WHERE (metadata->>'tool_pod_id') = ANY($1::text[])
+            #   AND t."namespace_type" = $2 AND t."row_scope" = $3
+
     :ptype columns: tuple[str, ...]
     :param keys: one array a key column, in ``columns``' order, all of one length; each key is read once however
         often named
@@ -503,15 +534,28 @@ class _KeyedRead:
     #: the versioned declaration of :attr:`table` when the read sees only each key's newest live version
     #: (``threetears.core.keyed.newest_of``); None reads every row named
     newest: VersionedTable | None = None
+    #: the index the table is read by, named to YugabyteDB's planner (:func:`index_scan_hint`) beside the join hint;
+    #: None leaves it the planner's choice
+    index: str | None = None
 
     def __post_init__(self) -> None:
         """refuse a lock on a versioned table's newest versions (``DISTINCT ON`` takes none, and an append-only
-        table's versions are never changed in place).
+        table's versions are never changed in place), and an expression key there (its newest relation is keyed by
+        its declared key columns); and an index named for a read whose statement carries no hint (a versioned table's
+        newest versions, a list of keys).
 
         :raises ValueError: for such a read
         """
+        if self.index is not None and (self.newest is not None or self.keys.as_list):
+            raise ValueError(
+                f"{self.table}: an index is named only for a read of the rows as stored, its keys bound as arrays"
+            )
         if self.newest is not None and self.lock is not None:
             raise ValueError(f"{self.table} is versioned (append-only): its newest versions are read, never locked")
+        if self.newest is not None and any(isinstance(column, Pin) for column in self.keys.columns):
+            raise ValueError(
+                f"{self.table} is versioned: its newest versions are read by its key columns, never by an expression"
+            )
 
     def counted(self, yugabyte: bool) -> bool:
         """whether the statement answers :data:`~threetears.interfaces.keyed.keys.NEWEST_VERSIONS` beside each row: a
@@ -578,7 +622,7 @@ class _KeyedRead:
         if self.lock is None:
             return sql
         # locked in the key's order, so two lockers of the same keys wait on each other rather than deadlock
-        ordered = ", ".join(f"t.{quote_identifier(column)}" for column in self.keys.columns)
+        ordered = ", ".join(_key_column(column) for column in self.keys.columns)
         return f"{sql} ORDER BY {ordered}{self.lock.of('t')}"
 
     def render(self, chunk: KeyChunk, natively: bool = False, yugabyte: bool = False) -> tuple[str, tuple[Any, ...]]:
@@ -601,7 +645,7 @@ class _KeyedRead:
         count = len(chunk[0])
         if self.keys.as_list:
             head = f"SELECT {self.selected} FROM {relation(self.table, 't')}"
-            columns = [f"t.{quote_identifier(column)}" for column in self.keys.columns]
+            columns = [_key_column(column) for column in self.keys.columns]
             listed = [self.binder.listed(column) for column in chunk]
             if self.keys.as_text:
                 return self._text_list(head, listed, count)
@@ -694,18 +738,21 @@ class _KeyedRead:
 
     @cached_property
     def _shape(self) -> tuple[Any, ...]:
-        """everything an array statement's text follows but the batch: its relation, columns, keys' columns and
-        types, ``by``'s conditions, lock and filters (each filter's text and how many parameters it binds)."""
+        """everything an array statement's text follows but the batch: its relation, columns, keys' columns (each a
+        column or an expression) and types, ``by``'s conditions, lock and filters (each filter's text and how many parameters it binds)."""
         return (
             self.table,
             self.selected,
             self.keys.columns,
+            # a Pin equals its text as a str: a column and an expression of the same text are two shapes
+            tuple(isinstance(column, Pin) for column in self.keys.columns),
             self.keys.casts,
             self.keys.null_safe,
             self.lock,
             tuple(self._by[0]),
             tuple((fragment.sql, len(fragment.params)) for fragment in self.where),
             self.newest,
+            self.index,
         )
 
     def _array_text(self, kinds: tuple[BindKind, ...], tight: tuple[BindKind, ...], yugabyte: bool = False) -> str:
@@ -716,7 +763,7 @@ class _KeyedRead:
         head = f"SELECT {self.selected} FROM {relation(self.table, 't')}"
         typed = [_typed_array(index + 1, self.keys.cast(index), kinds[index]) for index in range(width)]
         conditions, pinned = self._by
-        columns = [f"t.{quote_identifier(column)}" for column in self.keys.columns]
+        columns = [_key_column(column) for column in self.keys.columns]
         if self.newest is not None:
             guards, _ = self._guards(width + len(pinned))
             if width == 1:
@@ -729,10 +776,13 @@ class _KeyedRead:
                 f"(SELECT {', '.join(f'unnest({array}) AS k{index}' for index, array in enumerate(typed))}) AS k"
             )
             return self._newest_text(named, conditions, guards, yugabyte, keys_from=keys_from)
+        # the index named, beside the join hint (pg_hint_plan reads a statement's first hint comment alone)
+        scan = () if self.index is None else (index_scan_hint(self.index),)
         if width == 1:
             guards, _ = self._guards(width + len(pinned))
             where = " AND ".join([f"{columns[0]} = ANY({typed[0]})", *conditions, *guards])
-            return self._locked(f"{head} WHERE {where}")
+            hint = f"{_HINT_OPEN}{scan[0]} {_HINT_CLOSE}" if scan else ""
+            return self._locked(f"{hint}{head} WHERE {where}")
         unnested = ", ".join(f"unnest({array}) AS k{index}" for index, array in enumerate(typed))
         # the keys joined to the table as rows: a nested loop over the key's index, each key one lookup. Never a
         # column = ANY its values beside it: those name the values' cross product (600 keys over 50 states, 200
@@ -742,7 +792,7 @@ class _KeyedRead:
         first = width + len(pinned) + 1
         bounds = (
             [
-                f"t.{quote_identifier(column)} = "
+                f"{_key_column(column)} = "
                 f"ANY({_typed_array(first + index, self.keys.cast(index), tight[index], once=True)})"
                 for index, column in enumerate(self.keys.columns)
             ]
@@ -751,7 +801,7 @@ class _KeyedRead:
         )
         guards, _ = self._guards(width + len(pinned) + len(bounds))
         where = " AND ".join([named, *conditions, *bounds, *guards])
-        return self._locked(f"{batched_join_hint(IN_SUBQUERY, 't')}{head} WHERE {where}")
+        return self._locked(f"{batched_join_hint(IN_SUBQUERY, 't', *scan)}{head} WHERE {where}")
 
     def _tight_values(self, chunk: KeyChunk, keys: int, natively: bool) -> tuple[tuple[Any, BindKind], ...]:
         """each key column's distinct values, bound beside the keys (``t."a" = ANY($n)``) when their cross product
@@ -783,6 +833,7 @@ def keyed_read_statement(
     where: Sequence[Fragment] = (),
     binder: KeyBinder = PLAIN_KEYS,
     newest: VersionedTable | None = None,
+    index: str | None = None,
 ) -> _KeyedRead:
     """the statement a keyed read of ``columns`` sends each batch of ``keys``: its ``render(chunk, natively)`` writes
     a batch's text and binds (``threetears.core.keyed.read_keyed`` renders each batch as it reads it, halving one its
@@ -805,6 +856,9 @@ def keyed_read_statement(
     :param newest: the versioned declaration of ``table`` when the read sees only each key's newest live version
         (``threetears.core.keyed.newest_of``); None reads every row named
     :ptype newest: VersionedTable | None
+    :param index: the index the table is read by, named to YugabyteDB's planner beside the join hint (a plain
+        identifier); None leaves it the planner's choice. A read of the rows as stored alone, its keys bound as arrays
+    :ptype index: str | None
     :return: the statement
     :rtype: _KeyedRead
     :raises ValueError: when no column is named
@@ -813,7 +867,15 @@ def keyed_read_statement(
         raise ValueError(f"a keyed read of {table} names the columns it reads")
     selected = ", ".join(selected_column(column) for column in columns)
     return _KeyedRead(
-        table=table, selected=selected, keys=keys, by=by, lock=lock, where=tuple(where), binder=binder, newest=newest
+        table=table,
+        selected=selected,
+        keys=keys,
+        by=by,
+        lock=lock,
+        where=tuple(where),
+        binder=binder,
+        newest=newest,
+        index=index,
     )
 
 

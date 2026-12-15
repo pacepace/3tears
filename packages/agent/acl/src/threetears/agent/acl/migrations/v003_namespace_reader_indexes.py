@@ -4,8 +4,9 @@ agent-acl v003: the indexes the namespace lookups by owner, customer, owner name
 Each of these reads asked a column no index of this package covered, so it read every namespace row:
 
 - ``idx_namespaces_owner_agent_id`` (owner_agent_id): an agent's own namespace,
-  :meth:`NamespaceCollection.get_by_agent_id`, and an owned one by its triple,
-  :meth:`NamespaceCollection.get_by_owner_and_customer`; the hub's discovery reads an agent's own namespaces by it
+  :meth:`NamespaceCollection.get_by_agent_id`, an owned one by its triple,
+  :meth:`NamespaceCollection.get_by_owner_and_customer`, and the ids of an agent's namespaces of one type,
+  :meth:`NamespaceCollection.list_ids_by_agent_and_type`; the hub's discovery reads an agent's own namespaces by it
   too (``HubNamespaceCollection.list_granted_candidates``, its plan test the hub's
   ``test_namespace_index_plans.py::test_discovery_reads_its_candidates_from_the_agents_grants``). The platform's
   schema already names it so, so a deployment that has it creates nothing;
@@ -38,6 +39,7 @@ log = get_logger(__name__)
 _ACL_NAMESPACE_INDEXES_DDL: tuple[str, ...] = (
     "-- purpose: packages/agent/acl/src/threetears/agent/acl/collections.py::NamespaceCollection.get_by_agent_id;"
     " packages/agent/acl/src/threetears/agent/acl/collections.py::NamespaceCollection.get_by_owner_and_customer;"
+    " packages/agent/acl/src/threetears/agent/acl/collections.py::NamespaceCollection.list_ids_by_agent_and_type;"
     " src/aibots/hub/broker/namespaces.py::HubNamespaceCollection.list_granted_candidates\n"
     "-- plan_test: packages/agent/acl/tests/integration/test_index_plans.py::test_namespaces_owner_agent_id\n"
     "-- reason: an agent's own namespaces by its id, on every agent's provisioning and access check\n"

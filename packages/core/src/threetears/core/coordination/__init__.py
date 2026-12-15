@@ -57,6 +57,9 @@ public surface:
   rate limiting and concurrent-in-flight tracking
 - :class:`DistributedCounterConflict` — raised when an increment()/decrement()'s CAS
   retry budget is exhausted
+- :mod:`threetears.core.coordination.parked_writes` -- an extra write that failed after a request's
+  commit, parked in a NATS KV bucket and done again under a lease until it lands (``ParkedWrites``);
+  imported from its module, not re-exported here
 """
 
 from threetears.core.coordination.budget_ledger import BudgetLedger

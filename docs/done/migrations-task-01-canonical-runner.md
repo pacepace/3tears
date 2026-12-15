@@ -11,7 +11,7 @@ There are two migration systems in the platform today. `14-eng-ai-bot/migrations
 
 Promote the 3tears `MigrationRunner` to the canonical schema-management tool. Every package (including hub-owned schema) declares its migrations in a standard, runner-compatible shape. The hub's broker invokes the runner, not alembic, to provision agent schemas. Alembic retires.
 
-This is what Pace asked for explicitly: "we need this to be in 3tears and it needs to be done right so other systems including 14-eng-ai-bot can use it properly."
+This is what Pace asked for explicitly: the runner lives in 3tears and is done right, so other systems, 14-eng-ai-bot included, can use it properly.
 
 ---
 

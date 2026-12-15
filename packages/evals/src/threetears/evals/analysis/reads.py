@@ -2009,6 +2009,9 @@ def bisect_runs(
         # recorded: no kind seats one, and asking about it logged a false "has no seat" contradiction
         # for every lever and label on every bisection of a kind with a seats allow-list.
         declared = sweepables.get(field_name)
+        if declared is not None and declared.no_confound is not None:
+            # A set-up launched on purpose to be read against the other (a replicate) explains no difference.
+            continue
         if declared is not None and declared.role == "apparatus":
             if profile.omits_apparatus(field_name, [(run_a, value_a), (run_b, value_b)]):
                 continue

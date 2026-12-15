@@ -69,7 +69,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.values import SweepableValue
-from threetears.evals.schema.models import ContextComponents
+from threetears.evals.schema.models import ContextComponents, comparable_settings
 
 if TYPE_CHECKING:
     from threetears.evals.kernel.host.profile import HostProfile
@@ -100,7 +100,9 @@ if TYPE_CHECKING:
 #: of its own, and every run stored before runs recorded definitions, keeps its key. A run that recorded definitions
 #: never shares a key with one that did not, since the two pre-images differ in shape. A run re-measured or attested
 #: after its launch (``EvalRun.measure_remeasures``, ``EvalRun.measure_attestation``) is always re-derived, never read
-#: off the key its launch stamped.
+#: off the key its launch stamped. ``replicate`` (#842) is the second: which set-up of its arm a run is, recorded in
+#: ``apparatus_settings`` by every launch, enters that component only above 1, so a first set-up, and every run stored
+#: before runs recorded it, keeps its key, and an arm set up again is a context of its own.
 IDENTITY_VERSION: int = 25
 """Version of the key-derivation predicate below.
 
@@ -322,7 +324,9 @@ def compute_context_components(
         place. ``None`` is the absence — a run whose writer placed nothing — and drops the component.
     :param apparatus_settings: The host-declared apparatus values the run's launch set, by dimension. ``{}``
         is a level — the launch set none — so the component is always composed and two runs that set
-        none hash equal. Sorted for the reason ``effective_judges`` is.
+        none hash equal. Sorted for the reason ``effective_judges`` is. The engine's ``replicate`` among them is
+        ADDITIVE: composed only above 1, so a run at its first set-up keys as a run that recorded none, and a second
+        set-up of an arm is a context of its own.
     :param measure_definitions: The definition digest of each measure the run's host declared when the run's values
         were read, by measure key (``EvalRun.measure_definitions``). Composed because a host changes what a measure
         counts and keeps its key, and two runs read under two definitions of one measure are not repeats of one
@@ -400,7 +404,7 @@ def compute_context_components(
         # Sorted for the reason ``effective_judges`` is: the order dimensions were declared in is
         # the registry's business and must not split an otherwise identical world.
         world=None if world_placements is None else canonical_digest(dict(sorted(world_placements.items()))),
-        apparatus_settings=canonical_digest(dict(sorted(apparatus_settings.items()))),
+        apparatus_settings=canonical_digest(dict(sorted(comparable_settings(apparatus_settings).items()))),
         # The MAP, for the reason `subject_state` is one: a surface names which measure's definition moved. Sorted,
         # though the key's digest sorts it again, so the stored component reads in one order.
         measure_definitions=dict(sorted(measure_definitions.items())) if measure_definitions else None,

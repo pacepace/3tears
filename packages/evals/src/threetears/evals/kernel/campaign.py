@@ -1432,6 +1432,7 @@ class SweepArmArguments(EvalBaseModel, CoreShapeModel):
     :ivar apparatus_settings: The host-declared apparatus values its rig is set up with, as named.
     :ivar judge_model: The arm's own judge, when it named one.
     :ivar simulator_model: The arm's own simulated user's model, when it named one.
+    :ivar replicate: Which set-up of its arm it is: 1 (left out), or above for the arm set up again as an A/A check.
     """
 
     overlays: dict[str, Any] | None = Field(default=None, description="The knobs the arm turns, by field.")
@@ -1441,6 +1442,14 @@ class SweepArmArguments(EvalBaseModel, CoreShapeModel):
     judge_model: str | None = Field(default=None, min_length=1, description="The arm's own judge, if it named one.")
     simulator_model: str | None = Field(
         default=None, min_length=1, description="The arm's own simulated user's model, if it named one."
+    )
+    replicate: int = Field(
+        default=1,
+        ge=1,
+        strict=True,
+        exclude_if=lambda value: value == 1,
+        description="Which set-up of its arm it is: 1 for its first, left out, so an arm stored before set-ups were "
+        "recorded reads as its first, which it was; above 1 for the arm set up again as an A/A check.",
     )
 
 

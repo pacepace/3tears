@@ -44,7 +44,7 @@ from threetears.core.backends.broker_generation import (
 )
 from threetears.core.collections.epoch_change import RESET_REASON, advance_recording, records_changes
 from threetears.core.collections.undeclared_tables import report_undeclared_table
-from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
+from threetears.core.frozen_state import frozen, hashed_map, with_entry, without_entry
 from threetears.observe import FrozenWeakSet
 from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, rows_with_tenants, schema_tenant
 from threetears.core.exceptions import GenerationUnavailableError, SchemaTenantUnknownError
@@ -178,7 +178,11 @@ async def vouched_generation(source: GenerationSource, table_name: str) -> str:
 
 
 async def announce_unheard_writes(
-    source: GenerationSource, tables: Iterable[str], *, schema: str | None = None
+    source: GenerationSource,
+    tables: Iterable[str],
+    *,
+    schema: str | None = None,
+    tenancy: Tenancy | Mapping[str, Tenancy] | None = None,
 ) -> dict[str, str]:
     """advance each table once for writes that no collection made and no row broadcast names.
 
@@ -205,6 +209,12 @@ async def announce_unheard_writes(
     :param schema: the schema the writes ran in: an agent-schema table's record goes under it
         (:func:`advance_for_write`); ``None`` for a platform writer, which an agent-schema table refuses
     :ptype schema: str | None
+    :param tenancy: the tenancy a table no class defined here declares is keyed by: one for every such table, or one
+        by table name (a table the mapping does not name keeps today's fallback). A class's declaration always wins.
+        WHY: a writer that rewrites a table no imported class declares (a provider's table in an agent schema) knows
+        it is ``TENANT_BY_SCHEMA``; without it the record goes on ``_all``, where none of the table's pods read it.
+        ``None`` keys every table by its declaration, as before
+    :ptype tenancy: Tenancy | Mapping[str, Tenancy] | None
     :return: each table's token, as :meth:`GenerationSource.advance` returned it
     :rtype: dict[str, str]
     :raises GenerationUnavailableError: when any table could not be advanced, or its advance returned
@@ -215,7 +225,9 @@ async def announce_unheard_writes(
     for table in sorted(set(tables)):
         try:
             # a write nobody listed the rows of: its reach is the table, recorded as a reset (docstring)
-            token = await advance_for_write(source, table, None, schema=schema, reason=RESET_REASON)
+            token = await advance_for_write(
+                source, table, None, schema=schema, reason=RESET_REASON, tenancy=_announced_tenancy(table, tenancy)
+            )
         except GenerationUnavailableError as exc:
             failed[table] = str(exc)
             continue
@@ -231,6 +243,25 @@ async def announce_unheard_writes(
             f"they hold of these tables until each moves again: {failed}"
         )
     return tokens
+
+
+def _announced_tenancy(table: str, given: Tenancy | Mapping[str, Tenancy] | None) -> Tenancy | None:
+    """the tenancy :func:`announce_unheard_writes` keys ``table``'s record by: its class's declaration, else the one
+    given for it.
+
+    :param table: the table
+    :ptype table: str
+    :param given: the announcer's tenancy, for every table or by table
+    :ptype given: Tenancy | Mapping[str, Tenancy] | None
+    :return: the tenancy to key by; ``None`` for :func:`advance_for_write` to look the table up as it always does
+    :rtype: Tenancy | None
+    """
+    if given is None:
+        return None
+    declared = _declared_tenancy(table)
+    if declared is not None:
+        return declared
+    return given if isinstance(given, Tenancy) else given.get(table)
 
 
 #: the optional attribute a :class:`GenerationSource` sets to ``False`` when it can advance a table's
@@ -403,8 +434,11 @@ class _TableMark:
     :ivar accounted: every advance up to and including this count, under :attr:`incarnation`, is
         accounted for
     :ivar heard: advances beyond :attr:`accounted` this pod has heard rows of, by
-        ``(incarnation, count)``; a :func:`~threetears.core.frozen_state.logged` map, so a count (one advance set)
-        copies a key about log2(n) times over its life, never every waiting advance a count. Replaced whole by
+        ``(incarnation, count)``; a :func:`~threetears.core.frozen_state.hashed_map` (a persistent hash trie), so a
+        count (one advance set) makes anew only its key's leaf and path, never every waiting advance a count, and
+        the map stores only the advances still waiting (the logged map before it kept every 4,096 changes as a chunk
+        for ever; 20,000 advances heard and passed took 237 ms CPU on it, 150 on this, 249 on a sorted map,
+        2026-12-03). Replaced whole by
         :func:`~dataclasses.replace` and a frozen ``dict`` copied each count, hearing W waiting advances cost O(W^2):
         20,000 advances heard behind one gap held one turn 0.52 s, and counting each one's last rows 0.88 s more
         (``_MAX_REMEMBERED_ADVANCES`` waiting; macOS arm64, Python 3.14, 2026-11-25)
@@ -414,7 +448,7 @@ class _TableMark:
     sighted: bool = False
     incarnation: str | None = None
     accounted: int = 0
-    heard: Mapping[tuple[str, int], _Heard] = field(default_factory=logged)
+    heard: Mapping[tuple[str, int], _Heard] = field(default_factory=hashed_map)
     overflowed: bool = False
 
 
@@ -459,6 +493,16 @@ class GenerationMarks:
         :rtype: None
         """
         self._tables = without_entry(self._tables, table_name)
+
+    def waiting_advances(self) -> int:
+        """the advances heard past each table's accounted mark and still waiting (:attr:`_TableMark.heard`), summed: a
+        count of small entries (bounded a table by ``_MAX_REMEMBERED_ADVANCES``), for the process's memory report.
+        Read on any thread: each table's mark is replaced whole.
+
+        :return: the count
+        :rtype: int
+        """
+        return sum(len(mark.heard) for mark in self._tables.values())
 
     def follows(self, table_name: str) -> bool:
         """whether a mark is kept for ``table_name``.
@@ -630,7 +674,7 @@ class GenerationMarks:
             mark,
             accounted=parts[1],
             overflowed=False,
-            heard=logged(
+            heard=hashed_map(
                 {key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > parts[1]}
             ),
         )
@@ -695,7 +739,9 @@ class GenerationMarks:
         ):
             return False
         self._tables = with_entry(
-            self._tables, table_name, replace(mark, incarnation=restored, accounted=0, heard=logged(), overflowed=False)
+            self._tables,
+            table_name,
+            replace(mark, incarnation=restored, accounted=0, heard=hashed_map(), overflowed=False),
         )
         return True
 
@@ -721,7 +767,9 @@ class GenerationMarks:
             incarnation=incarnation,
             accounted=count,
             overflowed=False,
-            heard=logged({key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > count}),
+            heard=hashed_map(
+                {key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > count}
+            ),
         )
         self._tables = with_entry(self._tables, table_name, self._moved_on(mark))
 
@@ -1120,13 +1168,27 @@ def tenancy_of_table(table_name: str) -> Tenancy:
         (:func:`~threetears.core.collections.undeclared_tables.report_undeclared_table`). NEXT RELEASE: refused.
     :rtype: Tenancy
     """
+    declared = _declared_tenancy(table_name)
+    if declared is not None:
+        return declared
+    report_undeclared_table(table_name, "tenancy")
+    return TENANCY_UNDECLARED
+
+
+def _declared_tenancy(table_name: str) -> Tenancy | None:
+    """the tenancy the first class defined here that names ``table_name`` declares, reporting nothing.
+
+    :param table_name: the table
+    :ptype table_name: str
+    :return: that declaration; ``None`` when no class defined here names the table with one
+    :rtype: Tenancy | None
+    """
     for cls in list(_TENANCY_CLASSES):
         if table_named_by_class(cls) == table_name:
             tenancy = getattr(cls, "tenancy", None)
             if isinstance(tenancy, Tenancy):
                 return tenancy
-    report_undeclared_table(table_name, "tenancy")
-    return TENANCY_UNDECLARED
+    return None
 
 
 async def advance_for_write(
@@ -1148,6 +1210,7 @@ async def advance_for_write(
     repair: bool = True,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    unconfirmed_outcome: Mapping[str, Any] | None = None,
 ) -> str | None:
     """advance ``table_name`` after a write that ran in ``schema``, each record under the tenant its table declares.
 
@@ -1212,6 +1275,11 @@ async def advance_for_write(
         passes the floor its request named (``CLEANUP_FLOOR_FIELD``); ``None`` takes the enclosing ``cleanup_deleting``
         block's (``advance_recording``), none outside one
     :ptype cleanup_floor: int | None
+    :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on the record of a load that stopped, exactly what of
+        the request landed (``EpochChange.unconfirmed_outcome``): the broker passes its ``L3LoadOutcome`` (the hub
+        reads this parameter from the signature before it passes it). Named only beside an unconfirmed file; ``None``
+        names none, and its writer confirms the file from L3 by key as before
+    :ptype unconfirmed_outcome: Mapping[str, Any] | None
     :return: the token the advance wrote, as :func:`~threetears.core.collections.epoch_change.advance_recording`
     :rtype: str | None
     :raises SchemaTenantUnknownError: when the table is declared per schema, the source records changes itself,
@@ -1256,6 +1324,7 @@ async def advance_for_write(
         scopes=(scopes if scopes is not None else named_commit_scopes()) if keys_unknown and file else None,
         unconfirmed_delta_file=unconfirmed,
         unconfirmed_writer=unconfirmed_writer if unconfirmed is not None else None,
+        unconfirmed_outcome=unconfirmed_outcome if unconfirmed is not None else None,
         repair=repair,
         s_min=lowest,
         cleanup_floor=cleanup_floor,

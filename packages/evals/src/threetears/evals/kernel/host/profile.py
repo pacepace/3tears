@@ -786,15 +786,14 @@ class HostProfile:
                         f"kind {contract.kind!r} seats {seat!r}, which is {what} — a seat names a pinned role "
                         f"({', '.join(sorted(roles)) or 'none'}) or an apparatus dimension"
                     )
-            seated = self._seated(contract.kind)
             defects.extend(
                 f"kind {contract.kind!r} leaves {declared.name!r} unseated, but it does not carry "
                 "indeterminate_when_blank — a blank there is a real recorded level, so it would never be omitted "
                 "and every read would log a contradiction about a value nobody set; seat it"
                 for declared in self.sweepables.declarations
                 if declared.role == "apparatus"
-                and seated is not None
-                and declared.name not in seated
+                # A coordinate only a launch sets (a replicate) is seated on every kind (`kind_seats`).
+                and not self.kind_seats(contract.kind, declared.name)
                 and not declared.indeterminate_when_blank
             )
         if defects:
@@ -857,10 +856,18 @@ class HostProfile:
     def kind_seats(self, kind: str, dimension: str) -> bool:
         """Whether ``kind``'s contract seats ``dimension`` — the declaration alone, before any run narrows it.
 
+        A coordinate only a launch sets (one declaring
+        :attr:`~threetears.evals.kernel.host.sweepables.Sweepable.no_confound`, the engine's ``replicate``) is on every
+        kind's rig, whatever its contract seats: the launch fills it, never the kind, so no kind can leave it empty.
+
         :param kind: A kind's name, as a template's ``candidate_kind`` spells it.
         :param dimension: The declared apparatus input name.
-        :return: True when the kind's contract seats it, or declares no seats and so holds the kind to every dimension.
+        :return: True when the kind's contract seats it, or declares no seats and so holds the kind to every dimension,
+            or the dimension is one only a launch sets.
         """
+        declared = self.sweepables.get(dimension)
+        if declared is not None and declared.no_confound is not None:
+            return True
         seated = self._seated(kind)
         return seated is None or dimension in seated
 

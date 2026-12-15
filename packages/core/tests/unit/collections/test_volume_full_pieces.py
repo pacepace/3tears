@@ -1,7 +1,7 @@
 """A per-run table's full is written by the writer cut into pieces (``volume_fulls.FullPiece``): each state's rows by
 contiguous run range, highest range first, each piece a file the copy's store holds as a tier. The copy takes them as
 its parts as they are cut, newest first, then back fills the rest, with no tier choice of its own (Pace, 2026-12-02:
-"For LSF: the writer cuts the data into fixed-size files, newest first, and the pod uses them exactly as they are").
+for LSF the writer cuts the data into fixed-size files, newest first, and the pod uses each as it is).
 
 The contract this pins (``volume_fulls._cut_pieces``, ``VolumeFulls.part_plan``, ``shared_copy._added_as_is``):
 

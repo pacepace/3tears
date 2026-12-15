@@ -4935,7 +4935,10 @@ def host_declarations_digest(profile: HostProfile) -> str:
     a core change also moves :attr:`AnalysisContextBundle.schema_version`, which is read first.
 
     What it does not cover: a reader callable's behaviour (code, not a declaration), and the host's measure and
-    bar registries, which describe readings rather than partitioning them.
+    bar registries, which describe readings rather than partitioning them. Nor a coordinate carrying
+    :attr:`~threetears.evals.kernel.host.sweepables.Sweepable.no_confound` (the engine's ``replicate``): it partitions
+    only the runs that recorded it, so the partition it makes is carried by the runs themselves, and a bundle of runs
+    that never set it was partitioned exactly as it was before the declaration existed.
 
     :param profile: The host profile a bundle is assembled under.
     :return: A 64-character lowercase hex digest.
@@ -4943,6 +4946,7 @@ def host_declarations_digest(profile: HostProfile) -> str:
     sweepables = sorted(
         (declared.name, declared.role, declared.indeterminate_when_blank, declared.rig_dimension)
         for declared in profile.sweepables.declarations
+        if declared.no_confound is None
     )
     world = sorted(profile.world.names) if profile.world is not None else []
     return canonical_digest(

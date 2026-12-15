@@ -52,9 +52,14 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.collections.schema_backed import Column as SchemaColumn
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
-from threetears.core.exceptions import GenerationUnavailableError
+from threetears.core.exceptions import (
+    CommittedEpochHeldError,
+    GenerationNotCommittedError,
+    GenerationUnavailableError,
+)
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_KEEP
+from threetears.core.utils.write_ledger import LostAdvance, WriteLedger, process_write_ledger
 
 from packages.core.tests.durable_support import NoL3
 
@@ -531,6 +536,142 @@ class TestAFailedAdvanceAfterACommittedWriteRaises:
         members["m1", "member_id"] = "person-2"
         await _background_writes()
         assert rows["m1"]["member_id"] == "person-2"
+
+
+class _FullLog(_CountingSource):
+    """a source whose change log is full: it refuses every epoch append until it is told it has room again."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.full = True
+        self.not_committed = False
+
+    async def advance(self, table_name: str) -> str:
+        if self.not_committed:
+            raise GenerationNotCommittedError(f"the commit of {table_name!r} did not land")
+        if self.full:
+            raise GenerationUnavailableError(
+                f"the epoch of {table_name!r} could not be appended: the change log is FULL"
+            )
+        return await super().advance(table_name)
+
+
+class _StoreRefuses(_SwitchedOnMembers):
+    """a collection whose L3 refuses the write before it commits."""
+
+    async def save_to_store(
+        self, data: dict[str, Any], original_timestamp: datetime | None = None, *, conn: Any = None
+    ) -> int:
+        raise GenerationUnavailableError("the store refused the write before its commit")
+
+
+@pytest.fixture
+async def ledger() -> AsyncIterator[WriteLedger]:
+    """the process's ledger, emptied after the test of what it left held (each made to land)."""
+    kept = process_write_ledger()
+    yield kept
+    for lost in kept.lost:
+        lost.retry = _landed
+    await kept.repair_pending()
+
+
+async def _landed() -> None:
+    return None
+
+
+def _older_held(ledger: WriteLedger) -> LostAdvance:
+    """an older held advance of the same table, as an earlier write left it."""
+    return ledger.lost_advance(_TABLE, _landed, error="an older write's advance")
+
+
+class TestACommittedWriteWhoseEpochIsHeldSaysSo:
+    """With the change log full, a committed write's failed advance is handed to the ledger, and the write raises
+    CommittedEpochHeldError carrying exactly that entry; a write that did not commit never does, whatever else the
+    ledger holds of the table."""
+
+    async def test_a_committed_save_raises_the_held_error_carrying_its_own_entry(
+        self, bus: FakeNatsClient, ledger: WriteLedger
+    ) -> None:
+        """Flips if a save whose advance the ledger took raises a plain GenerationUnavailableError: the caller cannot
+        tell this write committed, and guesses from the ledger, where an older entry would answer for it."""
+        source = _FullLog()
+        rows: dict[str, dict[str, Any]] = {}
+        members = _Pod(_SwitchedOnMembers, bus, rows, source=source).collection
+        older = _older_held(ledger)
+        with pytest.raises(CommittedEpochHeldError) as raised:
+            await _save(members, "m1")
+        assert "m1" in rows
+        assert raised.value.table == _TABLE
+        assert raised.value.entry is not older
+        assert raised.value.entry is ledger.lost[-1]
+        assert "FULL" in raised.value.entry.error
+        assert isinstance(raised.value.__cause__, GenerationUnavailableError)
+
+    async def test_a_committed_delete_raises_the_held_error_carrying_its_own_entry(
+        self, bus: FakeNatsClient, ledger: WriteLedger
+    ) -> None:
+        source = _FullLog()
+        source.full = False
+        rows: dict[str, dict[str, Any]] = {}
+        members = _Pod(_SwitchedOnMembers, bus, rows, source=source).collection
+        await _save(members, "m1")
+        source.full = True
+        with pytest.raises(CommittedEpochHeldError) as raised:
+            await members.delete("m1")
+        assert rows == {}
+        assert raised.value.table == _TABLE and raised.value.entry is ledger.lost[-1]
+
+    async def test_a_committed_invalidation_raises_the_held_error_carrying_its_own_entry(
+        self, bus: FakeNatsClient, ledger: WriteLedger
+    ) -> None:
+        source = _FullLog()
+        members = _Pod(_SwitchedOnMembers, bus, {}, source=source).collection
+        older = _older_held(ledger)
+        with pytest.raises(CommittedEpochHeldError) as raised:
+            await members.invalidate_cache_many(["m1", "m2"])
+        assert raised.value.table == _TABLE
+        assert raised.value.entry is ledger.lost[-1] and raised.value.entry is not older
+
+    async def test_a_write_that_fails_before_its_commit_never_says_its_epoch_is_held(
+        self, bus: FakeNatsClient, ledger: WriteLedger
+    ) -> None:
+        """Flips if an older held entry of the table makes a write that never committed read as committed: a lost
+        row the caller counts as saved."""
+        source = _FullLog()
+        rows: dict[str, dict[str, Any]] = {}
+        members = _Pod(_StoreRefuses, bus, rows, source=source).collection
+        _older_held(ledger)
+        with pytest.raises(GenerationUnavailableError, match="refused the write before its commit") as raised:
+            await _save(members, "m1")
+        assert not isinstance(raised.value, CommittedEpochHeldError)
+        assert rows == {}
+
+    async def test_a_commit_that_did_not_land_never_says_its_epoch_is_held(
+        self, bus: FakeNatsClient, ledger: WriteLedger
+    ) -> None:
+        source = _FullLog()
+        source.not_committed = True
+        members = _Pod(_SwitchedOnMembers, bus, {}, source=source).collection
+        _older_held(ledger)
+        held = len(ledger.lost)
+        with pytest.raises(GenerationNotCommittedError) as raised:
+            await members.invalidate_cache_many(["m1"])
+        assert not isinstance(raised.value, CommittedEpochHeldError)
+        assert len(ledger.lost) == held
+
+    async def test_draining_the_ledger_lands_the_carried_entry(self, bus: FakeNatsClient, ledger: WriteLedger) -> None:
+        """Flips if the entry the error carries is not the one the backstop retries: the caller would wait on an
+        entry that never lands, or miss the one that does."""
+        source = _FullLog()
+        members = _Pod(_SwitchedOnMembers, bus, {}, source=source).collection
+        with pytest.raises(CommittedEpochHeldError) as raised:
+            await _save(members, "m1")
+        entry = raised.value.entry
+        assert entry in ledger.lost
+        source.full = False
+        await ledger.repair_pending()
+        assert entry not in ledger.lost
+        assert source.counts == {_TABLE: 1}
 
 
 class TestADeclarationThatCannotWorkIsRefused:

@@ -6,6 +6,56 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: the control run twice, read against itself as an A/A check (#842)
+
+**Added:** an arm can be set up twice in one campaign and its second set-up read against its first as a check of the
+test setup. `start_run(replicate=...)` and `LaunchRequest.replicate` (a whole number from 1, default 1) say which set-up
+of its arm a run is, and `SweepArm.replicate` declares it on a sweep's arm (recorded on `SweepArmArguments.replicate`,
+core minor 15.34, so a sweep taken up again launches it as it would have). Every launched run records it in
+`EvalRun.apparatus_settings["replicate"]`; a stored run with none reads as replicate 1
+(`threetears.evals.schema.replicate_of`, `REPLICATE`, `refused_replicate`, provisional). Two runs' settings are compared
+through `comparable_settings` (the replicate left out at 1, so a run stored before it was recorded and one launched
+since are one set-up), and `first_setup_settings` gives a run's arm's settings at its first set-up: a schedule's
+boundary, the price and detectable-effects lenses, a resumed launch and the context digest all read them. The engine
+declares it as a core sweepable flagged `Sweepable.no_confound` (registry:
+`SweepableRegistry.unconfounded_coordinates`): it enters a run's measurement context and apparatus class only above 1,
+so a campaign with the control, the control run twice and a candidate holds three cells, and no confound scan, coverage
+row, divergence, aliasing read, seat check or bisection names it.
+
+The bundle reads each arm over its first set-ups, and a run above replicate 1 only in the A/A check
+(`analysis/aa_check.py`): on every reading the aspect's contrasts read, paired by case, two-sided, every reading of a
+pair on every aspect corrected as one Holm family (`assemble_aspects` assembles a campaign's aspects together for it; an
+aspect assembled alone holds its checks only in a campaign of one aspect). Each reading's result is a `Check` of the rig
+in the bundle's `checks` (`against: identical_arms`): `met` only by an equivalence reading at a declared margin,
+`undecided`, `not_met` for `identical_arms_separated`, `insufficient` for `not_recorded` (a candidate launched in
+another launch group) or `identity_unrecorded`, `split` on the rig for a set-up whose arm's first set-ups ran under
+another rig, `not_recorded` for one whose arm has no first set-up, and `not available` for `replayed`. A second set-up
+is listed in the bundle's `run_ids` with every member, though no arm's figures read it. In the report input each
+contrast carries the check covering it (`Contrast.aa`; where the control and the candidate were both set up again, a
+separated check wins over the other); a covered `improved` contrast beside a separated check is set aside
+(`Contrast.state`), raised as a caveat and moves no standing, and a quiet check raises nothing.
+
+**Changed:** two sweep arms that set every setting alike are still refused, the remedy now naming `replicate=2`.
+
+**Consumers:** a host that compares a launched run's `apparatus_settings` to a value it set should expect the engine's
+`replicate` beside its own settings, and compare through `comparable_settings`. A launch given a stored run's settings
+whole takes `replicate: 1` as the first set-up it makes; above 1 it refuses, naming `SweepArm.replicate` and
+`LaunchRequest.replicate`. A kind's contract need not seat `replicate`: every kind's rig holds it. No stored identity,
+golden key, cell or bundle fingerprint moves, and `IDENTITY_VERSION` stays 25. The quick path's
+`Eval(replicate_control=True)` is not in this release.
+
+### evals: a second cancel is never lost to a renewal's timing, and a cancelled re-grade releases its guard
+
+**Fixed:** a job lease handed its job the cancel request it last read from a field the lease pool's threads shared, so
+a renewal whose verdict reached the loop after the job's own write had found a further request handed over the
+further request under the first one's reason, and the first one never: the job heard one cancel, not two, and a run
+drained when it should have been cut. Each read now carries the request it found to the loop, and each request is
+handed over once, with its own reason. A re-grade cancelled again while it left its result's re-grade guard skipped
+the guard's release, so every re-grade of the result was refused until the guard's lease lapsed; the release is now
+made however the exit is cancelled, and the cancellation raised after it.
+
+**Consumers:** nothing to change.
+
 ### evals: a host's claim reader sees the items a cell's extraction dropped
 
 **Added:** `ClaimView.dropped`, each item a cell's extraction dropped (#1478), as a `ViewedDroppedClaim`
@@ -3226,6 +3276,23 @@ too, so a difference that size needs more cases. The figures themselves are unch
 estimate's text updates its match; a reader of those intervals must accept none where the arm holds under five
 differing cases. Nothing stored changes shape.
 
+### core, interfaces: a versioned keyset read on Postgres reads each page's own rows, not the rest of its prefix
+
+**Fixed:** on Postgres, a keyset read of a versioned table re-read every row left in its prefix on each page once
+fewer than about 12,000 were left: the planner chose a bitmap scan and a full sort over the ordered index scan that
+stops at the page's `LIMIT`. Two conditions misled its estimate: the cursor named three ways at once (the leading bound
+and the expansion are YugabyteDB's), and the reset floor, a subquery whose value it cannot see. 24,000 versions read as
+97,437 rows. A versioned read on Postgres now names its cursor by the row comparison alone and reads the table's reset
+floor just before each page (one seek of the run markers' key), naming it in the page as a number: 25,521 rows for the
+same read (#1502). It reads the floor again just after the page, and reads the page again under the new floor when a
+reset committed between the two, so a page still answers as of one floor, as the subquery did. YugabyteDB statements
+are unchanged.
+
+**Added:** `threetears.interfaces.keyed.keys.reset_floor` (the statement reading a table's reset floor, answered in
+`RESET_FLOOR`) and `newest_relation(..., floor=)`.
+
+**Consumers:** nothing to change.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until
@@ -4108,6 +4175,9 @@ runs apart from other load (`loop_timing`), as every test that starts a `HostTic
 
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
+
+Only the first entry below is new code in v0.96.7. The rest shipped in v0.96.6's code (the v0.96.6 tag already holds
+them) and were left out of v0.96.6's notes, so they are named here: a consumer on 0.96.6 already has them.
 
 ### nats: a request this process never answers no longer keeps its reply route for the life of the process
 
@@ -5926,7 +5996,7 @@ always sent, and is abandoned as before. Lanes only (the default lane's record i
 
 **Fixed:** per-row Python work in the serving process for every committed write. Measured on a 12-run LSF load of
 722,000 rows (reports evidence-2026-12-01-lsf-load): 1.44M `BaseCollection._fence_key` calls (11.0 s) and 707,699
-`CollectionRegistry._apply_row_message` calls (9.4 s). Pace, 2026-12-01: "batch at a time for everyone".
+`CollectionRegistry._apply_row_message` calls (9.4 s). Pace, 2026-12-01: batch at a time, for every caller.
 
 - A many-key L1 eviction (a write's `save_arrow` eviction, every `CallerTransaction` settle) makes no key's fence text
   while no read is in flight: the fence only counts the change then, so the text was never used. With a read in flight
@@ -5954,7 +6024,7 @@ one new scope (`test_a_kept_stage_past_the_pass_bound_never_holds_back_a_change_
 
 **Added:** `test_copy_start_budget` (a `loop_timing` test): the real follower over the shared copy starts from a full
 on the volume at election-night size plus every delta a night holds between folds, and fails past 120 s from its
-start to current, scaled by the host's factor (Pace, 2026-12-01: "2m is good"). Fold timing is unchanged.
+start to current, scaled by the host's factor (Pace, 2026-12-01: two minutes is the bar). Fold timing is unchanged.
 
 - The scale: `lsf_projections` 9.0M rows over 51 states and `results` 4.4M rows (13.4M; the 0.96.1 start that night
   held 11.2M), plus half that again in deltas by the fold's half rule (a state folds once its changes reach half its
@@ -5983,8 +6053,8 @@ report answered empty (cobalt prod, 09:23-09:43 2026-12-01). Pace's standing rul
 
 **Fixed:** a running copy's whole change of a table it holds (a reload from the writer's full) wrote every new part
 into its result while the version it replaces held every old one, so the copy's shared memory doubled during the
-publish (2 x 2.5-3 GB at LSF size; cobalt prod, 2026-12-01). Pace, 2026-12-01: "yes as long as the state data isn't
-partial".
+publish (2 x 2.5-3 GB at LSF size; cobalt prod, 2026-12-01). Pace, 2026-12-01: approved, provided no state's data
+is ever served partial.
 
 - `SharedCopyBackend` lands such a change a part file at a time (`_land_by_state`): one apply job and one publish
   each, on the version current then, the store settled (the superseded version retired, its replaced parts removed)

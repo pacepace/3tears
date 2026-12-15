@@ -30,7 +30,8 @@ from sqlalchemy import MetaData
 
 import threetears.core
 
-from threetears.core.backends.protocol import DurableStore, FileLoad, LoadFile, LoadResult
+from threetears.core.backends.broker_generation import note_load_answer
+from threetears.core.backends.protocol import DurableStore, FileLoad, LoadAnswer, LoadFile, LoadOutcome, LoadResult
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
 from threetears.core.collections.generation import GenerationVerdict
@@ -98,6 +99,9 @@ class _TableStore(DurableStore):
         self.failure: BaseException | None = None
         #: the index of a load call that fails before writing anything, the calls before it landed
         self.failing_call: int | None = None
+        #: the broker's answer a failing call notes before it raises (a pod's broker answering the failure); none
+        #: when None (a direct pool, or a cancel)
+        self.failure_answer: LoadAnswer | None = None
 
     async def fetch_one(self, table: str, pk: Any, *, conn: Any = None) -> dict[str, Any] | None:
         self.fetches += 1
@@ -137,6 +141,10 @@ class _TableStore(DurableStore):
             }
         )
         if len(self.loads) - 1 == self.failing_call:
+            if self.failure_answer is not None:
+                note_load_answer(
+                    self.failure_answer.rows, files=self.failure_answer.files, outcome=self.failure_answer.outcome
+                )
             raise DataLayerUnavailableError(f"load {self.failing_call} failed; the loads before it stay committed")
         loaded = []
         for index, file in enumerate(files):
@@ -462,6 +470,80 @@ async def test_a_load_cancelled_part_way_drops_and_advances_then_is_cancelled_st
     assert store.rows["a"]["votes"] == 10
     assert not pod.results.exists_in_cache_sync("a")
     assert source.counts["lsf_results"] == 2  # the save's advance, then the cancelled load's
+
+
+#: a stopped request's outcome as the hub answers it: no file begun, so nothing committed and no COMMIT in doubt
+_NOTHING_LANDED = LoadOutcome(
+    rows_committed=0, whole_files=0, stopped_file=None, stopped_file_rows=0, rows_in_doubt=0, not_started_from=0
+)
+
+
+async def test_a_load_whose_broker_answered_that_nothing_landed_drops_nothing_and_advances_nothing(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource
+) -> None:
+    """Flips if a load of a table with no delta file that stopped with its broker answering that no row of it landed
+    (0 committed, no COMMIT in doubt) still drops its prefixes and advances: every replica's copy then read the load's
+    prefixes back from L3 for nothing (cobalt prod 2026-12-03, a load stopped with 0 rows committed)."""
+    pod = _Pod(bus, store, source=source)
+    await _save(pod, "a", 1)
+    store.failing_call = 0
+    store.failure_answer = LoadAnswer(rows=0, files=(0, 0), outcome=_NOTHING_LANDED)
+    with pytest.raises(DataLayerUnavailableError, match="load 0 failed"):
+        await _load(pod)
+    assert source.counts["lsf_results"] == 1, "the save's advance alone: the load changed nothing"
+    assert pod.results.exists_in_cache_sync("a"), "nothing dropped: the row this process holds is L3's"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        LoadAnswer(rows=0, files=(0, 0)),
+        LoadAnswer(
+            rows=0,
+            files=(0, 0),
+            outcome=LoadOutcome(
+                rows_committed=0,
+                whole_files=0,
+                stopped_file=0,
+                stopped_file_rows=0,
+                rows_in_doubt=2,
+                not_started_from=1,
+            ),
+        ),
+    ],
+    ids=["no_answer", "no_outcome", "commit_in_doubt"],
+)
+async def test_a_load_whose_rows_may_have_landed_still_drops_and_advances(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource, answer: LoadAnswer | None
+) -> None:
+    """Flips if a failed load whose rows may have landed (no answer, an answer naming no outcome, or a COMMIT in doubt)
+    advances nothing: a row that landed would then be missed by every replica."""
+    pod = _Pod(bus, store, source=source)
+    await _save(pod, "a", 1)
+    store.failing_call = 0
+    store.failure_answer = answer
+    with pytest.raises(DataLayerUnavailableError, match="load 0 failed"):
+        await _load(pod)
+    assert source.counts["lsf_results"] == 2  # the save's advance, then the failed load's
+    assert not pod.results.exists_in_cache_sync("a")
+
+
+async def test_a_later_request_answered_nothing_landed_still_advances_for_the_requests_before_it(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource
+) -> None:
+    """Flips if a load whose later request landed nothing skips the advance its earlier, committed requests owe."""
+    pod = _Pod(bus, store, source=source)
+    await _save(pod, "a", 1)
+    store.failing_call = 1
+    store.failure_answer = LoadAnswer(rows=0, files=(0, 0), outcome=_NOTHING_LANDED)
+    with pytest.raises(DataLayerUnavailableError, match="load 1 failed"):
+        await pod.results.load_files(
+            _files(2, 1, 2, 1), columns=["id"], rows_per_transaction=1, timeout_ms=1_000_000, prefixes=_PREFIXES
+        )
+    assert len(store.loads) == 2
+    assert not pod.results.exists_in_cache_sync("a")
+    assert source.counts["lsf_results"] == 2  # the save's advance, then the load's for its first request
 
 
 def _files(*rows: int) -> list[LoadFile]:

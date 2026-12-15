@@ -77,8 +77,8 @@ tests. pytest-split cuts evals into eight runs of about equal recorded duration,
 only cost balance, never a test.
 
 Where `testament` is installed (outside CI), `test.sh` hands the run to its
-runners instead (testament 0.45.1 or later: an older client refuses the manifest's
-`fallback` key and runs nothing; upgrade with
+runners instead (testament 0.113.0 or later: a client older than 0.113.0 refuses this manifest,
+whose `[cache] memo` it does not know, and runs nothing; upgrade with
 `uv tool install --force --python 3.14 git+ssh://git@github.com/brookstalley/testament@v<version>`,
 where `testament status --json` names the pool's `coordinator_version`), and none of the above applies. Testament distributes the tests itself, and a run
 there leaves out the integration and `loop_timing` tests, the `docker` and `secrets` ones, and the
@@ -318,7 +318,7 @@ The unit suite is two testament suites, `default` and `loop_timing` (the event l
 tests, one batch a runner: `testament run --suite loop_timing`); the areas divide both.
 A test belongs in `loop_timing` when its verdict rests on this host's time: a `HostTicker`, a loop turn bound by
 `turn_holds()`, a loop hold bound by `cpu_gaps_while()`, a best-of-N by `best_seconds()`, a CPU bound by `best_cpu_seconds()` on a real clock, the process tree's CPU by
-`best_tree_cpu_interleaved()` on a real clock, or a hand-timed ratio. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
+`best_tree_cpu_interleaved()` on a real clock, a loop-lateness baseline by `bare_loop_lateness_beside()`, or a hand-timed ratio. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
 of the same work 1.4-3x (2026-11-26). Each of those helpers refuses to start in a test not marked `loop_timing`
 (`tests/timing_suite.py`).
 

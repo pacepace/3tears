@@ -149,6 +149,14 @@ class SweepArm(EvalBaseModel):
     simulator_model: str | None = Field(
         default=None, min_length=1, description="This arm's own simulated user's model, if it differs."
     )
+    replicate: int = Field(
+        default=1,
+        ge=1,
+        strict=True,
+        description="Which set-up of its arm this is: 1, or 2 for the arm run twice, set up again beside its first "
+        "set-up so the two are read against each other as an A/A check of the test setup. The two are one arm in "
+        "two cells, and never pooled.",
+    )
 
 
 class SweepSettings(EvalBaseModel):
@@ -228,7 +236,10 @@ class SweepArguments(SweepSettings):
             raise ValueError(f"each arm has its own label; {', '.join(map(repr, repeated))} repeat")
         conditions = [json.dumps(arm.model_dump(exclude={"label"}), sort_keys=True, default=str) for arm in self.arms]
         if len(set(conditions)) != len(conditions):
-            raise ValueError("two arms set every setting alike, so they are one arm measured twice; raise k_runs")
+            raise ValueError(
+                "two arms set every setting alike, so they are one arm measured twice; raise k_runs for more of it, "
+                "or set replicate=2 on the second to run the arm twice as an A/A check"
+            )
         return self
 
 
@@ -267,6 +278,7 @@ def _what_it_launches(arguments: SweepArguments) -> tuple[SweepLaunchArguments, 
                 apparatus_settings=arm.apparatus_settings,
                 judge_model=arm.judge_model,
                 simulator_model=arm.simulator_model,
+                replicate=arm.replicate,
             ),
         )
         for arm in arguments.arms
@@ -1119,6 +1131,7 @@ class _SweepRun:
             "measure_latency": shared.measure_latency,
             "spend_mode": shared.spend_mode,
             "scope_id": self.sweep.scope_id,
+            "replicate": own.replicate,
         }
 
 

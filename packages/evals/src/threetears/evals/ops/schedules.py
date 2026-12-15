@@ -108,6 +108,7 @@ from threetears.evals.schema.models import (
     EvalRun,
     ScheduleStamp,
     SpendMode,
+    comparable_settings,
 )
 from threetears.evals.schema.schedule import (
     SUSPENDING_OUTCOMES,
@@ -675,8 +676,12 @@ def _daily_slots(
 
 
 def _pinned(run: EvalRun) -> dict[str, Any]:
-    """The inputs of a run that, moved between two completed runs of one schedule, put a boundary between them."""
-    return {name: getattr(run, name) for name in _PINNED_INPUTS}
+    """The inputs of a run that, moved between two completed runs of one schedule, put a boundary between them. Its
+    apparatus settings are compared as every recorded setting is (:func:`comparable_settings`): a run stored before the
+    engine recorded its replicate and one launched since at replicate 1 are the same set-up."""
+    pinned = {name: getattr(run, name) for name in _PINNED_INPUTS}
+    pinned["apparatus_settings"] = comparable_settings(run.apparatus_settings)
+    return pinned
 
 
 def _ended_outcome(runs: Sequence[EvalRun]) -> tuple[FireOutcome, str | None]:

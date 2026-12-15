@@ -8,7 +8,7 @@ answers whether a resolved surface moved on its own. :func:`name_arms` names the
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -885,6 +885,30 @@ def read_apparatus_levels(
     return levels
 
 
+def read_unconfounded_levels(
+    runs: Sequence[EvalRun], results_by_run: Mapping[str, Sequence[ResultView]], *, profile: HostProfile
+) -> dict[str, dict[str, str]]:
+    """Read each run's coordinates of the rig that no confound scan names, where the run moved one off its first level.
+
+    These are the declarations carrying :attr:`~threetears.evals.kernel.host.sweepables.Sweepable.no_confound` (the
+    engine's ``replicate``): a run set up again on purpose stands in a class of its own, and is read against its
+    first set-up as a check of the rig, never as a confound. A run whose reader returns ``None`` is at the first
+    level and records nothing here, so its class is the one it always had.
+
+    :param runs: The runs to read.
+    :param results_by_run: Each run's results, for a reader that reads them.
+    :param profile: The host whose declarations this reads.
+    :return: Run id → coordinate → level key, holding only the runs and coordinates off their first level.
+    """
+    levels: dict[str, dict[str, str]] = {}
+    for declared in profile.sweepables.unconfounded_coordinates:
+        for run in runs:
+            value = declared.read(run, results_by_run.get(run.id, []))
+            if value is not None:
+                levels.setdefault(run.id, {})[declared.name] = canonical_json(value)
+    return levels
+
+
 def _level_where_nothing_exercised(
     by_run: dict[str, str | None], idle: Collection[str], arm_of: Mapping[str, str | None]
 ) -> None:
@@ -1048,6 +1072,7 @@ __all__ = [
     "lever_cohort",
     "name_arms",
     "read_apparatus_levels",
+    "read_unconfounded_levels",
     "read_lever_levels",
     "world_dimension_key",
 ]
