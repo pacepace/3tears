@@ -27,7 +27,7 @@ from threetears.conversations.turnline import (
 )
 from threetears.core.data.migrations import MigrationRunner, MigrationScope
 
-_CUSTOMER = uuid7()
+_CUSTOMER = UUID("01930000-0000-7000-8006-000000000001")
 _CONVERSATION = "conversation-1"
 
 

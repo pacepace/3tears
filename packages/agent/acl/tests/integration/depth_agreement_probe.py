@@ -42,7 +42,13 @@ from threetears.core.ddl.row_epoch import next_epoch
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.nats import set_default_namespace
 
-READER = Role(id=uuid.uuid4(), name="Reader", permissions={"thing": frozenset({"read"})}, is_built_in=True)
+#: a built-in role, so one id every run: seeded with ON CONFLICT DO NOTHING, it is the same row each time
+READER = Role(
+    id=uuid.UUID("b7d32244-b645-59a0-9e91-1b2bc4bfd541"),
+    name="Reader",
+    permissions={"thing": frozenset({"read"})},
+    is_built_in=True,
+)
 
 
 class SeededGrants:

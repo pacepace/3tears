@@ -19,6 +19,13 @@ its fake clock.
 package's public names (tab completion, introspection) sees a lazily served one only after it is read: read `__all__`. `threetears.mcp` lists its grant-store
 names only where its `grants` extra is installed.
 
+### models: a subscription chat model's class is built once a process (#1548)
+
+`create_subscription_chat` built a new pydantic subclass of `ClaudeCodeChatModel` on every call, about 0.3 s of CPU
+spent on the caller's event loop each time. The class is now built once a process, and it reads
+`claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
+or swapped after a model was made is the one that model runs.
+
 ### core: the loop-stall guard counts no time a turn spends in a module's first import
 
 `threetears.core.testing.loop_stall` takes the CPU a turn spends running an import that loads a module off that turn
@@ -3239,6 +3246,16 @@ are unchanged.
 `RESET_FLOOR`) and `newest_relation(..., floor=)`.
 
 **Consumers:** nothing to change.
+
+### core: `THREETEARS_CPUS` names the CPUs a process may use
+
+**Added:** `effective_cpu_count()` (`threetears.core.utils.cpu_quota`) reads `THREETEARS_CPUS`, a whole number of at
+least 1, before this process's own cgroup quota, and the cores the process may run on still bound it. It sizes
+DuckDB's threads, the process workers, pyarrow's pools and a tool pod's default executor, as the quota does. Set it
+where the cgroup is not the limit; testament's runners set it to 4, so no test reads the runner's cgroup file.
+
+**Consumers:** none unless the variable is set. A set value that is not a whole number of at least 1 (an empty one
+included) raises `ValueError` where the count is first read, at a tool pod's boot or a pool's first sizing.
 
 ### models: a reply that writes the same tool call thousands of times runs it once
 
