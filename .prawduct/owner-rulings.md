@@ -254,3 +254,9 @@ per-merge gate running them with `--changed-since` against the nearest long-live
 2; (2) whether to file on testament's tracker the coordinator timeouts on `areas check` and `cacheability` and the
 unexplained breadth of the footprints. The owner: "1 yes", "2 yes and then send @testament a link". Chunk 07 of
 `build-plan-test-speed.md`.
+
+**2026-12-15 (tier-2 footprints).** testament's session traced the footprints' breadth (brookstalley/testament#1603)
+to the root conftest's `pytest_collection_finish`, which resolves every loaded package's lazy names outside any test,
+so each lazily served submodule joins every test's tier-2 closure. Asked whether to add a chunk narrowing that step,
+keeping the guarantee that no import runs under a frozen clock, starting with a measurement of the reruns the breadth
+costs. The owner: "1 yes". Chunk 08 of `build-plan-test-speed.md`.

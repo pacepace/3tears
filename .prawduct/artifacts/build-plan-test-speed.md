@@ -144,3 +144,23 @@ live services), so a declared area is the only change-based selection they can h
   informational only: the root conftest's `pytest_collection_finish` resolves every loaded package's lazy names
   outside any test, which testament records as part of every test's process, so each footprint spans most of the
   tree (brookstalley/testament#1603, answered by testament's session 2026-12-15). The boundary and nightly full runs catch anything the declared inputs miss.
+
+### Chunk 08: each unit test's footprint is what it reaches
+
+Owner ruling 2026-12-15 (tier-2 footprints). `conftest.py`'s `pytest_collection_finish` resolves the lazy names of
+every loaded threetears package outside any test (`_resolve_lazy_attributes`, `tests/clock_isolation.resolve_lazy_names`).
+testament records code run there as part of every later test's process, so each lazily served submodule joins every
+test's closure. A change to any of them then reruns tests that never use it, and `areas check` reports most of the tree
+as read by every area (brookstalley/testament#1603).
+
+- Measure first: `tier2_touched` and `report.cache.touched` on the unit suite over recent runs, and one test's closure
+  size before and after. The chunk proceeds only if the narrowing moves them. The numbers go in the chunk's review.
+- Narrow the resolution so the names it pulls in are attributed to the tests that need them. Options include a
+  conftest-scoped fixture per package, or resolving only what the batch's own test modules import. Keep the
+  guarantee: no import runs under a frozen clock. `threetears.core.collections.epoch_change` is the known case. The
+  other one-time costs in the hook (the first freeze, Pillow, DuckDB, pyarrow) stay where they are, unless they too
+  widen closures.
+- Tests: the existing clock-isolation tests stay green unchanged, and a test proves a lazy name first read inside a
+  freeze still never imports under it.
+- Verification: `testament areas check --suite default --since 1d` shows fewer missed files per area, and a unit
+  run after an unrelated one-module change reruns fewer tests by tier 2.
