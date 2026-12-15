@@ -458,11 +458,14 @@ async def test_a_part_holding_a_key_twice_is_refused_by_the_copys_key_when_it_is
     # the manifest's row count no longer matches the part: the table is left out, read whole from L3
     assert staged.missing == {_VOTES: COLD_START}
     stage = f"{STAGE_PREFIX}{_VOTES}__rows"
-    fresh.backend.drop_stage(stage)
-    fresh.backend.stage_rows(stage, _VOTES, doubled, _VOTES_KEY, unique_keys=True)
+    # the copy's DuckDB work off the loop, as a copy makes it: an apply on the loop held it past its stall limit
+    await asyncio.to_thread(fresh.backend.drop_stage, stage)
+    await asyncio.to_thread(fresh.backend.stage_rows, stage, _VOTES, doubled, _VOTES_KEY, unique_keys=True)
     with pytest.raises(duckdb.ConstraintException):
-        fresh.backend.apply_staged(
-            [StagedChange(table=_VOTES, key=_VOTES_KEY, rows=stage, whole=True, whole_kind="cold_start")], mark=1
+        await asyncio.to_thread(
+            fresh.backend.apply_staged,
+            [StagedChange(table=_VOTES, key=_VOTES_KEY, rows=stage, whole=True, whole_kind="cold_start")],
+            mark=1,
         )
     assert fresh.held(_VOTES) == []
 

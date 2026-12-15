@@ -83,6 +83,31 @@ def _renewed_at(storage: EvalStorage, run_ids: Sequence[str], at: float, lease_s
     return all(_expires(storage, run_id) == T0 + timedelta(seconds=at + lease_s) for run_id in run_ids)
 
 
+def _renewal_done(storage: EvalStorage, run_ids: Sequence[str], at: float, lease_s: float = LEASE_S) -> bool:
+    """Whether each run's renewal at ``at`` s has landed (:func:`_renewed_at`) and the holder is done with it: no
+    renewal task of any of them still running.
+
+    The store holds the write before the holder hears its call returned. The renewer starts no renewal of a record
+    whose last one is still running, so a test that moved time on at the store's word alone (a loaded runner holding
+    the renewal's thread between the two) left that record unrenewed until the next interval: a wait for a renewal
+    at the time it moved to, never made.
+    """
+    return _renewed_at(storage, run_ids, at, lease_s) and not _renewing(run_ids)
+
+
+def _renewing(run_ids: Sequence[str]) -> bool:
+    """Whether a renewal task of any of ``run_ids`` is still running (the holder names each for its record)."""
+    names = {f"eval-job-lease-{run_id}" for run_id in run_ids}
+    return any(task.get_name() in names for task in asyncio.all_tasks())
+
+
+async def _backed_off(clock: DrivenClock, next_interval: float) -> None:
+    """Wait until a renewal that lost its races waits its backoff: that wait and the renewer's next interval are the
+    only two pending. A refusal counted by the store comes before the holder hears of it, and till then the bound on
+    the store call is pending beside the interval: two waits, the backoff not yet among them."""
+    await until(lambda: len(waiting := clock.waiting()) == 2 and waiting[0] < next_interval == waiting[1])
+
+
 def _live(storage: EvalStorage, store: ClockedStore, run_id: str) -> bool:
     """Whether the stored run is unended, unlost and its lease unexpired by the store's time."""
     run = _stored(storage, run_id)
@@ -129,7 +154,7 @@ async def test_leases_renew_though_every_worker_of_the_hosts_pool_is_busy_for_lo
         for interval in range(1, 8):
             at = interval * EVERY_S
             clock.advance_to(at)
-            await until(lambda at=at: _renewed_at(storage, ids, at))
+            await until(lambda at=at: _renewal_done(storage, ids, at))
 
         assert all(_live(storage, store, run_id) for run_id in ids), (
             "every lease renewed while the host's pool was busy"
@@ -172,7 +197,7 @@ async def test_one_slow_record_delays_no_other_records_renewal() -> None:
         for interval in range(1, 5):
             at = interval * EVERY_S
             clock.advance_to(at)
-            await until(lambda at=at: store.writing.is_set() and _renewed_at(storage, ("run-b", "run-c"), at))
+            await until(lambda at=at: store.writing.is_set() and _renewal_done(storage, ("run-b", "run-c"), at))
 
         assert _renewed_at(storage, ("run-slow",), 0.0), "the slow record's renewal never landed while it was held"
         assert _live(storage, store, "run-b") and _live(storage, store, "run-c")
@@ -215,13 +240,13 @@ async def test_a_renewal_that_loses_its_races_is_tried_again_within_the_interval
 
         clock.advance_to(1.0)  # the first renewal: loses its three attempts, and waits a backoff
         await until(lambda: store.refusals == 3)
-        await clock.waits(2)  # the backoff, and the renewer's next interval at 2 s
+        await _backed_off(clock, 2.0)  # the backoff, and the renewer's next interval at 2 s
         clock.advance_to(1.25)  # the longest backoff a 1 s interval allows: the retry loses its three too
         await until(lambda: store.refusals == 0)
-        await clock.waits(2)
+        await _backed_off(clock, 2.0)
         clock.advance_to(1.5)  # the second retry lands
 
-        await until(lambda: store.landed_at is not None)
+        await until(lambda: store.landed_at is not None and not _renewing(("run-a",)))
         assert store.landed_at == 1.5, "after the first interval and two short backoffs, not another interval"
         assert clock.waiting() == [2.0], "the next interval had not come: the renewal was not left to it"
         assert _renewed_at(storage, ("run-a",), 1.5, lease_s=3.0), "the lease was extended from when it landed"
@@ -266,16 +291,16 @@ async def test_a_renewal_that_never_returns_expires_its_own_record_at_the_lease_
         await clock.waits()
 
         clock.advance_to(EVERY_S)  # the first renewal: run-hung's store call hangs, given the 1 s left of its lease
-        await until(lambda: store.hung.is_set() and _renewed_at(storage, ("run-b",), EVERY_S))
+        await until(lambda: store.hung.is_set() and _renewal_done(storage, ("run-b",), EVERY_S))
         clock.advance_to(2 * EVERY_S)
-        await until(lambda: _renewed_at(storage, ("run-b",), 2 * EVERY_S))
+        await until(lambda: _renewal_done(storage, ("run-b",), 2 * EVERY_S))
 
         clock.advance_to(LEASE_S - 2**-10)  # just short of a whole lease unrenewed: still held
         assert stopped == [] and not leases.fenced("run-hung"), "not a moment before its lease ran out"
 
         clock.advance_to(LEASE_S)  # the hung call's deadline: the lease, whole and unrenewed
         await until(lambda: bool(stopped) and bool(_expiry_faults(storage, "run-hung")))
-        await until(lambda: _renewed_at(storage, ("run-b",), LEASE_S))
+        await until(lambda: _renewal_done(storage, ("run-b",), LEASE_S))
 
         assert stopped_at == [LEASE_S], "stopped at its lease exactly, not left to hang"
         assert store.hung.is_set(), "the renewal's store call is the one that hangs"
@@ -361,9 +386,9 @@ async def test_a_renewal_that_lands_late_says_how_late_and_why(caplog: pytest.Lo
                 _hold(leases, storage, run_id)
             await clock.waits()
             clock.advance_to(EVERY_S)  # the slow record's renewal is sent on time, and its store call is held
-            await until(lambda: store.writing.is_set() and _renewed_at(storage, ("run-b",), EVERY_S))
+            await until(lambda: store.writing.is_set() and _renewal_done(storage, ("run-b",), EVERY_S))
             clock.advance_to(2 * EVERY_S)  # a whole interval later, the held call returns
-            await until(lambda: _renewed_at(storage, ("run-b",), 2 * EVERY_S))
+            await until(lambda: _renewal_done(storage, ("run-b",), 2 * EVERY_S))
             store.recovered.set()
             await until(lambda: any("renewal landed late" in record.getMessage() for record in caplog.records))
 
