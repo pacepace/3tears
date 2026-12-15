@@ -12,7 +12,8 @@ remaining row on each page: 24,000 versions read as 97,437 rows, a quadratic tai
 conditions misled its estimate: the cursor named three ways at once, and the reset floor, a subquery whose value it
 cannot see. On Postgres a versioned read now names its cursor by the row comparison alone and reads the table's reset
 floor just before each page, naming it in the page as a number: 25,521 rows for the same read. A reset written while a
-read runs hides on its later pages what it hides. YugabyteDB statements are unchanged.
+read runs hides on its later pages what it hides, and a page that a reset committed between its floor read and its
+rows is read again under the new floor (the floor is read again after each page), so a page answers as of one floor. YugabyteDB statements are unchanged.
 
 Chunk 01 shipped it, with the review fixes (the plan's file names, full-sample statistics in the plan test, the
 newest-scope pin test reading the floor query as the table's).

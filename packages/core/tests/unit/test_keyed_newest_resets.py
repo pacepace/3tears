@@ -30,6 +30,8 @@ import pyarrow as pa
 import pytest
 
 from threetears.core.backends import schema_sql
+from threetears.core.backends.arrow_reply import l3_fetch_arrow
+from threetears.core.backends.protocol import L3Page
 from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import row_versions
 from threetears.core.ddl.run_markers import table_reset_marker_sql
@@ -386,9 +388,10 @@ class _On(_L3):
 
 
 class TestAVersionedPageByEngine:
-    """on PostgreSQL a versioned keyset page names its cursor by the row comparison alone and the reset floor as the
-    number read once for the read, so the planner sees how many rows pass (#1502: a page read the rest of its prefix);
-    on YugabyteDB it names the cursor's three forms and reads the floor inside each page, as it always has."""
+    """on PostgreSQL a versioned keyset page names its cursor by the row comparison alone and the reset floor as a
+    number, read just before the page and again just after it, so the planner sees how many rows pass (#1502: a page
+    read the rest of its prefix) and the page answers as of one floor; on YugabyteDB it names the cursor's three forms
+    and reads the floor inside each page, as it always has."""
 
     async def test_on_postgres_the_floor_is_read_before_each_page_and_named_in_it_with_the_row_comparison(
         self, db: duckdb.DuckDBPyConnection
@@ -403,9 +406,10 @@ class TestAVersionedPageByEngine:
         assert _read(read.rows) == _NEWEST
         floors = [sql for sql in reader.statements if sql.startswith("SELECT coalesce((SELECT reset_mark.epoch")]
         pages = [sql for sql in reader.statements if "DISTINCT ON" in sql]
-        assert len(floors) == len(pages), reader.statements
-        before = [reader.statements[i - 1] for i, sql in enumerate(reader.statements) if "DISTINCT ON" in sql]
-        assert all(sql.startswith("SELECT coalesce((SELECT reset_mark.epoch") for sql in before), reader.statements
+        assert len(floors) == 2 * len(pages), reader.statements
+        at = [i for i, sql in enumerate(reader.statements) if "DISTINCT ON" in sql]
+        beside = [reader.statements[i + step] for i in at for step in (-1, 1)]
+        assert all(sql.startswith("SELECT coalesce((SELECT reset_mark.epoch") for sql in beside), reader.statements
         # a page a key the reset leaves (the floor judged inside, so a hidden key takes no page): one past a cursor
         assert len(pages) >= len(_NEWEST)
         assert all('"epoch" >= 30' in sql and "(SELECT reset_mark.epoch" not in sql for sql in pages), pages
@@ -450,6 +454,33 @@ class TestAVersionedPageByEngine:
         assert reader.reset
         assert _read(read.rows) == {("r1", 1): 2}
 
+    @pytest.mark.parametrize("paged", [False, True], ids=["fetch", "paged"])
+    @pytest.mark.parametrize("arrow", [False, True], ids=["rows", "arrow"])
+    async def test_on_postgres_a_reset_committed_between_the_floor_and_its_page_reads_the_page_again(
+        self, db: duckdb.DuckDBPyConnection, *, paged: bool, arrow: bool
+    ) -> None:
+        """Flips if a PostgreSQL page keeps rows read after a reset under the floor read before it: the first page would
+        answer ``("r1", 1)``, whose versions (at 10 and 40) the reset at 55 hides, beside ``("r1", 3)``, written at 60
+        after the reset, an answer the table never held; or if a page path names the floor as its subquery (the plan #1502
+        moved off). Read through each page path: a reader's own statement, a paging transport's ``fetch_page`` and
+        ``fetch_arrow_page``."""
+        reader = _ResetBetweenFloorAndPage(db) if not paged else _PagedResetBetweenFloorAndPage(db)
+        select = f"SELECT race, id, v FROM {_TABLE}"
+        if arrow:
+            pages = [
+                page
+                async for page in keyset_arrow_pages(
+                    reader, select, ["race", "id"], types=_TYPES, page_size=1, table=_TABLE
+                )
+            ]
+            rows: Any = pa.concat_tables(pages).to_pylist()
+        else:
+            rows = (await read_keyset_pages(reader, select, ["race", "id"], page_size=1, table=_TABLE)).rows
+        assert reader.reset
+        assert _read(rows) == {("r1", 3): 9}
+        pages = [sql for sql in reader.statements if "DISTINCT ON" in sql]
+        assert pages and all("(SELECT reset_mark.epoch" not in sql for sql in pages), "each path names the floor read"
+
 
 class _ResetAfterFirstPage(_On):
     """the PostgreSQL reader, the table reset at 55 by the writer's own statement once the read's first page is read."""
@@ -459,9 +490,57 @@ class _ResetAfterFirstPage(_On):
         self._conn = conn
         self.reset = False
 
+        self._paged_once = False
+
     async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
         rows = await super().fetch(query, *params)
-        if "DISTINCT ON" in query and not self.reset:
+        if "DISTINCT ON" in query:
+            self._paged_once = True
+        elif self._paged_once and not self.reset and query.startswith("SELECT coalesce((SELECT reset_mark.epoch"):
+            # after the floor read that closes the first page: the reset lands between the read's pages
             self._conn.execute(table_reset_marker_sql(), [_TABLE, 55])
             self.reset = True
         return rows
+
+
+class _ResetBetweenFloorAndPage(_On):
+    """the PostgreSQL reader, the table reset at 55 by the writer's own statement, and a key written at 60 after it,
+    once the read's first floor is read and before its page: a reset committed between the two statements."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+        super().__init__(conn, yugabyte=False)
+        self._conn = conn
+        self.reset = False
+
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        rows = await super().fetch(query, *params)
+        if not self.reset and query.startswith("SELECT coalesce((SELECT reset_mark.epoch"):
+            self._conn.execute(table_reset_marker_sql(), [_TABLE, 55])
+            self._conn.execute(
+                f"INSERT INTO {_TABLE} (race, id, state, v, epoch, gone) VALUES ('r1', 3, 'NC', 9, 60, false)"
+            )
+            self.reset = True
+        return rows
+
+
+class _Plain:
+    """a reader answering statements and nothing else, for the paging transport to make its Arrow pages from."""
+
+    def __init__(self, reader: _L3) -> None:
+        self._reader = reader
+
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        return await self._reader.fetch(query, *params)
+
+
+class _PagedResetBetweenFloorAndPage(_ResetBetweenFloorAndPage):
+    """the same reader as a paging transport (the SQL store's direct connection, the rail's proxy): a versioned page is
+    sent as ``fetch_page`` or ``fetch_arrow_page``, never through ``fetch``."""
+
+    async def fetch_page(self, query: str, *params: Any) -> L3Page:
+        return L3Page(rows=await self.fetch(query, *params), truncated=False, reply_bytes=0)
+
+    async def fetch_arrow_page(self, query: str, *params: Any, types: Any) -> L3Page:
+        return L3Page(
+            rows=await l3_fetch_arrow(_Plain(self), query, *params, types=types), truncated=False, reply_bytes=0
+        )
