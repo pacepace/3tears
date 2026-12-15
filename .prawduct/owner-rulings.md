@@ -814,3 +814,14 @@ test_changelog_names_consumer_changes), red on develop itself until main's v0.96
 the gate cannot mark a failure as outside the branch (unit suite 64,705 passed, 0 failed). Asked whether to run the
 round with `--force`, the 3 reds recorded as develop's, or hold the PR until #1447 or a records-only PR, the owner:
 "1 yes force". Not granted: forcing any later round past reds this branch causes.
+
+**2026-12-15 (.25 for Discodon's #1550-#1554).** Discodon filed #1550-#1554 (A/A on the page, primary readings,
+rubric dims judged per unit, the web budget spread across units, and an offline re-check of unverifiable claims).
+Each is built on its own branch from evals/main. The owner: "when the evals work is ready for discodon to pick up,
+please work with @discodon to land a new pin and enable their testing". Taken as: each branch merges into evals/main
+with a true merge once its Critic passes and its tests pass (the evals package plus `tests/enforcement/`, or the whole
+suite for a branch touching files outside `packages/evals`). Then evals/main merges into
+`integrate/discodon-search-extract`, the whole suite runs (a consumer pin), the statistics certificate is made current
+for every file, and `discodon-search-extract.25` is tagged and pushed. The tag and SHA go to the Discodon session,
+along with what each issue added and how to exercise it. A branch not ready in time waits for the next tag.
+Not granted: a paid run on Discodon's behalf, merging into develop or main.
