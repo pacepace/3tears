@@ -643,3 +643,10 @@ certified reading run on fixed seeded inputs, its outputs hashed, checked in sec
 when the fingerprint moves, at tags and consumer pins too. This amends the 2026-12-10 (late) ruling's items (1) and
 (2). Filed as a backlog item, built after #842. #842 itself is certified once under the current rule. Owner: "Also yes
 to the certifica fix and certify 842".
+
+**2026-12-15 (test scope for evals/main).** A branch whose diff stays inside `packages/evals` (plus the root CHANGELOG
+and `.prawduct/`) merges into `evals/main` on the evals package's tests plus `tests/enforcement/`, not the whole unit
+suite: nothing outside `packages/evals` imports `threetears.evals`, so such a change can break only those. The whole
+suite stays for a merge of `develop` or `main` into `evals/main`, for cutting a Discodon tag or pin (Discodon pins
+evals-line SHAs before develop sees them), and for any branch touching a file outside `packages/evals`. #842's
+in-flight whole-suite evidence run finishes as started. Owner: "1 yes".
