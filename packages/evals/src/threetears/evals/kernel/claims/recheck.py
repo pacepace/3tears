@@ -111,3 +111,6 @@ def recheck_outcome(check: WebCheck, position: int) -> RecheckOutcome:
     :raises KeyError: The step was not asked about ``position``.
     """
     return _READS[check.outcomes[position].outcome]
+
+
+__all__: list[str] = []

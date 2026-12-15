@@ -61,7 +61,7 @@ from threetears.evals.schema.web_search import WebSearch, WebSearchResult
 log = get_logger(__name__)
 
 #: The action that starts a re-check, which names its job.
-RECHECK_ACTION: Final = "claim_recheck"
+_RECHECK_ACTION: Final = "claim_recheck"
 
 
 class ClaimRecheckCell(EvalBaseModel):
@@ -506,20 +506,14 @@ async def claim_recheck(
     label = f"{judge_model} re-checks the unverifiable claims of {criterion} on {port.identity}"
     work = action_job_work(
         scope_id,
-        action=RECHECK_ACTION,
+        action=_RECHECK_ACTION,
         run=made,
         label=label,
         budget_s=DEFAULT_ACTION_JOB_BUDGET_S,
         discard=client.aclose,
     )
     # A job that does not start releases the client through its work's discard.
-    return await start_job(host, AdmittedJob(work=work, kind="action", target_id=RECHECK_ACTION, label=label))
+    return await start_job(host, AdmittedJob(work=work, kind="action", target_id=_RECHECK_ACTION, label=label))
 
 
-__all__ = [
-    "RECHECK_ACTION",
-    "ClaimRecheckArm",
-    "ClaimRecheckCell",
-    "ClaimRecheckReading",
-    "claim_recheck",
-]
+__all__ = ["claim_recheck"]
