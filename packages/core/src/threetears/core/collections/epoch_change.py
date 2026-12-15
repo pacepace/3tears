@@ -214,10 +214,13 @@ __all__ = [
     "UNCONFIRMED_WAIT",
     "LogRestoring",
     "EpochQuiet",
+    "EpochLogNewestData",
     "EpochWalk",
     "epoch_change_body",
     "epoch_body_from",
+    "epoch_body_naming_data",
     "epoch_body_naming_prev",
+    "entry_newest_data",
     "read_epoch_change_body",
     "read_logged_epoch_change",
     "recordable_scopes",
@@ -1780,10 +1783,15 @@ class EpochQuiet:
         name) after the mark, or cannot say
     :ivar aged_out: the log no longer holds the epoch after the mark (retention took it), so it cannot say
         whether the table was written since: the follower is behind (``aged_out``), never current
+    :ivar newest_data: the table's newest record that is not quiet-time cleanup's, as a token, read with the table's
+        newest record by the same keyed read (:func:`entry_newest_data`): where a copy's data stands
+        (``GenerationMarks.saw_newest``), since a cleanup record changes nothing a reader sees. ``None`` when the log
+        holds no record of the table, or the reader cannot say (one built before it): the newest itself is taken
     """
 
     through: str | None
     aged_out: bool = False
+    newest_data: str | None = None
 
 
 @runtime_checkable
@@ -1799,6 +1807,27 @@ class EpochLogNewest(Protocol):
         :param tables: the tables
         :ptype tables: Sequence[str]
         :return: the state (``None`` when the broker holds no log) and each table's newest
+        :rtype: tuple[ChangeLogState | None, dict[str, int]]
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        ...
+
+
+@runtime_checkable
+class EpochLogNewestData(Protocol):
+    """:class:`EpochLogNewest`'s one pass, answering each table's newest record that is not quiet-time cleanup's
+    (:func:`entry_newest_data`), from the same keyed reads: what the writer's quiet pass judges a table quiet by, since
+    a cleanup record changes nothing a reader sees (owner's ruling 2026-12-15).
+
+    :class:`threetears.epoch.EpochGenerationReader` and ``EpochGenerationSource`` are.
+    """
+
+    async def newest_data_epochs(self, tables: Sequence[str]) -> tuple[ChangeLogState | None, dict[str, int]]:
+        """the log's state, then each table's newest data record's sequence (``0`` for none).
+
+        :param tables: the tables
+        :ptype tables: Sequence[str]
+        :return: the state (``None`` when the broker holds no log) and each table's newest data record
         :rtype: tuple[ChangeLogState | None, dict[str, int]]
         :raises GenerationUnavailableError: when the log cannot be read
         """
@@ -2586,6 +2615,10 @@ class _EpochBody(BaseModel):
     #: a later part's first record's sequence (:attr:`EpochChange.part_from`), added to a body already made once that
     #: record is appended (:func:`epoch_body_from`)
     part_from: int | None = None
+    #: on a record of quiet-time cleanup's own delete, the sequence of its key's newest record that is not cleanup's
+    #: (:func:`epoch_body_naming_data`), added as the record is appended, just before prev; a reader built before it
+    #: ignores it, and reads the record as data
+    newest_data: int | None = None
     #: last of all: the sequence of the key's previous record (:func:`epoch_body_naming_prev`), added as the record is
     #: appended; a reader built before it ignores it (plan 2 T7b, option B)
     prev: int | None = None
@@ -2836,6 +2869,71 @@ def stored_prev(raw: bytes) -> int | None:
         return None
     digits = tail[at + len(_PREV_FIELD) : -1]
     return int(digits) if digits.isdigit() else None
+
+
+#: on a record of quiet-time cleanup's own delete, the field just before ``prev``: the sequence of its key's newest
+#: record that is not cleanup's (:func:`epoch_body_naming_data`)
+_NEWEST_DATA_FIELD: Final = b',"newest_data":'
+#: the stored tail a cleanup record ends with once appended: its newest data record, then its previous record
+_NEWEST_DATA_TAIL: Final = re.compile(rb',"newest_data":(\d{1,19}),"prev":\d{1,19}\}$')
+#: the most bytes both fields take at the body's end
+_NEWEST_DATA_TAIL_BYTES: Final = len(_NEWEST_DATA_FIELD) + 19 + _PREV_TAIL_BYTES
+
+
+def epoch_body_naming_data(body: bytes, newest_data: int) -> bytes:
+    """a cleanup record's ``body`` naming the sequence of its key's newest record that is not quiet-time cleanup's
+    (``0`` for none), added at the append just before ``prev`` (:func:`epoch_body_naming_prev`), since only the
+    append knows it: the writer knows the key's last record, and that record's own newest data record.
+
+    WHY (owner's ruling 2026-12-15, run 27 of ``diagnosis-rebuilt-cuts-token-drift``): a cleanup record changes nothing
+    a reader sees, so it is never where a table's data stands. A copy's start and the writer's quiet pass read the
+    table's newest record by key (``ChangeLog.last``), and with cleanup running that record was cleanup's 96% of the
+    time: two copies of identical rows started 86 s apart held 952022 and 962963. With this field, that same keyed read
+    says where the data stands, and no read is added. A record from a writer built before it names none, and is read
+    as data (as every record was).
+
+    :param body: a stored body of cleanup's own delete, naming no previous record yet
+    :ptype body: bytes
+    :param newest_data: the key's newest record before it that is not cleanup's, ``0`` for none
+    :ptype newest_data: int
+    :return: the body naming it
+    :rtype: bytes
+    :raises ValueError: when ``newest_data`` is negative, or ``body`` is not a JSON object or names a previous record
+    """
+    if newest_data < 0:
+        raise ValueError(f"a record's newest data record is a log sequence, or 0 for none: got {newest_data}")
+    if not body.endswith(b"}") or stored_prev(body) is not None:
+        raise ValueError("a body names its newest data record before its previous record, as it is appended")
+    return body[:-1] + _NEWEST_DATA_FIELD + str(newest_data).encode() + b"}"
+
+
+def _stored_newest_data(raw: bytes) -> int | None:
+    """the sequence of its key's newest data record a stored cleanup record names (:func:`epoch_body_naming_data`),
+    read off its last bytes as :func:`stored_prev` is; ``None`` for a record naming none: every record that is not
+    cleanup's (it is its own key's newest data), and a cleanup record of a writer built before the field.
+
+    :param raw: the stored body
+    :ptype raw: bytes
+    :return: the sequence, or ``None``
+    :rtype: int | None
+    """
+    found = _NEWEST_DATA_TAIL.search(raw[-_NEWEST_DATA_TAIL_BYTES:])
+    return None if found is None else int(found.group(1))
+
+
+def entry_newest_data(seq: int, raw: bytes) -> int:
+    """the sequence of the newest record that is not quiet-time cleanup's, at or before a key's record stored as
+    ``raw`` at ``seq``: the one it names when it is cleanup's (:func:`_stored_newest_data`), else itself.
+
+    :param seq: the record's log sequence
+    :ptype seq: int
+    :param raw: its stored body
+    :ptype raw: bytes
+    :return: the sequence, ``0`` for none
+    :rtype: int
+    """
+    named = _stored_newest_data(raw)
+    return seq if named is None else named
 
 
 def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChange:

@@ -6,6 +6,32 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: quiet-time cleanup's own record is never a data mark (`GenerationMarks.passed`, `EpochQuiet.newest_data`, `EpochLogNewestData`)
+
+**Fixed** (owner's ruling 2026-12-15; cobalt dev, reports' diagnosis run 27: two copies of identical rows started 86 s
+apart held lsf_projections at 952022 and 962963, and every demographic_analysis cut was refused on one replica). Quiet
+cleanup's deletes are records of their table (`EpochChange.cleanup_floor`), about 9.7 a second and 96% of the log, and
+since the marks below follow the data, a copy's start took the table's newest record, cleanup's included, as where its
+data stands, and walking one moved it there. A cleanup record changes nothing a reader sees, so it is now never a data
+mark and never makes a table written:
+
+- the writer names, on each cleanup record it appends, its key's newest record that is not cleanup's
+  (`epoch_change.epoch_body_naming_data`, a `newest_data` field before `prev`), from the key's last record it already
+  knows or reads by key; `epoch_change.entry_newest_data` reads it off a stored record's tail;
+- `EpochGenerationReader.quiet_after` answers it as `EpochQuiet.newest_data` from the same keyed read of the table's
+  newest, and a catch-up's `saw_newest` (first sight and current) takes it in place of the newest;
+- applying a cleanup record (the walk, the durable list) moves the walk's mark only (`GenerationMarks.passed`); a walk
+  ending on one moves by `vouch`, the data staying at the newest record a reader sees;
+- the writer's quiet pass judges a table by `newest_data_epochs` (`epoch_change.EpochLogNewestData`): a table whose
+  only records past its full are cleanup's moves to the log's head, and `DeltaFolds._refold_stale` no longer asks a
+  refold of its states at every writer holding.
+
+No read is added: every value comes from reads made before. Rolling: a record from a writer built before the field
+names none and is read as data, as before; an older reader ignores the field. The fix takes hold once the log's writer
+(the hub's broker) runs this release.
+
+**Consumers (reports):** nothing to call differently; the hub's relock carries the writer half.
+
 ### core: a copy's marks follow the data it holds, not the log's head (`GenerationMarks.held`, `HeldMarks`)
 
 **Changed** (owner's ruling 2026-12-15; cobalt dev 2026-12-15: two replicas at identical data held 951388 and 951416

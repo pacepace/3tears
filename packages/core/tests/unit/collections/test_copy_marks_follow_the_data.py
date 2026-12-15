@@ -11,7 +11,9 @@ commit. The contract this pins:
 - a cut listed at one copy's marks reaches the other's, both ways;
 - a real record of the table moves that copy's mark, and the copy behind is seen as not reached;
 - a checkpoint still records the walk's marks, from which a restart walks the log;
-- at night size, a five-row change reads five rows from L3, and the quiet moves read none.
+- at night size, a five-row change reads five rows from L3, and the quiet moves read none;
+- quiet-time cleanup's own record is never a copy's mark (run 27): copies started either side of one, and a copy that
+  walked one, hold the table's newest data record, read by the same keyed reads.
 """
 
 from __future__ import annotations
@@ -35,7 +37,9 @@ from threetears.core.collections.cut_claims import Recorded, reaches  # noqa: E4
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochQuiet, EpochWalk  # noqa: E402
 from threetears.core.collections.shared_copy import ROWS, ChangePage  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
+from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
+from threetears.epoch import EpochGenerationReader, EpochGenerationSource  # noqa: E402
 
 _TABLE = "votes"
 _KEY = ("state", "geo_id")
@@ -213,7 +217,7 @@ _TABLES = [FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS)]
 
 def _copy(
     l3: _L3,
-    log: _QuietLog,
+    log: _QuietLog | EpochGenerationReader,
     lock: _Seqlock,
     *,
     store: _Store | None = None,
@@ -245,7 +249,7 @@ def _copy(
         shared.copy,
         l3,
         settled=lock.settled,
-        generation=log.current,
+        generation=log.read if isinstance(log, EpochGenerationReader) else log.current,
         changes=log,
         page_size=50,
         checkpoints=checkpoints,
@@ -406,3 +410,47 @@ async def test_at_night_size_a_five_row_change_reads_five_rows_and_the_quiet_mov
     await _pass(follower, lock)
     assert l3.rows_read == 5
     assert follower.marks() == await _pinned(follower) == {_TABLE: token}
+
+
+# --- quiet-time cleanup's own record is never a copy's mark (run 27) ---------------------------------------------------
+# Evidence (cobalt dev 2026-12-15, reports' diagnosis run 27): quiet cleanup deleted superseded lsf_projections versions
+# about 9.7 times a second, each delete a record of the table naming its floor and no commit. A copy's start took the
+# table's newest record, cleanup's included, as its data mark, and nothing moved it on a cleanup record after: two
+# copies of identical rows started 86 s apart held 952022 and 962963, and every cut listed at one was refused by the
+# other (FullBelowSetError). The real epoch log and reader here: the newest data record is read by the same keyed read
+# as the newest, from the field the writer names on a cleanup record (epoch_body_naming_data).
+
+#: the floor quiet cleanup's delete names: any row epoch
+_CLEANUP_FLOOR = 7
+
+
+async def test_a_cleanup_commit_moves_no_copys_mark(l3: _L3) -> None:
+    """Flips if a copy started after a cleanup-only commit takes that commit as its data mark, or a copy that walks one
+    moves its mark onto it: A started before it and B after must hold the same mark, the data's commit T1."""
+    bus = FakeNatsClient()
+    source, reader, lock = EpochGenerationSource(bus), EpochGenerationReader(bus), _Seqlock()
+    l3.put(_rows(4, 50))
+    written = await source.advance_with_change(_TABLE, [ChangedRow(ids=["S01", "1"])])
+    (first, _), (second, _) = _copy(l3, reader, lock), _copy(l3, reader, lock)
+    await _warm(first)
+    assert first.marks() == {_TABLE: written}
+
+    swept = await source.advance_with_change(_TABLE, [ChangedRow(ids=["S02", "2"])], cleanup_floor=_CLEANUP_FLOOR)
+    assert _count(swept) > _count(written)
+    await _warm(second)
+    assert first.marks() == second.marks() == {_TABLE: written}, "a copy started past cleanup's record holds the data's"
+
+    await _pass(first, lock)
+    await _pass(second, lock)
+    assert first.marks() == second.marks() == {_TABLE: written}, "walking cleanup's record moves no copy's mark"
+    pinned = await _pinned(first), await _pinned(second)
+    assert pinned[0] == pinned[1] == {_TABLE: written}
+    assert reaches(_listed(pinned[0]), _wanted(pinned[1])) and reaches(_listed(pinned[1]), _wanted(pinned[0]))
+
+    again = await source.advance_with_change(_TABLE, [ChangedRow(ids=["S03", "3"])], cleanup_floor=_CLEANUP_FLOOR)
+    l3.put(pa.table({"state": ["S01"], "geo_id": [1], "votes": [9]}))
+    data = await source.advance_with_change(_TABLE, [ChangedRow(ids=["S01", "1"])])
+    assert _count(written) < _count(again) < _count(data)
+    await _pass(first, lock)
+    await _pass(second, lock)
+    assert first.marks() == second.marks() == {_TABLE: data}, "a record a reader sees still moves both"
