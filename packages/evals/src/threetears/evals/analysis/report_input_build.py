@@ -70,6 +70,7 @@ from threetears.evals.analysis.bundle.schema import (
 )
 from threetears.evals.analysis.campaign_bundle import KIND_MEANS, CampaignBundle
 from threetears.evals.analysis.cells import split_arms
+from threetears.evals.analysis.aa_check import check_reading
 from threetears.evals.analysis.checks import Check
 from threetears.evals.analysis.campaign_readings import AspectReading, PairReading, reading_name
 from threetears.evals.analysis.floors import floor_subject
@@ -920,6 +921,7 @@ class _Builder:
             for family in aspect.multiple_comparisons.families:
                 level = _level(family.interval_level)
                 for comparison in family.comparisons:
+                    aa = _aa_check(aspect.checks, comparison)
                     rows.append(
                         (
                             (
@@ -943,6 +945,8 @@ class _Builder:
                                 # reason would mint a new snapshot of unchanged evidence. A page rewords it.
                                 reason=comparison.untested_reason or comparison.not_separated_reason,
                                 **_analyst_only(ANALYST_CONTRAST_FIELDS, counted, partial(_test_counts, comparison)),
+                                aa=aa,
+                                state=_set_aside_by(aa, comparison),
                             ),
                         )
                     )
@@ -1265,6 +1269,40 @@ def _pass_rule_sentence(rule: PassRule) -> str:
     if len(held) == 1:
         return "A trial passes when its candidate did not fail: nothing else checks or judges it."
     return f"A trial passes when {', '.join(held[:-1])} and {held[-1]}."
+
+
+def _aa_check(checks: Sequence[Check], comparison: FamilyComparison) -> Check | None:
+    """The A/A check covering a contrast: the check of the rig on its reading that speaks for its arm, or None where
+    no arm was set up again.
+
+    :param checks: The aspect's checks of the rig.
+    :param comparison: The contrast.
+    :return: The check, or None.
+    """
+    reading = check_reading(comparison.reading, comparison.name)
+    return next(
+        (
+            check
+            for check in checks
+            if check.reading == reading and comparison.contrast.variant_key in check.covers_arms
+        ),
+        None,
+    )
+
+
+def _set_aside_by(aa: Check | None, comparison: FamilyComparison) -> StateOf | None:
+    """A covered ``improved`` contrast's state where its A/A check separated: set aside, for the setup alone moved the
+    reading that far. Any other contrast, and every contrast beside a quiet check, is counted (None).
+
+    :param aa: The A/A check covering the contrast, or None.
+    :param comparison: The contrast.
+    :return: The set-aside state, or None.
+    """
+    if aa is None or comparison.verdict != "improved":
+        return None
+    if aa.result != "not_met" or aa.reason != "identical_arms_separated":
+        return None
+    return StateOf(state="set_aside", reason="identical_arms_separated")
 
 
 def _level(level: float | None) -> str | None:

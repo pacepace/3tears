@@ -27,7 +27,10 @@ from typing import Any
 import pytest
 
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
+from threetears.evals.analysis.answer import shown_better
 from threetears.evals.analysis.checks import Check
+from threetears.evals.analysis.report_input import Contrast, ReportInput
+from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.host import HostProfile, MeasureRegistry
 from threetears.evals.kernel.identity import IDENTITY_VERSION
@@ -39,6 +42,7 @@ from packages.evals.tests.factories import (
     make_eval_run,
     minimal_aspect_design,
 )
+from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 from packages.evals.tests.simulation_support import family_verdicts
@@ -247,3 +251,44 @@ class TestEachResult:
         assert bundle.checks == []
         assert {cell.n_observations for cell in bundle.cells} == {60, 120}, "two runs of one set-up pool as before"
 
+
+class TestASeparatedCheckSetsTheCoveredImprovementsAside:
+    """What a check of the rig does to the contrasts it covers, in the report input every reader reads."""
+
+    def _read(self, **seeded: Any) -> ReportInput:
+        bundle, _ = seeded_aa_campaign(**seeded)
+        return report_input(campaign_bundle(bundle))
+
+    def _accuracy(self, read: ReportInput) -> Contrast:
+        (contrast,) = [contrast for contrast in read.contrasts if contrast.measure == "field_accuracy"]
+        return contrast
+
+    def test_an_improvement_beside_a_separated_check_is_set_aside_and_moves_no_standing(self) -> None:
+        read = self._read(drift=0.25)
+
+        contrast = self._accuracy(read)
+        assert contrast.verdict == "improved", "the candidate's contrast is still read, its figures shown"
+        assert contrast.aa is not None and contrast.aa.result == "not_met"
+        assert contrast.state is not None
+        assert (contrast.state.state, contrast.state.reason) == ("set_aside", "identical_arms_separated")
+        raised = [caveat for caveat in read.caveat_list if caveat.reason == "identical_arms_separated"]
+        assert raised and {caveat.state for caveat in raised} == {"set_aside"}
+        assert not shown_better(read, contrast.arm), "a set-aside improvement moves no standing"
+
+    def test_a_quiet_check_raises_no_caveat_and_sets_nothing_aside(self) -> None:
+        read = self._read(seed="quiet-standing")
+
+        contrast = self._accuracy(read)
+        assert contrast.verdict == "improved"
+        assert contrast.aa is not None and contrast.aa.result == "undecided", "the check is carried beside it"
+        assert contrast.state is None
+        assert not [caveat for caveat in read.caveat_list if caveat.reason == "identical_arms_separated"]
+        assert shown_better(read, contrast.arm)
+
+    def test_a_contrast_the_check_does_not_cover_is_never_set_aside_by_it(self) -> None:
+        read = self._read(drift=0.25, groups=("launch-1", "launch-1", "launch-2"))
+
+        contrast = self._accuracy(read)
+        assert contrast.aa is not None and (contrast.aa.result, contrast.aa.reason) == ("insufficient", "not_recorded")
+        assert contrast.state is None
+        assert not [caveat for caveat in read.caveat_list if caveat.reason == "identical_arms_separated"]

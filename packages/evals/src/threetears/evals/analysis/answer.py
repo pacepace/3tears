@@ -285,6 +285,9 @@ def _better(report_input: ReportInput, arm: str) -> _Better:
     for contrast in report_input.contrasts:
         if contrast.arm != arm or contrast.verdict != "improved" or contrast.aspect not in asked:
             continue
+        if contrast.state is not None and contrast.state.reason == "identical_arms_separated":
+            # Its A/A check separated on the reading: the setup alone moved it that far, so it moves no standing.
+            continue
         # Only a judged dimension's judge carries a tier or calibration state, so a measure is never set aside.
         if stated_uncalibrated(report_input, contrast.measure):
             set_aside.append(contrast.measure)
@@ -296,7 +299,9 @@ def _better(report_input: ReportInput, arm: str) -> _Better:
 def shown_better(report_input: ReportInput, arm: str) -> bool:
     """Whether a candidate is shown better: a confirmatory ``better`` reading, or an ``improved`` contrast on an asked
     aspect, save one on a judged dimension whose judge the input states uncalibrated (tier and calibration undetermined
-    or insufficient), which is set aside. Only those two states set aside an improvement: hosts often make a judge ad
+    or insufficient), which is set aside, and save one its A/A check set aside (``identical_arms_separated``: the arm
+    run twice separated on that reading, so the setup alone moves it that far). Only those two judge states set aside
+    an improvement: hosts often make a judge ad
     hoc, without the hours of human rating calibration takes, and a judge measured and found short (``separation``,
     ``incidental``) still counts.
 
