@@ -74,7 +74,7 @@ An intra-family API addition ships in a MINOR bump
      follows a tag with no section of its own (the next release's records would pile into the last
      one's section), or while the `unreleased` section starts at an older tag. The tree follows the
      newest final release tag (`v<x>.<y>.<z>`) at or below its `pyproject.toml` version wherever that tag
-     is, so `develop`, which never merges `main` back, follows a release tagged on `main`. A pre-release
+     is, so a branch that cannot reach a release tagged on `main` follows it all the same (step 6). A pre-release
      tag (any suffix) is never followed and gets no section. Only names that a final release shipped are
      recorded: a name added and dropped between two releases needs no entry. 0.70.0 is the package's
      first release, so its section is `since = "v0.69.0"` (a release with no `packages/evals`, which needs
@@ -107,6 +107,21 @@ An intra-family API addition ships in a MINOR bump
    To run it before tagging, for instance to check a fix: `CLAUDE_CODE_OAUTH_TOKEN=<token>
    ./scripts/test-live-claude-cli.sh` on a clean checkout of the commit.
 5. Tag from `main`.
+6. **Merge `main` back into `develop` at once**, right after the tag push: a PR from `main` into
+   `develop`, merged with a merge commit like any other. Do not wait for the next release to carry
+   it. A release that reached `main` by a hotfix or records PR leaves its records on `main` alone:
+   `MIGRATIONS.toml`'s section renamed for the release and the `CHANGELOG.md` section folded for it.
+   The checks that read those records follow the newest final release tag wherever it is, not the
+   newest one a branch can reach: `packages/evals/tests/test_api_surface.py`'s labelling checks
+   (`test_the_main_tag_flow_follows_a_release_tagged_where_develop_cannot_reach_it` says why that is
+   deliberate: read by reachability, `develop` would hold its records against the release before
+   and fail the moment a release is cut), and
+   `tests/enforcement/test_changelog_names_consumer_changes.py`, which refuses a newest tag with no
+   `CHANGELOG.md` section. So the moment the tag exists, `develop` and every branch cut from it
+   that lacks the release's records goes red, on changes that have nothing to do with it, until
+   those records reach `develop` and the branch takes them. The same merge carries anything else
+   that landed on `main` alone, such as a hotfix's test fixes, which a branch cut from `develop`
+   otherwise fails on in CI.
 
 **The release's unit gate runs on the testament pool.** `release.yml`'s `unit (testament pool)` job
 runs `./scripts/ci-unit-pool.sh run` and then `./scripts/ci-unit-pool.sh run loop_timing` on the

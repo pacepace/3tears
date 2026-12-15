@@ -67,7 +67,7 @@ Squashing collapses commit history and can silently drop or corrupt file content
 
 ### Releasing
 
-A release is: bump the version, PR into `develop`, PR `develop` into `main` with no bump, then **push a tag** from `main` (`git tag -a vX.Y.Z <commit>` then `git push origin vX.Y.Z`) -- the tag push is the only thing that creates the GitHub Release. **Never run `gh workflow run release.yml` to cut a release**: that is the republish command, and it publishes to PyPI with no tag and no release. A green release run does not mean a release exists; confirm with `git ls-remote --tags origin`. The full procedure, and republishing an already-tagged version: [docs/releasing.md](docs/releasing.md).
+A release is: bump the version, PR into `develop`, PR `develop` into `main` with no bump, then **push a tag** from `main` (`git tag -a vX.Y.Z <commit>` then `git push origin vX.Y.Z`) -- the tag push is the only thing that creates the GitHub Release -- then at once PR `main` back into `develop`, so the release's records (MIGRATIONS.toml, CHANGELOG) reach every branch before its checks go red on them. **Never run `gh workflow run release.yml` to cut a release**: that is the republish command, and it publishes to PyPI with no tag and no release. A green release run does not mean a release exists; confirm with `git ls-remote --tags origin`. The full procedure, and republishing an already-tagged version: [docs/releasing.md](docs/releasing.md).
 
 ---
 
