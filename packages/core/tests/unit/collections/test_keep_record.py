@@ -459,10 +459,18 @@ _NIGHT_GROUPS = 3_000
 _NIGHT_RUNS_A_SPAN = 20
 
 
-async def test_read_spans_hashes_the_spans_not_the_rows_read_at_night_size(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Flips if the spans read hashes the rows it read (the old dedupe, ``distinct_keys`` over every column of every
-    decision, on the loop: 19.4 ms of a laptop's CPU at this size) rather than only the spans, or answers other than
-    each run the read answered, once. 3,000 groups, two disjoint spans each, 20 runs a span: 120,000 decisions."""
+@pytest.fixture
+def night_spans() -> tuple[Any, Any]:
+    """the night-size spans and the decisions read for them: 3,000 groups, two disjoint spans each, 20 runs a span.
+
+    A sync fixture, so its ~20 ms of Python building 120,000 rows runs before the test's event loop turns, never in a
+    turn of it: in the test's body the whole build was one turn with the read (its stand-in never yields), and on a
+    loaded pool runner that turn passed the loop-stall guard's limit (0.343 s, brooks-14th-mbp, 2026-12-15), the
+    read's own share of it ~1 ms (threetears.core.testing.loop_stall).
+
+    :return: the spans (``SPAN_SCHEMA``) and the decisions read for them, as the shared read answers them
+    :rtype: tuple[Any, Any]
+    """
     spans_count = 2 * _NIGHT_GROUPS
     grp = [f"g{group}" for group in range(_NIGHT_GROUPS)] * 2
     gap = 1_000 * 60_000_000
@@ -498,7 +506,18 @@ async def test_read_spans_hashes_the_spans_not_the_rows_read_at_night_size(monke
         },
         schema=RUN_SCHEMA,
     )
-    asked = _Asked(_stored(runs, kept=[True] * rows))
+    return spans, _stored(runs, kept=[True] * rows)
+
+
+async def test_read_spans_hashes_the_spans_not_the_rows_read_at_night_size(
+    monkeypatch: pytest.MonkeyPatch, night_spans: tuple[Any, Any]
+) -> None:
+    """Flips if the spans read hashes the rows it read (the old dedupe, ``distinct_keys`` over every column of every
+    decision, on the loop: 19.4 ms of a laptop's CPU at this size) rather than only the spans, or answers other than
+    each run the read answered, once. 3,000 groups, two disjoint spans each, 20 runs a span: 120,000 decisions."""
+    spans, stored = night_spans
+    spans_count, rows = spans.num_rows, stored.num_rows
+    asked = _Asked(stored)
     monkeypatch.setattr(keep_record, "read_prefix_ranges_arrow", asked)
     # every hash a key's codes take (threetears.core.arrow_keys.key_codes, under distinct_keys too) is one
     # dictionary_encode of a column: its length is the values hashed
