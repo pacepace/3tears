@@ -90,7 +90,8 @@ two segmentations (the cut is recorded on each `UnitDimScores` for it).
 
 ### Chunk 03: judged in the dims' phase
 
-- `packages/evals/src/threetears/evals/run/judge_service.py`: `JudgeRequest.unit`, `JudgeService.unit_requests`.
+- `packages/evals/src/threetears/evals/run/judge_service.py`: `JudgeRequest.unit`, `JudgeService.unit_requests` (taking
+  each unit's `JudgeEvidence` by index, so the public surface names no claim-evidence shape as a parameter).
 - `packages/evals/src/threetears/evals/run/runner.py`: `judge_requests`/`judge_dims`/`_judging_ceiling` with `units`;
   `_JudgePhase.units`; `_judge_record` splits the unit calls into `unit_scores`; claim evidence required and stored.
 - `packages/evals/src/threetears/evals/run/launch.py`, `run/authoring.py`: unit dims' judge configs and declarations.
@@ -112,4 +113,5 @@ two segmentations (the cut is recorded on each `UnitDimScores` for it).
 
 ### Chunk 06: docs, CHANGELOG, API surface
 
-- `CHANGELOG.md` `## Unreleased`; `packages/evals/api/surface.json`; `packages/evals/docs/concepts.md`.
+- `CHANGELOG.md` `## Unreleased`; `packages/evals/api/surface.json`; `packages/evals/docs/judges-and-calibration.md`
+  (Step 3b: where a rubric dimension's author reads, rather than `concepts.md`); `Segment.tags`'s description.

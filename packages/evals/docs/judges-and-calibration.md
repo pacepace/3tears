@@ -203,6 +203,50 @@ safe ([reading the guardrails](reading-reports.md#reading-the-guardrails)). `Jud
 puts a rubric dimension on the boundary axis with the margin it is held to. A single run's summary shows a guardrail's
 mean like any other dimension.
 
+## Step 3b: a dimension judged once per unit
+
+A rubric dimension scores a cell once. When an output holds several answers (one per question in a batch, one per
+entry in a list) and each should be judged on its own, declare the dimension on the template's `unit_rubric` instead
+of its `rubric`. Your kind already cuts its output into segments and units for claim criteria
+(`CandidateOutput.claim_evidence`); a unit dimension reads the same cut, and defining the units stays your kind's job.
+
+```python
+template = EvalTemplate(
+    ...,
+    unit_rubric=[
+        RubricDim(name="ferry.answers_the_question", description="...", scale="pass_fail", judge="builtin"),
+    ],
+)
+```
+
+The judge is asked once per unit. Each call shows it that unit's segments, in order, each headed by the segment's
+`tags` (`[question=When is the last ferry?]`), read against the cell's case material
+(`threetears.evals.kernel.unit_rubric.unit_judge_evidence`). It never sees another unit, or a segment that is no unit's.
+A unit dimension is pass/fail. The template refuses one whose readings' names another dimension or a claim criterion
+already takes.
+
+**What it reports.** Each cell's readings are computed from what the judge left on each unit
+(`EvalResult.unit_scores`):
+
+- `<dim>`: the share of the cell's scored units that pass. It ranks like a claim criterion's per-unit share: higher is
+  better, on 0 to 1, a mean over cells compared on the t-path. The arm carries the units it was read over (`n_units`).
+- `<dim>_units`: how many units the judge scored, the rate's n. It is a diagnostic in the projection.
+
+A cell whose cut holds no unit carries no reading, never 0. A unit the judge could not tell on leaves the denominator.
+If a unit's call fails (it raised, was cut off with its cell, or the cost cap left it unasked), the cell loses its
+reading rather than reading a partial share. The arm counts these cells apart (`n_unit_lost`), and arms losing cells
+at shares that differ beyond chance withhold the rate, as a claim reading is withheld. A unit's failure is never a
+`judge_error`, so the trial keeps its pass and its other scores.
+
+**What it costs.** A cell of N units makes N calls per unit dimension. They run in the dims' judge phase after the
+rubric, under the phase's one hold on the cost cap, which prices every unit's call before the first is sent. The launch
+floor still counts the rubric's calls alone, because how many units a cell holds is known only once the kind has run.
+
+**Calibrating it.** Judge cases work the same way as for any dimension. Author a case (`judge_case_author`) on the
+dimension with one unit as its judge reads it as the output (`threetears.evals.kernel.unit_rubric.render_unit`) and the
+cell's case material. The case's call is the run's call on that unit, under the same label key and judge config, so its
+judge's evidence tier applies to the run's units.
+
 ## Step 4: run the judge
 
 ```python
