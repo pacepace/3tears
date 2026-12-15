@@ -42,11 +42,13 @@ from threetears.evals.kernel.claims.grading import (
     criterion_ceiling,
     criterion_fingerprint,
     criterion_steps,
+    within_the_trace,
 )
 from threetears.evals.kernel.claims.readings import claim_readings
 from threetears.evals.kernel.claims.extraction import ExtractedClaim
 from threetears.evals.kernel.claims.verification import WebGraded
-from threetears.evals.kernel.claims.web import StoredCheck, WebChecker, stored_checks, web_order
+from threetears.evals.kernel.claims.failures import ClaimGradingFailed
+from threetears.evals.kernel.claims.web import StoredCheck, WebCheck, WebChecker, stored_checks, web_order
 from threetears.evals.kernel.scoring import claim_cuts, claim_definitions, claims_mixed, pass_hat_k_cell
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.kernel.host import ReplayMiss
@@ -70,7 +72,15 @@ from threetears.evals.run.runner import StoredCell, StoredCells, judge_witnessed
 from threetears.evals.run.witnessed import WitnessedJudging, record_witnessed_cell, stamp_witnessed_judge
 from threetears.evals.schema.completion import BoundCompletionClient, CompletionClient, CompletionProtocolDefect
 from threetears.evals.schema.job_lease import JobLease
-from threetears.evals.schema import TEXT_MAP_PIECES, Segment, TextMap, TextMapPiece, WebPage, WebSearchResult
+from threetears.evals.schema import (
+    TEXT_MAP_PIECES,
+    ClaimUnitWeb,
+    Segment,
+    TextMap,
+    TextMapPiece,
+    WebPage,
+    WebSearchResult,
+)
 from threetears.evals.schema.models import (
     CLAIM_TRACE_BYTES,
     ClaimCall,
@@ -2259,6 +2269,19 @@ async def test_a_cell_with_no_units_spends_its_web_budget_in_claim_order_as_befo
     assert (outside.unit, outside.nominated, outside.checked) == (None, 6, 2), "claims outside every unit, one group"
 
 
+async def test_a_criterion_with_no_web_budget_records_no_web_reach_for_the_claims_its_judge_doubts() -> None:
+    result, trace = await _cell(
+        _spread_judge([_truths(0, 1), _truths(2, 3), _truths(4, 5)]),
+        _FakeWebSearch(),
+        template=_template(_criterion(web=None)),
+        evidence=_spread_evidence((0, 0, 1, 1, 2, 2)),
+    )
+
+    grade = trace.claim_grades[_CRITERION]
+    assert {claim.web for claim in grade.claims} == {"none"} and any(claim.nominated_by for claim in grade.claims)
+    assert result.claim_tallies[_CRITERION].web_units == (), "no web budget reached any unit"
+
+
 def test_the_spread_order_is_a_function_of_the_claims_as_listed_and_goes_on_where_a_lost_step_stopped() -> None:
     units = (0, 0, 1, 1, 2, 2)
     claims = _spread_claims(units)
@@ -2301,8 +2324,6 @@ def test_a_tally_stored_before_the_web_units_reads_with_none() -> None:
 
 
 def test_a_tally_refuses_web_units_its_cell_could_not_have() -> None:
-    from threetears.evals.schema import ClaimUnitWeb
-
     base = {
         "criterion_fingerprint": "a" * 64,
         "documents_declared": True,
@@ -2324,3 +2345,60 @@ def test_a_tally_refuses_web_units_its_cell_could_not_have() -> None:
         models_module.ClaimTally.model_validate({**base, "web_units": [ClaimUnitWeb(unit=2, nominated=1, checked=0)]})
     with pytest.raises(ValidationError, match="of 1 nominated"):
         ClaimUnitWeb(unit=0, nominated=1, checked=2)
+
+
+async def test_a_cap_stopping_the_web_step_partway_leaves_the_checks_it_made_spread_across_units() -> None:
+    """Three units of two doubted claims each and room for six checks, the cap refusing the third search: the two
+    checks made are of two units, never one unit's two claims, and every claim after them reads skipped."""
+    port = _FakeWebSearch()
+
+    async def capped(query: str) -> WebSearchResult:
+        if len(port.queries) == 2:
+            raise ClaimGradingFailed("the run's cost cap has no room for another search", loss="cost_cap")
+        return await port.search(query)
+
+    claims = _spread_claims((0, 0, 1, 1, 2, 2))
+    checker = WebChecker(
+        cast(CompletionClient, _FakeWebJudge()),
+        budget=_WEB.model_copy(update={"max_checked_per_cell": 6}),
+        repairs=RepairBudget(rounds=1, max_items_per_cell=2),
+    )
+
+    web = await checker.check(
+        claims, list(range(6)), search=capped, ledger=RoleUsageLedger(role="judge"), calls_before=0
+    )
+
+    assert web.loss is None, "a budget's stop is no loss"
+    made = [record.claim for record in web.records]
+    assert len(made) == 2 and len({claims[p].unit for p in made}) == 2, "one check in each of two units"
+    assert list(web.made[:2]) == sorted(made, key=web.made.index), "made in the spread order"
+    assert {web.outcomes[p].outcome for p in range(6) if p not in made} == {"skipped_cap"}
+
+
+def test_a_step_dropping_checks_for_the_trace_drops_its_last_made_and_stores_the_rest_in_claim_order() -> None:
+    """A finished lost step's checks (claims 0, 1, 3, 4, made 3, 0, 4, 1) beside the one its grade kept (claim 2), in
+    a trace with room for three: the last two made are dropped, whatever their place, and the rest stored in claim
+    order with the kept one among them."""
+    made = (3, 0, 4, 1)
+    web = WebCheck(
+        calls=(),
+        records=tuple(_RECORD.model_copy(update={"claim": claim}) for claim in sorted(made)),
+        outcomes={claim: WebGraded("false") for claim in made},
+        made=made,
+    )
+    built: list[tuple[list[int], dict[int, str], str | None]] = []
+
+    def build(outcomes: Any, records: tuple[WebCheckRecord, ...], loss: Any) -> ClaimGrade:
+        built.append(([record.claim for record in records], {c: g.outcome for c, g in outcomes.items()}, loss))
+        return cast(ClaimGrade, len(records))
+
+    def size(grade: ClaimGrade) -> int:
+        return CLAIM_TRACE_BYTES + 1 if cast(int, grade) > 3 else 0
+
+    _, failure = within_the_trace(_CRITERION, build, web, size=size, kept=(_RECORD.model_copy(update={"claim": 2}),))
+
+    stored, outcomes, loss = built[-1]
+    assert stored == [0, 2, 3], "claims 1 and 4 were made last"
+    assert (outcomes[1], outcomes[4], outcomes[0], outcomes[3]) == ("lost", "lost", "false", "false")
+    assert loss == "evidence_over_cap" and failure is not None and "claims [1, 4]" in failure
+    assert built[0][0] == [0, 1, 2, 3, 4], "every grade built stores its checks in claim order"

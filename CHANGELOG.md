@@ -16,16 +16,21 @@ a second (its own claims in claim order; the claims outside every unit are one g
 unit order is drawn from a digest of the cell's claims as listed, so which units a short round misses is not their
 place in the output and a re-grade reproduces it with no seed to keep (`kernel/claims/web.py`, `web_order`). A cell
 with no units, or one, is checked in claim order as before. The checks are made in that order, so a cost cap stopping
-the step mid-way still leaves them spread; a finished lost web step goes on spreading where it stopped; the grade's
-records stay in claim order. The rule is part of the web step's definition, so every claim criterion with a web budget
-has a new fingerprint: cells graded before and after are two definitions and never pool.
+the step mid-way still leaves them spread, and a grade outgrowing the trace's cap drops its checks last made first; a
+finished lost web step goes on spreading where it stopped; the grade's records stay in claim order. The rule is part
+of the web step's definition, so every claim criterion with a web budget has a new fingerprint: cells graded before
+and after are two definitions and never pool.
 
 **Added:** `ClaimTally.web_units` (core minor 15.35, left out while empty), one `ClaimUnitWeb` per unit holding a
-nominated claim (`unit`, None for the claims outside every unit; `nominated`; `checked`), so a per-unit reading can
-say how its units were sampled. A tally stored before it reads empty until its cell is tallied again.
+claim nominated for the web step (`unit`, None for the claims outside every unit; `nominated`; `checked`), so a
+per-unit reading can say how its units were sampled; a criterion with no web budget records none. A tally stored
+before it reads empty until its cell is tallied again.
 
-**Consumers:** to compare runs graded before this build with runs graded after, grade the older cells again
-(`result_regrade_claims`).
+**Consumers:** web readings graded before this build and after it are not comparable: their criteria's fingerprints
+differ, and the older cells sampled their units in claim order. Only a new live run of the older arms puts them under
+the spread. A re-grade (`result_regrade_claims`) searches nothing: it re-reads the checks the cell stored, which the
+claim-order step chose, so its cell keeps that sampling, and its stored-web readings pool only with other re-graded
+cells.
 
 ### evals: the control run twice, read against itself as an A/A check (#842)
 

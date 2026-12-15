@@ -876,9 +876,10 @@ def claim_tally(
     - **Replayed web checks**: the tally carries the grade's ``web_replayed``, so a page can say its web verdicts read
       a recording, never a live search; and its ``web_stored``, so a re-grade's web readings over the checks its cell
       stored pool apart from a live search's (:func:`~threetears.evals.kernel.scoring.claim_definitions`).
-    - **The web budget's reach per unit** (``web_units``): for each unit holding a claim the judge nominated, its
-      nominated claims that restate nothing and how many were checked, read off each claim's unit as the cut places it,
-      the claims outside every unit under None. A cell that nominated nothing has none.
+    - **The web budget's reach per unit** (``web_units``): for each unit holding a claim the judge nominated for the
+      web step, its nominated claims that restate nothing and how many were checked, read off each claim's unit as the
+      cut places it, the claims outside every unit under None. A cell that nominated nothing, or whose criterion has no
+      web budget, has none.
 
     :param grade: The criterion's grade of the cell.
     :param evidence: The claim evidence it graded.
@@ -955,7 +956,8 @@ def claim_tally(
             raise ValueError(f"world claim {place} names no call that decided it")
         if claim.verdict == "contradicted" and asserted(claim) and unit is not None:
             units_with_false.add(unit)
-        if claim.nominated_by is not None and claim.restates is None:
+        # A claim no web step was asked about (``web`` none: the criterion has no web budget) is no budget's to reach.
+        if claim.nominated_by is not None and claim.restates is None and claim.web != "none":
             reached = web_units.setdefault(unit, [0, 0])
             reached[0] += 1
             reached[1] += claim.web == "checked"

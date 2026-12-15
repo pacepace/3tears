@@ -447,6 +447,9 @@ class WebCheck:
     :ivar loss: Why the step failed, when it did: the claims it had not decided read ``lost``. None when it did not.
     :ivar failure: What failed, named, beside :attr:`loss`; None with it.
     :ivar replayed: Whether a search it read answered from a recording.
+    :ivar made: The claims it set out to check, in the order it checked them (:func:`web_order`'s spread): what a
+        caller dropping checks after the step drops last-made first, so no unit loses its checks by its place. Empty
+        where the step made none in an order of its own, and a record's place in it is then its claim's.
     """
 
     calls: tuple[ClaimCall, ...]
@@ -455,6 +458,7 @@ class WebCheck:
     loss: KnownClaimLoss | None = None
     failure: str | None = None
     replayed: bool = False
+    made: tuple[int, ...] = ()
 
 
 def web_definition(budget: WebBudget, repairs: RepairBudget, guidance: str) -> str:
@@ -763,6 +767,7 @@ class WebChecker:
             loss=None if lost.failed is None else lost.failed.loss,
             failure=None if lost.failed is None else str(lost.failed),
             replayed=repairs.replayed,
+            made=tuple(budgeted),
         )
 
     async def recheck(
@@ -854,6 +859,7 @@ class WebChecker:
             loss=None if lost.failed is None else lost.failed.loss,
             failure=None if lost.failed is None else str(lost.failed),
             replayed=any(paired[position].replayed for position in decided),
+            made=tuple(budgeted),
         )
 
     async def reread(
