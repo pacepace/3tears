@@ -894,3 +894,9 @@ Read by this session, not said by the owner: the tag waits until #1566 is whole 
 judge and an authored case all send one joined text, and the join is documented) and takes #1563 item 8 with it (the run
 summary, the label queue and blind reads read unit verdicts), since without that no person can check the judge. No date
 was set. Discodon runs the candidate commit against its own tests before the tag.
+
+**2026-12-16 (four asks, "yes" to each).** (1) Git's automatic cleanup is turned off in this clone, since on the Docker
+share it leaves worktrees unable to resolve their branch; cleanup is then run by hand. (2) brooks-nuc comes off the timing
+suites (its `exclusive` label, set on that host). (3) The next Discodon tag leaves out the second-judge lens on unit
+dimensions and re-judging a unit whose call failed. (4) The test-caching sweep is done after #1558 lands, measured before
+and after.
