@@ -22,6 +22,7 @@ import contextlib
 import json
 import time
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
@@ -91,11 +92,11 @@ def _config() -> str:
     )
 
 
-async def _busy(reads: asyncio.Future[object]) -> None:
+async def _busy(reads: asyncio.Future[Any]) -> None:
     """keep the event loop busy while ``reads`` run, as a pod's is: its socket is read only between the blocks.
 
     :param reads: the reads
-    :ptype reads: asyncio.Future[object]
+    :ptype reads: asyncio.Future[Any]
     :return: nothing
     :rtype: None
     """

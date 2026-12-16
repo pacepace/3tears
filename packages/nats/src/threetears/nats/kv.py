@@ -3693,6 +3693,12 @@ class _KeyWatchConsumer:
             flow_control=True if bounded else None,
             inactive_threshold=_KEY_WATCH_INACTIVE_THRESHOLD_SECONDS,
             mem_storage=True,
+            # one replica: a short-lived consumer that names none inherits its stream's (R3), and each is then its
+            # own 3-peer raft group made and torn down through the meta leader. nats.go's ordered consumers ask R1
+            # and memory for the same reason. cobalt dev 2026-12-16: 279 consumers on KV_aibots-epoch-changes, all
+            # R3, 127 made in 10 s; nats-0 pinned at its 2 cores, 310 "stream has NO quorum, stalled", 469 new
+            # stream leaders, and 206 still there 3 min later because meta could not clean them
+            num_replicas=1,
         )
         js = client.jetstream_context()
         consumer: _KeyWatchConsumer | None = None
@@ -3731,6 +3737,10 @@ class _KeyWatchConsumer:
                     extra={"subject": subject, "stream": stream, "consumer": name, "error": str(exc)},
                 )
             await _drop_subscription(subscription, subject=subject)
+            if isinstance(exc, PublishTimeoutError):
+                await _delete_abandoned_consumer(
+                    client, js, stream=stream, name=name, op_timeout_seconds=op_timeout_seconds
+                )
         if consumer is not None:
             absence.present()
             log.debug(
@@ -4178,6 +4188,71 @@ async def _drop_subscription(subscription: _NatsSubscription, *, subject: str) -
         contain(exc, log=log, what=f"key watch unsubscribe on {subject} failed: {exc}")
 
 
+#: how often :func:`_delete_abandoned_consumer` looks whether the connection is back
+_ABANDONED_CONSUMER_POLL_SECONDS: Final = 0.1
+
+
+async def _delete_abandoned_consumer(
+    client: KvStreamClient, js: Any, *, stream: str, name: str, op_timeout_seconds: float
+) -> None:
+    """delete by name a consumer whose create was abandoned at its deadline, once the connection is back.
+
+    An abandoned create was sent and may still land: the server then holds a consumer nothing listens to, until its
+    inactive threshold -- and an overloaded meta leader cannot reap those either. Cobalt dev 2026-12-16: 206 of 279
+    short-lived consumers on KV_aibots-epoch-changes were still there 3 minutes after their 30 s threshold. Best
+    effort and bounded: waits at most ``op_timeout_seconds`` for the connection, then one delete under the same
+    deadline; a consumer that never landed answers "not found", which is as good. Logged either way, never raised.
+
+    :param client: the wrapper client whose current connection is waited on
+    :ptype client: KvStreamClient
+    :param js: the JetStream context the create ran on
+    :ptype js: Any
+    :param stream: the consumer's stream
+    :ptype stream: str
+    :param name: the abandoned consumer's name
+    :ptype name: str
+    :param op_timeout_seconds: the bound on the wait for the connection, and on the delete
+    :ptype op_timeout_seconds: float
+    :return: nothing
+    :rtype: None
+    """
+    give_up = time.monotonic() + op_timeout_seconds
+    while not client.raw.is_connected:
+        if client.is_closed or time.monotonic() >= give_up:
+            log.warning(
+                "abandoned consumer %s on %s not deleted: the connection did not come back within %.1fs; the server "
+                "reaps it at its inactive threshold",
+                name,
+                stream,
+                op_timeout_seconds,
+                extra={"extra_data": {"stream": stream, "consumer": name}},
+            )
+            return
+        await asyncio.sleep(_ABANDONED_CONSUMER_POLL_SECONDS)
+    try:
+        await run_bounded(
+            lambda: js.delete_consumer(stream, name),
+            timeout=op_timeout_seconds,
+            what=f"abandoned consumer delete on {stream}",
+        )
+    # NOSILENT: logged; "not found" is a create that never landed, anything else leaves it to its inactive threshold
+    except _BOUNDED_CALL_FAILURES as exc:  # best effort: the caller is already retrying its own way
+        log.info(
+            "abandoned consumer %s on %s not deleted: %s",
+            name,
+            stream,
+            exc,
+            extra={"extra_data": {"stream": stream, "consumer": name, "error": str(exc)}},
+        )
+        return
+    log.info(
+        "abandoned consumer %s on %s deleted",
+        name,
+        stream,
+        extra={"extra_data": {"stream": stream, "consumer": name}},
+    )
+
+
 @runtime_checkable
 class KvBucketLike(Protocol):
     """The bucket surface a KV consumer actually uses.
@@ -4460,9 +4535,20 @@ _CHANGE_LOG_OP_TIMEOUT_SECONDS: Final = 5.0
 #: reconnected in ~0.5 s, after which the next consumer reads on; three in a row taking nothing is not a blip.
 _RECORDS_AFTER_REOPENS: Final = 3
 
-#: the pause before :meth:`NatsChangeLog.records_after` tries again after a reopen was refused: a reconnect after a
-#: slow-consumer cut took ~0.5 s on cobalt dev 2026-12-16, so one second is the next try on a connection that is back
-_RECORDS_AFTER_REOPEN_PAUSE_SECONDS: Final = 1.0
+#: the first pause before :meth:`NatsChangeLog.records_after` opens another consumer after one ended short or was
+#: refused, doubled for each further reopen in the read up to :data:`_RECORDS_AFTER_REOPEN_PAUSE_MAX_SECONDS`. A
+#: reconnect after a slow-consumer cut took ~0.5 s on cobalt dev 2026-12-16, so the first try lands on a connection
+#: that is back. Reopening at once is what overloaded the cluster that day: 127 consumers made in 10 s on
+#: KV_aibots-epoch-changes, nats-0 pinned at its 2 cores
+_RECORDS_AFTER_REOPEN_PAUSE_SECONDS: Final = 0.5
+
+#: the longest pause between two of one read's consumers
+_RECORDS_AFTER_REOPEN_PAUSE_MAX_SECONDS: Final = 5.0
+
+#: the most consumers one :meth:`NatsChangeLog.records_after` opens after its first, progress or not: past it the read
+#: raises rather than keep making consumers on a cluster that keeps cutting them. With the pauses above that is at
+#: most ~48 s of pausing (0.5 + 1 + 2 + 4 + 5 x 8)
+_RECORDS_AFTER_MAX_REOPENS: Final = 12
 
 #: the server's description of a write whose rollup header the stream does not permit. nats-server v2.12.6 answers
 #: it, as ``JSStreamRollupFailedErrF``, for a stream with ``allow_rollup_hdrs`` off or ``deny_purge`` on, and stores
@@ -4486,7 +4572,17 @@ class NatsChangeLog:
     puts it back, so an append to it fails rather than starting a log no reader can follow.
     """
 
-    def __init__(self, client: NatsClient, name: str, bucket: str) -> None:
+    def __init__(
+        self,
+        client: NatsClient,
+        name: str,
+        bucket: str,
+        *,
+        op_timeout_seconds: float = _CHANGE_LOG_OP_TIMEOUT_SECONDS,
+        reopen_pause_seconds: float = _RECORDS_AFTER_REOPEN_PAUSE_SECONDS,
+        reopen_pause_max_seconds: float = _RECORDS_AFTER_REOPEN_PAUSE_MAX_SECONDS,
+        max_reopens: int = _RECORDS_AFTER_MAX_REOPENS,
+    ) -> None:
         """bind a change log by its bucket name; no I/O.
 
         :param client: the connected wrapper client
@@ -4495,6 +4591,14 @@ class NatsChangeLog:
         :ptype name: str
         :param bucket: the namespace-prefixed bucket name
         :ptype bucket: str
+        :param op_timeout_seconds: the per-call deadline of a change log operation
+        :ptype op_timeout_seconds: float
+        :param reopen_pause_seconds: the first pause before :meth:`records_after` opens another consumer
+        :ptype reopen_pause_seconds: float
+        :param reopen_pause_max_seconds: the longest such pause, the pause doubling up to it
+        :ptype reopen_pause_max_seconds: float
+        :param max_reopens: the most consumers one :meth:`records_after` opens after its first before it raises
+        :ptype max_reopens: int
         :return: nothing
         :rtype: None
         """
@@ -4502,6 +4606,10 @@ class NatsChangeLog:
         self._name = name
         self._bucket = bucket
         self._stream = f"KV_{bucket}"
+        self._op_timeout_seconds = op_timeout_seconds
+        self._reopen_pause_seconds = reopen_pause_seconds
+        self._reopen_pause_max_seconds = reopen_pause_max_seconds
+        self._max_reopens = max_reopens
 
     @property
     def bucket(self) -> str:
@@ -4532,7 +4640,7 @@ class NatsChangeLog:
         :return: what the call returned
         :rtype: Any
         """
-        return await run_bounded(op, timeout=_CHANGE_LOG_OP_TIMEOUT_SECONDS, what=f"{what} on {self._stream}")
+        return await run_bounded(op, timeout=self._op_timeout_seconds, what=f"{what} on {self._stream}")
 
     async def declare(
         self,
@@ -4906,7 +5014,7 @@ class NatsChangeLog:
                 js,
                 self._subject(key),
                 value,
-                timeout=_CHANGE_LOG_OP_TIMEOUT_SECONDS,
+                timeout=self._op_timeout_seconds,
                 headers=headers,
             )
         except NatsNoStreamResponseError as exc:
@@ -5297,7 +5405,10 @@ class NatsChangeLog:
         no number of reads on the connection passes that limit. A consumer that ends short -- the client reconnected, a delivery
         number was skipped, a heartbeat names a delivery that never came, or nothing was delivered for three
         heartbeats -- is replaced by one reading from just past the last record taken; after
-        ``_RECORDS_AFTER_REOPENS`` such replacements in a row that take nothing, the read raises.
+        ``_RECORDS_AFTER_REOPENS`` such replacements in a row that take nothing, the read raises. Each replacement
+        comes after a pause, doubling from ``_RECORDS_AFTER_REOPEN_PAUSE_SECONDS`` up to
+        ``_RECORDS_AFTER_REOPEN_PAUSE_MAX_SECONDS``, and past ``_RECORDS_AFTER_MAX_REOPENS`` of them the read raises
+        whatever they took.
 
         :param key: the key or filter
         :ptype key: str
@@ -5336,7 +5447,19 @@ class NatsChangeLog:
         absence = _StreamAbsence(subject=subject, stream=self._stream)
         records: list[ChangeLogEntry] = []
         fruitless = 0
+        reopens = 0
         while True:
+            if reopens:
+                # every reopen after a pause, longer each time: a cluster cutting consumers is not helped by more
+                if reopens > self._max_reopens:
+                    raise self._read_short(key, seq, records, fruitless, reopens=reopens - 1)
+                await asyncio.sleep(
+                    min(
+                        self._reopen_pause_seconds * 2 ** (reopens - 1),
+                        self._reopen_pause_max_seconds,
+                    )
+                )
+            reopens += 1
             after = records[-1].seq if records else seq
             consumer = await _KeyWatchConsumer.open(
                 client=self._client,
@@ -5344,7 +5467,7 @@ class NatsChangeLog:
                 subject=subject,
                 heartbeat=DEFAULT_KEY_WATCH_HEARTBEAT,
                 retry=DEFAULT_KEY_WATCH_RETRY,
-                op_timeout_seconds=_CHANGE_LOG_OP_TIMEOUT_SECONDS,
+                op_timeout_seconds=self._op_timeout_seconds,
                 absence=absence,
                 start_seq=after + 1,
                 reconnects=self._client.reconnect_signal,
@@ -5363,7 +5486,6 @@ class NatsChangeLog:
                     if await self.state() is None:
                         raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
                     raise self._read_short(key, seq, records, fruitless)
-                await asyncio.sleep(_RECORDS_AFTER_REOPEN_PAUSE_SECONDS)
                 continue
             taken = len(records)
             try:
@@ -5408,7 +5530,9 @@ class NatsChangeLog:
                     return True
         return bool(records) and records[-1].seq >= upto
 
-    def _read_short(self, key: str, seq: int, records: list[ChangeLogEntry], fruitless: int) -> KvError:
+    def _read_short(
+        self, key: str, seq: int, records: list[ChangeLogEntry], fruitless: int, *, reopens: int = 0
+    ) -> KvError:
         """the error a read that kept ending short raises: the bucket, the key range and how far it read.
 
         :param key: the key or filter
@@ -5419,10 +5543,18 @@ class NatsChangeLog:
         :ptype records: list[ChangeLogEntry]
         :param fruitless: the consumers in a row that ended short taking nothing
         :ptype fruitless: int
+        :param reopens: when the read stopped at its cap on reopens, how many it made; 0 otherwise
+        :ptype reopens: int
         :return: the error
         :rtype: KvError
         """
         reached = records[-1].seq if records else seq
+        if reopens:
+            return KvError(
+                f"change log {self._stream}: the read of {key} after {seq} ended early: {len(records)} records "
+                f"read through sequence {reached}, then its consumers ended short {reopens} times, the most one "
+                "read reopens"
+            )
         return KvError(
             f"change log {self._stream}: the read of {key} after {seq} ended early: {len(records)} records "
             f"read through sequence {reached}, then {fruitless} consumers in a row ended short reading nothing more"
