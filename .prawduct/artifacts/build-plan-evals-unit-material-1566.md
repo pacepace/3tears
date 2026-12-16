@@ -63,6 +63,9 @@ its own tests on the candidate commit before the tag. Stored results of .27 read
    out.
 7. (Builder, Chunk 01) `provenance_free` leaves the unit material out and `measured` adds it back, so the digest and the
    cap each read one definition. A stored trace's read does not count it: the write that stored it did.
+8. (Builder, Chunk 02) A unit dimension has its own summary list (`EvalSummary.unit_dimensions`), never a row of `judged`:
+   a row there counts results, and this one must also count units, losses and can't-tells. Its rate is the mean of the
+   results' rates, as the report's is, never the units pooled; a result excluded as a fault of the rig is in none of it.
 
 **Out of scope, said so** (agreed with the consumer, for a later tag; nothing stored here would change for them): the
 second judge, judge repeat, temperature and drift lenses over unit dimensions, re-judging a unit whose call failed, the

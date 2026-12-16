@@ -15,6 +15,12 @@ per-cell judge, claim lister or claims call reads it. It is stored on the cell's
 again, and counts towards `CLAIM_TRACE_BYTES`; it moves no claim grade's evidence digest. Without one, every call, label
 key, digest and stored document is unchanged.
 
+A run's summary (`summarize_run`, `run_get`) has a line for each unit dimension: the mean share of a result's units that
+pass, over how many results and units, and how many results a unit's failed call lost or the judge could tell on no unit
+of (`EvalSummary.unit_dimensions`, `UnitDimensionSummary`). It is the rate the report's rows carry. A trial's grades name
+the unit each was given on (`JudgeGrade.unit`, `CaseResult.units_cannot_tell`, `CaseResult.units_failed`). A run with no
+unit dimension prints as before.
+
 **Consumers:** a host whose unit judge needs the research renders it into `unit_material` beside the `segments` it
 already cuts. Author a judge case on a unit dimension from both strings `unit_judge_evidence` returns, its `artifact`
 as the output and its `case_material` as the case material: a case over the cell's case material alone asks another

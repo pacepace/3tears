@@ -258,6 +258,9 @@ reading rather than reading a partial share. The arm counts these cells apart (`
 at shares that differ beyond chance withhold the rate, as a claim reading is withheld. A unit's failure is never a
 `judge_error`, so the trial keeps its pass and its other scores.
 
+A run's summary prints the rate on a line of its own, with the results and units it was read over and the results left
+out, each reason apart. A trial read for a person (`CaseResult`) lists each unit's grade by its unit.
+
 **What it costs.** A cell of N units makes N calls per unit dimension. They run in the dims' judge phase after the
 rubric, under the phase's one hold on the cost cap, which prices every unit's call before the first is sent. The launch
 floor still counts the rubric's calls alone, because how many units a cell holds is known only once the kind has run.

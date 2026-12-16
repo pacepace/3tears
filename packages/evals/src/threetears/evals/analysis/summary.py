@@ -24,7 +24,10 @@ the rig — and a run none of whose results took a turn says ``no successful res
 
 **A judged run's rubric is read too.** Each dimension a judge scored is summarised over the results that
 carry its score, beside how many the judge could not tell on, and the judge's spend is the sum of the
-results' ``judge`` usage rows — unknown, never zero, when any judge call went unpriced. So is the
+results' ``judge`` usage rows — unknown, never zero, when any judge call went unpriced. Each unit dimension
+(``EvalTemplate.unit_rubric``) is read beside them, as the rate the report's rows carry
+(:func:`~threetears.evals.kernel.unit_rubric.projected_unit_dim_readings`), with the units it was read over and the
+results it could not be read on (:class:`UnitDimensionSummary`). So is the
 template's intent, which the judge reads beside every answer: an unjudged run's is read by nothing that
 grades it, so its summary leaves it out.
 
@@ -47,7 +50,8 @@ A run none of whose cases declares one carries no strata and reads as before.
 
 **Its words are served with it.** Every line :meth:`EvalSummary.render` prints is a field of the summary's JSON
 (each a ``computed_field``): the run's line, its results line, why it stopped, its spend cap, each measure's
-state and line, the confusion and per-label lines, each stratum's lines, the intent, each judged dimension, the self-judging warning,
+state and line, the confusion and per-label lines, each stratum's lines, the intent, each judged dimension, each unit
+dimension, the self-judging warning,
 each role's spend and the total, and each goal check (each error is ``errors`` itself, printed as written) —
 and ``text``, all of it as one string.
 So a browser shows the words this package wrote, and ``render`` is those fields joined, never a second spelling.
@@ -83,6 +87,7 @@ from threetears.evals.analysis.stats import INTERVAL_LEVEL
 from threetears.evals.analysis.report.figures import NO_SUCCESSFUL_RESULTS
 from threetears.evals.analysis.quantities import display_scale
 from threetears.evals.kernel import NotFoundError, CONFUSION_CELL_MEASURE, MATCH_MEASURE, ResultOutcome
+from threetears.evals.kernel.result_condition import JUDGE_CANNOT_TELL_OUTCOME
 from threetears.evals.kernel.result_condition import classify_result
 from threetears.evals.kernel.result_condition import counted_goal_verdicts
 from threetears.evals.kernel.result_condition import delivered_a_turn
@@ -104,8 +109,10 @@ from threetears.evals.schema.models import (
     ArmSchedule,
     BudgetStop,
     HoldRefusal,
+    UnitScore,
     goal_check_proofs_as_read,
     stale_goal_check_proofs,
+    unit_dim_reading_names,
 )
 from threetears.evals.kernel.metrics import MetricDescriptor, describe_measure, goal_check_of, summary_population
 from threetears.evals.kernel.host.bars import DEFAULT_PASS_THRESHOLD
@@ -115,6 +122,7 @@ from threetears.evals.analysis.style import check_held
 from threetears.evals.kernel.scoring import FailedCheck, capability_scores, failed_checks
 from threetears.evals.kernel.surface import STRATUM_MIN_CASES
 from threetears.evals.kernel.text_block import one_line
+from threetears.evals.kernel.unit_rubric import UNIT_LOST_OUTCOME, projected_unit_dim_readings
 from threetears.evals.analysis.report.words import judged_heading, stratum_name, stratum_names
 from threetears.evals.analysis.report.aspect.common import NO_STRATUM
 from threetears.evals.analysis.report.aspect.method import CHECK_PROOF_WORDS, NOT_SHOWN_TO_MEASURE
@@ -417,6 +425,32 @@ class DimensionSummary(BaseModel):
     second_judges: list[InterJudgeDimension] = []
 
 
+class UnitDimensionSummary(BaseModel):
+    """One unit dimension over a run's results: how often a result's units pass, each unit judged on its own.
+
+    Each result is read as the report's rows read it
+    (:func:`~threetears.evals.kernel.unit_rubric.projected_unit_dim_readings`): the share of its scored units that pass.
+    A result excluded as a fault of the rig is in none of the counts, and one whose output holds no unit has no rate.
+
+    :ivar name: The dimension, as the template's unit rubric names it.
+    :ivar n: How many results carry a rate.
+    :ivar n_units: How many units those results' rates were read over.
+    :ivar rate: The mean of the results' rates, each result counting once whatever its units; ``None`` when none carries
+        one.
+    :ivar lost: How many results lost their rate to a unit's failed call.
+    :ivar cannot_tell: How many results the judge could tell on none of the units of.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    n: int
+    n_units: int
+    rate: float | None
+    lost: int
+    cannot_tell: int
+
+
 #: How one result came out, as :func:`~threetears.evals.kernel.result_condition.classify_result` classifies it: graded normally,
 #: failed by the candidate (it counts against the candidate), or excluded as a fault of the rig (it counts for nothing);
 #: or, of a result graded normally, ``not_judged``: the run's cost cap had too little left for its judging, so its
@@ -446,12 +480,14 @@ _CASE_OUTCOMES: dict[ResultOutcome, CaseOutcome] = {
 
 
 class JudgeGrade(BaseModel):
-    """One rubric dimension's score on one answer, with the judge's reason.
+    """One rubric dimension's score on one answer, or a unit dimension's on one unit of it, with the judge's reason.
 
     :ivar dimension: The dimension, as the rubric names it.
     :ivar scale: ``ordinal`` (1 to 5) or ``pass_fail`` (1 pass, 0 fail).
     :ivar score: The score.
-    :ivar reasoning: What the judge said about the answer when it scored it.
+    :ivar reasoning: What the judge said about the answer, or the unit, when it scored it.
+    :ivar unit: The unit scored, by its index in the answer's cut (``Segment.unit``, from 0); ``None`` (left out) on a
+        dimension judged once per answer.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -460,6 +496,16 @@ class JudgeGrade(BaseModel):
     scale: RubricScale
     score: int
     reasoning: str
+    unit: int | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+def _units_by_dimension(result: EvalResult, said: Callable[[UnitScore], str | None]) -> dict[str, dict[int, str]]:
+    """What ``said`` reads off each unit of each unit dimension, by dimension then unit, where it reads anything."""
+    read = {
+        dim: {unit.unit: words for unit in held.units if (words := said(unit)) is not None}
+        for dim, held in result.unit_scores.items()
+    }
+    return {dim: units for dim, units in read.items() if units}
 
 
 def _check_missed(
@@ -506,8 +552,13 @@ class CaseResult(BaseModel):
         gave none.
     :ivar scores: Each grade the result carries, by measure: every scorer's value, and a classifier's ``match``
         and ``confusion_cell``.
-    :ivar judged: Each rubric dimension the judge scored, with its reason; empty for an unjudged run.
+    :ivar judged: Each rubric dimension the judge scored, with its reason, then each unit a unit dimension's judge
+        scored, naming its unit; empty for an unjudged run.
     :ivar judge_cannot_tell: Each dimension the judge said it could not score, with its reason. Not a failure.
+    :ivar units_cannot_tell: For each unit dimension, each unit its judge said it could not score, with its reason. Left
+        out when there is none.
+    :ivar units_failed: For each unit dimension, each unit whose judge call gave no answer, with why; the result then
+        carries no rate on it. Left out when there is none.
     :ivar goal_checks: Each goal-state check, by its expression, and whether the end state passed it.
     :ivar errors: Why the result failed or was excluded, as the run recorded it, or why the cost cap left it unjudged
         (:data:`NOT_JUDGED_LINE`); empty for a scored result.
@@ -538,6 +589,8 @@ class CaseResult(BaseModel):
     scores: dict[str, bool | float | str] = {}
     judged: list[JudgeGrade] = []
     judge_cannot_tell: dict[str, str] = {}
+    units_cannot_tell: dict[str, dict[int, str]] = Field(default={}, exclude_if=lambda held: not held)
+    units_failed: dict[str, dict[int, str]] = Field(default={}, exclude_if=lambda held: not held)
     goal_checks: dict[str, bool] = {}
     errors: list[str] = []
     missed_because: list[str] = []
@@ -600,6 +653,18 @@ class CaseResult(BaseModel):
             JudgeGrade(dimension=score.dim, scale=score.scale, score=score.score, reasoning=score.reasoning)
             for score in result.rubric_scores
         ]
+        unit_grades = [
+            JudgeGrade(
+                dimension=dim,
+                scale=unit.score.scale,
+                score=unit.score.score,
+                reasoning=unit.score.reasoning,
+                unit=unit.unit,
+            )
+            for dim, held in result.unit_scores.items()
+            for unit in held.units
+            if unit.score is not None
+        ]
         goal_checks = {check.expression: check.passed for check in result.goal_state_outcomes}
         described = catalog or {}
         reading = read_trial(result, rubric_threshold=rubric_threshold, catalog=described)
@@ -624,8 +689,10 @@ class CaseResult(BaseModel):
             outcome=outcome,
             answer=answer,
             scores=dict(result.host_measures),
-            judged=judged,
+            judged=[*judged, *unit_grades],
             judge_cannot_tell=dict(result.judge_cannot_tell),
+            units_cannot_tell=_units_by_dimension(result, lambda unit: unit.cannot_tell),
+            units_failed=_units_by_dimension(result, lambda unit: unit.error),
             goal_checks=goal_checks,
             errors=errors,
             missed_because=missed,
@@ -658,13 +725,21 @@ class CaseResult(BaseModel):
             lines.append(f"  grades: {', '.join(grades)}")
         lines.extend(
             # one line: the reasoning's words, rejoined by single spaces, hold no line break
-            f"  judged {grade.dimension}: {grade.score} — {' '.join(grade.reasoning.split())}"
+            f"  judged {grade.dimension}{'' if grade.unit is None else f' on unit {grade.unit}'}: {grade.score} — "
+            f"{' '.join(grade.reasoning.split())}"
             for grade in self.judged
         )
         lines.extend(
             # one line: the reason's words, rejoined by single spaces, hold no line break
             f"  judged {dimension}: could not tell — {' '.join(reason.split())}"
             for dimension, reason in self.judge_cannot_tell.items()
+        )
+        lines.extend(
+            # one line: the reason's words, rejoined by single spaces, hold no line break
+            f"  judged {dimension} on unit {unit}: {said} — {' '.join(reason.split())}"
+            for said, held in (("could not tell", self.units_cannot_tell), ("no answer", self.units_failed))
+            for dimension, units in held.items()
+            for unit, reason in units.items()
         )
         lines.extend(
             f"  goal check {check}: {'passed' if passed else 'failed'}" for check, passed in self.goal_checks.items()
@@ -867,6 +942,8 @@ class EvalSummary(BaseModel):
         over the cases behind it (a case classified k times is one draw); empty with the matrix.
     :ivar judged: Each rubric dimension a judge scored or could not tell on, in the order first met; empty
         for an unjudged run.
+    :ivar unit_dimensions: Each unit dimension the judge asked of the results' units, in the order first met; left out
+        for a run that asked none.
     :ivar strata: The run read again per stratum of its cases (:class:`StratumSummary`), named strata in name order
         then the cases declaring none; empty when none of its cases declares a stratum, so an unstratified
         run reads pooled, with nothing per stratum.
@@ -948,6 +1025,7 @@ class EvalSummary(BaseModel):
     confusion: list[ConfusionCount]
     labels: list[LabelStatistics]
     judged: list[DimensionSummary] = []
+    unit_dimensions: list[UnitDimensionSummary] = Field(default=[], exclude_if=lambda held: not held)
     strata: list[StratumSummary] = []
     spend: list[RoleSpend] = []
     total_cost_usd: float | None = None
@@ -1025,7 +1103,9 @@ class EvalSummary(BaseModel):
         so they print only when they do.
         """
         judge = self.role_spend("judge")
-        return bool(self.judged) or (judge is not None and (judge.calls > 0 or judge.uncounted_rows > 0))
+        return bool(self.judged or self.unit_dimensions) or (
+            judge is not None and (judge.calls > 0 or judge.uncounted_rows > 0)
+        )
 
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
         description="The run's first line: its id, how it ended, the candidate (or arm), its cases and repeats."
@@ -1211,6 +1291,16 @@ class EvalSummary(BaseModel):
         return [_dimension_line(forms, dimension) for dimension in self.judged]
 
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
+        description="Each unit dimension: the share of a result's units that pass, the units read, and the results "
+        "left out."
+    )
+    @property
+    def unit_dimension_lines(self) -> list[str]:
+        """Each unit dimension's line."""
+        forms = PageForms.off_page()
+        return [_unit_dimension_line(forms, dimension) for dimension in self.unit_dimensions]
+
+    @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
         description="The warning that a judge graded answers its own model produced; null when none did."
     )
     @property
@@ -1320,7 +1410,7 @@ class EvalSummary(BaseModel):
             lines += [f"    {line}" for line in self.stratum_lines]
         if self.intent_text is not None:
             lines.append(f"  {self.intent_text}")  # one line: intent_text rejoins the intent's words by single spaces
-        lines += [f"  {one_line(line)}" for line in self.dimension_lines]
+        lines += [f"  {one_line(line)}" for line in (*self.dimension_lines, *self.unit_dimension_lines)]
         if self.self_judging_warning is not None:
             lines.append(f"  {self.self_judging_warning}")
         if self.model_identity_warning is not None:
@@ -1424,6 +1514,24 @@ def _dimension_line(forms: PageForms, dimension: DimensionSummary) -> str:
         )
     if dimension.cannot_tell:
         line += f", the judge could not tell on {dimension.cannot_tell}"
+    return line
+
+
+def _unit_dimension_line(forms: PageForms, dimension: UnitDimensionSummary) -> str:
+    """One unit dimension's line: the mean share of a result's units that pass, the results and units it is read over,
+    and the results it could not be read on, each reason counted apart."""
+    line = f"{judged_heading(dimension.name)}, scored pass/fail on each unit: "
+    if dimension.rate is None:
+        line += "no result carries a rate"
+    else:
+        line += (
+            f"mean share passing {forms.lone(dimension.rate, measure=dimension.name, kind='judged').text} "
+            f"(n={dimension.n}, over {_plural(dimension.n_units, 'unit')})"
+        )
+    if dimension.lost:
+        line += f", {_plural(dimension.lost, 'result')} lost to a unit's failed judge call"
+    if dimension.cannot_tell:
+        line += f", the judge could tell on no unit of {_plural(dimension.cannot_tell, 'result')}"
     return line
 
 
@@ -1591,6 +1699,7 @@ def _summary(
         confusion=confusion_matrix(tally.cells),
         labels=label_statistics(tally.classifications),
         judged=tally.judged.dimensions(),
+        unit_dimensions=tally.units.dimensions(),
         strata=tally.strata.summaries(),
         spend=tally.spend.roles(),
         total_cost_usd=tally.spend.total(),
@@ -1832,6 +1941,44 @@ class _JudgedTally:
         ]
 
 
+class _UnitDimTally:
+    """Each unit dimension the results' judge asked, in the order first met, read through the rows the report reads
+    (:func:`~threetears.evals.kernel.unit_rubric.projected_unit_dim_readings`), never a second computation of the rate."""
+
+    def __init__(self) -> None:
+        # A handful of dimensions, so a frozen map rebuilt whole on a new one.
+        self._held: Mapping[str, tuple[_Values, Counter[str]]] = MappingProxyType({})
+
+    def add(self, result: EvalResult, outcome: ResultOutcome) -> None:
+        for dim, scores in result.unit_scores.items():
+            if dim not in self._held:
+                self._held = MappingProxyType({**self._held, dim: (_Values(), Counter())})
+            if outcome is ResultOutcome.INFRA_EXCLUDE:
+                # The rows are null for a fault of the rig: its scores are no reading of the candidate.
+                continue
+            rates, counted = self._held[dim]
+            for reading, value, missing in projected_unit_dim_readings(dim, scores):
+                if missing is not None:
+                    counted[missing] += 1
+                elif value is not None and reading == dim:
+                    rates.add(value)
+                elif value is not None:
+                    counted[reading] += int(value)
+
+    def dimensions(self) -> list[UnitDimensionSummary]:
+        return [
+            UnitDimensionSummary(
+                name=dim,
+                n=rates.count,
+                n_units=counted[unit_dim_reading_names(dim)[1]],
+                rate=rates.mean(),
+                lost=counted[UNIT_LOST_OUTCOME],
+                cannot_tell=counted[JUDGE_CANNOT_TELL_OUTCOME],
+            )
+            for dim, (rates, counted) in self._held.items()
+        ]
+
+
 class _RoleTally:
     """One role's usage rows, summed as :class:`RoleSpend` reports them."""
 
@@ -1947,6 +2094,7 @@ class _RunTally:
         # Each observation beside its case, so a label's interval counts a case classified k times as one draw.
         self.classifications: list[tuple[str, str]] = []
         self.judged = _JudgedTally()
+        self.units = _UnitDimTally()
         self.spend = _SpendTally()
         # Each goal check's (passed, n): a handful of checks, so a frozen map rebuilt whole per counted verdict.
         self._verdicts: Mapping[str, tuple[int, int]] = MappingProxyType({})
@@ -1973,6 +2121,7 @@ class _RunTally:
             self.cells[cell] += 1
             self.classifications.append((cell, result.test_case_id))
         self.judged.add(result)
+        self.units.add(result, outcome)
         self.spend.add(result)
         for check, passed in counted_goal_verdicts(result) or []:
             was_passed, was_n = self._verdicts.get(check.expression, (0, 0))
@@ -2023,6 +2172,7 @@ __all__ = [
     "ProviderUnits",
     "RoleSpend",
     "RunMeasureSummary",
+    "UnitDimensionSummary",
     "dollars_text",
     "self_judging_text",
     "summarize_run",
