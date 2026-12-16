@@ -130,6 +130,7 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         # Functions a host's code calls to make the engine act (launch, run, judge, read, write, price, render,
         # assemble). None is an action of the catalogue: an action's function is ``action`` by rule.
         "threetears.evals.kernel.failed_call_output": "invoked",
+        "threetears.evals.kernel.unit_judge_evidence": "invoked",
         "threetears.evals.kernel.prompt_drift": "invoked",
         "threetears.evals.kernel.host.check_seed": "invoked",
         "threetears.evals.run.admit_template": "invoked",
@@ -346,6 +347,7 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         "threetears.evals.schema.IntervalScale": "received",
         "threetears.evals.schema.JudgeConfig": "received",
         "threetears.evals.schema.JudgeEvidence": "received",
+        "threetears.evals.schema.ClaimEvidence": "received",
         "threetears.evals.schema.OutOfRunSpend": "received",
         "threetears.evals.schema.RecordedCall": "received",
         "threetears.evals.schema.ReferenceKey": "received",
