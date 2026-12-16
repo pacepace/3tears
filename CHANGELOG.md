@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a full's check against a set position lifted to a quiet head judges as the data marks do
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16: demographic_analysis and race_detail's set positions lifted to a
+quiet-moved full's token `:1050283`, every pin at the copy's data mark `:945032`, 306 cuts refused every minute,
+demographic_analysis 186 and race_detail 120; old files served). `cut_updates.check_full`'s rescue
+(`delta_list.quiet_past`, now with `data_only=True`) counted quiet-time cleanup's own records between the pin and the
+floor as writes, and could not vouch once the log aged past the pin. It now walks past cleanup records (by their
+cleanup floor, whether or not they name `newest_data`), walks to a newest record between the pin and the floor as it
+did to one past the floor, and where the log's front has passed the pin reads the durable delta list from the pin's
+place (`delta_list_past`, given the new `list_root` and `list_workers`; blocks read in the workers, off the loop). A
+data record between the pin and the floor, or a span neither the log nor the list can cover, still refuses. The next
+cut's check heals a position already lifted. The list's own walk keeps the strict rule. Consumers pass their delta
+root and list workers (the reports pod's `KeyedSource.delta_root` / `list_workers`) to `check_full` to get the list
+half.
+
 ### core: a writer whose epoch log aged past a full's floor reads the durable list from the floor
 
 **Fixed** (owner-approved, cobalt dev 2026-12-16: lsf_projections' floor `:942421` stuck, 38,180 cleanup entries
