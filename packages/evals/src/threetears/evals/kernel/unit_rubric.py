@@ -86,8 +86,8 @@ def unit_judge_evidence(evidence: JudgeEvidence, claims: ClaimEvidence, unit: in
     engine's. A host authoring a judge case passes the returned ``artifact``, ``case_material`` and ``subject``, so the
     case asks the call a run asks of the unit; leaving one out asks another question.
 
-    Whitespace at the ends of each text is dropped, as it is from every judge case a person authors and from each
-    segment: kept, a material ending in a line break would give the unit another label key than the case built from it.
+    Whitespace at the ends of the case material and the subject is dropped, as it is from every judge case a person
+    authors and from each segment as it is built: kept, a material ending in a line break would give the unit another label key than the case built from it.
 
     :param evidence: The judge evidence the kind rendered for the cell, whose subject and case material the unit is
         judged against.
@@ -107,7 +107,7 @@ def unit_judge_evidence(evidence: JudgeEvidence, claims: ClaimEvidence, unit: in
         subject=None if evidence.subject is None else evidence.subject.strip(),
         # a blank case material is the kind's to answer for: the run is not failed over it here
         case_material=case_material.strip() or case_material,
-        artifact=_render_unit(segments).strip(),
+        artifact=_render_unit(segments),
     )
 
 
