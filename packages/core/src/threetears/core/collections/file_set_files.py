@@ -258,6 +258,7 @@ __all__ = [
     "read_live_record",
     "read_live_group",
     "read_live_merged",
+    "read_live_merged_listed",
     "read_record_at",
     "read_version_record",
     "remove_cut",
@@ -294,6 +295,16 @@ WRITTEN_GZIP_BYTES_KEY: Final = "written_gzip_bytes"
 _START_KEY: Final = "start"
 #: the key they carry the source positions the file (or version) reaches under, the same shape; absent likewise
 _REACHED_KEY: Final = "reached"
+#: the key a file's entry, a version's record and its live chain carry the caller's data version under: the version of
+#: the data its rows were read at (an int), apart from the version number the files are listed at. Absent when the
+#: caller gave none or wrote before it was recorded (:attr:`FileSetPositions.data_version` None).
+#:
+#: WHY apart from the positions (owner-approved, cobalt dev 2026-12-16): a position is a writer's resume place in its
+#: log and can move with no data change, so a check holding a cut's files to a copy by positions judged three reports
+#: rebuilt by hand overnight (51, 52 and 52 cuts, at fresh numbers 30186-30188, read from a copy holding data version
+#: 30151) as "files ahead" for good: one table's mark had moved past what the files recorded with no commit. The data
+#: version is the data's own identity, so files read at the copy's data version are its data whatever their number
+_DATA_VERSION_KEY: Final = "data_version"
 #: the key a file's entry carries the definition it was written under: table -> a digest of the table's declared
 #: columns, names and types in order, and its key columns in key order (:func:`_definition_digest`; an entry from
 #: before the key was recorded holds the columns-only form, :func:`_columns_digest`), for every table the file holds
@@ -445,12 +456,18 @@ class FileSetPositions:
     :ivar defined: the definitions the live chain's entries record (:data:`ListedDefinitions`), set by
         :func:`read_live_positions` alone, from the same one read; not compared, as :attr:`version`. It is carried so
         a pass tells a cut written under another definition before it reads that cut's keys (:func:`listing_unfit`)
+    :ivar data_version: the caller's version of the data the rows were read at (:data:`_DATA_VERSION_KEY`), as the
+        entry, record or chain lists it; None when not recorded (given none, or written before it was recorded). Not
+        a position, so not compared, as :attr:`version`. It is carried so a check holds a cut's files to a copy by the
+        data they hold, not by the number they are listed at (a rebuild's number names no data) nor by positions
+        (which move with no data change)
     """
 
     start: Mapping[str, str] | None = None
     reached: Mapping[str, str] | None = None
     version: int | None = dataclasses.field(default=None, compare=False)
     defined: ListedDefinitions = dataclasses.field(default=(), compare=False)
+    data_version: int | None = dataclasses.field(default=None, compare=False)
 
     @property
     def recorded(self) -> bool:
@@ -460,7 +477,8 @@ class FileSetPositions:
     @classmethod
     def of(cls, held: Mapping[str, Any]) -> FileSetPositions:
         """the positions a file's entry, a version's record or a live chain carries, typed; a listing written before
-        positions were recorded (or without them) gives both None, never an error. Reads nothing.
+        positions were recorded (or without them) gives both None, never an error; one written before the data version
+        was recorded gives :attr:`data_version` None likewise. Reads nothing.
 
         :param held: the entry, record or chain (``read_live_record``'s answer, a record's ``written`` entry, ...)
         :ptype held: Mapping[str, Any]
@@ -469,9 +487,11 @@ class FileSetPositions:
         """
         start = held.get(_START_KEY)
         reached = held.get(_REACHED_KEY)
+        data_version = held.get(_DATA_VERSION_KEY)
         return cls(
             start=None if start is None else {str(k): str(v) for k, v in start.items()},
             reached=None if reached is None else {str(k): str(v) for k, v in reached.items()},
+            data_version=None if data_version is None else int(data_version),
         )
 
 
@@ -1342,15 +1362,20 @@ def _given(handoff: tuple[str, str, tuple[str, ...], int] | None, lent: LentRows
             mapped.close()
 
 
-def _positioned(entry: dict[str, Any], start: PositionPairs | None, reached: PositionPairs | None) -> dict[str, Any]:
+def _positioned(
+    entry: dict[str, Any], start: PositionPairs | None, reached: PositionPairs | None, data_version: int | None = None
+) -> dict[str, Any]:
     """``entry`` (a file's, a record's, a live chain's) with the positions it covers under :data:`_START_KEY` and
-    :data:`_REACHED_KEY`, each only when given: a listing without positions keeps the shape it always had, so an older
-    reader sees nothing new and a newer one reads "not recorded" (:class:`FileSetPositions`). They go into the same
-    JSON the entry is written in, so they are listed in the same atomic step as the file, never apart from it."""
+    :data:`_REACHED_KEY`, and the data version its rows were read at under :data:`_DATA_VERSION_KEY`, each only when
+    given: a listing without them keeps the shape it always had, so an older reader sees nothing new and a newer one
+    reads "not recorded" (:class:`FileSetPositions`). They go into the same JSON the entry is written in, so they are
+    listed in the same atomic step as the file, never apart from it."""
     if start is not None:
         entry[_START_KEY] = dict(start)
     if reached is not None:
         entry[_REACHED_KEY] = dict(reached)
+    if data_version is not None:
+        entry[_DATA_VERSION_KEY] = int(data_version)
     return entry
 
 
@@ -1369,12 +1394,16 @@ def _record(
     start: PositionPairs | None = None,
     reached: PositionPairs | None = None,
     carried: Mapping[str, Any] | None = None,
+    data_version: int | None = None,
 ) -> dict[str, Any]:
-    """a version's record; its positions (when given) at its top and in its live chain, which ``live.json`` takes
-    whole (:func:`_publish_live`), so ``live.json`` names the newest version's ``reached`` (and its delta's
-    ``start``) with no data file opened to find them. ``carried`` (:func:`_carried_first`), when given, rides in the
-    live chain under :data:`_CARRIED_FIRST`, never in its ``files``."""
-    chain = _positioned({"version": str(version), DATA_TIME_KEY: data_time, "files": live}, start, reached)
+    """a version's record; its positions and data version (when given) at its top and in its live chain, which
+    ``live.json`` takes whole (:func:`_publish_live`), so ``live.json`` names the newest version's ``reached`` (and its
+    delta's ``start``) and the data version its rows were read at with no data file opened to find them. ``carried``
+    (:func:`_carried_first`), when given, rides in the live chain under :data:`_CARRIED_FIRST`, never in its
+    ``files``."""
+    chain = _positioned(
+        {"version": str(version), DATA_TIME_KEY: data_time, "files": live}, start, reached, data_version
+    )
     if carried is not None:
         chain[_CARRIED_FIRST] = dict(carried)
     return _positioned(
@@ -1389,6 +1418,7 @@ def _record(
         },
         start,
         reached,
+        data_version,
     )
 
 
@@ -1454,11 +1484,13 @@ def write_file_set_full_job(
     handoff: tuple[str, str, tuple[str, ...], int] | None,
     lent: LentRows = (),
     reached: PositionPairs | None = None,
+    data_version: int | None = None,
 ) -> str:
     """write a full from every row of the set's cut at ``version`` (a cold start, or a reset's clear), its record, and
     move the live chain to it: the full alone. In a worker process
     (:meth:`~threetears.core.collections.file_sets.FileSetWriter.write_full`). ``reached`` (the source positions the
-    rows are at, or None) is listed on the full's entry, the record and the live chain; a full has no ``start``.
+    rows are at, or None) and ``data_version`` (the caller's version of the data the rows were read at, or None) are
+    listed on the full's entry, the record and the live chain; a full has no ``start``.
 
     :param root: the delta files' root
     :ptype root: str
@@ -1478,6 +1510,9 @@ def write_file_set_full_job(
     :ptype handoff: tuple | None
     :param lent: rows lent from claimed results, mapped where they are (:data:`LentRows`)
     :ptype lent: LentRows
+    :param data_version: the caller's version of the data the rows were read at, listed with the files
+        (:data:`_DATA_VERSION_KEY`); None lists none
+    :ptype data_version: int | None
     :return: the version's record, JSON, with the cut's time index under ``times`` as ``live.json`` holds it after
         the job (the module's "A write answers the index it left")
     :rtype: str
@@ -1507,11 +1542,13 @@ def write_file_set_full_job(
             typed = held.select([field.name for field in rule.full_schema]).cast(rule.full_schema)
             typed = typed.take(pa.array(last_rows(typed, rule.key), pa.int64())) if typed.num_rows else typed
             rows[name] = _ordered(typed, rule)
-        full = _positioned(_defined(_saved(directory, "full", version, version, rows), rules, rules), None, reached)
+        saved = _defined(_saved(directory, "full", version, version, rows), rules, rules)
+        full = _positioned(saved, None, reached, data_version)
     # a reset's full carries the first view before it as any version does: stale until the caller writes this
     # version's own, never missing (the module's "A first view carried")
     carried = _carried_first(directory, live)
-    return _finish(directory, _record(version, previous, data_time, [full], [full], None, reached, carried), fits)
+    record = _record(version, previous, data_time, [full], [full], None, reached, carried, data_version)
+    return _finish(directory, record, fits)
 
 
 def _same_full(
@@ -1758,6 +1795,7 @@ def write_file_set_version_job(
     start: PositionPairs | None = None,
     reached: PositionPairs | None = None,
     clears: tuple[tuple[str, tuple[str, ...]], ...] = (),
+    data_version: int | None = None,
 ) -> str:
     """write one version's files: its delta; a bundle when its group fills (and a second-level one when that group
     does); a full when the deltas since the last full reach ``full_share`` of its bytes; then its record, and move the
@@ -1770,7 +1808,9 @@ def write_file_set_version_job(
     The source positions, when given, are listed with the files: the delta's entry carries ``start`` and
     ``reached``; a bundle's, the ``start`` of the first delta it merges (when that delta's entry has one) and this
     version's ``reached``; a full rebuilt here, ``reached`` alone; the record and the live chain, ``start`` and
-    ``reached``. No data file's bytes change with them.
+    ``reached``. No data file's bytes change with them. ``data_version``, when given (the caller's version of the data
+    the rows were read at), is listed on every file this version writes (its delta, a bundle, a full rebuilt here: each
+    holds the data through this version), the record and the live chain.
 
     A version already recorded is answered with its record and nothing written: a second writer stops.
 
@@ -1798,6 +1838,9 @@ def write_file_set_version_job(
     :ptype handoff: tuple | None
     :param lent: rows lent from claimed results, mapped where they are (:data:`LentRows`)
     :ptype lent: LentRows
+    :param data_version: the caller's version of the data the rows were read at, listed with the files
+        (:data:`_DATA_VERSION_KEY`); None lists none
+    :ptype data_version: int | None
     :param clears: each table whose change clears key prefixes, and the names its prefixes go by among the given rows
         (each one width's prefixes, one a row: the key's first ``k`` columns; a table of no column the empty prefix,
         every row); every such table is in ``changes``
@@ -1843,7 +1886,7 @@ def write_file_set_version_job(
             prefixes = _cleared([given[held] for held in cleared.get(name, ())], rules[name])
             delta[name] = _Change(_delta_rows(rows, deletes, rules[name]), prefixes)
         saved = _defined(_saved_changes(directory, "d", previous, version, delta, rules), rules, delta)
-        written = [_positioned(saved, start, reached)]
+        written = [_positioned(saved, start, reached, data_version)]
     chain.append(written[0])
     full = chain[0]
     # a bundle for each level whose group the new file filled: singles since the last bundle, then bundles since the
@@ -1860,13 +1903,14 @@ def write_file_set_version_job(
         begins = int(group[0]["from"])
         entry = _defined(_saved_changes(directory, kind, begins, version, bundle, rules), rules, bundle)
         # a bundle starts where its first delta did and reaches where this version does
-        entry = _positioned(entry, None if reached is None else _pairs_of(group[0], _START_KEY), reached)
+        entry = _positioned(entry, None if reached is None else _pairs_of(group[0], _START_KEY), reached, data_version)
         written.append(entry)
         chain.append(entry)
     since_full = sum(int(entry["bytes"]) for entry in chain if _LEVELS.get(entry["kind"]) == 0)
     if since_full >= full_share * int(full["bytes"]):
         rows = _merged_full(directory, full, _cover(chain, int(full["to"]), version), rules)
-        entry = _positioned(_defined(_saved(directory, "full", version, version, rows), rules, rules), None, reached)
+        entry = _defined(_saved(directory, "full", version, version, rows), rules, rules)
+        entry = _positioned(entry, None, reached, data_version)
         written.append(entry)
         chain = [entry]
         log.info(
@@ -1874,7 +1918,8 @@ def write_file_set_version_job(
             extra={"extra_data": {"set": set_name, "cut": cut, "version": version, "bytes": entry["bytes"]}},
         )
     carried = _carried_first(directory, live)
-    return _finish(directory, _record(version, previous, data_time, written, chain, start, reached, carried))
+    record = _record(version, previous, data_time, written, chain, start, reached, carried, data_version)
+    return _finish(directory, record)
 
 
 def write_file_set_first_job(
@@ -2014,6 +2059,46 @@ def read_live_merged(root: Path, set_name: str, cut: str, plans: Sequence[TableP
         to the live one), a file names a table ``plans`` does not declare, or the set's name or the cut is not well
         formed
     """
+    body, rows = _read_merged(root, set_name, cut, plans)
+    return int(body["live"]["version"]), rows
+
+
+def read_live_merged_listed(
+    root: Path, set_name: str, cut: str, plans: Sequence[TablePlan]
+) -> tuple[FileSetPositions, dict[str, Any]]:
+    """:func:`read_live_merged`, with where the live chain stands as :func:`read_live_positions` answers it, from the
+    same one read of ``live.json``: its version (:attr:`FileSetPositions.version`), positions, recorded definitions
+    and the data version its newest version's rows were read at (:attr:`FileSetPositions.data_version`, None when not
+    recorded). Whole-cut work, as :func:`read_live_merged`: an operator check's, in a worker process.
+
+    WHY one read (owner-approved, cobalt dev 2026-12-16): a check holding a cut's merged files to a copy judges them by
+    the data version they record; read from a second ``live.json`` read, a version landing between the two would pair
+    one version's rows with another's data version.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param plans: every table's declaration, as the writer is given them
+    :ptype plans: Sequence[TablePlan]
+    :return: where the chain stands (its ``version`` set), and table -> its rows, as :func:`read_live_merged`
+    :rtype: tuple[FileSetPositions, dict[str, pyarrow.Table]]
+    :raises LookupError: when the cut has no ``live.json`` yet (no full written)
+    :raises FileNotFoundError: when a file the chain names is not there
+    :raises ~threetears.core.collections.delta_files.DeltaFileUnreadableError: when a file the chain names is there
+        but is not its listed size, or its bytes are not this format's
+    :raises ValueError: as :func:`read_live_merged`
+    """
+    body, rows = _read_merged(root, set_name, cut, plans)
+    return _live_positions(body), rows
+
+
+def _read_merged(
+    root: Path, set_name: str, cut: str, plans: Sequence[TablePlan]
+) -> tuple[Mapping[str, Any], dict[str, Any]]:
+    """``live.json`` as read once, and the rows its chain merges to (:func:`read_live_merged`). Blocking."""
     _require_arrow()
     directory = file_set_dir(root, set_name, cut)
     body = _read_json(directory / _LIVE)
@@ -2026,7 +2111,7 @@ def read_live_merged(root: Path, set_name: str, cut: str, plans: Sequence[TableP
         raise ValueError(f"file set {set_name}/{cut}: the live chain does not start with a full")
     full = files[0]
     steps = _cover(files[1:], int(full["to"]), version)
-    return version, _merged_full(directory, full, steps, _rules(plans))
+    return body, _merged_full(directory, full, steps, _rules(plans))
 
 
 def _stream_schemas(path: Path) -> Iterator[tuple[str, Any]]:
@@ -2338,8 +2423,9 @@ def read_live_group(root: Path, set_name: str, cut: str, table: str, plans: Sequ
 
 def read_live_positions(root: Path, set_name: str, cut: str) -> FileSetPositions | None:
     """where the cut's live chain stands, per source: the newest version's ``reached`` (and, for a delta version, its
-    ``start``), as ``live.json`` lists them, and that version (:attr:`FileSetPositions.version`), or None when the cut
-    has no chain yet. A chain written without positions
+    ``start``), as ``live.json`` lists them, that version (:attr:`FileSetPositions.version`) and the data version its
+    rows were read at (:attr:`FileSetPositions.data_version`, None when not recorded), or None when the cut has no
+    chain yet. A chain written without positions
     (or before they were recorded) answers both None (:attr:`FileSetPositions.recorded` False), never an error.
 
     **No whole read.** One read of ``live.json``, a few KB: no data file is opened, no first view's record read, no
@@ -2356,8 +2442,12 @@ def read_live_positions(root: Path, set_name: str, cut: str) -> FileSetPositions
     :raises ValueError: when the set's name or the cut is not well formed
     """
     body = _read_json(file_set_dir(root, set_name, cut) / _LIVE)
-    if body is None:
-        return None
+    return None if body is None else _live_positions(body)
+
+
+def _live_positions(body: Mapping[str, Any]) -> FileSetPositions:
+    """where a ``live.json`` (as read) says its chain stands: the newest version's positions and data version, that
+    version, and each entry's recorded definition. Memory only."""
     defined = tuple(
         (str(entry["kind"]), None if entry.get(_DEFINED_KEY) is None else tuple(sorted(entry[_DEFINED_KEY].items())))
         for entry in body["live"]["files"]

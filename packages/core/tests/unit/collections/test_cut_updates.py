@@ -1419,6 +1419,31 @@ async def test_a_callers_version_number_and_time_are_the_ones_written(
     assert str(done.version.live["data_time"]).startswith(when.strftime("%Y-%m-%dT%H:%M:%S"))
 
 
+async def test_a_callers_data_version_is_listed_with_its_version_apart_from_its_number(
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
+) -> None:
+    """Flips if the data version a caller read the version's rows at (``VersionChoice.data_version``) is not listed
+    with the version, apart from its number, on its delta, its record and ``live.json``: a check holding the cut's
+    files to a copy by the data they hold (cobalt dev 2026-12-16: 155 hand-rebuilt cuts numbered 30186-30188 from a
+    copy at 30151, judged "files ahead" for good) would have nothing to judge by."""
+    spec = _spec("VA")
+    writer = volume.writer()
+    await _full(writer, spec, night_parts["VA"], volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    at = _at(pool, lists, volume, copy)
+    standing = standing_of(await writer.live_positions(spec.set_name, spec.cut))
+    with copy.store.lease(at.copy.version):
+        done = await write_cut_update(
+            at, writer, spec, standing, choice=VersionChoice(version=30186, data_version=30151)
+        )
+    assert done.wrote is Wrote.WRITTEN and done.version is not None
+    assert int(done.version.live["version"]) == 30186
+    assert done.version.positions.data_version == 30151
+    assert [entry.get("data_version") for entry in done.version.written] == [30151]
+    listed = await writer.live_positions(spec.set_name, spec.cut)
+    assert listed is not None and (listed.version, listed.data_version) == (30186, 30151)
+
+
 #: a table the caller computes from the sources (a panel's rows per race): never a source, never read from the copy
 _PANEL: Final = "panel"
 _PANEL_TABLE: Final = FileSetTable(

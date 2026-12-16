@@ -21,7 +21,13 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
-from threetears.core.collections.file_set_files import file_set_dir, read_live_positions, read_live_record
+from threetears.core.collections.file_set_files import (
+    file_set_dir,
+    read_live_merged,
+    read_live_merged_listed,
+    read_live_positions,
+    read_live_record,
+)
 from threetears.core.collections.file_sets import (
     FileSetPositions,
     FileSetSpec,
@@ -385,3 +391,119 @@ async def test_positions_that_are_not_short_strings_are_refused_before_any_work(
                 _spec("refused_full"), 0, {"counts": _counts(0, 5, 1)}, data_time=_at(0), reached=reached
             )
         assert not file_set_dir(tmp_path / "volume", "refused_full", "TX").exists()
+
+
+async def test_the_data_version_round_trips_on_a_full_a_delta_a_bundle_and_a_rebuilt_full(
+    writer: FileSetWriter, tmp_path: Path
+) -> None:
+    """a caller's data version (the version of the data its rows were read at, apart from the number the files are
+    listed at) is listed on every file a version writes, its record and ``live.json``, and read back by
+    ``FileSetPositions`` from the reads made already: ``read_live_positions``, a record's ``positions``, and
+    ``read_live_merged_listed`` (the merged rows with the chain's standing, one ``live.json`` read).
+
+    WHY (owner-approved, cobalt dev 2026-12-16): hand-rebuilt cuts numbered 30186-30188 from a copy at data version
+    30151 were judged "files ahead" for good by positions that moved with no data change; the data version names the
+    data the files hold."""
+    spec = _spec("dataver", fan_out=2, full_share=1e9)
+    full = await writer.write_full(
+        spec, 30186, {"counts": _counts(0, 40, 1)}, data_time=_at(0), reached=_at_count(0), data_version=30151
+    )
+    assert full.positions.data_version == 30151
+    assert [entry["data_version"] for entry in full.written] == [30151]
+    assert full.live["data_version"] == 30151
+    listed = await writer.live_positions(spec.set_name, spec.cut)
+    assert listed is not None and (listed.version, listed.data_version) == (30186, 30151)
+    # not a position: two listings naming the same positions are equal whatever data version they record
+    assert listed == FileSetPositions(reached=_at_count(0))
+
+    one = await writer.write_version(
+        spec,
+        30190,
+        {"counts": _counts(3, 4, 100)},
+        {},
+        data_time=_at(1),
+        start=_at_count(0),
+        reached=_at_count(1),
+        data_version=30190,
+    )
+    two = await writer.write_version(
+        spec,
+        30191,
+        {"counts": _counts(9, 3, 5)},
+        {},
+        data_time=_at(2),
+        start=_at_count(1),
+        reached=_at_count(2),
+        data_version=30191,
+    )
+    assert [entry["kind"] for entry in two.written] == ["d", "b1"]
+    assert [entry["data_version"] for entry in two.written] == [30191, 30191]
+    assert [FileSetPositions.of(entry).data_version for entry in two.live["files"]] == [30151, 30190, 30191, 30191]
+    assert one.positions.data_version == 30190
+    again = await writer.record(spec.set_name, spec.cut, 30191)
+    assert again is not None and again.positions.data_version == 30191
+    standing, rows = read_live_merged_listed(tmp_path / "volume", spec.set_name, spec.cut, spec.plans())
+    assert (standing.version, standing.data_version, standing.reached) == (30191, 30191, _at_count(2))
+    version, same = read_live_merged(tmp_path / "volume", spec.set_name, spec.cut, spec.plans())
+    assert version == 30191 and same["counts"].equals(rows["counts"])
+
+    rebuilt_spec = _spec("dataver_rebuilt", full_share=1e-9)
+    await writer.write_full(rebuilt_spec, 0, {"counts": _counts(0, 40, 1)}, data_time=_at(0), data_version=7)
+    rebuilt = await writer.write_version(
+        rebuilt_spec, 1, {"counts": _counts(3, 4, 7)}, {}, data_time=_at(1), data_version=9
+    )
+    assert [(entry["kind"], entry["data_version"]) for entry in rebuilt.written] == [("d", 9), ("full", 9)]
+    assert [FileSetPositions.of(entry).data_version for entry in rebuilt.live["files"]] == [9]
+
+
+async def test_a_chain_without_a_data_version_reads_as_before(writer: FileSetWriter, tmp_path: Path) -> None:
+    """a cut written with no data version (every cut before it was recorded, or an older writer in a rollout) answers
+    None from every reader, never an error, its listings keep the shape they had; a version written with one on top of
+    it lists its own and carries the older entries as they were; and one written without one after it reads None
+    again, so a reader never takes an older version's data version for the newest's."""
+    spec = _spec("no_dataver", fan_out=4, full_share=1e9)
+    await _night(writer, spec, 1, positions=True)
+    root = tmp_path / "volume"
+    held = read_live_record(root, spec.set_name, spec.cut)
+    assert held is not None
+    assert all("data_version" not in entry for entry in [held, *held["files"]])
+    listed = read_live_positions(root, spec.set_name, spec.cut)
+    assert listed is not None and listed.data_version is None and listed.recorded
+    standing, _rows = read_live_merged_listed(root, spec.set_name, spec.cut, spec.plans())
+    assert (standing.version, standing.data_version) == (1, None)
+
+    newer = await writer.write_version(
+        spec,
+        2,
+        {"counts": _counts(9, 3, 5)},
+        {},
+        data_time=_at(2),
+        start=_at_count(1),
+        reached=_at_count(2),
+        data_version=2,
+    )
+    assert [FileSetPositions.of(entry).data_version for entry in newer.live["files"]] == [None, None, 2]
+    later = await writer.write_version(
+        spec, 3, {"counts": _counts(12, 3, 6)}, {}, data_time=_at(3), start=_at_count(2), reached=_at_count(3)
+    )
+    assert "data_version" not in later.live and later.positions.data_version is None
+    found = read_live_positions(root, spec.set_name, spec.cut)
+    assert found is not None and found.data_version is None
+
+
+@pytest.mark.parametrize(
+    ("data_version", "error"), [(-1, ValueError), (True, TypeError), ("30151", TypeError), (1.5, TypeError)]
+)
+async def test_a_data_version_that_is_not_a_whole_number_is_refused_before_any_work(
+    writer: FileSetWriter, tmp_path: Path, data_version: Any, error: type[Exception]
+) -> None:
+    spec = _spec("dataver_refused")
+    with pytest.raises(error, match="data_version"):
+        await writer.write_full(spec, 0, {"counts": _counts(0, 5, 1)}, data_time=_at(0), data_version=data_version)
+    assert not file_set_dir(tmp_path / "volume", spec.set_name, spec.cut).exists()
+    await writer.write_full(spec, 0, {"counts": _counts(0, 5, 1)}, data_time=_at(0))
+    with pytest.raises(error, match="data_version"):
+        await writer.write_version(
+            spec, 1, {"counts": _counts(1, 1, 7)}, {}, data_time=_at(1), data_version=data_version
+        )
+    assert not (file_set_dir(tmp_path / "volume", spec.set_name, spec.cut) / "d").exists()
