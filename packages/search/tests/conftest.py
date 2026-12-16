@@ -10,9 +10,11 @@ into every other suite in the same process.
 
 from __future__ import annotations
 
+from importlib import import_module
+
 import pytest
 
-from threetears.search.page_read import TRAFILATURA_INSTALLED, page_article
+from threetears.search.page_read import TRAFILATURA_INSTALLED
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -23,4 +25,6 @@ def _page_reader_warmed() -> None:
     loop 0.88 s in ``test_a_page_that_yields_no_text_is_recorded_as_failed[nothing-extractable]`` on brooks-14th-mbp at
     a load of 75 on 18 CPUs, past the loop gate (2026-12-16); a read after it costs 0.3 ms here, the start 64 ms."""
     if TRAFILATURA_INSTALLED:
-        page_article(b"<html><body></body></html>", "text/html")
+        # trafilatura itself, never page_read's job, which a test calls only as the pool does
+        # (tests/enforcement/test_pool_jobs_called_as_the_pool.py)
+        import_module("trafilatura").extract("<html><body></body></html>")
