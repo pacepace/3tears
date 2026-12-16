@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import os
 import pickle
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -186,6 +187,7 @@ class _Pod:
         gate: asyncio.Event | None = None,
         answer_other: bool = False,
         start: float = 1.0,
+        max_hold: timedelta | None = None,
     ) -> None:
         self.name = name
         #: how long each advance waits before its work: the job's start, on whichever clock the test runs
@@ -201,7 +203,7 @@ class _Pod:
         self.wanted: Mapping[CutKey, CutPosition] = {}
         lease = KVLease(None, bucket=cast(KvBucketLike, self.link), pod_id=name, expire_entries=True)
         # built without an advance: each pass gives its own, as a consumer whose work runs only inside its pass does
-        self.claims = CutClaims(lease, listing=self.writer)
+        self.claims = CutClaims(lease, listing=self.writer, max_hold=max_hold)
 
     async def _advance(self, cut: CutKey, standing: CutStanding) -> CutPosition:
         self.advanced.append((cut, standing))
@@ -725,3 +727,68 @@ async def test_a_whole_rewrite_asked_at_a_fresh_version_is_written_once_though_t
     assert written[0][1] == Recorded(reached=wanted)
     assert live is not None and int(live["version"]) == 5
     assert [entry["kind"] for entry in live["files"]] == ["full"]
+
+
+@in_virtual_time
+async def test_a_claim_held_past_its_bound_is_handed_back_and_said(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """a holder wedged in its work (cobalt dev 2026-12-16: a move waited 20+ minutes on a NATS read under its claims,
+    their leases renewing): past ``max_hold`` its claim is let go, its work cancelled, one ERROR names the cut, and the
+    other pod takes the cut at once."""
+    caplog.set_level(logging.WARNING, logger="threetears.core.collections.cut_claims")
+    lost_before = _claims("lost")
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("NC"), {"items": "i:3"})
+        bucket = await _bucket()
+        wedged = _Pod("pod-a", bucket, volume, gate=asyncio.Event(), max_hold=timedelta(seconds=60))
+        other = _Pod("pod-b", bucket, volume)
+        behind = {_cut("NC"): {"items": "i:9"}}
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        stuck = asyncio.create_task(wedged.pass_over(behind))
+        while not wedged.advanced:
+            await asyncio.sleep(0)
+        assert wedged.claims.holding == (_cut("NC"),) and wedged.claims.max_hold == timedelta(seconds=60)
+        # its gate never opens: only the bound ends the claim (an unbounded claim would hold it for good: ten minutes
+        # of the loop's clock say so as a failure, not a hang)
+        (lost,) = await asyncio.wait_for(stuck, timeout=600)
+        held_for = loop.time() - began
+        assert not wedged.claims.holding, "the handed-back claim is still named held"
+        (taken,) = await other.pass_over(behind)
+    assert lost.outcome is Outcome.LOST and wedged.listed == [], "the wedged holder's work was listed"
+    # the bound is checked at each renewal (every 10 s): handed back between the bound and one renewal past it
+    assert 60 <= held_for <= 70 + 1, held_for
+    assert _claims("lost") - lost_before == 1
+    said = [r for r in caplog.records if "held past its bound" in r.getMessage()]
+    assert len(said) == 1 and said[0].levelno == logging.ERROR
+    assert getattr(said[0], "extra_data", {}).get("cut") == "NC"
+    assert getattr(said[0], "extra_data", {}).get("max_hold_seconds") == 60.0
+    assert taken.outcome is Outcome.ADVANCED, "the cut was not handed back to the other pod"
+
+
+@in_virtual_time
+async def test_without_a_bound_a_claim_is_held_for_as_long_as_its_work_runs(tmp_path: Path) -> None:
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("SC"), {"items": "i:3"})
+        bucket, gate = await _bucket(), asyncio.Event()
+        slow = _Pod("pod-a", bucket, volume, gate=gate)
+        other = _Pod("pod-b", bucket, volume)
+        behind = {_cut("SC"): {"items": "i:9"}}
+        working = asyncio.create_task(slow.pass_over(behind))
+        while not slow.advanced:
+            await asyncio.sleep(0)
+        await asyncio.sleep(3600)  # an hour of the loop's clock: the lease is renewed throughout
+        assert not working.done() and slow.claims.holding == (_cut("SC"),) and slow.claims.max_hold is None
+        (skipped,) = await other.pass_over(behind)
+        gate.set()
+        (made,) = await working
+    assert (skipped.outcome, made.outcome) == (Outcome.HELD_ELSEWHERE, Outcome.ADVANCED)
+    assert not slow.claims.holding, "the ended claim is still named held"
+
+
+async def test_a_bound_that_is_not_above_zero_is_refused(tmp_path: Path) -> None:
+    async with _volume(tmp_path) as volume:
+        lease = KVLease(None, bucket=cast(KvBucketLike, await _bucket()), pod_id="pod-a", expire_entries=True)
+        with pytest.raises(ValueError, match=r"max_hold must be above zero"):
+            CutClaims(lease, listing=volume.writer(), max_hold=timedelta(0))

@@ -92,6 +92,16 @@ listing that reaches ``wanted`` is current only when its version is at or past t
 the advance as any cut behind is, under the same lease, read again under it. So two replicas asked the same rewrite
 write it once: the second finds the first's listing at the number and answers current. Without it, nothing changes.
 
+**A claim held past its bound is handed back** (``CutClaims(..., max_hold=)``; the owner, 2026-12-16, "never
+silent"). On cobalt dev (2026-12-16 11:35:39Z) a reports pod's move waited under its claims on a NATS read that never
+answered; the claims' leases kept renewing, so for 20+ minutes the other replica found those cuts "held elsewhere" and
+nothing was written for them anywhere. Given ``max_hold``, a claim's lease is renewed no longer than that
+(``KVLease.hold(max_hold=)``): past it the lease reports its loss, the work is cancelled, the claim answers
+:attr:`Outcome.LOST`, and one ERROR names the cut and the bound; the key is let go (or lapses by its TTL), so the
+replicas watching the set's claims hear it go and the cut is handed back to them. The check runs at each renewal, so a
+claim is handed back between ``max_hold`` and ``max_hold`` plus one renewal interval. Without it (the default) a claim
+is renewed for as long as its work runs, as before.
+
 Nothing here knows who reads a page: work is caused by a data change, never by a page load.
 """
 
@@ -107,7 +117,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from threetears.core.collections.file_set_files import ListedDefinitions
 from threetears.core.collections.file_sets import FileSetPositions, FileSetWriter
 from threetears.core.collections.delta_list import RecordedPosition
-from threetears.core.coordination import HeldLease, KVLease, LeaseUnavailable
+from threetears.core.coordination import HeldLease, KVLease, LeaseLossReason, LeaseUnavailable
 from threetears.core.frozen_state import frozen
 from threetears.interfaces.errors import PicklesWhole
 from threetears.observe import contain, get_logger
@@ -449,11 +459,16 @@ class CutClaims:
     :ptype renew_every: timedelta
     :param key_prefix: the lease keys' leading token (:data:`CUT_LEASE_PREFIX`)
     :ptype key_prefix: str
+    :param max_hold: the longest a claim's lease is renewed; past it the claim is handed back, its work cancelled
+        (the module's "A claim held past its bound is handed back"). None (the default) renews for as long as the work
+        runs
+    :ptype max_hold: timedelta | None
     :param landed: the cuts' landed notes (:class:`~threetears.core.collections.landed_cuts.LandedCuts`): announced
         under the lease once an advance is confirmed listed, before the lease goes, and repaired when a claim finds
         the cut current; None announces nothing
     :ptype landed: LandedCuts | None
-    :raises ValueError: when ``lease`` does not write its keys with a per-key TTL
+    :raises ValueError: when ``lease`` does not write its keys with a per-key TTL, or when ``max_hold`` is not above
+        zero
     """
 
     def __init__(
@@ -465,7 +480,10 @@ class CutClaims:
         renew_every: timedelta = CUT_LEASE_RENEW_EVERY,
         key_prefix: str = CUT_LEASE_PREFIX,
         landed: LandedCuts | None = None,
+        max_hold: timedelta | None = None,
     ) -> None:
+        if max_hold is not None and max_hold <= timedelta(0):
+            raise ValueError(f"a claim's max_hold must be above zero, not {max_hold}")
         if not lease.expires_entries:
             raise ValueError(
                 "a cut's claim needs a lease whose keys expire at the server, so a dead holder's key leaves NATS and "
@@ -479,6 +497,10 @@ class CutClaims:
         self._renew_every = renew_every
         self._key_prefix = key_prefix
         self._landed = landed
+        self._max_hold = max_hold
+        #: the cuts this process holds a claim on now, in the order claimed: replaced whole as each claim begins and
+        #: ends, never changed in place (at most the claims' concurrency, a few cuts)
+        self._holding: tuple[CutKey, ...] = ()
         self._outcome_hooks: tuple[Callable[[CutOutcome], None], ...] = ()
 
     @property
@@ -498,6 +520,24 @@ class CutClaims:
         :rtype: str
         """
         return self._key_prefix
+
+    @property
+    def max_hold(self) -> timedelta | None:
+        """the longest a claim's lease is renewed, or None for no bound.
+
+        :return: the bound
+        :rtype: timedelta | None
+        """
+        return self._max_hold
+
+    @property
+    def holding(self) -> tuple[CutKey, ...]:
+        """the cuts this process holds a claim on now, in the order claimed (a watch of stuck work names them).
+
+        :return: the cuts
+        :rtype: tuple[CutKey, ...]
+        """
+        return self._holding
 
     @property
     def landed(self) -> LandedCuts | None:
@@ -603,6 +643,7 @@ class CutClaims:
                 renew_every=self._renew_every,
                 name="a file-set cut's claim",
                 log_extra=extra,
+                max_hold=self._max_hold,
             )
         except LeaseUnavailable:
             # NOSILENT: another pod is making this cut's file; this pod reads and does nothing for it
@@ -611,8 +652,13 @@ class CutClaims:
         # cut reached it (landed_cuts.LandedFollow) without asking the consumer
         outcome = CutOutcome(cut, Outcome.HELD_ELSEWHERE, wanted=frozen(wanted))
         if held is not None:
-            async with held:
-                outcome = await self._under_lease(held, cut, wanted, advance, extra, rewrite_below)
+            self._holding = (*self._holding, cut)
+            try:
+                async with held:
+                    outcome = await self._under_lease(held, cut, wanted, advance, extra, rewrite_below)
+            finally:
+                at = self._holding.index(cut)
+                self._holding = (*self._holding[:at], *self._holding[at + 1 :])
         _CLAIMS.labels(outcome=outcome.outcome.value).inc()
         for hook in self._outcome_hooks:
             hook(outcome)
@@ -646,7 +692,22 @@ class CutClaims:
             # the lease is gone: another pod may already be making this cut's file, so the work stops here
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
-            log.warning("file-set cut: the claim was lost mid-work; nothing more listed", extra={"extra_data": extra})
+            if held.lost_reason is LeaseLossReason.MAX_HOLD:
+                # the module's "A claim held past its bound is handed back": the work is wedged or far slower than the
+                # bound; said loudly, once, with the cut and the bound, so a stuck holder is never silent
+                log.error(
+                    "file-set cut: the claim was held past its bound; its work is cancelled and the cut handed back",
+                    extra={
+                        "extra_data": {
+                            **extra,
+                            "max_hold_seconds": None if self._max_hold is None else self._max_hold.total_seconds(),
+                        }
+                    },
+                )
+            else:
+                log.warning(
+                    "file-set cut: the claim was lost mid-work; nothing more listed", extra={"extra_data": extra}
+                )
             outcome = CutOutcome(cut, Outcome.LOST)
         else:
             try:

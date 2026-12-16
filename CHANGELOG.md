@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, observe: stuck work is never silent; a claim held past its bound is handed back
+
+**Added** (owner-approved, cobalt dev 2026-12-16 11:35:39Z: a reports pod's browser-files move waited on a NATS
+change-log read with no deadline and logged nothing for 20+ minutes; its claims' leases kept renewing, so the other
+replica found those cuts "held elsewhere" the whole time). New `threetears.observe.ProgressWatch`: work tells it each
+step forward (`progressed()`); while it runs, when no step has come for `quiet_seconds`, one WARNING names the work
+(the caller's own fields, asked then) and its await chain, again each `quiet_seconds` while stuck, and one INFO once it
+moves again. One loop timer a run, re-armed only when it fires; nothing polled but memory. The await chain is the
+innermost waits under the work's task, each with its frames and the tasks awaiting it up to the root (Python's
+`asyncio.capture_call_graph`), bounded (25 frames a task, 8 waits, 16,000 characters). `CutClaims` takes `max_hold` (keyword, default None): a claim's lease is renewed no longer than that
+(`KVLease.hold(max_hold=)`); past it the work is cancelled, the claim answers `Outcome.LOST`, one ERROR names the cut
+and the bound, and the key goes, so the replicas watching the set's claims hear it and the cut is handed back. New
+`CutClaims.holding` (the cuts this process holds a claim on now) and `CutClaims.max_hold`. Expand only: without
+`max_hold` a claim is renewed for as long as its work runs, as before.
+
 ### core: a file set's live chain records the data version its rows were read at
 
 **Added** (owner-approved, cobalt dev 2026-12-16: on roll 10 both replicas pinned data version 30151; recent_updates,
