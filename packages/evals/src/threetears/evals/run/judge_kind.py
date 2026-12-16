@@ -635,13 +635,22 @@ def freeze_seeded_judge_case(
     :param scope_id: The scope the case is stored in.
     :param authored: The case, built through ``author_judge_case``.
     :param seed_name: Its corpus name, or None for an unnamed corpus case.
-    :return: The case: created, or already stored (then left as it is).
+    :return: The case: created, or already stored, as itself or as the copy a revision carried into this one (then left
+        as it is, save that a unit dimension's is marked as one).
     :raises ValidationFailedError: The template is not of the judge kind.
     :raises StorageError: The case could not be persisted.
     """
     _judge_template(template)
     case = JudgeCase.from_authored(authored)
-    frozen = _store_case(storage, template, scope_id, None, case.dim, case, set(), seed_name=seed_name)
+    digest = case.content_digest()
+    # The copy a later revision carries, by its stored digest: no other case's payload is read, so one this build cannot
+    # read stops no other from being seeded.
+    copies = {
+        (_AUTHORED_SOURCE, case.dim, digest): stored.id
+        for stored in storage.query_test_cases(scope_id, template_id=template.id)
+        if stored.carried_from is not None and stored.content_hash == digest
+    }
+    frozen = _store_case(storage, template, scope_id, None, case.dim, case, set(), seed_name=seed_name, copies=copies)
     assert frozen is not None, "a first freeze is never a repeat"
     return frozen
 

@@ -40,7 +40,7 @@ from threetears.evals.kernel.judge_cases import (
 )
 from threetears.evals.ops.judge_profiles import JudgeProfilesRecord, judge_profiles_record
 from threetears.evals.ops.judge_cases import judge_cases_list
-from threetears.evals.run.judge_kind import author_judge_case, freeze_judge_cases, judge_kind
+from threetears.evals.run.judge_kind import author_judge_case, freeze_judge_cases, freeze_seeded_judge_case, judge_kind
 from threetears.evals.analysis import judge_kind_readings
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.service import assemble_campaign_bundle
@@ -309,6 +309,36 @@ def test_a_case_stored_before_the_marker_is_marked_when_authored_again_and_keeps
     assert storage.load_test_case(first.test_case_id, "uni-1") == stored
     assert stored.host_payload == judge_case_payload(JudgeCase.from_authored(authored)), "the payload is as it was"
     assert "per_unit" not in str(stored.host_payload)
+
+
+def test_seeding_a_case_again_finds_the_copy_a_later_revision_carries_and_marks_it() -> None:
+    """A judge template's next revision carries its cases under new ids. A boot that seeds one again finds that copy, as
+    a freeze does, so it is marked as of a unit and never stored beside itself as a second case of the battery."""
+    storage, _ = memory_storage()
+    _world(storage)
+    subject = storage.load_template("tpl-units", "uni-1")
+    assert subject is not None
+    battery = make_template(id="judge", name="judge", candidate_kind=JUDGE_KIND, rubric=[])
+    storage.save_template(battery)
+    first, second = (
+        author_judge_case(
+            subject, _DIM, output=output, case_material="the timetable", expected="fail", note="wrong", author="ana"
+        )
+        for output in ("at noon", "at one")
+    )
+    freeze_seeded_judge_case(storage, template=battery, scope_id="uni-1", authored=first, seed_name="noon")
+    (seeded,) = storage.query_test_cases("uni-1", template_id=battery.id)
+    storage.save_test_case(seeded.model_copy(update={"judged_per_unit": False}))
+    freeze_judge_cases(storage, template=battery, scope_id="uni-1", authored=[second], revise=True)
+    revision = storage.load_template_by_name("judge", "uni-1")
+    assert revision is not None and revision.id != battery.id
+
+    again = freeze_seeded_judge_case(storage, template=revision, scope_id="uni-1", authored=first, seed_name="noon")
+
+    held = storage.query_test_cases("uni-1", template_id=revision.id)
+    assert (len(held), again.created) == (2, False)
+    (copy,) = [case for case in held if case.carried_from == seeded.id]
+    assert copy.id == again.test_case_id and copy.judged_per_unit
 
 
 class FakeBothWaysJudge(

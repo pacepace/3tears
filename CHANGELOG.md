@@ -75,6 +75,14 @@ label key, which says which output on which criterion was rated, is in it and al
 **Consumers:** nothing to change. No stored fingerprint moves: a bundle over a rating carrying its content was never
 assembled, and one over ratings stored without it fingerprints as it did.
 
+### evals: seeding a judge case again finds the copy a later revision carries
+
+**Fixed:** a judge template's next revision carries its cases under new ids, and a boot that seeded one of them again
+did not find the copy: it stored the same case a second time in the battery a launch runs. It now finds the copy, as a
+freeze already did.
+
+**Consumers:** nothing to change. A battery that already holds both keeps them; retire one to run the case once.
+
 ### evals: a run whose template declares unit dimensions can be re-judged
 
 **Fixed:** a launch records the judge of each unit dimension (`EvalTemplate.unit_rubric`, #1552) beside the rubric
