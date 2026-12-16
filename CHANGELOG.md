@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: no claim of a failed cut pass runs after it; a lease NATS cannot give fails its cut alone
+
+**Fixed** (cobalt dev 2026-12-16, a NATS server in lame-duck: moves died on a `KvError`, and 2 s later both reports
+pods logged 1,174 `FileNotFoundError` for `/shared-arrow/versions/c-22` in 8 s, their copy well past c-22).
+`CutClaims.advance_behind` ran its claims under a plain `asyncio.gather`: one claim's error ended the pass while the
+others ran on in the background with the pass's `advance`, which reads the copy version the failed move pinned; the
+move let that version go, a later move retired it, and the leftover claims, once NATS returned, took their leases and
+built from its removed directory.
+
+- `advance_behind`: when one claim raises, the pass's other claims are cancelled and their cancellation awaited before
+  the error leaves, so no claim of a failed pass runs after it returns or raises. The first error in the order given
+  is raised as it is (the type callers handle today), never wrapped in a group. A pass cancelled from outside stops
+  its claims the same way. `cut_updates.update_cuts` and the set passes call through it, so they gain it unchanged.
+- `CutClaims.claim`: a `KvError` from taking the cut's lease is that cut's failure, counted and said through
+  `degrade_l2` (`threetears_l2_degraded_total{table="file_set_cut_claims",op="hold"}`), and a `LeaseTimeout` is
+  contained the same way: the claim answers `Outcome.FAILED` with the error as raised and `FailedBy.CLAIM_READ` (the
+  cut's state unknown: no failed-cut record, the set's position held, the next pass tries it again). The pass's other
+  cuts go on.
+
 ### nats: a change log read opens one consumer and fails once; it never reopens
 
 **Fixed** (owner-asked, cobalt dev 2026-12-16: NATS quiet for 10 days, then 5,326 warnings in the hour after the

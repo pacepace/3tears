@@ -48,6 +48,7 @@ from threetears.core.serialization import json_datetime, serialize_to_json
 from threetears.core.shared_arrow import SharedArrowStore
 from threetears.core.testing import in_virtual_time
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
+from threetears.nats.errors import KvError
 from threetears.nats.kv import KvBucketLike
 
 from threetears.core.collections.moved_keys import position_text
@@ -58,6 +59,7 @@ from threetears.core.collections.cut_claims import (
     CutOutcome,
     CutPosition,
     CutStanding,
+    FailedBy,
     ListedAt,
     ListingWithoutPositionsError,
     NoFile,
@@ -159,6 +161,9 @@ class _Link:
     def __init__(self, bucket: FakeKvBucket) -> None:
         self._bucket = bucket
         self.cut = False
+        #: a key whose every call fails, once the event given is set (None: at once), with the error made (one claim's
+        #: lease in an outage, the others' still answering); None for none
+        self.failing: tuple[str, asyncio.Event | None, Callable[[], Exception]] | None = None
 
     def __getattr__(self, name: str) -> Any:
         found = getattr(self._bucket, name)
@@ -168,6 +173,10 @@ class _Link:
         async def call(*args: Any, **kwargs: Any) -> Any:
             if self.cut:
                 raise ConnectionError("kv is unreachable")
+            if self.failing is not None and kwargs.get("key") == self.failing[0]:
+                if self.failing[1] is not None:
+                    await self.failing[1].wait()
+                raise self.failing[2]()
             return await found(*args, **kwargs)
 
         return call
@@ -197,6 +206,8 @@ class _Pod:
         self.gate = gate
         self.answer_other = answer_other
         self.advanced: list[tuple[CutKey, CutStanding]] = []
+        #: set as the first advance begins
+        self.began = asyncio.Event()
         self.listed: list[CutKey] = []
         self.in_flight = 0
         self.most_in_flight = 0
@@ -207,6 +218,7 @@ class _Pod:
 
     async def _advance(self, cut: CutKey, standing: CutStanding) -> CutPosition:
         self.advanced.append((cut, standing))
+        self.began.set()
         self.in_flight += 1
         self.most_in_flight = max(self.most_in_flight, self.in_flight)
         try:
@@ -792,3 +804,50 @@ async def test_a_bound_that_is_not_above_zero_is_refused(tmp_path: Path) -> None
         lease = KVLease(None, bucket=cast(KvBucketLike, await _bucket()), pod_id="pod-a", expire_entries=True)
         with pytest.raises(ValueError, match=r"max_hold must be above zero"):
             CutClaims(lease, listing=volume.writer(), max_hold=timedelta(0))
+
+
+@in_virtual_time
+async def test_no_claim_of_a_pass_runs_after_one_claim_raises_and_the_pass_ends(tmp_path: Path) -> None:
+    """Flips if a pass whose claim raises leaves its other claims running: cobalt dev 2026-12-16, a NATS outage. One
+    claim's error ended the pass while the others ran on in the background with the pass's advance, which reads the
+    copy version the failed move pinned; the move let it go, a later move retired it, and the leftover claims then
+    built from its removed directory (1,174 FileNotFoundError in 8 s). Here the other claim's work waits on a gate
+    opened only after the pass has raised: nothing of it may run then, and its lease is let go with it."""
+    async with _volume(tmp_path) as volume:
+        bucket, gate = await _bucket(), asyncio.Event()
+        a = _Pod("pod-a", bucket, volume, gate=gate)
+        # the second cut's lease fails, by an error no claim contains, once the first cut's work has begun
+        a.link.failing = (cut_lease_key(_cut("MI")), a.began, lambda: ConnectionError("kv is unreachable"))
+        behind = {_cut("GA"): {"items": "i:9"}, _cut("MI"): {"items": "i:9"}}
+        with pytest.raises(ConnectionError, match="kv is unreachable"):
+            await a.pass_over(behind, concurrency=2)
+        assert a.advanced == [(_cut("GA"), NoFile())], "the first cut's work never began: the test proves nothing"
+        assert (a.claims.holding, a.in_flight) == ((), 0), "a claim of the failed pass still runs after it raised"
+        gate.set()
+        await asyncio.sleep(60)  # a minute of the loop's clock: anything left of the pass would run now
+        assert (a.listed, len(a.advanced)) == ([], 1), "a claim of the failed pass ran after it raised"
+        # its lease was let go as its work stopped: another pod takes the cut at once
+        (taken,) = await _Pod("pod-b", bucket, volume).pass_over({_cut("GA"): {"items": "i:9"}})
+    assert taken.outcome is Outcome.ADVANCED
+    assert volume.positions(_cut("GA")) == FileSetPositions(reached={"items": "i:9"})
+
+
+@in_virtual_time
+async def test_a_lease_that_cannot_be_taken_in_an_outage_fails_its_cut_alone_and_the_others_advance(
+    tmp_path: Path,
+) -> None:
+    """Flips if a ``KvError`` from one cut's lease (NATS unreachable, cobalt dev 2026-12-16) fails the whole pass
+    instead of that cut: the cut answers FAILED as its claim's failure (``FailedBy.CLAIM_READ``, the error as raised,
+    no work run for it, counted once), and the pass's other cuts advance."""
+    failed_before = _claims("failed")
+    async with _volume(tmp_path) as volume:
+        a = _Pod("pod-a", await _bucket(), volume)
+        a.link.failing = (cut_lease_key(_cut("MI")), None, lambda: KvError("nats: no servers available"))
+        behind = {cut: {"items": "i:9"} for cut in (_cut("GA"), _cut("MI"), _cut("AZ"))}
+        (ga, mi, az) = await a.pass_over(behind, concurrency=2)
+    assert (ga.outcome, az.outcome) == (Outcome.ADVANCED, Outcome.ADVANCED)
+    assert (mi.outcome, mi.failed_by) == (Outcome.FAILED, FailedBy.CLAIM_READ)
+    assert isinstance(mi.error, KvError) and "no servers available" in str(mi.error)
+    assert sorted(cut.cut for cut, _ in a.advanced) == ["AZ", "GA"], "work ran for the cut whose lease failed"
+    assert not a.claims.holding
+    assert _claims("failed") - failed_before == 1
