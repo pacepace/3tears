@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats: a change log read opens one consumer and fails once; it never reopens
+
+**Fixed** (owner-asked, cobalt dev 2026-12-16: NATS quiet for 10 days, then 5,326 warnings in the hour after the
+reopening read rolled -- consumer-assignment cleanup retries, 1-12 s `STREAM.INFO`, quorum loss, both servers pinned at
+2 cores on ~500 msg/s; `epoch.generation` calls `records_after` per key per change, so each follower made a consumer
+per key per change, and more on every stall). `NatsChangeLog.records_after` now opens exactly one consumer
+(`start_seq = seq + 1`, one replica in memory, heartbeats, flow controlled under the client's read windows as before)
+and closes it when the read ends. A read that cannot be read whole raises `KvError` "... ended early" once, naming
+the log, the key, how far it read and why -- a delivery lost (a skipped delivery number, or a heartbeat naming a
+delivery that never came), nothing delivered for three heartbeats (heartbeats alone are no progress), a flow control
+answer that could not be sent, or its new deadline (`read_deadline_seconds`, 60 s, over the deliveries; the create keeps
+its own per-operation deadline) -- and the caller's next pass reads again. It never returns a short list. Removed: the
+reopen loop, its pauses and cap (`NatsChangeLog`'s `reopen_pause_seconds`, `reopen_pause_max_seconds` and
+`max_reopens` keywords), and `NatsClient.reconnect_signal`, which only that loop read (a reconnect that lost deliveries
+shows as a lost delivery). Kept: the read windows byte bound, one-replica memory consumers, and the delete of a consumer
+whose create was abandoned at its deadline.
+
 ### epoch: a table follower runs its first quiet pass at start
 
 **Fixed** (cobalt dev, 2026-12-16). A fresh hub refused the access-shape prewarm (503) for about six hours after every
@@ -61,9 +78,8 @@ KV_aibots-epoch-changes held 279 consumers at 16:15:10Z, all inheriting the stre
 `records_after` bounded reads; 206 still there at 16:18:08Z past their 30 s inactive threshold; 574 "Internal
 subscription took too long", 310 "stream has NO quorum, stalled", 469 new stream leaders). Every consumer
 `_KeyWatchConsumer.open` makes (key watches and bounded reads) now asks `num_replicas=1` beside its memory storage, as
-nats.go's ordered consumers do, so none is its own 3-peer raft group. `NatsChangeLog.records_after` opens each
-replacement consumer after a pause (0.5 s, doubling to 5 s) instead of at once, and raises past 12 reopens in one read;
-three consumers in a row that take nothing still raise as before. A consumer create abandoned at its deadline is deleted
+nats.go's ordered consumers do, so none is its own 3-peer raft group. (The paced reopens this entry also added are gone:
+see "a change log read opens one consumer and fails once".) A consumer create abandoned at its deadline is deleted
 by name once the connection is back (bounded by the create's deadline, best effort, logged), so a late create does not
 leave an orphan.
 
@@ -121,12 +137,9 @@ per-connection `max_pending` of 64 MiB ("Slow Consumer Detected"), the clients r
 flight were lost, and each read waited forever, with no log line, on its surviving consumer's heartbeats).
 `records_after`'s consumer is now flow controlled, so the server holds at most its window unread for the read (2 MiB at
 first, at most 32 MiB in nats-server 2.14.2, under the 64 MiB cut); its flow control requests are answered (through
-`allow_responses`, which every pod grant carries; no new grant). A consumer that ends short -- the client reconnected
-(the read now takes the client's reconnect signal, new `NatsClient.reconnect_signal`), a delivery number was skipped,
-a heartbeat names a delivery that never came, or nothing was delivered for three heartbeats (15 s) -- is replaced by
-one reading from just past the last record taken; three in a row that take nothing (a refused reopen counts, tried
-again after 1 s) raise `KvError` "... ended early", naming the log, the key and how many records it read through which
-sequence. Records, order, the stop at `upto` and the absent-log errors are unchanged.
+`allow_responses`, which every pod grant carries; no new grant). A lost delivery or a stall now fails the read once
+(see "a change log read opens one consumer and fails once"); the reopening this entry first added is gone. Records,
+order, the stop at `upto` and the absent-log errors are unchanged.
 
 ### core, observe: stuck work is never silent; a claim held past its bound is handed back
 
