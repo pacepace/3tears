@@ -123,9 +123,11 @@ The unit calls run in the dims' judge phase after the rubric, under its one hold
 unit's call before the first is sent. A launch resolves and may select their judge configs as for any dimension. The
 launch floor still counts the rubric's calls alone. A run of a template with unit dimensions needs a judge and a kind a
 judge reads, and refuses output that renders no claim evidence. A unit dimension is calibrated through judge cases like
-any dimension: a case authored on it with one unit as its output (the `artifact` of `unit_judge_evidence`) asks the run's call on that unit,
-under the same label key and judge config. Not yet: re-judging a stored cell's lost units, the repeat, second-judge and
-temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units.
+any dimension: a case authored on it from the `artifact` and `case_material` `unit_judge_evidence` returns for one unit
+asks the run's call on that unit, under the same label key and judge config. People check its verdicts from the label
+queue and a blind read (#1566, above). Not yet: re-judging a stored cell's lost units, the repeat, second-judge and
+temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units or from people's
+labels of them.
 
 ### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
 

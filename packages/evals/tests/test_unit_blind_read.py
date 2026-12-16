@@ -181,7 +181,9 @@ async def test_criteria_of_whole_outputs_and_of_units_are_two_reads() -> None:
 
 async def test_a_pair_over_units_is_refused_saying_why_and_so_is_a_sitting() -> None:
     host, control = await _judged(*[[_case(n)] for n in range(4)])
+    assert control.template_id is not None
     template = off_loop(host.storage.load_template, control.template_id, SCOPE)
+    assert template is not None
     candidate = await stored_unit_run(
         host, template, [[_case(n)] for n in range(4)], candidate_model="test/other", over=control
     )
