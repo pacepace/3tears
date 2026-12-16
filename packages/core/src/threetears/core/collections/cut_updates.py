@@ -653,6 +653,7 @@ async def _write(
             reached=reached,
             # only when some table clears: a version without one crosses to the writer as it always did
             cleared=cleared or None,
+            data_version=choice.data_version,
         )
     except VersionOvertakenError as exc:
         # the writer refused the version (another writer listed it or a later one): not the cut's own build failing,
@@ -967,6 +968,15 @@ class VersionChoice:
     cut wrote only once :func:`update_set` returned, after every cut's note was announced: each of its own writes was
     read back once, one ``live.json`` a written cut. Told here, its index names the version before the note, and none
     is read back."""
+    data_version: int | None = None
+    """the caller's version of the data the version's rows are read at, listed with its files, its record and the
+    live chain (``FileSetWriter.write_version(data_version=)``, ``FileSetPositions.data_version``); None lists none (the
+    default).
+
+    WHY apart from :attr:`version` (owner-approved, cobalt dev 2026-12-16): a caller's number may name no data (a hand
+    rebuild's fresh number) and a listing's positions can move with no data change, so a check holding a cut's files to
+    a copy judged three hand-rebuilt reports (155 cuts, numbered 30186-30188 from a copy at data version 30151) as
+    files ahead of it for good. The data version names the data the files hold."""
 
 
 #: a set's pass's choice for each cut it writes (``update_set(choices=)``): asked with the cut and its live record as

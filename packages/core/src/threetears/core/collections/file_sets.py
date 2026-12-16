@@ -486,6 +486,7 @@ class FileSetWriter:
         *,
         data_time: datetime,
         reached: Mapping[str, str] | None = None,
+        data_version: int | None = None,
     ) -> FileSetVersion:
         """write the cut's full from every row it holds at ``version`` (its first version, or after a reset's clear),
         and make it the live chain alone. A table left out is empty.
@@ -502,15 +503,22 @@ class FileSetWriter:
         :param reached: source -> the opaque position the rows are at (:class:`FileSetPositions`), listed on the
             full, its record and the live chain; None lists none. A full has no ``start``: it holds every row.
         :ptype reached: Mapping[str, str] | None
+        :param data_version: the caller's version of the data the rows were read at
+            (:attr:`FileSetPositions.data_version`), listed on the full, its record and the live chain; None lists
+            none. Apart from ``version``: a caller may list files at a number that names no data (a hand rebuild's)
+        :ptype data_version: int | None
         :return: the version's record
         :rtype: FileSetVersion
         :raises VersionOvertakenError: (a ``ValueError``, from
             :mod:`~threetears.core.collections.file_set_files`) when the version is not after the live one
-        :raises ValueError: when the time is naive, or a position is not a short string (:func:`_crossing_positions`)
+        :raises ValueError: when the time is naive, a position is not a short string (:func:`_crossing_positions`), or
+            the data version is below 0
+        :raises TypeError: when the data version is not an int
         """
         stamp = file_set_time(data_time)
         _check_known(spec, rows)
         reached_pairs = _crossing_positions(spec, "reached", reached)
+        read_at = _crossing_data_version(spec, data_version)
         names = {name: f"f{index}" for index, name in enumerate(sorted(rows))}
         handed = {names[name]: table for name, table in rows.items()}
         job_tables = tuple(sorted(names.items()))
@@ -524,7 +532,8 @@ class FileSetWriter:
             stamp,
             spec.plans(),
             job_tables,
-            after=(reached_pairs,),
+            # the data version only when given, so a full without one crosses to the worker as it always did
+            after=(reached_pairs,) if read_at is None else (reached_pairs, read_at),
         )
 
     async def write_cut_full(
@@ -540,6 +549,7 @@ class FileSetWriter:
         produce: Callable[[tuple[str, ...]], Awaitable[Mapping[str, Any]]] | None = None,
         last_time: datetime | None = None,
         reached: Mapping[str, str] | None = None,
+        data_version: int | None = None,
     ) -> CutFull:
         """write a cut's full from the copy's own parts (a true cold start, or the rewrite after a reset's clear): the
         cut's rows of each copy table read by its scope in a worker (:func:`~threetears.core.collections.cut_fulls.
@@ -594,6 +604,9 @@ class FileSetWriter:
         :ptype last_time: datetime | None
         :param reached: source -> the position the rows are at (:meth:`write_full`'s)
         :ptype reached: Mapping[str, str] | None
+        :param data_version: the caller's version of the data the rows are read at (:meth:`write_full`'s); None lists
+            none
+        :ptype data_version: int | None
         :return: the record, what the read answered and cost, and the data time written
         :rtype: CutFull
         :raises VersionOvertakenError: when the version is not after the live one (:meth:`write_full`); it and a
@@ -653,7 +666,9 @@ class FileSetWriter:
             _check_same_copy_tables(before, after, plain)
             data_time = _full_time(read.newest_micros, last_time)
             try:
-                record = await self.write_full(after, version, rows, data_time=data_time, reached=reached)
+                record = await self.write_full(
+                    after, version, rows, data_time=data_time, reached=reached, data_version=data_version
+                )
             except VersionOvertakenError as refused:
                 # the refusal is the write's own, caught by its type as before; the read it follows still ran
                 CutFullSpent(read, read_cost).onto(refused)
@@ -681,6 +696,7 @@ class FileSetWriter:
         start: Mapping[str, str] | None = None,
         reached: Mapping[str, str] | None = None,
         cleared: Mapping[str, Sequence[Any]] | None = None,
+        data_version: int | None = None,
     ) -> FileSetVersion:
         """write ``version``'s delta, and the bundle and full it fills; a version already written is answered as it
         stands, nothing written again.
@@ -720,6 +736,10 @@ class FileSetWriter:
             column (every row), or of several widths (``arrow_keys.prefix_table_schema``, a delta file's cleared
             prefixes as ``delta_files.read_delta_key_rows`` answers them, given as they are); None clears none
         :ptype cleared: Mapping[str, Sequence[pyarrow.Table | SegmentRows]] | None
+        :param data_version: the caller's version of the data the version's rows were read at
+            (:attr:`FileSetPositions.data_version`), listed on every file the version writes, its record and the live
+            chain; None lists none
+        :ptype data_version: int | None
         :return: the version's record
         :rtype: FileSetVersion
         :raises LookupError: when the cut has no full yet
@@ -734,6 +754,7 @@ class FileSetWriter:
         clears = _check_cleared(spec, cleared or {})
         start_pairs = _crossing_positions(spec, "start", start)
         reached_pairs = _crossing_positions(spec, "reached", reached)
+        read_at = _crossing_data_version(spec, data_version)
         if start_pairs is not None:
             missing = sorted(set(dict(start_pairs)) - set(dict(reached_pairs or ())))
             if missing:
@@ -773,8 +794,15 @@ class FileSetWriter:
             spec.fan_out,
             spec.levels,
             spec.full_share,
-            # the clears only when given, so a version without one crosses to the worker as it always did
-            after=(start_pairs, reached_pairs, tuple(clear_names)) if clear_names else (start_pairs, reached_pairs),
+            # the clears and the data version only when given, so a version without them crosses to the worker as it
+            # always did
+            after=(
+                (start_pairs, reached_pairs, tuple(clear_names), read_at)
+                if read_at is not None
+                else (start_pairs, reached_pairs, tuple(clear_names))
+                if clear_names
+                else (start_pairs, reached_pairs)
+            ),
         )
 
     async def write_first(self, spec: FileSetSpec, version: int, tables: Mapping[str, Any]) -> FileSetVersion:
@@ -975,6 +1003,18 @@ def _crossing_positions(spec: FileSetSpec, what: str, given: Mapping[str, str] |
             if not 0 < len(text) <= _POSITION_TEXT_MAX:
                 raise ValueError(f"{where}: a {part} is 1 to {_POSITION_TEXT_MAX} characters, got {len(text)}")
     return tuple(sorted(given.items()))
+
+
+def _crossing_data_version(spec: FileSetSpec, given: int | None) -> int | None:
+    """the caller's data version as it crosses to the worker, checked: a whole number, not below 0 (a ``bool`` is no
+    version). None stays None (none listed). Checked here, before any job, so a refused call writes nothing."""
+    if given is None:
+        return None
+    if isinstance(given, bool) or not isinstance(given, int):
+        raise TypeError(f"file set {spec.set_name}/{spec.cut}: data_version is an int, got {type(given).__name__}")
+    if given < 0:
+        raise ValueError(f"file set {spec.set_name}/{spec.cut}: data_version is not below 0, got {given}")
+    return given
 
 
 async def _wait_out(work: asyncio.Future[Any]) -> None:

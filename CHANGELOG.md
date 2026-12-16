@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set's live chain records the data version its rows were read at
+
+**Added** (owner-approved, cobalt dev 2026-12-16: on roll 10 both replicas pinned data version 30151; recent_updates,
+demographic_analysis and race_detail, rebuilt by hand overnight (51, 52 and 52 cuts) at fresh numbers 30186-30188 from
+a copy at 30151, answered "files ahead" in the reports pod's files check for good, because one LSF table's mark had
+moved past the position the files recorded with no commit). A position is a writer's resume place and can move with no
+data change; a fresh number names no data. `FileSetWriter.write_full`, `write_cut_full` and `write_version`, and
+`cut_updates.VersionChoice`, take `data_version` (keyword, default None): the caller's version of the data the rows
+were read at, listed on every file the version writes, its record and the live chain (`live.json`) under
+`data_version`. `FileSetPositions.data_version` reads it back (None when not recorded, not compared), so
+`read_live_positions` and a record's `positions` answer it from the reads they make already; new
+`file_set_files.read_live_merged_listed` answers `read_live_merged`'s rows with the chain's `FileSetPositions` from the
+same one `live.json` read. Expand only: a write given none lists nothing new and crosses to the worker as before; a
+chain written without it (or by an older writer, whose entries a newer one carries as they are) reads None; an older
+reader ignores the key.
+
 ### observe: a stall's thread stacks no longer leave every thread's frames in a reference cycle
 
 **Fixed** (owner-approved, cobalt dev 2026-12-16: reports pods printed "Exception ignored while finalizing file
