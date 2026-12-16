@@ -83,6 +83,7 @@ from threetears.nats.kv import KvBucketLike
 
 from threetears.core.collections.shared_copy import KeyedRefusal, ruled_schema
 from threetears.core.collections import cut_updates as _cut_updates
+from threetears.core.collections import delta_list as _delta_list
 from threetears.core.collections.delta_list import (
     RecordedPosition,
     append_delta_list_job,
@@ -3355,6 +3356,77 @@ async def test_a_full_pinned_below_a_quiet_head_the_log_aged_past_with_no_list_i
     refused = await _checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, lists)
     _refusal(refused, "VA")
     assert isinstance(refused, FullBelowSetError) and dict(refused.floor) == {LSF_TABLE: floor}
+
+
+# -- one walk a move (cobalt dev 2026-12-16) ---------------------------------------------------------------------------
+#
+# After a cold start every claimed cut's full check of one move walked the same span (pin :945032 to head :1050406, about
+# 100k cleanup records) and judged it on the loop: 72 stalls in 2 minutes. Given the move's ``QuietSpans``, the span is
+# walked once and every other cut's check answered from it. Looked up when the test runs, so the module imports on the
+# code before it.
+
+#: the cuts of one move whose fulls are checked at one pin under one set position
+_MOVE_CUTS: Final = ("VA", "MD", "TX", "NC", "GA", "PA")
+
+
+async def _move_checked(
+    positions: FakeKvBucket, reached: Mapping[str, str], reader: _WalkedLog
+) -> list[FullBelowSetError | None]:
+    """rule 2's check of every cut of :data:`_MOVE_CUTS`, together as a move's claims run them, sharing one move's
+    answers: per cut, None when its full may be written, else its refusal."""
+    spans = _delta_list.QuietSpans()
+
+    async def checked(cut: str) -> FullBelowSetError | None:
+        try:
+            await _cut_updates.check_full(
+                cast(KvBucketLike, positions),
+                _spec(cut),
+                NoFile(),
+                dict(reached),
+                position_prefix=SET_POSITION_PREFIX,
+                reader=reader,
+                spans=spans,
+            )
+        except FullBelowSetError as error:
+            return error
+        return None
+
+    done = list(await asyncio.gather(*(checked(cut) for cut in _MOVE_CUTS)))
+    # and once more after the move's claims ran: answered from the same run
+    done.append(await checked(_MOVE_CUTS[0]))
+    assert spans.runs == 1 and spans.shared == len(_MOVE_CUTS), (spans.runs, spans.shared)
+    return done
+
+
+async def test_a_moves_fulls_at_one_pin_and_floor_walk_the_log_once(positions: FakeKvBucket) -> None:
+    """Flips if each of a move's fulls pinned below its set's quiet position walks the table's records for itself:
+    six cuts' checks (and a seventh after) at one pin and floor make one walk and one pair of keyed reads, and every
+    one is written, as each alone is. Fails on the code before it (cobalt dev 2026-12-16: a walk of ~100k records a
+    cut)."""
+    log, pin, _ = _quiet_set()
+    lsf_pin = {LSF_TABLE: pin[LSF_TABLE]}
+    floor = {LSF_TABLE: _written_after_the_floor(log, LSF_TABLE)}
+    await _hold_at(positions, floor)
+    reader = _WalkedLog(log)
+    assert await _move_checked(positions, lsf_pin, reader) == [None] * (len(_MOVE_CUTS) + 1)
+    assert reader.walks == [(LSF_TABLE, pin[LSF_TABLE], log.head())], reader.walks
+    assert reader.reads == [(LSF_TABLE,), (LSF_TABLE,)], reader.reads
+
+
+async def test_a_moves_fulls_below_a_record_of_their_table_are_each_refused_from_one_walk(
+    positions: FakeKvBucket,
+) -> None:
+    """Flips if the shared answer lets a full through that its own check refuses: a record of the table between the
+    pin and the floor refuses every cut's full, its floor named, from one walk."""
+    log, pin, _ = _quiet_set()
+    lsf_pin = {LSF_TABLE: pin[LSF_TABLE]}
+    log.add(LSF_TABLE, rows=[ChangedRow(ids=["x"])])
+    floor = {LSF_TABLE: _written_after_the_floor(log, LSF_TABLE)}
+    await _hold_at(positions, floor)
+    reader = _WalkedLog(log)
+    refused = await _move_checked(positions, lsf_pin, reader)
+    assert all(isinstance(each, FullBelowSetError) and dict(each.floor) == floor for each in refused), refused
+    assert len(reader.walks) == 1, reader.walks
 
 
 # -- a failed cut's record (the owner, 2026-12-09) ---------------------------------------------------------------------
