@@ -27,6 +27,17 @@ already cuts. Author a judge case on a unit dimension from both strings `unit_ju
 as the output and its `case_material` as the case material: a case over the cell's case material alone asks another
 question once the cell carries a unit material.
 
+### evals: a campaign whose results people rated assembles its bundle
+
+**Fixed:** a bundle's evidence manifest took each calibration rating's copy of what was rated
+(`CalibrationRating.rated`) as a plain value and raised `TypeError` on it, so a campaign with one rating that carries
+its content, as every rating `rate_result` writes normally does (a label from the label queue, a closed blind read), could
+not be assembled into a bundle or a report. The copy is now left out of the fingerprint: the rating's label key, which
+says which output on which criterion was rated, is in it and always was.
+
+**Consumers:** nothing to change. No stored fingerprint moves: a bundle over a rating carrying its content was never
+assembled, and one over ratings stored without it fingerprints as it did.
+
 ### evals: a run whose template declares unit dimensions can be re-judged
 
 **Fixed:** a launch records the judge of each unit dimension (`EvalTemplate.unit_rubric`, #1552) beside the rubric

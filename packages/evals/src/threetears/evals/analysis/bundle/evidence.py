@@ -706,7 +706,6 @@ _RATING: Final[Mapping[str, Any]] = dict.fromkeys(
         "rater_kind",
         "scale",
         "score",
-        "rated",
         "rated_withheld",
         "output_fingerprint",
         "criterion_fingerprint",
@@ -719,6 +718,10 @@ _RATING_NOT: Final[Mapping[str, str]] = {
     "schema_minor": "the shape the store wrote it in",
     "scope_id": "stated once, in the declaration",
     "reason": "the rater's prose about the score; the score is the evidence",
+    "rated": (
+        "a copy of what was rated, for a judge case to be frozen from: which output and criterion it was is the "
+        "label key's two fingerprints, which are evidence, and no reading of a bundle reads the copy"
+    ),
     "source": "where the person gave it: provenance of the relay, not what they gave",
     "collected_by": "who relayed it: provenance of the relay, not what they gave",
     "rated_at": "when it was given; a rating given again replaces the one it restates",
