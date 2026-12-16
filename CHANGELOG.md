@@ -53,7 +53,9 @@ wipe, its deletes and its campaign exports do not know the type and leave such d
 newest build. It lists, opens, serves and answers a blind read over units, and closes one without writing its ratings,
 each listed as not written; closing it again on this build writes them. It runs a judge case of a unit as one of a whole
 output, and its trials say so: run a judge campaign over unit cases on this build. Its boot lists the unit cases this
-build seeded under `needs_reset` and writes none of them.
+build seeded under `needs_reset` and writes none of them. A unit result `.26` or `.27` stored over a case material or
+subject with whitespace at its ends cannot be labelled or blind-read on this build, since its label key is over the
+untrimmed text: run the template again.
 
 **Consumers:** a judge case on a unit dimension that `discodon-search-extract.26` or `.27` stored does not say it is of
 a unit, so it is read as a case of a whole output: its runs, recorded again or not, give a profile for whole outputs,
