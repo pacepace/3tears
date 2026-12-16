@@ -1436,7 +1436,7 @@ def transport_param(value: Any) -> Any:
 
     The one owner of that form: :class:`~threetears.core.backends.nats_proxy.NatsProxyL3Backend`
     sends every parameter through it, and :func:`transport_params_bytes` sizes a statement by it,
-    so what is measured is what is sent. A UUID, datetime, date or Decimal becomes its string and bytes
+    so what is measured is what is sent. A UUID, datetime or Decimal becomes its string and bytes
     become ``\\x``-prefixed hex, two characters a byte. A list or tuple is an array parameter
     (``= ANY($1::uuid[])``, ``unnest($1::timestamptz[])``) and is converted element by element, at
     every depth, into a list, so the broker can restore each element as it restores a scalar.
@@ -1451,8 +1451,7 @@ def transport_param(value: Any) -> Any:
         result: Any = [transport_param(element) for element in value]
     elif isinstance(value, UUID):
         result = str(value)
-    elif isinstance(value, (datetime, date)):
-        # an instant and a calendar date each cross as their ISO text
+    elif isinstance(value, datetime):
         result = value.isoformat()
     elif isinstance(value, Decimal):
         result = str(value)

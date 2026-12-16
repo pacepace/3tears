@@ -155,8 +155,10 @@ class TestReadingAFloat:
 
 
 class TestTheRail:
-    def test_a_date_parameter_travels_as_its_iso_text(self) -> None:
-        assert schema_sql.transport_param(date(2026, 11, 3)) == "2026-11-03"
+    def test_a_date_parameter_is_left_for_the_rail_to_write(self) -> None:
+        # the rail's own encoder writes a date as its ISO text, and its Arrow door sends a date column as JSON
+        # text because the value is still a date here
+        assert schema_sql.transport_param(date(2026, 11, 3)) == date(2026, 11, 3)
 
     def test_the_rail_answers_a_date_as_text_and_a_float_as_a_number(self) -> None:
         assert rail_text(DATE_TYPE) is True

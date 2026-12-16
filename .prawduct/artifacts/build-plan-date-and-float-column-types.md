@@ -90,7 +90,8 @@ key, a bucket hash input or a set-filter operand.
 Wrong for a date or a float today because an unlisted tag falls to a text default; each gets a failing test first:
 
 1. `backends/schema_sql.py`: `_SQL_CASTS` (falls to `text`), `decode_l2_value`, `normalize_write_value`,
-   `normalize_read_value`, `_ARRAY_TYPES` (date only), `transport_param` (a `date` after the `datetime` branch).
+   `normalize_read_value`, `_ARRAY_TYPES` (date only). `transport_param` is left alone: the rail's encoder already
+   writes a date as ISO text, and its Arrow door picks a date column out by the value still being a date.
 2. `backends/sqlite_file.py`: `_decl_for` (falls to `TEXT`; a float needs `REAL`, a date its own declared type and
    converter), `_bound` (an explicit `date` adapter after the `datetime` check).
 3. `collections/copy_follower.py` `typed_text` (returns the text).
