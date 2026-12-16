@@ -589,7 +589,9 @@ def author_judge_case(
     :raises ValidationFailedError: The template has no such rubric dimension, or its scale cannot hold the verdict
         (naming both), or the case is otherwise not one a judge reads.
     """
-    criteria = {dim.name: dim for dim in criterion_template.rubric}
+    # A unit dimension is calibrated as any dimension is: a case's output is one unit as its judge reads it
+    # (``unit_judge_evidence(...).artifact``: its segments, each under its tags), read against the case material.
+    criteria = {dim.name: dim for dim in (*criterion_template.rubric, *criterion_template.unit_rubric)}
     dim = criteria.get(criterion)
     if dim is None:
         raise ValidationFailedError(

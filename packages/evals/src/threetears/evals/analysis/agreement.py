@@ -209,6 +209,35 @@ def judge_key(result: ResultView, dim: str) -> JudgeKey | None:
     )
 
 
+def unit_judge_keys(result: ResultView, dim: str) -> list[JudgeKey]:
+    """The judges behind a cell's rate on a unit dimension: one key per judge that scored any of its units.
+
+    Each unit's call is the dimension's ordinary rubric call over one unit, so its key is a rubric dimension's: the
+    dimension, its scale, the served model, the config that asked every unit, the temperature and settings. A cell
+    whose units two judges scored (a fallback model served a retry) names both, so its arm carries the weaker tier.
+
+    :param result: The result.
+    :param dim: The unit dimension.
+    :return: The keys, in the order the units first name them; empty where the cell holds no scored unit.
+    """
+    scores = result.unit_scores.get(dim)
+    if scores is None:
+        return []
+    keys = [
+        JudgeKey(
+            dim,
+            unit.score.scale,
+            unit.score.served_model,
+            scores.judge_config_id,
+            unit.score.judge_temperature,
+            sent_settings_key(unit.score.judge_sent_settings),
+        )
+        for unit in scores.units
+        if unit.score is not None
+    ]
+    return list(dict.fromkeys(keys))
+
+
 def claim_judge_keys(result: ResultView, reading: str, *, criterion: str) -> list[JudgeKey]:
     """The judges behind a cell's value on a claim reading: one key per judge whose calls decided its claims.
 
@@ -1430,6 +1459,7 @@ __all__ = [
     "judge_key",
     "judge_key_of",
     "judge_self_agreement",
+    "unit_judge_keys",
     "judge_sort_key",
     "person_scores_by_result",
     "second_judge_group",

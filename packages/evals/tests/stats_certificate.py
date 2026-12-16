@@ -100,6 +100,7 @@ DECIDES = (
     _EVALS + "kernel/metrics.py",
     _EVALS + "kernel/scoring.py",
     _EVALS + "kernel/claims/readings.py",
+    _EVALS + "kernel/unit_rubric.py",
     _EVALS + "analysis/reporting.py",
     _EVALS + "analysis/confusion.py",
     # a claim read's draw, interval and lean test

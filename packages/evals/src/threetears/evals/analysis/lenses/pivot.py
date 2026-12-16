@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 from pydantic import Field
 
 from threetears.evals.kernel.claims.readings import describe_claim_reading
+from threetears.evals.kernel.unit_rubric import describe_unit_dim_reading
 from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.host.profile import HostProfile
@@ -281,9 +282,12 @@ class PivotTable(EvalBaseModel):
 
 def _row_scale(record: ScoreRecord) -> str | None:
     """What a row's value is on, for the pooling rule: its rubric scale, or, for a claim reading, the reading itself
-    (``claim:<reading>``), which no other reading shares; None for a row with neither."""
+    (``claim:<reading>``), or for a unit dimension's reading the reading itself (``unit:<reading>``), which no other
+    reading shares; None for a row with neither."""
     if record.instrument is not None:
         return f"claim:{record.rubric_dim}"
+    if record.unit_dim is not None:
+        return f"unit:{record.rubric_dim}"
     return record.rubric_scale
 
 
@@ -763,6 +767,10 @@ def compute_pivot(
         scale = table_scales.pop()
         if scale in SCALES:
             measure = measure.model_copy(update={"value_range": SCALES[scale].value_range})
+        elif scale.startswith("unit:"):
+            # A table of one unit reading is that reading: the rate's 0 to 1, or none for its count.
+            name, dim = min((r.rubric_dim or "", r.unit_dim or "") for r in selected if r.unit_dim is not None)
+            measure = measure.model_copy(update={"value_range": describe_unit_dim_reading(name, dim=dim).value_range})
         else:
             # A table of one claim reading is that reading: its range is the reading's own, a share's 0 to 1 or none
             # for a per-unit rate, never a rubric scale's.

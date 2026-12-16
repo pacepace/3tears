@@ -424,6 +424,13 @@ _CLAIM_CUT: Final[Mapping[str, Any]] = {
     "segments": _Each({"unit": _AS_STORED, "tags": _AS_STORED}),
 }
 
+#: What a unit dimension's judge left on a cell: the cut, what asked, and each unit's score, can't-tell or failure.
+_UNIT_DIM_SCORES: Final[Mapping[str, Any]] = {
+    "segmentation": _AS_STORED,
+    "judge_config_id": _AS_STORED,
+    "units": _Each({"unit": _AS_STORED, "score": _SCORE, "cannot_tell": _AS_STORED, "error": _AS_STORED}),
+}
+
 #: A result's evidence: what its trial recorded, as the readers read it. Each is a stored value, copied from the
 #: result and never recomputed (:meth:`~threetears.evals.kernel.result_reading.ResultReading.of`).
 _RESULT: Final[Mapping[str, Any]] = {
@@ -484,6 +491,8 @@ _RESULT: Final[Mapping[str, Any]] = {
     "claim_failures": _AS_STORED,
     # Left out while unset, so naming it moves no fingerprint of a result stored before cuts were recorded.
     "claim_cut": _CLAIM_CUT,
+    # What each unit dimension's judge left on each unit, its readings computed from it; left out while empty.
+    "unit_scores": _Keyed(_UNIT_DIM_SCORES),
     "usage": _Each(_USAGE),
     "latency": _LATENCY,
     "async_deliveries": _Each(_DELIVERY),

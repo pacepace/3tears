@@ -2012,6 +2012,66 @@ def _refuse_claim_names_shared(template: EvalTemplate) -> None:
         declared_name(noun, what=f"the unit of claim criterion {criterion!r}")
 
 
+#: The suffix of the reading that counts the units a unit dimension scored on a cell: ``<dim>_units``.
+UNIT_COUNT_SUFFIX: Final = "_units"
+
+
+def unit_dim_reading_names(dim: str) -> tuple[str, str]:
+    """The readings a unit-scoped rubric dimension gives, ranked first: its rate over units, and their number.
+
+    :param dim: The dimension's name.
+    :return: ``(dim, dim + "_units")``.
+    """
+    return dim, f"{dim}{UNIT_COUNT_SUFFIX}"
+
+
+def _refuse_unit_rubric_misfit(template: EvalTemplate) -> None:
+    """Refuse a unit dimension that is not pass/fail, that is a boundary dimension, or whose name, or a name its
+    readings take, another holds.
+
+    :param template: The template.
+    :raises ValueError: A unit dimension is ordinal, or a boundary dimension; or one of its reading names is a rubric dimension's, another unit
+        dimension's, or a claim criterion's name or one a criterion's readings own (``<criterion>_...``).
+    """
+    for dim in template.unit_rubric:
+        if dim.scale != "pass_fail":
+            raise ValueError(
+                f"unit dimension {dim.name!r} is {dim.scale}; a unit dimension reads as the share of a cell's units "
+                "that pass, so it is pass_fail"
+            )
+        if dim.axis != "capability":
+            # Its rate is ranked as a gain; held as a guardrail it would need a design of its own, so it is refused
+            # rather than read as a gain.
+            raise ValueError(
+                f"unit dimension {dim.name!r} is a boundary dimension; a unit dimension's rate is read as a capability, "
+                "and a boundary unit dimension is not supported yet: declare it on the rubric, or as capability"
+            )
+    rubric = {dim.name for dim in template.rubric}
+    criteria = [criterion.name for criterion in template.claim_criteria]
+    seen: dict[str, str] = {}
+    for dim in template.unit_rubric:
+        for name in unit_dim_reading_names(dim.name):
+            holder = (
+                f"rubric dimension {name!r}"
+                if name in rubric
+                else f"unit dimension {seen[name]!r}"
+                if name in seen
+                else next(
+                    (
+                        f"claim criterion {criterion!r}"
+                        for criterion in criteria
+                        if name == criterion or name.startswith(f"{criterion}_")
+                    ),
+                    None,
+                )
+            )
+            if holder is not None:
+                raise ValueError(
+                    f"unit dimension {dim.name!r} reads as {name!r}, which {holder} already takes; rename one"
+                )
+            seen[name] = dim.name
+
+
 class EvalTemplate(DurableDocumentModel):
     """Abstract scenario blueprint — subject-agnostic, domain-level.
 
@@ -2182,6 +2242,20 @@ class EvalTemplate(DurableDocumentModel):
             "unit. Read by no judge, simulator or candidate, so naming a unit changes nothing a run measures."
         ),
     )
+    # The rubric dimensions judged once per unit of the host's cut (#1552), in the judge phase beside the rubric. Written
+    # only when one is declared, so a template without one is stored, digested and measured exactly as before.
+    unit_rubric: list[RubricDim] = Field(
+        default_factory=list,
+        exclude_if=lambda dims: not dims,
+        description=(
+            "Rubric dimensions judged once per unit of the cut the kind renders as its claim evidence "
+            "(`ClaimEvidence.segments`, each segment's `unit`): the judge is shown one unit's segments, each with its "
+            "tags, and the cell's case material, and answers pass or fail. Each reads as the share of a cell's units "
+            "that pass, with the number of units (`<name>_units`), never in the composite or a trial's pass; a cell "
+            "with no unit carries no reading. pass_fail only. Each name is unique in the template, as are the names "
+            "of its readings. Empty (the default) judges no unit."
+        ),
+    )
     # What a page calls each stratum: presentation only, like `goal_check_names`.
     stratum_names: dict[str, str] = Field(
         default_factory=dict,
@@ -2310,6 +2384,7 @@ class EvalTemplate(DurableDocumentModel):
                 f"stratum_names gives {', '.join(map(repr, twice))} to more than one stratum; name each stratum apart"
             )
         _refuse_claim_names_shared(self)
+        _refuse_unit_rubric_misfit(self)
         return self
 
 
@@ -8943,6 +9018,84 @@ class JudgeCutShort(EvalDocumentModel, CoreShapeModel):
         return self.stop_reason in _OUT_OF_ROOM_STOP_REASONS
 
 
+class UnitScore(CoreShapeModel):
+    """One unit of a cell, as a unit-scoped rubric dimension's judge left it (``EvalTemplate.unit_rubric``).
+
+    Exactly one of three: the judge's score (``score``); its answer that the unit's evidence does not let it score
+    the dimension (``cannot_tell``); or why no answer came back (``error``: the call failed, was cut off with its cell,
+    or was not asked because the run's cost cap set the phase aside).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    unit: int = Field(ge=0, description="The unit's index in the cell's cut (``Segment.unit``).")
+    score: RubricScore | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The judge's score of the unit: 1 (pass) or 0 (fail). None (left out) where it gave none.",
+    )
+    cannot_tell: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The judge's reason, where it answered the unit's evidence does not let it score the dimension.",
+    )
+    error: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Why no answer came back for the unit: the call failed, was cut off, or was never asked.",
+    )
+
+    @model_validator(mode="after")
+    def _one_answer(self) -> Self:
+        """Refuse a unit holding other than exactly one of a score, a can't-tell and an error.
+
+        :raises ValueError: That.
+        """
+        held = [name for name in ("score", "cannot_tell", "error") if getattr(self, name) is not None]
+        if len(held) != 1:
+            raise ValueError(
+                f"unit {self.unit} holds {held or 'nothing'}; a unit holds exactly one of a score, a can't-tell and an "
+                "error"
+            )
+        return self
+
+
+class UnitDimScores(CoreShapeModel):
+    """What a unit-scoped rubric dimension's judge left on one cell: one :class:`UnitScore` per unit of its cut.
+
+    Its readings are computed on read (:func:`~threetears.evals.kernel.unit_rubric.projected_unit_dim_readings`), never stored:
+    the share of the units scored that pass, and their number. A cell whose cut holds no unit holds none here and
+    carries no reading, never 0.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    segmentation: str = Field(
+        min_length=1,
+        description="The host's name for the cut the units are the units of (``ClaimEvidence.segmentation``): it sets "
+        "the denominator, so two cuts are two definitions of the dimension's rate.",
+    )
+    judge_config_id: str = Field(
+        min_length=1,
+        description="What asked every unit: the dimension's judge config id with its reply format, or the built-in "
+        "prompt's identity, as ``EvalResult.judge_config_ids`` names a rubric dimension's.",
+    )
+    units: tuple[UnitScore, ...] = Field(
+        default=(),
+        description="One entry per unit of the cut, in unit order (0..n-1). Empty: the cut holds no unit.",
+    )
+
+    @model_validator(mode="after")
+    def _every_unit_once(self) -> Self:
+        """Refuse units not numbered 0..n-1 in order.
+
+        :raises ValueError: That.
+        """
+        if (held := [unit.unit for unit in self.units]) != list(range(len(held))):
+            raise ValueError(f"a unit dimension's units are numbered 0..n-1 in order, once each; these are {held}")
+        return self
+
+
 #: The namespace every cell's result id is derived in (:func:`cell_result_id`). Fixed for good: moving it would give
 #: a cell already stored a second id, and a run taken up again would store that cell twice.
 CELL_RESULT_ID_NAMESPACE: Final[uuid.UUID] = uuid.UUID("778b48f2-51f2-4df1-b16d-421357a77583")
@@ -9470,6 +9623,17 @@ class EvalResult(CoreDocumentModel):
             "before the cut was recorded, whose tallies pool with nothing until a re-measure records it from the trace."
         ),
     )
+    # Unit-scoped rubric dimensions (#1552): what each one's judge left on each unit of the cell's cut. Left out of the
+    # document while empty, so a result no unit dimension judged is stored as before.
+    unit_scores: dict[DimName, UnitDimScores] = Field(
+        default_factory=dict,
+        exclude_if=lambda scores: not scores,
+        description=(
+            "unit dimension (EvalTemplate.unit_rubric) -> what its judge left on each unit of the cell's cut, one "
+            "judge call per unit: what the dimension's rate over units is computed from. A unit's failure is that "
+            "unit's, never a judge_error. Empty when no unit dimension judged the cell."
+        ),
+    )
     claim_rescores: list[ClaimRescore] = Field(
         default_factory=list,
         exclude_if=lambda rescores: not rescores,
@@ -9556,6 +9720,17 @@ class EvalResult(CoreDocumentModel):
                 f"claim criteria {', '.join(map(repr, moved))} are tallied under another fingerprint than the cell "
                 "recorded for them"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _unit_scores_are_their_dimensions(self) -> Self:
+        """Refuse a unit's score given on another dimension than the one it is stored under.
+
+        :raises ValueError: That, naming both.
+        """
+        for dim, scores in self.unit_scores.items():
+            if stray := sorted({unit.score.dim for unit in scores.units if unit.score is not None} - {dim}):
+                raise ValueError(f"unit dimension {dim!r} holds scores given on {', '.join(map(repr, stray))}")
         return self
 
     def judge_score(self, dim: str) -> RubricScore | None:
@@ -9905,6 +10080,10 @@ __all__ = [
     "SecondJudgeScore",
     "SecondJudging",
     "RubricScore",
+    "UNIT_COUNT_SUFFIX",
+    "UnitDimScores",
+    "UnitScore",
+    "unit_dim_reading_names",
     "RunCompleteness",
     "RunLifetime",
     "SchemaVersion",

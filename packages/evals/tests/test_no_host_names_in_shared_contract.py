@@ -556,6 +556,9 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # where its price came from and the ledger stores that, so a provider name arriving here would
     # be one host's pricing claimed for every host's dollars.
     "kernel/usage_capture.py",
+    # A unit dimension's judge evidence and readings: segments, units and tags are the host's, opaque here, so the
+    # module names no host.
+    "kernel/unit_rubric.py",
     # Which build of the engine is installed, from its own distribution metadata: the engine's own name only.
     "kernel/build_stamp.py",
     # A stored result as the engine's readers read it, and the protocol a result and its reading share: the

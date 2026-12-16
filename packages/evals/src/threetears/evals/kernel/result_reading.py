@@ -35,6 +35,7 @@ if TYPE_CHECKING:
         CellTermination,
         ClaimCut,
         ClaimTally,
+        UnitDimScores,
         ClientRequestSettings,
         ConversationStopCause,
         EvalResult,
@@ -450,6 +451,8 @@ class ResultView(Protocol):
     def claim_cut(self) -> ClaimCut | None: ...
     @property
     def claim_fingerprints(self) -> Mapping[str, str]: ...
+    @property
+    def unit_scores(self) -> Mapping[str, UnitDimScores]: ...
     @property
     def candidate_error(self) -> str | None: ...
     @property
@@ -913,6 +916,8 @@ class ResultReading:
     claim_cut: ClaimCut | None
     #: The definition each claim criterion the cell was due was graded under, tallied or lost: what pooling keys on.
     claim_fingerprints: Mapping[str, str]
+    #: What each unit dimension's judge left on each unit of the cut (frozen stored models).
+    unit_scores: Mapping[str, UnitDimScores]
     candidate_error: str | None
     candidate_code_raised: bool | None
     infra_error: str | None
@@ -997,6 +1002,7 @@ class ResultReading:
             claim_failures=held.mapping(result.claim_failures, texts),
             claim_cut=result.claim_cut,
             claim_fingerprints=held.mapping(result.claim_fingerprints, texts),
+            unit_scores=held.mapping(result.unit_scores, texts),
             candidate_error=result.candidate_error,
             candidate_code_raised=result.candidate_code_raised,
             infra_error=result.infra_error,
