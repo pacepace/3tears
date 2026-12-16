@@ -1862,10 +1862,12 @@ async def test_a_rebuild_reads_tables_and_states_at_once_within_its_streams_and_
     assert _held(tmp_path, "tallies") == _sorted(tallies)
     manifest = current_full_manifest(tmp_path)
     assert manifest is not None and len(manifest.tables["votes"].parts) == 12
+    # a part's own statement: the order of the states it was dealt on a hashed lead (no whole read issues it; its rows
+    # come a state at a time, as a whole read's do), a range of states on an ordered one
     split = [
         statement
         for statement in l3.statements
-        if "DISTINCT" not in statement and ("ANY" if yugabyte else "<=") in statement
+        if ("unnest(" in statement if yugabyte else "DISTINCT" not in statement and "<=" in statement)
     ]
     if streams > 1:
         assert split, "a table past one page is read in parts by its states"

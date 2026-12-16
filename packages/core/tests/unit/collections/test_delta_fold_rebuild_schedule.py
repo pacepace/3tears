@@ -28,6 +28,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
+from threetears.core.backends.protocol import L3Page  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable, RebuildConcurrency  # noqa: E402
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema  # noqa: E402
@@ -52,10 +53,12 @@ _Args = TypeVarTuple("_Args")
 
 @dataclass(frozen=True)
 class _Shape:
-    """a fake table: each state's rows; ``led`` when its state leads its key (split past its first page)."""
+    """a fake table: each state's rows; ``led`` when its state leads its key (split past its first page); ``note``
+    the bytes of text a row holds besides, for a table of wide rows."""
 
     states: tuple[int, ...]
     led: bool = True
+    note: int = 0
 
     @property
     def rows(self) -> int:
@@ -86,6 +89,7 @@ def _schema(name: str, shape: _Shape) -> TableSchema:
             Column("state", STRING_TYPE),
             Column("geo_id", BIGINT_TYPE),
             Column("votes", BIGINT_TYPE, nullable=True),
+            Column("note", STRING_TYPE, nullable=True),
         ],
         l1_eviction=TEST_L1_TABLE,
         delta_files=True,
@@ -94,7 +98,7 @@ def _schema(name: str, shape: _Shape) -> TableSchema:
 
 def _rows(shape: _Shape) -> list[dict[str, Any]]:
     return [
-        {"state": f"S{state:02d}", "geo_id": state * 1000 + geo, "votes": geo}
+        {"state": f"S{state:02d}", "geo_id": state * 1000 + geo, "votes": geo, "note": "n" * shape.note}
         for state, rows in enumerate(shape.states)
         for geo in range(rows)
     ]
@@ -170,9 +174,10 @@ class _VirtualLoop(asyncio.SelectorEventLoop):
 
 @dataclass(frozen=True)
 class _Statement:
-    """a statement the fake L3 answered: its table and its virtual start and end."""
+    """a statement the fake L3 answered: its table, its text, and its virtual start and end."""
 
     table: str
+    query: str
     start: float
     end: float
 
@@ -184,11 +189,14 @@ class _TimedL3(ThreadedDuckDB):
         conn = duckdb.connect()
         for name, shape in tables.items():
             key = "state, geo_id" if shape.led else "geo_id, state"
-            conn.execute(f"CREATE TABLE {name} (state VARCHAR, geo_id BIGINT, votes BIGINT, PRIMARY KEY ({key}))")
+            conn.execute(
+                f"CREATE TABLE {name} (state VARCHAR, geo_id BIGINT, votes BIGINT, note VARCHAR, PRIMARY KEY ({key}))"
+            )
             conn.register("held", pa.Table.from_pylist(_rows(shape)))
             conn.execute(f"INSERT INTO {name} SELECT * FROM held")  # noqa: S608 - the test's own names
             conn.unregister("held")
         super().__init__(conn)
+        self.shapes = tables
         self.statements: list[_Statement] = []
 
     async def fetch(self, query: str, /, *params: Any) -> list[dict[str, Any]]:
@@ -205,8 +213,23 @@ class _TimedL3(ThreadedDuckDB):
         await asyncio.sleep(max(answer.num_rows, 1) * _ROW_SECONDS)
         named = re.search(r'FROM\s+"?(\w+)"?', query)
         assert named is not None, query
-        self.statements.append(_Statement(named.group(1), start, loop.time()))
+        self.statements.append(_Statement(named.group(1), query, start, loop.time()))
         return answer
+
+
+#: the bytes a row of the capped L3's reply takes, and the cap it announces: a page after the first then asks for
+#: 100 rows (keyset sizes it to 80% of the cap at the first page's bytes a row), ten times the first page's
+_ROW_BYTES = 100
+_REPLY_CAP = 12_500
+
+
+class _CappedL3(_TimedL3):
+    """the timed L3 as the rail's broker answers a keyset page: with its reply's bytes and the cap it cuts a reply at,
+    so the read sizes each page after the first to the cap, as a pod's read of L3 does."""
+
+    async def fetch_arrow_page(self, query: str, /, *params: Any, types: Mapping[str, Any]) -> L3Page:
+        rows = await self.fetch_arrow(query, *params, types=types)
+        return L3Page(rows=rows, truncated=False, reply_bytes=rows.num_rows * _ROW_BYTES, reply_cap=_REPLY_CAP)
 
 
 class _Generations:
@@ -236,20 +259,21 @@ def _in_flight(statements: Sequence[_Statement], at: float) -> list[_Statement]:
     return [each for each in statements if each.start <= at < each.end]
 
 
-async def _rebuilt(root: Path) -> _TimedL3:
-    l3 = _TimedL3(_TABLES)
+async def _rebuilt(root: Path, l3: _TimedL3 | None = None) -> _TimedL3:
+    l3 = _TimedL3(_TABLES) if l3 is None else l3
+    tables = l3.shapes
     workers = ProcessWorkers(workers=1, name="test rebuild schedule")
     folds = DeltaFolds(
         root,
-        [FoldedTable.of(_schema(name, shape), scope=_SCOPE if shape.led else None) for name, shape in _TABLES.items()],
+        [FoldedTable.of(_schema(name, shape), scope=_SCOPE if shape.led else None) for name, shape in tables.items()],
         retention="delete",
         copies=NO_COPIES,
         workers=workers,
         rebuild=_SHAPE,
     )
     try:
-        rebuilt = await folds.start(l3, _Generations(list(_TABLES)), changes=_Log(), version=9, page_size=_PAGE)
-        assert sorted(rebuilt) == sorted(_TABLES)
+        rebuilt = await folds.start(l3, _Generations(list(tables)), changes=_Log(), version=9, page_size=_PAGE)
+        assert sorted(rebuilt) == sorted(tables)
     finally:
         await folds.close()
         await workers.close()
@@ -298,3 +322,119 @@ def test_the_rebuild_keeps_its_streams_busy_and_reads_a_small_table_first(tmp_pa
     assert manifest is not None
     for name, shape in _TABLES.items():
         assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
+
+
+class _HashedLeadL3(_TimedL3):
+    """the timed L3 as YugabyteDB, whose keyset read walks a hashed lead: a page holds one state's rows, then a few
+    states' at a time."""
+
+    async def fetch(self, query: str, /, *params: Any) -> list[dict[str, Any]]:
+        if query.startswith("SELECT version()"):
+            return [{"v": "PostgreSQL 15.12-YB-2025.1.0.0-b0"}]
+        return await super().fetch(query, *params)
+
+
+def _files_read(caplog: pytest.LogCaptureFixture) -> dict[str, int]:
+    """the files each table's read from L3 was written to, by table: one a read."""
+    return {
+        record.__dict__["extra_data"]["table"]: record.__dict__["extra_data"]["streams"]
+        for record in caplog.records
+        if record.getMessage() == "a table read from L3 for its full's rebuild"
+    }
+
+
+@pytest.mark.parametrize("l3", [_CappedL3, _TimedL3, _HashedLeadL3])
+def test_a_small_table_is_read_whole_and_one_that_goes_on_is_cut_about_a_part_a_state(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, l3: type[_TimedL3]
+) -> None:
+    """Flips if a small table whose first page holds several states is cut past its first pages, or if a big one whose
+    first states are small is cut into a few big parts. Each part is a statement, a file and a split of its own: cut
+    so, a 20,000-row table was read in 49 reads and the six streams' read of the speed test's tables ran slower than one
+    stream's (brooks-nuc, 2026-12-16: 0.72-0.81x). What a page after the first holds is the L3's, so each kind is read:
+    one that names its reply cap (a page of 100 rows here), one that names none (10), and a hashed lead (a few states').
+
+    The probe ends at 50 pages' rows, 500 here: ``few`` (56 states, 448 rows) ends in it and is one file, though
+    on the hashed lead each of its states is a page; ``skewed`` (small first
+    states, then 24 of 100 rows) goes on past it, at least 18 of its states whole, each a part: never a few read alone at
+    the end (run 18: 254 s); ``b_big``, whose first page lies inside one state, is cut past its first page."""
+    tables = {"few": _Shape((8,) * 56), "skewed": _Shape((3,) * 4 + (100,) * 24), "b_big": _Shape((40,) * 12)}
+    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
+
+    asyncio.run(_rebuilt(tmp_path, l3(tables)), loop_factory=_VirtualLoop)
+
+    files = _files_read(caplog)
+    assert files["few"] == 1, files
+    assert files["skewed"] >= 18, files
+    assert files["b_big"] >= 12, files
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    for name, shape in tables.items():
+        assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
+
+
+class _ShortPagesL3(_TimedL3):
+    """the timed L3 behind a broker that cuts every page a row short and says so: a page inside one state looks short,
+    as a versioned table's does once its gone keys are dropped."""
+
+    keeps = _PAGE - 1
+
+    async def fetch_arrow_page(self, query: str, /, *params: Any, types: Mapping[str, Any]) -> L3Page:
+        rows = await self.fetch_arrow(query, *params, types=types)
+        return L3Page(rows=rows.slice(0, self.keeps), truncated=rows.num_rows > self.keeps, reply_bytes=0)
+
+
+class _SparsePagesL3(_ShortPagesL3):
+    """the same, each page one row: a versioned table most of whose keys are gone."""
+
+    keeps = 1
+
+
+@pytest.mark.parametrize(
+    ("l3", "states", "most"),
+    [
+        pytest.param(_ShortPagesL3, (400,) * 12, 6, id="a-first-page-that-looks-short"),
+        pytest.param(_HashedLeadL3, (3,) + (400,) * 12, 6, id="a-small-state-before-big-ones"),
+        pytest.param(_TimedL3, (3,) + (400,) * 12, 6, id="a-small-state-before-big-ones-ordered"),
+        pytest.param(_SparsePagesL3, (3,) * 200, 100, id="pages-that-keep-one-row"),
+    ],
+)
+def test_one_stream_reads_a_big_table_for_a_bounded_number_of_statements(
+    tmp_path: Path, l3: type[_TimedL3], states: tuple[int, ...], most: int
+) -> None:
+    """Flips if one stream reads on through a big state until it has read 50 pages' rows, because the table's first page
+    looked short or lay in a small state: 50 statements one after another, each of which, on a hashed lead, reads every
+    row of the states it names again. A state's 4 pages' rows end it: at most 6 statements here, the small state's and
+    the short pages' included, before the rest is listed by its states and cut. Pages that keep hardly a row (a
+    versioned table most of whose keys are gone) end it at 100 of them, not at 50 pages' rows."""
+    read = asyncio.run(_rebuilt(tmp_path, l3({"big": _Shape(states)})), loop_factory=_VirtualLoop)
+
+    rows = [statement for statement in read.statements if "geo_id" in statement.query.split("FROM")[0]]
+    listed = [statement for statement in read.statements if "DISTINCT" in statement.query and ">=" in statement.query]
+    assert listed, "the rest of the table is read split by its states"
+    alone = [statement for statement in rows if statement.end <= listed[0].start and "DISTINCT" not in statement.query]
+    assert 1 < len(alone) <= most, len(alone)
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    assert sum(held.rows for held in manifest.tables["big"].parts) == sum(states)
+
+
+def test_a_small_table_of_uneven_states_is_read_whole(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Flips if a small table is cut because one of its states is bigger than the rest: a page of rows or two in one state
+    (a 20,000-row table's biggest, a tenth of it) does not make the table big."""
+    tables = {"uneven": _Shape((4,) * 5 + (20,) + (4,) * 30)}
+    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
+
+    asyncio.run(_rebuilt(tmp_path, _HashedLeadL3(tables)), loop_factory=_VirtualLoop)
+
+    assert _files_read(caplog) == {"uneven": 1}
+
+
+def test_wide_rows_end_the_one_stream_read_by_their_bytes(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Flips if a table's first rows are read by one stream however many bytes they hold: 50,000 rows of 12 KB are
+    600 MB. The same 400 rows the test above reads whole are 60 MB here (150 KB a row), and are cut."""
+    tables = {"wide": _Shape((8,) * 50, note=150_000)}
+    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
+
+    asyncio.run(_rebuilt(tmp_path, _TimedL3(tables)), loop_factory=_VirtualLoop)
+
+    assert _files_read(caplog)["wide"] > _SHAPE.streams
