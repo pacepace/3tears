@@ -6,6 +6,100 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a unit dimension's judge reads the host's material, and people can check its verdicts (#1566)
+
+**Added:** a kind may hand its unit dimensions' judge what it must know beside the case, such as what the candidate's
+research found: `ClaimEvidence.unit_material` (core minor 15.38), one text for the whole cell. Every unit's call reads
+it at the end of the case material, after a blank line, exactly as written, under no heading of the engine's. No
+per-cell judge, claim lister or claims call reads it. It is stored on the cell's trace, so the very call can be sent
+again, and counts towards `CLAIM_TRACE_BYTES`; it moves no claim grade's evidence digest. Without one, every call, label
+key, digest and stored document is unchanged. Where the cell's claim evidence, its unit material included, is larger than
+its trace holds, no unit is asked: each is recorded lost with what to shorten, and the cell keeps its other scores.
+
+A run's summary (`summarize_run`, `run_get`) has a line for each unit dimension, in `EvalSummary.dimension_lines` after
+the judged dimensions': the mean share of a result's units that pass, over how many results and units, and how many
+results a unit's failed call lost or the judge could tell on no unit of. Each line says it counts units; the figures are
+on `EvalSummary.unit_dimensions`. It is the rate the report's rows carry. A trial's grades name
+the unit each was given on (`JudgeGrade.unit`, `CaseResult.units_cannot_tell`, `CaseResult.units_failed`). A run with no
+unit dimension prints as before.
+
+A person can check a unit dimension's judge from the label queue. `label_queue_list` offers each unit a judge scored as
+an item of its own, showing exactly what the judge read of it, and `label_queue_rate` records the label; both keep their
+names, so a host's `attests_person` is asked about `label_queue_rate` as before. The label is a new durable document
+type, `unit_rating` (`UnitRating`, durable minor 17.19), which names its unit and carries what was rated. It pairs with
+the judge's score of that unit's very text and no other (`threetears.evals.analysis.agreement.unit_judge_agreement`). A
+bundle reads it apart from agreement on whole results (`AnalysisContextBundle.unit_judge_agreement`, left out where
+nobody labelled a unit), decides the unit dimension's evidence tier on it, counting distinct results and never units,
+and is fingerprinted over it. One judge may be asked one criterion of whole outputs by one template and of units by
+another: each has its own agreement, its own tier (`JudgeEvidenceTier.per_unit`, left out where it is of whole outputs)
+and its own stored judge profile, and neither is ever read for the other. A judge case authored on a unit dimension is
+one of a unit from the moment it is written (`EvalTestCase.judged_per_unit`, durable minor 17.21; `judge_cases_list`
+shows it), and that is part of its id: the same text authored on a dimension of whole outputs is another case. Cases of
+whole outputs keep their ids. The profile recorded from unit cases is the unit dimension's, its criterion digest
+starting `unit:`. `CalibrationRating` is unchanged, and no read of calibration ratings returns a unit's label. A
+campaign's export carries its runs' unit ratings, and the operator wipe deletes them with the durable types.
+
+A blind read can ask unit dimensions: `blind_read_create` with them in `criteria`, over one arm. An item is a case, shown
+as one unit of it exactly as the judge read it, one unit drawn per case so that the answers stay independent; the close
+writes each answer as a `unit_rating`. Each shown unit is named on the stored read (`BlindOutput.unit`, durable minor
+17.20), never on the sheet. Unit dimensions beside criteria of whole outputs are refused, with the two reads to draw
+instead, and so is a candidate (or a sitting), since the units of two arms are not counterparts. A reviewer that is the
+unit judge's own model is refused as for any criterion. A read naming no criteria asks those of whole outputs, as
+before, and the unit dimensions where a run was judged on nothing else.
+
+**An older build sharing the store** never reads `unit_rating`, so everything else it does is unaffected. Its operator
+wipe, its deletes and its campaign exports do not know the type and leave such documents behind: wipe or export from the
+newest build. It lists, opens, serves and answers a blind read over units, and closes one without writing its ratings,
+each listed as not written; closing it again on this build writes them. It runs a judge case of a unit as one of a whole
+output, and its trials say so: run a judge campaign over unit cases on this build. Its boot lists the unit cases this
+build seeded under `needs_reset` and writes none of them.
+
+**Consumers:** a judge case on a unit dimension that `discodon-search-extract.26` or `.27` stored does not say it is of
+a unit, so it is read as a case of a whole output: its runs, recorded again or not, give a profile for whole outputs,
+and the unit dimension's judge reads `undetermined`. To calibrate that judge, put the cases in a new judge template on
+this build (`judge_template_create` then `judge_case_author`, or a new template in the seed corpus), launch it, and
+record its runs (`judge_profiles_record`).
+
+A host whose unit judge needs the research renders it into `unit_material` beside the `segments` it already cuts. Author
+a judge case on a unit dimension from both strings `unit_judge_evidence` returns, its `artifact` as the output and its
+`case_material` as the case material: a case over the cell's case material alone asks another question once the cell
+carries a unit material. A host that reads the lenses or a bundle through a store class of its own rather than
+`EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it is called only where a unit was scored.
+
+### evals: a campaign whose results people rated assembles its bundle
+
+**Fixed:** a bundle's evidence manifest took each calibration rating's copy of what was rated
+(`CalibrationRating.rated`) as a plain value and raised `TypeError` on it, so a campaign with one rating that carries
+its content, as every rating `rate_result` writes normally does (a label from the label queue, a closed blind read),
+could not be assembled into a bundle or a report. It dates from #1062 and is in every `discodon-search-extract` tag from
+`.1` to `.27`; releases 0.96.6 and 0.96.7 do not have it. The copy is now left out of the fingerprint: the rating's
+label key, which says which output on which criterion was rated, is in it and always was.
+
+**Consumers:** nothing to change. No stored fingerprint moves: a bundle over a rating carrying its content was never
+assembled, and one over ratings stored without it fingerprints as it did.
+
+### evals: seeding a judge case again finds the copy a later revision carries
+
+**Fixed:** a judge template's next revision carries its cases under new ids, and a boot that seeded one of them again
+did not find the copy: it stored the same case a second time in the battery a launch runs. It now finds the copy, as a
+freeze already did.
+
+**Consumers:** nothing to change. A battery that already holds both keeps them; launch it with a case set that lists one.
+
+### evals: a run whose template declares unit dimensions can be re-judged
+
+**Fixed:** a launch records the judge of each unit dimension (`EvalTemplate.unit_rubric`, #1552) beside the rubric
+dimensions' on `EvalRun.effective_judges`, and everything that rebuilds a stored cell's judge call refused such a run,
+taking the unit dimension for a dimension its cells are not scored on. So on a launched run with a unit dimension no
+failed rubric dimension could be re-judged or re-graded, no judge repeat, second judge, temperature comparison or judge
+case freeze could read it, a person's rating of one of its results was stored without what was rated
+(`CalibrationRating.rated_withheld`), and a witnessed run judged against such a template could record no cell. Each now
+reads the rubric dimensions as it always did and leaves the unit dimensions alone, and a witnessed cell's unit
+dimensions are judged by the configs its run recorded.
+
+**Consumers:** nothing to change. A rating stored without its content on such a run stays as it was stored; the same
+person rating the result again stores it with its content.
+
 ### core: a rebuild reads a small table whole, and cuts only one that goes on (#1555)
 
 **Fixed:** the writer's rebuild of its fulls from L3 cut every table its state leads into `streams` x 8 parts past its
@@ -64,9 +158,11 @@ The unit calls run in the dims' judge phase after the rubric, under its one hold
 unit's call before the first is sent. A launch resolves and may select their judge configs as for any dimension. The
 launch floor still counts the rubric's calls alone. A run of a template with unit dimensions needs a judge and a kind a
 judge reads, and refuses output that renders no claim evidence. A unit dimension is calibrated through judge cases like
-any dimension: a case authored on it with one unit as its output (the `artifact` of `unit_judge_evidence`) asks the run's call on that unit,
-under the same label key and judge config. Not yet: re-judging a stored cell's lost units, the repeat, second-judge and
-temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units.
+any dimension: a case authored on it from the `artifact` and `case_material` `unit_judge_evidence` returns for one unit
+asks the run's call on that unit, under the same label key and judge config. People check its verdicts from the label
+queue and a blind read (#1566, above). Not yet: re-judging a stored cell's lost units, the repeat, second-judge and
+temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units or from people's
+labels of them.
 
 ### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
 

@@ -370,6 +370,8 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
                 "Over a campaign's control, or an exploratory campaign's reference, and one candidate (a pair read: "
                 "each item shows the two outputs of one case in random slots, and asks which is better), or over runs of one arm (each item shows one "
                 "output). A campaign whose aspects ran two templates is read one aspect at a time (read_aspect). "
+                "Unit dimensions are asked alone (criteria), over one arm: each item is one unit, one drawn per case; "
+                "name no criteria and the read asks those judged on whole outputs. "
                 "There is no seed: it is derived from the outputs, the arms and how many reads were drawn "
                 "over them before, which earlier_reads states. A reviewer model is declared here or never."
             ),

@@ -110,7 +110,19 @@ class BlindOutput(EvalDocumentModel, CoreShapeModel):
     criterion_fingerprints: dict[str, str] = Field(
         description="Each asked criterion's fingerprint as the judge's score of this output carries it, by dimension."
     )
-    evidence: JudgeEvidence = Field(description="What the judge read, verbatim: the case material and the output.")
+    evidence: JudgeEvidence = Field(
+        description="What the judge read, verbatim: the case material and the output, or the one unit of it shown."
+    )
+    unit: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Which unit of the result it is, by its index in the result's cut, on a read of unit dimensions; None "
+            "(left out) for a whole output. Provenance, kept so the read knows it once the result is gone; never on "
+            "the sheet."
+        ),
+    )
 
 
 class BlindItem(EvalDocumentModel, CoreShapeModel):

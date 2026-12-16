@@ -993,6 +993,24 @@ async def test_the_action_on_a_reading_host_holds_the_ceiling_it_was_given() -> 
     assert refused.is_error and "export ceiling of 1,000,000 bytes" in refused.text
 
 
+def test_a_persons_label_of_a_unit_travels_with_the_campaign_whose_result_it_rates() -> None:
+    from packages.evals.tests.factories import make_unit_rating
+    from threetears.evals.kernel.storage import EvalStorage
+
+    toy = Toy()
+    run_id = toy.campaign()["aspects"][0]["run_ids"][0]
+    result = toy.documents("eval_result", eval_run_id=run_id)[0]
+    rating = make_unit_rating(scope_id=SCOPE, run_id=run_id, result_id=result["id"], unit=1)
+    stray = make_unit_rating(scope_id=SCOPE, run_id="another-run", result_id="another-result")
+    for each in (rating, stray):
+        EvalStorage(toy.store).save_unit_rating(each)
+
+    exported = toy.export()
+
+    (carried,) = [document for document in exported.documents if document["doc_type"] == "unit_rating"]
+    assert carried == rating.to_dict() and exported.manifest.doc_type_counts["unit_rating"] == 1
+
+
 def test_a_claim_read_over_the_campaign_travels_with_its_export_and_reads_the_same_figures() -> None:
     """A claim read drawn over the campaign is its claim criteria's calibration evidence, as a blind read is its rubric
     dims': the export carries it with people's answers, and a store the export is put into reads the same figures off

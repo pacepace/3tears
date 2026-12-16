@@ -260,7 +260,7 @@ class _FakeClaimsJudge:
     ``script`` maps a reply schema's name to what each call of it answers in turn (the last answers every later
     call), an exception it raises, ``hang`` for a call that never answers, or a :class:`_Park` for a call held until
     the test lets it answer as by default; a rubric dimension's (``judge_reply``) too, where scripted. Records every
-    call's schema name, and the inputs bound around it.
+    call's schema name, the inputs bound around it and the prompt it was sent.
     """
 
     script: dict[str, list[Any]] = field(default_factory=dict)
@@ -268,15 +268,16 @@ class _FakeClaimsJudge:
     model_name: str = _JUDGE
     asked: list[str] = field(default_factory=list)
     bound: list[tuple[str, Any]] = field(default_factory=list)
+    sent: list[tuple[str, str]] = field(default_factory=list)
 
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
         del system, user, response_format
         return self.usd_per_call
 
     async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> _Reply:
-        del system, user
         name = (response_format or {}).get("json_schema", {}).get("name", "")
         self.asked.append(name)
+        self.sent.append((name, f"{system}\n{user}"))
         self.bound.append((name, current_call_inputs()))
         if name == "judge_reply" and name not in self.script:
             return _Reply(content=json.dumps({"reasoning": "reads well", "criteria_scores": {"doc.clarity": 4}}))
@@ -682,6 +683,32 @@ async def test_no_input_a_rubric_call_binds_reaches_a_claims_call() -> None:
     rubric = [inputs for name, inputs in judge.bound if name == "judge_reply"]
     assert rubric and None not in rubric, "the control: the dim's call is bound to the inputs its evidence names"
     assert {inputs for name, inputs in judge.bound if name.startswith("claim_")} == {None}
+
+
+async def test_a_cells_unit_material_reaches_the_unit_call_and_no_other_judge_or_claims_call() -> None:
+    material = "The research found: the almanac moved to Lisbon in 1950."
+    unit = RubricDim(name="doc.on_topic", description="the entry is about its work", scale="pass_fail")
+    judge = _FakeClaimsJudge(
+        script={
+            "judge_reply": [
+                json.dumps({"reasoning": "reads well", "criteria_scores": {"doc.clarity": 4}}),
+                json.dumps({"reasoning": "on topic", "criteria_scores": {unit.name: "pass"}}),
+            ]
+        }
+    )
+    evidence = _EVIDENCE.model_copy(update={"unit_material": material})
+    kind = _FakeClaimsKind(_output(judged=True, evidence=evidence), judged_artifact=JudgedArtifact.DOCUMENT)
+
+    result, trace = await _cell(judge, _template(rubric=_RUBRIC).model_copy(update={"unit_rubric": [unit]}), kind)
+
+    (scored,) = result.unit_scores[unit.name].units
+    assert scored.score is not None and [score.dim for score in result.rubric_scores] == ["doc.clarity"]
+    read_it = [(name, unit.name in prompt) for name, prompt in judge.sent if material in prompt]
+    assert read_it == [("judge_reply", True)], "the unit dimension's call alone reads the unit material"
+    assert {name for name, _ in judge.sent} == {"judge_reply", "claim_listing", "claim_truth", "claim_ground"}
+    assert trace.claim_evidence == evidence, "stored on the trace, so the very call can be sent again"
+    plain, _ = await _cell(_FakeClaimsJudge(), _template(), _FakeClaimsKind(_output()))
+    assert result.claim_fingerprints == plain.claim_fingerprints, "no claim criterion's definition moves with it"
 
 
 async def test_a_template_with_claim_criteria_needs_a_judge_and_a_web_budget_needs_a_web_search() -> None:

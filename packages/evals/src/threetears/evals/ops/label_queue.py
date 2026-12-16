@@ -6,7 +6,9 @@ host's page passes back what it was served:
 
 - **Judged outputs** (``campaign_id``, or ``run_ids``): every output its judges read, one item per output and criterion,
   ranked by how much the judges' readings disagree (:mod:`threetears.evals.analysis.label_queue`). A label is a
-  :class:`~threetears.evals.schema.CalibrationRating`, written as soon as it is given.
+  :class:`~threetears.evals.schema.CalibrationRating`, written as soon as it is given. On a unit dimension
+  (``EvalTemplate.unit_rubric``) an item is one unit, shown as its judge read it, and its label a
+  :class:`~threetears.evals.schema.UnitRating`; the same two operations serve it, under the same names.
 - **A blind read** (``read_id``): the read's items in its drawn order, a single output or a pair, which asks which of
   the two is better. A label is the person's answer to the read (:func:`~threetears.evals.ops.blind_reads.blind_read_answer`),
   which its close writes as ratings and reads the preference from. The order is the read's own: a prefix of it is a
@@ -30,7 +32,7 @@ and a host's own route calls them from :mod:`threetears.evals.ops`, where they a
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import ClassVar, Final, Literal
+from typing import ClassVar, Final, Literal, TypedDict
 
 from pydantic import Field
 
@@ -40,10 +42,11 @@ from threetears.evals.kernel.errors import ConflictError, NotFoundError, Validat
 from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
+from threetears.evals.kernel.unit_rubric import unit_score
 from threetears.evals.ops.blind_reads import FIND_BLIND_READ, blind_read_answer
 from threetears.evals.ops.runs import attested_person
 from threetears.evals.run.blind_review import answer_score
-from threetears.evals.run.ratings import rate_result
+from threetears.evals.run.ratings import rate_result, rate_unit
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.blind_read import (
     BlindPreferenceAnswer,
@@ -55,11 +58,13 @@ from threetears.evals.schema.blind_read import (
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.models import (
     RESERVED_DIM_IDS,
+    CalibrationRating,
     ConfirmedDraft,
     EvalResult,
     EvalRun,
     LabelledBy,
     RubricDim,
+    UnitRating,
 )
 
 log = get_logger(__name__)
@@ -96,11 +101,14 @@ class LabelItem(EvalBaseModel):
 
     handle: str = Field(description="The item, opaque: hand it back to label_queue_rate unread.")
     kind: Literal["single", "pair"] = Field(
-        description="single: one output, answered per criterion. pair: two outputs in slots A and B, in a random "
+        description="single: one output, or one unit of one on a unit dimension, answered per criterion. pair: two outputs in slots A and B, in a random "
         "order, each answered per criterion, and which is better asked."
     )
     case_material: str = Field(description="What the output answers: the case, as the judge read it.")
-    outputs: list[SheetOutput] = Field(description="The output, or the two in slots A then B, as the judge read them.")
+    outputs: list[SheetOutput] = Field(
+        description="The output (on a unit dimension, the one unit asked about), or the two in slots A then B, as the "
+        "judge read them."
+    )
     criteria: list[SheetCriterion] = Field(description="The criteria asked, as worded, with the answers each admits.")
     ask: SheetAsk = Field(
         description="What the item asks: a verdict per output on these criteria, and of a pair, which is better."
@@ -195,11 +203,13 @@ def _source_runs(
 def _criteria(
     host: EvalHost, scope_id: str, runs: Sequence[EvalRun], results: Sequence[EvalResult], named: Sequence[str] | None
 ) -> dict[str, dict[str, RubricDim]]:
-    """Each run's criteria by name, as its template words them now, else as the scope's catalogue does.
+    """Each run's criteria by name, its unit dimensions among them, as its template words them now, else as the scope's
+    catalogue does.
 
     :raises ValidationFailedError: A criterion named is worded for none of the runs.
     """
     judged = {score.dim for result in results for score in result.rubric_scores if score.dim not in RESERVED_DIM_IDS}
+    judged |= {dim for result in results for dim in result.unit_scores}
     wanted = set(named) if named is not None else judged
     catalogued: dict[str, RubricDim | None] = {}
 
@@ -216,7 +226,8 @@ def _criteria(
         if run.template_id:
             if run.template_id not in templates:
                 template = host.storage.load_template(run.template_id, scope_id)
-                templates[run.template_id] = {} if template is None else {dim.name: dim for dim in template.rubric}
+                worded_there = () if template is None else (*template.rubric, *template.unit_rubric)
+                templates[run.template_id] = {dim.name: dim for dim in worded_there}
             rubric = templates[run.template_id]
         worded = {name: rubric.get(name) or from_catalogue(name) for name in wanted}
         by_run[run.id] = {name: dim for name, dim in worded.items() if dim is not None}
@@ -256,12 +267,16 @@ def _judged_population(
     results = host.storage.query_eval_results_by_runs([run.id for run in runs], scope_id, elide=VERBATIM_RESULT_FIELDS)
     by_run = _criteria(host, scope_id, runs, results, criteria)
     evidence = host.storage.load_judge_evidence([result.id for result in results if result.rubric_scores], scope_id)
+    # Read only where a unit was judged, so a queue with no unit dimension makes the reads it always made.
+    in_units = [result.id for result in results if any(held.units for held in result.unit_scores.values())]
     return label_population(
         results,
         lambda result: by_run.get(result.eval_run_id, {}),
         evidence,
         host.storage.query_calibration_ratings(scope_id),
         scope_id=scope_id,
+        unit_evidence=host.storage.load_unit_evidence(in_units, scope_id),
+        unit_ratings=host.storage.query_unit_ratings(scope_id) if in_units else (),
     )
 
 
@@ -383,32 +398,46 @@ def _page(
 
 def _resolved(
     host: EvalHost, scope_id: str, handle: str, campaign_id: str | None, run_ids: Sequence[str] | None
-) -> tuple[EvalResult, str]:
-    """The result and criterion a judged item's handle names, within its source.
+) -> tuple[EvalResult, str, int | None]:
+    """The result and criterion a judged item's handle names, within its source, and the unit where it names one.
 
     :raises ValidationFailedError: The handle is not one the queue gives.
     :raises NotFoundError: The source, or the item within it, is not found.
     """
-    _, slash, dim = handle.partition("/")
-    if not (slash and dim):
+    _, slash, named = handle.partition("/")
+    if not (slash and named):
         raise ValidationFailedError(f"{handle!r} is not a label queue item's handle", remedy=_FIND_ITEM)
+    # What the handle may name, whole output first: the name may itself hold a slash or end in a number, so each is
+    # settled by the handle the queue would make of it, never by how it reads.
+    asked: list[tuple[str, int | None]] = [(named, None)]
+    per_unit, of_unit, index = named.rpartition("/")
+    # Nine digits at most: no cut holds more units, and a longer run of digits is a caller's noise, never read.
+    if of_unit and len(index) < 10 and index.isascii() and index.isdecimal():
+        asked.append((per_unit, int(index)))
     runs = _source_runs(host, scope_id, campaign_id, run_ids)
     keys = host.storage.query_eval_result_keys_by_runs([run.id for run in runs], scope_id)
-    result_id = next(
-        (key.id for held in keys.values() for key in held if label_handle(scope_id, key.id, dim) == handle), None
+    result_id, dim, unit = next(
+        (
+            (key.id, dim, unit)
+            for dim, unit in asked
+            for held in keys.values()
+            for key in held
+            if label_handle(scope_id, key.id, dim, unit) == handle
+        ),
+        (None, named, None),
     )
     result = None if result_id is None else host.storage.load_eval_result(result_id, scope_id)
     if result is None:
         raise NotFoundError("label queue item", handle, remedy=_FIND_ITEM)
-    return result, dim
+    return result, dim, unit
 
 
-def _verdict(result: EvalResult, dim: str, verdicts: Mapping[str, str]) -> int:
+def _verdict(result: EvalResult, dim: str, unit: int | None, verdicts: Mapping[str, str]) -> int:
     """The person's score of a single item: its one verdict, ``A/<criterion>``, on the criterion's scale.
 
     :raises ValidationFailedError: Not exactly that verdict, or an answer its scale does not hold.
     """
-    judged = result.judge_score(dim)
+    judged = result.judge_score(dim) if unit is None else unit_score(result.unit_scores, dim, unit)
     if set(verdicts) != {f"A/{dim}"} or judged is None:
         raise ValidationFailedError(
             f"this item asks one verdict, keyed 'A/{dim}', and the answer gives {sorted(verdicts) or 'none'}",
@@ -421,6 +450,21 @@ def _verdict(result: EvalResult, dim: str, verdicts: Mapping[str, str]) -> int:
             remedy="answer pass or fail on a pass/fail criterion, 1 to 5 on a 1-5 one",
         )
     return score
+
+
+class _Label(TypedDict):
+    """What a person's label is written with, whichever kind of item it is of."""
+
+    result_id: str
+    scope_id: str
+    rubric_dim: str
+    rater: str
+    rater_kind: Literal["person", "agent"]
+    score: int
+    reason: str
+    source: str | None
+    collected_by: str | None
+    confirmed_draft: ConfirmedDraft | None
 
 
 def label_queue_rate(
@@ -501,16 +545,11 @@ def label_queue_rate(
             "a judged output is one output, labelled by its verdict: it asks no preference and takes no skip",
             remedy="give the verdict, or leave the item and read the next page",
         )
-    result, dim = _resolved(host, scope_id, handle, campaign_id, run_ids)
-    score = _verdict(result, dim, verdicts or {})
+    result, dim, unit = _resolved(host, scope_id, handle, campaign_id, run_ids)
+    score = _verdict(result, dim, unit, verdicts or {})
     source = f"label_queue:{campaign_id}" if campaign_id is not None else "label_queue:runs"
     kind: Literal["person", "agent"] = "person" if draft_by is None else "agent"
-    prior = any(
-        (rating.rubric_dim, rating.rater, rating.rater_kind) == (dim, canonical, kind)
-        for rating in host.storage.query_calibration_ratings(scope_id, result_id=result.id)
-    )
-    rating = rate_result(
-        host.storage,
+    label = _Label(
         result_id=result.id,
         scope_id=scope_id,
         rubric_dim=dim,
@@ -524,6 +563,20 @@ def label_queue_rate(
             None if draft_by is None else ConfirmedDraft(drafted_by=draft_by, collected_by=collected_by, source=source)
         ),
     )
+    given = (dim, canonical, kind)
+    rating: CalibrationRating | UnitRating
+    if unit is None:
+        prior = any(
+            (held.rubric_dim, held.rater, held.rater_kind) == given
+            for held in host.storage.query_calibration_ratings(scope_id, result_id=result.id)
+        )
+        rating = rate_result(host.storage, **label)
+    else:
+        prior = any(
+            (held.rubric_dim, held.rater, held.rater_kind) == given and held.unit == unit
+            for held in host.storage.query_unit_ratings(scope_id, result_id=result.id)
+        )
+        rating = rate_unit(host.storage, unit=unit, **label)
     return LabelRecorded(handle=handle, labelled_by=rating.labelled_by, recorded="rating", replaced=prior)
 
 

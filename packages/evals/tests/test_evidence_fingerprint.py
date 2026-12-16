@@ -67,13 +67,18 @@ from threetears.evals.schema.models import (
     EvalResult,
     EvalRun,
     EvalTestCase,
+    JudgedArtifact,
+    JudgeEvidence,
     MeasureAttestation,
     MeasureRemeasure,
+    RatedOutput,
+    RubricDim,
     RunCompleteness,
+    label_key_of,
 )
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.clock_support import FIXED_AT
-from packages.evals.tests.factories import make_eval_result
+from packages.evals.tests.factories import make_calibration_rating, make_eval_result
 from packages.evals.tests.fixtures.toyhost.campaign import toyhost_campaign
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
@@ -392,6 +397,47 @@ def test_a_person_s_rating_added_or_changed_moves_the_fingerprint_and_only_the_r
     assert _moved(rated, rerated) == {"ratings"}
     assert len({before.fingerprint(), rated.fingerprint(), rerated.fingerprint()}) == 3
     assert reworded.fingerprint() == rerated.fingerprint(), "a rater's prose is no part of what they gave"
+
+
+def test_a_rating_that_carries_what_was_rated_is_read_by_its_label_key_and_never_by_its_copy() -> None:
+    """The shape every rating of a reproducible result is stored in: a bundle over one assembles, and is fingerprinted
+    over which output and criterion was rated, not over the copy of them the rating keeps for a judge case."""
+    host, campaign = _corpus_host()
+    result = _first_result(host, campaign)
+    criterion = RubricDim(name=result.rubric_scores[0].dim, description="keeps the layout", scale="ordinal")
+    evidence = JudgeEvidence(case_material="a scanned invoice", artifact="total: 12")
+    key = label_key_of(evidence, criterion)
+
+    def rated(**fields: Any) -> AnalysisContextBundle:
+        host.storage.save_calibration_rating(
+            make_calibration_rating(
+                scope_id=campaign.scope_id,
+                run_id=result.eval_run_id,
+                result_id=result.id,
+                rubric_dim=criterion.name,
+                rater="ana",
+                output_fingerprint=key.output_fingerprint,
+                criterion_fingerprint=key.criterion_fingerprint,
+                rated=RatedOutput(
+                    **{
+                        "dim": criterion.name,
+                        "scale": "ordinal",
+                        "criterion": criterion,
+                        "intent": "read the invoice",
+                        "judged_artifact": JudgedArtifact.DOCUMENT,
+                        "evidence": evidence,
+                        **fields,
+                    }
+                ),
+            )
+        )
+        return _aspect(host, campaign)
+
+    before = _aspect(host, campaign)
+    carrying = rated()
+
+    assert _moved(before, carrying) == {"ratings"} and _manifest(carrying).n_ratings == 1
+    assert rated(intent="other words").fingerprint() == carrying.fingerprint()
 
 
 def test_renaming_the_campaign_moves_no_fingerprint() -> None:

@@ -385,7 +385,8 @@ class CandidateOutput(EvalBaseModel):
 
     Required with every non-empty ``output`` of a cell whose template declares claim criteria, whatever the kind's
     ``judged_artifact``: a kind graded by code is claim-graded all the same. Beside ``judge_evidence`` and independent
-    of it, so no rubric dimension reads it. Stored on the cell's trace, so a re-grade reads exactly this again.
+    of it, so no per-cell rubric dimension reads it. A template's unit dimensions read it: its segments, and the text it
+    may carry for them alone (``ClaimEvidence.unit_material``). Stored on the cell's trace, so a re-grade reads exactly this again.
     ``None`` for a kind that renders none, which a template with no claim criteria never asks for.
     """
 

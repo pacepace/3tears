@@ -482,6 +482,7 @@ def _store_case(
                 stratum=dim,
                 content_hash=digest,
                 seed_name=seed_name,
+                judged_per_unit=case.per_unit,
             )
         )
     return FrozenJudgeCase(
@@ -610,6 +611,7 @@ def author_judge_case(
             collected_by=collected_by,
             subject=subject,
             judged_artifact=judged_artifact,
+            per_unit=any(dim.name == criterion for dim in criterion_template.unit_rubric),
         )
     except ValidationError as refused:
         raise ValidationFailedError(
@@ -619,7 +621,13 @@ def author_judge_case(
 
 
 def freeze_seeded_judge_case(
-    storage: EvalStorage, *, template: EvalTemplate, scope_id: str, authored: AuthoredJudgeCase, seed_name: str | None
+    storage: EvalStorage,
+    *,
+    template: EvalTemplate,
+    scope_id: str,
+    authored: AuthoredJudgeCase,
+    seed_name: str | None,
+    held: Mapping[str, str],
 ) -> FrozenJudgeCase:
     """Freeze one seed corpus judge case into its judge template as :func:`freeze_judge_cases` freezes an authored one,
     recording the corpus name it was seeded as on the stored case (``EvalTestCase.seed_name``).
@@ -629,13 +637,18 @@ def freeze_seeded_judge_case(
     :param scope_id: The scope the case is stored in.
     :param authored: The case, built through ``author_judge_case``.
     :param seed_name: Its corpus name, or None for an unnamed corpus case.
-    :return: The case: created, or already stored (then left as it is).
+    :param held: The template's stored cases, as its caller read them once: each one's ``content_hash`` -> its id. The
+        copy a revision carried into this one lives under an id no case derives, so it is found here or stored twice.
+    :return: The case: created, or already stored, as itself or as the copy a revision carried into this one (then left
+        as it is).
     :raises ValidationFailedError: The template is not of the judge kind.
     :raises StorageError: The case could not be persisted.
     """
     _judge_template(template)
     case = JudgeCase.from_authored(authored)
-    frozen = _store_case(storage, template, scope_id, None, case.dim, case, set(), seed_name=seed_name)
+    digest = case.content_digest()
+    copies = {(_AUTHORED_SOURCE, case.dim, digest): held[digest]} if digest in held else {}
+    frozen = _store_case(storage, template, scope_id, None, case.dim, case, set(), seed_name=seed_name, copies=copies)
     assert frozen is not None, "a first freeze is never a repeat"
     return frozen
 

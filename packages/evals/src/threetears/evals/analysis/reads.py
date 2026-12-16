@@ -130,7 +130,14 @@ if TYPE_CHECKING:
     from threetears.evals.kernel.storage import EvalStorage
     from threetears.evals.kernel.campaign import EvalCampaign
     from threetears.evals.kernel.judge_profiles import EvalJudgeProfile
-    from threetears.evals.schema.models import CalibrationRating, EvalResult, EvalRun, EvalTemplate, RubricScale
+    from threetears.evals.schema.models import (
+        CalibrationRating,
+        EvalResult,
+        EvalRun,
+        EvalTemplate,
+        RubricScale,
+        UnitRating,
+    )
 
 log = get_logger(__name__)
 
@@ -334,6 +341,10 @@ class LensStore(RunResultsStore, Protocol):
     ) -> list[CalibrationRating]:
         """Calibration ratings in a scope, optionally of several runs' results in one read — what a judge's tier is
         read from."""
+        ...
+
+    def query_unit_ratings(self, scope_id: str, /) -> list[UnitRating]:
+        """Every unit rating in a scope, oldest first, in one read — what a unit dimension's judge's tier is read from."""
         ...
 
     def query_judge_profiles(self, scope_id: str, /) -> list[EvalJudgeProfile]:

@@ -838,7 +838,10 @@ files' bytes, for a host serving them from a route of its own.
 What the closure holds:
 
 - the campaign, the runs its aspects name, and each run's template, test cases, case set, cassettes and sweep;
-- each run's results and traces, calibration ratings, second judge passes, temperature checks and out-of-run spend;
+- each run's results and traces, calibration ratings and unit ratings, second judge passes, temperature checks and
+  out-of-run spend;
+- the campaign's blind reads and claim reads, and its own out-of-run spend, sweeps, analysis attempts and generation
+  slot;
 - the judge configs its runs and results record, a deleted config's tombstone, and each config's rubric dim. A run
   records the bare config id it committed to at launch; a result records the configured judge's identity,
   `<config id>@<sha12>`: the config's id before the `@`, and after it a fingerprint of the reply format it was

@@ -11,6 +11,11 @@ actions) calls these four and re-implements none of them:
   the top answers the first items of every read's own order (:func:`sitting_order`): one person reads several pair
   reads in one sitting, and each read keeps its own sample, preference and close. The reads are drawn over disjoint
   shares of the cases (:func:`share_cases`), so no control output is shown twice.
+- **A read over unit dimensions** (``EvalTemplate.unit_rubric``, #1566) shows one unit an item, as its judge read it, and
+  its answers are :class:`~threetears.evals.schema.UnitRating` documents. It asks unit dimensions alone, over one arm:
+  it checks the judge, and compares no arms. **One unit is drawn per case**, among every unit of the case's repeats, so
+  an item is still a case and the answers are still independent, which the sheet's random order, the catch rate's exact
+  interval and the tier's bounds all take them to be. A second read draws other units; the label queue offers them all.
 - :func:`read_sample` says whether a rater's answered items are the first ``m`` of the order (a random sample)
   or any other set (``selected``).
 - :func:`close_blind_read` turns the answers into ratings and reads them: the judge's scores against each reader
@@ -42,8 +47,8 @@ the bounded test on shares in the drawn order with its stakes fixed for the plan
 stop. ``tests/test_simulated_blind_read.py`` holds the sign test's level, a rater who stops when it looks good (and one
 who closes early when it looks good), the prefix's lack of bias and the slot balance.
 
-This module computes numbers and prints nothing. It imports the stored shapes, the tier rules and the agreement and
-statistics code, and no page, form or quick-path module.
+This module computes numbers and prints nothing. It imports the stored shapes, the tier rules, what a unit's judge
+reads, and the agreement and statistics code, and no page, form or quick-path module.
 """
 
 from __future__ import annotations
@@ -52,20 +57,25 @@ import hashlib
 import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Final, Literal, NamedTuple
+from typing import Any, Final, Literal, NamedTuple
 
 from threetears.evals.analysis.agreement import (
     DimensionAgreement,
     JudgeKey,
     judge_agreement,
     judge_evidence_tiers,
+    RatedPair,
     judge_key,
     judge_key_of,
     judge_self_agreement,
-    person_scores_by_result,
+    rated_pairs,
+    rated_unit_pairs,
+    unit_judge_agreement,
+    unit_judge_keys,
 )
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, bounded_separation_p
 from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier, agreement_statistic, calibration_criterion
+from threetears.evals.kernel.unit_rubric import cut_units, unit_judge_evidence, unit_score
 from threetears.evals.schema.blind_read import (
     PREFERENCE_MIN_ITEMS,
     BlindAgreement,
@@ -96,11 +106,14 @@ from threetears.evals.schema.reading_states import Maker, SampleKind, StateOf
 from threetears.evals.schema.models import (
     SCALES,
     CalibrationRating,
+    ClaimEvidence,
     EvalResult,
     JudgeEvidence,
     RaterKind,
     RubricDim,
     RubricScale,
+    RubricScore,
+    UnitRating,
     fingerprint_criterion,
     fingerprint_judged_output,
     utc_now_iso,
@@ -130,6 +143,13 @@ EXCLUDED_OTHER_TEXT: Final = "stored evidence differs from what was judged"
 #: Why a case is shown once, as a single, with no preference asked: both arms gave byte-identical outputs.
 EXCLUDED_IDENTICAL: Final = "identical outputs"
 
+#: Why a read over units is over one arm: a pair would set two texts beside each other that answer different things.
+UNITS_OF_ONE_ARM: Final = (
+    "a blind read of units is over one arm: it checks the judge against people, and compares no arms. Each arm's units "
+    "are cut from its own output, so one unit of the control is not the counterpart of one of the candidate, and each is "
+    "read against its own cell's material"
+)
+
 #: What a sheet tells its rater, in one paragraph.
 SHEET_INSTRUCTIONS: Final = (
     "Read each item and answer it from what is on the page. Answer the items in the order shown, starting at the "
@@ -146,7 +166,7 @@ class BlindClose(NamedTuple):
     """What closing a blind read gives: the read with its report, and the ratings its answers are.
 
     ``ratings`` are the read's own answers as ratings, a person's as a person's (``source`` naming the read) and a
-    model's as an agent's: never a person's. ``random`` holds the ids of those given by a rater whose answered items
+    model's as an agent's: never a person's; a read over units has none there, and its answers in ``unit_ratings``. ``random`` holds the ids of those given by a rater whose answered items
     are a random sample, which is what a reading that needs a random sample admits. ``reviewed`` says which ratings
     are a model reviewer's, by rating id, with the reviewer's model id: read off the answer each came from. ``agreement``
     is each stored agreement (``read.report.agreement``, counts only) beside the kappa and tier the quick path's print
@@ -161,6 +181,22 @@ class BlindClose(NamedTuple):
     random: frozenset[str]
     reviewed: Mapping[str, str]
     agreement: tuple[BlindAgreementReading, ...] = ()
+    unit_ratings: tuple[UnitRating, ...] = ()
+
+
+class _Shown(NamedTuple):
+    """One usable output of a case: a result, or (``unit``) one unit of it, its fingerprints and what its judge read."""
+
+    result: EvalResult
+    unit: int | None
+    output_fingerprint: str
+    fingerprints: dict[str, str]
+    evidence: JudgeEvidence
+
+
+def _score(result: EvalResult, dim: str, unit: int | None) -> RubricScore | None:
+    """The judge's score of ``result`` on ``dim``, or of one unit of it."""
+    return result.judge_score(dim) if unit is None else unit_score(result.unit_scores, dim, unit)
 
 
 def _sha(*parts: object) -> str:
@@ -171,12 +207,13 @@ def _sha12(*parts: object) -> str:
     return _sha(*parts)[:12]
 
 
-def _usable(result: EvalResult, criteria: Sequence[RubricDim]) -> dict[str, str] | None:
-    """Each criterion's fingerprint on ``result``'s judge scores, or None where a criterion has no stamped score."""
+def _usable(result: EvalResult, criteria: Sequence[RubricDim], unit: int | None) -> dict[str, str] | None:
+    """Each criterion's fingerprint on ``result``'s judge scores (on its ``unit``'s, of a read over units), or None
+    where a criterion has no stamped score."""
     fingerprints: dict[str, str] = {}
     output: set[str] = set()
     for dim in criteria:
-        score = result.judge_score(dim.name)
+        score = _score(result, dim.name, unit)
         if score is None or score.output_fingerprint is None or score.criterion_fingerprint is None:
             return None
         if score.scale != dim.scale:
@@ -211,6 +248,7 @@ def draw_blind_read(
     campaign_id: str | None = None,
     created_at: str | None = None,
     planned_items: int | None = None,
+    units: Mapping[str, ClaimEvidence] | None = None,
 ) -> BlindRead:
     """Draw a blind read: the population, one seeded order over it, and the items.
 
@@ -222,6 +260,10 @@ def draw_blind_read(
     With two arms, each item's slots are a seeded coin in blocks of two pair items, so any prefix of ``2m`` pairs
     holds ``m`` with the control in slot A. Two byte-identical outputs cannot be told apart, so such a case is shown
     once, as a single with no preference asked, and counted.
+
+    Over unit dimensions (``units`` given) an output is one unit of a result, shown as its judge read it, and one is
+    drawn per case among all the case's repeats' units, as one repeat is: so a case is one item however many units it
+    holds, and no two answers are of one case.
 
     Nothing drawn depends on the order results are listed in or on a result's or run's id: the pick among repeats is
     by output, and the order by case.
@@ -239,8 +281,10 @@ def draw_blind_read(
     :param created_at: When it was drawn; None for now.
     :param planned_items: The length the preference is read at; None for the whole order up to
         :data:`PLANNED_ITEMS_DEFAULT`. Capped at the order's length.
+    :param units: Each result's claim evidence, by result id, where ``criteria`` are unit dimensions: the cut its units
+        are of. None where they are judged once per output.
     :return: The read, with no answers.
-    :raises ValueError: No criterion; no arm or more than two; two arms that are not one control and one candidate;
+    :raises ValueError: Two arms and units (:data:`UNITS_OF_ONE_ARM`); no criterion; no arm or more than two; two arms that are not one control and one candidate;
         or a run named by two arms.
     """
     if not criteria:
@@ -249,13 +293,15 @@ def draw_blind_read(
         raise ValueError(f"a blind read is over one arm, or a control and one candidate; {len(arms)} were given")
     if len(arms) == 2 and sorted(arm.role for arm in arms) != ["candidate", "control"]:
         raise ValueError("a blind read over two arms is a control against one candidate")
+    if units is not None and len(arms) != 1:
+        raise ValueError(UNITS_OF_ONE_ARM)
     arm_of_run: dict[str, str] = {}
     for arm in arms:
         for run_id in arm.run_ids:
             if arm_of_run.setdefault(run_id, arm.key) != arm.key:
                 raise ValueError(f"run {run_id!r} is named by two arms of the blind read")
     # Each arm's usable results per case, and the cases an arm answered with no usable result.
-    usable: dict[str, dict[str, list[tuple[EvalResult, dict[str, str]]]]] = {arm.key: {} for arm in arms}
+    usable: dict[str, dict[str, list[_Shown]]] = {arm.key: {} for arm in arms}
     unshown: dict[str, set[str]] = {arm.key: set() for arm in arms}
     # The cases an arm's judged answer was set aside on, with why: judged on other wording, or other text stored.
     set_aside: dict[str, dict[str, str]] = {arm.key: {} for arm in arms}
@@ -265,19 +311,22 @@ def draw_blind_read(
         if arm_key is None:
             continue
         cases.add(result.test_case_id)
-        fingerprints = _usable(result, criteria)
-        if fingerprints is None:
-            continue
-        if not _judged_as_asked(fingerprints, criteria):
-            set_aside[arm_key].setdefault(result.test_case_id, EXCLUDED_REWORDED)
-            continue
-        if result.id not in evidence:
-            unshown[arm_key].add(result.test_case_id)
-            continue
-        if fingerprint_judged_output(evidence[result.id]) != _output_fingerprint(result, criteria):
-            set_aside[arm_key].setdefault(result.test_case_id, EXCLUDED_OTHER_TEXT)
-            continue
-        usable[arm_key].setdefault(result.test_case_id, []).append((result, fingerprints))
+        for unit in _places(result, criteria, of_units=units is not None):
+            fingerprints = _usable(result, criteria, unit)
+            if fingerprints is None:
+                continue
+            if not _judged_as_asked(fingerprints, criteria):
+                set_aside[arm_key].setdefault(result.test_case_id, EXCLUDED_REWORDED)
+                continue
+            text = _evidence(result, unit, evidence, units)
+            if text is None:
+                unshown[arm_key].add(result.test_case_id)
+                continue
+            judged = _output_fingerprint(result, criteria, unit)
+            if fingerprint_judged_output(text) != judged:
+                set_aside[arm_key].setdefault(result.test_case_id, EXCLUDED_OTHER_TEXT)
+                continue
+            usable[arm_key].setdefault(result.test_case_id, []).append(_Shown(result, unit, judged, fingerprints, text))
     excluded: dict[str, int] = {}
     population: list[str] = []
     for case in sorted(cases):
@@ -294,11 +343,11 @@ def draw_blind_read(
         {
             "blind_read_population": sorted(
                 {
-                    (case, arm.key, _output_fingerprint(result, criteria), criterion)
+                    (case, arm.key, held.output_fingerprint, criterion)
                     for arm in arms
                     for case in population
-                    for result, fingerprints in usable[arm.key][case]
-                    for criterion in fingerprints.values()
+                    for held in usable[arm.key][case]
+                    for criterion in held.fingerprints.values()
                 }
             )
         }
@@ -311,14 +360,11 @@ def draw_blind_read(
     pairs_drawn = 0
     control_first = True
     for position, case in enumerate(order):
-        picked = {arm.key: _pick(usable[arm.key][case], criteria, seed, case, arm.key) for arm in arms}
+        picked = {arm.key: _pick(usable[arm.key][case], seed, case, arm.key) for arm in arms}
         shown = [control]
         if others:
             (candidate,) = others
-            same = _output_fingerprint(picked[control.key][0], criteria) == _output_fingerprint(
-                picked[candidate.key][0], criteria
-            )
-            if same:
+            if picked[control.key].output_fingerprint == picked[candidate.key].output_fingerprint:
                 excluded[EXCLUDED_IDENTICAL] = excluded.get(EXCLUDED_IDENTICAL, 0) + 1
             else:
                 # A coin per block of two pair items: the first takes it, the second its opposite.
@@ -337,13 +383,15 @@ def draw_blind_read(
                     BlindOutput(
                         slot=slot,
                         arm=arm.key,
-                        run_id=picked[arm.key][0].eval_run_id,
-                        result_id=picked[arm.key][0].id,
-                        output_fingerprint=_output_fingerprint(picked[arm.key][0], criteria),
-                        criterion_fingerprints=picked[arm.key][1],
-                        evidence=evidence[picked[arm.key][0].id],
+                        run_id=held.result.eval_run_id,
+                        result_id=held.result.id,
+                        unit=held.unit,
+                        output_fingerprint=held.output_fingerprint,
+                        criterion_fingerprints=held.fingerprints,
+                        evidence=held.evidence,
                     )
                     for slot, arm in zip(slots, shown, strict=False)
+                    for held in (picked[arm.key],)
                 ],
             )
         )
@@ -369,26 +417,48 @@ def draw_blind_read(
     )
 
 
-def _output_fingerprint(result: EvalResult, criteria: Sequence[RubricDim]) -> str:
-    score = result.judge_score(criteria[0].name)
+def _places(result: EvalResult, criteria: Sequence[RubricDim], *, of_units: bool) -> list[int | None]:
+    """What of ``result`` a read may show: the whole output, or, over units, each unit its first criterion was asked of."""
+    if not of_units:
+        return [None]
+    held = result.unit_scores.get(criteria[0].name)
+    return [] if held is None else [unit.unit for unit in held.units]
+
+
+def _evidence(
+    result: EvalResult,
+    unit: int | None,
+    evidence: Mapping[str, JudgeEvidence],
+    units: Mapping[str, ClaimEvidence] | None,
+) -> JudgeEvidence | None:
+    """What the judge read of ``result``, or of one unit of it; None where the result stores none."""
+    read = evidence.get(result.id)
+    if unit is None or read is None:
+        return read
+    cut = (units or {}).get(result.id)
+    return None if cut is None or unit not in cut_units(cut) else unit_judge_evidence(read, cut, unit)
+
+
+def _output_fingerprint(result: EvalResult, criteria: Sequence[RubricDim], unit: int | None) -> str:
+    score = _score(result, criteria[0].name, unit)
     assert score is not None and score.output_fingerprint is not None  # only usable results reach here
     return score.output_fingerprint
 
 
 def _pick(
-    candidates: Sequence[tuple[EvalResult, dict[str, str]]],
-    criteria: Sequence[RubricDim],
+    candidates: Sequence[_Shown],
     seed: int,
     case: str,
     arm: str,
-) -> tuple[EvalResult, dict[str, str]]:
-    """One of a case's repeats, by a seeded digest of its output, so the pick is the same whichever repeat holds
-    which output and whatever the results' ids are."""
+) -> _Shown:
+    """One of a case's repeats (over units, one unit of one of them), by a seeded digest of its output, so the pick is
+    the same whichever repeat holds which output and whatever the results' ids are."""
     return min(
         candidates,
         key=lambda entry: (
-            hashlib.sha256(f"{seed}|{case}|{arm}|{_output_fingerprint(entry[0], criteria)}".encode()).hexdigest(),
-            entry[0].id,
+            hashlib.sha256(f"{seed}|{case}|{arm}|{entry.output_fingerprint}".encode()).hexdigest(),
+            entry.result.id,
+            entry.unit or 0,
         ),
     )
 
@@ -651,16 +721,17 @@ def _refuse_unasked_verdicts(read: BlindRead, item: BlindItem, answer: BlindAnsw
             raise ValueError(f"{verdict.score!r} is not on the {scale} scale of {verdict.dim!r}")
 
 
-def _ratings_of(read: BlindRead) -> list[tuple[CalibrationRating, BlindAnswer]]:
+def _ratings_of(read: BlindRead) -> list[tuple[CalibrationRating | UnitRating, BlindAnswer]]:
     """The read's answers as ratings, each bound to the output and criterion it was given on, beside the answer it
-    came from: who gave a rating is read off that answer, never off the rating's rater name.
+    came from: who gave a rating is read off that answer, never off the rating's rater name. One of a unit is a unit's
+    rating.
 
     :raises ValueError: An answer to no item of the read, a verdict on a slot the item does not show or on no
         criterion of the read, or a score its criterion's scale cannot hold.
     """
     items = {item.item: item for item in read.items}
     scales = {dim.name: dim.scale for dim in read.criteria}
-    ratings: dict[str, tuple[CalibrationRating, BlindAnswer]] = {}
+    ratings: dict[str, tuple[CalibrationRating | UnitRating, BlindAnswer]] = {}
     for answer in read.answers:
         item = items.get(answer.item)
         if item is None:
@@ -671,25 +742,26 @@ def _ratings_of(read: BlindRead) -> list[tuple[CalibrationRating, BlindAnswer]]:
         for verdict in answer.verdicts:
             output = outputs[verdict.slot]
             scale = scales[verdict.dim]
-            rating = CalibrationRating(
-                scope_id=read.scope_id,
-                run_id=output.run_id,
-                result_id=output.result_id,
-                rubric_dim=verdict.dim,
-                rater=answer.rater,
+            given: dict[str, Any] = {
+                "scope_id": read.scope_id,
+                "run_id": output.run_id,
+                "result_id": output.result_id,
+                "rubric_dim": verdict.dim,
+                "rater": answer.rater,
                 # The durable rating knows two kinds, and a model's answer is never the person's. That this agent's
                 # rating is a blind read's model reviewer's is held beside it (BlindClose.reviewed), not in its name.
-                rater_kind="person" if person else "agent",
-                source=f"blind_read:{read.id}" if person else None,
-                collected_by=(answer.collected_by or answer.rater) if person else None,
-                scale=scale,
-                score=verdict.score,
-                reason=verdict.reason or f"given on blind read {read.name}",
-                rated_at=answer.answered_at,
-                output_fingerprint=output.output_fingerprint,
-                criterion_fingerprint=output.criterion_fingerprints[verdict.dim],
-                rated_withheld=_RATED_ON_THE_READ,
-            )
+                "rater_kind": "person" if person else "agent",
+                "source": f"blind_read:{read.id}" if person else None,
+                "collected_by": (answer.collected_by or answer.rater) if person else None,
+                "scale": scale,
+                "score": verdict.score,
+                "reason": verdict.reason or f"given on blind read {read.name}",
+                "rated_at": answer.answered_at,
+                "output_fingerprint": output.output_fingerprint,
+                "criterion_fingerprint": output.criterion_fingerprints[verdict.dim],
+                "rated_withheld": _RATED_ON_THE_READ,
+            }
+            rating = CalibrationRating(**given) if output.unit is None else UnitRating(unit=output.unit, **given)
             ratings[rating.id] = (rating, answer)
     return list(ratings.values())
 
@@ -753,26 +825,14 @@ def single_verdicts(table: BlindVerdictTable) -> tuple[int | None, int | None]:
     return (rows[0] if len(rows) == 1 else None, columns[0] if len(columns) == 1 else None)
 
 
-def _table(
-    scores: Mapping[tuple[str, str], Sequence[int]],
-    by_id: Mapping[str, EvalResult],
-    dim: str,
-    judge: JudgeKey,
-    scale: RubricScale,
-) -> BlindVerdictTable:
-    """Every pair one judge's agreement read on ``dim``, counted by the reader's score and the judge's."""
+def _table(pairs: Sequence[RatedPair], scale: RubricScale) -> BlindVerdictTable:
+    """Every pair one judge's agreement read, counted by the reader's score and the judge's."""
     low, high = SCALES[scale].scores
     values = list(range(low, high + 1))
     at = {value: index for index, value in enumerate(values)}
     counts = [[0] * len(values) for _ in values]
-    for (result_id, rated_dim), given in scores.items():
-        result = by_id.get(result_id)
-        if rated_dim != dim or result is None or judge_key(result, dim) != judge:
-            continue
-        score = result.judge_score(dim)
-        assert score is not None  # its judge key was read off it
-        for rater_score in given:
-            counts[at[rater_score]][at[score.score]] += 1
+    for pair in pairs:
+        counts[at[pair.rater]][at[pair.judge]] += 1
     return BlindVerdictTable(scores=values, counts=counts)
 
 
@@ -862,8 +922,14 @@ class BlindAgreementReading:
         return self.counts.table
 
 
+def _judged_by(results: Sequence[EvalResult]) -> set[JudgeKey]:
+    """Every judge behind a score of ``results``, of a whole result or of a unit of one."""
+    whole = {key for result in results for score in result.judge_scores() if (key := judge_key(result, score.dim))}
+    return whole | {key for result in results for dim in result.unit_scores for key in unit_judge_keys(result, dim)}
+
+
 def _agreements(
-    ratings: Sequence[CalibrationRating],
+    ratings: Sequence[CalibrationRating | UnitRating],
     results: Sequence[EvalResult],
     *,
     anchor: Maker,
@@ -878,15 +944,25 @@ def _agreements(
     if not ratings:
         return []
     rated_by: RaterKind = "person" if anchor == "person" else "agent"
-    agreement = judge_agreement(ratings, results, rated_by=rated_by)
-    judged = {key for result in results for score in result.judge_scores() if (key := judge_key(result, score.dim))}
+    whole = [rating for rating in ratings if isinstance(rating, CalibrationRating)]
+    of_units = [rating for rating in ratings if isinstance(rating, UnitRating)]
+    # Whole outputs and units are two document types and two agreements; a read gives one or the other.
+    agreement = judge_agreement(whole, results, rated_by=rated_by)
+    unit_agreement = unit_judge_agreement(of_units, results, rated_by=rated_by)
+    pairs = rated_pairs(whole, results, rated_by=rated_by)
+    unit_pairs = rated_unit_pairs(of_units, results, rated_by=rated_by)
     tiers = {
-        judge_key_of(tier): tier for tier in judge_evidence_tiers(agreement, judge_self_agreement(results), judged)
+        judge_key_of(tier): tier
+        for tier in judge_evidence_tiers(
+            agreement, judge_self_agreement(results), _judged_by(results), units=unit_agreement
+        )
     }
-    scores = person_scores_by_result(ratings, results, rated_by=rated_by)
     by_id = {result.id: result for result in results}
     read: list[tuple[DimensionAgreement, BlindAgreementReading]] = []
-    for entry in agreement.dimensions:
+    for entry, read_off in (
+        *((entry, pairs) for entry in agreement.dimensions),
+        *((entry, unit_pairs) for entry in unit_agreement.dimensions),
+    ):
         key = judge_key_of(entry)
         statistic = agreement_statistic(entry.scale, entry.kappa, entry.weighted_kappa)
         criterion = calibration_criterion(entry.n, entry.results, statistic, entry.agreement_interval)
@@ -901,18 +977,10 @@ def _agreements(
             served_model=served_model,
             pairs=entry.n,
             results=entry.results,
-            cases=len(
-                {
-                    by_id[result_id].test_case_id
-                    for (result_id, rated_dim) in scores
-                    if rated_dim == entry.rubric_dim
-                    and result_id in by_id
-                    and judge_key(by_id[result_id], rated_dim) == key
-                }
-            ),
+            cases=len({by_id[pair.result_id].test_case_id for pair in read_off[key]}),
             blind_pairs=sum(1 for rating in on_dim if rating.id in own),
             random_pairs=sum(1 for rating in on_dim if rating.id in random_ids),
-            table=_table(scores, by_id, entry.rubric_dim, key, entry.scale),
+            table=_table(read_off[key], entry.scale),
         )
         read.append(
             (
@@ -1135,8 +1203,8 @@ def read_preference(preference: BlindPreference) -> BlindPreference:
 
 
 def _reviewer_checks(
-    people: Sequence[CalibrationRating],
-    reviewed: Mapping[tuple[str, str | None], Sequence[CalibrationRating]],
+    people: Sequence[CalibrationRating | UnitRating],
+    reviewed: Mapping[tuple[str, str | None], Sequence[CalibrationRating | UnitRating]],
     criteria: Sequence[RubricDim],
 ) -> list[BlindReviewerCheck]:
     """Each model reviewer's answers against people's on the outputs both answered, per criterion, as counts.
@@ -1233,10 +1301,11 @@ def close_blind_read(
         rating.id for rating, answer in given if samples[(answer.rater, answer.made_by)].sample == "random"
     )
     if tiers_before is None:
-        judged = {key for result in results for score in result.judge_scores() if (key := judge_key(result, score.dim))}
-        tiers_before = judge_evidence_tiers(judge_agreement([], results), judge_self_agreement(results), judged)
+        tiers_before = judge_evidence_tiers(
+            judge_agreement([], results), judge_self_agreement(results), _judged_by(results)
+        )
     before = {judge_key_of(tier): tier.tier for tier in tiers_before}
-    people = [
+    people: list[CalibrationRating | UnitRating] = [
         *(rating for rating, answer in given if answer.made_by == "person"),
         *(rating for rating in other_ratings if rating.rater_kind == "person"),
     ]
@@ -1255,7 +1324,7 @@ def close_blind_read(
     ]
     # A model's answers, by the model and by the model that served each: read off the answers themselves, every one
     # of them. A reviewer is one model id; the answers two served models gave under it are read apart, never pooled.
-    reviewed: dict[tuple[str, str | None], list[CalibrationRating]] = {}
+    reviewed: dict[tuple[str, str | None], list[CalibrationRating | UnitRating]] = {}
     served: dict[str, set[str]] = {}
     unrecorded: set[str] = set()
     for answer in read.answers:
@@ -1328,7 +1397,8 @@ def close_blind_read(
     )
     return BlindClose(
         read=closed,
-        ratings=ratings,
+        ratings=[rating for rating in ratings if isinstance(rating, CalibrationRating)],
+        unit_ratings=tuple(rating for rating in ratings if isinstance(rating, UnitRating)),
         random=random_ids,
         reviewed={rating.id: answer.rater for rating, answer in given if answer.made_by == "model"},
         agreement=tuple(agreement),

@@ -96,6 +96,8 @@ from threetears.evals.schema.models import (
     EVAL_DOC_TYPES,
     NON_TERMINAL_RUN_STATUSES,
     CalibrationRating,
+    ClaimEvidence,
+    UnitRating,
     CassetteKey,
     CaseSet,
     CatalogRubricDim,
@@ -163,6 +165,16 @@ _JUDGE_EVIDENCE_FIELDS: Final = (
     "eval_run_id",
     "judge_evidence",
     "judged_artifact",
+)
+
+#: What a batch read of what unit dimensions' judges were handed leaves out of each trace
+#: (:meth:`EvalStorage.load_unit_evidence`): every field a judge evidence read leaves out but the claim evidence, which
+#: holds the units, and of that its documents and session, which no unit's judge is shown and which are most of its
+#: weight. Named as what is dropped, since a store keeps top-level fields alone and drops any dotted path.
+_UNIT_EVIDENCE_EXCLUDED: Final = (
+    *sorted(set(EvalTrace.model_fields) - {*_JUDGE_EVIDENCE_FIELDS, "claim_evidence"}),
+    "claim_evidence.documents",
+    "claim_evidence.session",
 )
 
 
@@ -2428,6 +2440,31 @@ class EvalStorage:
         return self._hydrate_all(CalibrationRating, items)
 
     # =========================================================================
+    # UnitRating — a rater's score of a unit dimension's verdict on one unit (durable v17.19)
+    # =========================================================================
+
+    def save_unit_rating(self, rating: UnitRating) -> None:
+        """Persist a unit's rating in the scope it names, replacing that rater's earlier rating of the same unit on the
+        same dimension of the same result, as :meth:`save_calibration_rating` replaces one of a whole result.
+
+        :param rating: The rating.
+        :raises StorageError: The write failed.
+        """
+        self._save(rating.to_dict())
+
+    def query_unit_ratings(self, scope_id: str, /, *, result_id: str | None = None) -> list[UnitRating]:
+        """The unit ratings in a scope, oldest first, optionally of one result. No read of calibration ratings returns
+        one, and this returns no calibration rating.
+
+        :param scope_id: The scope to read.
+        :param result_id: Optional equality filter on the rated result.
+        :return: The matching ratings, ordered by when they were rated.
+        """
+        field_eq: dict[str, Any] = {} if result_id is None else {"result_id": result_id}
+        items = self._store.by_doc_type("unit_rating", scope_id, order_by="rated_at", descending=False, **field_eq)
+        return self._hydrate_all(UnitRating, items)
+
+    # =========================================================================
     # EvalJudgeProfile — a judge's measured reliability, for other campaigns to read (#628)
     # =========================================================================
 
@@ -3348,6 +3385,34 @@ class EvalStorage:
             if trace.judge_evidence is not None
         }
 
+    def load_unit_evidence(
+        self, result_ids: Sequence[str], scope_id: str, /
+    ) -> dict[str, tuple[JudgeEvidence, ClaimEvidence]]:
+        """What each named result's unit dimensions were judged from, read off their traces in one batch read.
+
+        Each unit's judge read one unit of it
+        (:func:`~threetears.evals.kernel.unit_rubric.unit_judge_evidence` of the two). One store call however many
+        results are named, shipping neither turns, spans nor claim grades, as :meth:`load_judge_evidence` does, nor the
+        claim evidence's documents and session: a page of many results would carry megabytes no unit's judge read.
+
+        :param result_ids: The results whose evidence to read. Empty asks the store nothing; one named twice is read
+            once.
+        :param scope_id: The scope they live in.
+        :return: Result id → the judge evidence and the claim evidence its trace stores, for each result whose trace
+            resolves and carries both. One whose trace lacks either is absent. The claim evidence holds no document and
+            no session whatever the trace holds: it is for showing units, never for grading or digesting claims.
+        :raises ValidationError: A stored trace this build cannot read, as :meth:`load_eval_trace` raises for one.
+        """
+        if not result_ids:
+            return {}
+        trace_ids = [eval_trace_doc_id(result_id) for result_id in dict.fromkeys(result_ids)]
+        items = self._store.get_many("eval_trace", trace_ids, scope_id, exclude=_UNIT_EVIDENCE_EXCLUDED)
+        return {
+            trace.result_id: (trace.judge_evidence, trace.claim_evidence)
+            for trace in self._hydrate_all(EvalTrace, items)
+            if trace.judge_evidence is not None and trace.claim_evidence is not None
+        }
+
     def query_eval_results(
         self,
         scope_id: str,
@@ -4051,7 +4116,7 @@ class EvalStorage:
 
         Sweeps every type in :data:`EVAL_DOC_TYPES` plus the host's own documents named at construction, less the
         durable types (:data:`~threetears.evals.schema.versioning.DURABLE_DOC_TYPES`: templates, rubric dims, judge
-        configs and their tombstones, case sets, test cases, calibration ratings, campaigns) unless
+        configs and their tombstones, case sets, test cases, calibration and unit ratings, campaigns) unless
         ``include_durable`` is true. ``include_durable`` has no default, so every caller decides, in its own source, whether the labels
         and definitions people wrote go too: they are what no engine can make again. With it true the two name
         **every** ``doc_type`` the store can hold, which is what makes this a wipe rather than a partial sweep. A

@@ -247,8 +247,10 @@ def tier_sentence_in(tier: JudgeEvidenceTier, forms: PageForms) -> str:
         else f", temperature {forms.lone(temperature).text}"
     )
     judge += f", {sent_settings_phrase(tier.judge_sent_settings)}"
+    # A judge asked one criterion of whole outputs and of units has two tiers, so a unit dimension's says it is one.
+    name = f"{tier.rubric_dim}, on each unit" if tier.per_unit else tier.rubric_dim
     measured = (
-        f"{tier.rubric_dim} ({judge}): {tier.tier} — agreement with people "
+        f"{name} ({judge}): {tier.tier} — agreement with people "
         f"{_criterion_words(tier.calibration, forms)}; with its own repeats {_criterion_words(tier.separation, forms)}."
     )
     consulted = tier.consulted_profile
@@ -266,7 +268,7 @@ def tier_sentence_in(tier: JudgeEvidenceTier, forms: PageForms) -> str:
     # Never silently: a tier read from a stored profile says so, with when and on what it was measured, and what
     # the campaign's own evidence read (#628).
     return (
-        f"{tier.rubric_dim} ({judge}): {tier.tier}, read from the judge's stored profile {profile.profile_id}, "
+        f"{name} ({judge}): {tier.tier}, read from the judge's stored profile {profile.profile_id}, "
         f"measured at {profile.measured_at} on {forms.lone(profile.cases).text} frozen cases (case set "
         f"{profile.case_set_fingerprint[:12]}, runs {', '.join(profile.run_ids)}) — agreement with the labels "
         f"{_criterion_words(tier.calibration, forms)}; with its own repeats {_criterion_words(tier.separation, forms)}. This "

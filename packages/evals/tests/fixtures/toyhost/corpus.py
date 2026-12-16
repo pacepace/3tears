@@ -47,7 +47,7 @@ from threetears.evals.schema import (
 )
 from threetears.evals.kernel import EvalAnalysis, EvalInsight, EvalJudgeProfile, ResultKey, resolve_variant_identity
 from threetears.evals.kernel.host import HostProfile, MeasureRegistry
-from threetears.evals.schema import ClaimRead, SubjectSnapshot, SweepableValue
+from threetears.evals.schema import ClaimRead, SubjectSnapshot, SweepableValue, UnitRating
 from threetears.evals.schema import WorldPlacement
 from packages.evals.tests.fixtures.toyhost.kind import FIELD_ACCURACY, TOY_EXTRACTOR_KIND
 from packages.evals.tests.fixtures.toyhost.world import toyhost_world
@@ -330,6 +330,7 @@ class ToyhostStorage:
         self._insights = list(insights)
         self.analyses = {analysis.id: analysis for analysis in analyses}
         self._ratings: dict[str, CalibrationRating] = {}
+        self._unit_ratings: dict[str, UnitRating] = {}
         self.templates = {template.id: template for template in templates}
         self._judge_profiles: dict[str, EvalJudgeProfile] = {}
 
@@ -448,6 +449,21 @@ class ToyhostStorage:
                 and (run_id is None or rating.run_id == run_id)
                 and (run_ids is None or rating.run_id in run_ids)
                 and (result_id is None or rating.result_id == result_id)
+            ),
+            key=lambda rating: rating.rated_at,
+        )
+
+    def save_unit_rating(self, rating: UnitRating) -> None:
+        """Hold a unit's rating, replacing the rater's earlier one of the same unit, as the real store does."""
+        self._unit_ratings[rating.id] = rating
+
+    def query_unit_ratings(self, scope_id: str, *, result_id: str | None = None) -> list[UnitRating]:
+        """The unit ratings in one scope, narrowed by result, oldest first."""
+        return sorted(
+            (
+                rating
+                for rating in self._unit_ratings.values()
+                if rating.scope_id == scope_id and (result_id is None or rating.result_id == result_id)
             ),
             key=lambda rating: rating.rated_at,
         )

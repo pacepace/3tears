@@ -93,6 +93,7 @@ from threetears.evals.schema.models import (
     EvalResult,
     EvalTrace,
     JudgeConfigTombstone,
+    UnitRating,
 )
 from threetears.evals.schema.out_of_run_spend import OutOfRunSpend
 
@@ -140,6 +141,7 @@ _BEYOND_ID: Final[Mapping[str, tuple[str, ...]]] = {
         EvalTrace,
         JudgeConfigTombstone,
         OutOfRunSpend,
+        UnitRating,
     )
 }
 
@@ -197,7 +199,7 @@ _CLOSURE_RULES: Final[tuple[str, ...]] = (
     ),
     (
         "each run's results and traces (the documents whose eval_run_id is the run's id), its calibration ratings,"
-        " second judge passes, judge temperature checks and out-of-run spend (whose run_id is); the campaign's own"
+        " unit ratings, second judge passes, judge temperature checks and out-of-run spend (whose run_id is); the campaign's own"
         " out-of-run spend, sweeps, analysis attempts, generation slot, blind reads and claim reads (whose campaign_id"
         " is); every document is"
         " exported verbatim under its stored id, and how the export reached it binds no reader"
@@ -611,6 +613,7 @@ def _gather(closure: _Closure, campaign: Mapping[str, Any], scope_id: str) -> No
         results.extend(closure.where("eval_result", eval_run_id=run_id))
         closure.where("eval_trace", eval_run_id=run_id)
         closure.where("calibration_rating", run_id=run_id)
+        closure.where("unit_rating", run_id=run_id)
         closure.where("eval_second_judge_pass", run_id=run_id)
         closure.where("eval_judge_temperature_check", run_id=run_id)
         closure.where("eval_out_of_run_spend", run_id=run_id)

@@ -29,7 +29,7 @@ from threetears.evals.analysis.bundle.assemble import assemble_context_bundle
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.storage import READINGS_PAGE, EvalStorage
-from threetears.evals.schema import GroupMeasure, JudgedArtifact, JudgeEvidence
+from threetears.evals.schema import GroupMeasure, JudgedArtifact, JudgeEvidence, RubricScore, UnitDimScores, UnitScore
 from threetears.evals.schema.models import ClaimCriterion, PageBudget, RepairBudget
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import (
@@ -93,7 +93,14 @@ class _CallCounter(InMemoryDocumentStore):
 
 
 def _assembly_reads(
-    *, runs: int, archived: int, templates: int, insights: int, capable: bool, claims: bool = False
+    *,
+    runs: int,
+    archived: int,
+    templates: int,
+    insights: int,
+    capable: bool,
+    claims: bool = False,
+    units: bool = False,
 ) -> Counter[tuple[str, str]]:
     """The store calls one assembly makes over a campaign of this size, whose declared control needs its archived runs.
 
@@ -103,6 +110,7 @@ def _assembly_reads(
     :param insights: Prior insights of the subject, each minted by an analysis of its own.
     :param capable: Read through the store as it is (the store's path), or behind the port alone (the engine's).
     :param claims: Whether the templates declare a claim criterion, whose judge's claim reads assembly then reads.
+    :param units: Whether each result holds a unit a unit dimension's judge scored, whose labels assembly then reads.
     """
     store = _CallCounter()
     storage = EvalStorage(store if capable else EngineOnlyStore(store))
@@ -119,7 +127,11 @@ def _assembly_reads(
         run_ids.append(run.id)
         for case in range(_CASES):
             result = make_eval_result(
-                id=f"res-{index}-{case}", eval_run_id=run.id, test_case_id=f"tc-{case}", scope_id=_SCOPE
+                id=f"res-{index}-{case}",
+                eval_run_id=run.id,
+                test_case_id=f"tc-{case}",
+                scope_id=_SCOPE,
+                unit_scores={_UNIT_DIM: _UNIT_SCORES} if units else {},
             )
             storage.save_eval_result(
                 result,
@@ -181,6 +193,27 @@ _CRITERION = ClaimCriterion(
 )
 
 
+#: One unit scored on a unit dimension, so a bundle reads the labels people gave its units.
+_UNIT_DIM = "answer.on_topic"
+_UNIT_SCORES = UnitDimScores(
+    segmentation="answers",
+    judge_config_id="builtin:abc",
+    units=(
+        UnitScore(
+            unit=0,
+            score=RubricScore(
+                dim=_UNIT_DIM,
+                scale="pass_fail",
+                axis="capability",
+                score=1,
+                output_fingerprint="a" * 64,
+                criterion_fingerprint="b" * 64,
+            ),
+        ),
+    ),
+)
+
+
 def test_on_the_stores_path_the_store_calls_do_not_grow_with_the_campaign() -> None:
     small = _assembly_reads(runs=2, archived=1, templates=1, insights=1, capable=True)
     large = _assembly_reads(runs=16, archived=3, templates=4, insights=6, capable=True)
@@ -215,3 +248,9 @@ def test_a_bundle_grading_claims_reads_its_claim_reads_in_one_batch_more() -> No
     assert engines == _BATCHES + one_more + Counter(
         {("by_doc_type", "eval_result"): 2, ("get_many", "eval_result"): pages}
     )
+
+
+def test_a_bundle_whose_units_were_judged_reads_their_labels_in_one_batch_more() -> None:
+    reads = _assembly_reads(runs=6, archived=2, templates=3, insights=4, capable=True, units=True)
+
+    assert reads == _BATCHES + Counter({("by_doc_type", "unit_rating"): 1, ("iter_narrowed", "eval_result"): 1})

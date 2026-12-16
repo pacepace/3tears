@@ -57,11 +57,13 @@ from threetears.evals.kernel import (
 )
 from threetears.evals.schema import (
     CallLedger,
+    ClaimEvidence,
     EvalTestCase,
     GoalStateOutcome,
     JudgedArtifact,
     JudgeEvidence,
     RoleUsage,
+    Segment,
     WorldSeed,
 )
 from threetears.evals.kernel.host import ApparatusError, SeedRefused, WorldRegistry
@@ -147,6 +149,10 @@ DOCUMENT_PARAM = "document_id"
 #: crossable and missable by the fixture or it is decoration.
 InvoiceField = Literal["invoice_number", "invoice_date", "total_amount", "vendor_name"]
 INVOICE_FIELDS: tuple[InvoiceField, ...] = get_args(InvoiceField)
+
+
+#: What heads the reader's returns in a cell's unit material, so a judge can tell them from the invoice above.
+READER_HEADING = "What the reader returned for each field:"
 
 
 @dataclass(frozen=True)
@@ -658,7 +664,32 @@ class ToyExtractorKind:
                 if self.judged_artifact is JudgedArtifact.DOCUMENT
                 else None
             ),
+            # The same output, cut: one unit per field, for a template that judges each on its own.
+            claim_evidence=cut_fields(extraction.fields) if self.judged_artifact is JudgedArtifact.DOCUMENT else None,
         )
+
+
+def cut_fields(fields: dict[str, str]) -> ClaimEvidence:
+    """The extraction cut into one unit per field, each tagged with the field it is of, and what its judge must know
+    beside the invoice: what the reader returned for every field.
+
+    The reader's returns are this cell's own, so they are no case material. They are handed whole rather than beside
+    each field, because the fault worth catching is one field reported with another's value, which only a judge shown
+    both can name. The heading is this host's: the engine adds none.
+
+    :param fields: What the extraction emitted, blank where it read nothing.
+    :ptype fields: dict[str, str]
+    :return: The cut.
+    :rtype: ClaimEvidence
+    """
+    return ClaimEvidence(
+        segmentation="invoice-fields-v1",
+        segments=tuple(
+            Segment(text=fields.get(name) or "(blank)", unit=unit, tags={"field": name})
+            for unit, name in enumerate(INVOICE_FIELDS)
+        ),
+        unit_material="\n".join([READER_HEADING, *(f"{name}: {fields.get(name, '')}" for name in INVOICE_FIELDS)]),
+    )
 
 
 def render_invoice(document: ToyDocument) -> str:
@@ -682,6 +713,7 @@ __all__ = [
     "FIELD_ACCURACY",
     "INVOICE_FIELDS",
     "PAYMENT_HOLD",
+    "READER_HEADING",
     "TOY_DOCUMENTS",
     "TOY_EXTRACTOR_KIND",
     "TOY_SCRIPTS",

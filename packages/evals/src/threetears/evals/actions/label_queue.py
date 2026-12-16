@@ -150,7 +150,8 @@ def label_queue_actions(workflow: str) -> tuple[Action, ...]:
             paged=True,
             example={"campaign_id": "0193a1b2-campaign", "limit": 12},
             detail=(
-                "Over a campaign's or runs' judged outputs (one item per output and criterion, most disagreement "
+                "Over a campaign's or runs' judged outputs (one item per output and criterion, and on a unit dimension "
+                "one per unit, shown as its judge read it; most disagreement "
                 "between the judges' readings first, an output read once after every one read more), or over an open "
                 "blind read (its items in the drawn order, a pair asking which is better). An item shows the case, "
                 "the output(s) and the criteria as worded, and nothing that says which arm wrote it or how anyone "

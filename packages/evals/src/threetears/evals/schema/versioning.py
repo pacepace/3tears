@@ -16,8 +16,8 @@ core major is a baseline reset, which moves both numbers, refuses every core doc
 followed by deleting them (``EvalStorage.reset_core``). A newer minor of the same major is read (below).
 
 **What people author is durable** (:data:`DURABLE_DOC_TYPES`, the ``durable`` entries of the registry): the
-templates, rubric dims and judge configs (with their tombstones), case sets and test cases, calibration ratings,
-and campaigns. Its version space is its own, forked from the core at core v15 (:data:`DURABLE_SCHEMA_VERSION`), and it
+templates, rubric dims and judge configs (with their tombstones), case sets and test cases, calibration and
+unit ratings, blind reads and campaigns. Its version space is its own, forked from the core at core v15 (:data:`DURABLE_SCHEMA_VERSION`), and it
 obeys every rule below that the core does, with two differences that make it outlive every core baseline:
 
 - **Its baseline never moves.** :data:`DURABLE_BASELINE_VERSION` is 15 forever (``tests/test_durable_schema_pins.py``
@@ -741,7 +741,15 @@ CORE_SCHEMA_VERSION: int = 15
 #:   judge read it. In no identity, key or digest; a unit's failure is never a ``judge_error``. An older build reads a
 #:   result carrying it under its newer-minor tolerance, keeps it and writes it back; it reads no unit dimension's rate.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 37
+#: - **v15.38** — a cell's claim evidence may carry what its unit dimensions' judge must know beside the case material:
+#:   ``ClaimEvidence.unit_material`` (a text, or None; default None, left out while None), one for the whole cell,
+#:   which only a unit dimension's calls read (#1566). So a trace without one is stored, measured and digested byte for
+#:   byte as before. It is outside the claim evidence digest, since no claims call reads it, so an older build's digest
+#:   of evidence carrying one is this build's; it is counted in ``CLAIM_TRACE_BYTES``. It reaches a unit score's label
+#:   key through the evidence the unit's judge read (``unit_judge_evidence``), and no other key, identity or digest. An
+#:   older build reads a trace carrying it under its newer-minor tolerance, keeps it and writes it back.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 38
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
@@ -884,10 +892,10 @@ CORE_ADDRESSING_FIELDS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
         "eval_run": _ADDRESSED_EVERYWHERE
         | {"status", "archived", "created_at", "cancel_requested_at", "cancel_request_reason"},
         "eval_result": _ADDRESSED_EVERYWHERE | {"eval_run_id", "test_case_id", "model"},
-        # A batch read keeps these of each trace and drops the rest (``EvalStorage.load_judge_evidence``): the
-        # projection names them on the stored bytes, so an upgrader may not rename one.
+        # A batch read keeps these of each trace and drops the rest (``EvalStorage.load_judge_evidence``,
+        # ``load_unit_evidence``): the projection names them on the stored bytes, so an upgrader may not rename one.
         "eval_trace": _ADDRESSED_EVERYWHERE
-        | {"result_id", "eval_run_id", "judge_evidence", "judged_artifact", "schema_minor"},
+        | {"result_id", "eval_run_id", "judge_evidence", "judged_artifact", "claim_evidence", "schema_minor"},
         "eval_out_of_run_spend": _ADDRESSED_EVERYWHERE | {"purpose", "launch_group_id", "template_id", "created_at"},
         "eval_sweep": _ADDRESSED_EVERYWHERE | {"cancel_requested_at", "cancel_request_reason"},
         "eval_analysis_attempt": _ADDRESSED_EVERYWHERE
@@ -1321,7 +1329,33 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   dimension is measured content (``measured_template_digest``, ``template_digest``). A v17.17 build reading a template
 #:   at this minor keeps the field opaquely and writes it back; its runs of it judge no unit.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 18
+#: - **v17.19** — a new durable type, the unit rating (#1566): ``unit_rating`` (``UnitRating``), a rater's score of a
+#:   unit dimension's verdict on one unit of one result. It carries a calibration rating's fields, each meaning what it
+#:   means there, and ``unit``, the unit's index in the result's cut, which is in its derived id; its label key is
+#:   required. A type of its own and not a field of the calibration rating, whose id every build since v15 re-derives
+#:   from four fields: a rating whose id held a unit would be refused there, and with it every read of its scope's
+#:   ratings. Stored through ``EvalStorage.save_unit_rating``; no other durable shape moves, so every document v17.18
+#:   stored is stored byte for byte as before. A bundle fingerprint reads the unit ratings its tiers stand on, and is
+#:   what it was where there are none. An older build never reads the type (every read selects by ``doc_type``); its
+#:   operator wipe of durable documents leaves these in place, and its deletes and campaign exports never reach them (a
+#:   new doc type's disclosed costs).
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v17.20** — a blind read may be over a unit dimension (#1566): ``BlindOutput.unit`` (an integer from 0, or None;
+#:   default None, left out while None), which unit of its result an output shown is, its ``evidence`` then what the
+#:   judge read of that unit. Every output of a read carries one or none does, and a read of whole outputs is stored
+#:   exactly as v17.19 stored it. A v17.19 build reads a read of units, serves its sheet, takes answers to it and keeps
+#:   the field; it writes no rating at such a read's close, since it finds no judge score of the dimension on the whole
+#:   result, and lists each as not written. Closing the read again on this build writes them.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v17.21** — a test case may say its judge case is of one unit (#1566): ``EvalTestCase.judged_per_unit`` (default
+#:   False, left out while False), set when a judge case is authored on a unit dimension and never after. Where True it
+#:   is part of the case's content digest, so of its ``content_hash`` and id: one text judged whole and judged as a unit
+#:   are two cases, and every case that is not of a unit keeps its digest and id. A judge profile recorded from such
+#:   cases stores the criterion's digest marked ``unit:`` (``judge_criterion_digest``), so it is never read for the same
+#:   criterion asked of whole outputs, nor the reverse. Beside the case's payload and not in it: an older build's judge
+#:   kind refuses a payload key it does not know, and reads such a case as one of a whole output.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 21
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

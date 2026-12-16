@@ -54,6 +54,7 @@ from threetears.evals.analysis.style import (
     lever_reader_name,
     measure_name,
 )
+from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier
 from threetears.evals.kernel.metrics import METRIC_DESCRIPTORS, RUN_MARGIN_MEASURES, goal_check_of
 from threetears.evals.kernel.surface import DecisionSurface, TimeAxis
 from threetears.evals.schema.models import (
@@ -404,12 +405,21 @@ def _judge_sentences(bundle: AnalysisContextBundle, forms: PageForms) -> list[st
     (``tier_sentence_in`` states one dimension in full)."""
     alike: dict[str, list[str]] = {}
     for tier in bundle.judge_evidence_tiers:
-        said = tier_sentence_in(tier.model_copy(update={"rubric_dim": _DIMS, "judge_config_id": None}), forms)
+        said = tier_sentence_in(
+            tier.model_copy(update={"rubric_dim": _DIMS, "judge_config_id": None, "per_unit": False}), forms
+        )
         said = said.replace(sent_settings_phrase(tier.judge_sent_settings), _sent_words(tier.judge_sent_settings))
         # The dimension by the name every other surface gives it, never its stored id.
-        if (dim := judged_name(tier.rubric_dim)) not in alike.setdefault(said, []):
+        if (dim := _tier_dimension(tier)) not in alike.setdefault(said, []):
             alike[said].append(dim)
     return ["Judge: " + said.replace(_DIMS, _listed_words(dims), 1) for said, dims in alike.items()]
+
+
+def _tier_dimension(tier: JudgeEvidenceTier) -> str:
+    """A tier's dimension as a page names it, saying so where the tier is of units: the same dimension asked of whole
+    outputs has a tier of its own."""
+    name = judged_name(tier.rubric_dim)
+    return f"{name} (each unit)" if tier.per_unit else name
 
 
 def _sent_words(sent: ClientRequestSettings | None) -> str:

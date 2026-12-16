@@ -1010,11 +1010,11 @@ types the engine stores, and says three things about each:
 - **origin**: `input` (what runs read as given, whoever wrote it: templates, judge configs, rubric dims, case
   sets, test cases, campaigns), `record` (what happened: runs, results, traces, calibration ratings, the
   out-of-run spend ledger, sweeps, analysis attempts, cassettes, generation slots, launches, second judge passes,
-  judge temperature comparisons, host action jobs) or `derived` (computed from other stored
+  judge temperature comparisons, host action jobs, people's labels of one unit of a result) or `derived` (computed from other stored
   documents: analyses, insights, judge profiles).
 - **lifecycle**: `kept` (the evidence core: read from the core baseline on, and deleted by a core baseline reset),
   `durable` (what people author: templates, rubric dims, judge configs and their tombstones, case sets, test cases,
-  calibration ratings, blind reads and campaigns, and the analyst's capability gaps; never wiped by a core baseline,
+  calibration and unit ratings, blind reads and campaigns, and the analyst's capability gaps; never wiped by a core baseline,
   read forever
   from durable v15, changed only additively or through an upgrader) or `regenerable` (refused after a format change,
   and made again: an analysis, insight or judge profile is regenerated, a cassette re-captured).
@@ -1034,7 +1034,7 @@ a host action's job (its result). `CORE_DOC_TYPES` lists them. The core is basel
 and deleted with `reset_core` (below).
 
 **What people author is durable, and no core baseline ever touches it.** Templates, rubric dims, judge configs
-(with their tombstones), case sets, test cases, calibration ratings, blind reads and campaigns, and the analyst's
+(with their tombstones), case sets, test cases, calibration and unit ratings, blind reads and campaigns, and the analyst's
 capability gaps (`DURABLE_DOC_TYPES`), have a version space
 of their own, forked from core v15 at `.26` (`DURABLE_SCHEMA_VERSION`, `DURABLE_SCHEMA_MINOR`). Its baseline,
 `DURABLE_BASELINE_VERSION`, is 15 forever, and a durable shape changes only additively (a minor) or with an
@@ -2180,6 +2180,14 @@ every candidate needs every case, draw separate pair reads and answer them in se
 stateless, named by its reads. Each round of its order holds the next item of every read, in a seeded order per
 round, so no read sits at a fixed place a rater could learn.
 
+**A read over a unit dimension checks its judge.** Name the unit dimensions (`EvalTemplate.unit_rubric`) as the read's
+`criteria`, over one arm: a campaign with no `candidate`, or `run_ids`. Each item is a case, shown as one unit of one of
+its repeats exactly as the judge read it, and the close writes each answer as a `unit_rating`. One unit is drawn per
+case because the exact intervals below take every answer as independent, which two units of one case are not; draw
+another read for other units, or label every unit from the label queue. Criteria of whole outputs are another read, and a
+read naming no criteria asks those. A pair over units is refused: each arm's units are cut from its own output and read
+against its own cell's material, so a unit of one is not the counterpart of a unit of the other.
+
 **A check is counts.** Each of a closed read's `checks` is one criterion against one reader (the people together, or
 the reviewer as one served model): `agreed` of `pairs`, the `table` of every pair by the reader's score (rows) and the
 judge's (columns), and on a pass/fail criterion `catch` (of the answers the reader failed, how many the judge failed
@@ -2218,7 +2226,9 @@ package supplies the order, the blinding and the rules on who may label.
 | `label_queue_rate` | a writer you attest | One person's label of one item, by the item's `handle`, naming the same source: `verdicts` keyed `<slot>/<criterion>`, and on a pair `prefer` (or `skip`). `draft_by` names the model whose draft the person confirmed. Refused (403) unless your `attests_person` vouches for the caller relaying that person, before anything is read |
 
 **An item is one output on one criterion**, or a blind read's item: a single output, or a pair in slots A and B that
-also asks which is better. Each carries a `kind` (`single`, `pair`), the case material, the output or outputs as the
+also asks which is better. On a unit dimension (`EvalTemplate.unit_rubric`) an item is one unit of an output, so a cell
+of eight units gives eight items, through the same two actions and the same operation name to your `attests_person`.
+Its label is stored as a `unit_rating`. Each carries a `kind` (`single`, `pair`), the case material, the output or outputs as the
 judge read them, the criteria as worded with the answers each admits, what it asks, and an opaque `handle`. It carries
 no judge score and nothing that names an arm, run, result or case. Hand the handle back unread.
 

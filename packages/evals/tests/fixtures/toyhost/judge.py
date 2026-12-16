@@ -22,11 +22,14 @@ from typing import Self
 from threetears.evals.schema import DEFAULT_JUDGE_TEMPERATURE, CompletionClient, EvalTemplate, RubricDim, StopReason
 from threetears.evals.kernel import withhold_failure_detail
 from threetears.evals.run import JudgeService
-from packages.evals.tests.fixtures.toyhost.kind import INVOICE_FIELDS
+from packages.evals.tests.fixtures.toyhost.kind import INVOICE_FIELDS, READER_HEADING
 from packages.evals.tests.fixtures.toyhost.run import toyhost_template
 
 #: The one rubric dimension the judged variant scores.
 FAITHFULNESS_DIM = "extraction.field_faithfulness"
+
+#: The unit dimension the unit-judged variant asks once per field.
+FIELD_READ_DIM = "extraction.field_was_read"
 
 #: The model id the scripted judge reports. Not a real model: the path proves the engine records
 #: whichever id the host's client reports, not that any particular model was called.
@@ -74,6 +77,23 @@ def toyhost_judged_template() -> EvalTemplate:
     """
     template = toyhost_template()
     return template.model_copy(update={"id": f"{template.id}:judged", "rubric": toyhost_rubric()})
+
+
+def toyhost_unit_judged_template() -> EvalTemplate:
+    """The judged template with a unit dimension beside its rubric: each field judged on its own, against what the
+    reader returned for every one.
+
+    :return: The unit-judged template.
+    :rtype: EvalTemplate
+    """
+    template = toyhost_judged_template()
+    dim = RubricDim(
+        name=FIELD_READ_DIM,
+        description="The field reports the value the reader returned for that field, and not a blank or another's.",
+        scale="pass_fail",
+        judge="builtin",
+    )
+    return template.model_copy(update={"id": f"{template.id}:units", "unit_rubric": [dim]})
 
 
 @dataclass(frozen=True)
@@ -134,7 +154,9 @@ class ScriptedJudgeClient:
         :rtype: ToyJudgeCompletion
         """
         self.calls.append((system, user))
-        if _OUTPUT_HEADING not in user or _MATERIAL_HEADING not in user:
+        if FIELD_READ_DIM in system:
+            reply = _field_verdict(user)
+        elif _OUTPUT_HEADING not in user or _MATERIAL_HEADING not in user:
             reply = {
                 "reasoning": "the prompt carries no document to score",
                 "criteria_scores": {FAITHFULNESS_DIM: "cannot tell"},
@@ -170,6 +192,27 @@ class ScriptedJudgeClient:
         await self.aclose()
 
 
+def _field_verdict(user: str) -> dict[str, object]:
+    """The unit dimension's answer on one field: read off the host's unit material, and "cannot tell" without it.
+
+    :param user: The unit's prompt: the case material, the reader's returns after it, and the one field.
+    :ptype user: str
+    :return: The reply.
+    :rtype: dict[str, object]
+    """
+    material, output = user.split(_MATERIAL_HEADING, 1)[1].split(_OUTPUT_HEADING, 1)
+    if READER_HEADING not in material:
+        return {"reasoning": "nothing says what was read", "criteria_scores": {FIELD_READ_DIM: "cannot tell"}}
+    returned = dict(line.split(": ", 1) for line in material.split(READER_HEADING, 1)[1].splitlines() if ": " in line)
+    tag, value = output.strip().split("\n", 1)
+    name = tag.strip("[]").removeprefix("field=")
+    read = bool(returned[name].strip()) and returned[name] == value
+    return {
+        "reasoning": f"the reader returned {returned[name]!r} for {name}",
+        "criteria_scores": {FIELD_READ_DIM: "pass" if read else "fail"},
+    }
+
+
 def toyhost_judge_service(client: ScriptedJudgeClient) -> JudgeService:
     """The engine's judge service, bound to the scripted client for every model it is asked for.
 
@@ -188,6 +231,7 @@ def toyhost_judge_service(client: ScriptedJudgeClient) -> JudgeService:
 
 __all__ = [
     "FAITHFULNESS_DIM",
+    "FIELD_READ_DIM",
     "TOY_JUDGE_COST_USD",
     "TOY_JUDGE_MODEL",
     "TOY_JUDGE_PRICE_SOURCE",
@@ -196,4 +240,5 @@ __all__ = [
     "toyhost_judge_service",
     "toyhost_judged_template",
     "toyhost_rubric",
+    "toyhost_unit_judged_template",
 ]

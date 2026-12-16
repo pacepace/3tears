@@ -679,19 +679,59 @@ class _JudgePhase:
     unit_dims: tuple[str, ...] = ()
     #: What asks each unit dimension's units (:meth:`JudgeService.unit_judge_config_ids`).
     unit_config_ids: Mapping[str, str] = field(default_factory=dict)
+    #: Why no unit is asked though the cut holds some: the trace could not store what they would be judged on
+    #: (:func:`_over_the_trace`). Each unit then records it as why it has no score. ``None`` when the units are asked.
+    units_lost: str | None = None
+
+    @property
+    def asked_units(self) -> ClaimEvidence | None:
+        """The evidence whose units are asked, priced and sent: none where they are lost before any call."""
+        return None if self.units_lost is not None else self.units
 
     @property
     def unit_calls(self) -> dict[str, tuple[str, int]]:
         """Every unit call the phase asks, by the key its outcome is settled under (:func:`unit_call_key`): its
         dimension and its unit, the dimensions in order and each one's units in order."""
-        if self.units is None:
+        if self.asked_units is None:
             return {}
-        units = cut_units(self.units)
+        units = cut_units(self.asked_units)
         return {unit_call_key(dim, unit): (dim, unit) for dim in self.unit_dims for unit in units}
 
 
+def _over_the_trace(evidence: ClaimEvidence, *, eval_run_id: str, test_case_id: str, loses: str) -> int | None:
+    """How many bytes ``evidence`` takes where that alone is past what a trace holds, so nothing judged on it could be
+    stored beside it; ``None`` where it fits.
+
+    The one check both its readers make before they pay for a call: the claim criteria's phase, and a unit dimension's
+    units. Text maps are left out of the count, as every cap decision leaves them out: they yield when it is stored
+    (:func:`~threetears.evals.kernel.claims.grading.stored_claim_evidence`).
+
+    :param evidence: The cell's claim evidence.
+    :param eval_run_id: The run, for the log line.
+    :param test_case_id: The case, likewise.
+    :param loses: What the cell loses for it, as the log line says it.
+    :return: The bytes, past :data:`~threetears.evals.schema.models.CLAIM_TRACE_BYTES`; or ``None``.
+    """
+    if (held := claim_payload_bytes(evidence, {})) <= CLAIM_TRACE_BYTES:
+        return None
+    log.warning(
+        "Eval run %s: case=%s's claim evidence takes %d bytes, past CLAIM_TRACE_BYTES (%d); %s",
+        eval_run_id,
+        test_case_id,
+        held,
+        CLAIM_TRACE_BYTES,
+        loses,
+    )
+    return held
+
+
 def _unit_phase_fields(
-    template: EvalTemplate, judge_service: JudgeService, claims: ClaimEvidence | None
+    template: EvalTemplate,
+    judge_service: JudgeService,
+    claims: ClaimEvidence | None,
+    *,
+    eval_run_id: str,
+    test_case_id: str,
 ) -> dict[str, Any]:
     """A judge phase's unit fields: the evidence whose units the template's unit dimensions are asked once each.
 
@@ -699,12 +739,23 @@ def _unit_phase_fields(
     :param judge_service: The run's judge.
     :param claims: The cell's claim evidence, which :func:`_hold_to_claim_criteria` holds present under unit
         dimensions for output that is judged.
-    :return: ``units``, ``unit_dims`` and ``unit_config_ids``; none for a template with no unit dimension.
+    :param eval_run_id: The run, for the log line a cut the trace cannot hold writes.
+    :param test_case_id: The case, likewise.
+    :return: ``units``, ``unit_dims`` and ``unit_config_ids``, and ``units_lost`` where the trace could not hold what
+        the units would be judged on; none for a template with no unit dimension.
     """
     if not template.unit_rubric or claims is None:
         return {}
+    held = _over_the_trace(
+        claims, eval_run_id=eval_run_id, test_case_id=test_case_id, loses="no unit of it is judged, each recorded lost"
+    )
     return {
         "units": claims,
+        "units_lost": None
+        if held is None
+        else f"not judged: the cell's claim evidence takes {held} bytes and its trace holds {CLAIM_TRACE_BYTES} "
+        "(CLAIM_TRACE_BYTES), so what its units would be judged on could not be stored; have the kind shorten its "
+        "documents, its segments or its unit material",
         "unit_dims": tuple(dim.name for dim in template.unit_rubric),
         "unit_config_ids": judge_service.unit_judge_config_ids(template.unit_rubric),
     }
@@ -933,7 +984,10 @@ def _judge_record(
         # nothing of it was judged, as the gate counts it (:func:`_judge_one_call_at_a_time`).
         set_aside=set_aside and (bool(cut) or not outcomes),
         unit_scores=_unit_scores(phase, unit_outcomes, unfinished=unfinished),
-        unit_evidence=phase.units if phase.unit_dims else None,
+        # Stored as the claims phase stores it: without its text maps where the trace would not hold them too.
+        unit_evidence=None
+        if phase.asked_units is None or not phase.unit_dims
+        else stored_claim_evidence(phase.asked_units, {}),
     )
 
 
@@ -952,6 +1006,14 @@ def _unit_scores(
     """
     if phase.units is None or not phase.unit_dims:
         return {}
+    if phase.units_lost is not None:
+        lost = tuple(UnitScore(unit=unit, error=phase.units_lost) for unit in cut_units(phase.units))
+        return {
+            dim: UnitDimScores(
+                segmentation=phase.units.segmentation, judge_config_id=phase.unit_config_ids[dim], units=lost
+            )
+            for dim in phase.unit_dims
+        }
     units: dict[str, list[UnitScore]] = {dim: [] for dim in phase.unit_dims}
     for key, (dim, unit) in phase.unit_calls.items():
         outcome = outcomes.get(key)
@@ -2266,7 +2328,13 @@ async def _run_one_result(
             dims=tuple(scored_dim_ids([dim.name for dim in template.rubric], judged_artifact)),
             judge_config_ids=judge_service.judge_config_ids(template.rubric, judged_artifact=judged_artifact),
             boundary_dims=boundary_dim_names(template.rubric),
-            **_unit_phase_fields(template, judge_service, candidate.claim_evidence),
+            **_unit_phase_fields(
+                template,
+                judge_service,
+                candidate.claim_evidence,
+                eval_run_id=eval_run_id,
+                test_case_id=test_case.id,
+            ),
         )
         sink.begin_judging(phase)
         judged, judge_ms = await _run_judge_phase(
@@ -2398,7 +2466,7 @@ async def _run_judge_phase(
     hold: _JudgeHold | None = None
     try:
         if gate is not None:
-            ceiling = await _judging_ceiling(template, judge_service, context, phase.units)
+            ceiling = await _judging_ceiling(template, judge_service, context, phase.asked_units)
             if awaiting_room is not None:
                 awaiting_room(True)
             hold = await gate.admit(ceiling, judge_billed)
@@ -2420,7 +2488,7 @@ async def _run_judge_phase(
                 settled=settled,
                 sink=sink,
                 context=context,
-                units=phase.units,
+                units=phase.asked_units,
             )
             judged = _judge_record(phase, outcomes)
     except CompletionProtocolDefect:
@@ -2493,7 +2561,7 @@ async def _judge_one_call_at_a_time(
             only=frozenset({dim}),
             settled=settled,
             sink=sink,
-            units=phase.units,
+            units=phase.asked_units,
         )
     return _judge_record(phase, settled)
 
@@ -2785,17 +2853,14 @@ async def _run_claims_phase(
         client = judge_service.default_client()
         price = query_price(web, rates) if web is not None else (None, None)
         capped = set_aside
-        if (held := claim_payload_bytes(phase.evidence, {})) > CLAIM_TRACE_BYTES:
+        if _over_the_trace(
+            phase.evidence,
+            eval_run_id=eval_run_id,
+            test_case_id=test_case.id,
+            loses="every claim criterion is lost as evidence_over_cap",
+        ):
             # The evidence alone outgrows the trace: no grade could be stored beside it, so none is asked, and the
             # evidence is not stored either. Each criterion is lost to the cap, which the kind's own truncation avoids.
-            log.warning(
-                "Eval run %s: case=%s's claim evidence takes %d bytes, past CLAIM_TRACE_BYTES (%d); every claim "
-                "criterion is lost as evidence_over_cap",
-                eval_run_id,
-                test_case.id,
-                held,
-                CLAIM_TRACE_BYTES,
-            )
             phase.stored = False
             phase.failures.update(dict.fromkeys(phase.criteria, "evidence_over_cap"))
             return 0.0
@@ -3119,7 +3184,13 @@ async def judge_witnessed_output(
             dims=tuple(scored_dim_ids([dim.name for dim in template.rubric], judged_artifact)),
             judge_config_ids=judge_service.judge_config_ids(template.rubric, judged_artifact=judged_artifact),
             boundary_dims=boundary_dim_names(template.rubric),
-            **_unit_phase_fields(template, judge_service, output.claim_evidence),
+            **_unit_phase_fields(
+                template,
+                judge_service,
+                output.claim_evidence,
+                eval_run_id=eval_run_id,
+                test_case_id=test_case.id,
+            ),
         )
         judged, judge_ms = await _run_judge_phase(
             phase,
