@@ -9,6 +9,7 @@ upserts find their held rows whatever the spelling is ``test_one_key_two_spellin
 
 from __future__ import annotations
 
+import asyncio
 import tracemalloc
 from pathlib import Path
 from typing import Any
@@ -84,13 +85,21 @@ def _change(held: Any) -> list[ChangePage]:
     return [ChangePage(ROWS, "snaps", rows), ChangePage(KEYS, "snaps", keys)]
 
 
+@pytest.fixture
+def night() -> Any:
+    """the night's held rows, built in a sync fixture: never on the test's loop. Why: built in the test's own turn, the
+    948,033 rows held the loop 0.256-0.264 s of its thread's CPU, past the loop gate's 0.25 s on the pool's busiest
+    runners (brooks-14th-mbp, 2026-12-14..16): the test's setup, not the copy's apply this file bounds."""
+    return _night()
+
+
 async def test_a_five_row_change_beside_the_night_spells_five_keys(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, night: Any
 ) -> None:
     store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
     backend = SharedCopyBackend(store, {"snaps": _SCHEMA}, {"snaps": _RULE}, pack_below=0, instants=_INSTANTS)
+    held = night
     try:
-        held = _night()
         await backend.apply([ChangePage(ROWS, "snaps", held)])
     finally:
         await backend.close()
@@ -120,7 +129,8 @@ async def test_a_five_row_change_beside_the_night_spells_five_keys(
             context = JobContext(version=version, result=slot, tables=tables)
             tracemalloc.start()
             try:
-                outcome = apply_job(context, plan)
+                # on a thread, as the copy's worker runs it off the loop: a part rewrite is never the loop's turn
+                outcome = await asyncio.to_thread(apply_job, context, plan)
                 _, peak = tracemalloc.get_traced_memory()
             finally:
                 tracemalloc.stop()
@@ -189,7 +199,8 @@ async def test_a_five_row_change_beside_the_night_spells_its_own_instants_outsid
             context = JobContext(version=version, result=slot, tables=tables)
             tracemalloc.start()
             try:
-                outcome = apply_job(context, plan)
+                # on a thread, as the copy's worker runs it off the loop: a part rewrite is never the loop's turn
+                outcome = await asyncio.to_thread(apply_job, context, plan)
                 _, peak = tracemalloc.get_traced_memory()
             finally:
                 tracemalloc.stop()
