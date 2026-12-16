@@ -82,8 +82,8 @@ its own tests on the candidate commit before the tag. Stored results of .27 read
 8. (Builder, Chunk 02) A unit dimension has its own summary list (`EvalSummary.unit_dimensions`), never a row of `judged`:
    a row there counts results, and this one must also count units, losses and can't-tells. Its rate is the mean of the
    results' rates, as the report's is, never the units pooled; a result excluded as a fault of the rig is in none of it.
-   Its lines print in `dimension_lines`, after the judged ones, each saying it counts units, and its shape is exported by
-   no package (the consumer, 2026-12-16: its page prints those lines as they are, and it imports no shape).
+   Its lines print in `dimension_lines`, after the judged ones, each saying it counts units. Revised 2026-12-16,
+   coordinator: its shape is exported, since a host that serves the summary serves this type in its schema.
 9. (Builder, Chunk 03) A person's second label of a unit replaces their first, as their second rating of a result does:
    the derived id holds one per person per unit, and the answer says it replaced one.
 10. (Builder, Chunk 03) A unit's item and a whole output's are never one item, even under one label key, since each is
@@ -100,8 +100,10 @@ its own tests on the candidate commit before the tag. Stored results of .27 read
 15. (Builder, Chunk 03, review) A unit criterion's digest is the whole-output digest marked `unit:`. The stored judge
     profile and judge trial already hold that digest, so neither changes shape and `.27` reads both.
 16. (Builder, Chunk 03, review) A judge case says it is of one unit on its test case (`EvalTestCase.judged_per_unit`,
-    durable 17.21), not in its payload, which `.27` would refuse to launch. Cases authored before are marked when their
-    corpus is seeded or they are authored again; until then their profile is read for whole outputs, as it was.
+    durable 17.21), not in its payload, which `.27` would refuse to launch. It is set when the case is written and is
+    part of its content digest and id where true, so one text judged both ways is two cases. Revised 2026-12-16,
+    coordinator: cases `.26` and `.27` stored are never marked later, since none is deployed with a unit dimension; they
+    are read as cases of whole outputs.
 
 **Out of scope, said so** (agreed with the consumer, for a later tag; nothing stored here would change for them): the
 second judge, judge repeat, temperature and drift lenses over unit dimensions, re-judging a unit whose call failed, the

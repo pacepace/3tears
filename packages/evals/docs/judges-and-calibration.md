@@ -270,7 +270,8 @@ dimension from what `threetears.evals.kernel.unit_rubric.unit_judge_evidence` re
 the output and its `case_material` as the case material, which is the cell's own with the unit material joined to it.
 The case's call is then the run's call on that unit, under the same label key and judge config, so its judge's evidence
 tier applies to the run's units. A case authored over the cell's case material alone, where the cell carries a unit
-material, asks another question and has another label key.
+material, asks another question and has another label key. A case is of a unit because the dimension it is authored on is:
+the same text authored on a dimension of whole outputs is another case, and calibrates that dimension alone.
 
 **Checking it against people.** Each unit the judge scored is an item of the label queue (`label_queue_list`, Step 5),
 shown as the judge read it: the case material with your unit material joined, and that unit's segments under their
@@ -958,7 +959,8 @@ never a write when a run completes, because which runs make up one measurement i
 several runs, and a run abandoned halfway should not overwrite a full measurement.
 
 **What a profile holds.** One `EvalJudgeProfile` per judge and criterion. The judge is everything `JudgeKey` keys:
-dim, scale, served model, config, temperature and the request settings its calls were sent with. The criterion is its wording (`criterion_digest`). The profile
+dim, scale, served model, config, temperature, the request settings its calls were sent with, and whether it was asked
+of whole outputs or per unit. The criterion is its wording (`criterion_digest`). The profile
 stores both agreements as the tiers read them (figure, bounds, pairs and distinct cases), parse validity, the
 number of cases, the case-set fingerprint, the runs, `measured_at` (the latest trial's `scored_at`) and
 `recorded_at`. Recording again replaces the profile of the same judge and criterion, and the receipt says when the
@@ -981,6 +983,11 @@ when it was measured, on how many cases (and their fingerprint), by which runs, 
 it stood in for. Its `calibration` and `separation` are the profile's. The report's tier sentence reads "read from
 the judge's stored profile ..., measured at ... on N frozen cases". The profile is part of the bundle, so a profile
 re-recorded or newly read changes the bundle's fingerprint.
+
+**Whole outputs and units have a profile each.** How a judge reads a whole output does not show how it reads one unit, so
+a judge asked the same words both ways has two profiles, two tiers and two agreements, and neither is read for the
+other. A profile measured on a unit dimension's cases has a `criterion_digest` starting `unit:`, and
+`JudgeEvidenceTier.per_unit` says it of a tier.
 
 **A changed judge reads no profile.** A profile is found by an id derived from the whole judge and the criterion's
 wording. Change the model, the prompt (a new `JudgeConfig` version, or a release that rewords the built-in prompt

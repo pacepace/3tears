@@ -32,11 +32,12 @@ bundle reads it apart from agreement on whole results (`AnalysisContextBundle.un
 nobody labelled a unit), decides the unit dimension's evidence tier on it, counting distinct results and never units,
 and is fingerprinted over it. One judge may be asked one criterion of whole outputs by one template and of units by
 another: each has its own agreement, its own tier (`JudgeEvidenceTier.per_unit`, left out where it is of whole outputs)
-and its own stored judge profile, and neither is ever read for the other. A judge case authored on a unit dimension says
-so (`EvalTestCase.judged_per_unit`, durable minor 17.21; `judge_cases_list` shows it), and the profile recorded from
-such cases is the unit dimension's, its criterion digest starting `unit:`. `CalibrationRating` is unchanged, and no read
-of calibration ratings returns a unit's label. A campaign's export carries its runs' unit ratings, and the operator wipe
-deletes them with the durable types.
+and its own stored judge profile, and neither is ever read for the other. A judge case authored on a unit dimension is
+one of a unit from the moment it is written (`EvalTestCase.judged_per_unit`, durable minor 17.21; `judge_cases_list`
+shows it), and that is part of its id: the same text authored on a dimension of whole outputs is another case. Cases of
+whole outputs keep their ids. The profile recorded from unit cases is the unit dimension's, its criterion digest
+starting `unit:`. `CalibrationRating` is unchanged, and no read of calibration ratings returns a unit's label. A
+campaign's export carries its runs' unit ratings, and the operator wipe deletes them with the durable types.
 
 A blind read can ask unit dimensions: `blind_read_create` with them in `criteria`, over one arm. An item is a case, shown
 as one unit of it exactly as the judge read it, one unit drawn per case so that the answers stay independent; the close
@@ -47,21 +48,23 @@ unit judge's own model is refused as for any criterion. A read naming no criteri
 before, and the unit dimensions where a run was judged on nothing else.
 
 **An older build sharing the store** never reads `unit_rating`, so everything else it does is unaffected. Its operator
-wipe, its deletes and its campaign exports do not know the type and leave such documents behind: wipe or export from
-the newest build. It lists, opens, serves and answers a blind read over units, and closes one without writing its
-ratings, each listed as not written; closing it again on this build writes them.
+wipe, its deletes and its campaign exports do not know the type and leave such documents behind: wipe or export from the
+newest build. It lists, opens, serves and answers a blind read over units, and closes one without writing its ratings,
+each listed as not written; closing it again on this build writes them. It runs a judge case of a unit as one of a whole
+output, and its trials say so: run a judge campaign over unit cases on this build. Its boot lists the unit cases this
+build seeded under `needs_reset` and writes none of them.
 
-**Consumers:** a unit dimension's judge no longer takes its tier from a stored judge profile recorded before this build,
-since nothing says whether it was measured on units. Record it again over the same judge runs (`judge_profiles_record`),
-which calls no model: the cases must first say they are of a unit, which a boot does for every case its seed corpus
-holds, and authoring a case again does for any other. A unit judge whose profile had decided its tier reads
-`undetermined` until then. The profile recorded before stays stored under the criterion's plain digest, so a judge of
-whole outputs asked the very same words would still read it. A host whose unit judge needs the research renders it into
-`unit_material` beside the `segments` it already cuts. Author a judge case on a unit dimension from both strings
-`unit_judge_evidence` returns, its `artifact` as the output and its `case_material` as the case material: a case over
-the cell's case material alone asks another question once the cell carries a unit material. A host that reads the lenses
-or a bundle through a store class of its own rather than `EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it
-is called only where a unit was scored.
+**Consumers:** a judge case on a unit dimension that `discodon-search-extract.26` or `.27` stored does not say it is of
+a unit, so it is read as a case of a whole output: its runs, recorded again or not, give a profile for whole outputs,
+and the unit dimension's judge reads `undetermined`. To calibrate that judge, put the cases in a new judge template on
+this build (`judge_template_create` then `judge_case_author`, or a new template in the seed corpus), launch it, and
+record its runs (`judge_profiles_record`).
+
+A host whose unit judge needs the research renders it into `unit_material` beside the `segments` it already cuts. Author
+a judge case on a unit dimension from both strings `unit_judge_evidence` returns, its `artifact` as the output and its
+`case_material` as the case material: a case over the cell's case material alone asks another question once the cell
+carries a unit material. A host that reads the lenses or a bundle through a store class of its own rather than
+`EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it is called only where a unit was scored.
 
 ### evals: a campaign whose results people rated assembles its bundle
 
@@ -81,7 +84,7 @@ assembled, and one over ratings stored without it fingerprints as it did.
 did not find the copy: it stored the same case a second time in the battery a launch runs. It now finds the copy, as a
 freeze already did.
 
-**Consumers:** nothing to change. A battery that already holds both keeps them; retire one to run the case once.
+**Consumers:** nothing to change. A battery that already holds both keeps them; launch it with a case set that lists one.
 
 ### evals: a run whose template declares unit dimensions can be re-judged
 

@@ -32,17 +32,17 @@ from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier
 from threetears.evals.kernel.judge_cases import (
     JudgeKindOverlays,
     JUDGE_KIND,
-    JudgeCase,
+    JUDGE_CASE_KEY,
+    AuthoredJudgeCase,
     JudgeTrial,
     judge_case_of,
-    judge_case_payload,
-    judge_criterion_digest,
 )
 from threetears.evals.ops.judge_profiles import JudgeProfilesRecord, judge_profiles_record
 from threetears.evals.ops.judge_cases import judge_cases_list
-from threetears.evals.run.judge_kind import author_judge_case, freeze_judge_cases, freeze_seeded_judge_case, judge_kind
+from threetears.evals.run.judge_kind import author_judge_case, freeze_judge_cases, judge_kind
 from threetears.evals.analysis import judge_kind_readings
 from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.service import assemble_campaign_bundle
 from packages.evals.tests.bound_client_support import BoundClientDouble
 from packages.evals.tests.fixtures.toyhost.judge import ToyJudgeCompletion
@@ -57,6 +57,9 @@ _DIM = _CRITERION.name
 _CONFIG = "builtin:abc123abc123"
 _BEFORE = "2026-03-01T00:00:00+00:00"
 _N = 30
+#: The content digest and id of the whole output's case below, as `.27` derives them.
+_WHOLE_DIGEST = "05502a04a2bbaa9c6db917d6e094491e7123f396bdc3003a0dcc2e7a3416bcee"
+_WHOLE_ID = "44c6b9cb-c76b-530d-b0f5-ce87b612b899"
 
 
 def _score(kind: str, index: int) -> RubricScore:
@@ -200,10 +203,39 @@ def test_a_report_never_states_one_kinds_tier_on_a_row_of_the_other() -> None:
     assert _DIM not in read.caveats.judge_tiers
 
 
+def test_a_bundle_stored_before_a_tier_said_it_was_of_units_still_states_its_judge() -> None:
+    """In the form `.27` stored: the dimension's measure names its unit dimension, and its tier says nothing. Such a tier
+    is of units where its own aspect reads the dimension per unit, and of whole outputs everywhere else."""
+    storage, _ = memory_storage()
+    runs, _ = _world(storage)
+    _label(storage, "units", agree=True)
+    host = toyhost_host(storage=storage)
+    bundles = []
+    for run in runs:
+        campaign = make_aspect_campaign(
+            scope_id="uni-1", run_ids=[run.id], subject_id=run.subject_snapshot.subject_id, label=run.id
+        )
+        storage.save_campaign(campaign)
+        stored = assemble_campaign_bundle(host, campaign.id, "uni-1").to_dict()
+        for aspect in stored["aspects"]:
+            aspect.pop("unit_judge_agreement", None)
+            for tier in aspect["judge_evidence_tiers"]:
+                tier.pop("per_unit", None)
+        bundles.append(CampaignBundle.from_dict(stored))
+    whole, units = bundles
+
+    read = report_input(units)
+
+    assert (read.judged[_DIM].judge_model, read.judged[_DIM].calibration) == ("judge-a", "met")
+    assert (read.judged[_DIM].calibration_ratings, read.caveats.judge_tiers) == (_N, {_DIM: "calibrated"})
+    both = report_input(whole.model_copy(update={"aspects": [whole.aspects[0], units.aspects[0]]}))
+    assert (both.judged[_DIM].calibration, both.caveats.judge_tiers) == ("insufficient", {_DIM: "undetermined"})
+
+
 # --- a stored judge profile ----------------------------------------------------------------------------------------
 
 
-def _record_profile(storage: EvalStorage, kind: str, *, recorded_before_the_marker: bool = False) -> None:
+def _record_profile(storage: EvalStorage, kind: str) -> None:
     """Author thirty cases on ``kind``'s template, have the judge answer every one as labelled, and record its profile.
 
     Authored and recorded through their own operations; the trials between are written as the judge kind writes them,
@@ -233,15 +265,12 @@ def _record_profile(storage: EvalStorage, kind: str, *, recorded_before_the_mark
         assert stored is not None
         case = judge_case_of(stored)
         assert case is not None and case.per_unit == (kind == "units")
-        digest = case.criterion_digest()
-        if recorded_before_the_marker:
-            digest = judge_criterion_digest(case.dim, case.scale, case.criterion)
         trial = JudgeTrial(
             test_case_id=stored.id,
             dim=case.dim,
             scale=case.scale,
             axis="capability",
-            criterion_digest=digest,
+            criterion_digest=case.criterion_digest(),
             case_digest=case.content_digest(),
             source_result_id=None,
             labels=case.labels,
@@ -277,68 +306,58 @@ def test_a_profile_measured_on_one_kind_is_read_for_that_kind_alone(profiled: st
     assert tiers[other].consulted_profile is None
 
 
-def test_trials_made_before_their_cases_said_they_were_of_a_unit_are_recorded_as_of_one() -> None:
-    """What an upgrade needs: the cases marked, the profile is recorded again off the trials already paid for."""
-    storage, _ = memory_storage()
-    runs, results = _world(storage)
-
-    _record_profile(storage, "units", recorded_before_the_marker=True)
-
-    tiers = _tiers(storage, runs, results)
-    assert (tiers["units"].tier, tiers["whole"].tier) == ("calibrated", "undetermined")
-
-
-def test_a_case_stored_before_the_marker_is_marked_when_authored_again_and_keeps_its_id() -> None:
-    storage, _ = memory_storage()
-    _world(storage)
-    subject = storage.load_template("tpl-units", "uni-1")
+def _authored(storage: EvalStorage, kind: str, output: str = "at noon") -> AuthoredJudgeCase:
+    subject = storage.load_template(f"tpl-{kind}", "uni-1")
     assert subject is not None
-    battery = make_template(id="judge", name="judge", candidate_kind=JUDGE_KIND, rubric=[], goal_state_checks=[])
-    storage.save_template(battery)
-    authored = author_judge_case(
-        subject, _DIM, output="at noon", case_material="the timetable", expected="fail", note="wrong", author="ana"
+    return author_judge_case(
+        subject, _DIM, output=output, case_material="the timetable", expected="fail", note="wrong", author="ana"
     )
-    (first,) = freeze_judge_cases(storage, template=battery, scope_id="uni-1", authored=[authored]).cases
-    stored = storage.load_test_case(first.test_case_id, "uni-1")
-    assert stored is not None and stored.judged_per_unit
-    storage.save_test_case(stored.model_copy(update={"judged_per_unit": False}))
-
-    (again,) = freeze_judge_cases(storage, template=battery, scope_id="uni-1", authored=[authored]).cases
-
-    assert (again.test_case_id, again.created) == (first.test_case_id, False)
-    assert storage.load_test_case(first.test_case_id, "uni-1") == stored
-    assert stored.host_payload == judge_case_payload(JudgeCase.from_authored(authored)), "the payload is as it was"
-    assert "per_unit" not in str(stored.host_payload)
 
 
-def test_seeding_a_case_again_finds_the_copy_a_later_revision_carries_and_marks_it() -> None:
-    """A judge template's next revision carries its cases under new ids. A boot that seeds one again finds that copy, as
-    a freeze does, so it is marked as of a unit and never stored beside itself as a second case of the battery."""
+@pytest.mark.parametrize("order", [("whole", "units"), ("units", "whole")])
+def test_one_text_judged_whole_and_as_a_unit_is_two_cases_whichever_is_written_first(order: tuple[str, str]) -> None:
     storage, _ = memory_storage()
     _world(storage)
-    subject = storage.load_template("tpl-units", "uni-1")
-    assert subject is not None
     battery = make_template(id="judge", name="judge", candidate_kind=JUDGE_KIND, rubric=[])
     storage.save_template(battery)
-    first, second = (
-        author_judge_case(
-            subject, _DIM, output=output, case_material="the timetable", expected="fail", note="wrong", author="ana"
-        )
-        for output in ("at noon", "at one")
-    )
-    freeze_seeded_judge_case(storage, template=battery, scope_id="uni-1", authored=first, seed_name="noon")
-    (seeded,) = storage.query_test_cases("uni-1", template_id=battery.id)
-    storage.save_test_case(seeded.model_copy(update={"judged_per_unit": False}))
-    freeze_judge_cases(storage, template=battery, scope_id="uni-1", authored=[second], revise=True)
-    revision = storage.load_template_by_name("judge", "uni-1")
-    assert revision is not None and revision.id != battery.id
 
-    again = freeze_seeded_judge_case(storage, template=revision, scope_id="uni-1", authored=first, seed_name="noon")
+    ids = {
+        kind: freeze_judge_cases(storage, template=battery, scope_id="uni-1", authored=[_authored(storage, kind)])
+        .cases[0]
+        .test_case_id
+        for kind in order
+    }
 
-    held = storage.query_test_cases("uni-1", template_id=revision.id)
-    assert (len(held), again.created) == (2, False)
-    (copy,) = [case for case in held if case.carried_from == seeded.id]
-    assert copy.id == again.test_case_id and copy.judged_per_unit
+    stored = {case.id: case for case in storage.query_test_cases("uni-1", template_id=battery.id)}
+    assert len(stored) == 2 and {kind: stored[ids[kind]].judged_per_unit for kind in ids} == {
+        "whole": False,
+        "units": True,
+    }
+    assert stored[ids["whole"]].content_hash == _WHOLE_DIGEST and ids["whole"] == _WHOLE_ID, "as it always was"
+    for case in stored.values():
+        read = judge_case_of(case)
+        assert read is not None and read.content_digest() == case.content_hash
+        assert "per_unit" not in str(case.host_payload), "an older build's judge kind refuses a key it does not know"
+
+
+@pytest.mark.parametrize("broken", ["another case", "the case a trial used"])
+def test_a_case_this_build_cannot_read_refuses_no_recording(broken: str) -> None:
+    """A trial holds its own criterion, labels and verdict, so recording reads no case: one of the battery's, whether
+    the runs used it or not, cannot refuse what the runs measured."""
+    storage, _ = memory_storage()
+    runs, results = _world(storage)
+    _record_profile(storage, "units")
+    host = toyhost_host(storage=storage)
+    stored = storage.query_test_cases("uni-1", template_id="judge-units")[0]
+    unreadable = {"host_payload": {JUDGE_CASE_KEY: {"dim": _DIM}}}
+    if broken == "another case":
+        unreadable["id"] = "never-run"  # type: ignore[assignment]
+    storage.save_test_case(stored.model_copy(update=unreadable))
+
+    again = judge_profiles_record(host, JudgeProfilesRecord(judge_run_ids=["judge-run-units"]), "uni-1")
+
+    assert [entry.profile.cases for entry in again.profiles] == [_N] and not again.unread
+    assert _tiers(storage, runs, results)["units"].tier == "calibrated"
 
 
 class FakeBothWaysJudge(

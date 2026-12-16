@@ -2167,6 +2167,7 @@ __all__ = [
     "ProviderUnits",
     "RoleSpend",
     "RunMeasureSummary",
+    "UnitDimensionSummary",
     "dollars_text",
     "self_judging_text",
     "summarize_run",

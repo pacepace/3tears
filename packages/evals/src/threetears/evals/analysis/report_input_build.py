@@ -132,6 +132,7 @@ from threetears.evals.analysis.style import (
     trial_dimension,
 )
 from threetears.evals.kernel.campaign import VariantIndexEntry
+from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier
 from threetears.evals.kernel.host.bars import PassCriterion, pass_threshold_label
 from threetears.evals.kernel.host.sweepables import CANDIDATE_MODEL_LEVER
 from threetears.evals.kernel.metrics import (
@@ -854,7 +855,7 @@ class _Builder:
         """Every judged dimension: its scale, tier, judge and calibration, and each arm's mean on the lead aspect and
         on every other."""
         tiers = {
-            (tier.rubric_dim, tier.per_unit): tier
+            (tier.rubric_dim, _of_units(aspect, tier)): tier
             for aspect in reversed(self.ordered)
             for tier in aspect.judge_evidence_tiers
         }
@@ -1149,7 +1150,8 @@ class _Builder:
                 )
             for tier in aspect.judge_evidence_tiers:
                 # Listed by dimension, so a dimension read both ways lists the tier its own row states.
-                if per_unit.get(tier.rubric_dim, tier.per_unit) == tier.per_unit:
+                of_units = _of_units(aspect, tier)
+                if per_unit.get(tier.rubric_dim, of_units) == of_units:
                     tiers.setdefault(tier.rubric_dim, tier.tier)
             for dimension in _confounds_named(aspect):
                 if dimension in aspect.confound_catalog:
@@ -1263,6 +1265,16 @@ def _counted_by_arm(
         if count(held):
             found[arm(held.variant_key)] = found.get(arm(held.variant_key), 0) + count(held)
     return found
+
+
+def _of_units(aspect: AnalysisContextBundle, tier: JudgeEvidenceTier) -> bool:
+    """Whether a tier is of the units of an aspect's outputs: as it says, or, in a bundle stored before a tier said so,
+    as the aspect's measure of that dimension does (``unit_dim``). A bundle holding a tier that says it is one needs no
+    inference: its others are of whole outputs."""
+    return tier.per_unit or (
+        any(measure.name == tier.rubric_dim and measure.unit_dim is not None for measure in aspect.judged_measures)
+        and not any(other.per_unit and other.rubric_dim == tier.rubric_dim for other in aspect.judge_evidence_tiers)
+    )
 
 
 def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str, Any]:

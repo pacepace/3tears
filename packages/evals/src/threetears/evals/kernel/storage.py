@@ -167,9 +167,15 @@ _JUDGE_EVIDENCE_FIELDS: Final = (
     "judged_artifact",
 )
 
-#: The fields a batch read of what unit dimensions' judges were handed keeps of each trace
-#: (:meth:`EvalStorage.load_unit_evidence`): the judge evidence's, and the claim evidence that holds the units.
-_UNIT_EVIDENCE_FIELDS: Final = (*_JUDGE_EVIDENCE_FIELDS, "claim_evidence")
+#: What a batch read of what unit dimensions' judges were handed leaves out of each trace
+#: (:meth:`EvalStorage.load_unit_evidence`): every field a judge evidence read leaves out but the claim evidence, which
+#: holds the units, and of that its documents and session, which no unit's judge is shown and which are most of its
+#: weight. Named as what is dropped, since a store keeps top-level fields alone and drops any dotted path.
+_UNIT_EVIDENCE_EXCLUDED: Final = (
+    *sorted(set(EvalTrace.model_fields) - {*_JUDGE_EVIDENCE_FIELDS, "claim_evidence"}),
+    "claim_evidence.documents",
+    "claim_evidence.session",
+)
 
 
 #: The fields of a result a read of its run's keys leaves out (:meth:`EvalStorage.query_eval_result_keys_by_run`):
@@ -3386,19 +3392,21 @@ class EvalStorage:
 
         Each unit's judge read one unit of it
         (:func:`~threetears.evals.kernel.unit_rubric.unit_judge_evidence` of the two). One store call however many
-        results are named, shipping neither turns, spans nor claim grades, as :meth:`load_judge_evidence` does.
+        results are named, shipping neither turns, spans nor claim grades, as :meth:`load_judge_evidence` does, nor the
+        claim evidence's documents and session: a page of many results would carry megabytes no unit's judge read.
 
         :param result_ids: The results whose evidence to read. Empty asks the store nothing; one named twice is read
             once.
         :param scope_id: The scope they live in.
         :return: Result id → the judge evidence and the claim evidence its trace stores, for each result whose trace
-            resolves and carries both. One whose trace lacks either is absent.
+            resolves and carries both. One whose trace lacks either is absent. The claim evidence holds no document and
+            no session whatever the trace holds: it is for showing units, never for grading or digesting claims.
         :raises ValidationError: A stored trace this build cannot read, as :meth:`load_eval_trace` raises for one.
         """
         if not result_ids:
             return {}
         trace_ids = [eval_trace_doc_id(result_id) for result_id in dict.fromkeys(result_ids)]
-        items = self._store.get_many("eval_trace", trace_ids, scope_id, keep=list(_UNIT_EVIDENCE_FIELDS))
+        items = self._store.get_many("eval_trace", trace_ids, scope_id, exclude=_UNIT_EVIDENCE_EXCLUDED)
         return {
             trace.result_id: (trace.judge_evidence, trace.claim_evidence)
             for trace in self._hydrate_all(EvalTrace, items)

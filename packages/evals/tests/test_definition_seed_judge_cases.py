@@ -44,6 +44,7 @@ from threetears.evals.run.definition_seed import (
     load_seed_corpus,
     seed_eval_definitions,
 )
+from threetears.evals.run.judge_kind import author_judge_case, freeze_judge_cases
 from threetears.evals.schema import CaseSetRef, EvalTemplate, EvalTestCase, RubricDim
 from packages.evals.tests.factories import memory_storage
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE
@@ -129,6 +130,38 @@ def test_a_seeded_case_is_the_case_judge_case_author_writes_and_a_second_boot_wr
         collected_by=relay,
     )
     assert [(c.test_case_id, c.created) for c in report.cases] == [(case_id, False)], "one door, one case"
+
+
+def test_a_boot_finds_the_copies_a_later_revision_carries_and_reads_the_battery_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A case written into a battery that holds cases takes the template's next revision, which carries the others under
+    new ids. A boot that seeds those again finds the copies and stores none a second time, and reads the battery once
+    however many cases the corpus seeds into it."""
+    storage, _ = memory_storage()
+    subject, judge = _stored_templates(storage)
+    corpus = SeedCorpus(scope_id=TOYHOST_SCOPE, judge_cases=(_case(), _case(note="b"), _case(note="c")))
+    _seed(storage, corpus)
+    added = author_judge_case(
+        subject, FAITHFULNESS_DIM, output="{}", case_material="m", expected=1, note="an operator's", author="ana"
+    )
+    freeze_judge_cases(storage, template=judge, scope_id=TOYHOST_SCOPE, authored=[added], revise=True)
+    revision = storage.load_template_by_name(JUDGE_NAME, TOYHOST_SCOPE)
+    assert revision is not None and revision.id != judge.id
+    reads: list[str | None] = []
+    query = storage.query_test_cases
+
+    def counted(scope_id: str, *, template_id: str | None = None, **rest: Any) -> list[EvalTestCase]:
+        reads.append(template_id)
+        return query(scope_id, template_id=template_id, **rest)
+
+    monkeypatch.setattr(storage, "query_test_cases", counted)
+
+    again = _seed(storage, corpus)
+
+    assert (again.created["judge_case"], again.skipped["judge_case"]) == (0, 3)
+    assert len(query(TOYHOST_SCOPE, template_id=revision.id)) == 4, "three carried, one added, none twice"
+    assert reads.count(revision.id) == 1
 
 
 def test_a_case_whose_verdict_changed_is_withheld_for_a_reset_and_the_stored_one_stands() -> None:

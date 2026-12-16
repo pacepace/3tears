@@ -12,7 +12,7 @@ Four managed shapes carry an evaluation:
 
 Schema rule: every stored entity carries ``schema_version``, and a read is strict — an unknown field
 or a missing required one is refused, never coerced. The evidence core (the template, test case, run,
-result, trace, calibration rating, case set and the definitions with their tombstones here; the campaign,
+result, trace, calibration and unit ratings, case set and the definitions with their tombstones here; the campaign,
 sweep and analysis attempt in the kernel) is kept: a stored read of an older core major upgrades it
 through registered upgraders, a newer major or a pre-release version is refused, and a newer minor of
 this build's major — additive by rule — is read, keeping what this build does not declare for the next
@@ -3277,8 +3277,8 @@ class EvalTestCase(DurableDocumentModel):
         description=(
             "For an authored judge case: its criterion is a unit dimension's (`EvalTemplate.unit_rubric`) and its "
             "output one unit, so what a judge shows on it is how it reads a unit, and is never read as how it reads a "
-            "whole output. In no digest and no identity key. Left out where False: every other case, and one authored "
-            "before durable 17.21, until it is authored again or its corpus is seeded again, as a boot does."
+            "whole output. Set when the case is written and never after, and part of its `content_hash` and id where "
+            "True. Left out where False: every other case, which digests as it did."
         ),
     )
     carried_from: str | None = Field(

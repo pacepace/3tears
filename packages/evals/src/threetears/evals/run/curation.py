@@ -590,7 +590,7 @@ def delete_unreadable_run(
     it from the stored row, through the cascade :func:`delete_run` runs: its results (each with its trace) found by
     the run id they carry, never by reading them, since the model that wrote the run wrote them too; then its
     campaign memberships; then the run. So exactly what a readable run's delete removes is removed, and what that
-    delete keeps — insights citing the run, calibration ratings of its results — is kept the same way.
+    delete keeps — insights citing the run, calibration and unit ratings of its results — is kept the same way.
 
     **A run some process may still be running is refused, as :func:`delete_run` refuses one.** The row's ``status``
     and lease are read off the stored row, since the model never accepted it. Stored ``pending`` or ``running`` with a
@@ -672,7 +672,7 @@ def delete_result(
     ``evidence_result_ids`` keeps the id and it stops resolving; the ledger is
     durable on purpose and is not cascaded.
 
-    A calibration rating of this result stays too: a person's judgement is not
+    A calibration or unit rating of this result stays too: a person's judgement is not
     regenerable, and every agreement read lists it as ``result_unresolved``
     rather than shrinking a dimension's n with nothing saying why.
 

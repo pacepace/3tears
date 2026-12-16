@@ -252,8 +252,7 @@ class JudgeCaseEntry(EvalBaseModel):
     scale: RubricScale = Field(description="The criterion's scale: 'pass_fail' or 'ordinal'.")
     per_unit: bool = Field(
         description=(
-            "Whether the case is of one unit, its criterion a unit dimension's. A unit case authored before cases "
-            "recorded it reads false until it is authored again, or its corpus is seeded again."
+            "Whether the case is of one unit of an output, its criterion a unit dimension's, and not of a whole output."
         )
     )
     authored_by: str | None = Field(

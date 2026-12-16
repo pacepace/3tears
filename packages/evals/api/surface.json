@@ -5748,7 +5748,7 @@
     },
     "threetears.evals.analysis.judge_kind_readings": {
       "kind": "function",
-      "signature": "judge_kind_readings(results: Iterable[EvalResult], *, per_unit_cases: Mapping[str, str] = mappingproxy({})) -> JudgeKindReadings",
+      "signature": "judge_kind_readings(results: Iterable[EvalResult]) -> JudgeKindReadings",
       "tier": "stable"
     },
     "threetears.evals.analysis.judge_self_agreement": {
@@ -6492,6 +6492,11 @@
       "tier": "provisional"
     },
     "threetears.evals.analysis.UnexercisedFactor": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.analysis.UnitDimensionSummary": {
       "kind": "model",
       "signature": "",
       "tier": "provisional"

@@ -13,8 +13,6 @@ receipt says when the replaced one had been measured.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 from pydantic import Field
 
 from threetears.evals.analysis.judge_kind_readings import UnreadJudgeTrial, judge_kind_readings
@@ -22,7 +20,7 @@ from threetears.evals.analysis.judge_profiles import SkippedJudgeProfile, judge_
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.evidence_tiers import JudgedEvidenceTier
 from threetears.evals.kernel.host import EvalHost
-from threetears.evals.kernel.judge_cases import JUDGE_KIND, judge_case_of, judge_criterion_digest
+from threetears.evals.kernel.judge_cases import JUDGE_KIND
 from threetears.evals.kernel.judge_profiles import EvalJudgeProfile
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.models import NON_TERMINAL_RUN_STATUSES, EvalRun
@@ -116,8 +114,7 @@ def judge_profiles_record(host: EvalHost, record: JudgeProfilesRecord, scope_id:
         runs.append(run)
     # Every run checked before any is read, then each read a page at a time as the readout walks it.
     readings = judge_kind_readings(
-        (result for run in runs for result in iter_stored_results(host.storage, run.id, scope_id)),
-        per_unit_cases=_per_unit_cases(host, runs, scope_id),
+        result for run in runs for result in iter_stored_results(host.storage, run.id, scope_id)
     )
     drafts = judge_profiles_of(readings, scope_id=scope_id)
     if not drafts.profiles:
@@ -141,29 +138,6 @@ def judge_profiles_record(host: EvalHost, record: JudgeProfilesRecord, scope_id:
             )
         )
     return JudgeProfileRecording(profiles=entries, skipped=drafts.skipped, unread=readings.unread)
-
-
-def _per_unit_cases(host: EvalHost, runs: Sequence[EvalRun], scope_id: str) -> dict[str, str]:
-    """The runs' cases that are of one unit, each to its criterion's digest as asked of a whole output: what a trial
-    made before the case was marked recorded.
-
-    :raises ValidationFailedError: One holds a judge case this build cannot read, so its trials could be read as of
-        whole outputs.
-    """
-    marked: dict[str, str] = {}
-    for template_id in dict.fromkeys(run.template_id for run in runs if run.template_id is not None):
-        for stored in host.storage.query_test_cases(scope_id, template_id=template_id):
-            if not stored.judged_per_unit:
-                continue
-            try:
-                case = judge_case_of(stored)
-            except ValueError as unreadable:
-                raise ValidationFailedError(
-                    str(unreadable), remedy="author the case again (judge_cases_list names the unreadable ones)"
-                ) from unreadable
-            if case is not None:
-                marked[stored.id] = judge_criterion_digest(case.dim, case.scale, case.criterion)
-    return marked
 
 
 def judge_profiles_list(host: EvalHost, scope_id: str, *, rubric_dim: str | None = None) -> JudgeProfileListing:

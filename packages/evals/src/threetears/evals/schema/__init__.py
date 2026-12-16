@@ -1,7 +1,7 @@
 """The engine's stored shapes and the ports a host implements: what is written down, and what writes it.
 
-Every stored eval document (template, test case, run, result, trace, calibration rating, the
-out-of-run spend ledger, the definitions and their tombstones, cassettes, case sets) and the shapes
+Every stored eval document (template, test case, run, result, trace, calibration rating, unit
+rating, the out-of-run spend ledger, the definitions and their tombstones, cassettes, case sets) and the shapes
 embedded in them, plus the three ports a host builds and hands in — the document store
 (:class:`DocumentStore`), the completion client (:class:`CompletionClient`) and the trace sink
 (:class:`TraceSink`). The goal-check grammar is here too, because a stored template validates its

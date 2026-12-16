@@ -462,8 +462,7 @@ def _store_case(
     and the case's content, so freezing or authoring the same thing twice names the stored case. A case a reset
     carried into the template under that same identity (``copies``, :func:`_carried_copies`) is the stored case too.
     ``seed_name`` is the corpus name a seeded case is written with; a case already stored is never rewritten to carry
-    one. A stored case authored on a unit dimension before cases recorded it is marked as one
-    (``EvalTestCase.judged_per_unit``), keeping its id and content.
+    one.
     """
     digest = case.content_digest()
     case_id = _case_id(template, source_result_id, dim, digest, copies)
@@ -486,9 +485,6 @@ def _store_case(
                 judged_per_unit=case.per_unit,
             )
         )
-    elif case.per_unit and not stored.judged_per_unit:
-        # Stored before a case said so: the same case, now known to be of one unit. Nothing it was measured on moves.
-        storage.save_test_case(stored.model_copy(update={"judged_per_unit": True}))
     return FrozenJudgeCase(
         test_case_id=case_id,
         source_run_id=case.source.run_id,
@@ -625,7 +621,13 @@ def author_judge_case(
 
 
 def freeze_seeded_judge_case(
-    storage: EvalStorage, *, template: EvalTemplate, scope_id: str, authored: AuthoredJudgeCase, seed_name: str | None
+    storage: EvalStorage,
+    *,
+    template: EvalTemplate,
+    scope_id: str,
+    authored: AuthoredJudgeCase,
+    seed_name: str | None,
+    held: Mapping[str, str],
 ) -> FrozenJudgeCase:
     """Freeze one seed corpus judge case into its judge template as :func:`freeze_judge_cases` freezes an authored one,
     recording the corpus name it was seeded as on the stored case (``EvalTestCase.seed_name``).
@@ -635,21 +637,17 @@ def freeze_seeded_judge_case(
     :param scope_id: The scope the case is stored in.
     :param authored: The case, built through ``author_judge_case``.
     :param seed_name: Its corpus name, or None for an unnamed corpus case.
+    :param held: The template's stored cases, as its caller read them once: each one's ``content_hash`` -> its id. The
+        copy a revision carried into this one lives under an id no case derives, so it is found here or stored twice.
     :return: The case: created, or already stored, as itself or as the copy a revision carried into this one (then left
-        as it is, save that a unit dimension's is marked as one).
+        as it is).
     :raises ValidationFailedError: The template is not of the judge kind.
     :raises StorageError: The case could not be persisted.
     """
     _judge_template(template)
     case = JudgeCase.from_authored(authored)
     digest = case.content_digest()
-    # The copy a later revision carries, by its stored digest: no other case's payload is read, so one this build cannot
-    # read stops no other from being seeded.
-    copies = {
-        (_AUTHORED_SOURCE, case.dim, digest): stored.id
-        for stored in storage.query_test_cases(scope_id, template_id=template.id)
-        if stored.carried_from is not None and stored.content_hash == digest
-    }
+    copies = {(_AUTHORED_SOURCE, case.dim, digest): held[digest]} if digest in held else {}
     frozen = _store_case(storage, template, scope_id, None, case.dim, case, set(), seed_name=seed_name, copies=copies)
     assert frozen is not None, "a first freeze is never a repeat"
     return frozen

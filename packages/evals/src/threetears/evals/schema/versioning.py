@@ -16,8 +16,8 @@ core major is a baseline reset, which moves both numbers, refuses every core doc
 followed by deleting them (``EvalStorage.reset_core``). A newer minor of the same major is read (below).
 
 **What people author is durable** (:data:`DURABLE_DOC_TYPES`, the ``durable`` entries of the registry): the
-templates, rubric dims and judge configs (with their tombstones), case sets and test cases, calibration ratings,
-and campaigns. Its version space is its own, forked from the core at core v15 (:data:`DURABLE_SCHEMA_VERSION`), and it
+templates, rubric dims and judge configs (with their tombstones), case sets and test cases, calibration and
+unit ratings, blind reads and campaigns. Its version space is its own, forked from the core at core v15 (:data:`DURABLE_SCHEMA_VERSION`), and it
 obeys every rule below that the core does, with two differences that make it outlive every core baseline:
 
 - **Its baseline never moves.** :data:`DURABLE_BASELINE_VERSION` is 15 forever (``tests/test_durable_schema_pins.py``
@@ -1348,12 +1348,12 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   result, and lists each as not written. Closing the read again on this build writes them.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 #: - **v17.21** — a test case may say its judge case is of one unit (#1566): ``EvalTestCase.judged_per_unit`` (default
-#:   False, left out while False), set on an authored judge case whose criterion is a unit dimension. A judge profile
-#:   recorded from such cases stores the criterion's digest marked ``unit:`` (``unit_criterion_digest``), so it is never
-#:   read for the same criterion asked of whole outputs, nor the reverse. In no digest, identity or case id, so every
-#:   case stored before it keeps all three. Beside the case's payload and not in it: an older build's judge kind refuses
-#:   a payload key it does not know, and reads such a case as it always did, its profile that of the criterion asked of
-#:   whole outputs.
+#:   False, left out while False), set when a judge case is authored on a unit dimension and never after. Where True it
+#:   is part of the case's content digest, so of its ``content_hash`` and id: one text judged whole and judged as a unit
+#:   are two cases, and every case that is not of a unit keeps its digest and id. A judge profile recorded from such
+#:   cases stores the criterion's digest marked ``unit:`` (``judge_criterion_digest``), so it is never read for the same
+#:   criterion asked of whole outputs, nor the reverse. Beside the case's payload and not in it: an older build's judge
+#:   kind refuses a payload key it does not know, and reads such a case as one of a whole output.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 DURABLE_SCHEMA_MINOR: int = 21
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""

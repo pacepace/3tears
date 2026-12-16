@@ -644,7 +644,7 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
 - **`judge_key`** · function · The judge behind `result`'s score on `dim`, or None when it holds no score there.
   <br>`judge_key(result: ResultView, dim: str) -> JudgeKey | None`
 - **`judge_kind_readings`** · function · Pool a judge campaign's trials into agreement with the labels, self-agreement and parse validity, per judge and criterion.
-  <br>`judge_kind_readings(results: Iterable[EvalResult], *, per_unit_cases: Mapping[str, str] = mappingproxy({})) -> JudgeKindReadings`
+  <br>`judge_kind_readings(results: Iterable[EvalResult]) -> JudgeKindReadings`
 - **`judge_self_agreement`** · function · Pair each repeated score with the first score it repeated, and read agreement the way calibration does.
   <br>`judge_self_agreement(results: Iterable[ResultView]) -> JudgeSelfAgreement`
 - **`read_judge_temperatures`** · function · Read a judge temperature comparison's answers into per-dimension variance and self-agreement, side by side.

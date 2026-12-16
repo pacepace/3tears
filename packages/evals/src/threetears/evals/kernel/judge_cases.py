@@ -80,7 +80,6 @@ __all__ = [
     "judge_case_payload",
     "asked_per_unit",
     "judge_criterion_digest",
-    "unit_criterion_digest",
     "judge_trial_of",
 ]
 
@@ -407,8 +406,9 @@ class JudgeCase(EvalBaseModel):
         default=False,
         exclude=True,
         description=(
-            "Whether the criterion is asked of one unit of an output. Stored beside the case, on its test case "
-            "(`EvalTestCase.judged_per_unit`), and in no dump or digest of the case itself."
+            "Whether the criterion is asked of one unit of an output. Fixed when the case is written and part of "
+            "what it is (its content digest, and so its test case id, where True). Stored beside the case, on its "
+            "test case (`EvalTestCase.judged_per_unit`), and in no dump of the case itself."
         ),
     )
 
@@ -505,7 +505,8 @@ class JudgeCase(EvalBaseModel):
         ``source.first_judge_sent_settings`` and ``source.authored`` are left out of the pre-image while they are
         None, so a case whose first score recorded no sent settings, and every case frozen from a stored result,
         digests as it did before the field existed (the digest-default rule of
-        :mod:`~threetears.evals.schema.versioning`). ``source.authored.collected_by`` is always left out: who relayed
+        :mod:`~threetears.evals.schema.versioning`). ``per_unit`` is in it only where True, by the same rule: one text
+        judged whole and judged as a unit are two cases, and a whole output's digests as it always did. ``source.authored.collected_by`` is always left out: who relayed
         a case is not what it is, so a seeded case and the same case authored through an action digest alike, as
         does every authored case stored before the field existed.
 
@@ -517,10 +518,14 @@ class JudgeCase(EvalBaseModel):
                 del frozen["source"][added]
         if "authored" in frozen["source"]:
             del frozen["source"]["authored"]["collected_by"]
+        if self.per_unit:
+            frozen["per_unit"] = True
         return canonical_digest(frozen)
 
 
-#: What marks a criterion's digest as asked per unit. No digest of a whole output's criterion holds a colon.
+#: What marks a criterion's digest as asked per unit; no digest of a whole output's criterion holds a colon. In the digest
+#: and not in a field beside it, because a judge profile and a judge trial already store a criterion by its digest: so the
+#: two are told apart in documents whose shape does not change, which an older build reads, and wherever one is shown.
 _PER_UNIT = "unit:"
 
 
@@ -541,20 +546,7 @@ def judge_criterion_digest(dim: str, scale: RubricScale, criterion: RubricDim | 
     """
     wording = None if criterion is None else criterion.model_dump(mode="json")
     digest = canonical_digest({"dim": dim, "scale": scale, "criterion": wording})
-    return unit_criterion_digest(digest) if per_unit else digest
-
-
-def unit_criterion_digest(criterion_digest: str) -> str:
-    """The digest of a criterion asked per unit: the digest of the same words asked of a whole output, marked ``unit:``.
-
-    In the digest and not in a field beside it, because a judge profile and a judge trial already store a criterion by
-    its digest: so the two are told apart in documents whose shape does not change, which an older build reads, and
-    wherever the digest is shown (:func:`asked_per_unit` reads it back).
-
-    :param criterion_digest: The digest of the criterion asked of a whole output.
-    :return: The digest of it asked of one unit.
-    """
-    return _PER_UNIT + criterion_digest
+    return _PER_UNIT + digest if per_unit else digest
 
 
 def asked_per_unit(criterion_digest: str) -> bool:
