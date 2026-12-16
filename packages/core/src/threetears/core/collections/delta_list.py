@@ -164,7 +164,12 @@ it, only when that walk is complete (each key's records link back to its start: 
 next record of its key), it found no record of the table between what the first walk found and the position, it met
 no reset of any database (a reset's rollup is the one way a record within the log's age leaves with nothing naming
 it), and the log read after it is unmoved for the table (same incarnation, front not past the start, the same newest
-record). Anything else is ``list_behind_log``, final, as before.
+record). Anything else is ``list_behind_log``, final, as before. That walk reads the table's records from the walk's
+start, the first walk's among them, so it is run only when it reads at most ``_WALKED_SPAN`` records (``_walkable``);
+over that the range waits (``LIST_NOT_REACHED``) for the writer's next list round, which lists the table to its
+generation, past the position, and the same read then takes the span from the list with no walk (cobalt dev
+2026-12-16: from an idle writer's reach :945032 to the head :1050406, 105,374 records, ~64 MiB a pod, tripped NATS'
+slow-consumer limit on both pods).
 
 **A place of a list begun again** (dev 2026-12-12). A reset empties the volume, each table's list with it, and the
 writer begins the list again from place 1; a consumer's position kept elsewhere (a set's, in NATS) still names a place
@@ -205,6 +210,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from threetears.core.collections.epoch_change import (
+    LIST_NOT_REACHED,
     LIST_NOT_STARTED,
     LOG_RESTORING,
     OWED_CLEARED,
@@ -227,7 +233,7 @@ from threetears.core.utils.atomic_write import atomic_write_sync
 from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
 
 __all__ = [
     "DeltaListAt",
@@ -1226,8 +1232,12 @@ async def _table_walk(reader: EpochChangeReader, table: str, start: str, upto: s
     The walk (``changes_after``) takes ``upto`` for one of the table's records and calls a walk that ends before it
     ``record_dropped``. A copy's mark of a quiet table is a record of another table, so for it that answer is asked
     again: complete when the walk found the table's newest record the log holds, or a second walk to a newest record
-    past ``upto`` vouches nothing of the table lay between (:func:`_found_the_newest`), the same records. Every other
-    answer is the walk's own. No read beyond the walk unless the walk said ``record_dropped``.
+    past ``upto`` vouches nothing of the table lay between (:func:`_found_the_newest`), the same records. A second walk
+    that would read more than :data:`_WALKED_SPAN` records is not run: the walk is answered
+    :data:`~threetears.core.collections.epoch_change.LIST_NOT_REACHED`, a wait every reader of the list takes as one,
+    which the writer's next list round ends (it lists the table to its generation, past ``upto``, so the same read then
+    reads the span from the list and walks nothing). Every other answer is the walk's own. No read beyond the walk
+    unless the walk said ``record_dropped``.
 
     :param reader: the epoch change log
     :ptype reader: EpochChangeReader
@@ -1242,20 +1252,39 @@ async def _table_walk(reader: EpochChangeReader, table: str, start: str, upto: s
     :raises GenerationUnavailableError: when the log cannot be read
     """
     walk = await reader.changes_after(table, start, upto)
-    if (
-        not walk.complete
-        and walk.reason == RECORD_DROPPED
-        and isinstance(reader, EpochLogNewest)
-        and await _found_the_newest(reader, table, start, upto, walk)
-    ):
-        walk = EpochWalk(changes=walk.changes, complete=True)
+    if not walk.complete and walk.reason == RECORD_DROPPED and isinstance(reader, EpochLogNewest):
+        found = await _found_the_newest(reader, table, start, upto, walk)
+        if found:
+            walk = EpochWalk(changes=walk.changes, complete=True)
+        elif found is None:
+            # the second walk would read more than _WALKED_SPAN records: a wait, released by the writer's next list
+            # round (LIST_NOT_REACHED), never a walk of the whole span and never a final answer
+            walk = EpochWalk(
+                changes=walk.changes,
+                complete=False,
+                first_missing=walk.first_missing,
+                reason=LIST_NOT_REACHED,
+                resets=walk.resets,
+                skipped_to=walk.skipped_to,
+            )
     return walk
 
 
-async def _found_the_newest(reader: EpochLogNewest, table: str, start: str, upto: str, walk: EpochWalk) -> bool:
+async def _found_the_newest(reader: EpochLogNewest, table: str, start: str, upto: str, walk: EpochWalk) -> bool | None:
     """whether a walk that stopped before ``upto`` found every record of ``table`` the log can hold up to it: the log's
     newest record of the table is one the walk found, or at or before ``start``; or, the table written again after
-    ``upto``, a second walk to that newest record vouches nothing of it lay between (:func:`quiet_past`).
+    ``upto``, a second walk to that newest record vouches nothing of it lay between (:func:`quiet_past`). None when
+    that second walk is not run: it would read more than :data:`_WALKED_SPAN` records (:func:`_walkable`).
+
+    What the caller needs of it is a verdict, never a record: the first walk's records are the caller's (the list's
+    places past its end, a full's check's summary), and the second walk's are only judged and let go. So the bound is
+    on the second walk alone, and over it nothing is guessed: the caller is told to wait (``LIST_NOT_REACHED``).
+
+    WHY bounded (cobalt dev 2026-12-16): after a writer idle or restarted, its reach (:945032) lay a night behind the
+    head (:1050406), and this second walk read every record of the table from the reach to its newest: 105,374
+    quiet-time cleanup records, ~64 MiB a pod over NATS, which tripped NATS' slow-consumer limit on both pods at
+    11:35:39Z. No keyed read answers it (the newest data record skips cleanup's, which are list places here; the list
+    is what has not reached it): the writer's next list round, which lists the table to its generation, is what does.
 
     WHY this proves nothing is missing: records leave this log only from its front (retention; discard-new evicts
     nothing) or by a reset's rollup, which leaves a newer record of its key. So no record of the table can be missing
@@ -1290,15 +1319,27 @@ async def _found_the_newest(reader: EpochLogNewest, table: str, start: str, upto
 
     :param walk: the walk, which stopped before ``upto``
     :ptype walk: EpochWalk
-    :return: True when nothing of the table can lie between what the walk found and ``upto``
-    :rtype: bool
+    :return: True when nothing of the table can lie between what the walk found and ``upto``; None when the second
+        walk would read more than :data:`_WALKED_SPAN` records and was not run
+    :rtype: bool | None
     :raises GenerationUnavailableError: when the log cannot be read
     """
     low, high = split_generation_token(start), split_generation_token(upto)
     skipped = () if walk.resets else (walk.skipped_to,)
     found = max([low[1], *(_seq(change.token) for change in walk.changes), *skipped]) if low is not None else 0
-    asked = low is not None and high is not None and low[0] == high[0] and found < high[1]
-    return asked and high is not None and table in await quiet_past(reader, {table: (start, found, high[1])})
+    if low is None or high is None or low[0] != high[0] or found >= high[1]:
+        return False
+    quiet, unwalked = await _quiet_and_unwalked(
+        reader,
+        {table: (start, found, high[1])},
+        data_only=False,
+        list_root=None,
+        list_workers=None,
+        handed=len(walk.changes),
+    )
+    if table in quiet:
+        return True
+    return None if table in unwalked else False
 
 
 async def quiet_past(
@@ -1327,7 +1368,9 @@ async def quiet_past(
     the span when the log still holds the count read and that record is at or before it (:func:`_quiet_by_key`). A span
     neither answers (no list, begun again, thinned, a gap, unreadable, a tail the log let go) is walked only within
     :data:`_WALKED_SPAN` log sequences of its start, else is not quiet: never a walk of the whole span. The list's walk
-    never passes ``data_only``: its walk must find every record, a cleanup record's included (each is a list place).
+    never passes ``data_only``: its walk must find every record, a cleanup record's included (each is a list place);
+    its second walk is bounded too (:func:`_walkable`), and over the bound its caller waits for the writer's list
+    (:func:`_found_the_newest`).
 
     WHY never the whole span (cobalt dev 2026-12-16): a span the list could not cover fell back to walking every record
     of the table from the pin :945032 to the head :1050406, 105,374 records, ~64 MiB a pod over NATS. Every read is by
@@ -1408,6 +1451,29 @@ async def _quiet_past(
     list_workers: ProcessWorkers | None,
 ) -> frozenset[str]:
     """:func:`quiet_past`'s one run over ``marks``."""
+    quiet, _unwalked = await _quiet_and_unwalked(
+        reader, marks, data_only=data_only, list_root=list_root, list_workers=list_workers
+    )
+    return quiet
+
+
+async def _quiet_and_unwalked(
+    reader: EpochLogNewest,
+    marks: Mapping[str, tuple[str, int, int]],
+    *,
+    data_only: bool,
+    list_root: Path | None,
+    list_workers: ProcessWorkers | None,
+    handed: int | None = None,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """:func:`quiet_past`'s one run over ``marks``: the quiet tables, and those not quiet only because their walk
+    would read more than :data:`_WALKED_SPAN` records (:func:`_walkable`), so was not run.
+
+    :param handed: the records the caller's own walk of the span handed back (:func:`_found_the_newest`), which the
+        second walk reads again; None when no walk came first
+    :ptype handed: int | None
+    """
+    unwalked: frozenset[str] = frozenset()
     starts = {
         table: (split, found, upto)
         for table, (start, found, upto) in marks.items()
@@ -1462,23 +1528,49 @@ async def _quiet_past(
                 list_workers=list_workers,
                 vouched=quiet,
             )
-        walked = {
-            table: span
-            for table, span in written_after.items()
-            if table not in answered
-            # WHY bounded (cobalt dev 2026-12-16): a full's check whose span no keyed answer vouched walked every record
-            # of the table from the pin :945032 to the head :1050406, 105,374 records, ~64 MiB a pod over NATS. A walk
-            # reads at most one record a log sequence between its start and its end, so a span of more than
-            # _WALKED_SPAN sequences is refused instead (late, never wrong: _quiet_by_key says what releases it)
-            and (not data_only or span[3] - span[0][1] <= _WALKED_SPAN)
-        }
+        # WHY bounded (cobalt dev 2026-12-16): a full's check whose span no keyed answer vouched walked every record
+        # of the table from the pin :945032 to the head :1050406, 105,374 records, ~64 MiB a pod over NATS; and the
+        # list's own second walk (_found_the_newest) from an idle writer's reach the same night span. A span whose walk
+        # may read more than _WALKED_SPAN records is not walked (late, never wrong: _quiet_by_key and LIST_NOT_REACHED
+        # say what releases each)
+        unasked = {table: span for table, span in written_after.items() if table not in answered}
+        walked = {table: span for table, span in unasked.items() if _walkable(span, data_only, handed)}
+        unwalked = frozenset(table for table in unasked if table not in walked)
         if walked and isinstance(reader, EpochChangeReader):
             quiet |= await _quiet_before_a_later_write(reader, walked, data_only=data_only)
-    return frozenset(quiet)
+    return frozenset(quiet), unwalked
 
 
-#: the most log sequences, from its start to the table's newest record, a full's quiet check (``data_only``) walks the
-#: table's records over when no keyed answer vouched for its span (:func:`_quiet_by_key`); a longer span is refused.
+def _walkable(span: tuple[tuple[str, int], int, int, int], data_only: bool, handed: int | None) -> bool:
+    """whether the walk of a table's records from its start to its newest (:func:`_quiet_before_a_later_write`) reads
+    at most :data:`_WALKED_SPAN` records, as far as what is known before it says.
+
+    A walk reads at most one record a log sequence, so a span of at most :data:`_WALKED_SPAN` sequences from the start
+    to the newest is walked. For the list's second walk (not ``data_only``, ``handed`` given) it is also walked when the
+    records the first walk handed back (read again) and the sequences past the count read up to (each at most one
+    record) are at most that: the span may be a night of other tables' records with a handful of the table's own (dev
+    replay 2026-12-12: reach 704241, mark 704263, the table's next record 704269; on a busy night ~100k records of
+    other tables lie between a reach and a mark), which the walk never reads.
+
+    :param span: the table's start (incarnation, count), the count read, the count read up to, its newest record
+    :ptype span: tuple[tuple[str, int], int, int, int]
+    :param data_only: a full's check (:func:`quiet_past`), which no walk came before
+    :ptype data_only: bool
+    :param handed: the records the first walk handed back, or None
+    :ptype handed: int | None
+    :return: whether the walk is run
+    :rtype: bool
+    """
+    (_incarnation, start), _found, upto, newest = span
+    if newest - start <= _WALKED_SPAN:
+        return True
+    return not data_only and handed is not None and handed + (newest - upto) <= _WALKED_SPAN
+
+
+#: the most records a quiet check's walk of a table's records reads (:func:`_walkable`): a full's check (``data_only``)
+#: over at most this many log sequences from its start to the table's newest record when no keyed answer vouched for its
+#: span (:func:`_quiet_by_key`), a longer span refused; the list's second walk (:func:`_found_the_newest`) likewise, or
+#: when the first walk's records and the sequences past the mark are at most this, else a wait (``LIST_NOT_REACHED``).
 #: A walk reads at most one record a sequence: 4,096 records are ~2.6 MiB at cobalt dev's 2026-12-16 average (~64 MiB
 #: for 105,374 records, ~640 bytes each), about 4 ms judged (1 us a record, :data:`_INLINE_JUDGED`), where the night's
 #: whole walk was 105,374. The span it is kept for, a table written again past the floor a few records after the
@@ -1837,16 +1929,60 @@ class QuietSpans:
     and the next asker runs again. Concurrent askers of a span in flight await the one run (never a second walk); an
     asker cancelled leaves the run going for the others.
 
+    It holds the move's read of the writer's data marks in the current full the same way (:meth:`full_data_marks`):
+    one read a move, shared by every refused check of it.
+
     :ivar runs: the runs of :func:`quiet_past` made
     :ivar shared: the tables answered from a run already made or in flight
+    :ivar marks_read: the reads of the current full's data marks made (:meth:`full_data_marks`)
     """
 
-    __slots__ = ("_asked", "runs", "shared")
+    __slots__ = ("_asked", "_marks", "marks_read", "runs", "shared")
 
     def __init__(self) -> None:
         self._asked: tuple[_Asked, ...] = ()
+        # the move's read of the current full's data marks: (the root, its run), replaced whole
+        self._marks: tuple[str, asyncio.Task[Mapping[str, tuple[str | None, str | None]]]] | None = None
         self.runs = 0
         self.shared = 0
+        self.marks_read = 0
+
+    async def full_data_marks(
+        self, root: str, read: Callable[[], Coroutine[Any, Any, Mapping[str, tuple[str | None, str | None]]]]
+    ) -> Mapping[str, tuple[str | None, str | None]]:
+        """every table's floor and data mark in the current full under ``root``, read once a move: ``read`` runs for
+        the first asker, and every later or concurrent asker of the move awaits that run (``cut_updates.check_full``'s
+        fallback, ``_past_the_data_marks``). A run that fails or is cancelled keeps nothing: its askers are raised what
+        it raised, and the next asker reads again.
+
+        WHY (2026-12-16, the review of the quiet-check fallback): each refused cut's check read and decoded the current
+        manifest in a worker on its own, so a move stranded on a span nothing else answers paid one manifest decode a
+        refused cut (306 refused cuts of demographic_analysis and race_detail a minute on cobalt dev that day). The
+        move's cuts ask the same manifest, and a fact it states (a table's newest data record at or before a floor)
+        stays true, so one read answers the move; the next move reads the manifest as it then is.
+
+        :param root: the delta files' root the manifest is read under
+        :ptype root: str
+        :param read: makes the read (the manifest decoded in a worker), every table's pair as a read-only mapping
+        :ptype read: Callable[[], Coroutine[Any, Any, Mapping[str, tuple[str | None, str | None]]]]
+        :return: per table of the full, its floor and data mark
+        :rtype: Mapping[str, tuple[str | None, str | None]]
+        """
+        held = self._marks
+        if held is None or held[0] != root:
+            run = asyncio.ensure_future(read())
+            held = (root, run)
+            self._marks = held
+            self.marks_read += 1
+            run.add_done_callback(self._marks_settled)
+        # shielded: an asker cancelled leaves the read going for the move's other askers
+        return await asyncio.shield(held[1])
+
+    def _marks_settled(self, answer: asyncio.Task[Mapping[str, tuple[str | None, str | None]]]) -> None:
+        """the data marks' read ended: one that failed or was cancelled is let go, read again by the next asker."""
+        held = self._marks
+        if (answer.cancelled() or answer.exception() is not None) and held is not None and held[1] is answer:
+            self._marks = None
 
     def _found(self, table: str, start: str, found: int, upto: int, data_only: bool, lists: bool) -> _Asked | None:
         """the same question asked in this move; None for none (a few a move: a table a report set)."""
@@ -1916,10 +2052,16 @@ class QuietSpans:
 def _walk_detail(walk: EpochWalk, start: str, list_end: str, reach: str | None, upto: str) -> str:
     """a walk the log left incomplete, as text for the reader's log line (:attr:`DeltaListRange.detail`): its own
     reason, where it started, the list's end, the writer's reach the read trusted, and where it was asked to reach."""
+    waits = (
+        f"; the table was written again past {upto} and vouching the span would walk more than {_WALKED_SPAN:,} "
+        "records: it waits for the writer's next list round"
+        if walk.reason == LIST_NOT_REACHED
+        else ""
+    )
     return (
         f"the log's walk answered {walk.reason}: from {start} (the list ends at {list_end}; the writer's reach "
         f"{'trusted: ' + reach if reach is not None else 'not recorded or not trusted'}) to {upto}; first missing "
-        f"{walk.first_missing}"
+        f"{walk.first_missing}{waits}"
     )
 
 

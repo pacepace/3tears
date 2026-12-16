@@ -3494,6 +3494,116 @@ async def test_a_moves_fulls_below_a_record_of_their_table_are_each_refused_from
     assert len(reader.walks) == 1, reader.walks
 
 
+# -- one manifest read a move (2026-12-16, the review of the quiet-check fallback) -------------------------------------
+#
+# A full's check the quiet rule refused reads the writer's data mark in the current full (``_past_the_data_marks``): the
+# manifest decoded in a worker. Each refused cut of a move read it for itself, so a move stranded on a span nothing else
+# answers paid one decode a refused cut. Given the move's ``QuietSpans`` it is read once a move.
+
+#: the worker jobs that decode the current full manifest for a check, by name
+_MANIFEST_JOBS: Final = frozenset({"full_data_marks", "every_full_data_mark"})
+
+
+class _ManifestCounted(ProcessWorkers):
+    """the lists' workers, counting each job that decoded the current full manifest."""
+
+    def __init__(self) -> None:
+        super().__init__(workers=1, name=_LISTS)
+        self.decodes = 0
+
+    async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
+        if getattr(job, "__name__", "") in _MANIFEST_JOBS:
+            self.decodes += 1
+        return await super().run(job, *args, inline=inline)
+
+
+@pytest.fixture
+async def counted_lists() -> AsyncIterator[_ManifestCounted]:
+    made = _ManifestCounted()
+    yield made
+    await made.close()
+
+
+async def _move_checked_by_the_hub_log(
+    positions: FakeKvBucket, bus: FakeNatsClient, pin: str, floor: str, root: Path, lists: ProcessWorkers
+) -> list[FullBelowSetError | None]:
+    """rule 2's check of every cut of :data:`_MOVE_CUTS` pinned at ``pin`` under a set position at ``floor``, with the
+    hub's log and the durable lists, together as a move's claims run them sharing one move's answers, then once more
+    after: per cut, None when its full may be written, else its refusal."""
+    await _hold_at(positions, {LSF_TABLE: floor})
+    spans = _delta_list.QuietSpans()
+
+    async def checked(cut: str) -> FullBelowSetError | None:
+        try:
+            await _cut_updates.check_full(
+                cast(KvBucketLike, positions),
+                _spec(cut),
+                NoFile(),
+                {LSF_TABLE: pin},
+                position_prefix=SET_POSITION_PREFIX,
+                reader=EpochGenerationReader(bus),
+                list_root=root,
+                list_workers=lists,
+                spans=spans,
+            )
+        except FullBelowSetError as error:
+            return error
+        return None
+
+    done = list(await asyncio.gather(*(checked(cut) for cut in _MOVE_CUTS)))
+    done.append(await checked(_MOVE_CUTS[0]))
+    return done
+
+
+async def test_a_moves_refused_cuts_decode_the_current_full_manifest_once(
+    tmp_path: Path, positions: FakeKvBucket, counted_lists: _ManifestCounted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if each refused cut of one move decodes the current full manifest for itself: a move of seven checks
+    (six together, one after) stranded on a span the log aged past and no list covers decodes it once, and every one
+    is still refused, its floor named. Fails on the code before it: seven decodes, one a refused cut."""
+    bus, pin, floor = await _lifted_to_a_quiet_head(tmp_path, monkeypatch)
+    await _age_past_the_pin(bus, floor)
+    refused = await _move_checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, counted_lists)
+    assert all(isinstance(each, FullBelowSetError) and dict(each.floor) == {LSF_TABLE: floor} for each in refused)
+    assert counted_lists.decodes == 1, f"{counted_lists.decodes} manifest decodes for one move"
+
+
+async def test_a_moves_cuts_let_through_by_the_writer_s_data_mark_decode_the_manifest_once(
+    tmp_path: Path, positions: FakeKvBucket, counted_lists: _ManifestCounted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the shared read changes a verdict: with the writer's data mark at the pin published, every cut of the
+    move is written, from one decode of the manifest."""
+    bus, pin, floor = await _lifted_to_a_quiet_head(tmp_path, monkeypatch)
+    await _age_past_the_pin(bus, floor)
+    await asyncio.to_thread(_published_data_mark, tmp_path, floor, pin)
+    written = await _move_checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, counted_lists)
+    assert written == [None] * (len(_MOVE_CUTS) + 1)
+    assert counted_lists.decodes == 1, f"{counted_lists.decodes} manifest decodes for one move"
+
+
+async def test_a_failed_read_of_a_moves_data_marks_keeps_nothing() -> None:
+    """Flips if a move's read of the data marks that failed is handed to the next asker: its askers are raised what it
+    raised, and the next asker reads again; concurrent askers of one read share it."""
+    spans = _delta_list.QuietSpans()
+    reads: list[int] = []
+
+    async def failing() -> Mapping[str, tuple[str | None, str | None]]:
+        reads.append(1)
+        await asyncio.sleep(0)
+        raise OSError("the volume answered EIO")
+
+    async def answering() -> Mapping[str, tuple[str | None, str | None]]:
+        reads.append(2)
+        await asyncio.sleep(0)
+        return {LSF_TABLE: ("inc:5", "inc:3")}
+
+    first = await asyncio.gather(*(spans.full_data_marks("/root", failing) for _ in range(3)), return_exceptions=True)
+    assert all(isinstance(each, OSError) for each in first) and reads == [1]
+    again = await asyncio.gather(*(spans.full_data_marks("/root", answering) for _ in range(3)))
+    assert again == [{LSF_TABLE: ("inc:5", "inc:3")}] * 3 and reads == [1, 2]
+    assert spans.marks_read == 2
+
+
 # -- a failed cut's record (the owner, 2026-12-09) ---------------------------------------------------------------------
 #
 # The design: "A failed cut's record" in this module's subject, ``cut_updates``' module docstring. A cut whose own

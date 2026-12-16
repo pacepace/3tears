@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the list's second walk is bounded; a move reads the current full's data marks once
+
+**Fixed** (owner-asked, the quiet-check leftovers of cobalt dev 2026-12-16). A list read whose walk of the log's tail
+stopped short of a copy's quiet mark, the table written again past it, vouched the span with a second walk of the
+table's records from the writer's reach to its newest (`delta_list._found_the_newest`). After an idle or restarted
+writer that is a night: reach :945032 to head :1050406, 105,374 cleanup records, ~64 MiB a pod over NATS. That walk is
+now run only when it reads at most `_WALKED_SPAN` (4,096) records: the span is at most that many log sequences, or the
+first walk's records (read again) and the sequences past the mark are. Over it nothing is walked and the read waits
+with the new reason `LIST_NOT_REACHED` (`list_not_reached`), which every list reader takes as a wait (the registry's
+list catch-up, `moved_keys.PASSING_REASONS` and `WaitReason.LIST_NOT_REACHED`, `delta_range_keys`): the writer's next
+list round lists the table to its generation, past the mark, and the same read then reads the span from the list with
+no walk. The verdict needs no record (the first walk's are the caller's), so a bound and a wait, not paging. A range
+read, a list place and `delta_list_past` (the writer's read past a full's floor, and `check_full`'s list read) all
+answer it.
+
+`check_full`'s last fallback (`cut_updates._past_the_data_marks`) read the current full manifest in a worker once per
+refused check; given the move's `QuietSpans` it is now read once a move (`QuietSpans.full_data_marks`, the new worker job
+`volume_fulls.every_full_data_mark`): concurrent askers share one read, a failed or cancelled read keeps nothing, the
+state is replaced whole. Seven checks of a stranded move: one decode, was seven.
+
 ### nats: change log reads on one connection never pass its max_pending together
 
 **Fixed** (owner-asked, cobalt dev 2026-12-16 11:35:39Z: "Slow Consumer Detected: MaxPending of 67108864 Exceeded" cut

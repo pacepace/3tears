@@ -122,6 +122,7 @@ from threetears.core.collections.delta_list import (
     delta_list_position,
 )
 from threetears.core.collections.epoch_change import (
+    LIST_NOT_REACHED,
     LIST_NOT_STARTED,
     LOG_RESTORING,
     OWED_WAIT,
@@ -242,8 +243,10 @@ STOPPED_OWED: Final = OWED_WAIT
 #: same read carries the cut onto the restored log (3tears ``delta_list``, "Across a restore"). ``list_not_started``
 #: (3tears ``LIST_NOT_STARTED``): the writer lists the table but has not begun this incarnation's list yet (a full's
 #: cut, a token alone, made before its first round); its next round begins it and the same read places the cut
-#: (3tears ``delta_list``, "No list yet")
-PASSING_REASONS: Final = frozenset({"record_missing", STOPPED_OWED, LOG_RESTORING, LIST_NOT_STARTED})
+#: (3tears ``delta_list``, "No list yet"). ``list_not_reached`` (3tears ``LIST_NOT_REACHED``): the writer's list has not
+#: reached the cut's position and the log's tail past it cannot be vouched within a bounded walk; its next round lists
+#: it and the same read reads on from the list
+PASSING_REASONS: Final = frozenset({"record_missing", STOPPED_OWED, LOG_RESTORING, LIST_NOT_STARTED, LIST_NOT_REACHED})
 
 
 class UnknownReason(StrEnum):
@@ -310,6 +313,9 @@ class WaitReason(StrEnum):
     LOG_RESTORING = LOG_RESTORING
     #: the writer lists the table but has not begun this incarnation's list yet (3tears ``LIST_NOT_STARTED``)
     LIST_NOT_STARTED = LIST_NOT_STARTED
+    #: the writer's list has not reached the cut's position, and the log's tail past it cannot be vouched within a
+    #: bounded walk (3tears ``LIST_NOT_REACHED``): its next round lists it
+    LIST_NOT_REACHED = LIST_NOT_REACHED
 
 
 def _unknown_reason(why: str) -> UnknownReason:
@@ -357,7 +363,8 @@ _FILE_ASKS = counter(
 _WAITS = counter(
     "moved_keys_waits_total",
     description="tables whose moved-keys range stopped short of the copy's position, by table and reason "
-    "(unconfirmed, owed, file_unread, record_missing, log_restoring, list_not_started); the next pass reads on",
+    "(unconfirmed, owed, file_unread, record_missing, log_restoring, list_not_started, list_not_reached); the next "
+    "pass reads on",
     label_names=("table", "reason"),
 )
 

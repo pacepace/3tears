@@ -20,6 +20,7 @@ The contract this pins:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
@@ -36,14 +37,17 @@ from threetears.core.collections.delta_list import (  # noqa: E402
     append_delta_list_job,
     delta_file_ranges_at,
     delta_list_head_job,
+    delta_list_past,
     delta_list_position,
 )
 from threetears.core.collections.epoch_change import (  # noqa: E402
+    LIST_NOT_REACHED,
     RESET_REASON,
     ChangedRow,
     EpochChange,
     EpochChangeReader,
     EpochWalk,
+    delta_range_keys,
 )
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
@@ -935,6 +939,100 @@ async def test_the_second_walk_at_night_size_reads_only_the_table_s_own_records_
     assert log.walks == [(_QUIET, reach, head), (_QUIET, reach, later)]
     assert log.handed == 1, "only the table's own record past the mark"
     assert log.newest_reads == [(_QUIET,), (_QUIET,)]
+
+
+# --- the second walk bounded (cobalt dev 2026-12-16 11:35:39Z: an idle writer's reach a night behind) -----------------
+
+#: the night's quiet-time cleanup records of the table between an idle writer's reach and the head (cobalt dev
+#: 2026-12-16: :945032 to :1050406), the floor they were worked out against, and the longest second walk run
+_NIGHT_CLEANUP = 105_374
+_CLEANUP_FLOOR = 7
+_WALKED_SPAN = 4096
+
+
+def _cleanup(log: _Log, count: int) -> None:
+    """``count`` quiet-time cleanup records of the quiet table, each its own log sequence (built as the log reads them
+    back, unvalidated: a night of them)."""
+    for _ in range(count):
+        log.seq += 1
+        token = f"{_INC}:{log.seq}"
+        log.records[log.seq] = EpochChange.model_construct(table=_QUIET, token=token, cleanup_floor=_CLEANUP_FLOOR)
+
+
+async def test_the_second_walk_over_a_night_of_the_table_s_records_is_never_run_and_waits_for_the_list(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if a copy's quiet mark past an idle writer's reach, the table written again after it by a night of
+    quiet-time cleanup (105,374 records, cobalt dev 2026-12-16: reach :945032 to head :1050406, ~64 MiB a pod over
+    NATS, NATS' slow-consumer limit tripped on both pods at 11:35:39Z), is vouched by walking the table's records from
+    the reach to its newest: the reader's range, its list place and the writer's own read past a full's floor
+    (``delta_list_past``) each read the table's newest by key once and walk nothing past the first walk, and are told
+    to wait (``list_not_reached``, a wait every list reader takes, never final), saying why. Fails on the code before
+    it: the second walk hands back 105,374 records."""
+    log = _TailLog()
+    own, reach = _quiet_list(tmp_path, log)
+    log.others(2)
+    mark = f"{_INC}:{log.seq}"
+    await asyncio.to_thread(_cleanup, log, _NIGHT_CLEANUP)
+    waits = await _range(log, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), mark)
+    assert log.handed == 0, f"the reader's range pulled {log.handed:,} log records to vouch a quiet mark"
+    assert (waits.span.outcome, waits.span.reason) == ("incomplete", LIST_NOT_REACHED), (waits.span, waits.detail)
+    assert waits.detail is not None and "writer's next list round" in waits.detail, waits.detail
+    assert delta_range_keys(waits.span, {}).outcome == "wait", "a list reader waits on it, never a full"
+    assert log.walks == [(_QUIET, reach, mark)] and log.newest_reads == [(_QUIET,)]
+    at = await delta_list_position(log, tmp_path, _QUIET, mark, workers=workers)
+    assert (at.position, at.reason) == (None, LIST_NOT_REACHED)
+    past = await delta_list_past(log, tmp_path, _QUIET, own, mark, workers=workers)
+    assert (past.complete, past.reason) == (False, LIST_NOT_REACHED)
+    assert log.handed == 0, f"the list's reads pulled {log.handed:,} log records to vouch a quiet mark"
+
+
+async def test_a_second_walk_that_reads_the_first_walk_s_records_again_past_the_bound_waits(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if a second walk that reads the first walk's records again is run past the bound: the first walk handed
+    back more than ``_WALKED_SPAN`` records of the table between the reach and the mark, the table written once just
+    past the mark; the range waits (``list_not_reached``) and nothing is walked twice. Fails on the code before it: the
+    first walk's records read once more."""
+    log = _TailLog()
+    own, _reach = _quiet_list(tmp_path, log)
+    await asyncio.to_thread(_cleanup, log, _WALKED_SPAN)
+    log.others(2)
+    mark = f"{_INC}:{log.seq}"
+    log.commit(_QUIET, f"{_QUIET}/v2-a2.arrow")
+    waits = await _range(log, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), mark)
+    assert (waits.span.outcome, waits.span.reason) == ("incomplete", LIST_NOT_REACHED), waits.span
+    assert log.handed == _WALKED_SPAN, f"{log.handed:,} records handed: the first walk's {_WALKED_SPAN:,} alone"
+    assert len(log.walks) == 1
+
+
+async def test_a_wait_for_the_list_ends_at_the_writer_s_next_list_round_with_no_walk(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if what releases ``list_not_reached`` does not: the writer, idle while its table was written again far
+    past the copy's quiet mark, runs its next list round (it lists the table to its generation, past the mark), and
+    the same range read is then complete, empty and reached at the mark from the list alone, with no walk of the
+    log."""
+    log = _TailLog()
+    folds = await _started(tmp_path, log, workers, (_QUIET, _BUSY))
+    quiet = await _told(folds, log, tmp_path, _QUIET, "w0001")
+    await _told(folds, log, tmp_path, _BUSY, "w0002")
+    await folds.close()  # the writer idle: its reach stays where it was
+    log.others(2)
+    mark = f"{_INC}:{log.seq}"
+    log.others(_WALKED_SPAN)
+    log.commit(_QUIET, _save(tmp_path, _QUIET, "hub0003", version=6))
+    head = f"{_INC}:{log.seq}"
+    waits = await _range(log, tmp_path, workers, _QUIET, DeltaListPosition(quiet, 1), mark)
+    assert (waits.span.outcome, waits.span.reason) == ("incomplete", LIST_NOT_REACHED), waits.span
+    again = await _started(tmp_path, log, workers, (_QUIET, _BUSY), version=9, at=head)
+    await _list_round(again, _BUSY)
+    log.walks.clear()
+    read = await _range(log, tmp_path, workers, _QUIET, DeltaListPosition(quiet, 1), mark)
+    assert (read.span.outcome, read.span.reason) == ("complete", None), (read.span, read.detail)
+    assert read.span.records == () and read.reached == DeltaListPosition(mark, 1)
+    assert log.walks == [], "the list holds the table past the mark: no walk"
+    await again.close()
 
 
 # --- another database's record of the table's name past the writer's reach (cobalt dev pod roll, 2026-12-12) ---------
