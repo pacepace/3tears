@@ -82,9 +82,12 @@ def unit_judge_evidence(evidence: JudgeEvidence, claims: ClaimEvidence, unit: in
     """What a unit dimension's judge reads of one unit: the cell's subject and case material, and the unit's segments.
 
     The one place a unit's evidence is made. The returned ``case_material`` is the cell's own, then, where the claim
-    evidence carries a unit material, a blank line and that material exactly as the host wrote it, under no heading of
-    the engine's. A host authoring a judge case passes the returned ``artifact``, ``case_material`` and ``subject``, so the
+    evidence carries a unit material, a blank line and that material as the host wrote it, under no heading of the
+    engine's. A host authoring a judge case passes the returned ``artifact``, ``case_material`` and ``subject``, so the
     case asks the call a run asks of the unit; leaving one out asks another question.
+
+    Whitespace at the ends of each text is dropped, as it is from every judge case a person authors and from each
+    segment: kept, a material ending in a line break would give the unit another label key than the case built from it.
 
     :param evidence: The judge evidence the kind rendered for the cell, whose subject and case material the unit is
         judged against.
@@ -100,7 +103,12 @@ def unit_judge_evidence(evidence: JudgeEvidence, claims: ClaimEvidence, unit: in
     case_material = evidence.case_material
     if claims.unit_material is not None:
         case_material = f"{case_material}\n\n{claims.unit_material}"
-    return JudgeEvidence(subject=evidence.subject, case_material=case_material, artifact=_render_unit(segments))
+    return JudgeEvidence(
+        subject=None if evidence.subject is None else evidence.subject.strip(),
+        # a blank case material is the kind's to answer for: the run is not failed over it here
+        case_material=case_material.strip() or case_material,
+        artifact=_render_unit(segments).strip(),
+    )
 
 
 def unit_score(scores: Mapping[str, UnitDimScores], dim: str, unit: int) -> RubricScore | None:

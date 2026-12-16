@@ -34,14 +34,13 @@ for is the judge under test, and its spend is recorded under the ``judge`` role 
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from threetears.evals.kernel.host.kinds import KindContract
 from threetears.evals.kernel.metrics import MetricDescriptor
-from threetears.evals.schema.base import EvalBaseModel, VerbatimText
+from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import (
     PASS_FAIL_SCORES,
@@ -313,10 +312,8 @@ class AuthoredJudgeCase(EvalBaseModel):
             "wording is the criterion a judge profile is keyed by, so a reworded copy calibrates another criterion."
         )
     )
-    output: VerbatimText = Field(min_length=1, description="The output under review, as the judge reads it.")
-    case_material: VerbatimText = Field(
-        min_length=1, description="What the output is judged against: its source, or its facts."
-    )
+    output: str = Field(min_length=1, description="The output under review, as the judge reads it.")
+    case_material: str = Field(min_length=1, description="What the output is judged against: its source, or its facts.")
     intent: str = Field(
         min_length=1, description="The scenario the judge reads: the subject template's intent, what each case asks."
     )
@@ -336,7 +333,7 @@ class AuthoredJudgeCase(EvalBaseModel):
             "host's own code. Provenance, not content: in no digest pre-image."
         ),
     )
-    subject: VerbatimText | None = Field(
+    subject: str | None = Field(
         default=None,
         description="Who or what produced the output, as the judge should know it; None when it speaks for itself.",
     )
@@ -344,21 +341,6 @@ class AuthoredJudgeCase(EvalBaseModel):
         default=JudgedArtifact.DOCUMENT,
         description="Whether the output is a document judged against its material, or a conversation's transcript.",
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _a_whole_outputs_texts_trimmed(cls, data: Any) -> Any:
-        """Trim the edges of a whole output's texts, and keep a unit's as written.
-
-        A unit's are what :func:`~threetears.evals.kernel.unit_rubric.unit_judge_evidence` returned, which the run's call
-        sends verbatim: trimmed, a material ending in a line break would have another label key than the unit it was
-        built from. A whole output's have always been trimmed, and its id is over the trimmed text, so a corpus seeded
-        again must find its stored case.
-        """
-        if not isinstance(data, Mapping) or data.get("per_unit"):
-            return data
-        texts = {name: data[name] for name in ("output", "case_material", "subject") if isinstance(data.get(name), str)}
-        return {**data, **{name: text.strip() for name, text in texts.items()}}
 
     @model_validator(mode="after")
     def _a_verdict_its_scale_holds(self) -> Self:

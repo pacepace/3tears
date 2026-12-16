@@ -7100,10 +7100,10 @@ class ClaimEvidence(CoreShapeModel):
         exclude_if=lambda value: value is None,
         description="What a unit dimension's judge (`EvalTemplate.unit_rubric`) must know of this cell beside its case "
         "material, such as what the candidate looked up: one text for the whole cell, joined to the end of the "
-        "case material in every unit's call (`unit_judge_evidence`), as written. Give it whole and never cut by unit: "
-        "a unit that tells another unit's story is caught only by a judge shown both. No per-cell judge and no claims "
-        "call reads it, so it moves no claim grade's digest; it counts towards CLAIM_TRACE_BYTES. None (left out): "
-        "the judge reads the case material alone.",
+        "case material in every unit's call (`unit_judge_evidence`), as written but for whitespace at its end. Give it "
+        "whole and never cut by unit: a unit that tells another unit's story is caught only by a judge shown both. No "
+        "per-cell judge and no claims call reads it, so it moves no claim grade's digest; it counts towards "
+        "CLAIM_TRACE_BYTES. None (left out): the judge reads the case material alone.",
     )
     maps_dropped: bool = Field(
         default=False,

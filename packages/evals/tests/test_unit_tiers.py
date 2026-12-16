@@ -27,7 +27,6 @@ from threetears.evals.analysis.agreement import judge_key, judge_key_of, tier_fo
 from threetears.evals.analysis.judge_profiles import judges_tiers
 from threetears.evals.analysis.lens_text import tier_sentence
 from threetears.evals.kernel import EvalStorage, withhold_failure_detail
-from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.run import RunnerOptions, execute_run
 from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier
 from threetears.evals.kernel.judge_cases import (
@@ -35,13 +34,11 @@ from threetears.evals.kernel.judge_cases import (
     JUDGE_KIND,
     JUDGE_CASE_KEY,
     AuthoredJudgeCase,
-    JudgeCase,
     JudgeTrial,
     judge_case_of,
 )
 from threetears.evals.ops.judge_profiles import JudgeProfilesRecord, judge_profiles_record
-from threetears.evals.ops.judge_cases import JudgeCaseAuthor, judge_cases_list
-from threetears.evals.run.definition_seed import SeedJudgeCase
+from threetears.evals.ops.judge_cases import judge_cases_list
 from threetears.evals.run.judge_kind import author_judge_case, freeze_judge_cases, judge_kind
 from threetears.evals.analysis import judge_kind_readings
 from threetears.evals.analysis.report_input_build import report_input
@@ -315,58 +312,6 @@ def _authored(storage: EvalStorage, kind: str, output: str = "at noon") -> Autho
     return author_judge_case(
         subject, _DIM, output=output, case_material="the timetable", expected="fail", note="wrong", author="ana"
     )
-
-
-@pytest.mark.parametrize("door", ["seed", "action"])
-def test_a_unit_case_keeps_its_texts_edges_and_a_whole_outputs_are_trimmed_as_they_always_were(door: str) -> None:
-    """Flips if a door trims a unit case's texts (the run's call sends them verbatim, so the case would have another
-    label key than the unit it was built from), or if a whole output's are no longer trimmed: its id is over the trimmed
-    text, so a corpus seeded again would store its case a second time."""
-    storage, _ = memory_storage()
-    _world(storage)
-    texts = {"output": "at noon\n", "case_material": "the timetable\n\nfound\n", "subject": " the desk\n"}
-
-    def written(kind: str, **edges: str) -> AuthoredJudgeCase:
-        subject = storage.load_template(f"tpl-{kind}", "uni-1")
-        assert subject is not None
-        if door == "seed":
-            return SeedJudgeCase(
-                judge_template="judge",
-                criterion_template=subject.id,
-                criterion=_DIM,
-                expected="fail",
-                note="wrong",
-                author="ana",
-                **edges,
-            ).authored(subject)
-        case = JudgeCaseAuthor(
-            template_id="judge",
-            criterion_template_id=subject.id,
-            criterion=_DIM,
-            expected="fail",
-            note="wrong",
-            **edges,
-        )
-        return author_judge_case(
-            subject,
-            case.criterion,
-            output=case.output,
-            case_material=case.case_material,
-            expected=case.expected,
-            note=case.note,
-            author="ana",
-            subject=case.subject,
-        )
-
-    unit, whole = written("units", **texts), written("whole", **texts)
-
-    assert {name: getattr(unit, name) for name in texts} == texts
-    read = JudgeCase.from_authored(unit).evidence
-    assert (read.artifact, read.case_material, read.subject) == tuple(texts.values())
-    trimmed = written("whole", **{name: text.strip() for name, text in texts.items()})
-    assert JudgeCase.from_authored(whole).content_digest() == JudgeCase.from_authored(trimmed).content_digest()
-    with pytest.raises(ValidationFailedError):
-        written("whole", **{**texts, "output": "\n"})
 
 
 @pytest.mark.parametrize("order", [("whole", "units"), ("units", "whole")])

@@ -10,11 +10,12 @@ packages (bumped in lock-step).
 
 **Added:** a kind may hand its unit dimensions' judge what it must know beside the case, such as what the candidate's
 research found: `ClaimEvidence.unit_material` (core minor 15.38), one text for the whole cell. Every unit's call reads
-it at the end of the case material, after a blank line, exactly as written, under no heading of the engine's. No
-per-cell judge, claim lister or claims call reads it. It is stored on the cell's trace, so the very call can be sent
-again, and counts towards `CLAIM_TRACE_BYTES`; it moves no claim grade's evidence digest. Without one, every call, label
-key, digest and stored document is unchanged. Where the cell's claim evidence, its unit material included, is larger than
-its trace holds, no unit is asked: each is recorded lost with what to shorten, and the cell keeps its other scores.
+it at the end of the case material, after a blank line, as written, under no heading of the engine's (whitespace at the
+ends of the joined text is dropped, as from every authored judge case). No per-cell judge, claim lister or claims call
+reads it. It is stored on the cell's trace, so the very call can be sent again, and counts towards `CLAIM_TRACE_BYTES`;
+it moves no claim grade's evidence digest. Without one, every call, label key, digest and stored document is unchanged.
+Where the cell's claim evidence, its unit material included, is larger than its trace holds, no unit is asked: each is
+recorded lost with what to shorten, and the cell keeps its other scores.
 
 A run's summary (`summarize_run`, `run_get`) has a line for each unit dimension, in `EvalSummary.dimension_lines` after
 the judged dimensions': the mean share of a result's units that pass, over how many results and units, and how many
@@ -64,8 +65,7 @@ A host whose unit judge needs the research renders it into `unit_material` besid
 a judge case on a unit dimension from what `threetears.evals.kernel.unit_judge_evidence` returns (host-contract): its
 `artifact` as the output, its `case_material` as the case material and its `subject` as the subject. A case that leaves
 out the subject of a cell that has one, or is over the cell's case material alone once the cell carries a unit material,
-asks another question. A unit case's texts are kept exactly as given, line breaks at the ends included; a whole output's
-are trimmed, as before. A host that reads the lenses or a bundle through a store class of its own rather than
+asks another question. A host that reads the lenses or a bundle through a store class of its own rather than
 `EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it is called only where a unit was scored.
 
 ### evals: a campaign whose results people rated assembles its bundle

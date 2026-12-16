@@ -162,7 +162,7 @@ from threetears.evals.kernel.errors import ConflictError, StorageError, Validati
 from threetears.evals.kernel.storage import EvalStorage
 from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.judge_cases import JUDGE_KIND, AuthoredJudgeCase, AuthoredVerdict, JudgeCase
-from threetears.evals.schema.base import EvalBaseModel, VerbatimObject, VerbatimText
+from threetears.evals.schema.base import EvalBaseModel, VerbatimObject
 from threetears.evals.schema.reference import ReferenceKey
 from threetears.evals.schema.models import (
     CatalogRubricDim,
@@ -212,10 +212,8 @@ class SeedJudgeCase(EvalBaseModel):
         min_length=1, description="The subject template whose rubric dimension the case is judged on, by name."
     )
     criterion: str = Field(min_length=1, description="The rubric dimension's name on that template.")
-    output: VerbatimText = Field(min_length=1, description="The output under review, as the judge reads it.")
-    case_material: VerbatimText = Field(
-        min_length=1, description="What the output is judged against: its source, or its facts."
-    )
+    output: str = Field(min_length=1, description="The output under review, as the judge reads it.")
+    case_material: str = Field(min_length=1, description="What the output is judged against: its source, or its facts.")
     expected: AuthoredVerdict = Field(
         description="The verdict the output must get: 'pass' or 'fail' (or 1 / 0) on pass/fail, 1 to 5 on ordinal."
     )
@@ -224,7 +222,7 @@ class SeedJudgeCase(EvalBaseModel):
     scenario: str | None = Field(
         default=None, min_length=1, description="The scenario the judge reads; omitted reads the template's intent."
     )
-    subject: VerbatimText | None = Field(
+    subject: str | None = Field(
         default=None, description="Who or what produced the output, as the judge should know it; omitted for none."
     )
     judged_artifact: Literal["document", "transcript"] = Field(
