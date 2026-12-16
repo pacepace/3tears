@@ -18,17 +18,13 @@ import sqlalchemy as sa
 
 from threetears.core.backends import schema_sql
 from threetears.core.backends.row_filter import RowFilter, checked
-from threetears.core.collections.delete_cascade import _sql_cast
-from threetears.core.collections.quiet_cleanup import _decoded
 from threetears.core.collections.copy_follower import typed_text
-from threetears.core.testing.tier_parity import _L3_DATA_TYPES, _difference, _sample
 from threetears.core.collections.schema_backed import (
     DATE_TYPE,
     FLOAT_TYPE,
     STRING_TYPE,
     Column,
     TableSchema,
-    _fixed_default,
     rail_arrow_types,
     rail_text,
     schema_field_types,
@@ -179,33 +175,6 @@ class TestTextBackToAValue:
         assert bound == 3.0
         assert type(bound) is float
 
-    def test_a_run_markers_prefix_reads_a_date(self) -> None:
-        assert _decoded(DATE_TYPE, "2026-11-03") == date(2026, 11, 3)
-
-    def test_a_run_markers_prefix_refuses_a_float(self) -> None:
-        with pytest.raises(ValueError, match="float"):
-            _decoded(FLOAT_TYPE, "0.5")
-
-    def test_a_cascades_key_batch_binds_dates_as_dates(self) -> None:
-        assert _sql_cast(_SCHEMA, "day") == "date"
-
-
-class TestAFixedDefault:
-    def test_a_quoted_date_is_a_fixed_value(self) -> None:
-        column = Column("day", DATE_TYPE, server_default="'2026-11-03'::date")
-        assert _fixed_default(column) == "2026-11-03"
-
-    def test_a_bare_number_is_a_fixed_float(self) -> None:
-        column = Column("ratio", FLOAT_TYPE, server_default="0.5::float8")
-        fixed = _fixed_default(column)
-        assert fixed == 0.5
-        assert type(fixed) is float
-
-    def test_a_computed_date_is_the_databases_to_answer(self) -> None:
-        column = Column("day", DATE_TYPE, server_default="CURRENT_DATE")
-        with pytest.raises(ValueError):
-            _fixed_default(column)
-
 
 class TestFilters:
     def test_a_filter_compares_a_date(self) -> None:
@@ -216,19 +185,3 @@ class TestFilters:
     def test_a_filter_refuses_a_float(self) -> None:
         with pytest.raises(ValueError, match="float"):
             checked(RowFilter(equals={"ratio": 0.5}), _SCHEMA, lambda _: None)
-
-
-class TestTierParity:
-    def test_the_gate_writes_a_date_and_a_float_no_tier_may_round(self) -> None:
-        assert _sample(_DAY) == date(2026, 10, 24)
-        assert _sample(_RATIO) == -0.1
-
-    def test_an_instant_read_back_for_a_date_is_a_difference(self) -> None:
-        assert _difference(date(2026, 10, 24), datetime(2026, 10, 24, tzinfo=UTC)) is not None
-
-    def test_a_whole_number_read_back_for_a_float_is_a_difference(self) -> None:
-        assert _difference(3.0, 3) is not None
-
-    def test_the_migrated_types_are_a_date_and_a_double(self) -> None:
-        assert _L3_DATA_TYPES[DATE_TYPE] == frozenset({"date"})
-        assert _L3_DATA_TYPES[FLOAT_TYPE] == frozenset({"double precision"})

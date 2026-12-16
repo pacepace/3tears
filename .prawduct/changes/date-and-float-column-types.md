@@ -17,12 +17,13 @@ or sent the column down a default written for text. Build plan, with every site 
 - A float is a `float` in a row: Postgres `double precision` (cast spelled `float8`, one word), BigQuery `FLOAT64`,
   SQLite `REAL`, SQLAlchemy `Float(53)` in L1. Written from a `float`, an `int` or a `Decimal`; a `bool` and text are
   refused.
-- A date may be a key column and a filter operand. A float is a value column only: `RowFilter`, key arrays, run
-  marker prefixes and restore buckets refuse it. A stamped table keyed by a date is still refused (no bucket hash
+- A date may be a key column and a filter operand. A float is a value column only: `RowFilter`, key arrays and
+  restore buckets refuse it. A stamped table keyed by a date is still refused (no bucket hash
   was added).
-- Sites changed besides the stores: the L2 decoder, the rail's parameter form and Arrow types, the fixed defaults a
-  delta file may hold, key text in the copy follower, cascade key batches, run marker prefixes, the tier parity
-  gate's samples and migrated types.
+- Sites changed besides the stores: the L2 decoder, the rail's Arrow types, key text in the copy follower, the tier
+  parity gate's samples and migrated types.
+- Left as they were, each still refusing: a date or float `server_default` on a table that opts in to delta files, a
+  run marker's prefix of either type, and a cascade to a child keyed by a date (Postgres refuses the statement).
 - Tests: `packages/core/tests/unit/collections/test_date_and_float_columns.py`; new cases in
   `packages/core/tests/l3_contract.py` and `packages/core/tests/filtered_contract.py`, run unchanged by SQLite on
   the pool, Postgres and YugabyteDB in the integration suites and BigQuery against a real dataset.

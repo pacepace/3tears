@@ -13,7 +13,9 @@ from typing import Any, ClassVar
 from threetears.core.collections.schema_backed import (
     BOOL_TYPE,
     BYTES_TYPE,
+    DATE_TYPE,
     DATETIMETZ_TYPE,
+    FLOAT_TYPE,
     JSONB_TYPE,
     NUMERIC_TYPE,
     STRING_TYPE,
@@ -103,6 +105,43 @@ class _FloatBlindCodec(_Exact):
         if isinstance(raw.get("amount"), float):
             decoded["amount"] = raw["amount"]
         return decoded
+
+
+class _Dated(_Exact):
+    """a calendar date and a float, which every tier hands back as a date and a float."""
+
+    schema = TableSchema(
+        name="tier_dated",
+        primary_key="id",
+        columns=[Column("id", UUID_TYPE), Column("date_due", DATE_TYPE), Column("ratio", FLOAT_TYPE)],
+        l1_eviction=TEST_L1_TABLE,
+    )
+
+
+class _DatedUntypedCodec(_Dated):
+    """an L2 codec that hands back JSON's own types: a date as its text."""
+
+    schema = TableSchema(
+        name="tier_dated_untyped",
+        primary_key="id",
+        columns=[Column("id", UUID_TYPE), Column("date_due", DATE_TYPE), Column("ratio", FLOAT_TYPE)],
+        l1_eviction=TEST_L1_TABLE,
+    )
+
+    def deserialize(self, data: bytes) -> dict[str, Any]:
+        decoded: dict[str, Any] = json.loads(data)
+        return decoded
+
+
+def test_a_calendar_date_and_a_float_pass_every_tier() -> None:
+    assert tier_parity_findings([_Dated]) == []
+
+
+def test_an_l2_codec_that_hands_back_a_date_as_text_is_named() -> None:
+    findings = tier_parity_findings([_DatedUntypedCodec])
+    named = {finding.split(": ")[0] for finding in findings}
+    # the float is a JSON number either way; the id and the date come back as text
+    assert named == {"_DatedUntypedCodec.id", "_DatedUntypedCodec.date_due"}, findings
 
 
 def test_a_collection_whose_every_tier_is_exact_passes() -> None:

@@ -78,10 +78,12 @@ key, a bucket hash input or a set-filter operand.
   `date_` column that is not an instant (it says to read it with `fetch`).
 - DECISION: the rail answers a date as text (`_RAIL_TEXT_TYPES`) and a float as a JSON number
   (`rail_arrow_types`: `pa.string()` and `pa.float64()`).
-- DECISION: a fixed `server_default` a delta file may hold: a quoted ISO date for a date column (cast `date`), a
-  bare number for a float column (casts `float8`, `double precision`).
-- DECISION: `collections/delete_cascade._CASTS` is replaced by `schema_sql.sql_cast` if its entries agree with it
-  for every tag it lists today; otherwise it gains a `date` entry and the difference is left alone.
+- DECISION (changed while building): three sites keep what they do today for the two tags, because no consumer
+  reaches them and each could only be tested by reaching into a private helper, which the private-binding gate
+  forbids: a delta file's fixed `server_default` (a date or float default still refuses the opt-in, loudly), a run
+  marker's prefix (`quiet_cleanup`, refuses loudly), and a cascade's key batch (`delete_cascade._CASTS`: a child
+  keyed by a date binds `text[]`, which Postgres refuses at the statement, as it does a numeric or boolean key
+  today).
 - DECISION: `DATE_TYPE` and `FLOAT_TYPE` are read by `testing/tier_parity.py` and the stores, which satisfies the
   public-name gate without a ledger line.
 
