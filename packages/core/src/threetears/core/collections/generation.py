@@ -646,6 +646,42 @@ class GenerationMarks:
                 return f"{mark.incarnation}:{held}"
         return token
 
+    def withheld(self, table_name: str) -> bool:
+        """whether :meth:`held` answers None because where the data stands is withheld (a full's floor adopted with no
+        data mark, nothing known of the data since: :meth:`adopt_full`), never because the table has no mark at all.
+
+        **Why** (owner-approved, cobalt dev 2026-12-16): a consumer reading None cannot tell "wait, the data's mark is
+        not known yet" from "the copy holds no change of this table". A reports set pass would read a withheld table as
+        the second, record the set's position without it, and its cuts' listings would then lack the table (whole
+        rewrites); before marks were withheld, a pass right after a cold start recorded the quiet head :1050283 as the
+        position of demographic_analysis and race_detail, every cut pinned the data's :945032 below it, 306 refused. A
+        consumer that names withheld tables waits for them instead: late, never wrong.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: whether its mark is withheld now; False for a table not followed or with no mark
+        :rtype: bool
+        """
+        mark = self._tables.get(table_name)
+        return mark is not None and mark.sighted and mark.incarnation is not None and _withheld(mark, mark.accounted)
+
+    def withheld_at(self, table_name: str, token: str | None) -> bool:
+        """:meth:`withheld` for a mark this pod recorded before: whether :meth:`held_at` answers None for ``token``
+        because where the data stands there is withheld, never because the token is None (no mark).
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param token: a mark :meth:`recorded` answered, now or before
+        :ptype token: str | None
+        :return: whether it is withheld
+        :rtype: bool
+        """
+        mark = self._tables.get(table_name)
+        parts = None if token is None else split_generation_token(token)
+        if mark is None or parts is None or parts[0] != mark.incarnation:
+            return False
+        return _withheld(mark, parts[1])
+
     def saw_newest(self, table_name: str, token: str | None) -> None:
         """take ``token``, the table's newest epoch just read, as where the data stands, when it is at or below the
         mark: every record of the table up to the mark is accounted for, and none lies after ``token``. For a mark
@@ -1201,12 +1237,20 @@ class HeldMarks(Mapping[str, str | None]):
     restart from that would be judged ``aged_out``). Nothing of the table lies between the two
     (:meth:`GenerationMarks.held`).
 
-    Immutable, read on any thread: both maps are built once and never changed.
+    **Why** :attr:`withheld` (owner-approved, cobalt dev 2026-12-16): a table whose mark is withheld (a full's floor
+    adopted with no data mark, :meth:`GenerationMarks.adopt_full`) reads None here, as a table with no mark does. A
+    consumer must tell the two apart: a reports set pass that took a withheld table for one the copy holds no change of
+    would record the set's position without it. Built with the marks, under the same pin and with no await between,
+    so the two never disagree.
+
+    Immutable, read on any thread: every field is built once and never changed.
 
     :ivar resume: the walk's marks, table -> token (``CopyFollower``'s stamp marks)
+    :ivar withheld: the tables whose mark reads None because it is withheld (:meth:`GenerationMarks.withheld_at`),
+        never a table with no mark at all
     """
 
-    __slots__ = ("_held", "resume")
+    __slots__ = ("_held", "resume", "withheld")
 
     def __init__(self, resume: Mapping[str, str | None], marks: GenerationMarks) -> None:
         """read each of ``resume``'s marks at its data through ``marks``.
@@ -1221,6 +1265,9 @@ class HeldMarks(Mapping[str, str | None]):
         self.resume: Mapping[str, str | None] = frozen(resume)
         self._held: Mapping[str, str | None] = frozen(
             {name: marks.held_at(name, token) for name, token in resume.items()}
+        )
+        self.withheld: frozenset[str] = frozenset(
+            name for name, token in resume.items() if marks.withheld_at(name, token)
         )
 
     def __getitem__(self, table: str) -> str | None:
@@ -1256,7 +1303,7 @@ class HeldMarks(Mapping[str, str | None]):
         :return: the text
         :rtype: str
         """
-        return f"HeldMarks({dict(self._held)!r}, resume={dict(self.resume)!r})"
+        return f"HeldMarks({dict(self._held)!r}, resume={dict(self.resume)!r}, withheld={sorted(self.withheld)!r})"
 
 
 #: the three class registries below are replaced whole under this lock: a class can be defined on any thread (an

@@ -10,7 +10,8 @@ was refused (``FullBelowSetError``): 306 refusals, the sets stuck, old files ser
 - the quiet pass records, beside the moved full, the table's newest data record (``FullTable.data_mark``), and a copy
   cold-started from it hands that mark out from the first moment, by ``marks()`` and by a pin (``current()``);
 - a full an older writer published says none: the copy withholds the table's mark (None, as for a table with no mark)
-  until its catch-up reads the table's newest, then hands out the data's, never the floor;
+  until its catch-up reads the table's newest, then hands out the data's, never the floor; while withheld the table
+  is named so (a pin's ``HeldMarks.withheld``, ``withheld()``), and a table with no mark at all never is;
 - the manifest carries the mark both ways and an entry without it encodes as before; a mark is read only for the very
   floor it was said for.
 
@@ -37,7 +38,7 @@ from threetears.core.collections.copy_follower import CopyFollower, FollowedTabl
 from threetears.core.collections.delta_files import TableDelta, versioned_write_id, write_delta_file  # noqa: E402
 from threetears.core.collections.delta_fold import quiet_round  # noqa: E402
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
-from threetears.core.collections.generation import GenerationMarks  # noqa: E402
+from threetears.core.collections.generation import GenerationMarks, HeldMarks  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullManifest,
@@ -269,6 +270,47 @@ async def test_an_older_manifest_with_no_data_mark_withholds_the_mark_until_the_
         assert await world.pinned() == {_TABLE: data}
         assert head not in (world.follower.marks()[_TABLE], (await world.pinned())[_TABLE])
         assert world.l3.statements == 0
+
+
+async def test_a_withheld_mark_is_named_withheld_for_the_pinned_state_until_the_newest_is_read(_volume: Path) -> None:
+    """Flips if a copy cold-started from a full with no data mark does not name the table withheld, by a pin
+    (``HeldMarks.withheld``) and by ``withheld()``, while its mark reads None, or still names it once the catch-up read
+    the table's newest. Why (cobalt dev 2026-12-16): None alone reads as "the copy holds no change of the table", and a
+    reports set pass taking it so would record its set's position without the table; it must wait instead."""
+    log, lock = _Log(), _Scopes()
+    await asyncio.to_thread(_night, _volume, log, lock)
+    await asyncio.to_thread(_quiet_moved, _volume, log)
+    manifest = current_full_manifest(_volume)
+    assert manifest is not None
+    older = {name: FullTable.decode(_without_data_mark(entry.encode())) for name, entry in manifest.tables.items()}
+    await asyncio.to_thread(publish_full_manifest, _volume, term=1, tables=older)
+
+    async with _World(_volume, log, lock) as world:
+        async with world.follower.current() as (_, _stamp, marks):
+            assert dict(marks) == {_TABLE: None}
+            assert isinstance(marks, HeldMarks) and marks.withheld == frozenset({_TABLE}), "named withheld at the pin"
+        assert world.follower.withheld() == frozenset({_TABLE})
+        await world.follower.catch_up()
+        async with world.follower.current() as (_, _stamp, marks):
+            assert isinstance(marks, HeldMarks) and marks.withheld == frozenset(), "the withhold ended with the read"
+        assert world.follower.withheld() == frozenset()
+
+
+def test_a_table_with_no_mark_is_never_named_withheld() -> None:
+    """Flips if a table with no mark at all (never sighted, or a None token in the change's marks) is named withheld:
+    a consumer would wait on it for good. Only a full's floor adopted with no data mark is, until its newest is read."""
+    marks = GenerationMarks()
+    for table in ("unsaid", "unseen", "said"):
+        marks.follow(table)
+    marks.adopt_full("unsaid", "inc:50", None)
+    marks.adopt_full("said", "inc:50", "inc:3")
+    held = HeldMarks({"unsaid": "inc:50", "unseen": None, "said": "inc:50"}, marks)
+    assert dict(held) == {"unsaid": None, "unseen": None, "said": "inc:3"}
+    assert held.withheld == frozenset({"unsaid"}), "None for no mark is not withheld"
+    assert marks.withheld("unsaid") and not marks.withheld("unseen") and not marks.withheld("said")
+    assert not marks.withheld("not followed")
+    marks.saw_newest("unsaid", "inc:3")
+    assert not marks.withheld("unsaid") and HeldMarks({"unsaid": "inc:50"}, marks).withheld == frozenset()
 
 
 def _without_data_mark(body: dict[str, Any]) -> dict[str, Any]:

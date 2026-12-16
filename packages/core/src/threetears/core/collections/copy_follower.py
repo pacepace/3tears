@@ -10621,6 +10621,19 @@ class CopyFollower:
         """
         return {name: self._registry.generation_marks.held(name) for name in self._tables}
 
+    def withheld(self) -> frozenset[str]:
+        """the tables whose :meth:`marks` read None now because the mark is withheld (``GenerationMarks.withheld``: a
+        full's floor loaded with no data mark, until the catch-up reads the table's newest or applies a record of it),
+        never a table with no mark at all. Read with :meth:`marks` on the loop, no await between, for the same moment;
+        a pin's own is ``current()``'s ``HeldMarks.withheld`` (cobalt dev 2026-12-16: a consumer that took a withheld
+        table for one with no mark recorded a set position without it).
+
+        :return: the withheld tables
+        :rtype: frozenset[str]
+        """
+        marks = self._registry.generation_marks
+        return frozenset(name for name in self._tables if marks.withheld(name))
+
     def _walk_marks(self) -> dict[str, str | None]:
         """each table's mark in the registry now, where its walk of the log stands (``GenerationMarks.recorded``): what
         the copy's change is stamped with, a checkpoint records (``HeldMarks.resume``) and the copy's beats say. A quiet
@@ -16201,7 +16214,9 @@ class CopyFollower:
         The marks are a :class:`~threetears.core.collections.generation.HeldMarks`: read as a mapping, each table's
         mark at the data the change holds (the token of its newest record), the same on every copy holding the same
         rows; its ``resume``, the walk's marks the change was stamped with, is what a checkpoint records (owner's
-        ruling 2026-12-15).
+        ruling 2026-12-15); its ``withheld``, the tables whose mark reads None because it is withheld (a full's floor
+        loaded with no data mark, until the catch-up reads the table's newest), never a table with no mark at all: a
+        consumer waits on those rather than taking them for tables the change holds nothing of (cobalt dev 2026-12-16).
 
         A state pinned while a change was being applied may hold the change before it, which a checkpoint counts as
         held: pinned again, up to :data:`_PIN_TRIES` times; one still behind says no stamp (a checkpoint of it writes
