@@ -44,6 +44,14 @@ undecided, or unreadable), and nothing where every check is. The campaign JSON g
 the report input `Aspect.aa` (left out while empty), and the caveat list a class B `aa_check` caveat per aspect whose
 check is not `met`, which the typed first screen ranks. A page with no arm set up twice is unchanged.
 
+### search: the SearXNG notice says why an engine was unresponsive (#1559)
+
+**Changed:** `SearxngAdapter` keeps the reason SearXNG gives for each entry of `unresponsive_engines` (an
+`[engine, error]` pair, or an object with `error`/`reason`) and carries it into the notice and the adapter's warning
+log: `braveapi (access denied)`; an entry with no reason names the engine alone. The notice reads "searxng reported
+engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
+...". Hosts that match on the old wording must match on the new one; no code in this repo does.
+
 ### evals: the control run twice, read against itself as an A/A check (#842)
 
 **Added:** an arm can be set up twice in one campaign and its second set-up read against its first as a check of the

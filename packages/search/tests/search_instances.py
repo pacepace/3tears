@@ -119,7 +119,9 @@ CANDIDATE_SET = CandidateSet(
     candidates=(CANDIDATE,),
     dispositions=(DISPOSITION,),
     spend=SPEND,
-    notices=("searxng engines did not answer, so this result set is narrower than the query: brave",),
+    notices=(
+        "searxng reported engines unresponsive, so this result set is narrower than the query: brave (access denied)",
+    ),
 )
 
 CORPUS_ENTRY = CorpusEntry(
