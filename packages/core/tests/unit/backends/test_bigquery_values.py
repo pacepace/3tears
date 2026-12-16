@@ -19,8 +19,10 @@ from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     BOOL_TYPE,
     BYTES_TYPE,
+    DATE_TYPE,
     DATETIMETZ_TYPE,
     ENUM_TYPE,
+    FLOAT_TYPE,
     INT_TYPE,
     JSONB_TYPE,
     NUMERIC_TYPE,
@@ -56,6 +58,8 @@ class TestColumnTypes:
             (Column("c", BIGINT_TYPE), "INT64"),
             (Column("c", BOOL_TYPE), "BOOL"),
             (Column("c", NUMERIC_TYPE, precision=12, scale=2), "NUMERIC(12, 2)"),
+            (Column("c", DATE_TYPE), "DATE"),
+            (Column("c", FLOAT_TYPE), "FLOAT64"),
             (Column("c", VECTOR_TYPE, vector_dim=3), "ARRAY<FLOAT64>"),
         ],
     )
@@ -68,6 +72,13 @@ class TestColumnTypes:
 
 
 class TestColumnParameters:
+    def test_a_date_binds_as_a_date_from_a_date_or_its_text(self) -> None:
+        assert _told(column_parameter("p1", Column("c", DATE_TYPE), date(2026, 11, 3))) == ("DATE", "2026-11-03")
+        assert _told(column_parameter("p1", Column("c", DATE_TYPE), "2026-11-03")) == ("DATE", "2026-11-03")
+
+    def test_a_float_binds_as_a_float_from_a_whole_number(self) -> None:
+        assert _told(column_parameter("p1", Column("c", FLOAT_TYPE), 3)) == ("FLOAT64", 3.0)
+
     def test_a_string_and_a_uuid_bind_as_text(self) -> None:
         key = uuid.UUID("12345678-1234-5678-1234-567812345678")
         assert _told(column_parameter("p1", Column("c", STRING_TYPE), "x")) == ("STRING", "x")

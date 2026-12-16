@@ -13,7 +13,7 @@ failure of one of them, never a branch here.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -21,6 +21,7 @@ import pytest
 from threetears.core.backends.protocol import FilterDeletingStore, FilteredReadingStore, NearestReadingStore
 from threetears.core.backends.row_filter import Membership, RowFilter
 from threetears.core.collections.schema_backed import (
+    DATE_TYPE,
     DATETIMETZ_TYPE,
     INT_TYPE,
     STRING_TYPE,
@@ -42,6 +43,7 @@ NOTES = TableSchema(
         Column("score", INT_TYPE, nullable=True),
         Column("seen_at", DATETIMETZ_TYPE, nullable=True),
         Column("title", STRING_TYPE, nullable=True),
+        Column("date_due", DATE_TYPE, nullable=True),
     ],
     indexes=(Index("flt_notes_region", "region", "id"),),
     l1_eviction=TEST_L1_TABLE,
@@ -76,6 +78,7 @@ FILTERED_SCHEMAS: tuple[TableSchema, ...] = (NOTES, OWNERS)
 NEAREST_SCHEMAS: tuple[TableSchema, ...] = (POINTS, OWNERS)
 
 _T0 = datetime(2026, 11, 25, 9, 30, tzinfo=UTC)
+_D0 = date(2026, 11, 3)
 
 
 def _note(key: str, **held: Any) -> dict[str, Any]:
@@ -87,6 +90,7 @@ def _note(key: str, **held: Any) -> dict[str, Any]:
         "score": None,
         "seen_at": None,
         "title": None,
+        "date_due": None,
     }
     row.update(held)
     return row
@@ -94,11 +98,28 @@ def _note(key: str, **held: Any) -> dict[str, Any]:
 
 #: the rows every case reads, in key order
 _NOTES: tuple[dict[str, Any], ...] = (
-    _note("a", kind="memo", owner_id="o1", score=1, seen_at=_T0, title="Alpha plan"),
-    _note("b", kind="memo", owner_id="o2", score=2, seen_at=_T0 + timedelta(days=1), title="alpha notes"),
-    _note("c", kind="draft", owner_id="o1", score=3, seen_at=_T0 + timedelta(days=2), title="50% done"),
+    _note("a", kind="memo", owner_id="o1", score=1, seen_at=_T0, title="Alpha plan", date_due=_D0),
+    _note(
+        "b",
+        kind="memo",
+        owner_id="o2",
+        score=2,
+        seen_at=_T0 + timedelta(days=1),
+        title="alpha notes",
+        date_due=_D0 + timedelta(days=1),
+    ),
+    _note("c", kind="draft", owner_id="o1", score=3, seen_at=_T0 + timedelta(days=2), title="50% done", date_due=_D0),
     _note("d", region="south", kind="draft", owner_id="o3", score=None, seen_at=None, title="a*b [x]?"),
-    _note("e", region="south", kind=None, owner_id=None, score=5, seen_at=_T0 + timedelta(days=4), title=None),
+    _note(
+        "e",
+        region="south",
+        kind=None,
+        owner_id=None,
+        score=5,
+        seen_at=_T0 + timedelta(days=4),
+        title=None,
+        date_due=_D0 + timedelta(days=7),
+    ),
 )
 _OWNERS: tuple[dict[str, Any], ...] = (
     {"owner_id": "o1", "rank": "high"},
@@ -149,6 +170,21 @@ class FilteredReadContract(_HeldNotes):
     async def test_among_instants_reads_the_rows_seen_at_one_of_them(self, notes: Any) -> None:
         where = RowFilter(among={"seen_at": [_T0, _T0 + timedelta(days=4)]})
         assert await self._ids(notes, where) == ["a", "e"]
+
+    async def test_equals_a_date_reads_the_rows_due_that_day(self, notes: Any) -> None:
+        assert await self._ids(notes, RowFilter(equals={"date_due": _D0})) == ["a", "c"]
+
+    async def test_among_dates_reads_the_rows_due_one_of_those_days(self, notes: Any) -> None:
+        where = RowFilter(among={"date_due": [_D0 + timedelta(days=1), _D0 + timedelta(days=7)]})
+        assert await self._ids(notes, where) == ["b", "e"]
+
+    async def test_not_among_dates_leaves_out_those_days_and_the_rows_with_no_day(self, notes: Any) -> None:
+        assert await self._ids(notes, RowFilter(not_among={"date_due": [_D0]})) == ["b", "e"]
+
+    async def test_a_date_reads_back_a_date(self, notes: Any) -> None:
+        rows = await notes.fetch_where(NOTES.name, RowFilter(equals={"id": "a"}), columns=["id", "date_due"])
+        assert rows == [{"id": "a", "date_due": _D0}]
+        assert type(rows[0]["date_due"]) is date
 
     async def test_not_among_leaves_out_the_values_and_the_rows_holding_none(self, notes: Any) -> None:
         assert await self._ids(notes, RowFilter(not_among={"kind": ["memo"]})) == ["c", "d"]

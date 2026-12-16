@@ -37,6 +37,21 @@ shape: the Postgres store's nearest read, after the check that refuses an unpinn
 **Consumers:** nothing to change. A host that wrote SQL for such a read or delete can name the rows in a
 `RowFilter` instead and run on any of the three stores. The keyed helpers stay Postgres only.
 
+### core: a calendar date and a float are column types
+
+**Added:** `DATE_TYPE` and `FLOAT_TYPE` in `threetears.core.collections.schema_backed`. A `date` column holds a
+`datetime.date`: Postgres `date`, BigQuery `DATE`, ISO text in the SQLite store. It is written from a `date` or its
+ISO text; an instant is refused, because the day it falls on depends on a zone the column does not hold. It may be
+a key and a filter operand. A `float` column holds a `float`: Postgres `double precision`, BigQuery `FLOAT64`,
+SQLite `REAL`. It is written from a `float`, an `int` or a `Decimal` and reads back a `float`. A float is a value
+column only: a filter, an array of keys and a restore bucket each refuse it, since a float compares inexactly and
+differently on each store. A stamped table keyed by a date is refused as before. The shared store contract and the
+filter contract write, read and filter both on Postgres, YugabyteDB, SQLite and BigQuery
+(docs/adoption/core-sqlite.md#limits).
+
+**Consumers:** nothing to change. A table that kept a date as text or an instant, or a float as a `NUMERIC`, may
+declare the column as what it is; the stored column's type has to match (a migration on Postgres).
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until
