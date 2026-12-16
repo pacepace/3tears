@@ -728,7 +728,8 @@ CORE_SCHEMA_VERSION: int = 15
 #: - **v15.36** — an out-of-run ledger row can be a provider's unit other than a model call:
 #:   ``OutOfRunSpend.provider_unit`` (default None, left out while None), ``query`` for a search a claims re-check
 #:   sent to the host's web search port, the row's ``model`` then naming the port's identity. A row with one carries no
-#:   tokens. Its cost, ceiling and cap read as every row's, so an out-of-run total counts it as it counts a call. In no
+#:   tokens. Its cost, ceiling and cap read as every row's, so an out-of-run total sums it; the spend report counts it
+#:   apart from model calls (``OutOfRunSpendTotals.n_searches``). In no
 #:   identity, key, label key or digest. A row stored before it is a model call, as it always was. An older build reads
 #:   it under its newer-minor tolerance and writes it back.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.

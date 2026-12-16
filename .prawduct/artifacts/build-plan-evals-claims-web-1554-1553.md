@@ -113,8 +113,12 @@ re-check stores each claim's outcome by result and claim position, so a host can
 10. **The reading is per arm**: per variant key, the cells and claims re-checked, moved to supported (the web stated
     it true, which a grade reads `true_ungrounded`), moved to contradicted, and left unverifiable, that last split into
     inconclusive, skipped (the budget or the cap) and lost.
-11. **The search port is the host's** (`EvalHost.web_search`, optional, default None): the action layer had none, and
-    a re-check with no port is refused by name before anything is read or spent.
+11. **The search port is the host's, built per job** (`EvalHost.web_search: WebSearchFactory | None = None`,
+    `WebSearchFactory = Callable[[], WebSearch]`, revised at the consumer's request from a port instance): a port
+    freezes its backend settings and declared rate, which the consumer hot-reloads, so one built at boot would price
+    every later re-check at the boot rate. The re-check calls the factory once per job, before pricing; that one port
+    prices the worst case and makes every search, so a job never mixes rates. No factory: refused by name before
+    anything is read or spent.
 12. **Priced and capped as out-of-run spend:** the caller names `max_recheck_cost_usd`, refused above the host's
     out-of-run cap where one is enforced; every cell's worst case (`WebChecker.price_ceiling` at the budget, its
     checks no more than the cell's re-checkable claims, each search at the port's price) is summed and refused past
@@ -128,7 +132,10 @@ re-check stores each claim's outcome by result and claim position, so a host can
     into a `WebBudget` (refused by name when no criterion could declare it).
 14. **The jobs conformance kit holds the action to a happy path** (every engine spend action has one): a graded copy of
     the sample's run, as `claim_read_repeat`'s, re-checked on the host's own port. A host running the kit with no
-    `EvalHost.web_search` sees that case refused until it wires one; the CHANGELOG says so to consumers.
+    `EvalHost.web_search` gets the case back not applicable (`HappyPathNotApplicable`; `check` returns the reason,
+    which a test reports as a skip), so a host that has not wired the feature is not failed for it; a host that has
+    is held to it in full. The kits had no skip mechanism (they import no test runner, and reader_conformance passes
+    over an absent optional capability by not running its check), so the reason is returned rather than raised.
 15. **The reading is untracked JSON** (Critic R-8, rev-20261215T231832Z-edfa107a): `ClaimRecheckReading` has no
     caller outside its module, so the public-API gate keeps it unexported and the surface snapshot does not hold it.
     The CHANGELOG names the fields a host reads. Exporting it waits for a production reader of an action job's result.

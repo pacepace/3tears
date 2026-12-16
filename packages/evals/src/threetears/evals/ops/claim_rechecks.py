@@ -18,8 +18,9 @@ price, against the cap and never past its cell's worst case: one that has no roo
 have reached read skipped. Every call and every search is ledgered in the out-of-run ledger, under ``judge`` when the
 judge named is the run's own and ``second_judge`` otherwise; a search's row names the port and its ``query`` unit.
 
-The search port is the host's (``EvalHost.web_search``); a host with none is refused before anything is read. A
-search is priced at the port's own ``price_ceiling``: no action holds a run's rate table, so a port priced only by one
+The search port is the host's: ``EvalHost.web_search`` builds it, once a job, before anything is priced, and that one
+port makes every search of the job, so a job never mixes two rates; a host with none is refused before anything is
+read. A search is priced at the port's own ``price_ceiling``: no action holds a run's rate table, so a port priced only by one
 reads unpriced, and the re-check is refused.
 
 **One job, its reading at its end.** The cells are re-checked one after another, and the job's wall-clock budget is
@@ -52,7 +53,7 @@ from threetears.evals.kernel.claims.recheck import (
 )
 from threetears.evals.kernel.claims.web import WebCheck, WebChecker, query_price, search_bill, send_search
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
-from threetears.evals.kernel.host.eval_host import EvalHost
+from threetears.evals.kernel.host.eval_host import EvalHost, WebSearchFactory
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.out_of_run import AdmittedCall, OutOfRunBudget, PlannedCall
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
@@ -453,16 +454,19 @@ async def claim_recheck(
     :raises StorageError: The job's record could not be written; nothing started.
     """
     eval_host = host.eval_host
-    port = eval_host.web_search
-    if port is None:
+    build_port: WebSearchFactory | None = eval_host.web_search
+    if build_port is None:
         raise ValidationFailedError(
             f"host {eval_host.profile.host_id!r} supplies no web search, and a claims re-check searches the web",
-            remedy="build the host with web_search=<its search port>",
+            remedy="build the host with web_search=<a factory of its search port>",
         )
     refuse_recheck_above_host_cap(max_recheck_cost_usd, host.out_of_run_cap())
     plan = await run_blocking(
         eval_host.blocking_executor, _plan, eval_host, scope_id, criterion, campaign_id, run_ids, aspect
     )
+    # One port for the whole job, built before anything is priced: its worst case and every search it makes are at
+    # the one rate it froze, however the host reloads its search settings meanwhile.
+    port: WebSearch = build_port()
     client = eval_host.completion_clients("a claims re-check")("judge", judge_model)
     try:
         price = query_price(port, None)

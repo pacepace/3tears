@@ -78,6 +78,13 @@ if TYPE_CHECKING:
 #: those two methods as it forwards ``price_ceiling``.
 CompletionRole = Literal["judge", "simulator", "analysis", "variation", "proposer", "analyst"]
 
+#: Builds the host's web search port (:class:`~threetears.evals.schema.WebSearch`) for one unit of the engine's work
+#: that searches the web after a run: a claims re-check calls it once per job, before it prices anything, and that one
+#: port makes every search of the job and prices its worst case. A factory, not a port, because a port freezes what
+#: it is built from (its search backend's settings, the rate it declares), which a host may reload while it runs: one
+#: built at the host's boot would price every later job at the boot-time rate, and a job never mixes two.
+WebSearchFactory = Callable[[], "WebSearch"]
+
 
 class CompletionClients(Protocol):
     """The host's completion-client factory: one client per role, model and temperature.
@@ -311,10 +318,10 @@ class EvalHost:
         authored judge case's verdict is its author's label). ``None`` for a host that vouches for no
         one, and those operations then refuse every call: the engine never takes a verdict as a person's on a
         caller's word.
-    :ivar web_search: The host's web search port (:class:`~threetears.evals.schema.WebSearch`), which an engine
-        operation searching the web after a run reads from here: a claims re-check
-        (:func:`~threetears.evals.ops.claim_rechecks.claim_recheck`). A run's own claims grading takes its port from
-        the run's wiring, not from here. ``None`` for a host that offers no search, and those operations then refuse.
+    :ivar web_search: Builds the host's web search port (:data:`WebSearchFactory`) for an engine operation searching
+        the web after a run: a claims re-check (:func:`~threetears.evals.ops.claim_rechecks.claim_recheck`) calls it
+        once per job. A run's own claims grading takes its port from the run's wiring, not from here. ``None`` for a
+        host that offers no search, and those operations then refuse.
     """
 
     profile: HostProfile
@@ -326,7 +333,7 @@ class EvalHost:
     clients: CompletionClients | None = None
     template_checks: TemplateChecks | None = None
     attests_person: AttestsPerson | None = None
-    web_search: WebSearch | None = None
+    web_search: WebSearchFactory | None = None
 
     def completion_clients(self, purpose: str) -> CompletionClients:
         """The host's client factory, or a refusal naming what needed one.
@@ -368,4 +375,5 @@ __all__ = [
     "IgnoresTemplateFields",
     "TemplateCaseFields",
     "TemplateChecks",
+    "WebSearchFactory",
 ]

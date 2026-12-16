@@ -191,8 +191,17 @@ class ConformanceStage:
 
 
 #: A spend action's happy path: arranges what its work needs in the stage's host — a finished run, a campaign —
-#: and returns the parameters (without ``action``) of a call that reaches that work.
+#: and returns the parameters (without ``action``) of a call that reaches that work. It raises
+#: :class:`HappyPathNotApplicable` when the host leaves out an optional capability that work needs.
 HappyPath = Callable[[ConformanceStage], Awaitable[Mapping[str, Any]]]
+
+
+class HappyPathNotApplicable(Exception):
+    """A happy path whose action needs an optional host capability the host the kit built does not offer (a claims
+    re-check's ``EvalHost.web_search``): the case does not apply to that host, and the jobs conformance kit reports
+    it not applicable, with this message as its reason, rather than failed. A host that offers the capability is
+    held to the case in full.
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1191,6 +1200,7 @@ __all__ = [
     "ConformanceSample",
     "ConformanceStage",
     "HappyPath",
+    "HappyPathNotApplicable",
     "HelpTopic",
     "MountedTool",
     "PermissionClass",

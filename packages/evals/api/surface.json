@@ -3643,7 +3643,7 @@
     },
     "threetears.evals.kernel.host.EvalHost": {
       "kind": "dataclass",
-      "signature": "EvalHost(profile: HostProfile, storage: EvalStorage, failure_describer: ProviderFailureDescriber, trace_sink: TraceSink | None, blocking_executor: Executor | None, cell_timeout: CellTimeoutFactory, clients: CompletionClients | None = None, template_checks: TemplateChecks | None = None, attests_person: AttestsPerson | None = None, web_search: WebSearch | None = None)",
+      "signature": "EvalHost(profile: HostProfile, storage: EvalStorage, failure_describer: ProviderFailureDescriber, trace_sink: TraceSink | None, blocking_executor: Executor | None, cell_timeout: CellTimeoutFactory, clients: CompletionClients | None = None, template_checks: TemplateChecks | None = None, attests_person: AttestsPerson | None = None, web_search: WebSearchFactory | None = None)",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.host.Evidence": {
@@ -3883,6 +3883,11 @@
     },
     "threetears.evals.kernel.host.ViewedSegment": {
       "kind": "dataclass",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.kernel.host.WebSearchFactory": {
+      "kind": "type alias",
       "signature": "",
       "tier": "provisional"
     },
@@ -6703,7 +6708,7 @@
     },
     "threetears.evals.testing.JobsConformanceCase": {
       "kind": "dataclass",
-      "signature": "JobsConformanceCase(name: str, rule: str, check: Callable[[BuildConformanceHost], Awaitable[None]])",
+      "signature": "JobsConformanceCase(name: str, rule: str, check: Callable[[BuildConformanceHost], Awaitable[str | None]])",
       "tier": "stable"
     },
     "threetears.evals.testing.JobsConformanceFailure": {
@@ -8023,6 +8028,11 @@
     },
     "threetears.evals.actions.HappyPath": {
       "kind": "type alias",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.actions.HappyPathNotApplicable": {
+      "kind": "exception",
       "signature": "",
       "tier": "provisional"
     },

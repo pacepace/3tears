@@ -16,7 +16,7 @@ from typing import Annotated, Any, get_args
 from pydantic import Field, ValidationError
 
 from threetears.evals.actions import render
-from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage
+from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage, HappyPathNotApplicable
 from threetears.evals.actions.params import CampaignId, ReadAspect
 from threetears.evals.kernel.claims.cuts import cut_of
 from threetears.evals.kernel.claims.grading import claim_evidence_digest, criterion_fingerprint, criterion_steps
@@ -350,7 +350,13 @@ async def _repeat_path(stage: ConformanceStage) -> Mapping[str, Any]:
 async def _recheck_path(stage: ConformanceStage) -> Mapping[str, Any]:
     """A re-check of a graded copy of the sample's run (:func:`_graded_run`) on the host's own search port, by its own
     judge, at the smallest web budget: the judge writes a search for every cell's claim. Capped at the host's
-    out-of-run cap, or a dollar where it enforces none."""
+    out-of-run cap, or a dollar where it enforces none. Not applicable on a host that offers no search port: the
+    re-check is a capability a host opts into by wiring one.
+
+    :raises HappyPathNotApplicable: The host has no ``web_search`` port.
+    """
+    if stage.host.eval_host.web_search is None:
+        raise HappyPathNotApplicable("host has no web_search port")
     graded, judge = await _graded_run(stage)
     cap = stage.host.out_of_run_cap()
     return {

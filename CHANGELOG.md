@@ -20,7 +20,11 @@ runs' own grades, results and traces are never written. It is priced at its wors
 `max_recheck_cost_usd` (itself at most the host's out-of-run cap) before any call or search; each call and each search
 is then admitted at its own price, ledgered as out-of-run spend under `judge` (the run's own judge) or `second_judge`,
 a search as a row of the port's `query` unit (`OutOfRunSpend.provider_unit`, core minor 15.36). The search port is the
-host's: `EvalHost.web_search` (optional, default None); a host with none is refused by name. A search is priced at
+host's, built per job: `EvalHost.web_search: WebSearchFactory | None = None`, where
+`WebSearchFactory = Callable[[], WebSearch]` (`threetears.evals.kernel.host`). The re-check calls it once per job,
+before it prices anything, and that one port prices the job's worst case and makes every search, so a host that
+reloads its search settings or rate mid-run never has a job mix two rates; a host with none is refused by name. A
+search is priced at
 the port's own `price_ceiling()`: no action holds a run's rate table, so a port priced only through one reads unpriced
 and the re-check is refused. The out-of-run spend report (`scope_out_of_run_spend`, `OutOfRunSpendTotals.n_searches`)
 counts searches apart from model calls. The cells are re-checked one after another in one job, whose wall-clock
@@ -28,9 +32,13 @@ budget is sized from the claims it can check (180 s each, at least the hour an a
 stops before its end (cancelled, past that budget, or failed by the rig) keeps no reading, and what it spent stays in
 the ledger.
 
-**Consumers:** a host offering the re-check builds its `EvalHost` with `web_search=<its search port>`. The jobs
-conformance kit holds every engine spend action to a happy path, and `claim_recheck.happy_path` needs that port: a host
-running the kit without one sees that case refused until it wires one. The reading is the job's result as JSON
+**Consumers:** a host offering the re-check builds its `EvalHost` with `web_search=<a factory of its search port>`
+(a callable taking nothing and returning a fresh port). The jobs conformance kit holds every engine spend action to a
+happy path; `claim_recheck.happy_path` needs that factory, and on a host with none it is not applicable: the case's
+`check` returns the reason ("host has no web_search port") instead of running, and a test reports it as a skip
+(`if (reason := await case.check(build)) is not None: pytest.skip(reason)`; a test that ignores the return passes). A
+happy path signals that with the new `HappyPathNotApplicable` (`threetears.evals.actions`), and
+`JobsConformanceCase.check` now returns `str | None`. A host with a factory is held to the case in full. The reading is the job's result as JSON
 (the fields of `ClaimRecheckReading`, in `threetears.evals.ops.claim_rechecks`); it is not an exported model and the surface snapshot does
 not track it, so a host parsing it pins the field names it reads (`arms[].supported`, `.contradicted`,
 `.unverifiable`; `cells[].result_id`, `.supported`, `.contradicted`, ...). Grades stored before this build re-check

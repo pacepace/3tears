@@ -154,7 +154,13 @@ class _World:
     host: OpsHost
     fixture: OpsFixture
     judges: list[_FakeWebJudge]
-    port: _FakeWebSearch
+    #: Each port the host's factory built, in order: a copy of the world's prototype, its queries its own.
+    ports: list[_FakeWebSearch]
+
+    @property
+    def port(self) -> _FakeWebSearch:
+        """The port the latest re-check searched on; an unused one when none was built."""
+        return self.ports[-1] if self.ports else _FakeWebSearch()
 
 
 #: A fingerprint no build of today computes: a grade stored under an older definition of the criterion.
@@ -260,11 +266,18 @@ def _world(
         judges.append(client)
         return client
 
-    searching = port or _FakeWebSearch()
+    prototype = port or _FakeWebSearch()
+    ports: list[_FakeWebSearch] = []
+
+    def build_port() -> _FakeWebSearch:
+        built = replace(prototype, queries=[])
+        ports.append(built)
+        return built
+
     launch = fixture.host.launch
-    changes: dict[str, Any] = {"clients": clients, "web_search": searching if web_search else None}
+    changes: dict[str, Any] = {"clients": clients, "web_search": build_port if web_search else None}
     eval_host = replace(launch.eval_host, **changes)
-    return _World(replace(fixture.host, launch=replace(launch, eval_host=eval_host)), fixture, judges, searching)
+    return _World(replace(fixture.host, launch=replace(launch, eval_host=eval_host)), fixture, judges, ports)
 
 
 def _evals() -> MountedTool:
@@ -433,6 +446,19 @@ async def test_the_out_of_run_spend_report_counts_a_rechecks_searches_apart_from
     text = out_of_run_spend_text(report)
     assert f"{reading['calls']} call(s), {reading['searches']} search(es)" in text, text
     assert f"{PORT} query" in text
+
+
+async def test_each_recheck_builds_its_own_search_port_once_and_makes_every_search_on_it() -> None:
+    world = _world()
+
+    first = await _reading(world)
+    second = await _reading(world)
+
+    assert len(world.ports) == 2, "the host's factory is called once a job"
+    assert world.ports[0] is not world.ports[1], "two jobs, two ports"
+    assert [len(port.queries) for port in world.ports] == [first["searches"], second["searches"]], (
+        "every search of a job is made on its own port"
+    )
 
 
 async def test_a_budget_reaching_fewer_claims_than_a_cell_holds_leaves_the_rest_unverifiable_and_skipped() -> None:
