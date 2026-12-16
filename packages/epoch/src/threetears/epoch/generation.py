@@ -43,12 +43,22 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import aclosing
 from dataclasses import dataclass
 from functools import partial
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final
+from operator import attrgetter
+from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 from threetears.core.collections.change_notes import RESTORE_BUDGET_RATIO, NotedChange
 from threetears.core.collections.table_restore import RestoredTable
@@ -91,7 +101,7 @@ from threetears.core.collections.generation import split_generation_token, tenan
 from threetears.core.collections.l2_degrade import degrade_l2
 from threetears.core.collections.undeclared_tables import is_undeclared_table
 from threetears.core.frozen_state import EMPTY, HashedMap, hashed_map, with_entry, without_entry
-from threetears.core.loop_turns import LoopTurns
+from threetears.core.loop_turns import LoopTurns, stepped
 from threetears.core.exceptions import (
     ChangeLogKeyRefusedError,
     GenerationUnavailableError,
@@ -363,11 +373,11 @@ def _held_seq(token: str, state: ChangeLogState) -> int | None:
     return parts[1]
 
 
-def _epoch_runs(seqs: Sequence[int], gap: int) -> list[tuple[int, int]]:
+def _epoch_runs(seqs: Iterable[int], gap: int) -> list[tuple[int, int]]:
     """sorted sequences cut into runs, each its first and last: a new run where the next lies more than ``gap`` on.
 
     :param seqs: the sequences, ascending, distinct
-    :ptype seqs: Sequence[int]
+    :ptype seqs: Iterable[int]
     :param gap: the most two neighbours of one run lie apart
     :ptype gap: int
     :return: the runs, ascending
@@ -461,6 +471,22 @@ def _chain_break(
 #: bodies (about 0.45 ms, :data:`threetears.core.loop_turns._HOLD_SECONDS`) the read stays where it is
 _INLINE_BODIES: Final = 64
 
+_Item = TypeVar("_Item")
+
+
+def _in_turns(items: Iterable[_Item], turns: LoopTurns | None) -> Iterable[_Item]:
+    """``items``, taking ``turns`` with the caller's loop as they go (:func:`~threetears.core.loop_turns.stepped`) on
+    a thread; as they are on the loop itself (``turns`` None).
+
+    :param items: the items
+    :ptype items: Iterable[_Item]
+    :param turns: the thread's turns with the caller's loop; None on the loop itself
+    :ptype turns: LoopTurns | None
+    :return: the items, in order
+    :rtype: Iterable[_Item]
+    """
+    return items if turns is None else stepped(items, turns)
+
 
 def _read_bodies(
     entries: Sequence[ChangeLogEntry], tokens: Sequence[str], table_name: str, turns: LoopTurns | None
@@ -489,24 +515,102 @@ def _read_bodies(
     return read
 
 
-def _read_turns(
-    entries: Sequence[ChangeLogEntry], tokens: Sequence[str], table_name: str, loop: asyncio.AbstractEventLoop
-) -> list[EpochChange]:
-    """:func:`_read_bodies` on a thread, taking turns with ``loop``.
+@dataclass(frozen=True, slots=True)
+class _AskedRuns:
+    """the epochs a :meth:`EpochGenerationReader.changes_of` asked, as the log holds them (:func:`_asked_runs`): built
+    on one thread and handed back whole.
 
-    :param entries: the log's entries
-    :ptype entries: Sequence[ChangeLogEntry]
-    :param tokens: each entry's epoch, in order
+    :ivar seqs: each epoch's sequence, in the order asked; None for one the log cannot hold (:func:`_held_seq`)
+    :ivar runs: the runs to read them in (:func:`_epoch_runs`)
+    """
+
+    seqs: tuple[int | None, ...]
+    runs: tuple[tuple[int, int], ...]
+
+
+def _asked_runs(
+    tokens: Sequence[str], state: ChangeLogState, gap: int, loop: asyncio.AbstractEventLoop | None
+) -> _AskedRuns:
+    """each epoch's sequence where the log as ``state`` holds it, and the runs to read them in; on a thread taking
+    turns with ``loop`` an epoch at a time, or on the loop itself with ``loop`` None (fewer than
+    :data:`_INLINE_BODIES` epochs).
+
+    :param tokens: the epochs
     :ptype tokens: Sequence[str]
+    :param state: the log's state
+    :ptype state: ChangeLogState
+    :param gap: the reader's run gap
+    :ptype gap: int
+    :param loop: the caller's event loop, handed the turns; None when run on it
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :return: the sequences and the runs
+    :rtype: _AskedRuns
+    """
+    turns = LoopTurns(loop) if loop is not None else None
+    seqs = tuple([_held_seq(token, state) for token in _in_turns(tokens, turns)])
+    wanted = sorted({seq for seq in _in_turns(seqs, turns) if seq is not None})  # function-local
+    return _AskedRuns(seqs=seqs, runs=tuple(_epoch_runs(_in_turns(wanted, turns), gap)))
+
+
+@dataclass(frozen=True, slots=True)
+class _ChangesOf:
+    """the records a :meth:`EpochGenerationReader.changes_of` found (:func:`_changes_found`): built on one thread and
+    handed back whole.
+
+    :ivar answers: each epoch's record in the order asked; None where the log holds none for it
+    :ivar unfound: the places (in the order asked) of the epochs the log should hold and the read found no record of
+    """
+
+    answers: tuple[EpochChange | None, ...]
+    unfound: tuple[int, ...]
+
+
+def _changes_found(
+    tokens: Sequence[str],
+    seqs: Sequence[int | None],
+    walked: Sequence[Sequence[ChangeLogEntry]],
+    table_name: str,
+    loop: asyncio.AbstractEventLoop | None,
+) -> _ChangesOf:
+    """each epoch's record among the runs' reads, read as
+    :func:`~threetears.core.collections.epoch_change.read_epoch_change_body` reads it; on a thread taking turns with
+    ``loop`` a record at a time, or on the loop itself with ``loop`` None (fewer than :data:`_INLINE_BODIES` epochs).
+
+    :param tokens: the epochs, in the order asked
+    :ptype tokens: Sequence[str]
+    :param seqs: each epoch's sequence (:func:`_asked_runs`)
+    :ptype seqs: Sequence[int | None]
+    :param walked: each run's records of each key
+    :ptype walked: Sequence[Sequence[ChangeLogEntry]]
     :param table_name: the table every one must be of
     :ptype table_name: str
-    :param loop: the caller's event loop, handed the turns
-    :ptype loop: asyncio.AbstractEventLoop
-    :return: the records, in order
-    :rtype: list[EpochChange]
+    :param loop: the caller's event loop, handed the turns; None when run on it
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :return: the records, and the epochs the log should hold that the reads did not find
+    :rtype: _ChangesOf
     :raises GenerationUnavailableError: when one is malformed, or another table's
     """
-    return _read_bodies(entries, tokens, table_name, LoopTurns(loop))
+    turns = LoopTurns(loop) if loop is not None else None
+    found: dict[int, ChangeLogEntry] = {}  # function-local
+    for entries in walked:
+        found.update((entry.seq, entry) for entry in _in_turns(entries, turns))
+    places: list[int] = []  # function-local: where each record found goes
+    held: list[ChangeLogEntry] = []  # function-local
+    unfound: list[int] = []  # function-local
+    for place, seq in _in_turns(enumerate(seqs), turns):
+        if seq is None:
+            continue
+        entry = found.get(seq)
+        if entry is None:
+            unfound.append(place)
+        else:
+            places.append(place)
+            held.append(entry)
+    read = _read_bodies(held, [tokens[place] for place in _in_turns(places, turns)], table_name, turns)
+    answers: list[EpochChange | None] = [None] * len(tokens)  # function-local, handed back whole
+    for place, record in _in_turns(zip(places, read, strict=True), turns):
+        answers[place] = record
+    return _ChangesOf(answers=tuple(answers), unfound=tuple(unfound))
 
 
 @dataclass(frozen=True, slots=True)
@@ -576,12 +680,18 @@ def _walk_read(
     :raises GenerationUnavailableError: when a record is malformed, or another table's
     """
     turns = LoopTurns(loop) if loop is not None else None
-    entries = sorted((entry for each in walked for entry in each), key=lambda entry: entry.seq)  # function-local
-    read = _read_bodies(entries, [_token(incarnation, entry.seq) for entry in entries], table_name, turns)
+    # every per-record pass here takes its turns (_in_turns): a pass that took none (the tokens made, the records
+    # sorted by a Python key, the resets found) held the loop 1-2 ms at 4,000 records on a fast host and past 5 ms on
+    # the pool's slowest (brooks-nas, 2026-12-16)
+    entries = sorted(
+        (entry for each in walked for entry in _in_turns(each, turns)), key=attrgetter("seq")
+    )  # function-local
+    tokens = [_token(incarnation, entry.seq) for entry in _in_turns(entries, turns)]  # function-local
+    read = _read_bodies(entries, tokens, table_name, turns)
     changes: list[EpochChange] = []  # function-local, handed back whole
     resets: list[int] = []  # function-local
     skipped = 0
-    for entry, change in zip(entries, read, strict=True):
+    for entry, change in _in_turns(zip(entries, read, strict=True), turns):
         if change.whole_table and change.reason == RESET_REASON:
             resets.append(entry.seq)
         if _of_another_database(change, database):
@@ -1047,49 +1157,48 @@ class _ChangeLogReading:
         state = await self._state()
         if state is None:
             return (None,) * len(tokens)
-        # each token's sequence when the log of this incarnation holds it; None for one it cannot (function-local)
-        seqs = [_held_seq(token, state) for token in tokens]
-        wanted = sorted({seq for seq in seqs if seq is not None})
-        found: dict[int, ChangeLogEntry] = {}
+        # every per-epoch pass (each epoch's sequence, the runs, the records matched, read and put in order) runs on a
+        # thread taking turns with the loop for a pass of hundreds (_INLINE_BODIES' why), never on the loop: done there
+        # around the thread's read of the bodies, 4,000 epochs held the loop 2 ms a turn on a fast host and past 5 ms
+        # on the pool's slowest (brooks-nas, 2026-12-16)
+        loop = asyncio.get_running_loop() if len(tokens) >= _INLINE_BODIES else None
+        if loop is None:
+            asked = _asked_runs(tokens, state, self._epoch_run_gap, None)
+        else:
+            asked = await asyncio.to_thread(_asked_runs, tokens, state, self._epoch_run_gap, loop)
+        walked: list[Sequence[ChangeLogEntry]] = []  # function-local: each run's reads, a list per key
         try:
             log = self._log()
-            for low, high in _epoch_runs(wanted, self._epoch_run_gap):
-                walked = await self._each_key(table_name, partial(_records_between, log, low - 1, high))
-                for entries in walked:
-                    found.update((entry.seq, entry) for entry in entries)
+            for low, high in asked.runs:
+                walked.extend(await self._each_key(table_name, partial(_records_between, log, low - 1, high)))
         except KvBucketNotFoundError:
             # NOSILENT: the log went between the reads: as absent as before the first
             return (None,) * len(tokens)
         except KvError as exc:
             raise GenerationUnavailableError(f"the changes of {table_name!r} could not be read: {exc}") from exc
-        after = await self._state() if any(seq not in found for seq in wanted) else state
-        # each epoch asked that the log holds, read as change reads it: a pass of hundreds read on a thread taking
-        # turns with the loop (_INLINE_BODIES' why); function-local
-        held = [
-            (token, entry)
-            for token, seq in zip(tokens, seqs, strict=True)
-            if seq is not None and (entry := found.get(seq)) is not None
-        ]
-        bodies = ([entry for _, entry in held], [token for token, _ in held], table_name)
-        if len(held) < _INLINE_BODIES:
-            read = _read_bodies(*bodies, None)
+        # each epoch asked that the log holds, read as change reads it
+        if loop is None:
+            found = _changes_found(tokens, asked.seqs, walked, table_name, None)
         else:
-            read = await asyncio.to_thread(_read_turns, *bodies, asyncio.get_running_loop())
-        records = dict(zip((token for token, _ in held), read, strict=True))  # function-local
-        answers: list[EpochChange | None] = []
-        for token, seq in zip(tokens, seqs, strict=True):
-            record = records.get(token)
-            if record is not None:
-                answers.append(record)
-            elif seq is None or after is None or after.incarnation != state.incarnation or seq < after.held_from:
-                # never held, or retention took it (or the log went) between the reads: the follower is behind
-                answers.append(None)
-            else:
+            found = await asyncio.to_thread(_changes_found, tokens, asked.seqs, walked, table_name, loop)
+        if not found.unfound:
+            return found.answers
+        after = await self._state()
+        for place in found.unfound:
+            seq = asked.seqs[place]
+            if (
+                after is not None
+                and after.incarnation == state.incarnation
+                and seq is not None
+                and seq >= after.held_from
+            ):
                 # the log holds ``seq`` under none of the keys this reader reads ``table_name`` by
                 raise GenerationUnavailableError(
-                    f"the epoch {token!r} is not one of {table_name!r}'s records under the keys this reader reads"
+                    f"the epoch {tokens[place]!r} is not one of {table_name!r}'s records under the keys this reader "
+                    "reads"
                 )
-        return tuple(answers)
+        # retention took each (or the log went) between the reads: the follower is behind, as for one never held
+        return found.answers
 
     async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
         """every epoch of ``table_name`` after ``after`` and up to ``upto``, as the log holds them, in order.
