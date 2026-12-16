@@ -55,9 +55,10 @@ own rather than `EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it 
 
 **Fixed:** a bundle's evidence manifest took each calibration rating's copy of what was rated
 (`CalibrationRating.rated`) as a plain value and raised `TypeError` on it, so a campaign with one rating that carries
-its content, as every rating `rate_result` writes normally does (a label from the label queue, a closed blind read), could
-not be assembled into a bundle or a report. The copy is now left out of the fingerprint: the rating's label key, which
-says which output on which criterion was rated, is in it and always was.
+its content, as every rating `rate_result` writes normally does (a label from the label queue, a closed blind read),
+could not be assembled into a bundle or a report. It dates from #1062 and is in every `discodon-search-extract` tag from
+`.1` to `.27`; releases 0.96.6 and 0.96.7 do not have it. The copy is now left out of the fingerprint: the rating's
+label key, which says which output on which criterion was rated, is in it and always was.
 
 **Consumers:** nothing to change. No stored fingerprint moves: a bundle over a rating carrying its content was never
 assembled, and one over ratings stored without it fingerprints as it did.
