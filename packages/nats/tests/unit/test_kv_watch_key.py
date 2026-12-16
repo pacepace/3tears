@@ -269,6 +269,18 @@ class TestTheConsumer:
         assert log[0] == f"subscribe {raw.inboxes[0].subject}"
         assert log[1] == f"create {config.name}"
 
+    async def test_the_consumer_is_one_replica_in_memory(self) -> None:
+        """Cobalt dev 2026-12-16: short-lived consumers naming no replicas inherit the stream's R3, each its own
+        3-peer raft group; 279 of them pinned nats-0. Flips if a watch's consumer is not R1 in memory (before:
+        ``num_replicas`` None)."""
+        bucket, _raw, js, _log = _bucket([[_delivered(b"3", sequence=7)]])
+
+        await asyncio.wait_for(_take(bucket.watch_key(key=_KEY, heartbeat=_FAST), 1), timeout=2)
+
+        _stream, config = js.creates[0]
+        assert config.num_replicas == 1
+        assert config.mem_storage is True
+
     async def test_closing_the_watch_drops_the_inbox(self) -> None:
         bucket, raw, _js, _log = _bucket([[_delivered(b"3", sequence=7)]])
 

@@ -17,6 +17,7 @@ import asyncio
 import itertools
 from dataclasses import dataclass, field
 from datetime import timedelta
+from typing import Any
 
 import nats.errors
 import pytest
@@ -95,6 +96,7 @@ class _Plan:
     :ivar flow_control_reply: the reply the request names; ``None`` for this consumer's own
     :ivar stalled: heartbeats name this consumer's own flow control reply as stalled
     :ivar refused: the create is never answered (the client still reconnecting): no consumer at all
+    :ivar late: the create is answered only after the read's deadline for it: abandoned, it may land later
     """
 
     records: int
@@ -106,6 +108,7 @@ class _Plan:
     flow_control_reply: str | None = None
     stalled: bool = False
     refused: bool = False
+    late: bool = False
 
 
 # parity-exempt: stands in for a nats-py core Subscription on a deliver inbox; the read calls only next_msg and unsubscribe
@@ -146,6 +149,7 @@ class _Raw:
         self._signal = signal
         self._names = itertools.count()
         self.is_closed = False
+        self.is_connected = True
         self.inboxes: dict[str, _Inbox] = {}
         self.published: list[tuple[str, bytes]] = []
         # the server's side of flow control: each consumer's window by its deliver inbox (its first when created,
@@ -193,15 +197,20 @@ class _JetStream:
     held: list[ChangeLogEntry]
     plans: list[_Plan]
     creates: list[ConsumerConfig] = field(default_factory=list)
+    created_at: list[float] = field(default_factory=list)
+    deletes: list[tuple[str, str, bool]] = field(default_factory=list)
 
     async def add_consumer(self, stream: str, config: ConsumerConfig) -> _ConsumerInfo:
         assert stream == _STREAM and config.name is not None and config.deliver_subject is not None
         assert config.opt_start_seq is not None
         self.creates.append(config)
+        self.created_at.append(asyncio.get_running_loop().time())
         from_start = [record for record in self.held if record.seq >= config.opt_start_seq]
         plan = self.plans.pop(0) if self.plans else _Plan(records=len(from_start))
         if plan.refused:
             raise nats.errors.TimeoutError
+        if plan.late:
+            await asyncio.sleep(_BOUND)
         script: list[Msg | _Reconnect] = []
         delivery = 0
         own_fc = f"$JS.FC.{_STREAM}.{config.name}.Ab3x"
@@ -222,6 +231,11 @@ class _JetStream:
         self.raw.opened(config.deliver_subject, config.name)
         return _ConsumerInfo(num_pending=len(from_start))
 
+    async def delete_consumer(self, stream: str, consumer: str) -> bool:
+        # whether the connection was up when the delete was sent
+        self.deletes.append((stream, consumer, self.raw.is_connected))
+        return True
+
 
 # parity-exempt: stands in for NatsClient; the read calls raw, is_closed, jetstream_context, reconnect_signal and
 # read_windows
@@ -240,10 +254,12 @@ class _Client:
         return self.js
 
 
-def _log(held: int, plans: list[_Plan], monkeypatch: pytest.MonkeyPatch) -> tuple[NatsChangeLog, _Client]:
+def _log(
+    held: int, plans: list[_Plan], monkeypatch: pytest.MonkeyPatch, **options: Any
+) -> tuple[NatsChangeLog, _Client]:
     monkeypatch.setattr(kv_module, "DEFAULT_KEY_WATCH_HEARTBEAT", _HEARTBEAT)
     client = _Client([_record(seq) for seq in range(1, held + 1)], plans)
-    change_log = NatsChangeLog(client, "epoch_changes", _BUCKET)  # type: ignore[arg-type]
+    change_log = NatsChangeLog(client, "epoch_changes", _BUCKET, **options)  # type: ignore[arg-type]
 
     async def present() -> object:
         return object()
@@ -407,3 +423,56 @@ async def test_concurrent_big_reads_on_one_connection_never_leave_more_than_its_
     assert client.raw.most_in_flight <= SERVER_MAX_PENDING_BYTES - SERVER_MAX_PENDING_BYTES // 4, (
         f"{client.raw.most_in_flight / 2**20:.0f} MiB left unread at once on one connection"
     )
+
+
+async def test_every_consumer_is_one_replica_in_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cobalt dev 2026-12-16: 279 bounded-read consumers on KV_aibots-epoch-changes, each naming no replicas and so
+    inheriting the stream's R3: each its own 3-peer raft group, made through the meta leader, which pinned nats-0.
+    Flips if a consumer the read opens, first or reopened, is not R1 in memory (before: ``num_replicas`` None)."""
+    change_log, client = _log(10, [_Plan(records=4, heartbeat_says_sent=10)], monkeypatch)
+
+    await _read(change_log, 10)
+
+    assert len(client.js.creates) == 2
+    assert [config.num_replicas for config in client.js.creates] == [1, 1]
+    assert all(config.mem_storage is True for config in client.js.creates)
+
+
+async def test_reopens_are_spaced_by_a_growing_pause_and_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every consumer ends short after one record (the server says it sent more). Before: the read reopened at once,
+    30 consumers in a burst, the shape that made 127 consumers in 10 s on cobalt dev 2026-12-16. Flips if two of the
+    read's consumers are opened closer than the pause, the pause does not grow to its cap, or the read opens more
+    than its cap of reopens rather than raising ``KvError``."""
+    cap = 6
+    plans = [_Plan(records=1, heartbeat_says_sent=30) for _ in range(30)]
+    change_log, client = _log(
+        30, plans, monkeypatch, reopen_pause_seconds=0.05, reopen_pause_max_seconds=0.2, max_reopens=cap
+    )
+
+    with pytest.raises(KvError, match=f"ended short {cap} times"):
+        async with asyncio.timeout(_BOUND):
+            await change_log.records_after(_KEY, 0, 30)
+
+    assert len(client.js.creates) == cap + 1, "the first consumer and its cap of reopens, then it raises"
+    gaps = [later - earlier for earlier, later in itertools.pairwise(client.js.created_at)]
+    pauses = [min(0.05 * 2**index, 0.2) for index in range(cap)]
+    assert all(gap >= pause * 0.95 for gap, pause in zip(gaps, pauses, strict=True)), (gaps, pauses)
+
+
+async def test_an_abandoned_create_is_deleted_once_the_connection_is_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A create the read gives up on at its deadline was sent, and may land later as a consumer nothing reads: cobalt
+    dev 2026-12-16 still held 206 such short-lived consumers 3 minutes past their 30 s inactive threshold. Flips if
+    the abandoned consumer is not deleted by its name, or the delete is sent before the connection is back."""
+    change_log, client = _log(10, [_Plan(records=0, late=True)], monkeypatch, op_timeout_seconds=0.2)
+    client.raw.is_connected = False
+
+    def back() -> None:
+        client.raw.is_connected = True
+
+    asyncio.get_running_loop().call_later(0.3, back)
+
+    with pytest.raises(KvError, match="could not be read"):
+        await _read(change_log, 10)
+
+    name = client.js.creates[0].name
+    assert client.js.deletes == [(_STREAM, name, True)]

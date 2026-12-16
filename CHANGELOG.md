@@ -26,6 +26,19 @@ refused check; given the move's `QuietSpans` it is now read once a move (`QuietS
 `volume_fulls.every_full_data_mark`): concurrent askers share one read, a failed or cancelled read keeps nothing, the
 state is replaced whole. Seven checks of a stranded move: one decode, was seven.
 
+### nats: short-lived consumers are one replica, reopened after a pause, and deleted when abandoned
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16: from 15:59:36Z nats-0 pinned at its 2-core limit;
+KV_aibots-epoch-changes held 279 consumers at 16:15:10Z, all inheriting the stream's R3, 127 made in 10 s, mostly
+`records_after` bounded reads; 206 still there at 16:18:08Z past their 30 s inactive threshold; 574 "Internal
+subscription took too long", 310 "stream has NO quorum, stalled", 469 new stream leaders). Every consumer
+`_KeyWatchConsumer.open` makes (key watches and bounded reads) now asks `num_replicas=1` beside its memory storage, as
+nats.go's ordered consumers do, so none is its own 3-peer raft group. `NatsChangeLog.records_after` opens each
+replacement consumer after a pause (0.5 s, doubling to 5 s) instead of at once, and raises past 12 reopens in one read;
+three consumers in a row that take nothing still raise as before. A consumer create abandoned at its deadline is deleted
+by name once the connection is back (bounded by the create's deadline, best effort, logged), so a late create does not
+leave an orphan.
+
 ### nats: change log reads on one connection never pass its max_pending together
 
 **Fixed** (owner-asked, cobalt dev 2026-12-16 11:35:39Z: "Slow Consumer Detected: MaxPending of 67108864 Exceeded" cut
