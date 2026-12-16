@@ -84,6 +84,7 @@ from threetears.core.backends.broker_generation import (  # noqa: E402
 )
 from threetears.core.collections.base import NO_L2  # noqa: E402
 from threetears.core.backends.protocol import (  # noqa: E402
+    L3_RAIL_ROW_CAP,
     DurableStore,
     FileLoad,
     LoadAnswer,
@@ -3339,6 +3340,13 @@ async def test_a_delta_file_copy_not_started_from_the_volume_reads_a_restored_re
 #: keys a commit of the held-by-file tests changes: the diagnosis's 100,000 a load (local run 16, 2026-12-07)
 _HELD_ROWS = 100_000
 
+#: the held-by-file tests' L3 page: the production rail's (it answers at most L3_RAIL_ROW_CAP rows a call, so a
+#: follower pages one under it), not _world's 50, so their night-sized work runs the production path's page count.
+#: Measured 2026-12-15 (macOS arm64, quiet, local): at 50 rows a page the first catch-up of the 200,000-row table
+#: took 16.4 s and the drain of twenty 100,000-key files after the write 43.7 s (61 s the test; 155 s on the pool,
+#: past the 347 s stall bound on a loaded CI runner); every other phase together under 1 s
+_HELD_PAGE = L3_RAIL_ROW_CAP - 1
+
 
 def _commit_votes(world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower], volume: Path, n: int) -> str:
     """the writer's commit ``n``: VA's ``_HELD_ROWS`` keys' votes set to ``n``, its file saved and L3 written before the
@@ -3360,8 +3368,8 @@ def _commit_votes(world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower],
 
 
 async def _held_world(volume: Path) -> tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]:
-    """a copy current at L3's ``_HELD_ROWS`` rows of VA and none of IL."""
-    world = _world()
+    """a copy current at L3's ``_LOOP_ROWS`` rows of VA and none of IL, paging L3 at the production rail's page."""
+    world = _world(page_size=_HELD_PAGE)
     l3, log, _lock, _backend, follower = world
     await asyncio.to_thread(_born, l3, log, [("VA", i) for i in range(5)])
     await follower.warm()
