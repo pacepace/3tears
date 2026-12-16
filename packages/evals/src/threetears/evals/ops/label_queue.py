@@ -404,16 +404,27 @@ def _resolved(
     :raises ValidationFailedError: The handle is not one the queue gives.
     :raises NotFoundError: The source, or the item within it, is not found.
     """
-    _, _, named = handle.partition("/")
-    dim, of_unit, index = named.partition("/")
-    if not dim or (of_unit and not index.isdecimal()):
+    _, slash, named = handle.partition("/")
+    if not (slash and named):
         raise ValidationFailedError(f"{handle!r} is not a label queue item's handle", remedy=_FIND_ITEM)
-    unit = int(index) if of_unit else None
+    # What the handle may name, whole output first: the name may itself hold a slash or end in a number, so each is
+    # settled by the handle the queue would make of it, never by how it reads.
+    asked: list[tuple[str, int | None]] = [(named, None)]
+    per_unit, of_unit, index = named.rpartition("/")
+    # Nine digits at most: no cut holds more units, and a longer run of digits is a caller's noise, never read.
+    if of_unit and len(index) < 10 and index.isascii() and index.isdecimal():
+        asked.append((per_unit, int(index)))
     runs = _source_runs(host, scope_id, campaign_id, run_ids)
     keys = host.storage.query_eval_result_keys_by_runs([run.id for run in runs], scope_id)
-    result_id = next(
-        (key.id for held in keys.values() for key in held if label_handle(scope_id, key.id, dim, unit) == handle),
-        None,
+    result_id, dim, unit = next(
+        (
+            (key.id, dim, unit)
+            for dim, unit in asked
+            for held in keys.values()
+            for key in held
+            if label_handle(scope_id, key.id, dim, unit) == handle
+        ),
+        (None, named, None),
     )
     result = None if result_id is None else host.storage.load_eval_result(result_id, scope_id)
     if result is None:

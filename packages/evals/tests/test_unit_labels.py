@@ -9,6 +9,8 @@ runner over a scripted judge. The text is invented: a ferry timetable's answers.
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import replace
 from typing import Any
 
@@ -23,6 +25,8 @@ from packages.evals.tests.unit_rubric_support import (
     CELL_DIM,
     UNIT_CRITERION,
     UNIT_DIM,
+    FakeUnitJudge,
+    UnitReply,
     ferry_cut,
     ferry_template,
     stored_unit_run,
@@ -52,6 +56,14 @@ SCOPE = "u"
 PERSON = "ana@example.com"
 RELAY = "page"
 MATERIAL = "Research: the 22:10 is a night boat."
+
+
+class _Passes(FakeUnitJudge):
+    """Passes whichever criterion it is asked, by the key the prompt names."""
+
+    async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> UnitReply:
+        (dim,) = re.findall(r'the single key "(.+?)"', system)
+        return UnitReply(content=json.dumps({"reasoning": "read", "criteria_scores": {dim: "pass"}}))
 
 
 def _attests(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
@@ -230,6 +242,43 @@ async def test_a_handle_of_no_unit_of_the_queue_is_refused_and_nothing_is_writte
         _rate(host, run, f"{'0' * 24}/{suffix}", "pass")
 
     assert _ratings(host) == []
+
+
+@pytest.mark.parametrize("whole", ["support.tone/voice", "support.tone/1", "support.tone/1/2"])
+async def test_a_dimension_whose_name_holds_a_slash_is_labelled_as_it_is_named(whole: str) -> None:
+    """A name may hold a slash, and end as a unit's handle does. A whole output's item and a unit's are told apart by
+    the handles the queue makes, never by reading one."""
+    host = _host()
+    per_unit = f"{whole}/0"
+    template = ferry_template(rubric=True)
+    template = template.model_copy(
+        update={
+            "rubric": [template.rubric[0].model_copy(update={"name": whole, "scale": "pass_fail"})],
+            "unit_rubric": [UNIT_CRITERION.model_copy(update={"name": per_unit})],
+        }
+    )
+    run = await stored_unit_run(
+        host, template, [[ferry_cut("It leaves at 06:40.", "It leaves at noon.")]], judge=_Passes()
+    )
+    (result,) = off_loop(host.storage.query_eval_results_by_run, run.id, SCOPE)
+
+    queue = _queue(host, run)
+    assert {item.handle for item in queue.items} == {
+        label_handle(SCOPE, result.id, whole),
+        label_handle(SCOPE, result.id, per_unit, 0),
+        label_handle(SCOPE, result.id, per_unit, 1),
+    }
+    for item in queue.items:
+        _rate(host, run, item, "pass", verdicts={f"A/{item.ask.verdicts[0]}": "pass"})
+
+    (rating,) = off_loop(host.storage.query_calibration_ratings, SCOPE)
+    assert rating.rubric_dim == whole
+    assert sorted((each.rubric_dim, each.unit) for each in _ratings(host)) == [(per_unit, 0), (per_unit, 1)]
+
+
+def test_a_whole_outputs_handle_is_what_it_always_was() -> None:
+    """Pinned: a page open across an upgrade hands back the handle the older build gave it."""
+    assert label_handle("u", "result-1", "support.tone") == "82d1ac3dbaa5e28a06a7f7c7/support.tone"
 
 
 async def test_a_host_that_vouches_by_a_closed_list_of_operations_is_asked_about_the_queues_own() -> None:

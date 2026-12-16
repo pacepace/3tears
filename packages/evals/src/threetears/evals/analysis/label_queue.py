@@ -125,7 +125,9 @@ class _Judged(NamedTuple):
 def label_handle(scope_id: str, result_id: str, dim: str, unit: int | None = None) -> str:
     """The handle of the item rated on ``result_id`` under ``dim``: a digest of the scope and the result, then the dim.
 
-    A unit's digest is over its unit too, so two units of one result do not show that they are of one.
+    A unit's digest is over its unit too, so two units of one result do not show that they are of one, and is of a kind
+    of its own, so no unit's handle is a whole output's. A handle is compared with the ones this makes and never read
+    apart: a dimension's name may hold a ``/``, and end as a unit's handle does.
 
     :param scope_id: The scope.
     :param result_id: The result a label of the item is written on.
@@ -133,7 +135,7 @@ def label_handle(scope_id: str, result_id: str, dim: str, unit: int | None = Non
     :param unit: The unit of the result the item is, on a unit dimension; None for the whole output.
     :return: ``<24 hex>/<dim>``, and of a unit ``<24 hex>/<dim>/<unit>``.
     """
-    place = f"label-queue|{scope_id}|{result_id}" + ("" if unit is None else f"|unit|{unit}")
+    place = f"label-queue|{scope_id}|{result_id}" if unit is None else f"label-queue-unit|{unit}|{scope_id}|{result_id}"
     digest = hashlib.sha256(place.encode()).hexdigest()[:24]
     return f"{digest}/{dim}" if unit is None else f"{digest}/{dim}/{unit}"
 
