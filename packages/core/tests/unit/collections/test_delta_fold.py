@@ -49,10 +49,12 @@ from threetears.nats.errors import KvError  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.delta_list import (  # noqa: E402
+    DeltaListPast,
     append_delta_list_job,
     begin_delta_list_job,
     delta_list_entries,
     delta_list_head_job,
+    delta_list_past,
 )
 from packages.core.tests.unit.collections import copy_computed  # noqa: E402
 from packages.core.tests.unit.collections.copy_computed import LABEL, VOTES_STORE  # noqa: E402
@@ -6814,4 +6816,86 @@ async def test_a_list_that_does_not_cover_the_span_past_an_aged_floor_still_refu
         if record.getMessage().startswith("a recovery of a table's full by key failed")
     ]
     assert [record.extra_data["failed_in_a_row"] for record in said[:3]] == [1, 2, 3]  # type: ignore[attr-defined]
+    await folds.close()
+
+
+async def _commit_later(root: Path, folds: DeltaFolds, head: str, write_id: str = "w0002") -> None:
+    """a later write of votes, past ``head``, committed and folded, so the round's delete step runs."""
+    incarnation, _, seq = head.rpartition(":")
+    later = write_delta_file(root, _one_row_delta(_votes("ZZ", range(1), 1)), versioned_write_id(12, write_id))
+    folds.committed({"votes": later}, {"votes": f"{incarnation}:{int(seq) + 1}"}, version=12, in_flight_from=None)
+    await folds.wait()
+
+
+async def test_an_owed_file_left_below_the_floor_with_no_recovery_is_placed_by_the_quiet_pass_and_deleted(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if an owed reset file (``owed-<hex>``, no version in its name) already on the volume with its record below
+    the full's floor is never deleted once no recovery runs: only cleanup's records listed past the floor, the log aged
+    past it, so the start owes nothing and the quiet pass moves the full by the list (2026-12-16 cobalt dev:
+    ``lsf_projections/owed-01a2771256627783991d9eb66a3becd9.arrow``, record :941718, floor :942421, left for ever).
+    Flips too if it is deleted while a copy is still behind its place."""
+    bus, floor, owed = await _dev_state(tmp_path, monkeypatch)
+    await _listed_by_the_writer(tmp_path, bus)
+    head = await _age_past_the_floor(bus)
+    incarnation = head.rpartition(":")[0]
+    _no_whole_read(monkeypatch)
+    before = _recoveries("log_lost")
+    reader = _KeyedL3(_floor_rows())
+    copies = SetCopies({"behind": {"votes": f"{incarnation}:1"}})
+    folds = _votes_folds(tmp_path, workers, copies)
+
+    assert await folds.start(reader, EpochGenerationSource(bus), changes=EpochGenerationReader(bus), version=12) == ()
+    await folds.wait()
+    assert _recoveries("log_lost") == before, "no recovery: only cleanup's records are listed past the floor"
+    assert await _versions(tmp_path, "votes") == {head}, "moved to the log's head by the list"
+
+    await _commit_later(tmp_path, folds, head)
+    assert (tmp_path / owed).exists(), "a copy behind the floor keeps it"
+
+    copies.set({"past": {"votes": head}})
+    await _commit_later(tmp_path, folds, f"{incarnation}:{int(head.rpartition(':')[2]) + 1}", "w0003")
+    assert not (tmp_path / owed).exists(), "both fulls' floors and every copy past it: deleted"
+    assert reader.statements == [], "nothing read from L3 for it"
+    assert floor != head
+    await folds.close()
+
+
+async def test_an_owed_file_left_below_the_floor_is_kept_when_the_list_cannot_say_it_is_held(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the quiet pass places, and so the delete step deletes, an owed file on the volume that the walk past the
+    full's floor cannot account for: the log aged past the floor and the durable list not answering for the owed file
+    (here: its read naming files answers not complete). Nothing proves the full holds it, so it stays, whatever the
+    copies say. Late, never wrong."""
+    bus, _, owed = await _dev_state(tmp_path, monkeypatch)
+    await _listed_by_the_writer(tmp_path, bus)
+    head = await _age_past_the_floor(bus)
+    _no_whole_read(monkeypatch)
+    listed_past = delta_list_past
+
+    async def _cannot_say_for_files(
+        changes: Any, root: Path, name: str, floor: str, upto: str, *, files: Sequence[str] = (), workers: Any
+    ) -> DeltaListPast:
+        if files:
+            return DeltaListPast(complete=False, reason="gap")
+        return await listed_past(changes, root, name, floor, upto, files=files, workers=workers)
+
+    monkeypatch.setattr(delta_fold, "delta_list_past", _cannot_say_for_files)
+    folds = _votes_folds(tmp_path, workers, SetCopies({"past": {"votes": head}}))
+    caplog.set_level(logging.INFO, logger=delta_fold.__name__)
+
+    await folds.start(
+        _KeyedL3(_floor_rows()), EpochGenerationSource(bus), changes=EpochGenerationReader(bus), version=12
+    )
+    await folds.wait()
+    kept = [
+        record.extra_data["kept"]  # type: ignore[attr-defined]
+        for record in caplog.records
+        if record.getMessage().startswith("owed delta files left on the volume placed")
+    ]
+    assert kept == [[owed]], "the quiet pass looked at it and placed nothing"
+    await _commit_later(tmp_path, folds, head)
+
+    assert (tmp_path / owed).exists(), "never deleted on a list that cannot say"
     await folds.close()

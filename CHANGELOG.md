@@ -23,6 +23,17 @@ file placed by its record is deleted through the normal delete path once both fu
 it, so no later recovery meets it. A list that cannot cover the span (no list, thinned, a gap, a tail the log let go)
 answers nothing: the recovery and its loud refusal stay as before.
 
+An owed file already on the volume below the floor (cobalt dev 2026-12-16:
+`lsf_projections/owed-01a2771256627783991d9eb66a3becd9.arrow`, record `:941718`, floor `:942421`; prod's older release
+likely has the same) was placed only by a record walk, and once the quiet pass moved such fulls no recovery ran, so it
+was never deleted. The quiet pass (the one right after each start, and later ones) now lists each table's own owed files
+on the volume (`<table>/owed-*.arrow`, names only, off the loop; a table placed in full is not listed again that
+holding), before it reads the log's head, and places each one no walk placed by `_owed_resets_past`'s rule from the
+floor up to that head (`_place_owed_left`): not named past the floor, held by the full and placed at the floor; named as
+a reset's clear, at its record. The delete step then deletes it once both fulls' floors and every copy are past it. A
+span the log and the list cannot cover places nothing: the file is kept, read again once the floor moves. A fold that
+keeps its files (`retention="keep"`) lists nothing and keeps them.
+
 ### search: a request made outside a connection scope reads the trust store off the event loop
 
 **Fixed** (3tears CI on 82cd33bfb, two search tests failing the loop-stall limit on a busy runner).
