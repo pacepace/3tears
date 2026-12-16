@@ -371,9 +371,12 @@ async def test_the_judge_kind_records_which_of_the_two_a_trial_was_asked() -> No
     host = toyhost_host(storage=storage, clients=lambda role, model, *, temperature=None: FakeBothWaysJudge())
     battery = make_template(id="judge", name="judge", candidate_kind=JUDGE_KIND, rubric=[], goal_state_checks=[])
     off_loop(storage.save_template, battery)
+    stored = {kind: off_loop(storage.load_template, f"tpl-{kind}", "uni-1") for kind in ("whole", "units")}
+    subjects = {kind: template for kind, template in stored.items() if template is not None}
+    assert len(subjects) == 2
     authored = [
         author_judge_case(
-            off_loop(storage.load_template, f"tpl-{kind}", "uni-1"),
+            subject,
             _DIM,
             output=f"{kind}: at noon",
             case_material="the timetable",
@@ -381,7 +384,7 @@ async def test_the_judge_kind_records_which_of_the_two_a_trial_was_asked() -> No
             note="right",
             author="ana",
         )
-        for kind in ("whole", "units")
+        for kind, subject in subjects.items()
     ]
     frozen = off_loop(lambda: freeze_judge_cases(storage, template=battery, scope_id="uni-1", authored=authored).cases)
     case_ids = [case.test_case_id for case in frozen]
