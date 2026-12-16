@@ -876,3 +876,7 @@ cost of two concurrent round trips, so its reds there say nothing about the code
 or #1498), never by a looser bound. (3) #1555's fix (`fix/rebuild-part-size`: a rebuild cuts a small table into as
 few parts as its rows warrant) is backported to release/0.96.x, where cfa862b4b shipped in v0.96.6, once a brooks-nas
 or markpace-mbp run shows the 2.0x and the Critic has cleared it.
+
+**2026-12-16 (#1555's backport is a pull request).** Refining item (3) of the ruling above, the owner: "Just a pr open
+for the backport, will get maintainer review". The fix goes to release/0.96.x as an open pull request, not merged by
+this session; the maintainers' review decides it. The PR states what is proven and what is still owed.
