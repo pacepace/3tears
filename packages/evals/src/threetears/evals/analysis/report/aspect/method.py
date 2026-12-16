@@ -306,6 +306,8 @@ def _method_blocks(
         blocks.append(routed)
     if (latency := setup_disclosure("latency", bundle, arm, forms=forms)) is not None:
         blocks.append(latency)
+    if (aa := setup_disclosure("aa", bundle, arm, forms=forms)) is not None:
+        blocks.append(aa)
     for _, sentence in sorted(bundle.short_runs.items()):
         say("runs", sentence)
     for negative in bundle.negative_values:

@@ -35,6 +35,15 @@ paid it depended on what ran before it: two integration tests stalled importing 
 (`langchain.agents`, ~1.3 s cold) on slow runners. An import of a module already loaded is never taken off, nor
 one that raised, which runs again at every attempt.
 
+### evals: every A/A check is on the page, and on the first screen unless it is met (#1550)
+
+**Added:** an aspect's A/A check is stated on every page whatever it came to, where it used to reach one only by setting
+an `improved` contrast aside. The aspect's own page and the campaign's Test setup table say each result, the readings it
+covered and the arms it covers; the first screen gains one line (`caveat-aa`) where any check is not `met` (separated,
+undecided, or unreadable), and nothing where every check is. The campaign JSON gains `aspects[].aa` (shape 7, was 6),
+the report input `Aspect.aa` (left out while empty), and the caveat list a class B `aa_check` caveat per aspect whose
+check is not `met`, which the typed first screen ranks. A page with no arm set up twice is unchanged.
+
 ### evals: the control run twice, read against itself as an A/A check (#842)
 
 **Added:** an arm can be set up twice in one campaign and its second set-up read against its first as a check of the
