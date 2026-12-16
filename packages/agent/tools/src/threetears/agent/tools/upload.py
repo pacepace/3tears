@@ -7,7 +7,7 @@ client to the store; they never touch the pod.
 The object store and the VERIFIED caller identity both ride on the per-call
 :class:`~threetears.agent.tools.call_scope.ToolCallScope`. This helper reads them through
 :func:`~threetears.agent.tools.call_scope.current_scope` and builds the key itself, under the verified
-``customer_id`` and the :data:`UPLOADS_CATEGORY` category: a caller never supplies, and so never forges, a key.
+``customer_id`` and the ``uploads`` category: a caller never supplies, and so never forges, a key.
 The URL signs the size, the content type and (when given) the tags, so the store refuses an upload that differs.
 
 :func:`require_own_upload` is the other half: given a key a client hands back ("I uploaded this"), it holds that
@@ -31,10 +31,8 @@ from threetears.observe import get_logger
 from threetears.agent.tools.call_scope import current_scope, no_call_scope_message, owning_scope_label
 
 __all__ = [
-    "UPLOADS_CATEGORY",
     "UploadError",
     "UploadTicket",
-    "is_upload_key",
     "presign_upload",
     "require_own_upload",
 ]
@@ -42,7 +40,7 @@ __all__ = [
 _log = get_logger(__name__)
 
 #: the key's ``category`` segment for every client upload; an export or a produced artifact never uses it.
-UPLOADS_CATEGORY = "uploads"
+_UPLOADS_CATEGORY = "uploads"
 
 # the key layout (threetears.interfaces.media.keys.build_object_key):
 # <customer_id>/<scope>/<category>/<YYYY>/<MM>/<DD>/<object_id>/<filename>
@@ -66,6 +64,7 @@ class UploadTicket:
     :param object_key: the key the upload will land at; keep it to refer to the object afterwards
     :param url: the presigned PUT URL (a credential until it expires: do not log it; left out of the repr)
     :param headers: the headers the client must send, exactly; the store refuses an upload that differs
+        (a browser sets ``Content-Length`` itself from the body and lets no script set it, so it sends the others)
     :param expires_at: when the URL stops working (timezone-aware UTC)
     """
 
@@ -75,7 +74,7 @@ class UploadTicket:
     expires_at: datetime
 
 
-def is_upload_key(key: str, customer_id: UUID) -> bool:
+def _is_upload_key(key: str, customer_id: UUID) -> bool:
     """Whether ``key`` is laid out as one of ``customer_id``'s uploads.
 
     Holds the whole layout, not a substring: the customer prefix, the uploads category in its own position, a
@@ -90,7 +89,7 @@ def is_upload_key(key: str, customer_id: UUID) -> bool:
     :rtype: bool
     """
     parts = key.split("/")
-    if len(parts) != _KEY_PARTS or parts[0] != str(customer_id) or parts[_CATEGORY_INDEX] != UPLOADS_CATEGORY:
+    if len(parts) != _KEY_PARTS or parts[0] != str(customer_id) or parts[_CATEGORY_INDEX] != _UPLOADS_CATEGORY:
         return False
     scope, filename = parts[1], parts[-1]
     if not scope or filename in ("", ".", ".."):
@@ -129,7 +128,7 @@ def require_own_upload(key: str) -> None:
     :rtype: None
     :raises UploadError: no call scope / no verified customer, or the key is not one of this customer's uploads
     """
-    if not is_upload_key(key, _verified_customer()):
+    if not _is_upload_key(key, _verified_customer()):
         raise UploadError("the object key is not one of the verified customer's uploads")
 
 
@@ -185,7 +184,7 @@ async def presign_upload(
     key = build_object_key(
         customer_id=customer_id,
         scope=label,
-        category=UPLOADS_CATEGORY,
+        category=_UPLOADS_CATEGORY,
         object_id=object_id,
         created=created if created is not None else now,
         filename=filename,

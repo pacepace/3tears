@@ -17,13 +17,13 @@ out; it signs on the same worker thread and kept client as `presigned_get_url`, 
 upload straight to the backend would skip the encryption; a filesystem has nothing to sign).
 
 `threetears.agent.tools.upload`: `presign_upload(filename=, content_type=, size_bytes=, expires_in=, tagging=)` reads
-the store and the verified customer off the call scope, builds the key under `UPLOADS_CATEGORY` (`uploads`) and
+the store and the verified customer off the call scope, builds the key under the `uploads` category and
 returns a frozen `UploadTicket` (`object_key`, `url`, the exact `headers` the client sends, an aware-UTC
-`expires_at`). `require_own_upload(key)` and `is_upload_key(key, customer_id)` hold that a key is one of that
-customer's uploads: the customer prefix and `uploads` in its place in the key layout, so an export's key, another
-customer's key and a crafted path fail. Both fail closed with `UploadError` (no call scope, no store, a store that
-cannot sign uploads, no verified customer), which never carries the URL. `threetears.agent.tools.call_scope` gains
-`owning_scope_label(context)`, the scope label `produce` already used, now shared.
+`expires_at`). `require_own_upload(key)` holds that a key is one of that customer's uploads: the customer prefix and
+`uploads` in its place in the key layout, so an export's key, another customer's key and a crafted path fail. Both fail
+closed with `UploadError` (no call scope, no store, a store that cannot sign uploads, no verified customer), which
+never carries the URL. `threetears.agent.tools.call_scope` gains `owning_scope_label(context)`, the scope label
+`produce` already used, now shared.
 
 **Consumers:** nothing to change. A host that signs uploads wires an `S3ObjectStore` (not an `EncryptedObjectStore`)
 into the tool pod.

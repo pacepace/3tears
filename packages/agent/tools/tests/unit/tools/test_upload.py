@@ -17,10 +17,8 @@ import pytest
 from threetears.agent.tools.call_scope import ToolCallScope, enter_call_scope
 from threetears.agent.tools.context_envelope import CallContext
 from threetears.agent.tools.upload import (
-    UPLOADS_CATEGORY,
     UploadError,
     UploadTicket,
-    is_upload_key,
     presign_upload,
     require_own_upload,
 )
@@ -116,7 +114,7 @@ async def test_signs_under_the_verified_customer_and_returns_a_ticket() -> None:
 
     assert isinstance(ticket, UploadTicket)
     assert ticket.url == _URL
-    assert ticket.object_key.startswith(f"{_CUSTOMER}/conversation-{_CONVERSATION}/{UPLOADS_CATEGORY}/2026/06/30/")
+    assert ticket.object_key.startswith(f"{_CUSTOMER}/conversation-{_CONVERSATION}/uploads/2026/06/30/")
     assert ticket.object_key.endswith("/interview-1.mp4")
     assert store.signed == [
         {
@@ -130,7 +128,8 @@ async def test_signs_under_the_verified_customer_and_returns_a_ticket() -> None:
     assert ticket.headers == {"Content-Type": "video/mp4", "Content-Length": "4096", "x-amz-tagging": "kind=upload"}
     assert ticket.expires_at.utcoffset() == timedelta(0)
     assert before + timedelta(seconds=120) <= ticket.expires_at <= after + timedelta(seconds=120)
-    assert is_upload_key(ticket.object_key, _CUSTOMER)
+    async with enter_call_scope(_scope(None, _context())):
+        require_own_upload(ticket.object_key)
 
 
 async def test_no_tag_means_no_tag_header() -> None:
@@ -156,7 +155,7 @@ async def test_the_scope_label_follows_the_engagement_then_conversation_then_age
     for label, context in cases.items():
         async with enter_call_scope(_scope(store, context)):
             ticket = await presign_upload(filename="a.csv", content_type="text/csv", size_bytes=1)
-        assert ticket.object_key.startswith(f"{_CUSTOMER}/{label}/{UPLOADS_CATEGORY}/")
+        assert ticket.object_key.startswith(f"{_CUSTOMER}/{label}/uploads/")
 
 
 async def test_the_url_is_not_in_the_ticket_repr_or_the_log(caplog: pytest.LogCaptureFixture) -> None:
@@ -220,8 +219,9 @@ _OWN = f"{_CUSTOMER}/{_SCOPE}/uploads/2026/06/30/{_OBJECT}/a.csv"
         f"{_CUSTOMER}/engagement-{_ENGAGEMENT}/uploads/2026/06/30/{_OBJECT}/video.mp4",
     ],
 )
-def test_own_upload_keys_pass(key: str) -> None:
-    assert is_upload_key(key, _CUSTOMER)
+async def test_own_upload_keys_pass(key: str) -> None:
+    async with enter_call_scope(_scope(None, _context())):
+        require_own_upload(key)
 
 
 @pytest.mark.parametrize(
@@ -246,17 +246,10 @@ def test_own_upload_keys_pass(key: str) -> None:
         "uploads",
     ],
 )
-def test_other_keys_fail(key: str) -> None:
-    assert not is_upload_key(key, _CUSTOMER)
-
-
-async def test_require_own_upload_reads_the_verified_customer() -> None:
+async def test_other_keys_fail(key: str) -> None:
     async with enter_call_scope(_scope(None, _context())):
-        require_own_upload(_OWN)
         with pytest.raises(UploadError, match="not one of the verified customer's uploads"):
-            require_own_upload(f"{_OTHER_CUSTOMER}/{_SCOPE}/uploads/2026/06/30/{_OBJECT}/a.csv")
-        with pytest.raises(UploadError, match="not one of the verified customer's uploads"):
-            require_own_upload(f"{_CUSTOMER}/{_SCOPE}/exports/2026/06/30/{_OBJECT}/a.csv")
+            require_own_upload(key)
 
 
 async def test_require_own_upload_fails_closed_without_scope_or_customer() -> None:

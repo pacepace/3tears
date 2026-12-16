@@ -569,3 +569,7 @@ packages/mcp/src/threetears/mcp/resources.py:RESOURCE_REFUSED  # MCP clients of 
 packages/tool-contract/src/threetears/tool_contract/mcp_face.py:mcp_tool  # an MCP host serving its own tools locally through 3tears-mcp (the consumer the 0.95 MCP face was built for, pinning this release): serves each of its TearsTools on its local MCP face
 packages/core/src/threetears/core/utils/pg_pool_kwargs.py:is_retryable_connect_error  # bluelabsio/14-eng-ai-bot-identity: src/identity_core/db/connect.py retries its single migration connect by it through retry_bounded, in place of its restated _is_transient (pacepace/3tears#548), at its re-pin
 packages/core/src/threetears/core/utils/__init__.py:is_retryable_connect_error  # re-exported from threetears.core.utils for the identity connect the pg_pool_kwargs.py entry names
+packages/agent/tools/src/threetears/agent/tools/upload.py:presign_upload  # bluelabsio/14-eng-ai-survey: the survey.upload_request tool (SVY-1037) calls it once this is released
+packages/agent/tools/src/threetears/agent/tools/upload.py:UploadTicket  # bluelabsio/14-eng-ai-survey: the survey.upload_request tool (SVY-1037) returns its fields to the portal
+packages/agent/tools/src/threetears/agent/tools/upload.py:UploadError  # bluelabsio/14-eng-ai-survey: the survey.upload_request tool (SVY-1037) answers it as a named refusal
+packages/agent/tools/src/threetears/agent/tools/upload.py:require_own_upload  # bluelabsio/14-eng-ai-survey: the tools that accept an upload (creative, Forsta returns; SVY-1037) check the key a portal hands back
