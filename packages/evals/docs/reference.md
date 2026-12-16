@@ -278,6 +278,8 @@ The engine's kernel: the behaviour every other package runs on, over the shapes 
   <br>`strict_response_format(name: str, schema: Mapping[str, Any]) -> dict[str, Any]`
 - **`summarize_completeness`** · function · Count what a finished run loop delivered against the matrix the run promised.
   <br>`summarize_completeness(run: EvalRun, cells: Sequence[CellSummary]) -> RunCompleteness`
+- **`unit_judge_evidence`** · *host contract* · function · What a unit dimension's judge reads of one unit: the cell's subject and case material, and the unit's segments.
+  <br>`unit_judge_evidence(evidence: JudgeEvidence, claims: ClaimEvidence, unit: int) -> JudgeEvidence`
 - **`withhold_failure_detail`** · *host contract* · function · Describe a failure by its class and nothing else — the safe default.
   <br>`withhold_failure_detail(exc: BaseException) -> ProviderFailure`
 

@@ -3451,6 +3451,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.kernel.unit_judge_evidence": {
+      "kind": "function",
+      "signature": "unit_judge_evidence(evidence: JudgeEvidence, claims: ClaimEvidence, unit: int) -> JudgeEvidence",
+      "tier": "host-contract"
+    },
     "threetears.evals.kernel.UnknownCandidateKind": {
       "kind": "exception",
       "signature": "",

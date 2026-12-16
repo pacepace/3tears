@@ -149,7 +149,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 96
+## Functions a host's code calls: 97
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -168,7 +168,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `schema.label_key_of`: The label key of one judgement: `evidence` read on `dim`.
 - `schema.nested_schemas`: Every schema written directly inside `schema`, in declaration order.
 
-### `kernel` (11)
+### `kernel` (12)
 
 - `kernel.claim_readings`: One cell's readings under one criterion, computed from its tally, or its one reading when the criterion lost it.
 - `kernel.confusion_cell`: The value a classification reports under `confusion_cell`: `expected → predicted`.
@@ -181,6 +181,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `kernel.seed_digest`: The canonical digest of a seed's content: what a host records when it seeds a slot from it.
 - `kernel.strict_response_format`: The strict `json_schema` directive that asks a provider for exactly `schema`'s shape.
 - `kernel.summarize_completeness`: Count what a finished run loop delivered against the matrix the run promised.
+- `kernel.unit_judge_evidence`: What a unit dimension's judge reads of one unit: the cell's subject and case material, and the unit's segments.
 
 ### `kernel.host` (1)
 
@@ -877,10 +878,10 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | `typed` | 12 | a newcomer writes it in an eval file |
 | `bound` | 112 | a host implements it or hands it to the engine |
 | `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 110 | a function a host's own code calls, to make the engine act or do one step its way |
+| `invoked` | 111 | a function a host's own code calls, to make the engine act or do one step its way |
 | `received` | 290 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 563 | |
+| all | 564 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

@@ -61,10 +61,11 @@ this build (`judge_template_create` then `judge_case_author`, or a new template 
 record its runs (`judge_profiles_record`).
 
 A host whose unit judge needs the research renders it into `unit_material` beside the `segments` it already cuts. Author
-a judge case on a unit dimension from both strings `unit_judge_evidence` returns, its `artifact` as the output and its
-`case_material` as the case material: a case over the cell's case material alone asks another question once the cell
-carries a unit material. A host that reads the lenses or a bundle through a store class of its own rather than
-`EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it is called only where a unit was scored.
+a judge case on a unit dimension from both strings `threetears.evals.kernel.unit_judge_evidence` returns
+(host-contract), its `artifact` as the output and its `case_material` as the case material: a case over the cell's case
+material alone asks another question once the cell carries a unit material. A host that reads the lenses or a bundle
+through a store class of its own rather than `EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it is called
+only where a unit was scored.
 
 ### evals: a campaign whose results people rated assembles its bundle
 
@@ -135,7 +136,7 @@ else changes.
 **Added:** a template may declare rubric dimensions on `EvalTemplate.unit_rubric` (durable minor 17.18). Each is asked
 once per unit of the cut the kind already renders for claim criteria (`CandidateOutput.claim_evidence`). The judge is
 shown that unit's segments, each headed by its tags, against the cell's case material
-(`threetears.evals.kernel.unit_rubric.unit_judge_evidence`), on the dimension's ordinary rubric call worded as a
+(`threetears.evals.kernel.unit_judge_evidence`), on the dimension's ordinary rubric call worded as a
 document. A unit dimension is pass/fail, and the template refuses one whose readings' names a rubric dimension, a claim
 criterion or another unit dimension already takes. A unit dimension is read as a capability, so a boundary one is
 refused wherever a template is admitted: it is not supported yet, and never read as a gain. What the judge left on each
