@@ -396,6 +396,24 @@ _KEY_WATCH_MAX_UNSEQUENCED: Final[int] = 5
 #: ending the consumer.
 _STATUS_IDLE_HEARTBEAT: Final[str] = "100"
 
+#: What a bounded read (:meth:`NatsChangeLog.records_after`) is told on its inbox besides deliveries, and how it
+#: answers. nats-server v2.14.2: a flow control request is a ``100 FlowControl Request`` status frame whose reply
+#: is ``$JS.FC.[{domain}.{account}.]{stream}.{consumer}.{token}`` (consumer.go ``sendFlowControl``/``fcReply``),
+#: answered by an empty publish to that reply; an idle heartbeat carries the last consumer sequence it delivered
+#: (``Nats-Last-Consumer``) and, while it waits on an unanswered request, that request's reply
+#: (``Nats-Consumer-Stalled``; ``sendIdleHeartbeat``). nats-py 2.16 answers both the same way for its own push
+#: subscriptions (``Client._process_msg``, ``JetStreamContext._JSI.check_flow_control_response``); a bounded read
+#: subscribes a core inbox, so it answers them itself.
+_FLOW_CONTROL_REQUEST: Final[str] = "FlowControl Request"
+_FLOW_CONTROL_PREFIX: Final[str] = "$JS.FC."
+
+#: the longest a bounded read waits on its inbox before it looks at the reconnect signal again; a wait with frames
+#: queued ends at once, so the step costs only an idle read a wakeup
+_BOUNDED_READ_STEP_SECONDS: Final[float] = 0.25
+
+#: the ceiling on one flow control answer: a core publish, which nats-py may hold in its flush path
+_FLOW_CONTROL_REPLY_TIMEOUT_SECONDS: Final[float] = 5.0
+
 #: How long the server keeps a key watch's consumer once nothing is subscribed to its deliver subject.
 #:
 #: This, not a delete, is what removes a closed watch's consumer: a grant narrowed to one key
@@ -3520,10 +3538,16 @@ class _KeyWatchConsumer:
     :param reconnected: resolved at the client's first reconnect after this consumer's create began, which ends
         :meth:`updates` so the caller replaces it (:class:`ReconnectSignal`); ``None`` for no such signal
     :ptype reconnected: asyncio.Future[None] | None
+    :param bounded: a bounded read's consumer (:meth:`NatsChangeLog.records_after`): flow controlled, and its
+        :meth:`updates` ends at the first sign of a lost delivery or at a stall, so the caller reopens it past the
+        last record it got rather than wait on heartbeats for records that will never come
+    :ptype bounded: bool
     """
 
     __slots__ = (
+        "_bounded",
         "_client",
+        "_delivered",
         "_ended_unsequenced",
         "_heartbeat",
         "_name",
@@ -3545,8 +3569,13 @@ class _KeyWatchConsumer:
         client: KvStreamClient,
         pending: int = 0,
         reconnected: asyncio.Future[None] | None = None,
+        bounded: bool = False,
     ) -> None:
         self._reconnected = reconnected
+        self._bounded = bounded
+        # the consumer sequence of the last delivery taken: a bounded read's deliveries are numbered 1, 2, 3 ... by
+        # the server, so a number skipped is a delivery lost
+        self._delivered = 0
         self._subscription = subscription
         self._name = name
         self._stream = stream
@@ -3587,6 +3616,7 @@ class _KeyWatchConsumer:
         absence: _StreamAbsence,
         start_seq: int | None = None,
         reconnects: ReconnectSignal | None = None,
+        bounded: bool = False,
     ) -> _KeyWatchConsumer | None:
         """subscribe a fresh inbox, then create a freshly named consumer delivering to it.
 
@@ -3618,6 +3648,8 @@ class _KeyWatchConsumer:
         :param reconnects: the client's reconnect signal; the consumer ends at the first reconnect after this
             create begins, so its replacement catches up on whatever the reconnect lost
         :ptype reconnects: ReconnectSignal | None
+        :param bounded: make a bounded read's consumer: flow controlled, ending at a lost delivery or a stall
+        :ptype bounded: bool
         :return: the consumer, or ``None`` when it could not be created
         :rtype: _KeyWatchConsumer | None
         :raises KvError: when the NATS connection is closed
@@ -3640,6 +3672,15 @@ class _KeyWatchConsumer:
             opt_start_seq=start_seq,
             ack_policy=AckPolicy.NONE,
             idle_heartbeat=heartbeat.total_seconds(),
+            # a bounded read's bytes in flight are held by the server's push flow control, the one byte bound a
+            # push consumer has (a pull's max_bytes needs CONSUMER.MSG.NEXT, which no pod is granted:
+            # user_jwt.js_api_allow). nats-server v2.14.2 consumer.go: a flow controlled consumer stops sending
+            # once its unanswered bytes pass a window (setMaxPendingBytes: JsFlowControlMaxPending 32 MiB / 16 =
+            # 2 MiB at first, doubling on each answered request up to 32 MiB), and asks for an answer at half the
+            # window (needFlowControl). Without it, cobalt dev 2026-12-16: two pods each read ~100k records
+            # (~64 MiB) of one key range at once, the server pushed them all, and cut both connections at its
+            # per-connection max_pending (64 MiB, "Slow Consumer Detected")
+            flow_control=True if bounded else None,
             inactive_threshold=_KEY_WATCH_INACTIVE_THRESHOLD_SECONDS,
             mem_storage=True,
         )
@@ -3660,6 +3701,7 @@ class _KeyWatchConsumer:
                 client=client,
                 pending=int(getattr(info, "num_pending", 0) or 0),
                 reconnected=reconnected,
+                bounded=bounded,
             )
         # NOSILENT: logged -- an absent bucket by the watch's absence record, anything else naming the
         # grant to check; the caller pauses and creates another
@@ -3707,7 +3749,10 @@ class _KeyWatchConsumer:
         """
         silence = self._heartbeat.total_seconds() * _KEY_WATCH_MISSED_HEARTBEATS
         # the consumer is alive while its own deliveries or heartbeats keep arriving; a refused
-        # forgery does not count, so the silence is measured from the last frame that did.
+        # forgery does not count, so the silence is measured from the last frame that did. a bounded read counts
+        # only its deliveries: heartbeats with nothing between them are a read that has stopped, which is how
+        # cobalt dev's read of 2026-12-16 waited forever (the server cut its connection, the records in flight were
+        # lost, and the surviving consumer's heartbeats kept the silence from ever running out)
         last_heard = time.monotonic()
         while True:
             remaining = max(silence - (time.monotonic() - last_heard), 0.0)
@@ -3729,6 +3774,19 @@ class _KeyWatchConsumer:
                 )
                 return
             except TimeoutError:
+                if self._bounded and time.monotonic() - last_heard < silence:
+                    # a bounded read waits in short steps, looking at the reconnect signal between them
+                    continue
+                if self._bounded:
+                    # NOSILENT: logged; the read reopens past the last record it got
+                    log.info(
+                        "change log read consumer %s on %s delivered nothing for %.0fs; reopening it",
+                        self._name,
+                        self._subject,
+                        silence,
+                        extra={"extra_data": {"subject": self._subject, "consumer": self._name}},
+                    )
+                    return
                 # NOSILENT: a consumer that stopped heartbeating is replaced by the caller
                 log.info(
                     "key watch consumer %s on %s missed %d heartbeats; replacing it",
@@ -3756,6 +3814,11 @@ class _KeyWatchConsumer:
             # consumer moves the watch onto a fresh random inbox, which a sender that forged it
             # does not know.
             if status == _STATUS_IDLE_HEARTBEAT:
+                if self._bounded:
+                    # a heartbeat or a flow control request: answered, and checked for a delivery lost before it
+                    if not await self._bounded_control(msg, headers):
+                        return
+                    continue
                 # proof of life, and nothing to yield
                 last_heard = time.monotonic()
                 continue
@@ -3776,7 +3839,9 @@ class _KeyWatchConsumer:
                 continue
             last_heard = time.monotonic()
             try:
-                revision = int(msg.metadata.sequence.stream)
+                sequence = msg.metadata.sequence
+                revision = int(sequence.stream)
+                delivery = int(sequence.consumer)
             except (NotJSMessageError, ValueError, IndexError) as exc:
                 # a value with no revision cannot be ordered against the next one, and dropping it
                 # while the consumer runs on leaves a gap the watcher never hears of -- a prefix
@@ -3792,6 +3857,11 @@ class _KeyWatchConsumer:
                 )
                 self._ended_unsequenced = True
                 return
+            if self._bounded:
+                if delivery != self._delivered + 1:
+                    self._lost(f"delivery {delivery} came after {self._delivered}")
+                    return
+                self._delivered = delivery
             yield self._update_of(
                 msg, key=key if key is not None else msg.subject[len(key_prefix) :], revision=revision
             )
@@ -3810,6 +3880,15 @@ class _KeyWatchConsumer:
         :raises nats.errors.ConnectionClosedError: when the consumer's connection closed
         """
         reconnected = self._reconnected
+        if self._bounded:
+            # a bounded read takes thousands of frames a second, so it does not race a task against the signal per
+            # frame: it looks at the signal before each wait and waits at most a short step, so a read the
+            # reconnect left with nothing to take hears of it within that step (cobalt dev 2026-12-16: the
+            # reconnect after the cut took ~0.5 s)
+            if reconnected is not None and reconnected.done():
+                return None
+            bounded: Msg = await self._subscription.next_msg(timeout=min(timeout, _BOUNDED_READ_STEP_SECONDS))
+            return bounded
         if reconnected is None:
             msg: Msg = await self._subscription.next_msg(timeout=timeout)
             return msg
@@ -3827,6 +3906,93 @@ class _KeyWatchConsumer:
             # a frame that arrived with the reconnect is still this consumer's: yielded, and the next wait ends it
             return receiving.result()
         return None
+
+    async def _bounded_control(self, msg: Msg, headers: Mapping[str, str]) -> bool:
+        """take one status-100 frame on a bounded read's inbox: answer a flow control request (or the one a
+        heartbeat says the consumer is stalled on), and tell whether a heartbeat shows a delivery that never came.
+
+        A status frame carries no ack reply, so it cannot be traced to this consumer: the barrier is the inbox name,
+        drawn from the CSPRNG, as for every status frame a watch takes. Only a reply naming this consumer's own flow
+        control subject is answered, so a forged frame cannot make the read publish anywhere else.
+
+        :param msg: the frame
+        :ptype msg: Msg
+        :param headers: its headers
+        :ptype headers: Mapping[str, str]
+        :return: ``True`` to read on; ``False`` when a delivery was lost or an answer could not be sent, and the
+            caller reopens the read past its last record
+        :rtype: bool
+        """
+        if msg.reply and headers.get(Header.DESCRIPTION) == _FLOW_CONTROL_REQUEST:
+            return await self._answer_flow_control(msg.reply)
+        stalled = headers.get(Header.CONSUMER_STALLED)
+        if stalled and not await self._answer_flow_control(stalled):
+            return False
+        # the server sends a heartbeat after the deliveries before it, on the same inbox: one naming a later
+        # delivery than the last one taken is a delivery lost (a slow-consumer cut, a reconnect)
+        last = headers.get(Header.LAST_CONSUMER)
+        try:
+            sent = int(last) if last else 0
+        except ValueError:
+            sent = 0
+        if sent > self._delivered:
+            self._lost(f"the server sent delivery {sent}, the last taken is {self._delivered}")
+            return False
+        return True
+
+    async def _answer_flow_control(self, reply: str) -> bool:
+        """answer the flow control request ``reply`` names, when it is this consumer's own.
+
+        :param reply: the request's reply subject
+        :ptype reply: str
+        :return: ``True`` once answered, or when the reply is not this consumer's (ignored, logged); ``False`` when
+            the answer could not be sent
+        :rtype: bool
+        """
+        tokens = reply.split(".")
+        if not reply.startswith(_FLOW_CONTROL_PREFIX) or len(tokens) < 5 or tokens[-3:-1] != [self._stream, self._name]:
+            log.warning(
+                "change log read consumer %s on %s ignored a flow control request not for it",
+                self._name,
+                self._subject,
+                extra={"extra_data": {"subject": self._subject, "consumer": self._name, "claimed_reply": reply[:80]}},
+            )
+            return True
+        raw = self._client.raw
+        try:
+            # the reply names this consumer's own flow control subject, checked above
+            await run_bounded(
+                lambda: raw.publish(reply, b""),
+                timeout=_FLOW_CONTROL_REPLY_TIMEOUT_SECONDS,
+                what=f"flow control answer for {self._name}",
+            )
+        # NOSILENT: logged; the read reopens past its last record, and a new consumer asks again
+        except _BOUNDED_CALL_FAILURES as exc:
+            log.info(
+                "change log read consumer %s on %s could not answer flow control; reopening it: %s",
+                self._name,
+                self._subject,
+                exc,
+                extra={"extra_data": {"subject": self._subject, "consumer": self._name, "error": str(exc)}},
+            )
+            return False
+        return True
+
+    def _lost(self, how: str) -> None:
+        """log a bounded read's lost delivery; the caller reopens the read past its last record.
+
+        :param how: what showed it
+        :ptype how: str
+        :return: nothing
+        :rtype: None
+        """
+        log.info(
+            "change log read consumer %s on %s lost a delivery (%s); reopening it past the last record taken",
+            self._name,
+            self._subject,
+            how,
+            extra={"extra_data": {"subject": self._subject, "consumer": self._name}},
+        )
 
     @staticmethod
     def _update_of(msg: Msg, *, key: str, revision: int) -> KvKeyUpdate:
@@ -4265,6 +4431,16 @@ _CHANGE_LOG_HISTORY: Final = 1_000_000_000
 
 #: the per-call deadline of a change log operation
 _CHANGE_LOG_OP_TIMEOUT_SECONDS: Final = 5.0
+
+#: how many consumers in a row :meth:`NatsChangeLog.records_after` may see end short without taking a new record
+#: before it raises. Each ends within three heartbeats (15 s) of its last delivery (a bounded read counts no heartbeat
+#: as progress), so the whole read is bounded by its records and this. Cobalt dev 2026-12-16: a slow-consumer cut
+#: reconnected in ~0.5 s, after which the next consumer reads on; three in a row taking nothing is not a blip.
+_RECORDS_AFTER_REOPENS: Final = 3
+
+#: the pause before :meth:`NatsChangeLog.records_after` tries again after a reopen was refused: a reconnect after a
+#: slow-consumer cut took ~0.5 s on cobalt dev 2026-12-16, so one second is the next try on a connection that is back
+_RECORDS_AFTER_REOPEN_PAUSE_SECONDS: Final = 1.0
 
 #: the server's description of a write whose rollup header the stream does not permit. nats-server v2.12.6 answers
 #: it, as ``JSStreamRollupFailedErrF``, for a stream with ``allow_rollup_hdrs`` off or ``deny_purge`` on, and stores
@@ -5092,6 +5268,13 @@ class NatsChangeLog:
         names its subject only in the request body, where no grant can narrow it). Bounded: it stops at the
         last message the consumer held when created, or at ``upto``.
 
+        Never waits forever and never drops a record. The consumer is flow controlled, so the server holds at most
+        its window (32 MiB at most, nats-server v2.14.2) unread for this read, under the 64 MiB a connection may
+        have pending before the server cuts it. A consumer that ends short -- the client reconnected, a delivery
+        number was skipped, a heartbeat names a delivery that never came, or nothing was delivered for three
+        heartbeats -- is replaced by one reading from just past the last record taken; after
+        ``_RECORDS_AFTER_REOPENS`` such replacements in a row that take nothing, the read raises.
+
         :param key: the key or filter
         :ptype key: str
         :param seq: the sequence to read past
@@ -5101,44 +5284,101 @@ class NatsChangeLog:
         :return: the records, in sequence order
         :rtype: list[ChangeLogEntry]
         :raises KvBucketNotFoundError: when the broker holds no such stream
-        :raises KvError: when the records cannot be read
+        :raises KvError: when the records cannot be read, or the read keeps ending short ("ended early")
         """
         if upto <= seq:
             return []
         subject = self._subject(key)
         absence = _StreamAbsence(subject=subject, stream=self._stream)
-        consumer = await _KeyWatchConsumer.open(
-            client=self._client,
-            stream=self._stream,
-            subject=subject,
-            heartbeat=DEFAULT_KEY_WATCH_HEARTBEAT,
-            retry=DEFAULT_KEY_WATCH_RETRY,
-            op_timeout_seconds=_CHANGE_LOG_OP_TIMEOUT_SECONDS,
-            absence=absence,
-            start_seq=seq + 1,
-        )
-        if consumer is None:
-            if await self.state() is None:
-                raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
-            raise KvError(f"change log {self._stream} records after {seq} on {key} could not be read")
         records: list[ChangeLogEntry] = []
-        passed = False
-        try:
-            wanted = consumer.pending
-            if wanted:
-                prefix = f"$KV.{self._bucket}."
-                async with aclosing(consumer.updates(key=None, key_prefix=prefix)) as updates:
-                    async for update in updates:
-                        if update.revision > upto:
-                            passed = True
-                            break
-                        records.append(ChangeLogEntry(seq=update.revision, key=update.key, value=update.value or b""))
-                        if len(records) >= wanted:
-                            break
-                # a record past ``upto`` proves the range read whole, even with none in it (a keyed read of one
-                # sequence that is another key's: generation.change)
-                if not passed and len(records) < wanted and (not records or records[-1].seq < upto):
-                    raise KvError(f"change log {self._stream}: the read of {key} after {seq} ended early")
-        finally:
-            await consumer.close()
-        return records
+        fruitless = 0
+        while True:
+            after = records[-1].seq if records else seq
+            consumer = await _KeyWatchConsumer.open(
+                client=self._client,
+                stream=self._stream,
+                subject=subject,
+                heartbeat=DEFAULT_KEY_WATCH_HEARTBEAT,
+                retry=DEFAULT_KEY_WATCH_RETRY,
+                op_timeout_seconds=_CHANGE_LOG_OP_TIMEOUT_SECONDS,
+                absence=absence,
+                start_seq=after + 1,
+                reconnects=self._client.reconnect_signal,
+                bounded=True,
+            )
+            if consumer is None:
+                if not records and not fruitless:
+                    if await self.state() is None:
+                        raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
+                    raise KvError(f"change log {self._stream} records after {seq} on {key} could not be read")
+                # a reopen refused: most often the client still reconnecting after the cut that ended the last
+                # consumer. it counts as a consumer that took nothing, and the next comes after a pause
+                fruitless += 1
+                if fruitless >= _RECORDS_AFTER_REOPENS:
+                    if await self.state() is None:
+                        raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
+                    raise self._read_short(key, seq, records, fruitless)
+                await asyncio.sleep(_RECORDS_AFTER_REOPEN_PAUSE_SECONDS)
+                continue
+            taken = len(records)
+            try:
+                done = await self._read_from(consumer, records, upto)
+            finally:
+                await consumer.close()
+            if done:
+                return records
+            # the consumer ended short: a reconnect, a delivery lost, a stall. read on past the last record taken, a
+            # bounded number of consumers in a row taking nothing, so a read that can make no progress says so
+            fruitless = 0 if len(records) > taken else fruitless + 1
+            if fruitless >= _RECORDS_AFTER_REOPENS:
+                raise self._read_short(key, seq, records, fruitless)
+
+    async def _read_from(self, consumer: _KeyWatchConsumer, records: list[ChangeLogEntry], upto: int) -> bool:
+        """add to ``records`` what ``consumer`` delivers up to ``upto``; whether that ended the read.
+
+        :param consumer: a bounded read's consumer, delivering from just past ``records``' last
+        :ptype consumer: _KeyWatchConsumer
+        :param records: the records read so far, added to in place
+        :ptype records: list[ChangeLogEntry]
+        :param upto: the last sequence wanted
+        :ptype upto: int
+        :return: ``True`` when the read is whole: the consumer delivered all it held when created, or a record
+            past ``upto``; ``False`` when it ended short
+        :rtype: bool
+        """
+        wanted = consumer.pending
+        if not wanted:
+            return True
+        prefix = f"$KV.{self._bucket}."
+        got = 0
+        async with aclosing(consumer.updates(key=None, key_prefix=prefix)) as updates:
+            async for update in updates:
+                if update.revision > upto:
+                    # a record past ``upto`` proves the range read whole, even with none in it (a keyed read of one
+                    # sequence that is another key's: generation.change)
+                    return True
+                records.append(ChangeLogEntry(seq=update.revision, key=update.key, value=update.value or b""))
+                got += 1
+                if got >= wanted:
+                    return True
+        return bool(records) and records[-1].seq >= upto
+
+    def _read_short(self, key: str, seq: int, records: list[ChangeLogEntry], fruitless: int) -> KvError:
+        """the error a read that kept ending short raises: the bucket, the key range and how far it read.
+
+        :param key: the key or filter
+        :ptype key: str
+        :param seq: the sequence the read began past
+        :ptype seq: int
+        :param records: what it read
+        :ptype records: list[ChangeLogEntry]
+        :param fruitless: the consumers in a row that ended short taking nothing
+        :ptype fruitless: int
+        :return: the error
+        :rtype: KvError
+        """
+        reached = records[-1].seq if records else seq
+        return KvError(
+            f"change log {self._stream}: the read of {key} after {seq} ended early: {len(records)} records "
+            f"read through sequence {reached}, then {fruitless} consumers in a row ended short reading nothing more"
+        )
