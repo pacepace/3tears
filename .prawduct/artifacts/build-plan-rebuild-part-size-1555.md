@@ -24,13 +24,17 @@ page whatever its size, so a 20,000-row table is read in 49 reads of ~400 rows. 
 0.72-0.81x in 833 reads at 8 parts a stream, against 1.16-1.37x in 119 reads at one.
 
 **Fix:** a table whose first page holds several states is read on by one stream until it ends or 50 pages' rows (about
-50,000) or 32 MiB are read: a small table is read whole; one that goes on is cut into `streams` x 8 parts as before. A
+50,000) or 32 MiB are read, or one state has given 4 pages' rows: a small table is read whole; one that goes on is cut into `streams` x 8 parts as before. A
 full first page inside one state is cut past it as before. **Decisions made mid-build:** the first design estimated rows from the
 first page; the paired native review of rev-20261216T131849Z-2bf952fd showed the page (999 rows) bounds any estimate,
 so it could not tell a small table from a big one with small first states. Replaced by one reply-sized second page, which the native review of rev-20261216T151540Z-3068d7e7 showed is
 reply-sized only on an unversioned PostgreSQL table behind a capped broker: on YugabyteDB, a versioned table or an
 uncapped L3 a small table was still cut into about 46 parts. Replaced by the one rule on rows read (with a byte bound,
-so wide rows never put hundreds of megabytes on one stream), which needs to know neither the L3 nor the page.
+so wide rows never put hundreds of megabytes on one stream), which needs to know neither the L3 nor the page. A native
+review of 26957a42e then showed that counting the table's rows alone lets one stream read on through a big state for 50
+pages, where the first page looked short (a versioned page's gone keys) or lay in a small state. **The definition the
+earlier forms lacked:** a table is big when the rows read say so, or when one of its states does: the state the read is
+in has given 4 pages' rows.
 
 **Not in scope, recorded:** brooks-nuc (4 CPUs) cannot show 2.0x at six streams even before cfa862b4b (1.12-1.54x).
 Owner ruling 2026-12-16: speed-ratio tests stop running there (by routing, never a looser bound), and this fix is

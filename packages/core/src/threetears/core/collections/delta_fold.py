@@ -3654,10 +3654,12 @@ class DeltaFolds:
         self, table: FoldedTable, pages: AsyncGenerator[Any, None], page_size: int
     ) -> tuple[str, int, tuple[Any, ...] | None]:
         """a table's first rows written beside the full by its plain keyset read, as :meth:`_written_beside` writes them,
-        a page at a time until the table ends or :data:`_PROBED_PAGES` pages' rows or :data:`_PROBED_BYTES` are
-        written: a small table is read whole, and the rest of a bigger one is read split by the lead.
+        a page at a time until the table ends or is seen to be big: a small table is read whole, and the rest of a big
+        one is read split by the lead. Big is any of: :data:`_PROBED_PAGES` pages' rows or :data:`_PROBED_BYTES`
+        written; the state the read is in having given :data:`_BIG_STATE_PAGES` pages' rows; a full first page of one
+        state.
 
-        A first page that is full and holds one state ends it at once: that state alone is more than a page, so more
+        Why a full first page of one state ends it at once: that state alone is more than a page, so more
         follows. The next page is sized to the broker's reply cap (keyset's "How many rows a page asks for"), a fifth of
         a 766k-row table read by one stream before the split (2026-11-25: six streams' read 2.0x one stream's with it).
 
@@ -3666,6 +3668,11 @@ class DeltaFolds:
         when the L3 names no cap or the table is versioned, a few states' on a hashed lead (YugabyteDB). Stopped at the
         second page, a 20,000-row table of 50 states there was still cut into parts of about 400 rows. No estimate
         from the pages read would do: a big table may begin with small states.
+
+        Why the state the read is in is counted besides: a big table's first page may look short (a versioned page drops
+        its gone keys once read, a broker cuts by bytes), or lie in small states before big ones. Counted by the table's
+        rows alone, the read then went on through a big state for 50 pages, each a statement; on a hashed lead each of
+        those reads every row of up to four states again (keyset groups them), 50 times over.
 
         :param table: the table
         :ptype table: FoldedTable
@@ -3681,14 +3688,25 @@ class DeltaFolds:
         sink = await asyncio.to_thread(_RowsFile, self.root / file, pa.schema(list(types.items())))
         after: tuple[Any, ...] | None = None
         held_bytes = 0
+        # the state the read is in, and the rows it has given so far, over every page it spans
+        state: Any = None
+        given = 0
         try:
             async with aclosing(pages) as held:
                 async for page in held:
                     first = sink.rows == 0
                     await asyncio.to_thread(sink.write, page)
                     held_bytes += page.nbytes
-                    big = sink.rows >= page_size * _PROBED_PAGES or held_bytes >= _PROBED_BYTES
-                    if page.num_rows and (big or (first and page.num_rows >= page_size and _one_state(page, table))):
+                    if not page.num_rows:
+                        continue
+                    ended_in, rows = _last_state(page, table)
+                    given = given + rows if ended_in == state and rows == page.num_rows else rows
+                    state = ended_in
+                    if (
+                        sink.rows >= page_size * _PROBED_PAGES
+                        or held_bytes >= _PROBED_BYTES
+                        or given >= page_size * (1 if first else _BIG_STATE_PAGES)
+                    ):
                         # more may follow: the rest is read split by the lead, from past this page's last key
                         after = _last_key(page, table.key)
                         break
@@ -4602,6 +4620,10 @@ _PROBED_PAGES: Final = 50
 #: the bytes (as Arrow) that end that read before its rows do: wide rows, whose pages the broker cuts short, would
 #: otherwise put hundreds of megabytes on one stream (50,000 rows of 12 KB: 600 MB). About three replies of 12 MiB
 _PROBED_BYTES: Final = 32 * 1024 * 1024
+#: the pages' rows one state gives that end that read: a state of about 4,000 rows or more is a big table's. Above the
+#: biggest state of a small one (a 20,000-row table's biggest of 51 states, a tenth of it, is 2,000 rows), so a small
+#: table of uneven states is still read whole; low enough that a big state costs the one stream a few statements, not 50
+_BIG_STATE_PAGES: Final = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -4903,20 +4925,21 @@ async def _kept_pages(reader: _Reader, table: FoldedTable, prefixed: Sequence[tu
                 yield page
 
 
-def _one_state(page: Any, table: FoldedTable) -> bool:
-    """whether a page of a table its state leads holds rows of one state alone: its first row's and its last's (the
-    page is in key order, its state first).
+def _last_state(page: Any, table: FoldedTable) -> tuple[Any, int]:
+    """the state a page of a table its state leads ends in, and how many of its rows are that state's (the page is in
+    key order, its state first, so they are its last ones).
 
     :param page: a non-empty page
     :ptype page: pyarrow.Table
     :param table: the table, its state leading its key
     :ptype table: FoldedTable
-    :return: whether it holds one state
-    :rtype: bool
+    :return: the state, and its rows on the page
+    :rtype: tuple[Any, int]
     """
     assert table.scope is not None  # noqa: S101 -- probed only when its state leads (_splits)
     states = page.column(table.scope[0])
-    return bool(states[0] == states[page.num_rows - 1])
+    last = states[page.num_rows - 1]
+    return last.as_py(), pc.sum(pc.equal(states, last)).as_py()
 
 
 def _last_key(page: Any, key: Sequence[str]) -> tuple[Any, ...]:

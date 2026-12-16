@@ -174,9 +174,10 @@ class _VirtualLoop(asyncio.SelectorEventLoop):
 
 @dataclass(frozen=True)
 class _Statement:
-    """a statement the fake L3 answered: its table and its virtual start and end."""
+    """a statement the fake L3 answered: its table, its text, and its virtual start and end."""
 
     table: str
+    query: str
     start: float
     end: float
 
@@ -212,7 +213,7 @@ class _TimedL3(ThreadedDuckDB):
         await asyncio.sleep(max(answer.num_rows, 1) * _ROW_SECONDS)
         named = re.search(r'FROM\s+"?(\w+)"?', query)
         assert named is not None, query
-        self.statements.append(_Statement(named.group(1), start, loop.time()))
+        self.statements.append(_Statement(named.group(1), query, start, loop.time()))
         return answer
 
 
@@ -368,6 +369,53 @@ def test_a_small_table_is_read_whole_and_one_that_goes_on_is_cut_about_a_part_a_
     assert manifest is not None
     for name, shape in tables.items():
         assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
+
+
+class _ShortPagesL3(_TimedL3):
+    """the timed L3 behind a broker that cuts every page a row short and says so: a page inside one state looks short,
+    as a versioned table's does once its gone keys are dropped."""
+
+    async def fetch_arrow_page(self, query: str, /, *params: Any, types: Mapping[str, Any]) -> L3Page:
+        rows = await self.fetch_arrow(query, *params, types=types)
+        return L3Page(rows=rows.slice(0, _PAGE - 1), truncated=rows.num_rows >= _PAGE, reply_bytes=0)
+
+
+@pytest.mark.parametrize(
+    ("l3", "states"),
+    [
+        pytest.param(_ShortPagesL3, (400,) * 12, id="a-first-page-that-looks-short"),
+        pytest.param(_HashedLeadL3, (3,) + (400,) * 12, id="a-small-state-before-big-ones"),
+        pytest.param(_TimedL3, (3,) + (400,) * 12, id="a-small-state-before-big-ones-ordered"),
+    ],
+)
+def test_a_big_state_ends_the_one_stream_read_within_a_few_statements(
+    tmp_path: Path, l3: type[_TimedL3], states: tuple[int, ...]
+) -> None:
+    """Flips if one stream reads on through a big state until it has read 50 pages' rows, because the table's first page
+    looked short or lay in a small state: 50 statements one after another, each of which, on a hashed lead, reads every
+    row of the states it names again. A state's 4 pages' rows end it: at most 6 statements here, the small state's and
+    the short pages' included, before the rest is listed by its states and cut."""
+    read = asyncio.run(_rebuilt(tmp_path, l3({"big": _Shape(states)})), loop_factory=_VirtualLoop)
+
+    rows = [statement for statement in read.statements if "geo_id" in statement.query.split("FROM")[0]]
+    listed = [statement for statement in read.statements if "DISTINCT" in statement.query and ">=" in statement.query]
+    assert listed, "the rest of the table is read split by its states"
+    alone = [statement for statement in rows if statement.end <= listed[0].start and "DISTINCT" not in statement.query]
+    assert 1 < len(alone) <= 6, len(alone)
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    assert sum(held.rows for held in manifest.tables["big"].parts) == sum(states)
+
+
+def test_a_small_table_of_uneven_states_is_read_whole(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Flips if a small table is cut because one of its states is bigger than the rest: a page of rows or two in one state
+    (a 20,000-row table's biggest, a tenth of it) does not make the table big."""
+    tables = {"uneven": _Shape((4,) * 5 + (20,) + (4,) * 30)}
+    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
+
+    asyncio.run(_rebuilt(tmp_path, _HashedLeadL3(tables)), loop_factory=_VirtualLoop)
+
+    assert _files_read(caplog) == {"uneven": 1}
 
 
 def test_wide_rows_end_the_one_stream_read_by_their_bytes(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
