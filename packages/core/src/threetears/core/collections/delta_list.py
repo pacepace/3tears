@@ -207,6 +207,7 @@ from typing import TYPE_CHECKING, Any, Final
 from threetears.core.collections.epoch_change import (
     LIST_NOT_STARTED,
     LOG_RESTORING,
+    OWED_CLEARED,
     RECORD_DROPPED,
     RESET_REASON,
     DeltaFileRange,
@@ -231,6 +232,7 @@ __all__ = [
     "DeltaListAt",
     "DeltaListEntry",
     "DeltaListMismatchError",
+    "DeltaListPast",
     "DeltaListPosition",
     "DeltaListRange",
     "RecordedPosition",
@@ -242,6 +244,7 @@ __all__ = [
     "delta_list_gap",
     "delta_list_head_job",
     "delta_list_listed",
+    "delta_list_past",
     "listed_at",
     "position_text",
     "delta_list_position",
@@ -1911,6 +1914,188 @@ async def delta_list_listed(
     except Exception as error:
         with_job_costs(error, ran)
         raise
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaListPast:
+    """what a table's records past a full's floor are, read from the durable list and then the log's tail after it
+    (:func:`delta_list_past`): never the records themselves, only what the writer judges by.
+
+    :ivar complete: whether the list and the log's tail after it hold every record of the table past the floor up to
+        the token asked; False when either cannot say (:attr:`reason`), and then nothing else here may be trusted
+    :ivar reason: why not complete (a list's reason, as :attr:`DeltaListAt.reason`, or ``list_behind_log`` for a tail
+        the log let go); None when complete
+    :ivar written: the first record past the floor that is not quiet-time cleanup's own delete, None when every one is
+        cleanup's: such a table is quiet
+    :ivar named: of the files asked about, those a record past the floor names
+    :ivar cleared: of the files asked about, each ``(file, token)`` a record past the floor names as an owed reset's
+        clear (``owed`` ``cleared``)
+    :ivar blocks_read: the list blocks opened, the floor's search and the range's
+    :ivar detail: for a span the log's walk left incomplete, the walk as text for a log line; else None
+    """
+
+    complete: bool
+    reason: str | None = None
+    written: str | None = None
+    named: frozenset[str] = frozenset()
+    cleared: tuple[tuple[str, str], ...] = ()
+    blocks_read: int = 0
+    detail: str | None = field(default=None, compare=False)
+
+
+def _past_job(
+    root: str, table: str, incarnation: str, after_token: str, after_position: int, upto: str, files: tuple[str, ...]
+) -> tuple[str, str | None, tuple[str, ...], tuple[tuple[str, str], ...], int, bool, str, str | None]:
+    """the list's entries after ``after_position`` up to ``upto`` (:func:`_read_list_job`, its refusals of a place the
+    list cannot hold with it), summed up here: the entries never leave the worker. Blocking: the worker's job.
+
+    Key: (table, incarnation), the blocks by number from the reader's place: ``ceil(R / 128) + 1`` blocks for R entries,
+    never a listing, never a block before the place.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param table: the table
+    :ptype table: str
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :param after_token: the floor, as a token
+    :ptype after_token: str
+    :param after_position: the floor's list place (:func:`delta_list_position`)
+    :ptype after_position: int
+    :param upto: where the span ends, a token
+    :ptype upto: str
+    :param files: the files whose naming is asked
+    :ptype files: tuple[str, ...]
+    :return: (status, the first entry's token that is not cleanup's, the asked files an entry names, the asked files an
+        entry names as an owed clear with its token, blocks opened, whether the list ended before ``upto``, the list's
+        last entry's token read here or ``after_token``, the writer's reach the read trusts)
+    :rtype: tuple
+    """
+    status, entries, opened, ended, _, reached = _read_list_job(
+        root, table, incarnation, after_token, after_position, upto
+    )
+    asked = frozenset(files)  # function-local
+    written: str | None = None
+    named: list[str] = []
+    cleared: list[tuple[str, str]] = []
+    for entry in entries:
+        fact = _fact(entry)
+        if written is None and not fact[8]:
+            written = fact[1]
+        if fact[2] is not None and fact[2] in asked:
+            named.append(fact[2])
+            if fact[10] == OWED_CLEARED:
+                cleared.append((fact[2], fact[1]))
+    last = str(entries[-1][1]) if entries else after_token
+    return status, written, tuple(sorted(frozenset(named))), tuple(cleared), opened, ended, last, reached
+
+
+async def delta_list_past(
+    reader: EpochChangeReader,
+    root: Path,
+    table: str,
+    floor: str,
+    upto: str,
+    *,
+    files: Sequence[str] = (),
+    workers: ProcessWorkers,
+) -> DeltaListPast:
+    """what ``table``'s records after a full's ``floor`` up to ``upto`` are, read from the durable list from the
+    floor's place, then the log's tail after where the list vouches (its newest entry, or the writer's recorded reach):
+    whether one is not quiet-time cleanup's, and which of ``files`` they name, and which as an owed reset's clear. For
+    the writer, where the epoch log no longer holds the span (its retention passed the floor), or cannot say it (a
+    cleanup record written before cleanup named its newest data record counts as data there).
+
+    WHY (cobalt dev 2026-12-16: lsf_projections' full stuck at its floor ``:942421`` for a day). From 2026-12-15 00:33Z
+    only quiet-time cleanup's records were written past it (38,180 entries in its list), yet the log's newest-data read
+    put data past the floor: cleanup records written before the hub named ``newest_data`` count as data, and every
+    later cleanup record of their key copies that value forward, so the floor never moved. Once the log's retention
+    passed it the writer owed a lost-log recovery, which could not place the hub's owed reset file (listed at
+    ``:941718``, below the floor) without the log and refused it every try (7 refusals in 3 minutes, never ending). The
+    list holds every record as long as the files, each entry saying whether it is cleanup's: it answers both.
+
+    Late is survivable, wrong never: a span the list and the log's tail cannot both cover (no list, the floor before it
+    or thinned, a gap, the log letting go of the tail past the list's reach) is answered not complete, and the caller
+    keeps its loud answer; nothing is guessed.
+
+    Reads, by key: the floor's list place (:func:`delta_list_position`: about ``2 * log2(B)`` existence checks and
+    ``log2(B)`` blocks for a list of B blocks, by name); the blocks from that place, ``ceil(R / 128) + 1`` for the R
+    entries past the floor, in a worker that hands back only the summary; and, only where the list ends before
+    ``upto``, one walk of the table's own records from where it ends. Never a block before the floor's, never a
+    listing, nothing from L3. 2026-12-16's 38,180 cleanup entries are 299 blocks, read once: the table then moves to
+    the log's head, so the next read starts there.
+
+    :param reader: the epoch change log
+    :ptype reader: EpochChangeReader
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table
+    :ptype table: str
+    :param floor: the full's floor (``FullTable.floor``), as a token
+    :ptype floor: str
+    :param upto: where the span ends: the log's head, or the generation a start or recovery read
+    :ptype upto: str
+    :param files: files whose naming past the floor is asked (owed files of the unversioned name)
+    :ptype files: Sequence[str]
+    :param workers: the worker processes the blocks are read in
+    :ptype workers: ProcessWorkers
+    :return: the answer
+    :rtype: DeltaListPast
+    :raises GenerationUnavailableError: when the log cannot be read
+    :raises DeltaListMismatchError: when the list's blocks are not in order or disagree with the floor's place
+    """
+    low, high = split_generation_token(floor), split_generation_token(upto)
+    if low is None or high is None or low[0] != high[0]:
+        return DeltaListPast(complete=False, reason="incarnation")
+    at = await delta_list_position(reader, root, table, floor, workers=workers)
+    if at.position is None:
+        return DeltaListPast(
+            complete=False, reason=at.reason or "no_list", blocks_read=at.blocks_read, detail=at.detail
+        )
+    if low[1] >= high[1]:
+        return DeltaListPast(complete=True, blocks_read=at.blocks_read)
+    status, written, named, cleared, opened, ended, last, reached = await workers.run(
+        _past_job, str(root), table, low[0], at.position.token, at.position.position, upto, tuple(files)
+    )
+    blocks = at.blocks_read + opened
+    if status != "ok":
+        return DeltaListPast(complete=False, reason=status, blocks_read=blocks)
+    if ended:
+        start = reached if reached is not None and _seq(reached) > _seq(last) else last
+        if _seq(start) < high[1]:
+            # the table's own records past where the list vouches, by key (as a range read past the list's end)
+            walk = await _table_walk(reader, table, start, upto)
+            if not walk.complete:
+                return DeltaListPast(
+                    complete=False,
+                    reason=_walk_reason(walk.reason),
+                    blocks_read=blocks,
+                    detail=_walk_detail(walk, start, last, reached, upto),
+                )
+            asked = frozenset(files)  # function-local
+            if written is None:
+                written = next((change.token for change in walk.changes if not change.cleanup), None)
+            named = (
+                *named,
+                *(
+                    change.delta_file
+                    for change in walk.changes
+                    if change.delta_file is not None and change.delta_file in asked
+                ),
+            )
+            cleared = (
+                *cleared,
+                *(
+                    (change.delta_file, change.token)
+                    for change in walk.changes
+                    if change.delta_file is not None
+                    and change.delta_file in asked
+                    and change.delta_file_owed == OWED_CLEARED
+                ),
+            )
+    return DeltaListPast(
+        complete=True, written=written, named=frozenset(named), cleared=tuple(cleared), blocks_read=blocks
+    )
 
 
 def thin_delta_list_job(root: str, table: str, incarnation: str) -> tuple[int, int]:

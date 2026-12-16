@@ -48,6 +48,12 @@ from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.nats.errors import KvError  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
+from threetears.core.collections.delta_list import (  # noqa: E402
+    append_delta_list_job,
+    begin_delta_list_job,
+    delta_list_entries,
+    delta_list_head_job,
+)
 from packages.core.tests.unit.collections import copy_computed  # noqa: E402
 from packages.core.tests.unit.collections.copy_computed import LABEL, VOTES_STORE  # noqa: E402
 from packages.core.tests.unit.collections.keys_only_files import keys_only_file  # noqa: E402
@@ -104,6 +110,7 @@ from threetears.core.keyed import ThreadedDuckDB, read_keyed_arrow  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers, require_plain  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
+from threetears.epoch import generation as epoch_generation  # noqa: E402
 from threetears.epoch import (  # noqa: E402
     EPOCH_CHANGES_BUCKET,
     EpochChangeRetention,
@@ -6542,3 +6549,269 @@ async def test_a_table_whose_only_records_past_its_full_are_cleanup_s_is_quiet_a
     )
     assert l3.statements == reads, "nothing read from L3"
     await restarted.close()
+
+
+# --- an epoch log aged past a full's floor: the writer reads the durable list (2026-12-16) -------------------------
+# Cobalt dev 2026-12-16, lsf_projections (county_data_centers, county_scores and report_settings the same): the full's
+# parts at the table's version :942421; from 2026-12-15 ~00:33Z only quiet-time cleanup's records past it (38,180 of
+# them in the durable list). Those written before the hub named ``newest_data`` read as data, and each later cleanup
+# record of their key copies that forward, so the quiet pass never moved the floor. Then the log's retention passed it:
+# the start owed a lost-log recovery, which could not place the hub's owed reset file (``owed-<hex>``, listed at
+# :941718, below the floor) without the log and refused it every try, 7 refusals in 3 minutes, for ever. The writer now
+# reads the list from the floor (delta_list_past) where the log no longer covers it.
+
+#: cleanup records a hub built before ``newest_data`` wrote, then records of the same key a hub with the field wrote
+#: (past one list block of 128 entries, so the list is read across blocks)
+_PRE_FIELD_CLEANUPS = 3
+_FIELD_CLEANUPS = 140
+
+
+def _floor_rows() -> list[dict[str, Any]]:
+    return _votes("TX", range(5), 3)
+
+
+def _saved_write(root: Path, rows: Sequence[Mapping[str, Any]]) -> str:
+    """a write's delta file on the volume, saved before its commit as a write under the lease saves it."""
+    schema = _votes_schema()
+    delta = TableDelta(
+        name=schema.name,
+        types=rail_arrow_types(schema.columns),
+        key=tuple(schema.pk_columns),
+        scope_column=schema.delta_scope,
+    )
+    delta.rows(list(rows), ["votes", "note"])
+    return write_delta_file(root, delta, versioned_write_id(5, "w0001"))
+
+
+async def _listed_by_the_writer(root: Path, bus: FakeNatsClient, table: str = "votes") -> None:
+    """the writer's list round (``DeltaFolds._advance_list``) over every record of ``table`` the log holds past its
+    list's newest entry, with the writer's own calls: the list begun at the log's front, entries made from the log's
+    walk by key, written by the worker's job."""
+    state = await bus.change_log(EPOCH_CHANGES_BUCKET).state()
+    assert state is not None
+    incarnation = state.incarnation
+    front = f"{incarnation}:{max(state.held_from - 1, 0)}"
+    begin_delta_list_job(str(root), (table,))
+    head = as_the_pool(delta_list_head_job, str(root), table, incarnation)
+    position, through = (0, front) if head is None else (head[0], head[1])
+    now = await EpochGenerationSource(bus).current(table)
+    walk = await EpochGenerationReader(bus).changes_after(table, through, now)
+    assert walk.complete, walk
+    as_the_pool(
+        append_delta_list_job,
+        str(root),
+        table,
+        incarnation,
+        front,
+        tuple(await delta_list_entries(position + 1, walk.changes)),
+    )
+
+
+async def _dev_state(
+    root: Path, monkeypatch: pytest.MonkeyPatch, *, write_past: str | None = None, listed_to_floor: bool = False
+) -> tuple[FakeNatsClient, str, str]:
+    """2026-12-16 dev's state for votes: the hub's owed reset (its ``owed-<hex>`` clear on the volume), then a write,
+    the full published at it (its parts at the table's version: the floor); past the floor only cleanup's records:
+    ones a hub built before ``newest_data`` wrote, then ones of the same key a restarted hub wrote, which copy their
+    newest data record forward (an inherited chain). ``write_past``: a write naming that file after the old cleanup
+    records. ``listed_to_floor``: the writer listed every record through the floor, none after. Answers the bus, the
+    floor and the owed file."""
+    bus = FakeNatsClient()
+    hub = EpochGenerationSource(bus)
+    owed = _owed_clear(root, _votes_schema())
+    await hub.advance_with_change("votes", None, reason=RESET_REASON, owed_delta_file=owed, owed_kind="cleared")
+    floor = await hub.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    part = write_full_part(root, "votes", "state:TX", pa.Table.from_pylist(_floor_rows()), floor)
+    publish_full_manifest(root, term=11, tables={"votes": FullTable(version=floor, parts=(part,))})
+    if listed_to_floor:
+        await _listed_by_the_writer(root, bus)
+    with monkeypatch.context() as old_hub:
+        # a hub built before the field: its cleanup records name no newest data record, and read as data
+        old_hub.setattr(epoch_generation, "epoch_body_naming_data", lambda body, newest_data: body)
+        for _ in range(_PRE_FIELD_CLEANUPS):
+            await hub.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])], cleanup_floor=_CLEANUP_FLOOR)
+    # the hub restarted with the field: it reads each key's last record from the log, so it copies the old record's
+    # newest data (that record itself) forward on every cleanup record after it
+    restarted = EpochGenerationSource(bus)
+    if write_past is not None:
+        await restarted.advance_with_change("votes", [ChangedRow(ids=["NC", "0"])], delta_file=write_past)
+    for _ in range(_FIELD_CLEANUPS):
+        await restarted.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])], cleanup_floor=_CLEANUP_FLOOR)
+    _, newest = await EpochGenerationReader(bus).newest_data_epochs(("votes",))
+    assert newest["votes"] > int(floor.rpartition(":")[2]), "the log's newest-data read puts data past the floor"
+    return bus, floor, owed
+
+
+async def _age_past_the_floor(bus: FakeNatsClient) -> str:
+    """the log's retention passes the floor: every record but the newest (a cleanup record of votes) leaves it.
+    Answers the head."""
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    state = await log.state()
+    assert state is not None
+    log.age_out(state.last_seq - 1)
+    return await _head(bus)
+
+
+def _votes_folds(root: Path, workers: ProcessWorkers, copies: SetCopies = NO_COPIES) -> DeltaFolds:
+    return DeltaFolds(
+        root,
+        [FoldedTable.of(_votes_schema(), scope=_SCOPE)],
+        retention="delete",
+        copies=copies,
+        workers=workers,
+        retry_waits=(0.01, 0.01),
+    )
+
+
+def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """the fold's own ERROR lines."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR and record.name == delta_fold.__name__
+    ]
+
+
+async def test_a_log_aged_past_a_full_with_only_cleanup_listed_past_it_moves_the_full_and_recovers_nothing(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a writer started after the log's retention passed its full's floor, with only quiet-time cleanup's
+    records listed past it (old ones naming no newest data record and the chain that copies them forward), owes a
+    lost-log recovery: that recovery met the hub's owed reset file listed below the floor and refused it every try
+    (cobalt dev 2026-12-16, lsf_projections at :942421, 7 refusals in 3 minutes). The list says nothing changed: no
+    recovery, no ERROR, nothing read from L3, and the full moves to the log's head, the manifest alone."""
+    bus, _, owed = await _dev_state(tmp_path, monkeypatch)
+    await _listed_by_the_writer(tmp_path, bus)
+    head = await _age_past_the_floor(bus)
+    _no_whole_read(monkeypatch)
+    before, failed = _recoveries("log_lost"), _failed_recoveries()
+    reader = _KeyedL3(_floor_rows())
+    folds = _votes_folds(tmp_path, workers)
+    caplog.set_level(logging.INFO, logger=delta_fold.__name__)
+
+    recovered = await folds.start(reader, EpochGenerationSource(bus), changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+
+    assert recovered == (), "no recovery owed: the list says only cleanup's records are past the floor"
+    assert _recoveries("log_lost") == before and _failed_recoveries() == failed
+    assert _errors(caplog) == []
+    assert await _versions(tmp_path, "votes") == {head}, "moved to the log's head by the list"
+    assert _held(tmp_path, "votes") == _sorted(_floor_rows()), "every row the full held, nothing cleared"
+    assert reader.statements == [], "nothing read from L3"
+    assert (tmp_path / owed).exists(), "never met, never read"
+    await folds.close()
+
+
+async def test_a_full_whose_log_names_data_past_it_from_old_cleanup_records_moves_once_its_list_says_cleanup(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the quiet pass leaves a full at its floor while the log, which still holds every record past it, names
+    data past it only because cleanup records written before ``newest_data`` read as data and each later cleanup
+    record of their key copies that forward (the day before 2026-12-16 on cobalt dev: the floor never moved, so the
+    log's retention later passed it). The list, read from the floor and then the log's tail, holds only cleanup's
+    records: the full moves to the head, nothing read from L3, no recovery."""
+    bus, floor, _ = await _dev_state(tmp_path, monkeypatch)
+    head = await _head(bus)
+    _no_whole_read(monkeypatch)
+    before = _recoveries("log_lost")
+    reader = _KeyedL3(_floor_rows())
+    folds = _votes_folds(tmp_path, workers)
+
+    assert await folds.start(reader, EpochGenerationSource(bus), changes=EpochGenerationReader(bus), version=12) == ()
+    await folds.wait()
+
+    assert await _versions(tmp_path, "votes") == {head}, f"left at its floor {floor}"
+    assert _recoveries("log_lost") == before
+    assert reader.statements == [], "nothing read from L3"
+    await folds.close()
+
+
+async def test_an_owed_reset_listed_below_the_floor_is_left_out_of_the_recovery_and_deleted_once_every_copy_is_past(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a recovery owed with the log aged past the full's floor (a write listed past it, among cleanup's
+    records) refuses the hub's owed reset file (``owed-<hex>``, no version in its name) or applies its clear: the list
+    read from the floor does not name it, so its record is at or below the floor and the full holds it (2026-12-16
+    cobalt dev: listed at :941718 below :942421). Flips too if the owed file is never deleted (no full covers it by its
+    name, so every later recovery met it), or is deleted while a copy is still behind its record."""
+    write_rows = _votes("NC", range(1), 8)
+    write = _saved_write(tmp_path, write_rows)
+    bus, floor, owed = await _dev_state(tmp_path, monkeypatch, write_past=write)
+    await _listed_by_the_writer(tmp_path, bus)
+    head = await _age_past_the_floor(bus)
+    incarnation = head.rpartition(":")[0]
+    _no_whole_read(monkeypatch)
+    failed = _failed_recoveries()
+    reader = _KeyedL3([*_floor_rows(), *write_rows])
+    copies = SetCopies({"behind": {"votes": f"{incarnation}:1"}})
+    folds = _votes_folds(tmp_path, workers, copies)
+    caplog.set_level(logging.ERROR, logger=delta_fold.__name__)
+
+    recovered = await folds.start(reader, EpochGenerationSource(bus), changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+
+    assert recovered == ("votes",), "a write is listed past the floor: recovered by key"
+    assert _failed_recoveries() == failed and _errors(caplog) == [], "the owed clear was refused"
+    assert _held(tmp_path, "votes") == _sorted([*_floor_rows(), *write_rows]), "no stale clear applied"
+    _no_whole_table_read(reader)
+    assert (tmp_path / owed).exists(), "a copy behind the owed record keeps it"
+
+    copies.set({"past": {"votes": head}})
+    later = write_delta_file(
+        tmp_path,
+        _one_row_delta(_votes("ZZ", range(1), 1)),
+        versioned_write_id(12, "w0002"),
+    )
+    folds.committed(
+        {"votes": later},
+        {"votes": f"{incarnation}:{int(head.rpartition(':')[2]) + 1}"},
+        version=12,
+        in_flight_from=None,
+    )
+    await folds.wait()
+    assert not (tmp_path / owed).exists(), "every copy past it and both fulls' floors past it: deleted"
+    assert floor != head
+    await folds.close()
+
+
+def _one_row_delta(rows: Sequence[Mapping[str, Any]]) -> TableDelta:
+    schema = _votes_schema()
+    delta = TableDelta(
+        name=schema.name,
+        types=rail_arrow_types(schema.columns),
+        key=tuple(schema.pk_columns),
+        scope_column=schema.delta_scope,
+    )
+    delta.rows(list(rows), ["votes", "note"])
+    return delta
+
+
+async def test_a_list_that_does_not_cover_the_span_past_an_aged_floor_still_refuses_the_owed_clear_loudly(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if, with the log aged past the full's floor and the durable list ending at the floor (the cleanup records
+    after it never listed), the writer moves the full, or applies or leaves out the hub's owed reset clear: nothing
+    vouches for the span, so the recovery is owed, its clear refused at every try with one ERROR line counting the
+    tries in a row, and the full left as it was. Late, never wrong."""
+    bus, floor, owed = await _dev_state(tmp_path, monkeypatch, listed_to_floor=True)
+    await _age_past_the_floor(bus)
+    _no_whole_read(monkeypatch)
+    failed = _failed_recoveries()
+    folds = _votes_folds(tmp_path, workers)
+    caplog.set_level(logging.ERROR, logger=delta_fold.__name__)
+
+    await folds.start(
+        _KeyedL3(_floor_rows()), EpochGenerationSource(bus), changes=EpochGenerationReader(bus), version=12
+    )
+    await _until(lambda: _failed_recoveries() >= failed + 3, "refused at each try, never applied")
+
+    assert await _versions(tmp_path, "votes") == {floor}, "never moved on a list that cannot say"
+    assert _held(tmp_path, "votes") == _sorted(_floor_rows()), "no stale clear applied"
+    assert (tmp_path / owed).exists()
+    said = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("a recovery of a table's full by key failed")
+    ]
+    assert [record.extra_data["failed_in_a_row"] for record in said[:3]] == [1, 2, 3]  # type: ignore[attr-defined]
+    await folds.close()

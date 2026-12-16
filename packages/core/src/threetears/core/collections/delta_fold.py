@@ -327,6 +327,7 @@ from threetears.core.collections.delta_keep import (
 from threetears.core.collections.keep_units import check_rule, held_units_of, units_let_go
 from threetears.core.collections.delta_list import (
     DeltaListMismatchError,
+    DeltaListPast,
     _reach_job,
     _record_reach_job,
     _trusted_reach,
@@ -335,6 +336,7 @@ from threetears.core.collections.delta_list import (
     delta_list_entries,
     delta_list_gap,
     delta_list_head_job,
+    delta_list_past,
     thin_delta_list_job,
 )
 from threetears.core.collections.keep_record import (
@@ -1542,6 +1544,14 @@ class DeltaFolds:
         #: delta files deleted under ``"keep"``. Held apart from the doomed files, which a keeping round answers empty.
         #: A read-only snapshot replaced whole
         self._doomed_landed_nothing: Mapping[str, str] = MappingProxyType({})
+        #: each owed file (``owed-<uuid7 hex>``, no write version, so never covered by its name) placed by its record:
+        #: the token at or past that record (its own, or the floor of a full whose list walk does not name it). Deleted
+        #: once both fulls' floors of its table are at or past it and every copy is too (:meth:`_delete_covered`).
+        #: A read-only snapshot replaced whole
+        self._owed_at: Mapping[str, str] = MappingProxyType({})
+        #: each table whose list showed a record that is not cleanup's past its full's floor, onto that floor: the quiet
+        #: pass reads its list again only once the floor moved (:meth:`_listed_quiet`). A read-only snapshot
+        self._listed_written: Mapping[str, str] = MappingProxyType({})
         self._round: asyncio.Task[None] | None = None
         #: fold rounds failed in a row: each is tried again after a wait doubling with it (``retry_waits``)
         self._failed_rounds = 0
@@ -2357,9 +2367,37 @@ class DeltaFolds:
             # its delta file saved before its commit (decision 11), or arrived by a reset (owed a fresh start above).
             # Pinned by test_delta_fold.py::test_a_lost_log_is_recovered_from_the_leftover_files_keys_read_from_l3_by_key
             restored = [change.token for change in walk.changes if change.restored]
+            listed = ""
+            if not walk.complete and not restored:
+                # the log no longer holds the span past the floor (its retention passed it, or listed records left it):
+                # the durable list from the floor says what is there (delta_list_past). Every record past the floor
+                # quiet-time cleanup's own: nothing to re-learn and nothing lost, so no recovery; the quiet pass the
+                # rounds run right after the start moves the full to the log's head (_advance_quiet). WHY (2026-12-16
+                # cobalt dev: lsf_projections' floor :942421 stuck, 38,180 cleanup entries past it, the log aged past
+                # it): the lost-log recovery owed here refused the hub's owed reset file below the floor every try, 7
+                # refusals in 3 minutes. A list that cannot cover the span, or names a write, owes the recovery below
+                past = await self._list_past(changes, name, f"{held[0]}:{low}", now)
+                if past.complete and past.written is None:
+                    log.info(
+                        "a restarted writer found only quiet-time cleanup's records past a table's full in its delta "
+                        "list, past where the epoch log reaches: nothing to re-learn, no recovery owed",
+                        extra={
+                            "extra_data": {
+                                "table": name,
+                                "since": f"{held[0]}:{low}",
+                                "upto": now,
+                                "first_missing": walk.first_missing,
+                                "blocks_read": past.blocks_read,
+                            }
+                        },
+                    )
+                    continue
+                listed = f", the list: {past.reason}" if not past.complete else f", the list: a write at {past.written}"
             if not walk.complete or restored:
                 self._owe_recovery(
-                    name, "log_lost", detail=f"first missing {walk.first_missing}, restored records {restored[:5]}"
+                    name,
+                    "log_lost",
+                    detail=f"first missing {walk.first_missing}, restored records {restored[:5]}{listed}",
                 )
                 continue
             # an owed file (written by its owner, this writer): written now when a confirmer is set, before the walk is
@@ -2373,6 +2411,14 @@ class DeltaFolds:
                 for change in walk.changes
                 if change.delta_file_owed is not None and change.delta_file is not None
             ]
+            # each placed by its record, deleted once the fulls' floors and every copy are past it (_delete_covered)
+            self._place_owed(
+                {
+                    change.delta_file: change.token
+                    for change in walk.changes
+                    if change.delta_file_owed is not None and change.delta_file is not None
+                }
+            )
             owed_waiting = set(await asyncio.to_thread(_not_confirmed, self.root, name, owed)) if owed else set()
             keys_only = [
                 change.token
@@ -3850,6 +3896,7 @@ class DeltaFolds:
             if name not in self._fresh and name not in self._recover and name not in self._fileless
         )
         busy = tuple(name for name in judged if self._unfolded_or_in_flight(name))
+        listed = await self._listed_quiet(state, newest, judged, busy)
         asked, self._quiet_asked = self._quiet_asked, frozenset()
         try:
             answer: QuietRound = await self._workers.run(
@@ -3869,6 +3916,7 @@ class DeltaFolds:
                 ),
                 tuple(sorted(asked.intersection(judged))),
                 self._holding,
+                listed,
             )
         except asyncio.CancelledError:
             raise
@@ -3906,6 +3954,7 @@ class DeltaFolds:
                         "tables": list(answer.moved),
                         "head": f"{state.incarnation}:{state.last_seq}",
                         "open": list(busy),
+                        "quiet_by_list": [name for name, _ in listed if name in answer.moved],
                     }
                 },
             )
@@ -3914,6 +3963,76 @@ class DeltaFolds:
                 "a later writer's full is current: this writer's quiet pass publishes nothing",
                 extra={"extra_data": {"term": term, "manifest": answer.manifest}},
             )
+
+    async def _listed_quiet(
+        self,
+        state: ChangeLogState,
+        newest: Mapping[str, int],
+        judged: Sequence[str],
+        busy: Sequence[str],
+    ) -> tuple[tuple[str, str], ...]:
+        """the judged tables the log alone would not move whose durable list says every record past the full's floor, up
+        to the log's head, is quiet-time cleanup's own delete: each with that floor, for :func:`quiet_round` to move to
+        the head (the manifest alone) when its floor is still the one judged here.
+
+        Asked of a table not open whose floor the log's retention passed (else ``aged_out``: a recovery), or whose
+        newest record that is not cleanup's, as the log names it, is past the floor. WHY (2026-12-16 cobalt dev:
+        lsf_projections' floor :942421 stuck for a day under 38,180 cleanup entries, then 7 refused recoveries in 3
+        minutes): cleanup records written before the hub named ``newest_data`` count as data in the log's read, and each
+        later cleanup record of their key copies that value forward, so the log put data past the floor for ever; and
+        once its retention passed the floor it could not say at all. The list's entries each say whether they are
+        cleanup's (:func:`~threetears.core.collections.delta_list.delta_list_past`).
+
+        Cost, by key: for each such table, the floor's list place, the list's blocks from it (``ceil(R / 128) + 1`` for R
+        entries past the floor, in a worker) and the log's walk of the table's own records past where the list ends.
+        A table whose list showed a write past its floor is not read again until its floor moves
+        (:attr:`_listed_written`): a written table's next fold moves the floor, so a hot table pays one read a floor,
+        never one a pass. A list that cannot cover the span answers nothing here: the table is judged as before (a
+        recovery when aged out, loud), never moved on a guess.
+
+        :param state: the log's state, as the pass read it
+        :ptype state: ChangeLogState
+        :param newest: each judged table's newest record that is not cleanup's, as the pass read it
+        :ptype newest: Mapping[str, int]
+        :param judged: the tables the pass judges
+        :ptype judged: Sequence[str]
+        :param busy: those with a change open here: never moved, so never read
+        :ptype busy: Sequence[str]
+        :return: each quiet table and the floor judged, as a token
+        :rtype: tuple[tuple[str, str], ...]
+        """
+        changes = self._changes
+        current = await acurrent_full_manifest(self.root) if changes is not None else None
+        if changes is None or current is None:
+            return ()
+        head = f"{state.incarnation}:{state.last_seq}"
+        quiet: list[tuple[str, str]] = []
+        for name in judged:
+            entry = current.tables.get(name)
+            floor = entry.floor() if entry is not None else None
+            if name in busy or floor is None or floor[0] != state.incarnation or state.last_seq <= floor[1]:
+                continue
+            if state.held_from <= floor[1] + 1 and newest.get(name, 0) <= floor[1]:
+                continue  # the log alone moves it (quiet_round)
+            at = f"{floor[0]}:{floor[1]}"
+            if self._listed_written.get(name) == at:
+                continue
+            try:
+                past = await self._list_past(changes, name, at, head)
+            except GenerationUnavailableError as error:
+                # NOSILENT: logged; the table is judged as before this pass, and the next pass reads again
+                log.warning(
+                    "the writer's quiet pass could not walk the log past a table's delta list; judged as before",
+                    extra={"extra_data": {"table": name, "floor": at, "error": str(error)}},
+                )
+                continue
+            if not past.complete:
+                continue
+            if past.written is not None:
+                self._listed_written = with_entry(self._listed_written, name, at)
+                continue
+            quiet.append((name, at))
+        return tuple(quiet)
 
     async def _restored_past(
         self, changes: EpochChangeReader, incarnation: str, newest: Mapping[str, int], past: Sequence[tuple[str, str]]
@@ -4258,6 +4377,16 @@ class DeltaFolds:
                 # the owner hears an owed file as its list follows its tables' records by key (no other read): written
                 # before the list moves past it, so a failed write is met again by the next round's walk
                 await self._confirm_owed(name, walk.changes)
+                # each owed file placed by its record as the list hears it, so it is deleted once the fulls' floors and
+                # every copy are past it (2026-12-16 cobalt dev: an owed reset file of lsf_projections, never covered by
+                # its name, sat on the volume for every later recovery to meet)
+                self._place_owed(
+                    {
+                        change.delta_file: change.token
+                        for change in walk.changes
+                        if change.delta_file_owed is not None and change.delta_file is not None
+                    }
+                )
                 entries = list(await delta_list_entries(position + 1, walk.changes))
                 passed = walk.changes[-1].token if walk.changes else None
             elif walk.reason in ("aged_out", RECORD_DROPPED):
@@ -4451,22 +4580,97 @@ class DeltaFolds:
         floor = entry.floor() if entry is not None else None
         read_at = split_generation_token(token)
         if changes is not None and floor is not None and read_at is not None and read_at[0] == floor[0]:
-            walk = await changes.changes_after(name, f"{floor[0]}:{floor[1]}", token)
+            at = f"{floor[0]}:{floor[1]}"
+            walk = await changes.changes_after(name, at, token)
+            # each owed file named past the floor as a reset's clear, with its record's token: function-local
+            cleared: dict[str, str] = {}
+            named: frozenset[str] | None = None
             if walk.complete:
-                found = tuple(
-                    sorted(
-                        {
-                            change.delta_file
-                            for change in walk.changes
-                            if change.delta_file_owed == OWED_CLEARED
-                            and change.delta_file is not None
-                            and change.delta_file in unversioned
-                        }
-                    )
-                )
+                cleared = {
+                    change.delta_file: change.token
+                    for change in walk.changes
+                    if change.delta_file_owed == OWED_CLEARED
+                    and change.delta_file is not None
+                    and change.delta_file in unversioned
+                }
                 named = frozenset(change.delta_file for change in walk.changes if change.delta_file is not None)
+            else:
+                # WHY (2026-12-16 cobalt dev: lsf_projections, the log aged past its floor :942421, the hub's owed reset
+                # listed at :941718 below it, refused every try, 7 refusals in 3 minutes): the log no longer places the
+                # file, the durable list does, from the floor, by key (delta_list_past: the floor's place, then its
+                # blocks, then the log's tail after the list). The same rule as the walk's: named past the floor as a
+                # clear, a reset past every row the full holds; not named, its record is at or below the floor, the full
+                # holds it. A list that cannot cover the span places nothing, and the clear is refused as before
+                past = await self._list_past(changes, name, at, token, files=sorted(unversioned))
+                if past.complete:
+                    cleared = dict(past.cleared)
+                    named = past.named
+            if named is not None:
+                found = tuple(sorted(cleared))
                 held = tuple(sorted(file for file in unversioned if _is_owed_name(file) and file not in named))
+                # each placed by its record: held ones at or below the floor, cleared ones at their own record. Deleted
+                # once both fulls' floors are past it and every copy is (_delete_covered), so no later recovery meets
+                # it again (an owed file carries no version, so no full ever covers it by its name)
+                self._place_owed({**dict.fromkeys(held, at), **{file: cleared[file] for file in found}})
         return found, held
+
+    async def _list_past(
+        self, changes: EpochChangeReader, name: str, floor: str, upto: str, *, files: Sequence[str] = ()
+    ) -> DeltaListPast:
+        """what ``name``'s records past its full's ``floor`` up to ``upto`` are, from its durable list and the log's tail
+        after it (:func:`~threetears.core.collections.delta_list.delta_list_past`, read by key from the floor's place).
+        A list that disagrees with itself or cannot be read is answered not complete, said at WARNING: the caller then
+        keeps its loud answer (a recovery owed, an owed clear refused), never a guess.
+
+        :param changes: the epoch log
+        :ptype changes: EpochChangeReader
+        :param name: the table
+        :ptype name: str
+        :param floor: the full's floor, a token
+        :ptype floor: str
+        :param upto: where the span ends, a token
+        :ptype upto: str
+        :param files: files whose naming past the floor is asked
+        :ptype files: Sequence[str]
+        :return: the answer
+        :rtype: DeltaListPast
+        :raises GenerationUnavailableError: when the log cannot be read; the caller's own handling of an unreadable log
+        """
+        try:
+            return await delta_list_past(changes, self.root, name, floor, upto, files=files, workers=self._workers)
+        except asyncio.CancelledError, GenerationUnavailableError:
+            raise
+        except Exception as error:  # prawduct:allow prawduct/broad-except -- a list that cannot say is answered not complete: the caller keeps its loud answer
+            contain(
+                error,
+                log=log,
+                what="a table's delta list could not be read past its full's floor: the writer judges it as before",
+                extra={"table": name, "floor": floor, "upto": upto},
+            )
+            return DeltaListPast(complete=False, reason="list_unreadable")
+
+    def _place_owed(self, placed: Mapping[str, str]) -> None:
+        """remember each owed file (``owed-<uuid7 hex>``) of ``placed`` with a token at or past its record, so the delete
+        step lets it go once both fulls' floors of its table and every copy are past it (:meth:`_delete_covered`).
+        Remembered only when the fold deletes (``retention="delete"``): a fold that keeps its files keeps these too
+        (decision 51). A file placed already keeps the lower token.
+
+        :param placed: each owed file onto the token
+        :ptype placed: Mapping[str, str]
+        :return: nothing
+        :rtype: None
+        """
+        if self.retention != "delete":
+            return
+        known = dict(self._owed_at)  # function-local: replaced whole below
+        for file, token in placed.items():
+            if not _is_owed_name(file):
+                continue
+            held = known.get(file)
+            if held is None or not _past(token, held):
+                known[file] = token
+        if known != self._owed_at:
+            self._owed_at = MappingProxyType(known)
 
     async def _held_past(self, *, changes: EpochChangeReader | None, name: str, start: str, token: str) -> bool:
         """walk ``name``'s records from ``start`` to ``token`` once more, after a restored record's recovery read its
@@ -6407,7 +6611,9 @@ class DeltaFolds:
         if self._copies is None:
             return
         doomed = set(self._doomed) | set(self._reused) if self.retention == "delete" else set()
-        candidates = tuple(sorted(doomed | set(self._doomed_landed_nothing)))
+        # owed files placed by their records (_place_owed), remembered only when the fold deletes
+        owed = self._owed_at
+        candidates = tuple(sorted(doomed | set(self._doomed_landed_nothing) | set(owed)))
         if not candidates:
             return
         current, previous = await asyncio.to_thread(_current_and_previous, self.root)
@@ -6419,15 +6625,25 @@ class DeltaFolds:
         for file in candidates:
             table = file.split("/", 1)[0]
             now, before = current.tables.get(table), previous.tables.get(table)
+            placed = owed.get(file)
+            # an owed file carries no write version, so no full covers it by its name: it is held once both fulls'
+            # floors are at or past its record (each full holds every record of its table through its floor)
+            held = (
+                placed is not None
+                and now is not None
+                and before is not None
+                and _floor_holds(now, placed)
+                and _floor_holds(before, placed)
+            )
             if (
                 file in named
                 or file in busy
                 or now is None
                 or before is None
-                or not (now.covers(file) and before.covers(file))
+                or not ((now.covers(file) and before.covers(file)) or held)
             ):
                 continue
-            epoch = self._doomed_landed_nothing.get(file) or self._doomed_epochs.get(file, before.version)
+            epoch = self._doomed_landed_nothing.get(file) or self._doomed_epochs.get(file) or placed or before.version
             # read again right before each delete, never once a round: a copy that started meanwhile keeps it
             positions = await self._copies.positions()
             verdict = positions.judge(table, epoch)
@@ -6471,6 +6687,7 @@ class DeltaFolds:
             self._doomed_landed_nothing = MappingProxyType(
                 {file: epoch for file, epoch in self._doomed_landed_nothing.items() if file not in gone}
             )
+            self._owed_at = MappingProxyType({file: token for file, token in self._owed_at.items() if file not in gone})
 
     def _drop_covered(self, table: str, token: str, known: frozenset[str]) -> None:
         """drop from the folds' queue each of ``table``'s commits its rebuild at ``token`` holds (of that incarnation,
@@ -8614,7 +8831,7 @@ def recovery_round(
 
 
 def _quiet_entry(
-    entry: FullTable, incarnation: str, first_seq: int, last_seq: int, newest: int
+    entry: FullTable, incarnation: str, first_seq: int, last_seq: int, newest: int, listed: str | None = None
 ) -> FullTable | Literal["aged_out", "renewed"] | None:
     """a table's entry moved to the log's head when the log vouches nothing of it changed since its oldest version;
     ``"aged_out"`` when the log's retention passed that version (nobody can say); ``"renewed"`` when the full is of
@@ -8633,6 +8850,10 @@ def _quiet_entry(
         a log that cannot say answers its newest), ``0`` for none: a cleanup record changes nothing a reader sees, so a
         table whose only records past its floor are cleanup's is quiet (owner's ruling 2026-12-15, run 27)
     :ptype newest: int
+    :param listed: the floor the table's durable list vouched, up to ``last_seq``, holds only cleanup's records past
+        it (:meth:`DeltaFolds._listed_quiet`), as a token; None when it was not read or said otherwise. Only that very
+        floor moves the table, whatever the log's age or newest-data read says
+    :ptype listed: str | None
     :return: the moved entry, ``"aged_out"``, ``"renewed"``, or None
     :rtype: FullTable | str | None
     """
@@ -8652,10 +8873,15 @@ def _quiet_entry(
     floor = min(seqs)
     if last_seq <= floor:
         return None
-    if first_seq > floor + 1:
+    # WHY (2026-12-16 cobalt dev: lsf_projections' floor :942421 stuck for a day under 38,180 cleanup entries, the log
+    # aged past it, then 7 refused recoveries in 3 minutes): the durable list read from this very floor to the head
+    # found only quiet-time cleanup's records, which the log's age or its newest-data read (pre-field cleanup records
+    # count as data, and their keys' later records copy that forward) could not say. Nothing a reader sees changed
+    quiet_by_list = listed is not None and listed == f"{incarnation}:{floor}"
+    if first_seq > floor + 1 and not quiet_by_list:
         # the quiet_after rule a copy judges by: the epoch after the floor is gone
         return "aged_out"
-    if newest > floor:
+    if newest > floor and not quiet_by_list:
         return None
     head = f"{incarnation}:{last_seq}"
     return replace(entry, version=head, parts=tuple(replace(part, version=head) for part in entry.parts))
@@ -8787,6 +9013,7 @@ def quiet_round(
     outside: tuple[tuple[tuple[Any, ...], tuple[str, ...]], ...] = (),
     asked: tuple[str, ...] = (),
     holding: int | None = None,
+    listed: tuple[tuple[str, str], ...] = (),
 ) -> QuietRound:
     """the writer's quiet pass over the current full, in a worker process (:meth:`DeltaFolds._advance_quiet`): each
     judged table the log vouches unchanged since its oldest version, and not open, moved to the log's head; one
@@ -8825,6 +9052,9 @@ def quiet_round(
     :param holding: the writer's holding of the write lease (decision 61): its publish and clean-up are refused once a
         later holding claimed the volume; None fences by term alone, as before
     :ptype holding: int | None
+    :param listed: each judged table whose durable list holds only quiet-time cleanup's records past its floor up to
+        ``last_seq``, with that floor (:meth:`DeltaFolds._listed_quiet`): moved when its floor is still that one
+    :ptype listed: tuple[tuple[str, str], ...]
     :return: the pass's outcome and what it found
     :rtype: QuietRound
     """
@@ -8842,11 +9072,12 @@ def quiet_round(
     past: list[tuple[str, str]] = []
     stale: list[tuple[str, tuple[str, ...]]] = []
     open_of = {plain[0]: (Folding.of(plain), files) for plain, files in outside}
+    quiet_floors = dict(listed)  # function-local: read-only below
     for name, seq in newest:
         entry = current.tables.get(name)
         if entry is None:
             continue  # not in the full: the rebuild's
-        judged = _quiet_entry(entry, incarnation, first_seq, last_seq, seq)
+        judged = _quiet_entry(entry, incarnation, first_seq, last_seq, seq, quiet_floors.get(name))
         if judged == "aged_out":
             aged.append(name)
         elif judged == "renewed":
@@ -9811,6 +10042,21 @@ def _counted_by(token: str, held: tuple[str, int]) -> bool:
     """
     parsed = split_generation_token(token)
     return parsed is not None and parsed[0] == held[0] and parsed[1] <= held[1]
+
+
+def _floor_holds(entry: FullTable, token: str) -> bool:
+    """whether ``entry``'s floor (:meth:`~threetears.core.collections.volume_fulls.FullTable.floor`) is at or past
+    ``token``, of one incarnation: the full holds every record of its table through it.
+
+    :param entry: a table's entry in a full
+    :ptype entry: FullTable
+    :param token: a record's generation token
+    :ptype token: str
+    :return: whether it holds it
+    :rtype: bool
+    """
+    floor = entry.floor()
+    return floor is not None and _counted_by(token, floor)
 
 
 def _current_parts(

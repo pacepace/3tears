@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a writer whose epoch log aged past a full's floor reads the durable list from the floor
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16: lsf_projections' floor `:942421` stuck, 38,180 cleanup entries
+past it, then 7 refused recoveries in 3 minutes, never ending; county_data_centers, county_scores and report_settings
+the same). Cleanup records written before the hub named `newest_data` read as data, and every later cleanup record of
+their key copies that forward, so the quiet pass never moved the floor; once the log's retention passed it the start
+owed a lost-log recovery, which could not place the hub's owed reset file (`owed-<hex>`, listed at `:941718`, below
+the floor) without the log and refused it every try. Where the log no longer covers the span, or names data past the
+floor, the writer's start (`_relearn`), its quiet pass (`_listed_quiet`, `quiet_round`'s `listed`) and the recovery's
+owed-file placement (`_owed_resets_past`) read the durable list from the floor, by key
+(`delta_list.delta_list_past`: the floor's place, its blocks in a worker that hands back only a summary, then the log's
+tail by key): only cleanup's records past the floor is quiet (the full moves to the head, the manifest alone, no
+recovery); an owed file the list does not name past the floor is held by the full (neither read nor cleared). An owed
+file placed by its record is deleted through the normal delete path once both fulls' floors and every copy are past
+it, so no later recovery meets it. A list that cannot cover the span (no list, thinned, a gap, a tail the log let go)
+answers nothing: the recovery and its loud refusal stay as before.
+
 ### search: a request made outside a connection scope reads the trust store off the event loop
 
 **Fixed** (3tears CI on 82cd33bfb, two search tests failing the loop-stall limit on a busy runner).
