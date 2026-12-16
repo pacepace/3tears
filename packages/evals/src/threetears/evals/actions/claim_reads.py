@@ -261,7 +261,11 @@ async def _recheck(host: OpsHost, caller: Caller, params: ClaimRecheckParams) ->
     except ValidationError as invalid:
         raise ValidationFailedError(
             f"the re-check's web budget is not one a claim criterion could declare: {invalid.errors()[0]['msg']}",
-            remedy="name a window no longer than a page (recheck_window_chars, recheck_page_chars)",
+            remedy=(
+                "name a window no longer than a page (recheck_window_chars <= recheck_page_chars), and a budget whose "
+                "windows fit a trace: lower recheck_claims_per_cell, recheck_queries_per_claim, "
+                "recheck_results_per_query or recheck_page_chars"
+            ),
         ) from invalid
     return await claim_recheck(
         host,

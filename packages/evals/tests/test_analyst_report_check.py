@@ -549,7 +549,10 @@ def _served(tool: MountedTool) -> list[str]:
 #: against the text served before: nothing else moved.
 #: The evals tool moved again when sweep_launch came to take a spend mode (#1487): its help page lists `spend_mode`.
 #: Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "eb5dfc7d367ccdaa174f091b443088cd5f3db98006b9a46b328f9c9b4e711496"
+#: The evals tool moved again when unverifiable claims came to be re-checked on the web after the run (#1553): the
+#: action list, the input schema (its ``recheck_*`` and ``max_recheck_cost_usd`` parameters), the help index and a help
+#: page gain ``claim_recheck``. Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "5a1e4aa03f16eba25a1096d2f67e3ad2b682ba42d3365a7c2fa28b33113374ba"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

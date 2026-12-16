@@ -18,7 +18,15 @@ price, against the cap and never past its cell's worst case: one that has no roo
 have reached read skipped. Every call and every search is ledgered in the out-of-run ledger, under ``judge`` when the
 judge named is the run's own and ``second_judge`` otherwise; a search's row names the port and its ``query`` unit.
 
-The search port is the host's (``EvalHost.web_search``); a host with none is refused before anything is read.
+The search port is the host's (``EvalHost.web_search``); a host with none is refused before anything is read. A
+search is priced at the port's own ``price_ceiling``: no action holds a run's rate table, so a port priced only by one
+reads unpriced, and the re-check is refused.
+
+**One job, its reading at its end.** The cells are re-checked one after another, and the job's wall-clock budget is
+sized from the plan (:data:`_CLAIM_ALLOWANCE_S` a claim it can check, never under the default an action job holds), so
+a campaign's re-check is not stopped at the default's hour. A job that still stops before its end (cancelled, past
+that budget, or failed by the rig) keeps no reading: what it spent is in the ledger, and a re-check run again asks
+again.
 """
 
 from __future__ import annotations
@@ -39,13 +47,14 @@ from threetears.evals.kernel.claims.recheck import (
     recheck_cell,
     recheck_outcome,
     recheckable,
+    refuse_recheck_above_host_cap,
+    refuse_recheck_past_max,
 )
 from threetears.evals.kernel.claims.web import WebCheck, WebChecker, query_price, search_bill, send_search
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host.eval_host import EvalHost
-from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.kernel.offload import run_blocking
-from threetears.evals.kernel.out_of_run import OutOfRunBudget, PlannedCall
+from threetears.evals.kernel.out_of_run import AdmittedCall, OutOfRunBudget, PlannedCall
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, start_job
@@ -53,7 +62,7 @@ from threetears.evals.ops.runs import campaign_read_runs
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.completion import CompletionResult
-from threetears.evals.schema.logs import get_logger
+from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.models import ClaimCriterion, ClaimEvidence, ClaimGrade, WebBudget
 from threetears.evals.schema.out_of_run_spend import KnownOutOfRunPurpose, OutOfRunSpend
 from threetears.evals.schema.web_search import WebSearch, WebSearchResult
@@ -62,6 +71,11 @@ log = get_logger(__name__)
 
 #: The action that starts a re-check, which names its job.
 _RECHECK_ACTION: Final = "claim_recheck"
+
+#: The wall clock a re-check's job allows each claim it can check, in seconds: a call writing its searches, the
+#: searches and the pages read, a verdict call and a repair, each under its own client's or port's timeout. Generous,
+#: as the job's budget only bounds work that hangs; what it spends is bounded by its cap.
+_CLAIM_ALLOWANCE_S: Final = 180.0
 
 
 class ClaimRecheckCell(EvalBaseModel):
@@ -181,7 +195,12 @@ def _plan(
             plan.left_out.append(f"run {run_id}: its template does not declare {criterion!r}")
             continue
         for result in host.storage.query_eval_results_by_run(run_id, scope_id):
-            if criterion not in result.claim_tallies:
+            tally = result.claim_tallies.get(criterion)
+            if tally is None:
+                continue
+            # A cell its tally shows holding no unverifiable world claim has none to re-check: its trace is not read.
+            # A tally whose per-judge counts are empty says nothing either way (one stored before them), so it is read.
+            if tally.silent or (tally.by_judge and not any(entry.unverifiable for entry in tally.by_judge)):
                 continue
             trace = host.storage.load_eval_trace(result.id, scope_id)
             grade = trace.claim_grades.get(criterion) if trace is not None else None
@@ -260,13 +279,27 @@ class _CellSpend:
         :raises ClaimGradingFailed: It would take the cell past its worst case (``hold_exceeded``), or the cap has no
             room for it (``cost_cap``); nothing is sent.
         """
-        call = PlannedCall(system=system, user=user, response_format=response_format)
-        self._held(self.price_ceiling(system=system, user=user, response_format=response_format), what="a call")
+        admitted = self._hold_and_admit(PlannedCall(system=system, user=user, response_format=response_format))
+        return await self._make(admitted)
+
+    def _hold_and_admit(self, call: PlannedCall) -> AdmittedCall:
+        """Price one call at its own prompt, within the cell's worst case, and admit it against the cap: the admitted
+        half, which makes nothing.
+
+        :raises ClaimGradingFailed: ``hold_exceeded`` or ``cost_cap``; nothing is sent.
+        """
+        self._held(
+            self.price_ceiling(system=call.system, user=call.user, response_format=call.response_format), what="a call"
+        )
         try:
             (admitted,) = self._budget.admit(self._inner, self._purpose, [call])
         except ValidationFailedError as refused:
             raise ClaimGradingFailed(str(refused), loss="cost_cap") from refused
         self._admitted += admitted.ceiling_usd or 0.0
+        return admitted
+
+    async def _make(self, admitted: AdmittedCall) -> CompletionResult:
+        """Make one admitted call through the budget, which ledgers it: the made half, which admits nothing."""
         result: CompletionResult = (await self._budget.generate(self._inner, admitted)).result
         return result
 
@@ -292,7 +325,21 @@ class _CellSpend:
             result = await send_search(self._web, query, criterion=self._criterion, bill=reported.append)
         except ClaimGradingFailed as failed:
             raised = failed.__cause__ if failed.__cause__ is not None else failed
-            await self._budget.ledger_search(identity, self._purpose, price, failure=type(raised).__name__)
+            try:
+                await self._budget.ledger_search(identity, self._purpose, price, failure=type(raised).__name__)
+            # prawduct:ok-broad-except — a failed ledger write must not replace the port's own failure, which propagates
+            except Exception as unrecorded:
+                # NOSILENT: the port's failure is raised below, and the row is kept on the budget's ``unrecorded``,
+                # which the reading's counts read; only the store's ledger lacks it, and that is logged here.
+                contain(
+                    unrecorded,
+                    log=log,
+                    what=(
+                        f"eval.claim_recheck search on {identity} raised {type(raised).__name__} and its ledger row "
+                        f"could NOT be written: {unrecorded}"
+                    ),
+                    level="error",
+                )
             raise
         bill = search_bill(self._web, reported[0] if reported else None, self._price)
         await self._budget.ledger_search(
@@ -412,13 +459,7 @@ async def claim_recheck(
             f"host {eval_host.profile.host_id!r} supplies no web search, and a claims re-check searches the web",
             remedy="build the host with web_search=<its search port>",
         )
-    host_cap = host.out_of_run_cap()
-    if host_cap is not None and max_recheck_cost_usd > host_cap:
-        raise ValidationFailedError(
-            f"max_recheck_cost_usd ${max_recheck_cost_usd} is above the host's out-of-run cap "
-            f"${round_half_even(host_cap, 2)}",
-            remedy="name a max_recheck_cost_usd at or below the host's out-of-run cap",
-        )
+    refuse_recheck_above_host_cap(max_recheck_cost_usd, host.out_of_run_cap())
     plan = await run_blocking(
         eval_host.blocking_executor, _plan, eval_host, scope_id, criterion, campaign_id, run_ids, aspect
     )
@@ -439,19 +480,7 @@ async def claim_recheck(
         what = (
             f"the re-check of {sum(len(cell.positions) for cell in plan.cells)} claim(s) in {len(plan.cells)} cell(s)"
         )
-        if None in ceilings:
-            raise ValidationFailedError(
-                f"{what} cannot be priced before it is made: the judge's client cannot bound what a call costs, or the "
-                f"search port {port.identity!r} what a search does. Nothing was called",
-                remedy="give the host's client a rate for the judge's model and the port a price ceiling",
-            )
-        worst = math.fsum(c for c in ceilings if c is not None)
-        if worst > max_recheck_cost_usd:
-            raise ValidationFailedError(
-                f"{what} is priced at up to ${round_half_even(worst, 4)} under the web budget named, above "
-                f"max_recheck_cost_usd ${max_recheck_cost_usd}. Nothing was called",
-                remedy="a smaller web budget, a cheaper judge, fewer runs, or a larger max_recheck_cost_usd",
-            )
+        refuse_recheck_past_max(ceilings, max_recheck_cost_usd, what=what, port=port.identity)
     # prawduct:ok-broad-except — not handled: the client built is released, and what refused is re-raised
     except BaseException:
         await client.aclose()
@@ -504,12 +533,13 @@ async def claim_recheck(
         )
 
     label = f"{judge_model} re-checks the unverifiable claims of {criterion} on {port.identity}"
+    checkable = sum(min(len(cell.positions), web.max_checked_per_cell) for cell in plan.cells)
     work = action_job_work(
         scope_id,
         action=_RECHECK_ACTION,
         run=made,
         label=label,
-        budget_s=DEFAULT_ACTION_JOB_BUDGET_S,
+        budget_s=max(DEFAULT_ACTION_JOB_BUDGET_S, checkable * _CLAIM_ALLOWANCE_S),
         discard=client.aclose,
     )
     # A job that does not start releases the client through its work's discard.

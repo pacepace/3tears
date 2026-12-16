@@ -30,9 +30,11 @@ class OutOfRunSpendTotals(EvalBaseModel):
     ``priced_usd``, so ``priced_usd`` is a floor whenever ``n_unpriced`` is not 0. A call that raised (a one-call row
     whose ``outcome`` is ``raised``, or a report's turn whose reply never came, ``OutOfRunSpend.raised_calls``) is
     counted in ``n_raised`` alone: it reported no usage and adds nothing (owner, 2026-10-27). A row that ledgers
-    several calls (a report's turns, ``OutOfRunSpend.calls``) counts each of them.
+    several calls (a report's turns, ``OutOfRunSpend.calls``) counts each of them. A search (a row of a provider's
+    ``query`` unit, ``OutOfRunSpend.provider_unit``: a claims re-check's) is counted in ``n_searches``, never as a
+    call; the counts of raised, unpriced and unbounded, and the sums, take it as they take a call.
 
-    :ivar n_calls: The calls.
+    :ivar n_calls: The model calls.
     :ivar n_raised: Those that raised rather than returning.
     :ivar n_unpriced: Those that returned and reported no cost; a raised call is never one.
     :ivar priced_usd: The reported cost of the priced calls, summed.
@@ -40,6 +42,7 @@ class OutOfRunSpendTotals(EvalBaseModel):
     :ivar n_unbounded: Those admitted with no ceiling (the client could not price them and no cap was enforced).
     :ivar n_budgeted: Those a report's budget admitted (``OutOfRunSpend.admitted_by``), each turn on its own price
         ceiling, which the ledger does not hold.
+    :ivar n_searches: The searches sent to a web search port.
     """
 
     n_calls: int
@@ -49,6 +52,7 @@ class OutOfRunSpendTotals(EvalBaseModel):
     ceiling_usd: float
     n_unbounded: int
     n_budgeted: int = 0
+    n_searches: int = 0
 
     @classmethod
     def of(cls, rows: Sequence[OutOfRunSpend]) -> OutOfRunSpendTotals:
@@ -58,13 +62,14 @@ class OutOfRunSpendTotals(EvalBaseModel):
         :return: Their totals.
         """
         return cls(
-            n_calls=sum(_calls(row) for row in rows),
+            n_calls=sum(_calls(row) for row in rows if row.provider_unit is None),
             n_raised=sum(_raised(row) for row in rows),
             n_unpriced=sum(_unpriced(row) for row in rows),
             priced_usd=math.fsum(_priced(row) for row in rows),
             ceiling_usd=math.fsum(row.priced_ceiling_usd for row in rows if row.priced_ceiling_usd is not None),
             n_unbounded=sum(_calls(row) for row in rows if row.priced_ceiling_usd is None and row.admitted_by is None),
             n_budgeted=sum(_calls(row) for row in rows if row.admitted_by is not None),
+            n_searches=sum(1 for row in rows if row.provider_unit is not None),
         )
 
 
@@ -170,8 +175,9 @@ def _totals_line(totals: OutOfRunSpendTotals) -> str:
     """
     floor = f", {totals.n_unpriced} unpriced (so at least)" if totals.n_unpriced else ""
     raised = f", {totals.n_raised} raised" if totals.n_raised else ""
-    reported = f"{totals.n_calls} call(s): {spell_ledger_dollars(totals.priced_usd)} reported{floor}{raised}"
-    ceilinged = totals.n_calls - totals.n_unbounded - totals.n_budgeted
+    searches = f", {totals.n_searches} search(es)" if totals.n_searches else ""
+    reported = f"{totals.n_calls} call(s){searches}: {spell_ledger_dollars(totals.priced_usd)} reported{floor}{raised}"
+    ceilinged = totals.n_calls + totals.n_searches - totals.n_unbounded - totals.n_budgeted
     admitted = [
         *([f"{ceilinged} admitted at up to {spell_ledger_dollars(totals.ceiling_usd)}"] if ceilinged else []),
         *([f"{totals.n_budgeted} admitted by a report budget"] if totals.n_budgeted else []),
@@ -211,8 +217,10 @@ def out_of_run_spend_text(report: OutOfRunSpendReport) -> str:
             unpriced = f", {row.unpriced_calls} unpriced (so at least)" if row.unpriced_calls else ""
             cost = f"{row.calls} calls: {spell_ledger_dollars(_priced(row))} reported{unpriced}"
         failed = f" {row.failure}" if row.failure else ""
+        # A search's row names the port where a call's names its model: said, so it never reads as a call.
+        made = f"{row.model} {row.provider_unit}" if row.provider_unit is not None else row.model
         lines.append(
-            f"  {row.created_at}  {row.purpose}  {row.model}  {row.outcome}{failed}  {cost} ({admitted})"
+            f"  {row.created_at}  {row.purpose}  {made}  {row.outcome}{failed}  {cost} ({admitted})"
             f"  template {row.template_id}  launch {row.launch_group_id}"
             + (f"  campaign {row.campaign_id}" if row.campaign_id is not None else "")
         )

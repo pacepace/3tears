@@ -129,13 +129,26 @@ re-check stores each claim's outcome by result and claim position, so a host can
 14. **The jobs conformance kit holds the action to a happy path** (every engine spend action has one): a graded copy of
     the sample's run, as `claim_read_repeat`'s, re-checked on the host's own port. A host running the kit with no
     `EvalHost.web_search` sees that case refused until it wires one; the CHANGELOG says so to consumers.
+15. **The reading is untracked JSON** (Critic R-8, rev-20261215T231832Z-edfa107a): `ClaimRecheckReading` has no
+    caller outside its module, so the public-API gate keeps it unexported and the surface snapshot does not hold it.
+    The CHANGELOG names the fields a host reads. Exporting it waits for a production reader of an action job's result.
+16. **One job, sized from the plan** (Critic R-4): cells are re-checked one after another; the job's wall clock is
+    180 s per claim it can check, at least the default hour, so a campaign is not stopped at an hour. Concurrency
+    across cells and keeping each cell as it finishes (a new stored document) are left out to keep the change
+    focused; a job stopped early keeps no reading, which the CHANGELOG says.
+17. **Searches priced on the port's own ceiling**: no action holds a run's rate table (`result_regrade_claims` does not
+    either), so a port priced only by a rate is refused as unpriced.
+
 
 - `packages/evals/src/threetears/evals/kernel/claims/recheck.py` (new): the re-checkable claims, a cell's worst case,
   one cell's re-check, and how each outcome reads.
 - `packages/evals/src/threetears/evals/ops/claim_rechecks.py` (new): `claim_recheck` (the job) and the reading's models.
 - `packages/evals/src/threetears/evals/actions/claim_reads.py`: the `claim_recheck` action and its happy path.
-- `schema/out_of_run_spend.py` (`provider_unit`), `schema/versioning.py` (15.36), `kernel/out_of_run.py`
-  (`admit_search`, `ledger_search`), `kernel/host/eval_host.py` (`web_search`).
+- `packages/evals/src/threetears/evals/schema/out_of_run_spend.py` (`provider_unit`),
+  `packages/evals/src/threetears/evals/schema/versioning.py` (15.36),
+  `packages/evals/src/threetears/evals/kernel/out_of_run.py` (`admit_search`, `ledger_search`),
+  `packages/evals/src/threetears/evals/kernel/host/eval_host.py` (`web_search`).
+- `packages/evals/src/threetears/evals/analysis/out_of_run_spend.py`: the report counts searches apart from calls.
 - Pins, the surface snapshot and generated docs, `MIGRATIONS.toml`, `CHANGELOG.md`; the conformance host's search port.
 - Tests (`packages/evals/tests/test_claim_recheck.py`, scripted judge and search, nothing paid): only unverifiable
   claims are searched, a claim case evidence decided never; the reading per arm; the runs' results and traces as

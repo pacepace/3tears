@@ -19,6 +19,7 @@ from typing import Any, cast
 import pytest
 from pydantic import ValidationError
 
+from threetears.evals.analysis.out_of_run_spend import out_of_run_spend_text, scope_out_of_run_spend
 from threetears.evals.analysis.claim_read import GradedCell
 from threetears.evals.actions import Caller, MountedTool, eval_catalogue, standard_tools
 from threetears.evals.kernel.claims.grading import criterion_fingerprint, criterion_steps, grade_tally
@@ -91,9 +92,13 @@ class _FakeWebJudge:
     usd_per_call: float | None = 0.001
     asked: list[str] = field(default_factory=list)
     closed: int = 0
+    #: After this many calls, each call is priced a hundredfold: a price that rose after the re-check was admitted.
+    rises_after: int | None = None
 
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
         del system, user, response_format
+        if self.usd_per_call is not None and self.rises_after is not None and len(self.asked) >= self.rises_after:
+            return self.usd_per_call * 100
         return self.usd_per_call
 
     async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> _Reply:
@@ -128,9 +133,13 @@ class _FakeWebSearch:
     usd_per_query: float | None = 0.01
     identity: str = PORT
     queries: list[str] = field(default_factory=list)
+    #: The search, counted from 1, the port fails.
+    fails_at: int | None = None
 
     async def search(self, query: str) -> WebSearchResult:
         self.queries.append(query)
+        if len(self.queries) == self.fails_at:
+            raise ConnectionError("the search port is down")
         claim = _CLAIM.search(query)
         assert claim is not None, query
         text = query if claim.group(1) == "0" else query.replace(claim.group(3), _OTHER_YEAR)
@@ -164,13 +173,33 @@ def _skipped(grade: ClaimGrade) -> ClaimGrade:
     return ClaimGrade.model_validate({**grade.model_dump(), "claims": [c.model_dump() for c in claims]})
 
 
-def _world(*, port: _FakeWebSearch | None = None, web_search: bool = True, pre_spread: bool = False) -> _World:
+def _conflicted(grade: ClaimGrade, place: int) -> ClaimGrade:
+    """``grade`` with the claim at ``place`` one case evidence both supports and contradicts: it reads unverifiable."""
+    claims = [
+        claim.model_copy(update={"evidence_conflict": True}) if at == place else claim
+        for at, claim in enumerate(grade.claims)
+    ]
+    return ClaimGrade.model_validate({**grade.model_dump(), "claims": [c.model_dump() for c in claims]})
+
+
+def _world(
+    *,
+    port: _FakeWebSearch | None = None,
+    web_search: bool = True,
+    pre_spread: bool = False,
+    verdicts: tuple[str, ...] = VERDICTS,
+    restates: tuple[int | None, ...] | None = None,
+    conflicted: int | None = None,
+    rises_after: int | None = None,
+) -> _World:
     """The toy corpus campaign graded under a claim criterion with no web budget: each run records the judge, and
     every cell holds three claims (:data:`VERDICTS`), its trace the grade and the evidence.
 
     ``pre_spread``: graded instead as a build before the web budget was spread across units stored it, under a
     criterion with a web budget: its unverifiable claims read ``skipped_cap``, its tally holds no per-unit web reach
-    (``web_units``), and its fingerprint is one today's definition does not compute."""
+    (``web_units``), and its fingerprint is one today's definition does not compute. ``verdicts`` and ``restates`` are
+    each cell's claims instead; ``conflicted`` is a claim case evidence both supports and contradicts; and
+    ``rises_after`` prices the judge's calls a hundredfold after that many."""
     fixture = off_loop(ops_fixture)
     storage = fixture.host.eval_host.storage
     criterion = CRITERION.model_copy(update={"web": WEB}) if pre_spread else CRITERION
@@ -192,8 +221,17 @@ def _world(*, port: _FakeWebSearch | None = None, web_search: bool = True, pre_s
         for result in off_loop(storage.query_eval_results_by_run, run_id, TOYHOST_SCOPE):
             shelves += 1
             cell = graded_cell(
-                run_id, f"shelf {shelves}", list(VERDICTS), case_id=result.test_case_id, fingerprint=fingerprint
+                run_id,
+                f"shelf {shelves}",
+                list(verdicts),
+                case_id=result.test_case_id,
+                restates=restates,
+                fingerprint=fingerprint,
             )
+            if conflicted is not None:
+                cell = GradedCell(
+                    cell.run_id, cell.result_id, cell.case_id, _conflicted(cell.grade, conflicted), cell.evidence
+                )
             if pre_spread:
                 cell = GradedCell(cell.run_id, cell.result_id, cell.case_id, _skipped(cell.grade), cell.evidence)
             trace = EvalTrace(
@@ -218,7 +256,7 @@ def _world(*, port: _FakeWebSearch | None = None, web_search: bool = True, pre_s
     judges: list[_FakeWebJudge] = []
 
     def clients(role: str, model: str | None, *, temperature: float | None = None) -> _FakeWebJudge:
-        client = _FakeWebJudge(model_name=model or JUDGE)
+        client = _FakeWebJudge(model_name=model or JUDGE, rises_after=rises_after)
         judges.append(client)
         return client
 
@@ -333,6 +371,68 @@ async def test_a_recheck_reads_a_grade_stored_before_the_web_budget_was_spread_a
         cell["supported"] == [0] and cell["contradicted"] == [2] for cell in reading["cells"]
     ), "a claim its run's budget skipped is asked about"
     assert _stored(world) == before, "nothing stored is rewritten"
+
+
+async def test_a_claim_case_evidence_disputes_or_one_restating_another_is_not_asked_about() -> None:
+    # Claim 2 is in conflict (case evidence both ways); claim 3 restates claim 0. Both read unverifiable.
+    world = _world(
+        verdicts=("unverifiable", "supported", "unverifiable", "unverifiable"),
+        restates=(None, None, None, 0),
+        conflicted=2,
+    )
+
+    reading = await _reading(world)
+
+    cells = reading["cells"]
+    assert cells and all(
+        (cell["supported"], cell["contradicted"], cell["skipped"]) == ([0], [], []) for cell in cells
+    ), "only the claim neither disputed nor a restatement is asked about"
+    assert not any(re.search(r"Pamphlet [23] ", query) for query in world.port.queries)
+    assert all(arm["claims"] == arm["cells"] for arm in reading["arms"])
+
+
+async def test_a_port_failing_a_search_loses_that_cells_claims_left_and_ledgers_the_search_as_raised() -> None:
+    world = _world(port=_FakeWebSearch(fails_at=2))
+
+    reading = await _reading(world)
+
+    first, *rest = reading["cells"]
+    # The first cell's second search fails: the claim checked first stands, the one it struck is lost.
+    decided = first["supported"] + first["contradicted"]
+    assert (len(decided), len(first["lost"]), first["loss"]) == (1, 1, "port_error"), first
+    assert sorted(decided + first["lost"]) == [0, 2]
+    assert rest and all(cell["supported"] == [0] and cell["contradicted"] == [2] for cell in rest), "its cell alone"
+    spends = off_loop(world.host.eval_host.storage.query_out_of_run_spend, TOYHOST_SCOPE)
+    raised = [spend for spend in spends if spend.outcome == "raised"]
+    assert [(spend.provider_unit, spend.failure) for spend in raised] == [("query", "ConnectionError")]
+    assert reading["searches"] == len(world.port.queries)
+
+
+async def test_a_call_priced_past_its_cells_worst_case_once_admitted_leaves_the_claims_left_skipped() -> None:
+    # Two calls a claim: after the first claim's, the judge's price rises past what its cell was admitted at.
+    world = _world(rises_after=2)
+
+    reading = await _reading(world)
+
+    first, *rest = reading["cells"]
+    decided = first["supported"] + first["contradicted"]
+    assert (len(decided), len(first["skipped"]), first["loss"]) == (1, 1, None), "a budget's stop, no loss"
+    assert rest and all((cell["skipped"], cell["loss"]) == ([0, 2], None) for cell in rest), "the price stays risen"
+    assert reading["calls"] == 2, "the first claim's query and verdict calls alone were sent"
+    spends = off_loop(world.host.eval_host.storage.query_out_of_run_spend, TOYHOST_SCOPE)
+    assert len([spend for spend in spends if spend.provider_unit is None]) == reading["calls"], "nothing unsent"
+
+
+async def test_the_out_of_run_spend_report_counts_a_rechecks_searches_apart_from_its_calls() -> None:
+    world = _world()
+    reading = await _reading(world)
+
+    report = off_loop(scope_out_of_run_spend, world.host.eval_host, TOYHOST_SCOPE)
+
+    assert (report.totals.n_calls, report.totals.n_searches) == (reading["calls"], reading["searches"])
+    text = out_of_run_spend_text(report)
+    assert f"{reading['calls']} call(s), {reading['searches']} search(es)" in text, text
+    assert f"{PORT} query" in text
 
 
 async def test_a_budget_reaching_fewer_claims_than_a_cell_holds_leaves_the_rest_unverifiable_and_skipped() -> None:

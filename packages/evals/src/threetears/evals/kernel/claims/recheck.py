@@ -22,10 +22,13 @@ Engine-internal: nothing here is exported.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Final, Literal
 
 from threetears.evals.kernel.claims.extraction import ExtractedClaim
+from threetears.evals.kernel.errors import ValidationFailedError
+from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.kernel.claims.web import Search, WebCheck, WebChecker
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.schema.claims import Segment
@@ -82,6 +85,45 @@ def recheck_ceiling(
     )
     held = WebChecker(checker.client, budget=budget, repairs=checker.repairs, guidance=checker.guidance)
     return held.price_ceiling(segments, query_usd=query_usd)
+
+
+def refuse_recheck_above_host_cap(max_usd: float, host_cap_usd: float | None) -> None:
+    """Refuse a re-check whose own cap is above the host's out-of-run cap.
+
+    :param max_usd: The most the re-check may spend.
+    :param host_cap_usd: The host's out-of-run cap; None where it enforces none, and nothing is refused.
+    :raises ValidationFailedError: ``max_usd`` is above ``host_cap_usd``.
+    """
+    if host_cap_usd is not None and max_usd > host_cap_usd:
+        raise ValidationFailedError(
+            f"max_recheck_cost_usd ${max_usd} is above the host's out-of-run cap ${round_half_even(host_cap_usd, 2)}",
+            remedy="name a max_recheck_cost_usd at or below the host's out-of-run cap",
+        )
+
+
+def refuse_recheck_past_max(ceilings: Sequence[float | None], max_usd: float, *, what: str, port: str) -> None:
+    """Refuse, before any call or search, a re-check a cell's worst case cannot be priced for, or whose cells' worst
+    cases together pass its own cap: unknown is not $0.
+
+    :param ceilings: Each cell's worst case (:func:`recheck_ceiling`); None where it could not be priced.
+    :param max_usd: The most the re-check may spend.
+    :param what: The re-check, as a refusal names it.
+    :param port: The search port's identity.
+    :raises ValidationFailedError: An unpriced cell, or ceilings past ``max_usd``.
+    """
+    if None in ceilings:
+        raise ValidationFailedError(
+            f"{what} cannot be priced before it is made: the judge's client cannot bound what a call costs, or the "
+            f"search port {port!r} what a search does. Nothing was called",
+            remedy="give the host's client a rate for the judge's model and the port a price ceiling",
+        )
+    worst = math.fsum(c for c in ceilings if c is not None)
+    if worst > max_usd:
+        raise ValidationFailedError(
+            f"{what} is priced at up to ${round_half_even(worst, 4)} under the web budget named, above "
+            f"max_recheck_cost_usd ${max_usd}. Nothing was called",
+            remedy="a smaller web budget, a cheaper judge, fewer runs, or a larger max_recheck_cost_usd",
+        )
 
 
 async def recheck_cell(checker: WebChecker, grade: ClaimGrade, positions: Sequence[int], *, search: Search) -> WebCheck:
