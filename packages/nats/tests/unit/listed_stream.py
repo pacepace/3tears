@@ -6,6 +6,7 @@ load (``threetears.nats._stream_listing``), so a listing that would create one i
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +15,12 @@ from nats.js.errors import KeyNotFoundError, NotFoundError
 
 #: the server's cap on the subjects one ``STREAM.INFO`` answer carries (``JSMaxSubjectDetails``)
 SERVER_SUBJECTS_CAP = 100_000
+
+# _SERVER_SIDE: what the server does for an answer (match every subject of the stream, encode a page of up to
+# SERVER_SUBJECTS_CAP) runs on a thread, as it runs in the server's process, never in the turn of the caller's loop the
+# loop-stall gate times. Why (pool run, brooks-14th-mbp at a load of 75 on 18 CPUs, 2026-12-16): done in the caller's
+# turn, this stand-in's match of 100,003 subjects was 0.106 s of a 0.269 s turn, past the gate's 0.265 s, in
+# test_names_past_the_servers_subject_cap_are_read_from_the_next_page; the listing's own share was the rest
 
 
 def _matches(subject: str, pattern: str) -> bool:
@@ -63,10 +70,9 @@ class ListedStream:
     async def stream_info(self, name: str, subjects_filter: str | None = None) -> Any:
         assert name == self.stream
         self.infos.append((subjects_filter, 0))
-        return SimpleNamespace(
-            state=SimpleNamespace(subjects=self._subjects(subjects_filter, 0)),
-            config=SimpleNamespace(allow_direct=True),
-        )
+        # the server's work (its match of every subject), never the caller's loop turn (_SERVER_SIDE)
+        subjects = await asyncio.to_thread(self._subjects, subjects_filter, 0)
+        return SimpleNamespace(state=SimpleNamespace(subjects=subjects), config=SimpleNamespace(allow_direct=True))
 
     async def get_last_msg(self, stream: str, subject: str, *, direct: bool = False) -> Any:
         assert stream == self.stream and direct, "a listing reads by subject-carried DIRECT.GET"
@@ -88,15 +94,15 @@ class ListedStream:
         assert str(subject.path) == f"$JS.API.STREAM.INFO.{self.stream}", subject
         asked = json.loads(payload)
         self.infos.append((asked["subjects_filter"], int(asked["offset"])))
-        matching = [s for s in self._latest if _matches(s, asked["subjects_filter"])]
-        page = dict.fromkeys(matching[int(asked["offset"]) : int(asked["offset"]) + SERVER_SUBJECTS_CAP], self._held)
+        # the server's work (its match of every subject, the page encoded), never the caller's loop turn (_SERVER_SIDE)
+        return await asyncio.to_thread(self._page, asked["subjects_filter"], int(asked["offset"]))
+
+    def _page(self, subjects_filter: str, offset: int) -> bytes:
+        """the ``STREAM.INFO`` answer the server sends for a page from ``offset``, encoded."""
+        matching = [s for s in self._latest if _matches(s, subjects_filter)]
+        page = dict.fromkeys(matching[offset : offset + SERVER_SUBJECTS_CAP], self._held)
         return json.dumps(
-            {
-                "state": {"subjects": page},
-                "total": len(matching),
-                "offset": asked["offset"],
-                "limit": SERVER_SUBJECTS_CAP,
-            }
+            {"state": {"subjects": page}, "total": len(matching), "offset": offset, "limit": SERVER_SUBJECTS_CAP}
         ).encode()
 
 
