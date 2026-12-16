@@ -774,7 +774,8 @@ def _recorded_apparatus(
             f"run {run.id} names judge {run.judge_model!r} and kind {run.candidate_kind!r} declares nothing a judge "
             "reads; a run naming a judge claims every cell was scored by it"
         )
-    dims = recorded_judged_dims(run, template, judged_artifact)
+    # The cell's unit dimensions are asked in the same judge phase, so a config one recorded is loaded with the dims'.
+    dims = [*recorded_judged_dims(run, template, judged_artifact), *(dim.name for dim in template.unit_rubric)]
     return template, recorded_judge_configs(storage, run, dims, run.scope_id)
 
 

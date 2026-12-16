@@ -27,6 +27,20 @@ already cuts. Author a judge case on a unit dimension from both strings `unit_ju
 as the output and its `case_material` as the case material: a case over the cell's case material alone asks another
 question once the cell carries a unit material.
 
+### evals: a run whose template declares unit dimensions can be re-judged
+
+**Fixed:** a launch records the judge of each unit dimension (`EvalTemplate.unit_rubric`, #1552) beside the rubric
+dimensions' on `EvalRun.effective_judges`, and everything that rebuilds a stored cell's judge call refused such a run,
+taking the unit dimension for a dimension its cells are not scored on. So on a launched run with a unit dimension no
+failed rubric dimension could be re-judged or re-graded, no judge repeat, second judge, temperature comparison or judge
+case freeze could read it, a person's rating of one of its results was stored without what was rated
+(`CalibrationRating.rated_withheld`), and a witnessed run judged against such a template could record no cell. Each now
+reads the rubric dimensions as it always did and leaves the unit dimensions alone, and a witnessed cell's unit
+dimensions are judged by the configs its run recorded.
+
+**Consumers:** nothing to change. A rating stored without its content on such a run stays as it was stored; the same
+person rating the result again stores it with its content.
+
 ### evals: a seeded judge case on a unit dimension is written
 
 **Fixed:** the definition seed withheld every corpus judge case whose criterion is a unit dimension

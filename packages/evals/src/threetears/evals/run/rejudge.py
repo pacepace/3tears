@@ -1235,7 +1235,10 @@ def judged_template(storage: JudgeInputStore, run: EvalRun, scope_id: str) -> Ev
 
 
 def recorded_judged_dims(run: EvalRun, template: EvalTemplate, judged_artifact: JudgedArtifact) -> list[str]:
-    """Every dim a cell of this kind is judged on under the run's recorded attribution, in judge-phase order.
+    """Every dim a cell of this kind is judged on once, whole, under the run's recorded attribution, in judge-phase order.
+
+    A template's unit dimensions are recorded beside them, since a launch asks their judge too, and are not among them:
+    they are asked once per unit, and no reader of this asks a unit's call again.
 
     :param run: The run, whose ``effective_judges`` a caller has checked is recorded.
     :param template: Its template.
@@ -1247,7 +1250,7 @@ def recorded_judged_dims(run: EvalRun, template: EvalTemplate, judged_artifact: 
     # attributed judges by, so a run that recorded a judge for a dim outside it is refused.
     order = scored_dim_ids([dim.name for dim in template.rubric], judged_artifact)
     recorded = run.effective_judges or {}
-    if strays := sorted(set(recorded) - set(order)):
+    if strays := sorted(set(recorded) - set(order) - {dim.name for dim in template.unit_rubric}):
         raise ValidationFailedError(
             f"run '{run.id}' judged {', '.join(strays)}, which a {judged_artifact.value} cell of its "
             "template is not scored on",
