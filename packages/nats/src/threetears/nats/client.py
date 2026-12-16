@@ -6452,6 +6452,16 @@ class NatsClient:
             self._buckets = MappingProxyType({**self._buckets, full_name: bucket})
         return bucket
 
+    @property
+    def reconnect_signal(self) -> ReconnectSignal:
+        """the signal every reconnect of this client's current connection fires: a read whose consumer acknowledges
+        nothing takes it, so it hears of the deliveries a reconnect lost (:meth:`NatsChangeLog.records_after`).
+
+        :return: the signal
+        :rtype: ReconnectSignal
+        """
+        return self._reconnect_signal
+
     def change_log(self, name: str) -> NatsChangeLog:
         """bind the change log named ``name``: a KV-shaped stream whose every key keeps its history.
 

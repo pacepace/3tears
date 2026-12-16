@@ -21,6 +21,21 @@ reset. Verdicts are unchanged but for one tightening (a span the log aged past w
 reset was vouched from the list; it now refuses, as the log's walk always did); the check over 105,374 cleanup records
 now reads 64 log records (the tail) where it read all of them.
 
+### nats: a change log read never waits forever and never drops a record
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16, roll 11: two reports pods each read ~100k records (~64 MiB) of one
+key range at once through `NatsChangeLog.records_after`; the server cut both connections at 11:35:39 at its
+per-connection `max_pending` of 64 MiB ("Slow Consumer Detected"), the clients reconnected in 0.5 s, the records in
+flight were lost, and each read waited forever, with no log line, on its surviving consumer's heartbeats).
+`records_after`'s consumer is now flow controlled, so the server holds at most its window unread for the read (2 MiB at
+first, at most 32 MiB in nats-server 2.14.2, under the 64 MiB cut); its flow control requests are answered (through
+`allow_responses`, which every pod grant carries; no new grant). A consumer that ends short -- the client reconnected
+(the read now takes the client's reconnect signal, new `NatsClient.reconnect_signal`), a delivery number was skipped,
+a heartbeat names a delivery that never came, or nothing was delivered for three heartbeats (15 s) -- is replaced by
+one reading from just past the last record taken; three in a row that take nothing (a refused reopen counts, tried
+again after 1 s) raise `KvError` "... ended early", naming the log, the key and how many records it read through which
+sequence. Records, order, the stop at `upto` and the absent-log errors are unchanged.
+
 ### core: a file set's live chain records the data version its rows were read at
 
 **Added** (owner-approved, cobalt dev 2026-12-16: on roll 10 both replicas pinned data version 30151; recent_updates,
