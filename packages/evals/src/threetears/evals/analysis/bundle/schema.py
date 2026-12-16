@@ -2294,7 +2294,8 @@ class ComparisonFamily(EvalDocumentModel):
     aspect: str | None = Field(
         min_length=1,
         description=(
-            "The aspect whose question this family serves. None for the exploratory family an aspect asked no "
+            "The aspect whose question this family serves, the leads beside its declared primary readings "
+            "(`MultipleComparisons.exploratory`) included. None for the family an aspect asked no "
             "question gets: every comparison it holds, on every reading on a merit "
             "axis, corrected as one — so a chance difference is no more a finding for an aspect that asked nothing "
             "than for one that asked."
@@ -2474,13 +2475,15 @@ class FloorContrast(EvalDocumentModel):
 
 
 class MultipleComparisons(EvalDocumentModel):
-    """The aspect's comparisons, corrected as one family: its question's, or the exploratory one over every reading."""
+    """The aspect's comparisons: its question's family, or, asked none, one family over every reading; and, where its
+    design declares primary readings, the question's other readings in a family of their own (:attr:`exploratory`)."""
 
     families: list[ComparisonFamily] = Field(
         default_factory=list,
         description=(
-            "The aspect's one family: its question's, where one is asked, else one exploratory "
-            "family over every reading (`aspect` None). Empty only with `withheld` set."
+            "The aspect's one deciding family: its question's, where one is asked (with primary readings declared, "
+            "those alone), else one exploratory family over every reading (`aspect` None). Empty only with "
+            "`withheld` set."
         ),
     )
     withheld: str | None = Field(
@@ -3798,7 +3801,8 @@ class AnalysisContextBundle(EvalDocumentModel):
         description=(
             "Each contrast tested against the control on every reading the aspect's question asks about, per rig, "
             "with Holm correction inside the family: the family's size, each comparison's adjusted p and "
-            "the verdict read off it. A separation stands only where its verdict says so."
+            "the verdict read off it. A separation stands only where its verdict says so. Where the aspect's design "
+            "declares primary readings, `families` holds those alone and `exploratory` the rest, corrected apart."
         ),
     )
     guardrails: GuardrailReadings = Field(

@@ -472,7 +472,7 @@ def create_campaign(
     ]
     declared = any(aspect.design is not None for aspect in aspects)
     _refuse_an_unsaid_kind(declared=declared, exploratory=exploratory)
-    if not declared and (authored.question or authored.floors or authored.margins or authored.primary_readings):
+    if not declared and (authored.question or authored.floors or authored.margins):
         raise ValidationFailedError(
             "an exploratory campaign declares no question, floor or margin: each is read against a declared design, "
             "and no aspect of this one declares a design",

@@ -228,11 +228,22 @@ def _rescored(result: EvalResult, score: int) -> EvalResult:
 
 
 def _bundle(
-    *, repeated: bool = True, served: str | None = None, control: bool = True, sample: SampleKind | None = "random"
+    *,
+    repeated: bool = True,
+    served: str | None = None,
+    control: bool = True,
+    sample: SampleKind | None = "random",
+    primary: tuple[str, ...] = (),
 ) -> AnalysisContextBundle:
     """The toy campaign with its first batch as the control, its scores varied by case on the control's side (so the
-    per-case differences have spread), and, when ``repeated``, every result re-read: one in three moved by one step."""
+    per-case differences have spread), and, when ``repeated``, every result re-read: one in three moved by one step.
+    ``primary`` are the primary readings its design declares, so the judged contrast is a lead unless named."""
     campaign, toy = toyhost_campaign()
+    if primary:
+        (aspect,) = campaign.aspects
+        assert aspect.design is not None
+        designed = aspect.design.model_copy(update={"primary_readings": list(primary)})
+        campaign = campaign.model_copy(update={"aspects": [aspect.model_copy(update={"design": designed})]})
     runs = toy.load_eval_runs(campaign.run_ids, TOYHOST_SCOPE)
     results_by_run: dict[str, list[EvalResult]] = {}
     for position, run in enumerate(runs):
@@ -297,6 +308,14 @@ class TestTheBundleFillsTheJudgesTable:
         assert judged.test == "paired" and judged.rescore_share is not None
         low, high = judged.rescore_share
         assert 0.0 <= low <= high
+
+    def test_a_judged_lead_beside_declared_primary_readings_carries_its_share_too(self) -> None:
+        """The leads are stated on the page as the decision's contrasts are, so a judged one carries its share."""
+        bundle = _bundle(primary=("field_accuracy",))
+        exploratory = bundle.multiple_comparisons.exploratory
+        assert exploratory is not None
+        (judged,) = [comparison for comparison in exploratory.comparisons if comparison.reading == "judged"]
+        assert judged.test == "paired" and judged.rescore_share is not None
 
     def test_the_figures_are_in_the_judge_s_table_only(self) -> None:
         bundle = _bundle()

@@ -32,6 +32,9 @@ from threetears.evals.analysis import AnalysisContextBundle, ComparisonFamily, a
 from threetears.evals.analysis.report.aspect.contrasts import contrast_rows
 from threetears.evals.analysis.report.blocks import DisclosureBlock, TableBlock
 from threetears.evals.analysis.report.build import build_code_only_report
+from threetears.evals.analysis.bundle.confounds import confound_catalog
+from threetears.evals.analysis.campaign_readings import campaign_readings
+from threetears.evals.analysis.bundle.schema import Confound
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.actions import ActionOutcome, MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis.campaigns import add_runs_to_campaign, create_campaign, set_campaign_control
@@ -82,14 +85,37 @@ def _bundle(
     merit_axes: list[MeritAxis] | None = None,
     asked_after_runs: bool = False,
     graded: bool = False,
+    planned_looks: int | None = None,
 ) -> AnalysisContextBundle:
     """A control and one contrast over twelve cases, scored on one capability dimension per entry of ``differences``
     (the control 3 everywhere, the contrast 3 plus the difference), under the question "is the contrast better?" asked
     before the runs (a day after the last, with ``asked_after_runs``), its design declaring ``primary``.
 
     ``graded`` gives each result the toy host's goal-state check and code-graded measures too: the contrast passes the
-    check on every case and the control on three (:data:`CHECK_PASSES`), field accuracy differs by noise, and the
-    contrast costs a cent less a document."""
+    check on every case and the control on three (:data:`CHECK_PASSES`), field accuracy spreads widely by case and
+    moves by under a point on the contrast, and the contrast costs a cent less a document; only the control's results
+    carry a manual review rate; the 95th-percentile extraction time is 3.0 ms on every control case and 3.5 on every
+    contrast case. ``planned_looks`` is the design's plan of looks."""
+    return _declared_bundle(
+        differences,
+        primary=primary,
+        merit_axes=merit_axes,
+        asked_after_runs=asked_after_runs,
+        graded=graded,
+        planned_looks=planned_looks,
+    )[1]
+
+
+def _declared_bundle(
+    differences: Sequence[Sequence[int]],
+    *,
+    primary: Sequence[str] = (),
+    merit_axes: list[MeritAxis] | None = None,
+    asked_after_runs: bool = False,
+    graded: bool = False,
+    planned_looks: int | None = None,
+) -> tuple[EvalCampaign, AnalysisContextBundle]:
+    """:func:`_bundle`'s campaign, and its bundle."""
     runs = []
     results: dict[str, list[EvalResult]] = {}
     for model in (CONTROL, CONTRAST):
@@ -109,9 +135,15 @@ def _bundle(
                 ),
                 host_measures=(
                     {
-                        "field_accuracy": 0.8 + 0.05 * NOISE[case] * (model == CONTRAST),
+                        # Levels spread wide and a change held narrow, so the change's own interval sets its places.
+                        "field_accuracy": 0.5
+                        + 0.3 * NOISE[case]
+                        + (0.004 + 0.001 * (case % 3 - 1)) * (model == CONTRAST),
                         "cost_per_document_usd": (0.0475 - 0.01 * (model == CONTRAST))
                         * (1 + 0.04 * NOISE[case] * (model == CONTRAST)),
+                        # The same on every case of an arm: intervals of no width, so places come from figures.
+                        "p95_extract_ms": 3.5 if model == CONTRAST else 3.0,
+                        **({"manual_review_rate": 0.1 + 0.05 * NOISE[case]} if model == CONTROL else {}),
                     }
                     if graded
                     else {}
@@ -135,7 +167,9 @@ def _bundle(
     campaign = make_aspect_campaign(
         label="b",
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=merit_axes or ["quality"], primary_readings=list(primary)),
+        design=minimal_aspect_design(
+            merit_axes=merit_axes or ["quality"], primary_readings=list(primary), planned_looks=planned_looks
+        ),
         question="is the contrast better?",
         asked_at=asked,
         control=CampaignArm(
@@ -150,7 +184,7 @@ def _bundle(
         subject_id=runs[0].subject_snapshot.subject_id,
         subject_kind="s",
     )
-    return assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=toyhost_profile())
+    return campaign, assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=toyhost_profile())
 
 
 def _decision(bundle: AnalysisContextBundle) -> ComparisonFamily:
@@ -282,6 +316,82 @@ class TestThePage:
         assert forms.change_money("cost_per_document_usd", "measure") is not None
         places = forms.contrast_places("field_accuracy", "measure")
         assert places is not None and places.change is not None
+
+    def test_a_lead_s_places_are_the_ones_it_would_read_at_were_it_primary(self) -> None:
+        """Its own interval joins its reading's set as a decision contrast's does, so declaring it primary or not moves
+        none of its figures' places. A judged reading's set holds only its changes' widths, so a narrow lead read
+        without its own would fall back to places read off its figures."""
+        narrow = (1,) + (0,) * 11
+        as_lead = PageForms.of_bundle(_bundle([BORDERLINE, narrow], primary=[_dim(0)]))
+        as_primary = PageForms.of_bundle(_bundle([BORDERLINE, narrow], primary=[_dim(0), _dim(1)]))
+
+        assert as_lead.contrast_places(_dim(1), "judged") == as_primary.contrast_places(_dim(1), "judged")
+
+    def test_the_page_says_a_lead_s_equivalence_went_untested(self) -> None:
+        """The notes explaining the contrasts tables read the leads' table too: a lead cost with a margin and no range
+        is named as untested for equivalence, as a decision contrast is."""
+        bundle = _bundle([], primary=["passed"], merit_axes=["quality", "cost"], graded=True)
+        report = build_code_only_report(bundle, assembled_at="2026-12-15T00:00:00Z")
+
+        notes = [block.text for block in report.blocks if isinstance(block, DisclosureBlock)]
+        assert any(text.startswith("Equivalence untested on Cost per document") for text in notes), notes
+
+    def test_the_page_lists_a_lead_with_no_margin_and_one_no_trial_of_an_arm_carried(self) -> None:
+        """The leads are counted where the decision's contrasts are: field accuracy, tested with no margin, is in the
+        no-margin table, and the manual review rate, which the contrast never carried, in the methods' readings not
+        shown."""
+        bundle = _bundle([], primary=["passed"], merit_axes=["quality", "cost", "reliability"], graded=True)
+        report = build_code_only_report(bundle, assembled_at="2026-12-15T00:00:00Z")
+        tables = {block.name: block for block in report.blocks if isinstance(block, TableBlock)}
+
+        assert "Field accuracy" in {row["reading"].value for row in tables["no_margin"].rows}
+        methods = {row["item"].value: row["value"].value for row in tables["methods"].rows}
+        assert methods["Readings not shown"] == "1 carried by no trial: Manual review rate"
+
+    def test_a_plan_of_looks_the_leads_went_past_is_stated_for_them(self) -> None:
+        """The leads' intervals hold at their own family's level, so where their plan of looks is not kept the page
+        says so for them, naming them, as it does for the decision's."""
+        bundle = _bundle(_TEN, primary=[_dim(0)], planned_looks=2)
+        assert bundle.reading_scope.looks is not None
+        past = bundle.reading_scope.looks.model_copy(update={"taken": 3, "recorded": True, "evidence_changes": None})
+        bundle = bundle.model_copy(update={"reading_scope": bundle.reading_scope.model_copy(update={"looks": past})})
+        report = build_code_only_report(bundle, assembled_at="2026-12-15T00:00:00Z")
+
+        notes = [block.text for block in report.blocks if isinstance(block, DisclosureBlock)]
+        (leads,) = [text for text in notes if text.startswith("95% (adjusted for 10 comparisons) is the level")]
+        assert "extraction d9 (judged) and Pass rate had is 3, past the plan" in leads
+
+    def test_the_campaign_code_page_reads_a_lead_at_the_aspect_page_s_places(self) -> None:
+        """A lead's change is among the figures the code page sets its places from, as the aspect page's is: the
+        extraction time, the same on every case of an arm, has intervals of no width, so its places come from its
+        figures, and its change (0.5 ms) needs a decimal its levels (3.0 and 3.5 ms) do not."""
+        campaign, bundle = _declared_bundle([], primary=["passed"], merit_axes=["quality", "latency"], graded=True)
+        reports = {bundle.aspect: build_code_only_report(bundle, assembled_at="2026-12-15T00:00:00Z")}
+        readings = campaign_readings(campaign, {bundle.aspect: bundle}, arms=campaign.arms)
+
+        code = PageForms.of_campaign(readings, reports).contrast_places("p95_extract_ms", "measure")
+        aspect = PageForms.of_bundle(bundle).contrast_places("p95_extract_ms", "measure")
+        assert code is not None and code == aspect
+
+    def test_a_confound_only_a_lead_carries_is_in_the_catalog(self) -> None:
+        bundle = _bundle([], primary=["passed"], graded=True)
+        leads = bundle.multiple_comparisons.exploratory
+        assert leads is not None
+        confounded = [
+            comparison.model_copy(
+                update={"mechanism_confounds": [Confound(dimension="served_model:judge", kind="served_model")]}
+            )
+            for comparison in leads.comparisons
+        ]
+        marked = bundle.model_copy(
+            update={
+                "multiple_comparisons": bundle.multiple_comparisons.model_copy(
+                    update={"exploratory": leads.model_copy(update={"comparisons": confounded})}
+                )
+            }
+        )
+
+        assert "served_model:judge" in confound_catalog(marked, profile=toyhost_profile())
 
 
 class TestTiming:
@@ -517,8 +627,13 @@ class TestSetOnAFinishedRound:
         assert set(_readings(bundle.multiple_comparisons.exploratory)) == set(_readings(_decision(before))) - {_PRIMARY}
 
         report = build_code_only_report(bundle, assembled_at=utc_now_iso())
-        said = " ".join(block.text for block in report.blocks if isinstance(block, DisclosureBlock))
-        assert "primary reading" in said, said
+        timing = [
+            block.text for block in report.blocks if isinstance(block, DisclosureBlock) and block.source == "timing"
+        ]
+        assert timing == [
+            f"The primary reading on {fixture.campaign.behavior} was set after the results there existed, so it was "
+            "not fixed in advance."
+        ]
 
     async def test_the_source_campaign_is_left_as_it_was(self) -> None:
         fixture = off_loop(ops_fixture)

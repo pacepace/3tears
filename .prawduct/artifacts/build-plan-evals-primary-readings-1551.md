@@ -77,8 +77,15 @@ pre-registered single reading would separate.
     file alone). The coordinating session re-certifies (`packages/evals/scripts/certify_stats.py`) when it lands the
     evals line, before any tag or consumer pin; this branch does not.
 13. **Every comparison the bundle states is enumerated through one accessor.** `MultipleComparisons.stated_families()`
-    yields the decision family and then the exploratory one, for what states, formats or fills in a comparison (the
-    page's number forms, the judge's re-score noise, the confound catalog); a decider reads `families` alone.
+    yields the decision family and then the exploratory one, for what states or explains a comparison (the page's
+    number forms and number sets, the confound catalog, the contrasts section's plan-of-looks and equivalence notes,
+    the methods' uncarried and no-margin lists); a decider reads `families` alone. The one writer, the judge's
+    re-score noise (`with_rescore_noise`), fills both families directly, since it rebuilds the model. `contrast_rows`
+    stays on `families`: only the quick path reads it, and the quick path declares no primary readings. The campaign
+    code page's per-aspect `compared` list (`PageForms.of_campaign`) reads `stated_families()` too: where a lead's
+    intervals have no width its places come from its figures, and its change can need a decimal its levels do not
+    (3.0 and 3.5 ms, a change of 0.5), so without the leads the code page would print it at other places than the
+    aspect page.
 14. **The measure rule is shared, not restated.** `kernel.declaration.family_measure` is the one predicate for which
     measures a question's family may hold; the family (`_family_readings`) and the primary-readings gate both read it.
 15. **Primary readings set on a finished round: path C, the coordinator's call 2026-12-15, satisfying #1551's

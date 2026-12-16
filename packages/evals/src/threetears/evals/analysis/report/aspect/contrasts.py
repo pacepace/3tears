@@ -680,13 +680,15 @@ def _unkept(bundle: AnalysisContextBundle, family: ComparisonFamily) -> UnkeptPl
     return plan_unshown(bundle.reading_scope.looks, tests)
 
 
-def _plan_lines(bundle: AnalysisContextBundle, surface: DecisionSurface, forms: PageForms) -> list[str]:
-    """Per family whose plan of looks is not shown to hold its level (:func:`_unkept`), the sentence stating that level
-    with its condition (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_condition`): within the plan,
-    the readings whose test is not shown to keep it; past the plan, or with more looks possible, every reading of the
-    family."""
+def _plan_lines(
+    bundle: AnalysisContextBundle, surface: DecisionSurface, forms: PageForms, families: Sequence[ComparisonFamily]
+) -> list[str]:
+    """Per family of ``families`` (a table's) whose plan of looks is not shown to hold its level (:func:`_unkept`),
+    the sentence stating that level with its condition
+    (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_condition`): within the plan, the readings whose
+    test is not shown to keep it; past the plan, or with more looks possible, every reading of the family."""
     lines = []
-    for family in bundle.multiple_comparisons.families:
+    for family in families:
         if (unkept := _unkept(bundle, family)) is None:
             continue
         named = [
@@ -1119,6 +1121,9 @@ def _comparison_blocks(
     if shown:
         blocks += _contrasts_tables(bundle, comparisons.families, laid, arm, forms)
     blocks.extend(_note(disclosure_words(family.disclosure)) for family in comparisons.families)
+    # The decision's plan sentence follows its own table's notes, before the leads' table and theirs.
+    if shown:
+        blocks.extend(_note(line) for line in _plan_lines(bundle, surface, forms, comparisons.families))
     if comparisons.exploratory is not None:
         leads = _contrast_table_rows(
             bundle, surface, [comparisons.exploratory], leads_read, charts, rulers, forms, exploratory=True
@@ -1126,6 +1131,8 @@ def _comparison_blocks(
         bracketed |= leads.bracketed
         if leads.shown:
             blocks += _contrasts_tables(bundle, [comparisons.exploratory], leads, arm, forms, exploratory=True)
+            # The leads' intervals hold at their own family's level, so an unkept plan is stated for them too.
+            blocks.extend(_note(line) for line in _plan_lines(bundle, surface, forms, [comparisons.exploratory]))
         if leads.under:
             blocks.append(
                 DisclosureBlock(
@@ -1139,8 +1146,6 @@ def _comparison_blocks(
                 )
             )
         blocks.append(_note(disclosure_words(comparisons.exploratory.disclosure)))
-    if shown:
-        blocks.extend(_note(line) for line in _plan_lines(bundle, surface, forms))
     if bracketed:
         blocks.append(_note(BRACKET_NOTE))
     unranged = sorted(
@@ -1151,7 +1156,7 @@ def _comparison_blocks(
                 comparison.reading,
                 declared=bundle.reading_label(comparison.name, comparison.reading),
             )
-            for family in comparisons.families
+            for family in comparisons.stated_families()
             for comparison in family.comparisons
             if comparison.equivalence_untested_reason is not None
         }
@@ -1244,7 +1249,8 @@ def contrast_rows(
     forms: PageForms | None = None,
     arm_labels: Mapping[str, str] | None = None,
 ) -> list[dict[str, CellValue]]:
-    """Every contrast the bundle tested against the control, one row each, in :func:`contrast_verdicts`' order.
+    """Every contrast the bundle's deciding families tested against the control, one row each, in
+    :func:`contrast_verdicts`' order: never a lead beside declared primary readings (``MultipleComparisons.exploratory``).
 
     The page shows only the contrasts that can resolve; a program reads them all here. A contrast with a side under
     the case floor states no change, interval, effect size or p: on so few cases a rate states none. Every figure

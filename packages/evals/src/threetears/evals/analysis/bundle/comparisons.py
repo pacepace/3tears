@@ -1391,7 +1391,7 @@ def _corrected_family(
     to the interval's level, so the interval excludes zero exactly where the p clears α/m; the interval rule only
     removes separations, so the family's error stays at α.
 
-    :param aspect: The aspect whose question the family serves, or None for the exploratory family.
+    :param aspect: The aspect whose question the family serves, or None for the family of an aspect asked no question.
     :param axes: The question's merit axes.
     :param tested: The family's comparisons, tested and uncorrected.
     **On a quick-path comparison** (``rereadable``) a comparison the mixture bet read (``bet_samples``) takes its p, its
@@ -1749,8 +1749,9 @@ def multiple_comparisons(
     a hypothesis the question asks and its family grows by one, every adjusted p in it moving with it, so a gate and a
     campaign's verdicts read the question's pass rate as its page does. Where every trial of a pair is graded on one
     check alone, and that check is in the family, the pass rate is that check case for case: the two are one
-    hypothesis, the check carries it, and the pass rate is not tested again on that pair (:func:`_repeats_a_reading`). It never joins the exploratory family, whose
-    size it would move over unchanged runs. Each case's value is the share of its usable trials that passed
+    hypothesis, the check carries it, and the pass rate is not tested again on that pair (:func:`_repeats_a_reading`). It never joins the family of an aspect
+    asked no question, whose size it would move over unchanged runs; beside declared primary readings that do not name
+    it, it is one of the question's leads (``MultipleComparisons.exploratory``). Each case's value is the share of its usable trials that passed
     (:func:`_trial_pass_counts`), tested and bounded as a check's pass rate is, on its 0-1 range.
 
     **The floors read their own values, whatever the family compares** (:class:`FloorContrast`): each arm against the
@@ -1808,8 +1809,8 @@ def multiple_comparisons(
     # comparison it holds, on every reading, corrected as one.
     scopes: list[tuple[str | None, list[MeritAxis]]] = [(aspect, axes_asked) if axes_asked is not None else (None, [])]
     # The pass rate is a hypothesis of every asked question, with a margin to fall by or none (a superiority question
-    # reads its drop against zero), and never of the exploratory family: it would move every other reading's adjusted
-    # p there over unchanged runs.
+    # reads its drop against zero), and never of the family of an aspect asked no question: it would move every other
+    # reading's adjusted p there over unchanged runs. Beside primary readings that do not name it, it is a lead.
     pass_rate_asked = axes_asked is not None
     control_variant = realized.control_arm.variant_key
     # The control's cells under an earlier identity predicate are the control, not a rival arm: compared with the
