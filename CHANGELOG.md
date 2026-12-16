@@ -20,7 +20,7 @@ recorded lost with what to shorten, and the cell keeps its other scores.
 A run's summary (`summarize_run`, `run_get`) has a line for each unit dimension, in `EvalSummary.dimension_lines` after
 the judged dimensions': the mean share of a result's units that pass, over how many results and units, and how many
 results a unit's failed call lost or the judge could tell on no unit of. Each line says it counts units; the figures are
-on `EvalSummary.unit_dimensions`. It is the rate the report's rows carry. A trial's grades name
+on `EvalSummary.unit_dimensions` (a `UnitDimensionSummary` each). It is the rate the report's rows carry. A trial's grades name
 the unit each was given on (`JudgeGrade.unit`, `CaseResult.units_cannot_tell`, `CaseResult.units_failed`). A run with no
 unit dimension prints as before.
 
@@ -114,6 +114,48 @@ it is held to passed before. A table whose first page holds several states is no
 50 pages' rows (about 50,000) or 32 MiB are read, or 100 pages are, or one state has given 4 pages' rows: a small table
 is read whole, on PostgreSQL and YugabyteDB alike, and a table that goes on is cut as before. A full first page inside
 one state (a big state) is cut past it as before.
+
+### evals: an eval a host runs on a schedule, every day or on each deploy
+
+**Added:** a stored schedule re-runs one launch over a pinned case-set version, unattended (`eval_schedule`, durable
+minor 17.12). The engine decides what is due, launches it through the ordinary launch door, holds the day's cap, stops
+a schedule that keeps failing and hands every outcome but `completed` on. The host owns the trigger and where the
+outcomes go.
+
+- `ScheduleTicker` is the one thing a host's loop calls. `tick()` settles, records and launches whatever is due and
+  returns a `ScheduleTick`; `tick(deploy=...)` also fires the schedules due on a new build. Due-ness is in the store,
+  so any number of processes may tick and each slot launches once.
+- `ScheduleSink` is the host's delivery of an outcome (a message, a page, a ticket); the engine ships none.
+  `ScheduleOutcomeKind` is the closed list of what an outcome can be.
+- `schedule_create`, `schedule_update`, `schedule_pause`, `schedule_resume`, `schedule_run_now` (by hand, outside the
+  day's cap), `schedules_list` and `schedule_fires` are what an operator does with one.
+- `spend_by_mode` totals a scope's recorded spend by the mode each launch stated (`SpendByMode`).
+- A watch may check a further measure at figures of its own: `ScheduleWatch.thresholds`, a map from a measure's name to
+  a `MeasureThreshold` (durable minor 17.13).
+- For a host's tests, `threetears.evals.testing.RecordingLauncher` is a `launcher` that starts nothing and keeps each
+  launch asked for as a `RecordedLaunch`.
+
+**Hosts:** set `LaunchSettings.monitoring_max_cost_usd` and `monitoring_day_cap_usd` first: while either is unset every
+scheduled launch is refused. Nothing runs until you build a `ScheduleTicker` and call it. Build one per environment at boot, then call
+`tick()` every minute or so, and once with `deploy=` when a new build is serving.
+
+### evals: a page where people label judged outputs, the ones the judges disagree on first
+
+**Added:** `label_queue_list` serves the outputs a person should label next, and `label_queue_rate` records the answer
+(`threetears.evals.ops`, and actions of the same names). The source is a campaign, runs or a blind read. Each item is a
+`LabelItem`: what the judge read, the criteria as worded, and an opaque handle to answer by. It shows no score, arm,
+run, result or case id.
+
+**Hosts:** a person's label is recorded as theirs only where `EvalHost.attests_person` vouches for the caller on
+`label_queue_rate`; otherwise the call is refused and nothing is written. A label a model drafted and a person confirmed
+is stored as an agent's (`CalibrationRating.confirmed_draft`, durable minor 17.11) and never counts as a person's.
+
+### evals: a writer eval says when its judge's recorded answers were about an older rendering of the page
+
+**Changed:** `WriterEval` adds a disclosure when its judge's replay served calls recorded over a page that has been
+rendered otherwise since: how many, and that each answer is about the page as it read then.
+
+**Consumers:** nothing to change.
 
 ### evals: a seeded judge case on a unit dimension is written
 
@@ -458,7 +500,7 @@ result) lists a claim criterion the cell lost under today's definition in a new 
 ceiling. Before, it was listed under `claims_redefined` with its recorded and today's fingerprints equal, which read as
 a definition mismatch. It is still graded again by the same route, under the same definition, and `claim_criteria`,
 `claim_ceiling_usd` and the `result_regrade_claims` cap count it as before. `claims_redefined` now holds only criteria
-graded under another definition than today's.
+graded under another definition than today's, each a `RegradedCriterion`.
 
 **Hosts:** a host that reads `claims_redefined` to find what a re-grade will take reads `claims_lost` beside it.
 
@@ -508,7 +550,7 @@ id. Each piece (`TextMapPiece`) sits at `at`, a [start, end) in code points of t
 A map is refused when built, naming the piece and the rule it broke, when its pieces do not cover the text exactly and
 in order from 0, a piece is empty, a literal's or rule's text is not the text at its place, a rule label is malformed,
 an `identity@1` span's `from` and `at` differ in length, a `json_string@1` span's `from` is shorter than its `at`, a
-decoder is one this build does not know (`TEXT_DECODERS`), a range or document id is malformed, or it holds more than
+decoder (`TextDecoder`, a plain string in the type) is one this build does not know (`TEXT_DECODERS`), a range or document id is malformed, or it holds more than
 `TEXT_MAP_PIECES` (16,384) pieces. Spans are not checked against their sources here; whoever holds a source does
 that.
 
@@ -949,7 +991,8 @@ schedule's measures; roll back only after removing such watches.
 no temperature is repeated as it was first judged, at its own default: the measurement of its self-agreement that a
 temperature comparison refuses and a second judge cannot make. `judge_repeat_agreement` (read, no model call) reads
 the repeats back: per dimension and judge, n, exact agreement and kappa as `judge_self_agreement` reads them, and on a
-pass/fail dimension the passes and fails on each side of the pairs (`ops.judge_repeat_agreement`, provisional). A host
+pass/fail dimension the passes and fails on each side of the pairs, a `PassFailSides` each
+(`ops.judge_repeat_agreement`, provisional). A host
 serving the standard tools gets all three actions with no code of its own.
 
 ### evals tooling: the statistics are certified when they change, and before every tag
