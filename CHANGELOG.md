@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats: change log reads on one connection never pass its max_pending together
+
+**Fixed** (owner-asked, cobalt dev 2026-12-16 11:35:39Z: "Slow Consumer Detected: MaxPending of 67108864 Exceeded" cut
+both reports pods). Each `NatsChangeLog.records_after` read was flow controlled (at most 32 MiB unread, nats-server
+2.14.2), but the server's limit is the connection's: two big reads at once reached 64 MiB, and the connection's key
+watches and requests count too, so the cut still came and every watch on the connection reconnected. Each client now
+owns a read windows gate (new `NatsClient.read_windows`, `threetears.nats.read_windows`): every read holds a narrow
+window (2 MiB, the server's first) from start to end, and answers its first flow control request -- which grows the
+window -- only once it holds the one wide window (up to 32 MiB). At cobalt's 64 MiB: 9 narrow windows and the wide
+one, 48 MiB at most, a quarter kept for other traffic. A ~64-record tail read never asks for the wide window; big
+reads run one at a time. The limit is not in the server's INFO: `NatsClient.connect(server_max_pending=...)` takes it
+(default 64 MiB, the server's default); a limit with no room for one read is refused at connect. A wait for a window is
+logged past 10 s and raises `ReadWindowWaitError` (a `KvError`) past 120 s.
+
 ### core: a full's quiet check reads the durable delta list first, the epoch log only past its end
 
 **Fixed** (owner-approved, cobalt dev 2026-12-16 11:35Z: a full's rule-2 check walked the epoch log record by record

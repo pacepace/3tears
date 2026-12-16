@@ -23,7 +23,8 @@ from datetime import timedelta
 import pytest
 
 from threetears.nats import NatsClient, set_default_namespace
-from threetears.nats.user_jwt import JsCapability, js_api_grants_for_stream
+from threetears.nats.subject_permissions import JsCapability
+from threetears.nats.user_jwt import js_api_grants_for_stream
 
 from .nats_support import running_nats
 

@@ -135,6 +135,7 @@ from threetears.nats._nats_py_internals import (
 )
 from threetears.nats._publish import as_payload_too_large, publish_bounded, raise_as_publish_error
 from threetears.nats.raw_errors import api_err_code
+from threetears.nats.read_windows import SERVER_MAX_PENDING_BYTES, ReadWindows
 from threetears.nats.receipt import ReceiptBacklog
 from threetears.nats.credential_refusal import CredentialRefusal
 from threetears.nats.renewal_request import CredentialRenewalRequest
@@ -3402,6 +3403,7 @@ class NatsClient:
         "_pull_consumers",
         "_restoration",
         "_reconnect_signal",
+        "_read_windows",
     )
 
     def __init__(
@@ -3411,6 +3413,7 @@ class NatsClient:
         namespace: str,
         client_name: str,
         kv_timings: KvTimings | None = None,
+        read_windows: ReadWindows | None = None,
     ) -> None:
         # every connection this client holds, the role of each, and the client's phase: the one
         # model every lifecycle transition goes through (:class:`_ConnectionLifecycle`).
@@ -3501,6 +3504,9 @@ class NatsClient:
         # told of every reconnect of the current connection (:meth:`_announce_reconnect`), and handed to every KV
         # bucket this client opens, so each key watch on it replaces its consumer and catches up
         self._reconnect_signal = ReconnectSignal()
+        # how many bytes this client's change log reads may leave unread on the server at once, so no number of them
+        # passes the server's per-connection max_pending (:mod:`threetears.nats.read_windows`)
+        self._read_windows = read_windows if read_windows is not None else ReadWindows()
         # the liveness signals (:meth:`is_healthy`) and refused subjects (:meth:`publish_refused_since`);
         # :meth:`connect` rebinds this to the one its connections' error/reconnect dispatchers write, so
         # the counts reflect the live connection
@@ -3540,6 +3546,7 @@ class NatsClient:
         reconnect_backoff_cap: float = DEFAULT_RECONNECT_BACKOFF_CAP_SECONDS,
         establish_connection: ConnectionEstablisher | None = None,
         kv_timings: KvTimings | None = None,
+        server_max_pending: int = SERVER_MAX_PENDING_BYTES,
     ) -> NatsClient:
         """connect to NATS and return a ready :class:`NatsClient`.
 
@@ -3615,6 +3622,11 @@ class NatsClient:
             open waits for an absent bucket's declarer. ``None`` (production) uses
             :data:`threetears.nats.kv.DEFAULT_KV_TIMINGS`.
         :ptype kv_timings: KvTimings | None
+        :param server_max_pending: the bytes the server holds unread for one connection before it cuts it as a slow
+            consumer (its ``max_pending``), which its INFO does not say. Defaults to the server's own default,
+            :data:`~threetears.nats.read_windows.SERVER_MAX_PENDING_BYTES` (64 MiB, cobalt's); sizes
+            :attr:`read_windows`
+        :ptype server_max_pending: int
         :return: connected and ready NATS client
         :rtype: NatsClient
         :raises NatsClientError: if connection fails, times out, or JetStream verification fails
@@ -3630,6 +3642,11 @@ class NatsClient:
                 "default subject space is what lets two services collide on a shared "
                 "NATS cluster."
             )
+
+        try:
+            read_windows = ReadWindows(server_max_pending)
+        except ValueError as exc:
+            raise NatsClientError(str(exc)) from exc
 
         servers = [nats_url]
         if cluster_urls:
@@ -3714,7 +3731,13 @@ class NatsClient:
             },
         )
 
-        client = cls(raw=raw_client, namespace=nats_subject_namespace, client_name=client_name, kv_timings=kv_timings)
+        client = cls(
+            raw=raw_client,
+            namespace=nats_subject_namespace,
+            client_name=client_name,
+            kv_timings=kv_timings,
+            read_windows=read_windows,
+        )
         client._lifecycle = _ConnectionLifecycle(raw_client, state, opener=opener)
         # a server shutting down (a rolling restart) tells its clients first; this one moves to a
         # successor then, the way a renewal does, instead of losing what is in flight to a reconnect.
@@ -6461,6 +6484,17 @@ class NatsClient:
         :rtype: ReconnectSignal
         """
         return self._reconnect_signal
+
+    @property
+    def read_windows(self) -> ReadWindows:
+        """how many bytes this client's change log reads may leave unread on the server at once: every read holds a
+        narrow window, one at a time the wide one, so together they stay under the server's per-connection
+        ``max_pending`` (:meth:`NatsChangeLog.records_after`).
+
+        :return: the gate
+        :rtype: ReadWindows
+        """
+        return self._read_windows
 
     def change_log(self, name: str) -> NatsChangeLog:
         """bind the change log named ``name``: a KV-shaped stream whose every key keeps its history.
