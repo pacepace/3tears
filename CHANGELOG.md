@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a shared Arrow worker answers before it hands freed memory back
+
+**Fixed** (hub broker, 2026-12-16). A worker that a job left holding more than `_HAND_BACK_PAST` (16 MiB) over its last
+release ran the release in place (a full collection, Arrow's pool release, glibc's trim; 40-390 ms measured when it was
+added) before the job's value went back, so the caller waited for it: the broker's 12 MB copy answered 2.5-6.1x its
+bare copy, and its loop timing test failed on every run since. The release now runs on a thread of the worker once the
+answer is pickled to be sent (`_Answer`; the serving process still gets a plain tuple), and the worker's next job waits
+for what of it is left before starting. A job past the pool's bound still releases before answering: the pool judges
+the worker by what it holds after.
+
 ### core: the list's second walk is bounded; a move reads the current full's data marks once
 
 **Fixed** (owner-asked, the quiet-check leftovers of cobalt dev 2026-12-16). A list read whose walk of the log's tail

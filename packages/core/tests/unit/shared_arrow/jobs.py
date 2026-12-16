@@ -762,6 +762,8 @@ class _ReadsGrown:
         self.grown = False
         self.releases = 0
         self.installed = False
+        #: how long each release in place takes past its own work, seconds (:func:`slows_release`)
+        self.slow = 0.0
 
     def private_bytes(self) -> int:
         """the worker's private bytes as its pool reads them (``shared_arrow.private_bytes``, replaced in the worker).
@@ -784,6 +786,8 @@ class _ReadsGrown:
         if phase == "start" and info["generation"] == 2 and self.grown:
             self.grown = False
             self.releases += 1
+            if self.slow:
+                time.sleep(self.slow)
 
 
 #: this worker's :class:`_ReadsGrown`
@@ -834,6 +838,18 @@ def copies_rows(context: JobContext, rows: int, grow: bool) -> int:
     del records
     _GROWN.grown = grow
     return len(text)
+
+
+def slows_release(context: JobContext, seconds: float) -> None:
+    """make each later release in place after a grown :func:`copies_rows` take ``seconds`` more, as a large heap's full
+    collection does.
+
+    :param seconds: the added time
+    :ptype seconds: float
+    :return: nothing
+    :rtype: None
+    """
+    _GROWN.slow = seconds
 
 
 def releases_seen(context: JobContext) -> int:

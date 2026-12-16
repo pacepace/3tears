@@ -6374,10 +6374,88 @@ class _Released:
 
     def __init__(self) -> None:
         self.held: int | None = None
+        #: the release in place running after a job's answer went back (:func:`_release_after_answer`); joined by the
+        #: worker's next job before it starts, so ``held`` is only ever read once that thread wrote it. None for none
+        self.releasing: threading.Thread | None = None
 
 
 #: this worker's :class:`_Released`
 _RELEASED = _Released()
+
+
+def _release_after_answer() -> threading.Event:
+    """start the release in place on a thread of this worker, so the job's value goes back without waiting for it
+    (:func:`_run_job`); the worker's next job joins it first (:func:`_release_done`).
+
+    WHY (hub broker, 2026-12-16): the release ran before the value went back, so every job past
+    :data:`_HAND_BACK_PAST` answered after a full collection, Arrow's pool release and glibc's trim (40-390 ms
+    measured when the release was added): the broker's 12 MB copy answered 2.5-6.1x its bare copy, and its loop timing
+    test failed on every run since that commit. The worker is idle between a job's answer and its next job, so the
+    release runs there; the next job waits only for what of it is left.
+
+    :return: what the answer sets as it is pickled to be sent (:class:`_Answer`)
+    :rtype: threading.Event
+    """
+    sent = threading.Event()
+    released = threading.Thread(target=_released_meanwhile, args=(sent,), name="shared-arrow-release", daemon=True)
+    _RELEASED.releasing = released
+    released.start()
+    return sent
+
+
+#: the most the release in place waits for the job's answer to be sent (:class:`_Answer`) before it runs anyway: an
+#: answer is a few small values (the job's tables go by the store), sent in microseconds; past this it was never sent
+_ANSWER_SENT_WAIT_SECONDS: Final = 1.0
+
+#: how long the release in place lets the worker's main thread run on once the answer is pickled, so the answer's bytes
+#: are written to the pipe before the release takes the interpreter: a full collection holds it throughout
+_AFTER_SENT_SECONDS: Final = 0.005
+
+
+class _Answer(tuple[Any, ...]):
+    """a job's answer as :func:`_run_job` returns it: a tuple that, as the worker pickles it to send it, tells the
+    release in place waiting on it (:func:`_release_after_answer`) that the answer is on its way. The serving process
+    gets a plain tuple."""
+
+    sent: threading.Event | None = None
+
+    def __reduce_ex__(self, protocol: object) -> tuple[type[tuple[Any, ...]], tuple[tuple[Any, ...]]]:
+        """pickled as a plain tuple; the release waiting on it may start.
+
+        :param protocol: the pickle protocol
+        :ptype protocol: object
+        :return: how a plain tuple of the same values is rebuilt
+        :rtype: tuple[type[tuple[Any, ...]], tuple[tuple[Any, ...]]]
+        """
+        if self.sent is not None:
+            self.sent.set()
+        return tuple, (tuple(self),)
+
+
+def _released_meanwhile(sent: threading.Event) -> None:
+    """the thread :func:`_release_after_answer` runs: once the job's answer is pickled to be sent (:class:`_Answer`),
+    the release in place, and what the worker holds after it.
+
+    :param sent: set as the answer is pickled
+    :ptype sent: threading.Event
+    :return: nothing
+    :rtype: None
+    """
+    if sent.wait(_ANSWER_SENT_WAIT_SECONDS):
+        time.sleep(_AFTER_SENT_SECONDS)
+    _RELEASED.held = _release_private()
+
+
+def _release_done() -> None:
+    """wait for a release in place still running after the last job's answer (:func:`_release_after_answer`), so a
+    job never runs beside it and is never measured with it.
+
+    :return: nothing
+    :rtype: None
+    """
+    released, _RELEASED.releasing = _RELEASED.releasing, None
+    if released is not None:
+        released.join()
 
 
 def _release_private() -> int:
@@ -6445,6 +6523,9 @@ def _run_job(
     """
     value: Any = None
     error: BaseException | None = None
+    # the last job's release in place, if it is still running, ends before this job starts (_release_after_answer)
+    _release_done()
+    sent: threading.Event | None = None
     hits, misses = _KEPT_VERSIONS.counts()
     watch = _PrivatePeak(private_limit)
     try:
@@ -6497,8 +6578,11 @@ def _run_job(
             if _RELEASED.held is None:
                 _RELEASED.held = now
             elif now > _RELEASED.held + _HAND_BACK_PAST:
-                _RELEASED.held = _release_private()
-    return value, error, peak, holds, os.getpid(), (after_hits - hits, after_misses - misses), cost
+                # after the answer, never before it (_release_after_answer's why); the pool judges this job by its peak
+                sent = _release_after_answer()
+    answer = _Answer((value, error, peak, holds, os.getpid(), (after_hits - hits, after_misses - misses), cost))
+    answer.sent = sent
+    return answer
 
 
 def _spawned() -> int:
