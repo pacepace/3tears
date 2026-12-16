@@ -880,3 +880,9 @@ or markpace-mbp run shows the 2.0x and the Critic has cleared it.
 **2026-12-16 (#1555's backport is a pull request).** Refining item (3) of the ruling above, the owner: "Just a pr open
 for the backport, will get maintainer review". The fix goes to release/0.96.x as an open pull request, not merged by
 this session; the maintainers' review decides it. The PR states what is proven and what is still owed.
+
+**2026-12-16 (the 0.96.x backport PR opens; the memo declaration rides #1558).** The owner, "Yes to all recs":
+(1) push fix/rebuild-part-size-0.96 and open its PR into release/0.96.x once its integration run is in, the PR
+naming what is still owed (a 2.0x on brooks-nas or markpace-mbp, and the review of the redesigned fix); (2) the
+enforcement-scan memo declaration (64c0ad50e) reaches develop through #1558, the test-speed PR, not on its own;
+(3) brooks-nuc's runner drops its `exclusive` label, taking it off the timing suites (done by the owner on that host).
