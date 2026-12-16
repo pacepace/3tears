@@ -23,26 +23,28 @@ without it fails on those two runners. That commit cuts every state-led table in
 page whatever its size, so a 20,000-row table is read in 49 reads of ~400 rows. A pool probe on brooks-nuc measured
 0.72-0.81x in 833 reads at 8 parts a stream, against 1.16-1.37x in 119 reads at one.
 
-**Fix:** the first page estimates the table's rows (the whole states it holds, their rows a state, times the states
-left). The rest is cut into parts of at least 50,000 rows, at least one a stream (later states may be big), and at
-most `streams` x 8. A first page inside one state is a big table, cut as before.
+**Fix:** a first page that holds several states is followed by one page sized to the broker's reply cap: a small
+table ends in it and is read whole; one that outlasts it is cut into `streams` x 8 parts as before. A first page
+inside one state is cut past it as before. **Decisions made mid-build:** the first design estimated rows from the
+first page; the paired native review of rev-20261216T131849Z-2bf952fd showed the page (999 rows) bounds any estimate,
+so it could not tell a small table from a big one with small first states. Replaced by the reply-sized second page.
 
 **Not in scope, recorded:** brooks-nuc (4 CPUs) cannot show 2.0x at six streams even before cfa862b4b (1.12-1.54x).
-Whether ratio tests run there is a routing decision (`.testament.toml`, or #1498) for the owner, not this code.
-Backporting to release/0.96.x (production) is the owner's call too.
+Owner ruling 2026-12-16: speed-ratio tests stop running there (by routing, never a looser bound), and this fix is
+backported to release/0.96.x once a brooks-nas or markpace-mbp run shows the 2.0x and the Critic has cleared it.
 
 **Level:** High on the cause (bisected from history, reproduced by a pool probe). The 2.0x on brooks-nas or
 markpace-mbp is still to be shown on the fix: the pool has routed every timing run since to brooks-nuc.
 
 ## Build Chunks
 
-### Chunk 01: the parts past a table's first page sized by the rows it estimates
+### Chunk 01: a table whose first page holds several states is read on to one reply-sized page
 
-- **Description:** `_parts_for`, `_PART_ROWS_AT_LEAST`, `_ReadStep.per_state`, `_probed_beside` returning the
-  estimate, in `packages/core/src/threetears/core/collections/delta_fold.py`; CHANGELOG.
-- **Tests:** `packages/core/tests/unit/collections/test_delta_fold_rebuild_schedule.py`: a table of few rows a state
-  and a skewed one are each read in its first page and one part a stream (old code: 18 files); a big table is still cut
-  into many; the existing schedule test unchanged. Speed: `test_delta_fold_rebuild_streams_live.py`
+- **Description:** `_probed_beside` reads on to a reply-sized second page when the first holds several states
+  (`_one_state`), in `packages/core/src/threetears/core/collections/delta_fold.py`; CHANGELOG.
+- **Tests:** `packages/core/tests/unit/collections/test_delta_fold_rebuild_schedule.py` (a capped fake L3 that sizes
+  later pages to its reply cap): a small table is read in at most two files (old code: 18); a skewed one and a big one
+  are still cut into many; the existing schedule test unchanged. Speed: `test_delta_fold_rebuild_streams_live.py`
   (integration_timing).
 - **Type:** cumulative-final
 - **Done when:** the unit proof and collections units pass, lint and typecheck clean, `/prawduct:critic cumulative`

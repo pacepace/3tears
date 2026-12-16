@@ -28,6 +28,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
+from threetears.core.backends.protocol import L3Page  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable, RebuildConcurrency  # noqa: E402
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema  # noqa: E402
@@ -189,6 +190,7 @@ class _TimedL3(ThreadedDuckDB):
             conn.execute(f"INSERT INTO {name} SELECT * FROM held")  # noqa: S608 - the test's own names
             conn.unregister("held")
         super().__init__(conn)
+        self.shapes = tables
         self.statements: list[_Statement] = []
 
     async def fetch(self, query: str, /, *params: Any) -> list[dict[str, Any]]:
@@ -207,6 +209,21 @@ class _TimedL3(ThreadedDuckDB):
         assert named is not None, query
         self.statements.append(_Statement(named.group(1), start, loop.time()))
         return answer
+
+
+#: the bytes a row of the capped L3's reply takes, and the cap it announces: a page after the first then asks for
+#: 100 rows (keyset sizes it to 80% of the cap at the first page's bytes a row), ten times the first page's
+_ROW_BYTES = 100
+_REPLY_CAP = 12_500
+
+
+class _CappedL3(_TimedL3):
+    """the timed L3 as the rail's broker answers a keyset page: with its reply's bytes and the cap it cuts a reply at,
+    so the read sizes each page after the first to the cap, as a pod's read of L3 does."""
+
+    async def fetch_arrow_page(self, query: str, /, *params: Any, types: Mapping[str, Any]) -> L3Page:
+        rows = await self.fetch_arrow(query, *params, types=types)
+        return L3Page(rows=rows, truncated=False, reply_bytes=rows.num_rows * _ROW_BYTES, reply_cap=_REPLY_CAP)
 
 
 class _Generations:
@@ -236,8 +253,9 @@ def _in_flight(statements: Sequence[_Statement], at: float) -> list[_Statement]:
     return [each for each in statements if each.start <= at < each.end]
 
 
-async def _rebuilt(root: Path, tables: Mapping[str, _Shape] = _TABLES) -> _TimedL3:
-    l3 = _TimedL3(tables)
+async def _rebuilt(root: Path, l3: _TimedL3 | None = None) -> _TimedL3:
+    l3 = _TimedL3(_TABLES) if l3 is None else l3
+    tables = l3.shapes
     workers = ProcessWorkers(workers=1, name="test rebuild schedule")
     folds = DeltaFolds(
         root,
@@ -300,28 +318,29 @@ def test_the_rebuild_keeps_its_streams_busy_and_reads_a_small_table_first(tmp_pa
         assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
 
 
-def test_a_table_of_few_rows_a_state_is_read_past_its_first_page_in_one_part_a_stream(
+def test_a_table_whose_first_page_holds_several_states_is_read_on_and_cut_only_when_it_outlasts_a_reply(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Flips if a table whose first page holds several whole states is cut past it as a big table is, into ``streams``
-    x 8 parts whatever its size, or into fewer parts than streams. Such a table (here 3 rows a state, 20 states: its
-    first page of 10 rows holds three whole states) is small, and each part is a statement, a file and a split of its
-    own: cut so, a 20,000-row table was read in 49 reads, and the six streams' read of the speed test's tables ran
-    slower than one stream's (brooks-nuc, 2026-12-16: 0.72-0.81x). Its read is then its first page and one part a
-    stream; never fewer, since later states may be big (``skewed``: small first states, then states of 100 rows, is cut
-    the same). A table of more rows a state than a page (b_big: 40 a state) is still cut into many."""
+    """Flips if a table whose first page holds several states is cut past it into ``streams`` x 8 parts whatever its
+    size, or if a big one whose first states are small is cut into a few big parts. A first page that holds several
+    states says only that the first states are small; each part is a statement, a file and a split of its own, and cut
+    so, a 20,000-row table was read in 49 reads and the six streams' read of the speed test's tables ran slower than one
+    stream's (brooks-nuc, 2026-12-16: 0.72-0.81x). So the read goes on to one reply-sized page (here 100 rows): ``few``
+    (60 rows) ends in it, its read the first page's file and one more; ``skewed`` (small first states, then 16 of 100
+    rows) outlasts it and is still cut into many parts, never a few read alone at the end (run 18: 254 s); ``b_big``,
+    whose first page lies inside one state, is cut past its first page as before."""
     tables = {"few": _Shape((3,) * 20), "skewed": _Shape((3,) * 4 + (100,) * 16), "b_big": _Shape((40,) * 12)}
     caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
 
-    asyncio.run(_rebuilt(tmp_path, tables), loop_factory=_VirtualLoop)
+    asyncio.run(_rebuilt(tmp_path, _CappedL3(tables)), loop_factory=_VirtualLoop)
 
     files = {
         record.__dict__["extra_data"]["table"]: record.__dict__["extra_data"]["streams"]
         for record in caplog.records
         if record.getMessage() == "a table read from L3 for its full's rebuild"
     }
-    assert files["few"] == files["skewed"] == 1 + _SHAPE.streams, files
-    assert files["b_big"] > _SHAPE.streams, files
+    assert files["few"] <= 2, files
+    assert files["skewed"] > _SHAPE.streams and files["b_big"] > _SHAPE.streams, files
     manifest = current_full_manifest(tmp_path)
     assert manifest is not None
     for name, shape in tables.items():
