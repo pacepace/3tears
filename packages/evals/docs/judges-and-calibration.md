@@ -266,18 +266,23 @@ rubric, under the phase's one hold on the cost cap, which prices every unit's ca
 floor still counts the rubric's calls alone, because how many units a cell holds is known only once the kind has run.
 
 **Calibrating it.** Judge cases work the same way as for any dimension. Author a case (`judge_case_author`) on the
-dimension from what `threetears.evals.kernel.unit_judge_evidence` returns for one unit: its `artifact` as
-the output and its `case_material` as the case material, which is the cell's own with the unit material joined to it.
-The case's call is then the run's call on that unit, under the same label key and judge config, so its judge's evidence
-tier applies to the run's units. A case authored over the cell's case material alone, where the cell carries a unit
-material, asks another question and has another label key. A case is of a unit because the dimension it is authored on is:
-the same text authored on a dimension of whole outputs is another case, and calibrates that dimension alone.
+dimension from what `threetears.evals.kernel.unit_judge_evidence` returns for one unit: its `artifact` as the output,
+its `case_material` as the case material (the cell's own with the unit material joined to it), and its `subject` as the
+subject, where the cell has one. The case's call is then the run's call on that unit, under the same label key and judge
+config, so its judge's evidence tier applies to the run's units. A case that leaves out the subject, or is authored over
+the cell's case material alone where the cell carries a unit material, asks another question and has another label key.
+A case is of a unit because the dimension it is authored on is: the same text authored on a dimension of whole outputs
+is another case, and calibrates that dimension alone.
 
 ```python
 from threetears.evals.kernel import unit_judge_evidence
 from threetears.evals.schema import ClaimEvidence, JudgeEvidence, Segment
 
-cell = JudgeEvidence(case_material="Ferries from Pier 4, weekdays.", artifact="The last ferry is at 22:10. Bikes ride free.")
+cell = JudgeEvidence(
+    subject="The ferry desk's assistant.",
+    case_material="Ferries from Pier 4, weekdays.",
+    artifact="The last ferry is at 22:10. Bikes ride free.",
+)
 cut = ClaimEvidence(
     segmentation="one per sentence",
     segments=(
@@ -290,6 +295,7 @@ cut = ClaimEvidence(
 read = unit_judge_evidence(cell, cut, unit=1)
 read.artifact  # the case's output: "Bikes ride free."
 read.case_material  # its case material: the ferries line, a blank line, then what was found
+read.subject  # its subject: the cell's own
 ```
 
 **Checking it against people.** Each unit the judge scored is an item of the label queue (`label_queue_list`, Step 5),
