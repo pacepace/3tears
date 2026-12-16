@@ -181,3 +181,22 @@ names, so the walk imports them under the fake clock (brookstalley/testament#160
 - Measure: baseline `areas check --suite default --since 1d` missed per area (evals 3702, enforcement 5521, core 1620,
   agent 1140, platform 4032) and the same-inputs serve rate (6.3%); the same after the merge, once the old edges age out
   (at once for each changed `__init__` blob).
+
+### Chunk 09: the evals schema and host roots are lazy (#1567)
+
+- **Why:** importing one name from `threetears.evals.schema` or `threetears.evals.kernel.host` loads every module the root
+  re-exports, so testament keys the importer on all of them. Measured 2026-12-16 from import graphs: Discodon's tool modules
+  that need one small name load 36 evals modules and would load 3 (`current_cell_identity`, `ExternalSpend`), and
+  `ApparatusError` 111 and would load 2. **What it does not do:** our own evals tests barely move (a commit of the last
+  30 days touches 70.6% of test files, 70.3% after), since nine in ten of them need `schema/models.py`, which holds about half
+  the schema's names. Splitting that module is the larger lever, and is not this chunk.
+- **Deliverables:** `packages/evals/src/threetears/evals/schema/__init__.py`,
+  `packages/evals/src/threetears/evals/kernel/host/__init__.py`: each served by a module `__getattr__` on first use, as
+  `threetears.evals` and `threetears.evals.providers` are, `__all__` unchanged, `TYPE_CHECKING` imports for type
+  checkers, no `__dir__` (Chunk 08's rule); the CHANGELOG entry; the change record.
+- **Acceptance:** `from <root> import <name>` works for every name in `__all__` and gives the same object as its defining
+  module; importing a root alone loads none of its submodules; importing `ApparatusError` or `current_cell_identity`
+  through its root does not load `schema/models.py` (measured in a fresh interpreter); the API surface snapshot is unchanged.
+- **Landing note:** evals/main's two roots export more names than develop's. Whoever merges the lines (#1447, or this
+  branch into evals/main) keeps the lazy form and evals/main's names; the acceptance test goes red if one is dropped.
+- **Type:** code

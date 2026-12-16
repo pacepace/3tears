@@ -385,3 +385,8 @@ test_changelog_names_consumer_changes), red on develop itself until main's v0.96
 the gate cannot mark a failure as outside the branch (unit suite 64,705 passed, 0 failed). Asked whether to run the
 round with `--force`, the 3 reds recorded as develop's, or hold the PR until #1447 or a records-only PR, the owner:
 "1 yes force". Not granted: forcing any later round past reds this branch causes.
+
+**2026-12-16 (testament's caching advice folds into the test-speed PR).** The owner: "there should be a new gh issue from
+testament with advice on test caching that we can fold in to the existing test PR". The issue is #1567 (lazy package
+roots for `threetears.evals.schema` and `threetears.evals.kernel.host`); the PR is #1558. The wider test-caching sweep
+still follows #1558's landing (owner, the same day).
