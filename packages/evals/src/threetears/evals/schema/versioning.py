@@ -741,7 +741,15 @@ CORE_SCHEMA_VERSION: int = 15
 #:   judge read it. In no identity, key or digest; a unit's failure is never a ``judge_error``. An older build reads a
 #:   result carrying it under its newer-minor tolerance, keeps it and writes it back; it reads no unit dimension's rate.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 37
+#: - **v15.38** — a cell's claim evidence may carry what its unit dimensions' judge must know beside the case material:
+#:   ``ClaimEvidence.unit_material`` (a text, or None; default None, left out while None), one for the whole cell,
+#:   which only a unit dimension's calls read (#1566). So a trace without one is stored, measured and digested byte for
+#:   byte as before. It is outside the claim evidence digest, since no claims call reads it, so an older build's digest
+#:   of evidence carrying one is this build's; it is counted in ``CLAIM_TRACE_BYTES``. It reaches a unit score's label
+#:   key through the evidence the unit's judge read (``unit_judge_evidence``), and no other key, identity or digest. An
+#:   older build reads a trace carrying it under its newer-minor tolerance, keeps it and writes it back.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 38
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

@@ -6,7 +6,8 @@ criteria count their per-unit readings by. Defining the units stays the host's: 
 the tags a host put on each segment, and gives neither a meaning.
 
 **What the judge reads** (:func:`unit_judge_evidence`): the cell's own judge evidence with its artifact replaced by the
-unit's segments, in order, each under its tags. It is an ordinary :class:`~threetears.evals.schema.JudgeEvidence`, and
+unit's segments, in order, each under its tags, and its case material followed by the host's unit material where the
+cell has one (``ClaimEvidence.unit_material``: one text for the whole cell, the same in every unit's call). It is an ordinary :class:`~threetears.evals.schema.JudgeEvidence`, and
 the call is the dimension's ordinary rubric call over it, worded as a document: so the criterion, the judge config id
 and the label key are a rubric dimension's, and an authored judge case over the same evidence asks the same call.
 
@@ -79,20 +80,26 @@ def _render_unit(segments: Sequence[Segment]) -> str:
 def unit_judge_evidence(evidence: JudgeEvidence, claims: ClaimEvidence, unit: int) -> JudgeEvidence:
     """What a unit dimension's judge reads of one unit: the cell's subject and case material, and the unit's segments.
 
+    The one place a unit's evidence is made. The returned ``case_material`` is the cell's own, then, where the claim
+    evidence carries a unit material, a blank line and that material exactly as the host wrote it, under no heading of
+    the engine's. A host authoring a judge case passes the returned ``case_material`` and ``artifact``, so the case asks
+    the call a run asks of the unit.
+
     :param evidence: The judge evidence the kind rendered for the cell, whose subject and case material the unit is
         judged against.
     :param claims: The cell's claim evidence, whose segments the host cut and numbered.
     :param unit: The unit's index.
-    :return: The evidence, its artifact the unit rendered (each segment under its tags); it names no inputs, since its artifact
-        is the input itself.
+    :return: The evidence, its artifact the unit rendered (each segment under its tags) and its case material the joined
+        text; it names no inputs, since its strings are the input themselves.
     :raises ValueError: The cut holds no segment of ``unit``.
     """
     segments = [segment for segment in claims.segments if segment.unit == unit]
     if not segments:
         raise ValueError(f"the cell's cut ({claims.segmentation!r}) holds no segment of unit {unit}")
-    return JudgeEvidence(
-        subject=evidence.subject, case_material=evidence.case_material, artifact=_render_unit(segments)
-    )
+    case_material = evidence.case_material
+    if claims.unit_material is not None:
+        case_material = f"{case_material}\n\n{claims.unit_material}"
+    return JudgeEvidence(subject=evidence.subject, case_material=case_material, artifact=_render_unit(segments))
 
 
 def _lost(scores: UnitDimScores) -> bool:

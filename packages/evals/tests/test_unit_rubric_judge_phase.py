@@ -44,6 +44,7 @@ from threetears.evals.schema.models import (
     JudgedArtifact,
     JudgeEvidence,
     RubricDim,
+    fingerprint_judged_output,
 )
 from threetears.evals.schema.values import SweepableValue
 
@@ -260,9 +261,10 @@ def test_every_units_call_is_priced_into_the_phases_one_hold() -> None:
     assert [(request.dim_id, request.unit) for request in requests] == [(_RUBRIC_DIM, None), (_DIM, 0), (_DIM, 1)]
 
 
-def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_unit() -> None:
+@pytest.mark.parametrize("cut", [_CUT, _CUT.model_copy(update={"unit_material": "Research: the 22:10 is last."})])
+def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_unit(cut: ClaimEvidence) -> None:
     """Calibrated through judge cases like any dimension: a case whose output is one unit as its judge reads it, over the
-    cell's case material, is keyed to the same label and asked by the same config as the run's call on that unit."""
+    the case material it is read against (the cell's, its unit material joined), is keyed to the same label and asked by the same config as the run's call on that unit."""
     template = _template()
     service = _service(_FakeUnitJudge())
     evidence = _CASE_EVIDENCE
@@ -276,13 +278,14 @@ def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_un
             judged_artifact=JudgedArtifact.DOCUMENT,
             judge_evidence=evidence,
         ),
-        {unit: unit_judge_evidence(evidence, _CUT, unit) for unit in (0, 1)},
+        {unit: unit_judge_evidence(evidence, cut, unit) for unit in (0, 1)},
     )[1]
+    read = unit_judge_evidence(evidence, cut, 1)
     authored = author_judge_case(
         template,
         _DIM,
-        output=unit_judge_evidence(evidence, _CUT, 1).artifact,
-        case_material=evidence.case_material,
+        output=read.artifact,
+        case_material=read.case_material,
         expected="fail",
         note="noon is not the last ferry",
         author="rater@example.org",
@@ -302,6 +305,40 @@ def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_un
 
     assert (case_call.label_key, case_call.judge_config_id) == (run_call.label_key, run_call.judge_config_id)
     assert (case_call.system_prompt, case_call.user_prompt) == (run_call.system_prompt, run_call.user_prompt)
+
+
+_RESEARCH = "  Research:\n- the 22:10 is a night boat\n- the 06:40 is the first of three  "
+_RESEARCHED_CUT = _CUT.model_copy(update={"unit_material": _RESEARCH})
+
+
+async def test_every_units_call_reads_the_cells_unit_material_after_its_case_material() -> None:
+    judge = _FakeUnitJudge()
+
+    result, trace = await _cell(judge, _template(rubric=True), _output(_RESEARCHED_CUT))
+
+    rubric_call, first, second = judge.prompts
+    joined = f"{_CASE_EVIDENCE.case_material}\n\n{_RESEARCH}"
+    assert joined in first and joined in second, "each unit's call reads the whole text, as written"
+    assert "night boat" not in rubric_call, "a per-cell judge never reads it"
+    assert trace.claim_evidence == _RESEARCHED_CUT and trace.judge_evidence == _CASE_EVIDENCE
+    for unit, scored in enumerate(result.unit_scores[_DIM].units):
+        read = unit_judge_evidence(trace.judge_evidence, trace.claim_evidence, unit)
+        assert read.case_material == joined
+        assert scored.score is not None
+        assert scored.score.output_fingerprint == fingerprint_judged_output(read), "rebuilt from the stored trace alone"
+
+
+async def test_a_cell_with_no_unit_material_asks_the_call_it_always_asked() -> None:
+    judge = _FakeUnitJudge()
+
+    await _cell(judge, _template(), _output())
+
+    read = unit_judge_evidence(_CASE_EVIDENCE, _CUT, 0)
+    assert read == JudgeEvidence(
+        case_material=_CASE_EVIDENCE.case_material,
+        artifact="[question=When is the first ferry?]\nThe first ferry leaves at 06:40.",
+    )
+    assert all("Research" not in prompt for prompt in judge.prompts)
 
 
 async def _judged_run(

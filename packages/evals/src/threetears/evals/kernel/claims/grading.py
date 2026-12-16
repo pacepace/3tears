@@ -281,7 +281,7 @@ def claim_evidence_digest(evidence: ClaimEvidence) -> str:
     :return: A sha256 hex digest of every field of it but its provenance
         (:meth:`~threetears.evals.schema.models.ClaimEvidence.provenance_free`: each document's text map and the record
         of their drop), which decides nothing, so a host adding or fixing a map, or the engine dropping the maps at the
-        trace's cap, moves no grade's digest.
+        trace's cap, moves no grade's digest; and but its unit material, which no claims call reads.
     """
     return canonical_digest(evidence.provenance_free())
 

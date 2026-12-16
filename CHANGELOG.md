@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a unit dimension's judge reads the host's material, and people can check its verdicts (#1566)
+
+**Added:** a kind may hand its unit dimensions' judge what it must know beside the case, such as what the candidate's
+research found: `ClaimEvidence.unit_material` (core minor 15.38), one text for the whole cell. Every unit's call reads
+it at the end of the case material, after a blank line, exactly as written, under no heading of the engine's. No
+per-cell judge, claim lister or claims call reads it. It is stored on the cell's trace, so the very call can be sent
+again, and counts towards `CLAIM_TRACE_BYTES`; it moves no claim grade's evidence digest. Without one, every call, label
+key, digest and stored document is unchanged.
+
+**Consumers:** a host whose unit judge needs the research renders it into `unit_material` beside the `segments` it
+already cuts. Author a judge case on a unit dimension from both strings `unit_judge_evidence` returns, its `artifact`
+as the output and its `case_material` as the case material: a case over the cell's case material alone asks another
+question once the cell carries a unit material.
+
 ### evals: a seeded judge case on a unit dimension is written
 
 **Fixed:** the definition seed withheld every corpus judge case whose criterion is a unit dimension

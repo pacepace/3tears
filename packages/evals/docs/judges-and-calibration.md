@@ -232,6 +232,16 @@ ferry_template = EvalTemplate(
 The judge is asked once per unit. Each call shows it that unit's segments, in order, each headed by the segment's
 `tags` (`[question=When is the last ferry?]`), read against the cell's case material
 (`threetears.evals.kernel.unit_rubric.unit_judge_evidence`). It never sees another unit, or a segment that is no unit's.
+
+**What the judge must know beside the case.** A conversation's research lives in its transcript, which a unit's call
+never shows, so a judge asked "is this intro's story about the track it introduces?" would answer from memory or not at
+all. Put what the research found in `ClaimEvidence.unit_material`, one text your kind renders for the whole cell. Every
+unit's call reads it at the end of the case material, after a blank line, exactly as you wrote it. The engine adds no
+heading, so write your own if the judge needs one. Give the whole of it, never cut by unit: a unit that tells another
+unit's story is caught only by a judge that can see both stories. No per-cell judge and no claims call reads it. It is
+stored on the cell's trace and counts towards the trace's claims cap (`CLAIM_TRACE_BYTES`, 3 MiB). Without one, the
+judge reads the case material alone.
+
 A unit dimension is pass/fail. The template refuses one whose readings' names another dimension or a claim criterion
 already takes.
 
@@ -253,9 +263,11 @@ rubric, under the phase's one hold on the cost cap, which prices every unit's ca
 floor still counts the rubric's calls alone, because how many units a cell holds is known only once the kind has run.
 
 **Calibrating it.** Judge cases work the same way as for any dimension. Author a case (`judge_case_author`) on the
-dimension with one unit as its judge reads it as the output (the `artifact` of `threetears.evals.kernel.unit_rubric.unit_judge_evidence`) and the
-cell's case material. The case's call is the run's call on that unit, under the same label key and judge config, so its
-judge's evidence tier applies to the run's units.
+dimension from what `threetears.evals.kernel.unit_rubric.unit_judge_evidence` returns for one unit: its `artifact` as
+the output and its `case_material` as the case material, which is the cell's own with the unit material joined to it.
+The case's call is then the run's call on that unit, under the same label key and judge config, so its judge's evidence
+tier applies to the run's units. A case authored over the cell's case material alone, where the cell carries a unit
+material, asks another question and has another label key.
 
 ## Step 4: run the judge
 

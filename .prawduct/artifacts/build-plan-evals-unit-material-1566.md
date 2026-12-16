@@ -59,6 +59,11 @@ its own tests on the candidate commit before the tag. Stored results of .27 read
    A mix is refused, naming two reads as the remedy. Units of one case are clustered as that case's items are today,
    never counted as independent cases.
 
+6. (Builder, Chunk 01) A blank `unit_material` is refused, as a document's text is: a host with nothing to say leaves it
+   out.
+7. (Builder, Chunk 01) `provenance_free` leaves the unit material out and `measured` adds it back, so the digest and the
+   cap each read one definition. A stored trace's read does not count it: the write that stored it did.
+
 **Out of scope, said so** (agreed with the consumer, for a later tag; nothing stored here would change for them): the
 second judge, judge repeat, temperature and drift lenses over unit dimensions, re-judging a unit whose call failed, the
 quick path, freezing judge cases from stored units. They stay on the CHANGELOG's "Not yet" list.

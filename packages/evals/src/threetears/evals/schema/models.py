@@ -6971,7 +6971,9 @@ class ClaimEvidence(CoreShapeModel):
     """What a cell's claims are listed from and graded against, as its kind rendered it.
 
     Stored on the cell's trace (:attr:`EvalTrace.claim_evidence`), beside its judge evidence and never in it, so no
-    rubric label key reads it. The case's key facts are not here: the engine reads them off the case.
+    per-cell dimension's judge or label key reads it. A unit dimension's judge reads its segments and
+    :attr:`unit_material` (:func:`~threetears.evals.kernel.unit_rubric.unit_judge_evidence`). The case's key facts are
+    not here: the engine reads them off the case.
 
     **What is provenance here, in one place.** A document's text map, and the record of the maps' drop, are a host's
     provenance and decide nothing: :attr:`DOCUMENT_PROVENANCE` names a document's provenance fields,
@@ -6979,6 +6981,9 @@ class ClaimEvidence(CoreShapeModel):
     it, and :meth:`without_maps` as it is stored where its maps would not fit. Every reader that sets provenance aside
     (the evidence digest, the claims payload's size and the trace's cap, the documents' cap, a re-cut's comparison)
     reads it through these, so a provenance field added later is set aside everywhere at once.
+
+    :attr:`unit_material` is not provenance: a unit dimension's judge is graded on it. But no claims call reads it, so
+    no digest of what a claim was graded on does either; it is stored, so every cap decision counts it.
     """
 
     model_config = _CLAIM_RECORD
@@ -7007,6 +7012,16 @@ class ClaimEvidence(CoreShapeModel):
         description="The run's own record (a play order, a game state), host-shaped, for a host's reading of session "
         "claims against it: stored as written, read by no prompt and by nothing in the engine.",
     )
+    unit_material: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="What a unit dimension's judge (`EvalTemplate.unit_rubric`) must know of this cell beside its case "
+        "material, such as what the candidate's research found: one text for the whole cell, joined to the end of the "
+        "case material in every unit's call (`unit_judge_evidence`), as written. Give it whole and never cut by unit: "
+        "a unit that tells another unit's story is caught only by a judge shown both. No per-cell judge and no claims "
+        "call reads it, so it moves no claim grade's digest; it counts towards CLAIM_TRACE_BYTES. None (left out): "
+        "the judge reads the case material alone.",
+    )
     maps_dropped: bool = Field(
         default=False,
         exclude_if=lambda value: not value,
@@ -7015,6 +7030,11 @@ class ClaimEvidence(CoreShapeModel):
         "everything else at the caps, so its drop costs no grade, web check or reading, and is recorded here and on "
         "each tally (`ClaimTally.maps_dropped`), which a report names as a caveat. Left out while False.",
     )
+
+    @field_validator("unit_material", mode="after")
+    @classmethod
+    def _unit_material_not_blank(cls, text: str | None) -> str | None:
+        return None if text is None else _not_blank(text, "a cell's unit material")
 
     @model_validator(mode="after")
     def _units_numbered_and_documents_capped(self) -> Self:
@@ -7069,21 +7089,23 @@ class ClaimEvidence(CoreShapeModel):
     def provenance_free(self) -> dict[str, Any]:
         """This evidence as every digest reads it: its JSON dump without its documents' provenance
         (:attr:`DOCUMENT_PROVENANCE`) and without the record of the maps' drop, so a map added, fixed or dropped moves
-        no digest.
+        no digest; and without :attr:`unit_material`, which no claims call reads.
 
         :return: The dump.
         """
-        return self.model_dump(mode="json", exclude_none=False, exclude=self._provenance())
+        return self.model_dump(mode="json", exclude_none=False, exclude=self._outside_the_digest())
 
     def measured(self) -> dict[str, Any]:
         """This evidence as every cap decision measures it: as it would be stored with its maps dropped, its documents
         without their provenance and the record of a drop counted as written, whether or not one is. A decision so
         reserves the record's bytes, and a stored payload (maps dropped, the drop recorded) is never larger than the
-        size it was decided at; evidence with maps and without them is decided alike.
+        size it was decided at; evidence with maps and without them is decided alike. The unit material is counted
+        where the cell has one: it is stored beside the rest.
 
         :return: The dump the decision measures.
         """
-        return {**self.provenance_free(), "maps_dropped": True}
+        material = {} if self.unit_material is None else {"unit_material": self.unit_material}
+        return {**self.provenance_free(), **material, "maps_dropped": True}
 
     def _carries_provenance(self) -> bool:
         """Whether any document holds a provenance field (:attr:`DOCUMENT_PROVENANCE`) set."""
@@ -7093,9 +7115,14 @@ class ClaimEvidence(CoreShapeModel):
             for name in self.DOCUMENT_PROVENANCE
         )
 
-    def _provenance(self) -> dict[str, Any]:
-        """The dump's exclusion of every provenance field: each document's, and the record of the maps' drop."""
-        return {"documents": {"__all__": set(self.DOCUMENT_PROVENANCE)}, "maps_dropped": True}
+    def _outside_the_digest(self) -> dict[str, Any]:
+        """The dump's exclusion of what no claim is graded on: each document's provenance, the record of the maps' drop,
+        and the unit material."""
+        return {
+            "documents": {"__all__": set(self.DOCUMENT_PROVENANCE)},
+            "maps_dropped": True,
+            "unit_material": True,
+        }
 
 
 def _spans_beside_ids(ids: tuple[str, ...], spans: tuple[TextSpan | None, ...]) -> None:
@@ -8391,7 +8418,8 @@ class EvalTrace(CoreDocumentModel):
         read = stored_read(info)
         if read:
             # A stored trace is held to what every build stored it under: without its provenance, which a build before
-            # the maps measured without too (it kept them unread). It is read as stored, maps and all, never refused
+            # the maps measured without too (it kept them unread), and without its unit material, which the write
+            # that stored it counted. It is read as stored, maps and all, never refused
             # for them and never changed: only a write decides a drop (stored_claim_evidence), with the reservation.
             held = self._claims_bytes(None if self.claim_evidence is None else self.claim_evidence.provenance_free())
         else:

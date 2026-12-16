@@ -13,15 +13,18 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from packages.evals.tests.factories import make_eval_result, memory_storage
+from packages.evals.tests.factories import make_eval_result, make_eval_trace, memory_storage
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.kind import TOY_EXTRACTOR_KIND
+from threetears.evals.kernel.claims.grading import claim_evidence_digest, claim_payload_bytes
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.run import create_template
-from threetears.evals.schema import UnitDimScores, UnitScore
+from threetears.evals.schema import Segment, UnitDimScores, UnitScore
+from threetears.evals.schema import models as models_module
 from threetears.evals.schema.models import (
     ClaimCriterion,
+    ClaimEvidence,
     EvalTemplate,
     PageBudget,
     RepairBudget,
@@ -138,3 +141,43 @@ def test_a_result_refuses_a_unit_score_given_on_another_dimension() -> None:
 
 def test_a_result_with_no_unit_dimension_is_stored_as_before() -> None:
     assert "unit_scores" not in make_eval_result().model_dump(mode="json")
+
+
+_CUT = ClaimEvidence(segmentation="answers-v1", segments=(Segment(text="The first ferry leaves at 06:40.", unit=0),))
+_MATERIAL = "Research: the 06:40 is the first of three."
+
+
+def test_evidence_with_no_unit_material_is_stored_digested_and_measured_as_before() -> None:
+    before = {
+        "segmentation": "answers-v1",
+        "segments": [{"text": "The first ferry leaves at 06:40.", "unit": 0, "tags": {}}],
+        "documents": None,
+        "session": None,
+    }
+
+    assert _CUT.model_dump(mode="json") == before and _CUT.provenance_free() == before
+    assert _CUT.measured() == {**before, "maps_dropped": True}
+
+
+def test_the_unit_material_moves_no_claims_digest_and_counts_towards_the_traces_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No claims call reads it, so a grade's evidence digest holds without it; the trace stores it, so the cap counts it."""
+    evidence = _CUT.model_copy(update={"unit_material": _MATERIAL})
+
+    assert claim_evidence_digest(evidence) == claim_evidence_digest(_CUT)
+    grown = claim_payload_bytes(evidence, {}) - claim_payload_bytes(_CUT, {})
+    assert grown == len(f',"unit_material":"{_MATERIAL}"'.encode())
+
+    monkeypatch.setattr(models_module, "CLAIM_TRACE_BYTES", claim_payload_bytes(_CUT, {}))
+    make_eval_trace(trace=[], claim_evidence=_CUT)
+    with pytest.raises(ValidationError, match="CLAIM_TRACE_BYTES allows"):
+        make_eval_trace(trace=[], claim_evidence=evidence)
+
+
+def test_the_unit_material_is_kept_as_written_and_a_blank_one_is_refused() -> None:
+    written = f"  {_MATERIAL}\n"
+
+    assert ClaimEvidence(segmentation="a", segments=(), unit_material=written).unit_material == written
+    with pytest.raises(ValidationError, match="a cell's unit material is blank"):
+        ClaimEvidence(segmentation="a", segments=(), unit_material=" \n")
