@@ -82,6 +82,8 @@ its own tests on the candidate commit before the tag. Stored results of .27 read
 8. (Builder, Chunk 02) A unit dimension has its own summary list (`EvalSummary.unit_dimensions`), never a row of `judged`:
    a row there counts results, and this one must also count units, losses and can't-tells. Its rate is the mean of the
    results' rates, as the report's is, never the units pooled; a result excluded as a fault of the rig is in none of it.
+   Its lines print in `dimension_lines`, after the judged ones, each saying it counts units, and its shape is exported by
+   no package (the consumer, 2026-12-16: its page prints those lines as they are, and it imports no shape).
 
 **Out of scope, said so** (agreed with the consumer, for a later tag; nothing stored here would change for them): the
 second judge, judge repeat, temperature and drift lenses over unit dimensions, re-judging a unit whose call failed, the

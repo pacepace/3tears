@@ -1282,23 +1282,18 @@ class EvalSummary(BaseModel):
         return f"intent{source}: {' '.join(self.intent.split())}"
 
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
-        description="Each judged dimension: its scale, mean and range, and how often the judge could not tell."
+        description="Each judged dimension: its scale, mean and range, and how often the judge could not tell; then "
+        "each unit dimension, saying it counts units: the share of a result's units that pass, the units read, and the "
+        "results left out."
     )
     @property
     def dimension_lines(self) -> list[str]:
-        """Each judged dimension's line."""
+        """Each judged dimension's line, then each unit dimension's, which says it counts units."""
         forms = PageForms.off_page()
-        return [_dimension_line(forms, dimension) for dimension in self.judged]
-
-    @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
-        description="Each unit dimension: the share of a result's units that pass, the units read, and the results "
-        "left out."
-    )
-    @property
-    def unit_dimension_lines(self) -> list[str]:
-        """Each unit dimension's line."""
-        forms = PageForms.off_page()
-        return [_unit_dimension_line(forms, dimension) for dimension in self.unit_dimensions]
+        return [
+            *(_dimension_line(forms, dimension) for dimension in self.judged),
+            *(_unit_dimension_line(forms, dimension) for dimension in self.unit_dimensions),
+        ]
 
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
         description="The warning that a judge graded answers its own model produced; null when none did."
@@ -1410,7 +1405,7 @@ class EvalSummary(BaseModel):
             lines += [f"    {line}" for line in self.stratum_lines]
         if self.intent_text is not None:
             lines.append(f"  {self.intent_text}")  # one line: intent_text rejoins the intent's words by single spaces
-        lines += [f"  {one_line(line)}" for line in (*self.dimension_lines, *self.unit_dimension_lines)]
+        lines += [f"  {one_line(line)}" for line in self.dimension_lines]
         if self.self_judging_warning is not None:
             lines.append(f"  {self.self_judging_warning}")
         if self.model_identity_warning is not None:
@@ -1520,13 +1515,13 @@ def _dimension_line(forms: PageForms, dimension: DimensionSummary) -> str:
 def _unit_dimension_line(forms: PageForms, dimension: UnitDimensionSummary) -> str:
     """One unit dimension's line: the mean share of a result's units that pass, the results and units it is read over,
     and the results it could not be read on, each reason counted apart."""
-    line = f"{judged_heading(dimension.name)}, scored pass/fail on each unit: "
+    line = f"{judged_heading(dimension.name)}, each unit of a result scored pass/fail: "
     if dimension.rate is None:
         line += "no result carries a rate"
     else:
         line += (
-            f"mean share passing {forms.lone(dimension.rate, measure=dimension.name, kind='judged').text} "
-            f"(n={dimension.n}, over {_plural(dimension.n_units, 'unit')})"
+            f"mean share of its units passing {forms.lone(dimension.rate, measure=dimension.name, kind='judged').text} "
+            f"({_plural(dimension.n, 'result')}, {_plural(dimension.n_units, 'unit')})"
         )
     if dimension.lost:
         line += f", {_plural(dimension.lost, 'result')} lost to a unit's failed judge call"
@@ -2172,7 +2167,6 @@ __all__ = [
     "ProviderUnits",
     "RoleSpend",
     "RunMeasureSummary",
-    "UnitDimensionSummary",
     "dollars_text",
     "self_judging_text",
     "summarize_run",

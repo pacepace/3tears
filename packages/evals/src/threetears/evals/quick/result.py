@@ -784,7 +784,8 @@ class Result:
         )
         said.update(
             zip(
-                summary.dimension_lines,
+                # The judged dimensions' lines alone: a unit dimension's follow them, and print as the summary says them.
+                summary.dimension_lines[: len(summary.judged)],
                 (_dimension_text(forms, dimension) for dimension in summary.judged),
                 strict=True,
             )

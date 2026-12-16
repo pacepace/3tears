@@ -64,8 +64,10 @@ def test_the_rate_is_the_mean_of_the_results_shares_over_the_units_they_scored()
     (dimension,) = summary.unit_dimensions
     assert (dimension.name, dimension.n, dimension.n_units) == (_DIM, 2, 5)
     assert dimension.rate == pytest.approx(0.625)
-    (line,) = summary.unit_dimension_lines
-    assert "(n=2, over 5 units)" in line and line in summary.render()
+    judged, line = summary.dimension_lines
+    assert "each unit" not in judged, "a whole-answer dimension's line is as it was"
+    assert "each unit of a result scored pass/fail" in line and "(2 results, 5 units)" in line
+    assert line in summary.render()
     assert [held.name for held in summary.judged] == ["conversation.tone"], "the rubric is summarised as before"
 
 
@@ -80,7 +82,7 @@ def test_a_lost_result_and_one_the_judge_could_not_tell_on_are_counted_apart_and
     (dimension,) = summary.unit_dimensions
     assert (dimension.n, dimension.n_units, dimension.rate) == (1, 1, 1.0)
     assert (dimension.lost, dimension.cannot_tell) == (1, 1), "a result with no unit is neither"
-    (line,) = summary.unit_dimension_lines
+    line = summary.dimension_lines[-1]
     assert "1 result lost to a unit's failed judge call" in line
     assert "the judge could tell on no unit of 1 result" in line
 
@@ -98,13 +100,13 @@ def test_a_result_excluded_as_a_fault_of_the_rig_is_in_no_count() -> None:
 def test_a_dimension_no_result_carries_a_rate_on_says_so() -> None:
     summary = _summary(_result("tc-1"))
 
-    assert summary.unit_dimension_lines[0].endswith("no result carries a rate")
+    assert summary.dimension_lines[-1].endswith("no result carries a rate")
 
 
 def test_a_run_with_no_unit_dimension_prints_as_before() -> None:
     summary = _summary(_result("tc-1", unit_scores={}))
 
-    assert summary.unit_dimensions == [] and summary.unit_dimension_lines == []
+    assert summary.unit_dimensions == [] and len(summary.dimension_lines) == len(summary.judged) == 1
     assert "each unit" not in summary.render()
     assert "unit_dimensions" not in summary.model_dump(mode="json")
 
