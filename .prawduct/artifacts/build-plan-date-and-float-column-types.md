@@ -61,7 +61,9 @@ key, a bucket hash input or a set-filter operand.
   `CANONICAL_CASTS` and `quiet_cleanup._decoded`, each of which already refuses a tag it does not list. A float
   compares inexactly and prints differently on each engine, so a key or an equality filter on one would answer
   differently store to store. `RowFilter` therefore refuses a float column, with a message that says so.
-- DECISION: a date may be a key column, a filter operand and a bucket hash input.
+- DECISION: a date may be a key column and a filter operand. It is not a restore bucket's hash input: a stamped
+  table keyed by a date is refused as it is today (`_BUCKET_HASH_KINDS`), until a hash for it is proven immutable
+  and equal on Postgres and YugabyteDB. No consumer keys a stamped table by a date.
 - DECISION: the float's SQL cast is written `float8`, never `double precision`: the SQLite store strips a cast as
   one word (`sqlite_file._CAST`), and `float8` is what Postgres, the BigQuery translator and the drift aliases all
   already read.
@@ -93,8 +95,8 @@ Wrong for a date or a float today because an unlisted tag falls to a text defaul
    converter), `_bound` (an explicit `date` adapter after the `datetime` check).
 3. `collections/copy_follower.py` `typed_text` (returns the text).
 4. `collections/delete_cascade.py` `_CASTS` (falls to `text`).
-5. `data/migrations/stamp_tables.py` `_KEY_CASTS` (falls to `text`) with `ddl/row_epoch.py` `_KEY_HASHES` and
-   `schema_backed._BUCKET_HASH_KINDS` for a date.
+5. (not taken) `data/migrations/stamp_tables.py` `_KEY_CASTS`, `ddl/row_epoch.py` `_KEY_HASHES` and
+   `schema_backed._BUCKET_HASH_KINDS`: a date stays out of all three, so the refusal stays loud.
 
 Refuses loudly today; each gains the entry:
 
@@ -132,4 +134,3 @@ Already right, verified by a test and not changed: `schema_sql.json_default`, `c
 - How the L3 rail's broker serializes a Postgres `date` and `float8` (it is outside this repo).
 - Whether `pyarrow.json` reads `float64` in `backends/arrow_reply.py` as the rail writes it.
 - Whether BigQuery takes a quoted literal as a `DATE` column default.
-- A hash expression for a date key on Postgres and YugabyteDB that is immutable and equal on both.

@@ -313,7 +313,8 @@ def _column(schema: TableSchema, name: str, *, what: str) -> Column:
     if schema_sql.key_array_type(schema, name) is None:
         raise ValueError(
             f"{schema.name}.{name} is a {column.column_type} column, which {what} cannot compare; "
-            "a filter compares strings, numbers, booleans, instants, uuids, enums and bytes"
+            "a filter compares strings, whole and decimal numbers, booleans, instants, calendar dates, uuids, enums "
+            "and bytes (a float compares inexactly, and differently on each store)"
         )
     return column
 

@@ -81,7 +81,7 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Final, Protocol, runtime_checkable
 
 import numpy as np
@@ -97,6 +97,7 @@ from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
 from threetears.core.collections.epoch_change import EpochChange
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
+    DATE_TYPE,
     DATETIMETZ_TYPE,
     INT_TYPE,
     STRING_TYPE,
@@ -527,6 +528,8 @@ def _decoded(kind: str, text: str) -> Any:
         return uuid.UUID(text)
     if kind == DATETIMETZ_TYPE:
         return datetime.fromisoformat(text)
+    if kind == DATE_TYPE:
+        return date.fromisoformat(text)
     if kind == STRING_TYPE:
         return text
     raise ValueError(f"a run marker's prefix value of type {kind!r} is not decoded by cleanup")

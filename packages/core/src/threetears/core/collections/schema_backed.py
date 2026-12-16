@@ -422,7 +422,6 @@ _BUCKET_HASH_KINDS: Final[Mapping[str, str]] = {
     ENUM_TYPE: "enum",
     BYTES_TYPE: "bytea",
     JSONB_TYPE: "jsonb",
-    DATE_TYPE: "date",
 }
 
 
@@ -594,6 +593,8 @@ _SAME_TYPE_CASTS: Final[dict[str, frozenset[str]]] = {
     BIGINT_TYPE: frozenset({"integer", "int", "int4", "bigint", "int8"}),
     BOOL_TYPE: frozenset({"boolean", "bool"}),
     NUMERIC_TYPE: frozenset({"numeric"}),
+    DATE_TYPE: frozenset({"date"}),
+    FLOAT_TYPE: frozenset({"float8", "double precision"}),
 }
 
 
@@ -607,8 +608,8 @@ def _fixed_default(column: Column) -> Any:
 
     :param column: a column declaring a ``server_default``
     :ptype column: Column
-    :return: the value: text for a text, UUID, enum or ``NUMERIC`` column (a ``NUMERIC`` at its declared scale, as the
-        database stores it), an int, a bool, or None
+    :return: the value: text for a text, UUID, enum, calendar date or ``NUMERIC`` column (a ``NUMERIC`` at its declared
+        scale, as the database stores it), an int, a float, a bool, or None
     :rtype: Any
     :raises _NotFixed: when the default is not such a literal: the database computes it, or 3tears cannot read it as
         the database would
@@ -646,6 +647,11 @@ def _fixed_default(column: Column) -> Any:
         if kind == NUMERIC_TYPE and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text) and column.scale is not None:
             # the database stores a NUMERIC at its declared scale, and the rail answers its digits so ("0.50")
             return str(Decimal(text).quantize(Decimal(1).scaleb(-column.scale), rounding=ROUND_HALF_UP))
+        if kind == DATE_TYPE and quoted:
+            # the rail answers a calendar date as its ISO text
+            return date.fromisoformat(text).isoformat()
+        if kind == FLOAT_TYPE and bare is not None and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text):
+            return float(text)
     except (ValueError, InvalidOperation) as exc:
         raise _NotFixed(f"3tears cannot read it as a {kind} value: {exc}") from exc
     raise _NotFixed(f"3tears does not read it as a fixed {kind} value exactly")

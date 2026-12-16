@@ -101,7 +101,7 @@ import secrets
 import time
 from itertools import chain
 from operator import attrgetter
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -214,6 +214,8 @@ from threetears.core.collections.volume_fulls import (
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     BOOL_TYPE,
+    DATE_TYPE,
+    FLOAT_TYPE,
     DATETIMETZ_TYPE,
     INT_TYPE,
     NUMERIC_TYPE,
@@ -1211,6 +1213,10 @@ def typed_text(kind: str, text: str) -> Any:
         return Decimal(text)
     if kind == DATETIMETZ_TYPE:
         return datetime.fromisoformat(text)
+    if kind == DATE_TYPE:
+        return date.fromisoformat(text)
+    if kind == FLOAT_TYPE:
+        return float(text)
     return text
 
 

@@ -450,7 +450,13 @@ def _sql_cast(schema: Any, column: str) -> str:
 
 #: the SQL type of each key column type tag a cascade's key batch binds (``schema_backed.sql_cast``'s, read here by
 #: tag: this module is imported by the collections base, beneath ``schema_backed``)
-_CASTS: Final[Mapping[str, str]] = {"uuid": "uuid", "bigint": "bigint", "int": "integer", "datetimetz": "timestamptz"}
+_CASTS: Final[Mapping[str, str]] = {
+    "uuid": "uuid",
+    "bigint": "bigint",
+    "int": "integer",
+    "datetimetz": "timestamptz",
+    "date": "date",
+}
 
 
 async def announce_delete_cascade(collection: Any, cascaded: Sequence[CascadedRows]) -> None:

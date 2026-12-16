@@ -30,7 +30,7 @@ import sqlite3
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Context, Decimal
 from typing import Any
 
@@ -44,8 +44,10 @@ from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     BOOL_TYPE,
+    DATE_TYPE,
     BYTES_TYPE,
     DATETIMETZ_TYPE,
+    FLOAT_TYPE,
     ENUM_TYPE,
     INT_TYPE,
     JSONB_TYPE,
@@ -96,6 +98,8 @@ _L3_DATA_TYPES: Mapping[str, frozenset[str]] = {
     BIGINT_TYPE: frozenset({"bigint"}),
     BOOL_TYPE: frozenset({"boolean"}),
     NUMERIC_TYPE: frozenset({"numeric"}),
+    DATE_TYPE: frozenset({"date"}),
+    FLOAT_TYPE: frozenset({"double precision"}),
     TSVECTOR_TYPE: frozenset({"tsvector"}),
     VECTOR_TYPE: frozenset({"USER-DEFINED"}),
     ENUM_TYPE: frozenset({"USER-DEFINED", "text", "character varying"}),
@@ -131,6 +135,9 @@ def _sample(column: Column) -> Any:
             INT_TYPE: -2147483647,
             BIGINT_TYPE: 9007199254740993,
             BOOL_TYPE: True,
+            DATE_TYPE: date(2026, 10, 24),
+            # no whole number and no exact binary fraction: a tier that kept it as an int or as text shows
+            FLOAT_TYPE: -0.1,
         }.get(kind)
     return value
 
