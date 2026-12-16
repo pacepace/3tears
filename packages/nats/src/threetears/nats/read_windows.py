@@ -77,8 +77,8 @@ _OTHER_TRAFFIC_SHARE: Final = 4
 _READ_WINDOW_SAY_SECONDS: Final = 10.0
 
 #: a wait for a window this long raises :class:`ReadWindowWaitError`. A wait is behind reads that each move at least
-#: a record a heartbeat or are reopened (three heartbeats, 15 s, :meth:`~threetears.nats.NatsChangeLog.records_after`),
-#: and the wide window's holder reads ~64 MiB at most at a pod's pace: seconds on dev. Two minutes is a read that is
+#: a record a heartbeat or fail (three heartbeats, 15 s, and at most the read's deadline,
+#: :meth:`~threetears.nats.NatsChangeLog.records_after`), and the wide window's holder reads ~64 MiB at most at a pod's pace: seconds on dev. Two minutes is a read that is
 #: not moving, said loudly rather than waited on
 _READ_WINDOW_WAIT_SECONDS: Final = 120.0
 

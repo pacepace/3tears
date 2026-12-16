@@ -6476,16 +6476,6 @@ class NatsClient:
         return bucket
 
     @property
-    def reconnect_signal(self) -> ReconnectSignal:
-        """the signal every reconnect of this client's current connection fires: a read whose consumer acknowledges
-        nothing takes it, so it hears of the deliveries a reconnect lost (:meth:`NatsChangeLog.records_after`).
-
-        :return: the signal
-        :rtype: ReconnectSignal
-        """
-        return self._reconnect_signal
-
-    @property
     def read_windows(self) -> ReadWindows:
         """how many bytes this client's change log reads may leave unread on the server at once: every read holds a
         narrow window, one at a time the wide one, so together they stay under the server's per-connection
