@@ -355,7 +355,7 @@ def _unit_case() -> SeedJudgeCase:
 
 def test_a_case_on_a_unit_dimension_is_written_over_a_fresh_store_and_the_drift_read_owes_it_nothing_more() -> None:
     """a stored template that words the case's criterion as a unit dimension words it: the case is no drift. It was
-    withheld under ``needs_reset`` on every store, a fresh one too (Discodon .26: its unit dimension's must-pass and
+    withheld under ``needs_reset`` on every store, a fresh one too (a host on .26: its unit dimension's must-pass and
     must-fail cases, and the case set listing them), and the drift read called it reworded."""
     storage, _ = memory_storage()
     storage.save_template(_unit_subject())
@@ -370,6 +370,6 @@ def test_a_case_on_a_unit_dimension_is_written_over_a_fresh_store_and_the_drift_
     stored = storage.load_test_case(key.removeprefix(f"{JUDGE_NAME}/"), TOYHOST_SCOPE)
     assert stored is not None
     case = judge_case_of(stored)
-    assert case is not None and case.criterion.name == UNIT_DIM
+    assert case is not None and case.criterion is not None and case.criterion.name == UNIT_DIM
     readings = definition_drift(toyhost_host(storage=storage), corpus).readings
     assert {reading.definition_type: reading.state for reading in readings}["judge_case"] == "current"

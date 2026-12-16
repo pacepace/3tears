@@ -1047,7 +1047,7 @@ def criterion_missing_from_stored(case: SeedJudgeCase, stored_first: Mapping[str
     A unit dimension words a criterion as a rubric dimension does: a judge case calibrates it as any dimension
     (``judge_case_author`` reads both), so a template wording the criterion in either is no drift. Why: reading the
     rubric alone withheld every case on a unit dimension under ``needs_reset``, over a fresh store too, and any case
-    set listing one (Discodon on ``.26``).
+    set listing one (reported by a host on ``.26``).
 
     :param case: The corpus judge case.
     :param stored_first: The template each name resolves to, the store's current revision before the corpus's.
