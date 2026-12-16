@@ -8,6 +8,19 @@ packages (bumped in lock-step).
 
 ## v0.97.0 -- 2026-12-16
 
+### epoch, core: a change-log read of thousands of records and a copy's take of held files keep their per-record work off the loop
+
+**Fixed** (the CI pool, 2026-12-16). Nothing for a caller to change.
+
+- `EpochGenerationReader.changes_of`: for a pass of 64 epochs or more, each epoch's sequence, the runs, the records
+  matched, read and put in order now run on the thread that already read the bodies, taking turns with the loop; only
+  the epochs the read did not find are judged on the loop. At 4,000 epochs the loop-side passes held one turn 2 ms on
+  a fast host and 5.6 ms on the slowest runner. `changes_after`'s thread passes (its tokens, sort and resets) take
+  turns too.
+- `CopyFollower` (a take of files held by name): each due record's key batch and its IPC are made on a thread taking
+  turns with the loop, never on the loop in one turn for every record of the pass (ten records of 100,000 keys: 85 ms
+  a turn before, under 0.5 ms after; 0.28-0.30 s on the pool's busiest runners).
+
 ### core: a quiet table before its restarted list is judged by the writer's data mark, never failed for good
 
 **Fixed** (cobalt dev 2026-12-16, after a data reset of `enr_election_night/2026_12_22`: 746 of 767 browser-file cuts
