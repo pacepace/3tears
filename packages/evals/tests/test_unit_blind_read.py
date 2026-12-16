@@ -102,12 +102,12 @@ def _ratings(host: EvalHost) -> list[UnitRating]:
 
 
 async def test_an_item_is_a_case_shown_as_one_unit_as_its_judge_read_it() -> None:
-    host, run = await _judged(*[[_case(n), _case(n + 100)] for n in range(8)])
+    host, run = await _judged(*[[_case(n), _case(n + 100)] for n in range(14)])
 
     line = _draw(host, run, UNIT_DIM)
 
     read = _read(host, line.read_id)
-    assert len(read.items) == 8 and {item.case_id for item in read.items} == set(run.test_case_ids), "a case, once"
+    assert len(read.items) == 14 and {item.case_id for item in read.items} == set(run.test_case_ids), "a case, once"
     for item in read.items:
         (output,) = item.outputs
         assert output.unit is not None
@@ -133,7 +133,10 @@ async def test_the_same_population_draws_the_same_units_and_a_second_read_draws_
 
 
 async def test_closing_writes_each_answer_as_its_units_rating_and_reads_the_judge_by_them() -> None:
-    host, run = await _judged(*[[_case(n)] for n in range(6)])
+    # Every unit of a case gets one verdict, half the cases each, so the answers hold both whichever units are drawn:
+    # agreement over one verdict alone is undefined, and would count no result.
+    cut = [ferry_cut(*[f"Boat {n}.{at} {'at noon' if n % 2 else 'at 06:40'}." for at in range(3)]) for n in range(6)]
+    host, run = await _judged(*[[case] for case in cut])
     read_id = _draw(host, run, UNIT_DIM).read_id
     for item in _sheet(host, read_id).items:
         _answer(host, read_id, item.item, "fail" if "noon" in item.outputs[0].text else "pass")
