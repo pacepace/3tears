@@ -889,3 +889,75 @@ class TestWhatIsRecorded:
         replica.followed = False
         await _ask(replica, estate, shape, _Computer())
         assert caplog.text.count(said) == 2, "a new untrusted spell is said again"
+
+
+class TestWhyUntrusted:
+    """cobalt dev, 2026-12-16: three fresh hubs refused the prewarm and their log never said which part was not trusted."""
+
+    async def test_none_while_trusted(self, bus: FakeNatsClient) -> None:
+        replica = await _replica(bus, _Store())
+        assert replica.answers.trusted
+        assert replica.answers.why_untrusted() is None
+        assert replica.dependencies.why_untrusted() is None
+        assert replica.acl.why_not_followed() is None
+
+    async def test_no_follower_set_for_the_tables(self, bus: FakeNatsClient) -> None:
+        replica = await _replica(bus, _Store())
+        replica.dependencies.followed_by(None)
+        why = replica.answers.why_untrusted()
+        assert why is not None and "no follower set for the tables" in why
+        assert "group_members" in why
+
+    async def test_a_watch_not_running_is_named_with_its_table(self, bus: FakeNatsClient) -> None:
+        replica = await _replica(bus, _Store())
+        replica.dependencies.followed_by(
+            lambda: False, why_not_watching=lambda: "watch of roles not running (3 failures in a row: gone)"
+        )
+        why = replica.answers.why_untrusted()
+        assert why is not None and "watch of roles not running" in why
+
+    async def test_a_watch_not_running_with_nothing_to_name_it_still_says_so(self, bus: FakeNatsClient) -> None:
+        replica = await _replica(bus, _Store())
+        replica.dependencies.followed_by(lambda: False)
+        why = replica.answers.why_untrusted()
+        assert why is not None and "a watch of the tables is not running" in why
+
+    async def test_a_table_not_stamped_is_named_and_no_other(self, bus: FakeNatsClient) -> None:
+        replica = await _replica(bus, _Store(), token="inc:1", unsighted=("group_members",))
+        assert not replica.answers.trusted
+        why = replica.answers.why_untrusted()
+        assert why == "table group_members not stamped (its generation never applied here)"
+
+    async def test_the_access_cache_not_followed(self, bus: FakeNatsClient) -> None:
+        replica = await _replica(bus, _Store())
+        replica.acl.followed_by(None)
+        assert replica.answers.why_untrusted() == "access cache not followed (its follower stopped)"
+
+    async def test_an_access_cache_never_followed(self) -> None:
+        store = _Store()
+        acl = AclCache(membership_loader=store, grant_loader=store)
+        assert acl.trusted
+        assert acl.why_not_followed() == "access cache not followed (never followed)"
+
+    async def test_the_access_cache_not_trusted_names_its_watch(self, bus: FakeNatsClient) -> None:
+        replica = await _replica(bus, _Store())
+        replica.acl.followed_by(lambda: False, why_not_watching=lambda: "watch of groups not running (1 failures)")
+        assert replica.answers.why_untrusted() == "access cache not trusted: watch of groups not running (1 failures)"
+
+    async def test_every_failing_part_is_named(self, bus: FakeNatsClient) -> None:
+        replica = await _replica(bus, _Store(), token="inc:1", unsighted=("roles",))
+        replica.followed = False
+        why = replica.answers.why_untrusted()
+        assert why is not None
+        for part in ("a watch of the tables is not running", "table roles not stamped", "access cache not trusted"):
+            assert part in why
+
+    async def test_the_untrusted_warning_says_why(self, bus: FakeNatsClient, caplog: pytest.LogCaptureFixture) -> None:
+        store = _Store()
+        estate = _Estate(store)
+        replica = await _replica(bus, store, token="inc:1", unsighted=("group_members",))
+        await _ask(replica, estate, await estate.shape(store, estate.reader), _Computer())
+        said = [record for record in caplog.records if "access-shape answers are not trusted" in record.getMessage()]
+        assert len(said) == 1
+        assert "table group_members not stamped" in said[0].getMessage()
+        assert said[0].extra_data["why"] == "table group_members not stamped (its generation never applied here)"  # type: ignore[attr-defined]
