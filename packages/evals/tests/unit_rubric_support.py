@@ -240,15 +240,18 @@ async def stored_unit_run(
     *,
     judge: FakeUnitJudge | None = None,
     candidate_model: str = "test/model",
+    over: EvalRun | None = None,
 ) -> EvalRun:
     """A completed run of ``template``, its template and cases stored with it: one case per entry of ``cases``, one
-    repeat per cut the entry holds, every unit judged through the real runner.
+    repeat per cut the entry holds, every unit judged through the real runner. ``over`` runs the cases of another run,
+    so the two are two arms over the same cases.
 
     :return: The run as stored.
     """
     storage = host.storage
     off_loop(storage.save_template, template)
-    stored = [EvalTestCase(template_id=template.id, scope_id=template.scope_id) for _ in cases]
+    ids = [str(uuid.uuid7()) for _ in cases] if over is None else over.test_case_ids
+    stored = [EvalTestCase(id=case_id, template_id=template.id, scope_id=template.scope_id) for case_id in ids]
     for case in stored:
         off_loop(storage.save_test_case, case)
     run = make_eval_run(

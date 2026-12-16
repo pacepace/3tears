@@ -449,6 +449,14 @@ class _Pair(NamedTuple):
     result_id: str
 
 
+class RatedPair(NamedTuple):
+    """One rating beside the judge's score it was read against, and the result the score is of."""
+
+    result_id: str
+    judge: int
+    rater: int
+
+
 class _PairedRatings(NamedTuple):
     """Every rating read, as :func:`_paired` sorted it: the pairs per judge, the unpaired, and the count."""
 
@@ -655,6 +663,42 @@ def _agreement_of(paired: _PairedRatings) -> JudgeAgreement:
             )
         )
     return JudgeAgreement(ratings_read=read, dimensions=dimensions, unpaired=unpaired)
+
+
+def rated_pairs(
+    ratings: Iterable[CalibrationRating], results: Iterable[ResultView], *, rated_by: RaterKind = "person"
+) -> dict[JudgeKey, list[RatedPair]]:
+    """The pairs :func:`judge_agreement` reads, by judge: what a table of the two sides' scores is counted from.
+
+    :param ratings: As :func:`judge_agreement`.
+    :param results: As :func:`judge_agreement`.
+    :param rated_by: As :func:`judge_agreement`.
+    :return: Each judge's pairs, in the order the ratings were read.
+    :raises ValueError: As :func:`judge_agreement`.
+    """
+    return _pairs_of(_pair_ratings(ratings, results, rated_by=rated_by))
+
+
+def rated_unit_pairs(
+    ratings: Iterable[UnitRating], results: Iterable[ResultView], *, rated_by: RaterKind = "person"
+) -> dict[JudgeKey, list[RatedPair]]:
+    """The pairs :func:`unit_judge_agreement` reads, by judge, as :func:`rated_pairs` gives a result's.
+
+    :param ratings: As :func:`unit_judge_agreement`.
+    :param results: As :func:`unit_judge_agreement`.
+    :param rated_by: As :func:`unit_judge_agreement`.
+    :return: Each judge's pairs, in the order the ratings were read.
+    :raises ValueError: As :func:`unit_judge_agreement`.
+    """
+    return _pairs_of(_pair_unit_ratings(ratings, results, rated_by=rated_by))
+
+
+def _pairs_of(paired: _PairedRatings) -> dict[JudgeKey, list[RatedPair]]:
+    """Each judge's pairs, a rating always giving a score."""
+    return {
+        key: [RatedPair(pair.result_id, pair.judge, pair.other) for pair in pairs if pair.other is not None]
+        for key, pairs in paired.groups.items()
+    }
 
 
 def person_scores_by_result(

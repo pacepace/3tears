@@ -35,12 +35,13 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
-from typing import Final, Literal, NamedTuple
+from typing import Any, Final, Literal, NamedTuple
 
 from pydantic import Field
 
 from threetears.evals.analysis.blind_read import (
     BLIND_READ_SEED,
+    UNITS_OF_ONE_ARM,
     agreed_pairs,
     blind_sheet,
     blind_sitting,
@@ -74,7 +75,7 @@ from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarte
 from threetears.evals.ops.runs import aspect_labels, attested_person, campaign_read_runs
 from threetears.evals.run.blind_review import REVIEWER_PURPOSE, answer_score, answer_sheet, plan_review
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
-from threetears.evals.run.ratings import rate_result
+from threetears.evals.run.ratings import rate_result, rate_unit
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.blind_read import (
     BlindAgreement,
@@ -94,11 +95,13 @@ from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.models import (
     RESERVED_DIM_IDS,
     CalibrationRating,
+    ClaimEvidence,
     EvalResult,
     EvalRun,
     JudgeEvidence,
     RubricDim,
     RubricScale,
+    UnitRating,
 )
 from threetears.evals.schema.reading_states import Maker, SampleKind, StateOf
 
@@ -117,6 +120,9 @@ FIND_BLIND_READ: Final = "blind_reads_list names this scope's blind reads"
 
 #: What the action that keeps a model's answers is called, as its job records it.
 REVIEW_ACTION: Final = "blind_read_review"
+
+#: What a read's answer is written as: a rating of a whole output, or of the one unit an item showed.
+type _Rating = CalibrationRating | UnitRating
 
 #: A change to a read, applied to it as stored.
 _Apply = Callable[[BlindRead], BlindRead]
@@ -604,17 +610,20 @@ def _criteria(
     scope_id: str,
     named: Sequence[str] | None,
     one_template: str,
-) -> list[RubricDim]:
-    """The criteria asked, as the runs' one template words them, or else the scope's criteria catalogue.
+) -> tuple[list[RubricDim], bool]:
+    """The criteria asked, as the runs' one template words them, or else the scope's criteria catalogue, and whether
+    they are unit dimensions (``EvalTemplate.unit_rubric``), whose read shows one unit an item.
 
-    Named, those; else every criterion the results were judged on. ``one_template`` is the remedy when the runs ran
+    Named, those; else every criterion the results were judged on whole, and the unit dimensions where there is none. A
+    read asks one kind or the other, since an item shows one text. ``one_template`` is the remedy when the runs ran
     more than one template: over a campaign of several aspects, to name one.
 
-    :raises ValidationFailedError: The runs ran more than one template; a criterion is worded by neither; or nothing
-        was judged.
+    :raises ValidationFailedError: The runs ran more than one template; a criterion is worded by neither; unit
+        dimensions are named beside criteria of whole outputs; or nothing was judged.
     :raises NotFoundError: The template is gone.
     """
     judged = {score.dim for result in results for score in result.rubric_scores if score.dim not in RESERVED_DIM_IDS}
+    judged_units = {dim for result in results for dim in result.unit_scores}
     templates = sorted({run.template_id for run in runs if run.template_id})
     if len(templates) > 1:
         raise ValidationFailedError(
@@ -622,21 +631,31 @@ def _criteria(
             remedy=one_template,
         )
     rubric: dict[str, RubricDim] = {}
+    unit_rubric: dict[str, RubricDim] = {}
     if templates:
         template = host.storage.load_template(templates[0], scope_id)
         if template is None:
             raise NotFoundError("template", templates[0], remedy="templates_list names this scope's templates")
         rubric = {dim.name: dim for dim in template.rubric}
-    wanted = list(dict.fromkeys(named)) if named is not None else sorted(judged)
+        unit_rubric = {dim.name: dim for dim in template.unit_rubric}
+    wanted = list(dict.fromkeys(named)) if named is not None else sorted(judged) or sorted(judged_units)
+    per_unit = [name for name in wanted if name not in rubric and (name in unit_rubric or name in judged_units)]
+    if per_unit and len(per_unit) < len(wanted):
+        whole = [name for name in wanted if name not in per_unit]
+        raise ValidationFailedError(
+            f"a blind read's item shows one text, and {per_unit} are judged on one unit of an output while {whole} are "
+            "judged on the whole of it",
+            remedy=f"draw two reads, one with criteria {whole} and one with criteria {per_unit}",
+        )
     found: list[RubricDim] = []
     for name in wanted:
-        dim = rubric.get(name)
+        dim = rubric.get(name) or unit_rubric.get(name)
         if dim is None and (catalogued := host.storage.load_active_rubric_dim(name, scope_id)) is not None:
             dim = catalogued.dim
         if dim is None:
             raise ValidationFailedError(
                 f"neither the runs' template nor the scope's criteria word {name!r}, so a rater has no question",
-                remedy=f"name criteria the runs were judged on and the template words: {sorted(rubric) or sorted(judged)}",
+                remedy=f"name criteria the runs were judged on and the template words: {sorted([*rubric, *unit_rubric]) or sorted(judged | judged_units)}",
             )
         found.append(dim)
     if not found:
@@ -644,7 +663,7 @@ def _criteria(
             "the read's runs were judged on no criterion, so a rater has nothing to answer",
             remedy="judge the runs, then draw",
         )
-    return found
+    return found, bool(per_unit)
 
 
 def _seed(digest: str, arms: Sequence[BlindArm], earlier: int) -> int:
@@ -683,7 +702,8 @@ def blind_read_create(
     :param candidate: The candidate arm of the campaign, by label or variant key, for a pair read; None for singles.
     :param aspect: The one aspect of the campaign the read is over, by label or printed short name; None for every
         run of the campaign. An aspect is one template, so a read over one asks one rubric.
-    :param criteria: The criteria asked, by dimension; None for every criterion of the runs' rubric.
+    :param criteria: The criteria asked, by dimension; None for every criterion of the runs' rubric. Unit dimensions
+        (``EvalTemplate.unit_rubric``) are asked alone, over one arm: an item is then one unit, one drawn per case.
     :param planned_items: The items the preference is read over; None for the population, up to 30.
     :param name: What the read is called; None names it after the campaign or the runs.
     :param reviewer: A model to read the sheet as a reference reviewer, by id; None for none.
@@ -691,7 +711,8 @@ def blind_read_create(
     :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``run_ids``; a candidate or an aspect
         without a campaign; no aspect of the name; runs of more than one template (over a campaign of several aspects,
         the remedy names them); the arms or criteria cannot be read (see the helpers); no case where every arm has a judged answer
-        with stored evidence; the reviewer is the judge's own model.
+        with stored evidence; unit dimensions named with criteria of whole outputs, or with a candidate; the reviewer is
+        the judge's own model.
     :raises NotFoundError: A campaign, run or template named is not stored.
     :raises ConflictError: Another read over the same population was drawn at the same moment; ask again.
     """
@@ -718,14 +739,13 @@ def blind_read_create(
     else:
         assert run_ids is not None
         drawn = _Drawn(*_run_arm(host, run_ids, scope_id), None, "draw over runs of one template")
-    asked, evidence = _asked(host, scope_id, [drawn], criteria, reviewer)
+    asked = _asked(host, scope_id, [drawn], criteria, reviewer)
     on = f", aspect {drawn.aspect}" if drawn.aspect is not None else ""
     label = name or (f"blind read of campaign {campaign_id}{on}" if campaign_id else "blind read")
     read, earlier = _draw_over(
         host,
         scope_id,
         _mine(drawn),
-        evidence,
         asked,
         drawn.arms,
         created_by=created_by,
@@ -744,41 +764,70 @@ def _mine(drawn: _Drawn) -> list[EvalResult]:
     return [result for result in drawn.results if any(result.eval_run_id in arm.run_ids for arm in drawn.arms)]
 
 
+class _Asked(NamedTuple):
+    """What a read asks, and of what: its criteria, and the stored evidence of the results it is drawn over."""
+
+    criteria: list[RubricDim]
+    evidence: Mapping[str, JudgeEvidence]
+    #: Each result's claim evidence, whose units are shown, where the criteria are unit dimensions; None otherwise.
+    units: Mapping[str, ClaimEvidence] | None
+
+
 def _asked(
     host: EvalHost,
     scope_id: str,
     draws: Sequence[_Drawn],
     criteria: Sequence[str] | None,
     reviewer: str | None,
-) -> tuple[list[RubricDim], Mapping[str, JudgeEvidence]]:
+) -> _Asked:
     """The criteria asked over every drawn arm's runs, and the stored evidence of their results.
 
-    :raises ValidationFailedError: The criteria cannot be read (:func:`_criteria`); the reviewer is the judge's own
+    :raises ValidationFailedError: The criteria cannot be read (:func:`_criteria`); they are unit dimensions, and the
+        read is over two arms; the reviewer is the judge's own
         model, whose answers would repeat the judge and check nothing.
     """
     results = list({result.id: result for drawn in draws for result in _mine(drawn)}.values())
     runs = _runs(host, [run_id for drawn in draws for arm in drawn.arms for run_id in arm.run_ids], scope_id)
-    asked = _criteria(host, runs, results, scope_id, criteria, draws[0].one_template)
+    asked, of_units = _criteria(host, runs, results, scope_id, criteria, draws[0].one_template)
+    if of_units and any(len(drawn.arms) > 1 for drawn in draws):
+        raise ValidationFailedError(
+            UNITS_OF_ONE_ARM,
+            remedy=(
+                "draw it with no candidate, over the campaign's control or reference, and over a candidate by its own "
+                "runs (run_ids); compare arms on criteria of whole outputs"
+            ),
+        )
+    names = {dim.name for dim in asked}
     judges = {run.judge_model for run in runs} | {
         score.served_model
         for result in results
-        for score in result.rubric_scores
-        if score.dim in {d.name for d in asked}
+        for score in (
+            *result.rubric_scores,
+            *(unit.score for held in result.unit_scores.values() for unit in held.units if unit.score is not None),
+        )
+        if score.dim in names
     }
     if reviewer is not None and reviewer in judges:
         raise ValidationFailedError(
             f"{reviewer} is the judge's own model, so its answers would repeat the judge and check nothing",
             remedy="declare a reviewer of another model, or none",
         )
-    return asked, host.storage.load_judge_evidence([result.id for result in results], scope_id)
+    result_ids = [result.id for result in results]
+    if not of_units:
+        return _Asked(asked, host.storage.load_judge_evidence(result_ids, scope_id), None)
+    stored = host.storage.load_unit_evidence(result_ids, scope_id)
+    return _Asked(
+        asked,
+        {result_id: evidence for result_id, (evidence, _) in stored.items()},
+        {result_id: cut for result_id, (_, cut) in stored.items()},
+    )
 
 
 def _draw_over(
     host: EvalHost,
     scope_id: str,
     results: Sequence[EvalResult],
-    evidence: Mapping[str, JudgeEvidence],
-    asked: Sequence[RubricDim],
+    asked: _Asked,
     arms: Sequence[BlindArm],
     *,
     created_by: str,
@@ -796,8 +845,8 @@ def _draw_over(
     def draw(seed: int) -> BlindRead:
         return draw_blind_read(
             results,
-            evidence,
-            asked,
+            asked.evidence,
+            asked.criteria,
             arms,
             scope_id=scope_id,
             created_by=created_by,
@@ -805,6 +854,7 @@ def _draw_over(
             seed=seed,
             campaign_id=campaign_id,
             planned_items=planned_items,
+            units=asked.units,
         )
 
     probe = draw(BLIND_READ_SEED)
@@ -1039,13 +1089,19 @@ def blind_read_sitting_create(
             f"a sitting reads two candidates or more, each once; {len(set(keys))} distinct were named",
             remedy="name two or more candidate arms, or draw one pair read (blind_read_create, candidate)",
         )
-    asked, evidence = _asked(host, scope_id, draws, criteria, reviewer)
+    asked = _asked(host, scope_id, draws, criteria, reviewer)
     on = f", aspect {draws[0].aspect}" if draws[0].aspect is not None else ""
     label = name or f"blind sitting of campaign {campaign_id}{on}"
     common: set[str] | None = None
     for drawn in draws:
         probe = draw_blind_read(
-            _mine(drawn), evidence, asked, drawn.arms, scope_id=scope_id, created_by=created_by, seed=BLIND_READ_SEED
+            _mine(drawn),
+            asked.evidence,
+            asked.criteria,
+            drawn.arms,
+            scope_id=scope_id,
+            created_by=created_by,
+            seed=BLIND_READ_SEED,
         )
         held = {item.case_id for item in probe.items}
         common = held if common is None else common & held
@@ -1064,7 +1120,6 @@ def blind_read_sitting_create(
             host,
             scope_id,
             [result for result in _mine(drawn) if result.test_case_id in cases],
-            evidence,
             asked,
             drawn.arms,
             created_by=created_by,
@@ -1412,17 +1467,21 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
 # --- close, and reading back -----------------------------------------------------------------------------------
 
 
-def _unwritten(host: EvalHost, ratings: Sequence[CalibrationRating], scope_id: str) -> list[CalibrationRating]:
+def _unwritten(host: EvalHost, ratings: Sequence[_Rating], scope_id: str) -> list[_Rating]:
     """Those of a closed read's ``ratings`` the store does not hold: none is stored under the rating's id given at the
     same time or later (a later one is the rater's own, which stands)."""
-    stored: dict[str, dict[str, CalibrationRating]] = {}
-    pending: list[CalibrationRating] = []
+    stored: dict[tuple[str, str], dict[str, _Rating]] = {}
+    pending: list[_Rating] = []
     for rating in ratings:
-        if rating.result_id not in stored:
-            stored[rating.result_id] = {
-                each.id: each for each in host.storage.query_calibration_ratings(scope_id, result_id=rating.result_id)
-            }
-        held = stored[rating.result_id].get(rating.id)
+        place = (rating.doc_type, rating.result_id)
+        if place not in stored:
+            query = (
+                host.storage.query_calibration_ratings
+                if isinstance(rating, CalibrationRating)
+                else host.storage.query_unit_ratings
+            )
+            stored[place] = {each.id: each for each in query(scope_id, result_id=rating.result_id)}
+        held = stored[place].get(rating.id)
         if held is None:
             pending.append(rating)
             continue
@@ -1434,6 +1493,30 @@ def _unwritten(host: EvalHost, ratings: Sequence[CalibrationRating], scope_id: s
         if behind:
             pending.append(rating)
     return pending
+
+
+def _write(host: EvalHost, rating: _Rating, scope_id: str) -> None:
+    """Write one of a closed read's ratings through the write its kind has, which reads the result and binds it.
+
+    :raises EvalServiceError: As :func:`~threetears.evals.run.rate_result` and
+        :func:`~threetears.evals.run.ratings.rate_unit` raise it.
+    """
+    given: dict[str, Any] = {
+        "result_id": rating.result_id,
+        "scope_id": scope_id,
+        "rubric_dim": rating.rubric_dim,
+        "rater": rating.rater,
+        "rater_kind": rating.rater_kind,
+        "score": rating.score,
+        "reason": rating.reason,
+        "source": rating.source,
+        "collected_by": rating.collected_by,
+        "rated_at": rating.rated_at,
+    }
+    if isinstance(rating, CalibrationRating):
+        rate_result(host.storage, **given)
+    else:
+        rate_unit(host.storage, unit=rating.unit, **given)
 
 
 def _instant(stamp: str) -> datetime | None:
@@ -1463,7 +1546,8 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
 
     The conditional save of the closed read decides the close: an answer that lands after the read was loaded
     refuses it (ask again), and no rating is written for a read still open. Only then is each verdict written through
-    :func:`~threetears.evals.run.rate_result`, which reads the result and binds the rating to what was rated: a
+    :func:`~threetears.evals.run.rate_result` (of a unit, :func:`~threetears.evals.run.ratings.rate_unit`), which reads
+    the result and binds the rating to what was rated: a
     person's as the person's (naming the read and the caller that relayed it), a model's as an agent's. A rating not
     written (its result gone, or the person's own later rating stands) is listed with why, never dropped.
 
@@ -1485,6 +1569,7 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
         remedy is to close it again, which writes the ratings still missing.
     """
     read, etag = _loaded(host, read_id, scope_id)
+    ratings: list[_Rating]
     result_ids = list(dict.fromkeys(output.result_id for item in read.items for output in item.outputs))
     results = [
         result for result_id in result_ids if (result := host.storage.load_eval_result(result_id, scope_id)) is not None
@@ -1497,30 +1582,20 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
     if read.closed_at is None:
         closed = close_blind_read(read, results, judge_models=judge_models, closed_by=closed_by)
         host.storage.save_blind_read(closed.read, if_match=etag)
-        stored, ratings = closed.read, closed.ratings
+        stored, ratings = closed.read, [*closed.ratings, *closed.unit_ratings]
     else:
         # A close whose rating writes failed after the read was closed: what it left unwritten, from the read as stored.
         stored = read
-        ratings = _unwritten(host, close_blind_read(read, results, judge_models=judge_models).ratings, scope_id)
+        again = close_blind_read(read, results, judge_models=judge_models)
+        ratings = _unwritten(host, [*again.ratings, *again.unit_ratings], scope_id)
     written = 0
     not_written: list[str] = []
     for rating in ratings:
         try:
-            rate_result(
-                host.storage,
-                result_id=rating.result_id,
-                scope_id=scope_id,
-                rubric_dim=rating.rubric_dim,
-                rater=rating.rater,
-                rater_kind=rating.rater_kind,
-                score=rating.score,
-                reason=rating.reason,
-                source=rating.source,
-                collected_by=rating.collected_by,
-                rated_at=rating.rated_at,
-            )
+            _write(host, rating, scope_id)
         except (NotFoundError, ConflictError, ValidationFailedError) as refused:
-            not_written.append(f"{rating.rater} on {rating.rubric_dim} of result {rating.result_id}: {refused}")
+            unit = "" if isinstance(rating, CalibrationRating) else f"unit {rating.unit} of "
+            not_written.append(f"{rating.rater} on {rating.rubric_dim} of {unit}result {rating.result_id}: {refused}")
             continue
         except StorageError as failed:
             log.warning(

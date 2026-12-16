@@ -1340,7 +1340,14 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   operator wipe of durable documents leaves these in place, and its deletes and campaign exports never reach them (a
 #:   new doc type's disclosed costs).
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 19
+#: - **v17.20** — a blind read may be over a unit dimension (#1566): ``BlindOutput.unit`` (an integer from 0, or None;
+#:   default None, left out while None), which unit of its result an output shown is, its ``evidence`` then what the
+#:   judge read of that unit. Every output of a read carries one or none does, and a read of whole outputs is stored
+#:   exactly as v17.19 stored it. A v17.19 build reads a read of units, serves its sheet, takes answers to it and keeps
+#:   the field; it writes no rating at such a read's close, since it finds no judge score of the dimension on the whole
+#:   result, and lists each as not written. Closing the read again on this build writes them.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 20
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

@@ -2180,6 +2180,14 @@ every candidate needs every case, draw separate pair reads and answer them in se
 stateless, named by its reads. Each round of its order holds the next item of every read, in a seeded order per
 round, so no read sits at a fixed place a rater could learn.
 
+**A read over a unit dimension checks its judge.** Name the unit dimensions (`EvalTemplate.unit_rubric`) as the read's
+`criteria`, over one arm: a campaign with no `candidate`, or `run_ids`. Each item is a case, shown as one unit of one of
+its repeats exactly as the judge read it, and the close writes each answer as a `unit_rating`. One unit is drawn per
+case because the exact intervals below take every answer as independent, which two units of one case are not; draw
+another read for other units, or label every unit from the label queue. Criteria of whole outputs are another read, and a
+read naming no criteria asks those. A pair over units is refused: each arm's units are cut from its own output and read
+against its own cell's material, so a unit of one is not the counterpart of a unit of the other.
+
 **A check is counts.** Each of a closed read's `checks` is one criterion against one reader (the people together, or
 the reviewer as one served model): `agreed` of `pairs`, the `table` of every pair by the reader's score (rows) and the
 judge's (columns), and on a pass/fail criterion `catch` (of the answers the reader failed, how many the judge failed

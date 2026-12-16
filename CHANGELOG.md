@@ -32,9 +32,18 @@ nobody labelled a unit), decides the unit dimension's evidence tier on it, count
 and is fingerprinted over it. `CalibrationRating` is unchanged, and no read of calibration ratings returns a unit's
 label. A campaign's export carries its runs' unit ratings, and the operator wipe deletes them with the durable types.
 
+A blind read can ask unit dimensions: `blind_read_create` with them in `criteria`, over one arm. An item is a case, shown
+as one unit of it exactly as the judge read it, one unit drawn per case so that the answers stay independent; the close
+writes each answer as a `unit_rating`. Each shown unit is named on the stored read (`BlindOutput.unit`, durable minor
+17.20), never on the sheet. Unit dimensions beside criteria of whole outputs are refused, with the two reads to draw
+instead, and so is a candidate (or a sitting), since the units of two arms are not counterparts. A reviewer that is the
+unit judge's own model is refused as for any criterion. A read naming no criteria asks those of whole outputs, as
+before, and the unit dimensions where a run was judged on nothing else.
+
 **An older build sharing the store** never reads `unit_rating`, so everything else it does is unaffected. Its operator
 wipe, its deletes and its campaign exports do not know the type and leave such documents behind: wipe or export from
-the newest build.
+the newest build. It lists, opens, serves and answers a blind read over units, and closes one without writing its
+ratings, each listed as not written; closing it again on this build writes them.
 
 **Consumers:** a host whose unit judge needs the research renders it into `unit_material` beside the `segments` it
 already cuts. Author a judge case on a unit dimension from both strings `unit_judge_evidence` returns, its `artifact`

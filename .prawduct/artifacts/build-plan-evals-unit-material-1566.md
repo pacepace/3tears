@@ -91,6 +91,8 @@ its own tests on the candidate commit before the tag. Stored results of .27 read
     over the unit, so two units of a result do not show that they share one.
 11. (Builder, Chunk 03) Agreement on units is `unit_judge_agreement`, by the one matching rule and statistic; `results`
     stays distinct results, and one rater's units of one result enter the interval as one fully dependent measurement.
+12. (Builder, Chunk 04) A read naming no criteria asks those of whole outputs, and the unit dimensions only where nothing
+    else was judged, so every existing call draws what it drew.
 
 **Out of scope, said so** (agreed with the consumer, for a later tag; nothing stored here would change for them): the
 second judge, judge repeat, temperature and drift lenses over unit dimensions, re-judging a unit whose call failed, the

@@ -280,6 +280,10 @@ another unit at the same place. `AnalysisContextBundle.unit_judge_agreement` rea
 on whole results, and the unit dimension's evidence tier is decided on them. Its floor counts distinct results: ten
 units of one result are one result, and one person's units of it count as one measurement in the bounds.
 
+For a random sample instead of the most disputed first, draw a blind read over the unit dimension
+(`blind_read_create` with the dimension in `criteria`, over one arm). It shows one unit of each case, and its close
+writes the same labels.
+
 ## Step 4: run the judge
 
 ```python
