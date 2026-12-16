@@ -8,14 +8,14 @@ packages (bumped in lock-step).
 
 ### core: a rebuild reads a small table whole, and cuts only one that goes on (#1555)
 
-**Fix:** the writer's rebuild of its fulls from L3 cut every table its state leads into `streams` x 8 parts past
-its first page, whatever its size (0.96.6: the reads that keep every stream busy). A small table was read in dozens of
-reads of a few hundred rows, each a statement, a file and a split of its own, and the six streams' read of the speed
-test's tables ran slower than one stream's: 0.72-0.81x on brooks-nuc, 1.0-1.2x on brooks-nas and markpace-mbp, where
-the 2.0x it is held to passed before 0.96.6. A table whose first page holds several states is now read on by one stream
-until it ends or 50 pages' rows (about 50,000) or 32 MiB are read: a small table is read whole, on PostgreSQL and
-YugabyteDB alike, and a table that goes on is cut as before. A full first page inside one state (a big state) is cut
-past it as before.
+**Fix:** the writer's rebuild of its fulls from L3 cut every table its state leads into `streams` x 8 parts past its
+first page, whatever its size (0.96.6: the reads that keep every stream busy). A small table was read in dozens of reads
+of a few hundred rows, each a statement, a file and a split of its own, and the six streams' read of the speed test's
+tables ran slower than one stream's: 0.72-0.81x on brooks-nuc, 1.0-1.2x on brooks-nas and markpace-mbp, where the 2.0x
+it is held to passed before 0.96.6. A table whose first page holds several states is now read on by one stream until it
+ends or 50 pages' rows (about 50,000) or 32 MiB are read, or 100 pages are, or one state has given 4 pages' rows: a
+small table is read whole, on PostgreSQL and YugabyteDB alike, and a table that goes on is cut as before. A full first
+page inside one state (a big state) is cut past it as before.
 
 ## v0.96.7 -- 2026-12-08
 
