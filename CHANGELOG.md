@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.97.0 -- 2026-12-16
+
 ### core: a quiet table before its restarted list is judged by the writer's data mark, never failed for good
 
 **Fixed** (cobalt dev 2026-12-16, after a data reset of `enr_election_night/2026_12_22`: 746 of 767 browser-file cuts
