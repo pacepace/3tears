@@ -4,7 +4,7 @@ Cobalt dev, 2026-12-16 11:35Z: a full's rule-2 check (``cut_updates.check_full``
 ``data_only``) walked the NATS change log record by record from the pin (:945032) to the head (~:1050406), about 100k
 quiet-time cleanup records, ~64 MiB a pod; NATS cut both pods off as slow consumers and the move hung. The durable list
 holds the same records' facts: the check now reads it from the pin's place, in a worker, and walks the log only for the
-records past the list's end (the writer's lag). Where the list cannot vouch it walks the log as before.
+records past the list's end (the writer's lag). Where the list cannot vouch, a night's span is never walked.
 """
 
 from __future__ import annotations
@@ -131,12 +131,15 @@ async def test_a_night_sized_quiet_span_reads_the_list_and_only_the_logs_tail(
     assert reader.walks == [(f"{_INCARNATION}:{head - _TAIL}", f"{_INCARNATION}:{head}")], reader.walks
 
 
-async def test_a_span_no_list_covers_is_walked_in_the_log_as_before(tmp_path: Path, lists: ProcessWorkers) -> None:
-    """Flips if a span with no durable list (never listed, or begun again after the pin) is refused or answered
-    otherwise than the log's walk: it falls back to one walk from the pin, the whole span (bounded by the log's
-    retention: every record of the table the log holds since the pin), and cleanup alone vouches."""
+async def test_a_night_span_no_list_covers_is_refused_with_nothing_walked(
+    tmp_path: Path, lists: ProcessWorkers
+) -> None:
+    """Flips if a night-sized span with no durable list (never listed, or begun again after the pin), which a log that
+    cannot say the table's newest data record cannot vouch by key, is walked: it is refused (late, never wrong) with no
+    record pulled, where the code before it walked the whole span from the pin, 105,374 records. The keyed answers and
+    what releases the refusal: ``test_quiet_past_never_walks_a_night``."""
     records = await asyncio.to_thread(_records, _HEAD)
     reader = _CountedLog(records)
-    assert await _checked(reader, tmp_path, lists, _HEAD)
-    assert reader.walks == [(f"{_INCARNATION}:{_PIN}", f"{_INCARNATION}:{_HEAD}")], reader.walks
-    assert reader.handed == _HEAD - _PIN
+    assert not await _checked(reader, tmp_path, lists, _HEAD)
+    assert reader.walks == [], reader.walks
+    assert reader.handed == 0

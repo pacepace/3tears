@@ -114,6 +114,7 @@ from threetears.core.collections.cut_updates import (
     write_cut_update,
 )
 from threetears.core.collections.failed_cuts import FAILED_CUT_PREFIX
+from threetears.core.collections.volume_fulls import FullTable, publish_full_manifest
 
 from threetears.nats.change_log import ChangeLogState
 
@@ -3378,6 +3379,45 @@ async def test_a_full_pinned_below_a_quiet_head_the_log_aged_past_with_no_list_i
     the pin and the floor, so the full is refused loudly, its floor named (late, never wrong)."""
     bus, pin, floor = await _lifted_to_a_quiet_head(tmp_path, monkeypatch)
     await _age_past_the_pin(bus, floor)
+    refused = await _checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, lists)
+    _refusal(refused, "VA")
+    assert isinstance(refused, FullBelowSetError) and dict(refused.floor) == {LSF_TABLE: floor}
+
+
+def _published_data_mark(root: Path, floor: str, data: str) -> None:
+    """the writer's quiet move of LSF: a full at ``floor`` saying the table's newest data record at or before it is
+    ``data`` (``FullTable.data_mark``). Blocking."""
+    publish_full_manifest(root, term=1, tables={LSF_TABLE: FullTable(version=floor, data_mark=(floor, data))})
+
+
+async def test_a_refusal_the_log_aged_past_with_no_list_ends_when_the_writer_publishes_the_tables_data_mark(
+    tmp_path: Path, positions: FakeKvBucket, lists: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a full refused for a span the log aged past and no durable list covers stays refused once the writer
+    publishes its quiet-moved full with the table's data mark at the pin (the mark copies already start from): the
+    current manifest, read by name in a worker, says no data record lies between the pin and the set's floor, and the
+    full is written. Fails on the code before it: refused every minute for good (cobalt dev 2026-12-16)."""
+    bus, pin, floor = await _lifted_to_a_quiet_head(tmp_path, monkeypatch)
+    await _age_past_the_pin(bus, floor)
+    _refusal(await _checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, lists), "VA")
+    await asyncio.to_thread(_published_data_mark, tmp_path, floor, pin)
+    assert await _checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, lists) is None
+
+
+@pytest.mark.parametrize("mark", ["data-past-the-pin", "floor-below-the-sets"])
+async def test_a_data_mark_that_does_not_cover_the_span_still_refuses(
+    tmp_path: Path, positions: FakeKvBucket, lists: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, mark: str
+) -> None:
+    """Flips if the writer's data mark vouches a span it does not cover: a mark past the pin (a write between) or a
+    full whose floor is below the set's floor refuses the full loudly, its floor named."""
+    bus, pin, floor = await _lifted_to_a_quiet_head(tmp_path, monkeypatch, data_between=True)
+    await _age_past_the_pin(bus, floor)
+    incarnation, _, count = pin.rpartition(":")
+    if mark == "data-past-the-pin":
+        await asyncio.to_thread(_published_data_mark, tmp_path, floor, f"{incarnation}:{int(count) + 3}")
+    else:
+        below = f"{incarnation}:{int(floor.rpartition(':')[2]) - 1}"
+        await asyncio.to_thread(_published_data_mark, tmp_path, below, pin)
     refused = await _checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, lists)
     _refusal(refused, "VA")
     assert isinstance(refused, FullBelowSetError) and dict(refused.floor) == {LSF_TABLE: floor}

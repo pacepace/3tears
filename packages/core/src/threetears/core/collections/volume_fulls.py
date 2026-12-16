@@ -182,6 +182,7 @@ __all__ = [
     "fingerprint_comparable",
     "fingerprint_kinds",
     "fingerprint_sum",
+    "full_data_marks",
     "full_table_floor",
     "other_columns_parts",
     "piece_bytes",
@@ -1949,6 +1950,46 @@ async def acurrent_full_manifest(root: Path) -> FullManifest | None:
     :raises ValueError: when the current manifest does not read back
     """
     return await asyncio.to_thread(current_full_manifest, root)
+
+
+def full_data_marks(root: str, tables: tuple[str, ...]) -> tuple[tuple[str | None, str | None], ...]:
+    """each of ``tables``' floor in the current full (:func:`full_table_floor`) and the writer's data mark for that
+    very floor (:meth:`FullTable.data_at`); ``(None, None)`` for a table the full does not hold or whose versions name
+    no floor, and for every table when no full is published or the current manifest does not read back: an answer that
+    vouches nothing. A worker's job (blocking): the manifest's JSON is decoded there and only these pairs come back.
+
+    What a full's quiet check (``cut_updates.check_full``) asks where the epoch log has aged past the pin and the durable
+    list cannot cover the span: the mark says the table's newest data record at or before the floor, so no data record
+    lies after it up to the floor.
+
+    Reads, by name: the manifests directory (a current manifest and the one it replaced, :func:`deletable_full_files`
+    deleting the rest) and the current manifest.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param tables: the tables
+    :ptype tables: tuple[str, ...]
+    :return: per table, in order, its floor and data mark
+    :rtype: tuple[tuple[str | None, str | None], ...]
+    """
+    try:
+        manifest = current_full_manifest(Path(root))
+    except OSError, ValueError, KeyError:
+        # NOSILENT: a manifest that cannot be read vouches nothing, and the check that asked refuses loudly (its
+        # WARNING and refused-fulls count)
+        manifest = None
+    marks: list[tuple[str | None, str | None]] = []  # function-local
+    for table in tables:
+        entry = None if manifest is None else manifest.tables.get(table)
+        floor: str | None = None
+        if entry is not None:
+            try:
+                floor = full_table_floor(table, entry)
+            except ValueError:
+                # NOSILENT: versions that are no tokens, or of two incarnations, name no floor: nothing vouched
+                floor = None
+        marks.append((floor, None if entry is None or floor is None else entry.data_at(floor)))
+    return tuple(marks)
 
 
 def claimed_holding(root: Path) -> tuple[int, int] | None:

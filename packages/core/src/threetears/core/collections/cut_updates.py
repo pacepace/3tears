@@ -292,6 +292,7 @@ from threetears.core.collections.failed_cuts import (
 )
 from threetears.core.collections.file_set_files import FileSetRedefinedError, VersionOvertakenError, listing_unfit
 from threetears.core.collections.file_sets import FileSetSpec, FileSetVersion, FileSetWriter, SegmentRows
+from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.moved_keys import (
     CUT_COLUMN,
     EVERY_CUT,
@@ -314,6 +315,7 @@ from threetears.core.collections.moved_rows import (
     RowsVerdict,
     moved_rows,
 )
+from threetears.core.collections.volume_fulls import full_data_marks
 from threetears.core.coordination import KVLease
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.process_workers import ProcessWorkers
@@ -2096,10 +2098,13 @@ async def check_full(
     for (a broken chain, a reset), and the table does not refuse. Judged as the data marks are: only a record that is
     not quiet-time cleanup's own delete between the pin and the floor is a write (a newest record there is walked to
     the same way, cleanup's walked past), and given ``list_root`` and ``list_workers`` the durable delta list is read
-    first, from the pin's place, the log only past the list's end (walked as above only where the list cannot cover the
-    span; the list alone where the log has aged past the pin). A write between the pin and the floor, a walk
-    that cannot vouch, or a span the list cannot cover refuses as before. Without ``reader`` every table counts, as
-    before.
+    first, from the pin's place, the log only past the list's end. Before the list, the log's newest data record of the
+    table, read by key, vouches the span when the log still holds the pin and that record is at or before it. A span
+    neither answers is walked only within ``delta_list._WALKED_SPAN`` log sequences of the pin, never whole; and, given
+    ``list_root`` and ``list_workers``, a table still refused is let through when the writer's data mark in the current
+    full (``FullTable.data_mark``) covers the span: its floor at or past the set's, its data mark at or before the pin.
+    A write between the pin and the floor, a walk that cannot vouch, or a span nothing covers refuses as before. Without
+    ``reader`` every table counts, as before.
 
     **A floor lifted to a quiet head** (cobalt dev 2026-12-16: demographic_analysis and race_detail's set positions at
     a quiet-moved full's token :1050283, every pin at the copy's data mark :945032, only cleanup's records between and
@@ -2162,7 +2167,10 @@ async def check_full(
         # incarnation): the place by halving, then the blocks forward to the floor, in list_workers, off the loop),
         # never from the list's start, the log only past the list's end (11:35Z the same day: the log's walk from the
         # pin pulled ~100k records, ~64 MiB a pod, and NATS cut both pods off as slow consumers); the log's walk only
-        # where the list cannot cover the span. A data record between, or a span neither can cover, still refuses.
+        # where the list cannot cover the span, and only within delta_list._WALKED_SPAN sequences of the pin (the same
+        # day: a span no list covered fell back to walking all 105,374 records); before the list, the table's newest
+        # data record by key, and after a refusal the writer's data mark in the current full (_past_the_data_marks). A
+        # data record between, or a span nothing covers, still refuses.
         # spans (cobalt dev 2026-12-16, after a cold start: 72 loop stalls in 2 minutes, up to 106 ms each): each
         # claimed cut walked the same ~100k cleanup records from the pin :945032 to the head :1050406 and judged them on
         # the loop; given the move's QuietSpans the span is walked once a move, and judged off the loop
@@ -2176,6 +2184,8 @@ async def check_full(
             spans=spans,
         )
         floor = {table: above for table, above in floor.items() if table not in quiet}
+        if floor and list_root is not None and list_workers is not None:
+            floor = await _past_the_data_marks(floor, pins, list_root, list_workers)
     if floor:
         cut = CutKey(spec.set_name, spec.cut)
         _REFUSED_FULLS.inc()
@@ -2184,6 +2194,53 @@ async def check_full(
             extra={"extra_data": {"set": spec.set_name, "cut": spec.cut, "reached": dict(reached), "floor": floor}},
         )
         raise FullBelowSetError(cut, reached, floor)
+
+
+async def _past_the_data_marks(
+    floor: Mapping[str, str], pins: Mapping[str, RecordedPosition], root: Path, workers: ProcessWorkers
+) -> dict[str, str]:
+    """of the tables the quiet rule refused, those the writer's data mark in the current full does not vouch for:
+    a table is let through when its floor there is of the pin's incarnation, at or past the set's floor, and its data
+    mark (``FullTable.data_mark``, the table's newest data record at or before that floor) at or before the pin, so no
+    data record lies between the pin and the set's floor.
+
+    WHY (cobalt dev 2026-12-16): a span the epoch log has aged past and the durable list cannot cover (never listed,
+    begun again after the pin, thinned, a gap, unreadable) is answered by no log read, and a quiet table is written no
+    more, so its cuts were refused every minute for good (306 refused cuts of demographic_analysis and race_detail
+    before the list was read). The writer publishes a quiet-moved full at the head with the table's data mark, the one
+    copies already start from as their data mark (``GenerationMarks.adopt_full``): nothing new is trusted, and the
+    refusal ends at the writer's next quiet move of the table at the latest.
+
+    Reads, only on this refusing path, by name: the current full manifest, in a worker that hands back each table's
+    floor and data mark alone (``volume_fulls.full_data_marks``). Nothing that grows with the span.
+
+    :param floor: per refused table, the set's floor
+    :ptype floor: Mapping[str, str]
+    :param pins: per table, the full's pin
+    :ptype pins: Mapping[str, RecordedPosition]
+    :param root: the delta files' root, which holds the fulls
+    :ptype root: Path
+    :param workers: the process workers the manifest is read in
+    :ptype workers: ProcessWorkers
+    :return: the tables still refused, with their floor
+    :rtype: dict[str, str]
+    """
+    names = tuple(floor)
+    marks = await workers.run(full_data_marks, str(root), names)
+    held: dict[str, str] = {}  # function-local
+    for table, (at, data) in zip(names, marks, strict=True):
+        pin, above = pins[table], RecordedPosition.parse(floor[table])
+        full = None if at is None else split_generation_token(at)
+        mark = None if data is None else split_generation_token(data)
+        if not (
+            full is not None
+            and mark is not None
+            and pin.incarnation == above.incarnation == full[0] == mark[0]
+            and above.count <= full[1]
+            and mark[1] <= pin.count
+        ):
+            held[table] = floor[table]
+    return held
 
 
 def _named(moved: MovedKeys, specs: Mapping[str, FileSetSpec], rule: CutRule, every: bool) -> tuple[str, ...]:

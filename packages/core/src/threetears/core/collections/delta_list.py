@@ -216,6 +216,7 @@ from threetears.core.collections.epoch_change import (
     EpochChangeReader,
     EpochLogExtent,
     EpochLogNewest,
+    EpochLogNewestData,
     EpochWalk,
     LogRestoring,
 )
@@ -1322,9 +1323,17 @@ async def quiet_past(
     durable delta list first (:func:`delta_list_past`, from the start's place found by halving, never from the list's
     start; the log read only for its tail past the list's end): quiet when it covers the span, names no record that is
     not cleanup's, and its tail's walk met no reset; refused when it covers the span and names a write or its tail met
-    a reset. A span it cannot cover (no list, begun again, thinned, a gap, a tail the log let go) falls back to the
-    log's walk where the log still holds the start, else is not quiet. The list's walk never passes ``data_only``: its
-    walk must find every record, a cleanup record's included (each is a list place).
+    a reset. Before it, the log's newest data record of each such table, read by key (``EpochLogNewestData``), vouches
+    the span when the log still holds the count read and that record is at or before it (:func:`_quiet_by_key`). A span
+    neither answers (no list, begun again, thinned, a gap, unreadable, a tail the log let go) is walked only within
+    :data:`_WALKED_SPAN` log sequences of its start, else is not quiet: never a walk of the whole span. The list's walk
+    never passes ``data_only``: its walk must find every record, a cleanup record's included (each is a list place).
+
+    WHY never the whole span (cobalt dev 2026-12-16): a span the list could not cover fell back to walking every record
+    of the table from the pin :945032 to the head :1050406, 105,374 records, ~64 MiB a pod over NATS. Every read is by
+    key: the newest data read answers the span the log holds, the list (or ``check_full``'s read of the writer's data
+    mark) the span it has aged past, and what neither vouches is refused (late, never wrong) until the copy's pin moves
+    or the writer's quiet move says the data mark (:func:`_quiet_by_key`).
 
     WHY the list first (cobalt dev 2026-12-16 11:35Z): with the log still holding the pin :945032, a full's check
     walked it record by record to the head ~:1050406, ~100k cleanup records, ~64 MiB a pod over NATS, and both pods
@@ -1443,28 +1452,116 @@ async def _quiet_past(
             and state.incarnation == incarnation
             and front > start + 1
         ]
-        # the tables the durable list answered (vouched quiet, or named a write between): never walked in the log
+        # the tables answered by key (vouched quiet, or the list named a write between): never walked in the log
         answered: set[str] = set()  # function-local
-        if (
-            data_only
-            and (written_after or aged)
-            and list_root is not None
-            and list_workers is not None
-            and isinstance(reader, EpochChangeReader)
-        ):
-            # WHY the list first, by key (cobalt dev 2026-12-16 11:35Z): a full's check walked the log record by record
-            # from the pin :945032 to the head ~:1050406, ~100k quiet-time cleanup records, ~64 MiB a pod, and NATS cut
-            # both pods off as slow consumers: the move hung. The list holds the same records' facts in blocks of 128,
-            # read in a worker by (table, incarnation) from the pin's place; the log is read only for its tail past the
-            # list's end (the writer's lag), by the table's key. Where the list cannot vouch, the walk below, as before
-            vouched, answered = await _quiet_in_the_list(
-                reader, list_root, list_workers, {table: starts[table] for table in (*written_after, *aged)}
+        if data_only and (written_after or aged):
+            answered = await _quiet_by_key(
+                reader,
+                {table: starts[table] for table in (*written_after, *aged)},
+                list_root=list_root,
+                list_workers=list_workers,
+                vouched=quiet,
             )
-            quiet |= vouched
-        walked = {table: span for table, span in written_after.items() if table not in answered}
+        walked = {
+            table: span
+            for table, span in written_after.items()
+            if table not in answered
+            # WHY bounded (cobalt dev 2026-12-16): a full's check whose span no keyed answer vouched walked every record
+            # of the table from the pin :945032 to the head :1050406, 105,374 records, ~64 MiB a pod over NATS. A walk
+            # reads at most one record a log sequence between its start and its end, so a span of more than
+            # _WALKED_SPAN sequences is refused instead (late, never wrong: _quiet_by_key says what releases it)
+            and (not data_only or span[3] - span[0][1] <= _WALKED_SPAN)
+        }
         if walked and isinstance(reader, EpochChangeReader):
             quiet |= await _quiet_before_a_later_write(reader, walked, data_only=data_only)
     return frozenset(quiet)
+
+
+#: the most log sequences, from its start to the table's newest record, a full's quiet check (``data_only``) walks the
+#: table's records over when no keyed answer vouched for its span (:func:`_quiet_by_key`); a longer span is refused.
+#: A walk reads at most one record a sequence: 4,096 records are ~2.6 MiB at cobalt dev's 2026-12-16 average (~64 MiB
+#: for 105,374 records, ~640 bytes each), about 4 ms judged (1 us a record, :data:`_INLINE_JUDGED`), where the night's
+#: whole walk was 105,374. The span it is kept for, a table written again past the floor a few records after the
+#: copy's mark (dev replay 2026-12-12: 704241 to 704269, 28 sequences), is far under it
+_WALKED_SPAN: Final = 4096
+
+
+async def _quiet_by_key(
+    reader: EpochLogNewest,
+    asked: Mapping[str, tuple[tuple[str, int], int, int]],
+    *,
+    list_root: Path | None,
+    list_workers: ProcessWorkers | None,
+    vouched: set[str],
+) -> set[str]:
+    """a full's quiet check (``data_only``) of the tables ``asked``, answered by key, never by a walk of the span:
+    each table vouched quiet is added to ``vouched`` (the caller's function-local set). Answers the tables answered:
+    vouched, or the durable list named a write or a reset in the span (refused, never walked).
+
+    In turn, the second only for the tables the first did not vouch:
+
+    1. the log's newest data record of each table (:class:`~threetears.core.collections.epoch_change.EpochLogNewestData`,
+       the reader's own keyed read: the log's state, then the last record of each of the table's keys, its newest
+       record that is not quiet-time cleanup's read off it): quiet when the log is of the start's incarnation, its front
+       has not passed the count read (``held_from <= found + 1``) and that newest data record is at or before it.
+       WHY it proves the span: records leave the log only from its front, or by a reset's rollup, which leaves the
+       reset (a write) as its key's newest; so with the front at or before ``found + 1`` every key holding a record past
+       ``found`` is read at its true last record, which names its key's newest data record (a cleanup record of a hub
+       built before the field is read as data itself: it refuses, never vouches wrongly). It is the read a copy's data
+       mark is made by (``GenerationMarks.saw_newest``), so a caught-up copy's pin is where this vouches. On cobalt dev
+       2026-12-16 11:35Z (the log still holding the pin :945032) it answers the span of ~100k cleanup records with one
+       read a key, where the walk pulled every one of them.
+    2. the durable list (:func:`_quiet_in_the_list`), as before: the span the log has aged past.
+
+    What neither answers the caller walks only within :data:`_WALKED_SPAN`, else refuses; ``cut_updates.check_full``
+    then asks the writer's data mark in the current full (``volume_fulls.full_data_marks``: a span the log aged past and
+    no list covers). What releases each refusal, with nothing rebuilt (late, never wrong):
+
+    - the log holding the start, a newest data record past the count read: a write the copy has not read yet (or a
+      pre-field cleanup record, which the copy reads as data too). The copy reads it by the same keyed read and its pin
+      moves to it: past the floor, the full is not below its set; at or before it, rule 1 vouches the span;
+    - the log aged past the start, the list unable to cover the span (never listed, begun again after the pin, thinned,
+      a gap, unreadable): the writer's quiet move of the table publishes its full at the head with its data mark, which
+      ``check_full`` reads; and the table's next write moves the copy's pin past the floor.
+
+    Reads, by key, nothing that grows with the span: one ``newest_data_epochs`` of the tables (one read a key); only
+    for the tables it did not vouch, the list as before (``ceil(R / 128) + 1`` blocks, in a worker).
+
+    :param reader: the epoch log
+    :ptype reader: EpochLogNewest
+    :param asked: per table, its start (incarnation, count), the count read, and the count read up to
+    :ptype asked: Mapping[str, tuple[tuple[str, int], int, int]]
+    :param list_root: the delta files' root, which holds the lists; None reads no list
+    :ptype list_root: Path | None
+    :param list_workers: the process workers the lists' blocks are read in; None reads no list
+    :ptype list_workers: ProcessWorkers | None
+    :param vouched: the caller's quiet tables, added to
+    :ptype vouched: set[str]
+    :return: the tables answered
+    :rtype: set[str]
+    :raises GenerationUnavailableError: when the log cannot be read
+    """
+    keyed: set[str] = set()  # function-local: the tables vouched quiet here
+    if isinstance(reader, EpochLogNewestData):
+        # key: the tables' own keys in the log; the log's state, then each key's last record
+        state, data = await reader.newest_data_epochs(tuple(asked))
+        if state is not None:
+            keyed = {
+                table
+                for table, ((incarnation, _start), found, _upto) in asked.items()
+                if state.incarnation == incarnation and state.held_from <= found + 1 and data.get(table, 0) <= found
+            }
+    rest = {table: span for table, span in asked.items() if table not in keyed}
+    covered: set[str] = set()  # function-local: the tables the list answered, a write or a reset in the span included
+    if rest and list_root is not None and list_workers is not None and isinstance(reader, EpochChangeReader):
+        # WHY the list, by key (cobalt dev 2026-12-16 11:35Z): a full's check walked the log record by record from the
+        # pin :945032 to the head ~:1050406, ~100k quiet-time cleanup records, ~64 MiB a pod, and NATS cut both pods
+        # off as slow consumers: the move hung. The list holds the same records' facts in blocks of 128, read in a
+        # worker by (table, incarnation) from the pin's place; the log only for its tail past the list's end
+        listed, covered = await _quiet_in_the_list(reader, list_root, list_workers, rest)
+        keyed |= listed
+    vouched |= keyed
+    return keyed | covered
 
 
 async def _quiet_in_the_list(
@@ -1478,7 +1575,7 @@ async def _quiet_in_the_list(
     in the span that is not quiet-time cleanup's, and the walk of the log's tail past it met no reset of any database:
     rule 3 of :func:`_quiet_before_a_later_write`). A list that cannot cover the span (no list, begun again after the
     start, thinned, a gap, the log letting go of the tail past the list's reach) or cannot be read answers nothing: the
-    caller walks the log as before where it can, else keeps its refusal.
+    caller walks the log only within :data:`_WALKED_SPAN` sequences of the start, else keeps its refusal.
 
     WHY first (cobalt dev 2026-12-16): the pins :945032 lay before the log's front, so no walk could vouch for the
     cleanup records between them and the set positions :1050283; and where the log still held them (11:35Z), its

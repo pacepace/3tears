@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a full's quiet check never walks a whole span the durable list cannot cover
+
+**Fixed** (owner-asked 2026-12-16, cobalt dev: a span no durable list covered, the table never listed, its list begun
+again after the pin, thinned, a gap or unreadable, fell back to walking every record of the table from the pin
+:945032 to the head :1050406, 105,374 records, ~64 MiB a pod over NATS). `delta_list.quiet_past` with `data_only`
+(`cut_updates.check_full`) now answers such a span by key: the log's newest data record of the table
+(`EpochLogNewestData`, one read a key) vouches it when the log still holds the pin and that record is at or before it
+(the read a copy's data mark is made by), asked before the list; and `check_full` lets a table still refused through
+when the writer's data mark in the current full covers the span (`FullTable.data_mark`: the full's floor at or past
+the set's, its data mark at or before the pin; read by name in a worker by the new `volume_fulls.full_data_marks`),
+which answers a span the log has aged past. What none vouches is walked only within 4,096 log sequences of the pin (a
+table written again a few records past the copy's mark, dev replay 2026-12-12: 28), else refused loudly with nothing
+walked, and released when the copy reads the newest data record (its pin moves to it) or the writer's quiet move
+publishes the table's data mark. Verdict changes: a span longer than 4,096 sequences that no keyed read, list or data
+mark vouches is refused where the whole walk vouched it; a night-sized span the log holds and the newest data read
+vouches is quiet with no record read (the check over 105,374 cleanup records reads none).
+
 ### core: a full's quiet check reads the durable delta list first, the epoch log only past its end
 
 **Fixed** (owner-approved, cobalt dev 2026-12-16 11:35Z: a full's rule-2 check walked the epoch log record by record
