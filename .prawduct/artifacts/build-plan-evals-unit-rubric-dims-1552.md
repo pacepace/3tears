@@ -36,7 +36,7 @@ dropped from every report by design (`_JUDGED_HOST_DROP`).
 Defining units stays the host's: the engine reads the kind's `ClaimEvidence` and gains no domain word.
 
 **Decisions (mine, flagged for the boundary review):**
-1. **A template field of its own, `EvalTemplate.unit_rubric: list[RubricDim]`** (durable v17.17), not a flag on
+1. **A template field of its own, `EvalTemplate.unit_rubric: list[RubricDim]`** (durable v17.18), not a flag on
    `RubricDim`. Every reader of `template.rubric` (the composite, pass^k, a trial's exclusion for a dim it lacks,
    re-judge of failed dims, repeat/second/temperature judges, bars, the quick path) assumes one score per dim per cell;
    a separate list leaves each of them correct by construction. Each entry is a plain `RubricDim`, so its judge
@@ -56,7 +56,7 @@ Defining units stays the host's: the engine reads the kind's `ClaimEvidence` and
    concurrency and recorded on the same cut-off/deadline paths. N units multiply the hold, so the run's cost cap holds
    the whole phase before the first call (the issue's spend concern). The launch's call floor is unchanged: it prices
    calls every judged result is bound to make, and a cell with no units makes no unit call.
-6. **Stored on the result, `EvalResult.unit_scores`** (core v15.35): per unit dim, the cut it was judged under, the
+6. **Stored on the result, `EvalResult.unit_scores`** (core v15.37): per unit dim, the cut it was judged under, the
    judge config id, and one `UnitScore` per unit (its `RubricScore`, or why it has none: `cannot_tell` or `error`).
    The cell's claim evidence is stored on its trace (`EvalTrace.claim_evidence`, unchanged) when a unit dim was judged,
    so what each unit's judge read is kept.
@@ -78,7 +78,7 @@ two segmentations (the cut is recorded on each `UnitDimScores` for it).
 
 - `packages/evals/src/threetears/evals/schema/models.py`: `EvalTemplate.unit_rubric` (pass_fail only; names unique
   across rubric, claim criteria and the readings each owns); `UnitScore`, `UnitDimScores`, `EvalResult.unit_scores`.
-- `packages/evals/src/threetears/evals/schema/versioning.py`: durable v17.17, core v15.35.
+- `packages/evals/src/threetears/evals/schema/versioning.py`: durable v17.18, core v15.37 (renumbered from 17.17 and 15.35, which sibling branches landing first take).
 - Tests: the template refuses an ordinal unit dim and a shared name; a result refuses a unit score of another dim,
   units out of order, a unit with both a score and an error; pins.
 

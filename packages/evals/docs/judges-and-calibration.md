@@ -211,10 +211,20 @@ of its `rubric`. Your kind already cuts its output into segments and units for c
 (`CandidateOutput.claim_evidence`); a unit dimension reads the same cut, and defining the units stays your kind's job.
 
 ```python
-template = EvalTemplate(
-    ...,
+from threetears.evals.schema import EvalTemplate, RubricDim
+
+ferry_template = EvalTemplate(
+    scope_id="docs",
+    name="ferry answers",
+    intent="answer timetable questions",
+    candidate_kind="ferry-answers",
     unit_rubric=[
-        RubricDim(name="ferry.answers_the_question", description="...", scale="pass_fail", judge="builtin"),
+        RubricDim(
+            name="ferry.answers_the_question",
+            description="The answer says when the ferry asked about leaves.",
+            scale="pass_fail",
+            judge="builtin",
+        ),
     ],
 )
 ```
@@ -243,7 +253,7 @@ rubric, under the phase's one hold on the cost cap, which prices every unit's ca
 floor still counts the rubric's calls alone, because how many units a cell holds is known only once the kind has run.
 
 **Calibrating it.** Judge cases work the same way as for any dimension. Author a case (`judge_case_author`) on the
-dimension with one unit as its judge reads it as the output (`threetears.evals.kernel.unit_rubric.render_unit`) and the
+dimension with one unit as its judge reads it as the output (the `artifact` of `threetears.evals.kernel.unit_rubric.unit_judge_evidence`) and the
 cell's case material. The case's call is the run's call on that unit, under the same label key and judge config, so its
 judge's evidence tier applies to the run's units.
 

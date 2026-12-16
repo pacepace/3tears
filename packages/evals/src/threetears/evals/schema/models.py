@@ -9014,7 +9014,7 @@ class UnitScore(CoreShapeModel):
 class UnitDimScores(CoreShapeModel):
     """What a unit-scoped rubric dimension's judge left on one cell: one :class:`UnitScore` per unit of its cut.
 
-    Its readings are computed on read (:func:`~threetears.evals.kernel.unit_rubric.unit_dim_readings`), never stored:
+    Its readings are computed on read (:func:`~threetears.evals.kernel.unit_rubric.projected_unit_dim_readings`), never stored:
     the share of the units scored that pass, and their number. A cell whose cut holds no unit holds none here and
     carries no reading, never 0.
     """

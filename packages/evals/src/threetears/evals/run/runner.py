@@ -929,8 +929,9 @@ def _judge_record(
         # Every call that returned is billed in the judge rows, the unit dimensions' with the dims'.
         usage=fold_judge_outcomes(list(outcomes)).usage if unit_outcomes else folded.usage,
         judge_cut_short=folded.cut_short,
-        # The cap setting aside unit calls alone is the units' to record (each one's error), never the cell's.
-        set_aside=set_aside and (bool(cut) or not unit_calls),
+        # The cap setting aside unit calls is the units' to record (each one's error), and the cell's only where
+        # nothing of it was judged, as the gate counts it (:func:`_judge_one_call_at_a_time`).
+        set_aside=set_aside and (bool(cut) or not outcomes),
         unit_scores=_unit_scores(phase, unit_outcomes, unfinished=unfinished),
         unit_evidence=phase.units if phase.unit_dims else None,
     )
@@ -2480,7 +2481,9 @@ async def _judge_one_call_at_a_time(
         # as that, never filed under the cap, though the cap keeps the dims after it unasked and names itself on them.
         # A unit's failed call is the unit's alone, and faults no cell.
         judge_faulted = bool(fold_judge_outcomes([pair for pair in settled if pair[0] not in unit_calls]).errors)
-        if not hold.may_send(judge_faulted=judge_faulted):
+        # A refusal on a unit call sets the cell aside only when nothing of it was judged yet (a template of unit
+        # dimensions alone, refused before its first unit); otherwise it is the units', as a criterion's is.
+        if not hold.may_send(judge_faulted=judge_faulted, counts_cell=dim not in unit_calls or not settled):
             return _judge_record(phase, settled, unfinished=_JUDGING_SET_ASIDE, set_aside=not judge_faulted)
         await judge_dims(
             template=template,
@@ -5280,7 +5283,9 @@ async def execute_run(
         A cell whose judge already failed it on a dim of the same phase (``judge_faulted``) is the judge's fault, not
         a set-aside, so it is not counted; the cap still had too little left for its other dims, so the run stops. A
         claim criterion the cap refused (``counts_cell`` False) is not counted either: the cell's dims were judged,
-        and the criterion's loss is on the cell (``EvalResult.claim_failures``, ``cost_cap``).
+        and the criterion's loss is on the cell (``EvalResult.claim_failures``, ``cost_cap``). Nor is a unit call the
+        cap refused after something of the cell was judged: each unit left unasked records it
+        (``EvalResult.unit_scores``).
         """
         nonlocal cells_not_judged, judging_stop, first_refusal
         if not judge_faulted and counts_cell:
@@ -5316,7 +5321,9 @@ async def execute_run(
             if judge_faulted
             else "set aside unjudged"
             if counts_cell
-            else "judged on its dims, with a claim criterion lost to the cap",
+            else "judged on its dims, with a claim criterion lost to the cap"
+            if refused.criterion is not None
+            else "judged on what was asked before, with its unit dimensions' remaining units lost to the cap",
             len(in_flight) - 1,
             _refusal_sentence(refusal, _unpriced_recorded(breach, pending)),
         )

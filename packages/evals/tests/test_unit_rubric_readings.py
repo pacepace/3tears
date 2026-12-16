@@ -17,7 +17,6 @@ from threetears.evals.kernel.unit_rubric import (
     describe_unit_dim_reading,
     projected_unit_dim_readings,
     unit_dim_instruments,
-    unit_dim_readings,
     unit_judge_evidence,
 )
 from threetears.evals.schema import ClaimEvidence, JudgeEvidence, Segment, UnitDimScores, UnitScore
@@ -36,6 +35,11 @@ _CLAIMS = ClaimEvidence(
 )
 
 _EVIDENCE = JudgeEvidence(subject="a timetable desk", case_material="the summer timetable", artifact="the whole reply")
+
+
+def _readings(scores: UnitDimScores) -> dict[str, float]:
+    """The readings a cell carries under the dimension: its projected rows that hold a value."""
+    return {name: value for name, value, _ in projected_unit_dim_readings(_DIM, scores) if value is not None}
 
 
 def _unit(
@@ -63,19 +67,19 @@ def test_the_judge_reads_one_units_segments_under_their_tags_against_the_cells_c
 def test_a_cell_reads_the_share_of_its_units_that_pass_with_their_number() -> None:
     scores = _scores(_unit(0, score=1), _unit(1, score=0), _unit(2, score=1), _unit(3, score=1))
 
-    assert unit_dim_readings(_DIM, scores) == {_DIM: 0.75, f"{_DIM}_units": 4.0}
+    assert _readings(scores) == {_DIM: 0.75, f"{_DIM}_units": 4.0}
     assert projected_unit_dim_readings(_DIM, scores) == [(_DIM, 0.75, None), (f"{_DIM}_units", 4.0, None)]
 
 
 def test_a_cell_with_no_unit_carries_no_reading_never_zero() -> None:
-    assert unit_dim_readings(_DIM, _scores()) == {}
+    assert _readings(_scores()) == {}
     assert projected_unit_dim_readings(_DIM, _scores()) == [], "no row at all, so no mean counts it"
 
 
 def test_a_unit_the_judge_could_not_tell_is_out_of_the_denominator() -> None:
     scores = _scores(_unit(0, score=0), _unit(1, cannot_tell="the answer is cut off"))
 
-    assert unit_dim_readings(_DIM, scores) == {_DIM: 0.0, f"{_DIM}_units": 1.0}
+    assert _readings(scores) == {_DIM: 0.0, f"{_DIM}_units": 1.0}
     assert projected_unit_dim_readings(_DIM, _scores(_unit(0, cannot_tell="cut off"))) == [
         (_DIM, None, JUDGE_CANNOT_TELL_OUTCOME)
     ]
@@ -84,7 +88,7 @@ def test_a_unit_the_judge_could_not_tell_is_out_of_the_denominator() -> None:
 def test_a_units_failed_call_loses_the_cells_reading_counted_apart() -> None:
     scores = _scores(_unit(0, score=1), _unit(1, error="deadline"))
 
-    assert unit_dim_readings(_DIM, scores) == {}
+    assert _readings(scores) == {}
     assert projected_unit_dim_readings(_DIM, scores) == [(_DIM, None, UNIT_LOST_OUTCOME)]
 
 

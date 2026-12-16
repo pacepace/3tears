@@ -5,19 +5,32 @@ on 0 to 1, higher is better, and the units it was read over as the arm's ``n_uni
 projection, never a ranked measure. A cell with no unit has no row at all, so it is in no mean and is never a 0. A cell
 a unit's failed call lost is counted apart (``n_unit_lost``), and an arm losing cells at a share beyond chance withholds
 the rate as a claim reading is withheld. Each arm stands on the tier of the judges that scored its units. A pivot of
-the rate reads it on 0 to 1, and a bar may name it. The text is invented: a ferry timetable's answers.
+the rate reads it on 0 to 1, and a bar naming it is refused: it ranks arms. The text is invented: a ferry timetable's answers.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from packages.evals.tests.factories import fixture_variant_key, make_eval_result, make_eval_run
+from packages.evals.tests.factories import (
+    fixture_variant_key,
+    make_aspect_campaign,
+    make_eval_result,
+    make_eval_run,
+    make_template,
+    minimal_aspect_design,
+)
+from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
+from threetears.evals.analysis import assemble_context_bundle
+from threetears.evals.analysis.floors import floor_readings
+from threetears.evals.kernel import CampaignArm
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.analysis.agreement import JudgeKey, unit_judge_keys
 from threetears.evals.analysis.bundle.cell_reads import judged_measures
 from threetears.evals.analysis.reporting import project_score_records
 from threetears.evals.kernel.claims.readings import template_claim_readings
+from threetears.evals.kernel.declaration import UnreadableBarName, resolve_bar_name
 from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.kernel.unit_rubric import UNIT_LOST_OUTCOME
 from threetears.evals.schema import UnitDimScores, UnitScore
@@ -112,7 +125,7 @@ def test_an_arm_stands_on_the_judges_that_scored_its_units() -> None:
     assert unit_judge_keys(result, _DIM) == [JudgeKey(_DIM, "pass_fail", "judge-a", _CONFIG, None, None)]
 
 
-def test_a_bar_may_name_a_unit_dimensions_rate_before_any_result() -> None:
+def test_the_rate_ranks_arms_and_a_bar_naming_it_is_refused_as_a_claim_readings_is() -> None:
     template = EvalTemplate(
         scope_id="u",
         name="ferry answers",
@@ -122,5 +135,56 @@ def test_a_bar_may_name_a_unit_dimensions_rate_before_any_result() -> None:
     )
 
     readings = template_claim_readings(template)
+    resolved = resolve_bar_name(
+        _DIM,
+        rubric_dimensions={},
+        goal_state_checks=[],
+        measures=toyhost_profile().measures,
+        claim_readings=readings,
+    )
 
     assert readings[_DIM].higher_is_better is True and readings[_COUNT].diagnostic is True
+    assert isinstance(resolved, UnreadableBarName) and resolved.refusal == "ranks_only"
+
+
+def test_a_unit_rate_is_no_floors_pass_rate() -> None:
+    """A floor reads pass rates; a unit dimension's rate is a mean of per-cell shares of units, so even where its mean
+    times its cells is whole it is never read as one."""
+    runs = {
+        model: make_eval_run(status="completed", candidate_model=model, template_id="tpl-ferry")
+        for model in (_GOOD, _POOR)
+    }
+    results = {runs[model].id: [_result(runs[model], model, case, _units(1, 0)) for case in range(8)] for model in runs}
+    asked = min(run.created_at for run in runs.values())
+    campaign = make_aspect_campaign(
+        label="ferry",
+        template_id="tpl-ferry",
+        run_ids=[run.id for run in runs.values()],
+        design=minimal_aspect_design(merit_axes=["quality"]),
+        question="does the timetable lookup answer more questions?",
+        asked_at=asked,
+        control=CampaignArm(
+            label="good",
+            role="control",
+            variant_key=fixture_variant_key(_GOOD),
+            identity_version=IDENTITY_VERSION,
+            named_at=asked,
+        ),
+        scope_id=runs[_GOOD].scope_id,
+        name="unit floors",
+        subject_id=runs[_GOOD].subject_snapshot.subject_id,
+        subject_kind="s",
+    )
+    template = make_template(
+        id="tpl-ferry",
+        rubric=[],
+        unit_rubric=[RubricDim(name=_DIM, description="answers it", scale="pass_fail", judge="builtin")],
+    )
+    bundle = assemble_context_bundle(
+        campaign, storage=ToyhostStorage(list(runs.values()), results, templates=[template]), profile=toyhost_profile()
+    )
+
+    assert [measure.name for measure in bundle.judged_measures if measure.unit_dim] == [_DIM]
+    rates = floor_readings(bundle, fixture_variant_key(_GOOD), fixture_variant_key(_POOR)).rates
+    assert rates, "the trials' pass rate is still read"
+    assert not [rate.measure for rate in rates if rate.measure in (_DIM, _COUNT)]

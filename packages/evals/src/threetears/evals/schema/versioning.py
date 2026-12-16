@@ -715,7 +715,7 @@ CORE_SCHEMA_VERSION: int = 15
 #:   where every read takes it from. An older build reads it under its newer-minor tolerance and writes it back; one
 #:   taking such a sweep up launches the arm as its first set-up.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-#: - **v15.35** — a result records what each unit-scoped rubric dimension's judge left on each unit of its cut:
+#: - **v15.37** — a result records what each unit-scoped rubric dimension's judge left on each unit of its cut:
 #:   ``EvalResult.unit_scores`` (dimension -> ``UnitDimScores``: ``segmentation``, the cut's name; ``judge_config_id``,
 #:   what asked every unit; ``units``, one ``UnitScore`` per unit in order, each holding exactly one of ``score`` (a
 #:   ``RubricScore``), ``cannot_tell`` and ``error``; default empty, left out while empty), so a result stored before
@@ -723,7 +723,7 @@ CORE_SCHEMA_VERSION: int = 15
 #:   judge read it. In no identity, key or digest; a unit's failure is never a ``judge_error``. An older build reads a
 #:   result carrying it under its newer-minor tolerance, keeps it and writes it back; it reads no unit dimension's rate.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 35
+CORE_SCHEMA_MINOR: int = 37
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
@@ -1284,14 +1284,14 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   bundle's fingerprint at the time), one per arm at most. A disposition removes no arm from any reading, so an older
 #:   build reading none reads the same campaign and the same readings, its pages leaving the decisions unsaid.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-#: - **v17.17** — a template may declare rubric dimensions judged once per unit of the host's cut (#1552):
+#: - **v17.18** — a template may declare rubric dimensions judged once per unit of the host's cut (#1552):
 #:   ``EvalTemplate.unit_rubric`` (a list of ``RubricDim``, each pass_fail, whose names and readings' names, ``<name>``
 #:   and ``<name>_units``, no rubric dimension, claim criterion or other unit dimension holds; default empty), written
-#:   only when declared, so a template without one is stored, digested and measured exactly as v17.16 stored it. A unit
-#:   dimension is measured content (``measured_template_digest``, ``template_digest``). A v17.16 build reading a template
+#:   only when declared, so a template without one is stored, digested and measured exactly as v17.17 stored it. A unit
+#:   dimension is measured content (``measured_template_digest``, ``template_digest``). A v17.17 build reading a template
 #:   at this minor keeps the field opaquely and writes it back; its runs of it judge no unit.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 17
+DURABLE_SCHEMA_MINOR: int = 18
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

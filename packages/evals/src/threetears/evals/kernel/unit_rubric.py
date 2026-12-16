@@ -10,7 +10,8 @@ unit's segments, in order, each under its tags. It is an ordinary :class:`~three
 the call is the dimension's ordinary rubric call over it, worded as a document: so the criterion, the judge config id
 and the label key are a rubric dimension's, and an authored judge case over the same evidence asks the same call.
 
-**Its readings** are computed on read from the stored :class:`~threetears.evals.schema.UnitDimScores`, never stored:
+**Its readings** are computed on read from the stored :class:`~threetears.evals.schema.UnitDimScores`, never stored
+(:func:`projected_unit_dim_readings`):
 
 - ``<dim>``: the share of the units the judge scored that pass. Ranked, higher is better; a share on 0 to 1, compared
   on the t-path over per-case means, as a claim criterion's per-unit shares are.
@@ -37,9 +38,7 @@ __all__ = [
     "cut_units",
     "describe_unit_dim_reading",
     "projected_unit_dim_readings",
-    "render_unit",
     "unit_dim_instruments",
-    "unit_dim_readings",
     "unit_judge_evidence",
 ]
 
@@ -57,7 +56,7 @@ def cut_units(evidence: ClaimEvidence) -> tuple[int, ...]:
     return tuple(sorted({segment.unit for segment in evidence.segments if segment.unit is not None}))
 
 
-def render_unit(segments: Sequence[Segment]) -> str:
+def _render_unit(segments: Sequence[Segment]) -> str:
     """One unit's text as its judge reads it: each of its segments in order, under the host's tags where it has any.
 
     A segment with tags is headed by them, one ``name=value`` each in the order the host gave them, so the judge reads
@@ -84,21 +83,23 @@ def unit_judge_evidence(evidence: JudgeEvidence, claims: ClaimEvidence, unit: in
         judged against.
     :param claims: The cell's claim evidence, whose segments the host cut and numbered.
     :param unit: The unit's index.
-    :return: The evidence, its artifact the unit rendered (:func:`render_unit`); it names no inputs, since its artifact
+    :return: The evidence, its artifact the unit rendered (each segment under its tags); it names no inputs, since its artifact
         is the input itself.
     :raises ValueError: The cut holds no segment of ``unit``.
     """
     segments = [segment for segment in claims.segments if segment.unit == unit]
     if not segments:
         raise ValueError(f"the cell's cut ({claims.segmentation!r}) holds no segment of unit {unit}")
-    return JudgeEvidence(subject=evidence.subject, case_material=evidence.case_material, artifact=render_unit(segments))
+    return JudgeEvidence(
+        subject=evidence.subject, case_material=evidence.case_material, artifact=_render_unit(segments)
+    )
 
 
 def _lost(scores: UnitDimScores) -> bool:
     return any(unit.error is not None for unit in scores.units)
 
 
-def unit_dim_readings(dim: str, scores: UnitDimScores) -> dict[str, float]:
+def _unit_dim_readings(dim: str, scores: UnitDimScores) -> dict[str, float]:
     """One cell's readings under one unit dimension, computed from what its judge left on each unit.
 
     :param dim: The dimension's name, which the rate is read under.
@@ -130,7 +131,7 @@ def projected_unit_dim_readings(dim: str, scores: UnitDimScores) -> list[tuple[s
     rate, _ = unit_dim_reading_names(dim)
     if _lost(scores):
         return [(rate, None, UNIT_LOST_OUTCOME)]
-    readings = unit_dim_readings(dim, scores)
+    readings = _unit_dim_readings(dim, scores)
     if not readings:
         return [(rate, None, JUDGE_CANNOT_TELL_OUTCOME)]
     return [(name, value, None) for name, value in readings.items()]
