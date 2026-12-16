@@ -126,6 +126,8 @@ _BOOL_TYPE = "bool"
 _NUMERIC_TYPE = "numeric"
 _VECTOR_TYPE = "vector"
 _TSVECTOR_TYPE = "tsvector"
+_DATE_TYPE = "date"
+_FLOAT_TYPE = "float"
 
 #: the SQL type a column's value is cast to where a statement binds it in an array, or twice in one statement, by its
 #: type tag; ``text`` for every tag not here. Here, not in ``schema_backed`` (which re-exports it), so the statement
@@ -137,6 +139,9 @@ _SQL_CASTS: Final[Mapping[str, str]] = {
     _BOOL_TYPE: "boolean",
     _NUMERIC_TYPE: "numeric",
     _DATETIMETZ_TYPE: "timestamptz",
+    _DATE_TYPE: "date",
+    # one word, not ``double precision``: the SQLite store strips a cast as one word
+    _FLOAT_TYPE: "float8",
 }
 
 
@@ -145,7 +150,8 @@ def sql_cast(column_type: str) -> str:
 
     :param column_type: the column's type tag
     :ptype column_type: str
-    :return: the SQL type (``uuid``, ``bigint``, ``timestamptz``; ``text`` for a string and every other tag)
+    :return: the SQL type (``uuid``, ``bigint``, ``timestamptz``, ``date``, ``float8``; ``text`` for a string and
+        every other tag)
     :rtype: str
     """
     return _SQL_CASTS.get(column_type, "text")
@@ -227,6 +233,79 @@ def coerce_datetime_for_read_tz(value: Any) -> datetime | None:
         result = value.replace(tzinfo=UTC)
     else:
         result = value.astimezone(UTC)
+    return result
+
+
+def _date_for_write(column_name: str, value: Any) -> date | None:
+    """coerce a value to the calendar date a ``date`` column stores.
+
+    A ``date`` is kept and its ISO text (``YYYY-MM-DD``) is parsed. A ``datetime`` is refused: the
+    day an instant falls on depends on a zone, and the column holds none.
+
+    :param column_name: the column, named in a refusal
+    :ptype column_name: str
+    :param value: a ``date``, ISO text, or ``None``
+    :ptype value: Any
+    :return: the date, or ``None``
+    :rtype: date | None
+    :raises TypeError: when the value is a ``datetime`` or of no type a date is read from
+    :raises ValueError: when text is not an ISO date
+    """
+    if value is None:
+        result: date | None = None
+    elif isinstance(value, datetime):
+        raise TypeError(
+            f"column {column_name!r} holds a calendar date and was given an instant ({value!r}): pass the date it "
+            f"falls on in the zone that is meant",
+        )
+    elif isinstance(value, date):
+        result = value
+    elif isinstance(value, str):
+        result = date.fromisoformat(value)
+    else:
+        raise TypeError(f"column {column_name!r} holds a calendar date; got {type(value).__name__}")
+    return result
+
+
+def _date_for_read(value: Any) -> Any:
+    """coerce what a tier answered for a ``date`` column to a ``date``.
+
+    A store answers a ``date`` (Postgres, BigQuery) or its ISO text (SQLite, L2, the rail). A
+    transport that decides by a column's name rather than its type (the rail reads any text in a
+    ``date_`` column as an instant) hands over a ``datetime`` made of that text; it is narrowed to
+    its date here, the one place that knows the column's type.
+
+    :param value: a ``date``, ISO text, a ``datetime``, or ``None``
+    :ptype value: Any
+    :return: the date; any other value unchanged
+    :rtype: Any
+    """
+    if isinstance(value, datetime):
+        result: Any = value.date()
+    elif isinstance(value, str) and value:
+        result = date.fromisoformat(value)
+    else:
+        result = value
+    return result
+
+
+def _float_for_write(column_name: str, value: Any) -> float | None:
+    """coerce a value to the float a ``float`` column stores.
+
+    :param column_name: the column, named in a refusal
+    :ptype column_name: str
+    :param value: a ``float``, ``int`` or ``Decimal``, or ``None``
+    :ptype value: Any
+    :return: the float, or ``None``
+    :rtype: float | None
+    :raises TypeError: when the value is a ``bool`` or of no numeric type
+    """
+    if value is None:
+        result: float | None = None
+    elif isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise TypeError(f"column {column_name!r} holds a float; got {type(value).__name__}")
+    else:
+        result = float(value)
     return result
 
 
@@ -404,6 +483,12 @@ def decode_l2_value(column: Column, value: Any) -> Any:
         # NUMERIC round-trips as the exact decimal string json_default emits;
         # tolerate int/float too (legacy L2 payloads, hand-built rows).
         result = Decimal(str(value))
+    elif column.column_type == _DATE_TYPE and isinstance(value, str):
+        # json_default writes a calendar date as its ISO text
+        result = date.fromisoformat(value)
+    elif column.column_type == _FLOAT_TYPE and isinstance(value, (int, float)) and not isinstance(value, bool):
+        # JSON writes a whole float as it writes an int
+        result = float(value)
     elif column.column_type == _VECTOR_TYPE:
         result = decode_vector(value)
     elif column.column_type == _JSONB_TYPE:
@@ -427,6 +512,9 @@ def normalize_write_value(column: Column, value: Any) -> Any:
     :ptype value: Any
     :return: coerced value ready to pass to asyncpg
     :rtype: Any
+    :raises TypeError: when a ``date`` column is given an instant, or a ``date`` or ``float`` column a value of no
+        type it is read from
+    :raises ValueError: when a ``date`` column is given text that is not an ISO date
     """
     if value is None:
         result: Any = None
@@ -438,6 +526,10 @@ def normalize_write_value(column: Column, value: Any) -> Any:
         result = encode_jsonb(value)
     elif column.column_type == _VECTOR_TYPE:
         result = encode_vector(value)
+    elif column.column_type == _DATE_TYPE:
+        result = _date_for_write(column.name, value)
+    elif column.column_type == _FLOAT_TYPE:
+        result = _float_for_write(column.name, value)
     else:
         result = value
     return result
@@ -465,6 +557,10 @@ def normalize_read_value(column: Column, value: Any) -> Any:
         result = decode_jsonb(value)
     elif column.column_type == _VECTOR_TYPE:
         result = decode_vector(value)
+    elif column.column_type == _DATE_TYPE:
+        result = _date_for_read(value)
+    elif column.column_type == _FLOAT_TYPE and isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        result = float(value)
     else:
         result = value
     return result
@@ -1079,7 +1175,8 @@ def _bulk_insert_sql(schema: TableSchema, cols: list[Column], values: str) -> st
 
 
 #: column type tag -> the Postgres type of an array of its values, for a key-led ``= ANY($1::t[])``.
-#: A tag missing here (jsonb, vector, tsvector) has no array form a key would be named by.
+#: A tag missing here (jsonb, vector, tsvector, float) has no array form a key would be named by: a float compares
+#: inexactly and prints differently on each engine, so it is a value column only.
 _ARRAY_TYPES: dict[str, str] = {
     _STRING_TYPE: "text[]",
     _UUID_TYPE: "uuid[]",
@@ -1089,6 +1186,7 @@ _ARRAY_TYPES: dict[str, str] = {
     _NUMERIC_TYPE: "numeric[]",
     _DATETIMETZ_TYPE: "timestamptz[]",
     _BYTES_TYPE: "bytea[]",
+    _DATE_TYPE: "date[]",
 }
 
 
@@ -1100,7 +1198,7 @@ def key_array_type(schema: TableSchema, column: str) -> str | None:
     :param column: one of its columns
     :ptype column: str
     :return: the array type, ``text[]`` for a string column, ``<enum_name>[]`` for an enum; None
-        for a type with no array form a key is named by (jsonb, vector, tsvector)
+        for a type with no array form a key is named by (jsonb, vector, tsvector, float)
     :rtype: str | None
     """
     col = schema.column(column)
@@ -1338,7 +1436,7 @@ def transport_param(value: Any) -> Any:
 
     The one owner of that form: :class:`~threetears.core.backends.nats_proxy.NatsProxyL3Backend`
     sends every parameter through it, and :func:`transport_params_bytes` sizes a statement by it,
-    so what is measured is what is sent. A UUID, datetime or Decimal becomes its string and bytes
+    so what is measured is what is sent. A UUID, datetime, date or Decimal becomes its string and bytes
     become ``\\x``-prefixed hex, two characters a byte. A list or tuple is an array parameter
     (``= ANY($1::uuid[])``, ``unnest($1::timestamptz[])``) and is converted element by element, at
     every depth, into a list, so the broker can restore each element as it restores a scalar.
@@ -1353,7 +1451,8 @@ def transport_param(value: Any) -> Any:
         result: Any = [transport_param(element) for element in value]
     elif isinstance(value, UUID):
         result = str(value)
-    elif isinstance(value, datetime):
+    elif isinstance(value, (datetime, date)):
+        # an instant and a calendar date each cross as their ISO text
         result = value.isoformat()
     elif isinstance(value, Decimal):
         result = str(value)
