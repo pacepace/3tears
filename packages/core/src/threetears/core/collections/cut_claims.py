@@ -82,7 +82,9 @@ is not working under. A cut another pod holds is skipped, and tried again on the
 lease by its TTL, and the next pass anywhere takes the cut and carries on from the listed position. No cut is starved:
 every pass tries every cut it is given (a pass ends only once each has been claimed, found current, or found held), so
 a cut behind is skipped only while a live pod is working on it. A failed advance is not retried within the pass: the
-next pass, which a data change causes, tries it again.
+next pass, which a data change causes, tries it again. A claim that raises out of :meth:`CutClaims.claim` ends the pass:
+its other claims are cancelled and awaited first, so none runs once the pass has raised. A lease that cannot be taken
+(NATS unreachable) is that cut's failure alone (:attr:`FailedBy.CLAIM_READ`); the pass's other cuts go on.
 
 **A whole rewrite asked by hand** (``claim(..., rewrite_below=)``, ``advance_behind(..., rewrite_below=)``; reports, the
 owner's ruling of 2026-12-11 19:46Z: the hand rebuild of one report's files takes a fresh version number). A cut to be
@@ -116,10 +118,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from threetears.core.collections.file_set_files import ListedDefinitions
 from threetears.core.collections.file_sets import FileSetPositions, FileSetWriter
+from threetears.core.collections.l2_degrade import degrade_l2
 from threetears.core.collections.delta_list import RecordedPosition
-from threetears.core.coordination import HeldLease, KVLease, LeaseLossReason, LeaseUnavailable
+from threetears.core.coordination import HeldLease, KVLease, LeaseLossReason, LeaseTimeout, LeaseUnavailable
 from threetears.core.frozen_state import frozen
 from threetears.interfaces.errors import PicklesWhole
+from threetears.nats.errors import KvError
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter
 
@@ -173,6 +177,9 @@ _CLAIMS = counter(
     "went mid-work; failed: the work raised or listed other than it answered); a later pass tries the cut again",
     label_names=("outcome",),
 )
+
+#: the ``table`` label a claim's lease failure is counted under (``threetears_l2_degraded_total``, :func:`degrade_l2`)
+_CLAIMS_L2_TABLE: Final = "file_set_cut_claims"
 
 #: per source table, the writer position a cut's files reach: the token (``{incarnation}:{N}``, 3tears
 #: ``epoch_change``), and after a delta its place in the table's durable delta list (``{incarnation}:{N}@{K}``,
@@ -303,8 +310,9 @@ class FailedBy(StrEnum):
     read off its text. WHY (the owner, 2026-12-09, a failed cut's record in ``cut_updates``): only a cut's own build
     failing is recorded as a failed cut; a refusal or an unreadable listing is not that cut's build."""
 
-    #: reading or checking the cut's listing under the lease (before the work, or once more after it): the cut's state
-    #: is unknown
+    #: taking the cut's lease (NATS unreachable: a :class:`~threetears.nats.errors.KvError` or the lease's own timeout),
+    #: or reading or checking the cut's listing under the lease (before the work, or once more after it): the cut's
+    #: state is unknown
     CLAIM_READ = "claim_read"
     #: the writer refused the version (another writer listed it or a later one first), or the listing, read again, does
     #: not reach what the work answered (:class:`AdvanceNotListedError`)
@@ -636,6 +644,9 @@ class CutClaims:
         """
         extra = {"set": cut.set_name, "cut": cut.cut}
         held: HeldLease | None = None
+        # a skip carries what this pod wanted, so a follower of the set can tell, when the holder lets go, whether the
+        # cut reached it (landed_cuts.LandedFollow) without asking the consumer
+        outcome = CutOutcome(cut, Outcome.HELD_ELSEWHERE, wanted=frozen(wanted))
         try:
             held = await self._lease.hold(
                 cut_lease_key(cut, self._key_prefix),
@@ -648,9 +659,31 @@ class CutClaims:
         except LeaseUnavailable:
             # NOSILENT: another pod is making this cut's file; this pod reads and does nothing for it
             held = None
-        # a skip carries what this pod wanted, so a follower of the set can tell, when the holder lets go, whether the
-        # cut reached it (landed_cuts.LandedFollow) without asking the consumer
-        outcome = CutOutcome(cut, Outcome.HELD_ELSEWHERE, wanted=frozen(wanted))
+        except KvError as exc:
+            # the lease could not be taken (NATS unreachable): this cut's failure, not the pass's. WHY (cobalt dev,
+            # 2026-12-16, a NATS server in lame-duck): a KvError from one claim's hold escaped it and failed the whole
+            # pass while the pass's other claims ran on; the failed move let go of its copy's version, a later move
+            # retired it, and those claims then took their leases and built from the retired version's directory
+            # (1,174 FileNotFoundError in 8 s). Counted and said as an L2 failure the claim falls through (degrade_l2),
+            # and answered as the claim's own failure (FailedBy.CLAIM_READ: the cut's state unknown, no failed-cut
+            # record, the set's position held), so the pass's other cuts go on and the next pass tries this one again
+            degrade_l2(
+                exc,
+                table=_CLAIMS_L2_TABLE,
+                op="hold",
+                what="file-set cut: taking the cut's claim failed; the claim answers failed and the next pass tries it",
+                entity_id=f"{cut.set_name}/{cut.cut}",
+            )
+            outcome = CutOutcome(cut, Outcome.FAILED, error=exc, failed_by=FailedBy.CLAIM_READ)
+        except LeaseTimeout as exc:
+            # the lease's own deadline (a hold that waits): the same as a KvError above, this cut's failure alone
+            contain(
+                exc,
+                log=log,
+                what="file-set cut: taking the cut's claim timed out; the next pass tries it again",
+                extra={**extra, "failed_by": FailedBy.CLAIM_READ.value},
+            )
+            outcome = CutOutcome(cut, Outcome.FAILED, error=exc, failed_by=FailedBy.CLAIM_READ)
         if held is not None:
             self._holding = (*self._holding, cut)
             try:
@@ -880,4 +913,35 @@ class CutClaims:
             async with slots:
                 return await self.claim(cut, wanted, advance=advance, rewrite_below=rewrite_below)
 
-        return tuple(await asyncio.gather(*(one(cut, wanted) for cut, wanted in behind)))
+        # no claim of this pass runs after it returns or raises: when one claim raises, the others are cancelled and
+        # their cancellation awaited before the error leaves. WHY (cobalt dev, 2026-12-16, a NATS outage): a plain
+        # gather raised at the first claim's error and left the others running in the background with the pass's
+        # ``advance``, which reads the version of the copy the failed move pinned; the move let go of that version, a
+        # later move retired it, and the leftover claims, once NATS returned, built from its removed directory. The
+        # first error in the order given is raised as it is (the type the callers handle), never wrapped in a group
+        claims = [
+            asyncio.create_task(one(cut, wanted), name=f"reader-cut-claim:{cut.set_name}/{cut.cut}")
+            for cut, wanted in behind
+        ]
+        if not claims:
+            return ()
+        try:
+            await asyncio.wait(claims, return_when=asyncio.FIRST_EXCEPTION)
+        except BaseException:
+            # the pass itself was cancelled (the pod stopping, the move cancelled): its claims stop with it, here
+            await _cancelled(claims)
+            raise
+        failed = next((task for task in claims if task.done() and not task.cancelled() and task.exception()), None)
+        if failed is not None:
+            await _cancelled(claims)
+            error = failed.exception()
+            assert error is not None  # chosen for it above
+            raise error
+        return tuple(task.result() for task in claims)
+
+
+async def _cancelled(tasks: Sequence[asyncio.Task[Any]]) -> None:
+    """``tasks`` cancelled and every one awaited to its end, its outcome dropped: none still runs once this returns."""
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
