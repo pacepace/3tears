@@ -94,21 +94,24 @@ two segmentations (the cut is recorded on each `UnitDimScores` for it).
   each unit's `JudgeEvidence` by index, so the public surface names no claim-evidence shape as a parameter).
 - `packages/evals/src/threetears/evals/run/runner.py`: `judge_requests`/`judge_dims`/`_judging_ceiling` with `units`;
   `_JudgePhase.units`; `_judge_record` splits the unit calls into `unit_scores`; claim evidence required and stored.
-- `packages/evals/src/threetears/evals/run/launch.py`, `run/authoring.py`: unit dims' judge configs and declarations.
+- `packages/evals/src/threetears/evals/run/launch.py`, `packages/evals/src/threetears/evals/run/authoring.py`: unit dims' judge configs and declarations.
 - Tests: one call per unit with its segment and tags; the hold prices every unit call; a cell with no units asks
   none; a failed unit call is the unit's, never a judge error.
 
 ### Chunk 04: reported and ranked
 
-- `analysis/reporting.py` rows; `kernel/claims/readings.py` `describe_judged_reading` dispatch; `analysis/bundle/
-  cell_reads.py`, `comparisons.py`, `bars.py`; `analysis/agreement.py` unit judge keys; `analysis/judge_profiles.py`;
-  `kernel/result_reading.py`; `analysis/bundle/evidence.py`; bundle schema `JudgedMeasure.unit_dim`,
-  `JudgedArm.n_units`, `n_unit_lost`.
+- `packages/evals/src/threetears/evals/analysis/reporting.py` rows;
+  `packages/evals/src/threetears/evals/kernel/claims/readings.py` `describe_judged_reading` dispatch;
+  `packages/evals/src/threetears/evals/analysis/bundle/cell_reads.py`, `packages/evals/src/threetears/evals/analysis/bundle/comparisons.py`,
+  `packages/evals/src/threetears/evals/analysis/bundle/bars.py`; `packages/evals/src/threetears/evals/analysis/agreement.py` unit judge keys;
+  `packages/evals/src/threetears/evals/analysis/judge_profiles.py`; `packages/evals/src/threetears/evals/kernel/result_reading.py`;
+  `packages/evals/src/threetears/evals/analysis/bundle/evidence.py`; bundle schema `JudgedMeasure.unit_dim`, `JudgedArm.n_units`,
+  `n_unit_lost`.
 - Tests: a campaign's bundle carries the rate with its n, ranks it, withholds it on differential loss.
 
 ### Chunk 05: calibrated through judge cases
 
-- `run/judge_kind.py` `author_judge_case` names a unit dim; a trial of it asks the run's unit call.
+- `packages/evals/src/threetears/evals/run/judge_kind.py` `author_judge_case` names a unit dim; a trial of it asks the run's unit call.
 - Tests: an authored case over `unit_judge_evidence` has the run's label key and config id.
 
 ### Chunk 06: docs, CHANGELOG, API surface

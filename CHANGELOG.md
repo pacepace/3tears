@@ -22,7 +22,10 @@ criterion's per-unit share (higher is better, 0 to 1, a mean over cells, compare
 n, a diagnostic. A cell with no unit carries no reading, never 0. A cell a unit's failed call lost is counted apart
 (`JudgedArm.n_unit_lost`), and a differential loss withholds the rate as it withholds a claim reading. Each arm carries
 the units its rate was read over (`JudgedArm.n_units`). Score rows mark unit readings with `ScoreRecord.unit_dim`, and
-bundle measures with `JudgedMeasure.unit_dim`. Each arm stands on the tiers of the judges that scored its units
+bundle measures with `JudgedMeasure.unit_dim`. The report input names a judged reading's unit dimension
+(`Judged.unit_dim`) and carries each arm's units (`Judged.units`) and the cells a unit's failure lost (`Judged.lost`),
+each left out while unset; a withheld rate's figures are marked withheld, as a claim reading's are, and the examples
+are never failures on a rate no trial scores. Each arm stands on the tiers of the judges that scored its units
 (`threetears.evals.analysis.agreement.unit_judge_keys`). Like a claim reading, the rate ranks arms and no bar,
 floor or pass reads it: a bar naming it is refused as ranks-only.
 
