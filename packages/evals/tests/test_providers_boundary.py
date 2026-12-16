@@ -260,13 +260,16 @@ def test_the_walks_read_the_client() -> None:
     assert threetears.evals.Model is Model
 
 
-#: Imports every public root but the client in a fresh interpreter, and the package root, then reports whether the
-#: client was loaded along the way.
+#: Imports every public root but the client in a fresh interpreter, and the package root, reading every name each
+#: declares (a lazy root loads nothing until one is read), then reports whether the client was loaded along the way.
+#: The package root's own names are not read: ``Model`` is the client's.
 _OTHER_ROOTS_PROBE = (
     "import importlib, sys, threetears.evals as e\n"
     "for root in e.PUBLIC_ROOTS:\n"
     f"    if root != {PROVIDERS!r}:\n"
-    "        importlib.import_module(root)\n"
+    "        module = importlib.import_module(root)\n"
+    "        for name in module.__all__:\n"
+    "            getattr(module, name)\n"
     f"loaded = sorted(n for n in sys.modules if n == {PROVIDERS!r} or n.startswith({PROVIDERS + '.'!r}))\n"
     "assert not loaded, loaded\n"
 )

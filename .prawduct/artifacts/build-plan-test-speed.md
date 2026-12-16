@@ -182,21 +182,40 @@ names, so the walk imports them under the fake clock (brookstalley/testament#160
   agent 1140, platform 4032) and the same-inputs serve rate (6.3%); the same after the merge, once the old edges age out
   (at once for each changed `__init__` blob).
 
-### Chunk 09: the evals schema and host roots are lazy (#1567)
+### Chunk 09: the evals schema, kernel and host roots are lazy (#1567)
 
-- **Why:** importing one name from `threetears.evals.schema` or `threetears.evals.kernel.host` loads every module the root
-  re-exports, so testament keys the importer on all of them. Measured 2026-12-16 from import graphs: Discodon's tool modules
-  that need one small name load 36 evals modules and would load 3 (`current_cell_identity`, `ExternalSpend`), and
-  `ApparatusError` 111 and would load 2. **What it does not do:** our own evals tests barely move (a commit of the last
-  30 days touches 70.6% of test files, 70.3% after), since nine in ten of them need `schema/models.py`, which holds about half
+- **Why:** importing one name from `threetears.evals.schema` or `threetears.evals.kernel.host` loaded every module the root
+  re-exports, so testament keys the importer on all of them. The kernel root is in the chunk because Python runs
+  `kernel/__init__.py` before `kernel.host`: with it eager, `ApparatusError` still loaded 84 evals modules. Evals modules
+  loaded by one import, each measured in a fresh interpreter on this branch, 2026-12-16 (evals/main's counts differ):
+
+  | import | before | after |
+  |---|---|---|
+  | `kernel.host`: `ApparatusError` | 89 | 4 |
+  | `kernel.host`: `EvalHost` | 89 | 5 |
+  | `schema`: `current_cell_identity` | 27 | 3 |
+  | `schema`: `ExternalSpend` | 27 | 3 |
+  | `schema`: `RubricDim` (in `schema/models.py`) | 27 | 21 |
+
+- **What it does not do:** our own evals tests barely move (a commit of the last 30 days touches 70.6% of test files,
+  70.3% after, estimated from import graphs), since nine in ten of them need `schema/models.py`, which holds about half
   the schema's names. Splitting that module is the larger lever, and is not this chunk.
 - **Deliverables:** `packages/evals/src/threetears/evals/schema/__init__.py`,
+  `packages/evals/src/threetears/evals/kernel/__init__.py` and
   `packages/evals/src/threetears/evals/kernel/host/__init__.py`: each served by a module `__getattr__` on first use, as
-  `threetears.evals` and `threetears.evals.providers` are, `__all__` unchanged, `TYPE_CHECKING` imports for type
-  checkers, no `__dir__` (Chunk 08's rule); the CHANGELOG entry; the change record.
+  `threetears.evals` is (and, on evals/main, `threetears.evals.providers`), `__all__` unchanged, `TYPE_CHECKING` imports
+  for type checkers, no `__dir__` (Chunk 08's rule); the CHANGELOG entry; the change record.
 - **Acceptance:** `from <root> import <name>` works for every name in `__all__` and gives the same object as its defining
   module; importing a root alone loads none of its submodules; importing `ApparatusError` or `current_cell_identity`
   through its root does not load `schema/models.py` (measured in a fresh interpreter); the API surface snapshot is unchanged.
-- **Landing note:** evals/main's two roots export more names than develop's. Whoever merges the lines (#1447, or this
+  Held by `packages/evals/tests/test_import_time.py` over all three roots.
+- **Import order:** checked once, not kept as a test: each of the 439 evals modules imported first in a process of its own
+  (forked after the third-party packages loaded) costs about 7 CPU-minutes. No import cycle passes through `schema` or
+  `kernel`, so neither depended on the old eager order.
+- **Probes that read "the root imports" as "its names import":** the three that import every public root
+  (`test_extraction_import_boundary.py`, `test_package_matrix.py`, `test_providers_boundary.py`) now read every name of
+  `__all__` too, or a lazy root would pass them unread. One expectation changed: with pydantic blocked, `storage` now
+  imports and serves every name, since only the eager schema root brought pydantic to it.
+- **Landing note:** evals/main's three roots export more names than develop's. Whoever merges the lines (#1447, or this
   branch into evals/main) keeps the lazy form and evals/main's names; the acceptance test goes red if one is dropped.
 - **Type:** code
