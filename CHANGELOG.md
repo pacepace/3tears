@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a seeded judge case on a unit dimension is written
+
+**Fixed:** the definition seed withheld every corpus judge case whose criterion is a unit dimension
+(`EvalTemplate.unit_rubric`, #1552) under `needs_reset`, over a fresh store too, and with it any case set listing one,
+because its check of whether the stored template still words the criterion read the rubric alone. It reads the unit
+rubric beside it, as `judge_case_author` does, so such a case is written at the first boot and the drift read reports
+it `current`.
+
+**Consumers:** a store whose boot withheld these cases writes them at its next boot; no reset is needed.
+
 ### evals: `WebSearchFactory` is host contract
 
 `threetears.evals.kernel.host.WebSearchFactory`, the type of `EvalHost.web_search` (`Callable[[], WebSearch]`, the factory

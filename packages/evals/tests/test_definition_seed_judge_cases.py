@@ -35,6 +35,7 @@ import pytest
 from threetears.evals.kernel import JUDGE_KIND, EvalStorage, ValidationFailedError, judge_case_of
 from threetears.evals.run.case_sets import resolve_case_set
 from threetears.evals.ops import JudgeCaseAuthor, judge_case_author
+from threetears.evals.run.definition_drift import definition_drift
 from threetears.evals.run.definition_seed import (
     SeedCaseSet,
     SeedCorpus,
@@ -43,7 +44,7 @@ from threetears.evals.run.definition_seed import (
     load_seed_corpus,
     seed_eval_definitions,
 )
-from threetears.evals.schema import CaseSetRef, EvalTemplate, EvalTestCase
+from threetears.evals.schema import CaseSetRef, EvalTemplate, EvalTestCase, RubricDim
 from packages.evals.tests.factories import memory_storage
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
@@ -326,3 +327,49 @@ def test_a_judge_template_the_same_corpus_seeds_carries_its_set() -> None:
     assert outcome.created["eval_template"] == 1 and outcome.created_keys["case_set"] == ["hard_negatives v1"]
     (stored,) = storage.query_case_sets(TOYHOST_SCOPE)
     assert stored.template_id == "seeded-judge"
+
+
+#: a unit dimension of the judged template: asked once a unit of the host's cut, calibrated by judge cases as any
+#: dimension is (the case's output one unit as its judge reads it)
+UNIT_DIM = "extraction.field_matches_invoice"
+
+
+def _unit_subject() -> EvalTemplate:
+    return toyhost_judged_template().model_copy(
+        update={
+            "unit_rubric": [
+                RubricDim(
+                    name=UNIT_DIM,
+                    description="the field reads as the invoice gives it",
+                    scale="pass_fail",
+                    judge="builtin",
+                )
+            ]
+        }
+    )
+
+
+def _unit_case() -> SeedJudgeCase:
+    return _named("unit", criterion=UNIT_DIM, output="[field: invoice_number] INV-0042", expected=1)
+
+
+def test_a_case_on_a_unit_dimension_is_written_over_a_fresh_store_and_the_drift_read_owes_it_nothing_more() -> None:
+    """a stored template that words the case's criterion as a unit dimension words it: the case is no drift. It was
+    withheld under ``needs_reset`` on every store, a fresh one too (Discodon .26: its unit dimension's must-pass and
+    must-fail cases, and the case set listing them), and the drift read called it reworded."""
+    storage, _ = memory_storage()
+    storage.save_template(_unit_subject())
+    storage.save_template(_judge_template())
+    corpus = SeedCorpus(scope_id=TOYHOST_SCOPE, judge_cases=(_unit_case(),), case_sets=(_set("unit"),))
+
+    outcome = _seed(storage, corpus)
+
+    assert outcome.created["judge_case"] == 1 and not outcome.needs_reset.get("judge_case")
+    assert outcome.created["case_set"] == 1 and not outcome.needs_reset.get("case_set")
+    (key,) = outcome.created_keys["judge_case"]
+    stored = storage.load_test_case(key.removeprefix(f"{JUDGE_NAME}/"), TOYHOST_SCOPE)
+    assert stored is not None
+    case = judge_case_of(stored)
+    assert case is not None and case.criterion.name == UNIT_DIM
+    readings = definition_drift(toyhost_host(storage=storage), corpus).readings
+    assert {reading.definition_type: reading.state for reading in readings}["judge_case"] == "current"

@@ -1044,12 +1044,17 @@ def criterion_missing_from_stored(case: SeedJudgeCase, stored_first: Mapping[str
     withholds such a case under ``needs_reset`` rather than refusing the corpus, and the drift read reports it the
     same way.
 
+    A unit dimension words a criterion as a rubric dimension does: a judge case calibrates it as any dimension
+    (``judge_case_author`` reads both), so a template wording the criterion in either is no drift. Why: reading the
+    rubric alone withheld every case on a unit dimension under ``needs_reset``, over a fresh store too, and any case
+    set listing one (Discodon on ``.26``).
+
     :param case: The corpus judge case.
     :param stored_first: The template each name resolves to, the store's current revision before the corpus's.
-    :return: True when the criterion's template resolves and has no dimension named for the criterion.
+    :return: True when the criterion's template resolves and has no dimension, rubric or unit, named for the criterion.
     """
     subject = stored_first.get(case.criterion_template)
-    return subject is not None and all(dim.name != case.criterion for dim in subject.rubric)
+    return subject is not None and all(dim.name != case.criterion for dim in (*subject.rubric, *subject.unit_rubric))
 
 
 def authored_seed_cases(
