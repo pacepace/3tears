@@ -2743,6 +2743,49 @@ async def test_a_files_gone_settle_places_a_kept_token_again_in_the_list_never_k
     assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
 
 
+@pytest.mark.parametrize("mark", ["unchanged", "moved"])
+async def test_a_files_gone_settle_lifts_a_quiet_tables_token_before_its_restarted_list_by_the_writers_data_mark(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    mark: str,
+) -> None:
+    """Holds the settle's half of the quiet-table rule (cobalt dev 2026-12-16, after a reset: three geography tables
+    quiet since :945032 while their lists began again past it; every ``files_gone`` settle made that same place again
+    from the cuts' first files and every pass answered them ``before_list``, 746 of 767 cuts failed at every move).
+    LSF is written once before the cuts' first files and never again; a reset begins its list after the results'
+    change. Flips if, with the writer's data mark at or before LSF's token, the settle leaves the token before the list
+    (on the code before it, it did), or lifts it past this replica's copy position; or if, with the mark past the token
+    (a write between), it lifts it at all. With the token lifted, the next change is read and written by its keys."""
+    await _set_up(volume, night_parts)
+    reset_at = volume.log.commit(RESULTS_TABLE, written_file(volume.root, results_delta([("S07", _S07_GEO)]), "r1"))
+    count = int(reset_at.rpartition(":")[2])
+    volume.log.fold(volume.root, [table for table in SOURCES if table != LSF_TABLE])
+    volume.log.fold(volume.root, [LSF_TABLE], starts_after=count)
+    head = volume.log.head()
+    data = volume.start[LSF_TABLE] if mark == "unchanged" else reset_at
+    await asyncio.to_thread(
+        publish_full_manifest, volume.root, term=1, tables={LSF_TABLE: FullTable(version=head, data_mark=(head, data))}
+    )
+    await _hold_at(positions, {table: _outlived(at) for table, at in volume.start.items()})
+    await _settle(pool, lists, volume, copy, positions, _SET_CUTS, files_gone=True)
+    stored = await _stored(positions)
+    assert stored is not None
+    lsf = RecordedPosition.parse(stored[LSF_TABLE])
+    if mark == "moved":
+        assert lsf.token == volume.start[LSF_TABLE], "a token the data mark does not vouch for was lifted"
+        return
+    assert lsf.token == head, f"the quiet table's token was left before its restarted list: {stored[LSF_TABLE]}"
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
+    assert UnknownReason.BEFORE_LIST not in done.keys_unknown.values()
+    # the results' change before the reset (S07's) is read with it: the results table's position is the first files'
+    assert done.named == ("VA", "S07") and _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
+
+
 async def test_a_set_pass_after_the_fulls_reads_only_the_named_cuts_listings_and_runs_no_placing_job(
     pool: SharedArrowPool,
     lists: ProcessWorkers,

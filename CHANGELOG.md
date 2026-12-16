@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a quiet table before its restarted list is judged by the writer's data mark, never failed for good
+
+**Fixed** (cobalt dev 2026-12-16, after a data reset of `enr_election_night/2026_12_22`: 746 of 767 browser-file cuts
+failed at every move). Three geography tables had no write since the reset, so their set positions stayed at
+`:945032`/`:945033` while their durable lists were begun again past them; every set read answered them `before_list`,
+and each `files_gone` settle made the same too-low place again from the cuts' own files.
+
+- `moved_keys.plan_reads`: a table answered `before_list` is lifted when the writer's data mark in the current full
+  vouches its data unchanged since its position (`lifted_by_data_marks`): the full's floor `F` and data mark `D`
+  (`FullTable.data_at`), the position's token `S` and the copy's `E` all of one incarnation, `D <= S < F`. It is
+  planned again from `min(F, E)`: no key moved up to there, and the list is read on from it. A mark past the position,
+  no mark for the floor, no full, or another incarnation leaves it `before_list`, loud, as before. Only on that path:
+  one manifest read (in a worker, each asked table's floor and mark alone) a read with such a table.
+- `cut_updates` settle (`_placed`, both the `files_gone` and the create path): a bare token the list answers
+  `before_list` is lifted the same way, never past the replica's copy position, and placed in the list there.
+- New counter `moved_keys_quiet_lifted_total{table}`; an INFO line names each lift with its floor and mark.
+
 ### core: no claim of a failed cut pass runs after it; a lease NATS cannot give fails its cut alone
 
 **Fixed** (cobalt dev 2026-12-16, a NATS server in lame-duck: moves died on a `KvError`, and 2 s later both reports

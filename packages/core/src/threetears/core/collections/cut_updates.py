@@ -306,6 +306,7 @@ from threetears.core.collections.moved_keys import (
     MovedSource,
     RangeWalks,
     UnknownReason,
+    lifted_by_data_marks,
     moved_keys,
 )
 from threetears.core.collections.moved_rows import (
@@ -1808,8 +1809,18 @@ class _Settle:
 async def _placed(at: UpdatePass, position: CutPosition) -> tuple[CutPosition, int]:
     """each table's position that is a bare token placed in the table's durable delta list once
     (``delta_list_position``: by name, up to 3 jobs a table), so every pass read from it runs no placing job; a token
-    the list cannot place yet is kept bare (the first pass places it, as a bare one always was). How many were placed."""
+    the list cannot place yet is kept bare (the first pass places it, as a bare one always was). How many were placed.
+
+    A token before its table's list (``before_list``) whose data the writer's data mark vouches unchanged since it is
+    lifted to where the mark vouches, never past this replica's copy position (``at.wanted``), and placed there
+    (``moved_keys.lifted_by_data_marks``). WHY (cobalt dev 2026-12-16, after the reset of enr_election_night/
+    2026_12_22): three quiet geography tables' tokens stood at :945032/:945033 below their lists the reset began again,
+    and each ``files_gone`` settle made that same place again from the cuts' own files, so every later pass answered
+    them ``before_list`` for good; lifted, the next pass reads them from the list as it is. One the mark cannot vouch
+    for stays bare, as before (the pass then answers it ``before_list``, loud). The manifest is read only when a token
+    is before its list: once a settle."""
     placed: dict[str, str] = {}
+    before: dict[str, tuple[str, str]] = {}  # function-local: the tokens before their list, with the copy's
     count = 0
     for table, text in position.items():
         recorded = RecordedPosition.parse(text)
@@ -1818,7 +1829,16 @@ async def _placed(at: UpdatePass, position: CutPosition) -> tuple[CutPosition, i
             if found.position is not None:
                 text = position_text(found.position)
                 count += 1
+            elif found.reason == "before_list":
+                before[table] = (recorded.token, RecordedPosition.parse(at.wanted[table]).token)
         placed[table] = text
+    lifted = await lifted_by_data_marks(at.delta_root, at.list_workers, before) if before else {}
+    for table, token in lifted.items():
+        found = await delta_list_position(at.reader, at.delta_root, table, token, workers=at.list_workers)
+        placed[table] = token
+        if found.position is not None:
+            placed[table] = position_text(found.position)
+            count += 1
     return frozen(placed), count
 
 

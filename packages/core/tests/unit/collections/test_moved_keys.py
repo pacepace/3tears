@@ -102,6 +102,7 @@ from threetears.core.collections.moved_keys import (
     moved_keys,
 )
 from threetears.core.collections.recreate_answers import RecreateAnswer, RecreateOutcome
+from threetears.core.collections.volume_fulls import FullTable, publish_full_manifest
 from packages.core.tests.copy_workers_support import as_the_pool
 from packages.core.tests.unit.shared_arrow import jobs as job_jobs
 
@@ -1008,6 +1009,65 @@ async def test_a_range_or_record_that_cannot_name_its_keys_makes_that_tables_key
         assert races_moved.verdict is KeysVerdict.KNOWN
         assert _keys(moved, _RACES, "VA") == [("G1",)]
         assert races_moved.reached_at is not None and races_moved.reached_at.token == log.head()
+    finally:
+        _close(moved)
+
+
+def _quiet_before_its_list(root: Path) -> tuple[MovedLog, str, str]:
+    """a reset's world (cobalt dev 2026-12-16): the results table written once at its cut's position and quiet since,
+    the races written after; both lists begun again after the results' position, the results' holding none of its
+    records. Blocking. Returns the log, the results' position and the races'."""
+    log = MovedLog()
+    start_results = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    start_races = log.add(_RACES, rows=[ChangedRow(ids=["x"])])
+    located = TableDelta(
+        name=_RACES, types=rail_arrow_types(_RACE_COLUMNS), key=("item_key",), scope_column=SCOPE_COLUMN
+    )
+    located.arrow(
+        pa.table({"item_key": ["G1"], SCOPE_COLUMN: ["VA"], "amount": pa.array([1], pa.int64())}), ["item_key"]
+    )
+    log.commit(_RACES, written_file(root, located, "v1-located"))
+    log.fold(root, starts_after=int(start_races.rpartition(":")[2]))
+    return log, start_results, start_races
+
+
+def _published_mark(root: Path, floor: str, data: str | None) -> None:
+    """the writer's full holding the results table at ``floor``, saying its newest data record at or before it is
+    ``data`` (``FullTable.data_mark``); None says none (an older writer, a rebuild). Blocking."""
+    mark = None if data is None else (floor, data)
+    publish_full_manifest(root, term=1, tables={RESULTS_TABLE: FullTable(version=floor, data_mark=mark)})
+
+
+@pytest.mark.parametrize("mark", ["unchanged", "moved", "none", "no-full"])
+async def test_a_quiet_table_before_its_restarted_list_is_judged_by_the_writers_data_mark(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path, mark: str
+) -> None:
+    """Flips if a table whose position stands before its restarted list is answered by anything but the writer's data
+    mark: with the current full's mark at or before the position (its data unchanged since), no key moved and it reads
+    on to the copy's position; with the mark past the position (a write between), no mark for the floor, or no full at
+    all, it stays ``before_list``, loud, never "unchanged" without proof. Fails on the code before it, which answered
+    ``before_list`` whatever the mark said (cobalt dev 2026-12-16: 746 of 767 cuts failed at every move for three
+    quiet geography tables after a reset)."""
+    root = tmp_path / "delta"
+    log, start_results, start_races = await asyncio.to_thread(_quiet_before_its_list, root)
+    head = log.head()
+    if mark != "no-full":
+        data = {"unchanged": start_results, "moved": start_races, "none": None}[mark]
+        await asyncio.to_thread(_published_mark, root, head, data)
+    moved = await _moved(
+        pool, lists, log, root, [RESULTS, RACES], {RESULTS_TABLE: start_results, _RACES: start_races}, fold=False
+    )
+    try:
+        results = moved.tables[RESULTS_TABLE]
+        if mark == "unchanged":
+            assert results.verdict is KeysVerdict.KNOWN and results.why is None and results.reason is None
+            assert results.rows is None and results.of_cut("VA") is None, "no key of the quiet table moved"
+            assert results.reached == head, "its position moves on to the copy's"
+        else:
+            assert results.verdict is KeysVerdict.UNKNOWN and results.reason is UnknownReason.BEFORE_LIST
+            assert results.reached_at is None
+        races_moved = moved.tables[_RACES]
+        assert races_moved.verdict is KeysVerdict.KNOWN and _keys(moved, _RACES, "VA") == [("G1",)]
     finally:
         _close(moved)
 

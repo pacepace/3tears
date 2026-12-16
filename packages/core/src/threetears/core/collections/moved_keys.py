@@ -130,8 +130,10 @@ from threetears.core.collections.epoch_change import (
     DeltaFileRange,
     EpochChangeReader,
     delta_range_keys,
+    split_generation_token,
 )
 from threetears.core.collections.recreate_answers import RecreateAnswer, RecreateOutcome, recreate_answer
+from threetears.core.collections.volume_fulls import full_data_marks
 from threetears.core.process_workers import JobCost, ProcessWorkers
 from threetears.core.shared_arrow import JobContext, JobResult, MappedSegment, SegmentTables, in_pieces
 from threetears.interfaces.errors import PicklesWhole
@@ -160,6 +162,7 @@ __all__ = [
     "UnknownReason",
     "WaitReason",
     "clears_of_cut",
+    "lifted_by_data_marks",
     "moved_keys",
     "moved_keys_job",
     "position_text",
@@ -366,6 +369,16 @@ _WAITS = counter(
     "(unconfirmed, owed, file_unread, record_missing, log_restoring, list_not_started, list_not_reached); the next "
     "pass reads on",
     label_names=("table", "reason"),
+)
+
+#: each table answered ``before_list`` whose position the writer's data mark lifted (:func:`lifted_by_data_marks`):
+#: its data unchanged since the position, so read on from the lifted token instead of failing every cut of its set.
+#: Counted once a read (a set's one read, a cut's own, or a settle placing a set's position)
+_QUIET_LIFTED = counter(
+    "moved_keys_quiet_lifted_total",
+    description="tables whose position stood before their restarted durable list and whose data the writer's data "
+    "mark in the current full vouches unchanged since it: the position lifted, by table",
+    label_names=("table",),
 )
 
 #: the pieces the job's result is written in: *assumed* 16 MiB, as other worker jobs' results. A move's keys are a few
@@ -1182,6 +1195,115 @@ async def plan_reads(
     :raises GenerationUnavailableError: when the log cannot be read
     :raises DeltaListMismatchError: when a list disagrees with the cut's position (never a guess)
     """
+    planned, costs = await _plan_reads(
+        reader, sources, start, upto, root, workers=workers, whole_on_reset=whole_on_reset
+    )
+    # WHY (cobalt dev 2026-12-16, after the reset of enr_election_night/2026_12_22): three geography tables had no
+    # write since the reset, so their positions stayed at :945032/:945033 while every other table's moved to :13485xx,
+    # below their lists the reset began again. Every pass answered them ``before_list``, failing 746 of 767 cuts at
+    # every move, and the settle made the same too-low place again from the cuts' own files: for good. A table answered
+    # ``before_list`` whose data the writer's data mark vouches unchanged since its position is lifted to where that
+    # mark vouches and planned again from there (:func:`lifted_by_data_marks`); one the mark cannot vouch for stays
+    # ``before_list``, loud, as before. Read only on this path: one manifest read for the read's quiet tables
+    quiet = {
+        table: (listed_at(start[table])[0], upto[table])
+        for table, walk in planned.items()
+        if isinstance(walk, TableWalk) and walk.why is UnknownReason.BEFORE_LIST
+    }
+    lifted = await lifted_by_data_marks(root, workers, quiet) if quiet else {}
+    if lifted:
+        again, more = await _plan_reads(
+            reader,
+            [source for source in sources if source.table in lifted],
+            {**start, **lifted},
+            upto,
+            root,
+            workers=workers,
+            whole_on_reset=whole_on_reset,
+        )
+        planned, costs = {**planned, **again}, (*costs, *more)
+    return planned, costs
+
+
+async def lifted_by_data_marks(
+    root: Path | str, workers: ProcessWorkers, spans: Mapping[str, tuple[str, str]]
+) -> dict[str, str]:
+    """of tables whose position stands before their durable list (``before_list``), each one the writer's data mark in
+    the current full vouches unchanged since its position, with the token it may stand at instead: the full's floor
+    for the table, or ``upto`` where the floor is past it. A table the mark cannot vouch for is left out, and stays
+    ``before_list`` with its caller.
+
+    The marks compared (``volume_fulls.full_data_marks``, the same pair a full's quiet check reads,
+    ``cut_updates._past_the_data_marks``): the full's floor ``F`` for the table (every record of it at or before ``F``
+    is in the full) and its data mark ``D`` for that very floor (``FullTable.data_at``: the table's newest record that
+    is not quiet-time cleanup's own delete, at or before ``F``, as the writer knew it when it set ``F``). With the
+    position's token ``S`` and ``upto`` ``E``, the table is vouched when ``S``, ``E``, ``F`` and ``D`` are of one
+    incarnation, ``D <= S`` and ``S < F``: no record of the table that changes a row a reader sees lies in ``(S, F]``,
+    so a cut at ``S`` holds the same rows as at ``min(F, E)``, and its keys there are those read on from that token
+    (none when it is ``E``). A reset or an emptying of the table is a record of its own, so it moves ``D`` past ``S``
+    and is never vouched. No full, no mark for that floor (an older writer, a rebuild, a recovery), a floor not past
+    ``S``, or another incarnation: nothing vouched, never "unchanged" without the writer's word for it.
+
+    Reads, by name: the current full manifest once, in a worker that hands back each asked table's floor and mark
+    alone (tens of bytes a table, nothing that grows with rows or the span). Rows touched: none.
+
+    :param root: the delta files' root, which holds the fulls
+    :ptype root: Path | str
+    :param workers: the process workers the manifest is read in
+    :ptype workers: ProcessWorkers
+    :param spans: per table answered ``before_list``, its position's token and the token it reads up to
+    :ptype spans: Mapping[str, tuple[str, str]]
+    :return: per vouched table, the token it may stand at
+    :rtype: dict[str, str]
+    """
+    names = tuple(spans)
+    marks = await workers.run(full_data_marks, str(root), names)
+    lifted: dict[str, str] = {}  # function-local
+    for table, (floor, data) in zip(names, marks, strict=True):
+        at, upto = spans[table]
+        token = _vouched(at, upto, floor, data)
+        if token is None:
+            continue
+        lifted[table] = token
+        _QUIET_LIFTED.labels(table=table).inc()
+        log.info(
+            "moved keys: a table's position stood before its restarted list and the writer's data mark vouches its "
+            "data unchanged since; lifted",
+            extra={"extra_data": {"table": table, "position": at, "lifted": token, "floor": floor, "data": data}},
+        )
+    return lifted
+
+
+def _vouched(at: str, upto: str, floor: str | None, data: str | None) -> str | None:
+    """the token a position ``at`` may be lifted to by the full's ``floor`` and data mark ``data``
+    (:func:`lifted_by_data_marks`); None when they do not vouch for it."""
+    start, end = split_generation_token(at), split_generation_token(upto)
+    full = None if floor is None else split_generation_token(floor)
+    mark = None if data is None else split_generation_token(data)
+    lift: str | None = None
+    if (
+        start is not None
+        and end is not None
+        and full is not None
+        and mark is not None
+        and start[0] == end[0] == full[0] == mark[0]
+        and mark[1] <= start[1] < full[1]
+    ):
+        lift = upto if end[1] <= full[1] else floor
+    return lift
+
+
+async def _plan_reads(
+    reader: EpochChangeReader,
+    sources: Sequence[MovedSource],
+    start: Mapping[str, str],
+    upto: Mapping[str, str],
+    root: Path | str,
+    *,
+    workers: ProcessWorkers,
+    whole_on_reset: bool,
+) -> tuple[dict[str, TableRead | TableWalk], tuple[JobCost, ...]]:
+    """:func:`plan_reads` from the given positions, no table lifted."""
     base = Path(root)
     planned: dict[str, TableRead | TableWalk] = {}
     asked: dict[str, tuple[DeltaListPosition, str]] = {}
