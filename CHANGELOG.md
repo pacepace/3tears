@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### agent/acl: untrusted access-shape answers say why
+
+**Fixed** (cobalt dev, 2026-12-16). Three freshly started hubs refused the access-shape prewarm (503
+`ACCESS_SHAPES_UNAVAILABLE`) and logged only "a table or the access cache is not followed", never which.
+`AccessShapeAnswers.why_untrusted()` now names every failing part and its table: no follower set, a watch not running
+(which table's, with its last error, from the new `TableFollower.why_not_watching()`), a table not stamped, or the
+access cache not followed or not trusted (`AclCache.why_not_followed()`). `None` when trusted; memory only. The
+untrusted warning carries it in its message and under `why`, still once per untrusted spell.
+
 ### core: a shared Arrow worker answers before it hands freed memory back
 
 **Fixed** (hub broker, 2026-12-16). A worker that a job left holding more than `_HAND_BACK_PAST` (16 MiB) over its last

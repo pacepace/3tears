@@ -85,3 +85,28 @@ async def test_following_needs_the_listener() -> None:
         follow_access_shape_answers(registry, ShapeDependencies(registry, ACCESS_TABLES), _Pushing())
     with pytest.raises(RuntimeError, match="invalidation listener"):
         follow_caller_memberships(registry, CallerAccessCache(), _Pushing())
+
+
+class _RolesFails:
+    """a watcher that pushes one generation for every table but ``roles``, whose watch fails each time."""
+
+    async def watch(self, table_name: str) -> Any:
+        if table_name == "roles":
+            raise ConnectionError("no grant on the roles key")
+        yield "inc:3"
+        await asyncio.Event().wait()
+
+
+async def test_the_dependencies_name_the_table_whose_watch_is_not_running() -> None:
+    """cobalt dev, 2026-12-16: the untrusted answers' log said nothing of which watch."""
+    registry = await _listening_registry()
+    dependencies = ShapeDependencies(registry, ACCESS_TABLES)
+    following = follow_access_shape_answers(registry, dependencies, _RolesFails())
+    try:
+        await _until(lambda: following.follower.health["roles"].consecutive_failures > 0)
+        why = dependencies.why_untrusted()
+        assert why is not None
+        assert "watch of roles not running" in why and "no grant on the roles key" in why
+        assert "table roles not stamped" in why
+    finally:
+        await following.stop()

@@ -304,6 +304,21 @@ class TableFollower:
         """
         return self.running and all(h.consecutive_failures == 0 for h in self._health.values())
 
+    def why_not_watching(self) -> str | None:
+        """why :attr:`watching` is ``False`` now, naming each table whose watch is failing; read from memory only.
+
+        :return: ``None`` while :attr:`watching`; else a short reason naming the tables
+        :rtype: str | None
+        """
+        if not self.running:
+            return f"the watches of {', '.join(self._tables)} are not running (the follower is not started)"
+        failing = [
+            f"watch of {table} not running ({h.consecutive_failures} failures in a row: {h.last_error})"
+            for table, h in self._health.items()
+            if h.consecutive_failures
+        ]
+        return "; ".join(failing) or None
+
     def _table_watching(self, table: str) -> bool:
         """whether ``table``'s watch is running with no failure since its last push.
 

@@ -207,6 +207,8 @@ class ShapeDependencies:
         # small and bounded (a listener per watcher): a tuple replaced whole, never changed in place (decision 45)
         self._listeners: tuple[Callable[[frozenset[str] | None], None], ...] = ()
         self._watching: Callable[[], bool] | None = None
+        # says which watch is not running when ``_watching`` answers False; replaced whole with it
+        self._why_not_watching: Callable[[], str | None] | None = None
         self._lock = threading.Lock()
 
     @property
@@ -227,15 +229,21 @@ class ShapeDependencies:
         """
         return self._tables
 
-    def followed_by(self, watching: Callable[[], bool] | None) -> None:
+    def followed_by(
+        self, watching: Callable[[], bool] | None, *, why_not_watching: Callable[[], str | None] | None = None
+    ) -> None:
         """record how to ask whether every table's watch is running; ``None`` when nobody follows.
 
         :param watching: answers whether every watch is running now
         :ptype watching: Callable[[], bool] | None
+        :param why_not_watching: names the watches not running while ``watching`` answers ``False``
+            (:meth:`why_untrusted`); a generic reason is given when ``None``
+        :ptype why_not_watching: Callable[[], str | None] | None
         :return: nothing
         :rtype: None
         """
         self._watching = watching
+        self._why_not_watching = why_not_watching
         if watching is None:
             self._notify(None)
 
@@ -453,6 +461,31 @@ class ShapeDependencies:
         """
         watching = self._watching
         return watching is not None and watching() and self.stamp() is not None
+
+    def why_untrusted(self) -> str | None:
+        """why :attr:`trusted` is ``False`` now, naming every failing part and its table; read from memory only.
+
+        Why (cobalt dev, 2026-12-16): three freshly started hubs answered the access-shape prewarm with 503
+        and logged only that "a table or the access cache is not followed", which told nobody which.
+
+        :return: ``None`` when trusted; else each failing part, ``; ``-separated
+        :rtype: str | None
+        """
+        parts: list[str] = []
+        watching = self._watching
+        if watching is None:
+            parts.append(f"no follower set for the tables ({', '.join(self._tables)})")
+        elif not watching():
+            why = self._why_not_watching
+            parts.append((why() if why is not None else None) or "a watch of the tables is not running")
+        with self._lock:
+            for table in self._tables:
+                if self._marks.recorded(table) is None:
+                    parts.append(f"table {table} not stamped (its generation never applied here)")
+                elif self._floor.get(table) is None:
+                    cause = "a row naming no generation was heard" if table in self._lost else "first seen with none"
+                    parts.append(f"table {table} not trusted from any generation yet ({cause})")
+        return "; ".join(parts) or None
 
     def fence(self) -> int:
         """the fence to take before deriving: it moves with every row that reaches any answer.
@@ -762,6 +795,17 @@ class AccessShapeAnswers(DerivedCollection[ShapeAnswerRow]):
         """
         return self._dependencies.trusted and self._acl_cache.followed and self._acl_cache.trusted
 
+    def why_untrusted(self) -> str | None:
+        """why :attr:`trusted` is ``False`` now: every failing part, with the table(s) concerned.
+
+        Read from memory only; it reads nothing and changes nothing.
+
+        :return: ``None`` when trusted; else a short reason, parts ``; ``-separated
+        :rtype: str | None
+        """
+        parts = [why for why in (self._dependencies.why_untrusted(), self._acl_cache.why_not_followed()) if why]
+        return "; ".join(parts) or None
+
     async def _uncached(
         self, shape: AccessShape, compute: Callable[[UUID], Awaitable[str | None]]
     ) -> ShapeAnswer | None:
@@ -781,10 +825,11 @@ class AccessShapeAnswers(DerivedCollection[ShapeAnswerRow]):
             self._on_change(None)
         if not self._untrusted_logged:
             self._untrusted_logged = True
+            why = self.why_untrusted() or "trusted again since this ask began"
             log.warning(
-                "access-shape answers are not trusted (a table or the access cache is not followed); each is "
-                "derived afresh and kept nowhere until they are",
-                extra={"extra_data": {"table": self.table_name}},
+                "access-shape answers are not trusted (%s); each is derived afresh and kept nowhere until they are",
+                why,
+                extra={"extra_data": {"table": self.table_name, "why": why}},
             )
         record_tier_read(self.table_name, ReadTier.L3)
         body = await compute(self._actors.actor_for(shape))
