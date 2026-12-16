@@ -64,7 +64,8 @@ A host whose unit judge needs the research renders it into `unit_material` besid
 a judge case on a unit dimension from what `threetears.evals.kernel.unit_judge_evidence` returns (host-contract): its
 `artifact` as the output, its `case_material` as the case material and its `subject` as the subject. A case that leaves
 out the subject of a cell that has one, or is over the cell's case material alone once the cell carries a unit material,
-asks another question. A host that reads the lenses or a bundle through a store class of its own rather than
+asks another question. A unit case's texts are kept exactly as given, line breaks at the ends included; a whole output's
+are trimmed, as before. A host that reads the lenses or a bundle through a store class of its own rather than
 `EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it is called only where a unit was scored.
 
 ### evals: a campaign whose results people rated assembles its bundle

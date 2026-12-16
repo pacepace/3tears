@@ -83,8 +83,8 @@ def unit_judge_evidence(evidence: JudgeEvidence, claims: ClaimEvidence, unit: in
 
     The one place a unit's evidence is made. The returned ``case_material`` is the cell's own, then, where the claim
     evidence carries a unit material, a blank line and that material exactly as the host wrote it, under no heading of
-    the engine's. A host authoring a judge case passes the returned ``case_material`` and ``artifact``, so the case asks
-    the call a run asks of the unit.
+    the engine's. A host authoring a judge case passes the returned ``artifact``, ``case_material`` and ``subject``, so the
+    case asks the call a run asks of the unit; leaving one out asks another question.
 
     :param evidence: The judge evidence the kind rendered for the cell, whose subject and case material the unit is
         judged against.

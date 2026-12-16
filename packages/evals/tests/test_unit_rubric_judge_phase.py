@@ -158,9 +158,9 @@ def test_every_units_call_is_priced_into_the_phases_one_hold() -> None:
 
 
 @pytest.mark.parametrize(
-    "cut", [FERRY_CUT, FERRY_CUT.model_copy(update={"unit_material": "Research: the 22:10 is last."})]
+    "cut", [FERRY_CUT, FERRY_CUT.model_copy(update={"unit_material": "Research: the 22:10 is last.\n"})]
 )
-@pytest.mark.parametrize("subject", [None, "The ferry desk's assistant."])
+@pytest.mark.parametrize("subject", [None, "The ferry desk's assistant.\n"])
 def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_unit(
     cut: ClaimEvidence, subject: str | None
 ) -> None:
