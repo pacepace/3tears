@@ -900,3 +900,12 @@ share it leaves worktrees unable to resolve their branch; cleanup is then run by
 suites (its `exclusive` label, set on that host). (3) The next Discodon tag leaves out the second-judge lens on unit
 dimensions and re-judging a unit whose call failed. (4) The test-caching sweep is done after #1558 lands, measured before
 and after.
+
+**2026-12-16 (.28 past the two timing reds; #1447 brought up to evals/main).** Told that Discodon confirmed
+`integrate/discodon-search-extract` at 0daa55f05 and that everything on it is green but two `integration_timing` tests,
+both run on brooks-nuc: #1555 (1.05x there of the 2.0x asked; 1.79x on markpace-mbp with the fix, one run) and #1549
+(2.6x over its 2.0x bound, in code `.28` does not change). The owner: "yes tag the next release, and bring 1447 up to
+date with evals/main". (1) `discodon-search-extract.28` is tagged at that commit past those two reds, on this tag only;
+both issues stay open. The tag's message lost the line with these figures (git drops a message line that starts with
+`#`), so they are kept here; the tag is not moved. (2) `evals/main`'s tip, with `.28`'s work merged, is pushed to
+#1447's branch. Not granted: merging #1447.
