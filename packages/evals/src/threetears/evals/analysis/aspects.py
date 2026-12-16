@@ -57,6 +57,15 @@ class AspectDeclaration(EvalDocumentModel):
             "no margin or no recorded time."
         )
     )
+    # Left out while unset, so a declaration naming no primary readings is the document, and the evidence, it was.
+    primary_readings_declared_at: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "When the design's `primary_readings` were set (ISO-8601): `asked_at`, or the later time they were set on "
+            "the aspect at adoption. None with no primary readings or no recorded time."
+        ),
+    )
     design: AspectDesign = Field(
         description=(
             "What this aspect set out to vary and hold itself to. Its `merit_axes` say what the question asks about "
@@ -198,6 +207,9 @@ def _view(campaign: EvalCampaign, aspect: Aspect) -> AspectView:
             question=campaign.question,
             asked_at=aspect.asked_at,
             margin_declared_at=(aspect.margin_declared_at or aspect.asked_at) if margin is not None else None,
+            primary_readings_declared_at=(
+                (aspect.primary_readings_declared_at or aspect.asked_at) if aspect.design.primary_readings else None
+            ),
             design=aspect.design,
             control=campaign.control,
             margin=margin,

@@ -369,8 +369,8 @@ PINNED: dict[str, str] = {
     # blind read 17.4, a blind read's preference stored as counts the minor after it (#1236), an aspect's undo 17.6, a
     # case's reference key 17.7, the key's context tier 17.8, a template's claim criteria 17.9, the claim read 17.10, a
     # rating's confirmed draft 17.11, the schedule 17.12, its per-measure thresholds 17.13, its bars 17.14, an
-    # exploratory campaign's reference arm 17.15, a campaign's arm dispositions 17.16, a template's unit dimensions
-    # 17.18.
+    # exploratory campaign's reference arm 17.15, a campaign's arm dispositions 17.16, a design's primary readings
+    # 17.17, a template's unit dimensions 17.18.
     # It is no part of what a run, cell, pool, pairing, analysis or
     # reporter case keys on.
     "durable version": "17.18",

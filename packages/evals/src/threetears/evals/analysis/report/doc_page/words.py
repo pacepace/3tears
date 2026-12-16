@@ -67,6 +67,7 @@ SET_APART: Final = frozenset({"recommendation", "our_lean"})
 #: shown it (an aspect's or criterion's reader name, a setting in words), never the id. A kind not listed here is
 #: labelled by its kind in words.
 CAVEAT_LABELS: Final[dict[str, str]] = {
+    "aa_check": "The A/A check does not show the test setup level",
     "late": "The {name} was set after the results",
     "judge_uncalibrated": "The judge is not calibrated",
     "confound": "A confound: {name}",

@@ -7,6 +7,7 @@ pin the bytes: for every body here, the new path answers what the old one did, b
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import secrets
@@ -19,13 +20,13 @@ from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.schema_sql import json_default, transport_param
 from threetears.core.security import (
     DOOR_PROOF_FIELD,
     DoorCredential,
     PopKey,
-    generate_signing_keypair,
     jwk_thumbprint,
     sign_identity_token,
     verify_door_request,
@@ -33,10 +34,25 @@ from threetears.core.security import (
 )
 from threetears.core.security.identity_token import IdentityClaims
 
-_HUB, _HUB_PUB = generate_signing_keypair()
+
+def _key(seed: str) -> Ed25519PrivateKey:
+    """an Ed25519 key from a fixed seed, so the module draws no randomness when it loads.
+
+    :param seed: the key's name
+    :ptype seed: str
+    :return: the key
+    :rtype: Ed25519PrivateKey
+    """
+    return Ed25519PrivateKey.from_private_bytes(hashlib.sha256(seed.encode()).digest())
+
+
+_HUB = _key("hub-1")
+_HUB_PUB = _HUB.public_key()
 _JWKS = build_jwks({"hub-1": _HUB_PUB})
-_AGENT, _AGENT_PUB = generate_signing_keypair()
-_NOW = int(time.time())
+_AGENT = _key("agent-1")
+_AGENT_PUB = _AGENT.public_key()
+#: 2026-01-01T00:00:00Z: the bodies' token is never verified, so its times need not be the clock's
+_NOW = 1_767_225_600
 _NONCE = "fixed-nonce-for-byte-comparison"
 
 
@@ -102,10 +118,12 @@ def _page(rows: int) -> list[list[Any]]:
     ]
 
 
-def _bodies() -> list[tuple[str, str, dict[str, Any]]]:
-    """(subject, operation, payload): a query, a write with nested values, a transaction, a 1,000-row copy."""
-    return [
-        (
+def _bodies() -> dict[str, tuple[str, str, dict[str, Any]]]:
+    """each body by name, as (subject, operation, payload): a query, a write with nested values, a transaction, a
+    1,000-row copy. Built in the test that reads one, not while the module is collected, since their pages draw from
+    a seeded generator."""
+    return {
+        "select": (
             "test.l3.query",
             "query",
             {
@@ -118,7 +136,7 @@ def _bodies() -> list[tuple[str, str, dict[str, Any]]]:
                 "timeout_ms": 30000,
             },
         ),
-        (
+        "insert": (
             "test.l3.query",
             "query",
             {
@@ -132,12 +150,12 @@ def _bodies() -> list[tuple[str, str, dict[str, Any]]]:
                 "conv_customer_id": "01999999-0000-7000-8000-0000000000aa",
             },
         ),
-        (
+        "tx-begin": (
             "test.l3.tx.begin",
             "tx.begin",
             {"correlation_id": "c-3", "identity_token": _TOKEN, "namespace": "ns", "timeout_ms": 1},
         ),
-        (
+        "copy-1000": (
             "test.l3.tx.copy",
             "tx.copy",
             {
@@ -149,7 +167,11 @@ def _bodies() -> list[tuple[str, str, dict[str, Any]]]:
                 "rows": _page(1000),
             },
         ),
-    ]
+    }
+
+
+#: the bodies' names, which the tests are parametrized over
+_BODIES = ["select", "insert", "tx-begin", "copy-1000"]
 
 
 @pytest.fixture
@@ -159,16 +181,18 @@ def fixed_proof_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(time, "time", lambda: float(_NOW))
 
 
-@pytest.mark.parametrize(("subject", "op", "payload"), _bodies(), ids=["select", "insert", "tx-begin", "copy-1000"])
+@pytest.mark.parametrize("body", _BODIES)
 @pytest.mark.usefixtures("fixed_proof_inputs")
-def test_the_wire_bytes_are_unchanged(subject: str, op: str, payload: dict[str, Any]) -> None:
+def test_the_wire_bytes_are_unchanged(body: str) -> None:
+    subject, op, payload = _bodies()[body]
     sent = _backend().encode_request(subject, payload)
     assert sent == _before(payload, op)
     assert DOOR_PROOF_FIELD in json.loads(sent)
 
 
-@pytest.mark.parametrize(("subject", "op", "payload"), _bodies(), ids=["select", "insert", "tx-begin", "copy-1000"])
-def test_the_spliced_request_verifies_at_the_door(subject: str, op: str, payload: dict[str, Any]) -> None:
+@pytest.mark.parametrize("body", _BODIES)
+def test_the_spliced_request_verifies_at_the_door(body: str) -> None:
+    subject, op, payload = _bodies()[body]
     # a token minted now, and the real clock: the door checks both, and the suite may run long after import
     token = _token(int(time.time()))
     sent = json.loads(_backend(token).encode_request(subject, {**payload, "identity_token": token}))

@@ -546,6 +546,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.schema.ClaimUnitWeb": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.schema.ClaimVerdict": {
       "kind": "model",
       "signature": "",
@@ -1298,7 +1303,7 @@
     },
     "threetears.evals.schema.OutOfRunSpend": {
       "kind": "model",
-      "signature": "OutOfRunSpend(schema_minor: CoreSchemaMinor = 37, doc_type: Literal['eval_out_of_run_spend'] = 'eval_out_of_run_spend', schema_version: CoreSchemaVersion = 15, id: str = <lambda>(), scope_id: str, purpose: StoredOutOfRunPurpose, model: str, served_model: str | None = None, outcome: OutOfRunOutcome, failure: str | None = None, stop_reason: StopReason | None = None, prompt_tokens: int | None = None, completion_tokens: int | None = None, reasoning_tokens: int | None = None, cost_usd: float | None = None, price_source: str | None = None, sent_settings: ClientRequestSettings | None = None, unreadable: list[str] = list(), priced_ceiling_usd: float | None = None, cap_usd: float | None = None, template_id: str | None = None, subject_id: str | None = None, launch_group_id: str | None = None, campaign_id: str | None = None, run_id: str | None = None, calls: int | None = None, unpriced_calls: int | None = None, raised_calls: int | None = None, priced_usd: float | None = None, admitted_by: str | None = None, created_at: str = utc_now_iso())",
+      "signature": "OutOfRunSpend(schema_minor: CoreSchemaMinor = 37, doc_type: Literal['eval_out_of_run_spend'] = 'eval_out_of_run_spend', schema_version: CoreSchemaVersion = 15, id: str = <lambda>(), scope_id: str, purpose: StoredOutOfRunPurpose, model: str, served_model: str | None = None, outcome: OutOfRunOutcome, failure: str | None = None, stop_reason: StopReason | None = None, prompt_tokens: int | None = None, completion_tokens: int | None = None, reasoning_tokens: int | None = None, cost_usd: float | None = None, price_source: str | None = None, sent_settings: ClientRequestSettings | None = None, unreadable: list[str] = list(), priced_ceiling_usd: float | None = None, cap_usd: float | None = None, template_id: str | None = None, subject_id: str | None = None, launch_group_id: str | None = None, campaign_id: str | None = None, run_id: str | None = None, calls: int | None = None, unpriced_calls: int | None = None, raised_calls: int | None = None, priced_usd: float | None = None, admitted_by: str | None = None, provider_unit: str | None = None, created_at: str = utc_now_iso())",
       "tier": "stable"
     },
     "threetears.evals.schema.OutOfRunSpendStore": {
@@ -1983,7 +1988,7 @@
     },
     "threetears.evals.kernel.Aspect": {
       "kind": "model",
-      "signature": "Aspect(label: str, short_name: str | None = None, template_id: str | None = None, stratum: None = None, margin: float | None = None, design: AspectDesign | None = None, run_ids: list[str] = list(), membership: list[MembershipChange] = list(), declared_at: str | None = None, asked_at: str | None = None, margin_declared_at: str | None = None, undo: Literal['hard'] | None = None, undo_ignored: Literal['easy'] | None = None)",
+      "signature": "Aspect(label: str, short_name: str | None = None, template_id: str | None = None, stratum: None = None, margin: float | None = None, design: AspectDesign | None = None, run_ids: list[str] = list(), membership: list[MembershipChange] = list(), declared_at: str | None = None, asked_at: str | None = None, margin_declared_at: str | None = None, primary_readings_declared_at: str | None = None, undo: Literal['hard'] | None = None, undo_ignored: Literal['easy'] | None = None)",
       "tier": "stable"
     },
     "threetears.evals.kernel.AspectAnalysis": {
@@ -1993,7 +1998,7 @@
     },
     "threetears.evals.kernel.AspectDesign": {
       "kind": "model",
-      "signature": "AspectDesign(axes: list[SweptAxis], bars: list[BarOverride] = list(), guardrail_margins: list[GuardrailMargin] = list(), intended_repetitions: int | None = None, held_fixed: ControlDeclaration, merit_axes: list[MeritAxis] | None = None, merit_priority: list[MeritAxis] = list(), crossing: Literal['full', 'star'] | None = None, skipped_cells: list[dict[str, str]] = list(), measure_latency: bool = False, planned_looks: int | None = None, measure_order: list[str] = list())",
+      "signature": "AspectDesign(axes: list[SweptAxis], bars: list[BarOverride] = list(), guardrail_margins: list[GuardrailMargin] = list(), intended_repetitions: int | None = None, held_fixed: ControlDeclaration, merit_axes: list[MeritAxis] | None = None, merit_priority: list[MeritAxis] = list(), crossing: Literal['full', 'star'] | None = None, skipped_cells: list[dict[str, str]] = list(), measure_latency: bool = False, planned_looks: int | None = None, measure_order: list[str] = list(), primary_readings: list[str] = list())",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.AttemptOutcome": {
@@ -3648,7 +3653,7 @@
     },
     "threetears.evals.kernel.host.EvalHost": {
       "kind": "dataclass",
-      "signature": "EvalHost(profile: HostProfile, storage: EvalStorage, failure_describer: ProviderFailureDescriber, trace_sink: TraceSink | None, blocking_executor: Executor | None, cell_timeout: CellTimeoutFactory, clients: CompletionClients | None = None, template_checks: TemplateChecks | None = None, attests_person: AttestsPerson | None = None)",
+      "signature": "EvalHost(profile: HostProfile, storage: EvalStorage, failure_describer: ProviderFailureDescriber, trace_sink: TraceSink | None, blocking_executor: Executor | None, cell_timeout: CellTimeoutFactory, clients: CompletionClients | None = None, template_checks: TemplateChecks | None = None, attests_person: AttestsPerson | None = None, web_search: WebSearchFactory | None = None)",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.host.Evidence": {
@@ -3888,6 +3893,11 @@
     },
     "threetears.evals.kernel.host.ViewedSegment": {
       "kind": "dataclass",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.kernel.host.WebSearchFactory": {
+      "kind": "type alias",
       "signature": "",
       "tier": "provisional"
     },
@@ -6708,7 +6718,7 @@
     },
     "threetears.evals.testing.JobsConformanceCase": {
       "kind": "dataclass",
-      "signature": "JobsConformanceCase(name: str, rule: str, check: Callable[[BuildConformanceHost], Awaitable[None]])",
+      "signature": "JobsConformanceCase(name: str, rule: str, check: Callable[[BuildConformanceHost], Awaitable[str | None]])",
       "tier": "stable"
     },
     "threetears.evals.testing.JobsConformanceFailure": {
@@ -7133,7 +7143,7 @@
     },
     "threetears.evals.ops.CampaignDefinition": {
       "kind": "model",
-      "signature": "CampaignDefinition(name: str, subject_id: str, behavior: str, description: str = '', question: str = '', arms: list[dict[str, Any]] = list(), aspects: list[dict[str, Any]] = list(), floors: list[dict[str, Any]] = list(), margins: dict[str, Margin] = dict(), aspects_from: list[str | dict[str, str]] = list(), exploratory: bool = False)",
+      "signature": "CampaignDefinition(name: str, subject_id: str, behavior: str, description: str = '', question: str = '', arms: list[dict[str, Any]] = list(), aspects: list[dict[str, Any]] = list(), floors: list[dict[str, Any]] = list(), margins: dict[str, Margin] = dict(), primary_readings: dict[str, list[str]] = dict(), aspects_from: list[str | dict[str, str]] = list(), exploratory: bool = False)",
       "tier": "stable"
     },
     "threetears.evals.ops.CampaignExport": {
@@ -8028,6 +8038,11 @@
     },
     "threetears.evals.actions.HappyPath": {
       "kind": "type alias",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.actions.HappyPathNotApplicable": {
+      "kind": "exception",
       "signature": "",
       "tier": "provisional"
     },

@@ -6,7 +6,8 @@ documents the candidate was given or fetched never nominate a claim and are neve
 budget (:class:`~threetears.evals.schema.models.WebBudget`) checks its nominated claims on the web, and only those, so
 the web never overrules case evidence: a claim case evidence supports or contradicts is never searched.
 
-**One check per nominated claim, in claim order, up to the cell's budget.** For each, one call writes at most
+**One check per nominated claim, spread across the cell's units, up to the cell's budget** (:func:`web_order`). For
+each, one call writes at most
 ``max_queries_per_claim`` searches from the claim and its excerpt alone; each search goes to the host's port
 (:class:`~threetears.evals.schema.WebSearch`), and the first ``results_per_query`` results of each are read, a page
 read once however many searches return it. Code cuts windows from each page, as the verify step cuts passages from a
@@ -40,7 +41,8 @@ by the caller's port.
 doubts differs by arm, so a failure here must never cost a cell the verdicts case evidence already decided. A reply
 cut short, unreadable after its attempts, or past its repairs, the port failing a search (``port_error``) and the
 provider failing a call (``provider_error``) stop the step: the claim it struck and every later one read ``lost`` and
-unverifiable, the checks already decided stand, and the loss is the grade's ``web_loss``. A cost-cap refusal of a call
+unverifiable, the checks already decided stand, and the loss is the grade's ``web_loss``. "Later" is the step's own
+order (:func:`web_order`); the grade keeps its records in claim order. A cost-cap refusal of a call
 or a search stops it too, as no loss, and so does the criterion's own hold refusing one (``hold_exceeded``): those
 claims read ``skipped_cap``. A replay's miss and a completion breaking
 the protocol fail the run.
@@ -50,8 +52,10 @@ Engine-internal: the claims grading of the judge phase builds and calls it, and 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -210,6 +214,47 @@ _VERDICT_SCHEMA: Final[dict[str, Any]] = {
         "value": _NULLABLE_STRING,
     },
 }
+
+#: How a cell's web budget is spent across its nominated claims, as the web step's definition states it: what
+#: :func:`web_order` does. A change to it is a change to every web criterion's definition.
+_ORDER_RULE: Final = (
+    "round-robin by unit: each unit (claims outside every unit one group) takes one check per round, its own claims "
+    "in claim order, before any takes another; within a round the units go in an order drawn from the cell's claims "
+    "as listed; claims already checked count as their unit's turns"
+)
+
+
+def web_order(claims: Sequence[ExtractedClaim], candidates: Sequence[int], *, checked: Sequence[int] = ()) -> list[int]:
+    """The order a cell's web budget is spent in: ``candidates`` spread across the cell's units.
+
+    Spending the budget in claim order under-checks a long cell's later units, whose doubted claims then read
+    ``skipped_cap``, and so unverifiable, by their place in the output: a per-unit reading would read a floor set by
+    how early each arm states its claims. So the budget goes round-robin by unit: every unit holding a candidate takes
+    one check before any takes a second, each its own claims in claim order, and claims in segments outside every unit
+    are one group of their own that takes its turn as a unit does. Within a round, the units go in an order drawn from
+    a digest of the cell's claims as listed (each one's segment, offsets and proposition): when a round cannot reach
+    every unit, which ones miss is not their place in the output, and the grade alone reproduces the order, with no
+    seed to keep. A cell whose candidates are all in one group (no units, or one) is checked in claim order.
+
+    :param claims: The cell's claims, as listed.
+    :param candidates: The positions of the claims to order, each a claim of ``claims``.
+    :param checked: Positions of the cell's claims already checked (a lost step being finished): each counts as a
+        turn its unit has taken, so the step goes on spreading where it stopped.
+    :return: ``candidates``, each once, in the order the budget reaches them.
+    """
+    listed = canonical_digest([[claim.segment, claim.start, claim.end, claim.claim] for claim in claims])
+
+    def turn(unit: int | None) -> str:
+        return hashlib.sha256(f"{listed}|{unit}".encode()).hexdigest()
+
+    taken = Counter(claims[position].unit for position in checked)
+    ranked: list[tuple[int, str, int]] = []
+    for position in sorted(dict.fromkeys(candidates)):
+        unit = claims[position].unit
+        ranked.append((taken[unit], turn(unit), position))
+        taken[unit] += 1
+    return [position for _, _, position in sorted(ranked)]
+
 
 #: A host's search, as the web step calls it: one query in, its results out, billed and bounded by the caller.
 type Search = Callable[[str], Awaitable[WebSearchResult]]
@@ -402,6 +447,9 @@ class WebCheck:
     :ivar loss: Why the step failed, when it did: the claims it had not decided read ``lost``. None when it did not.
     :ivar failure: What failed, named, beside :attr:`loss`; None with it.
     :ivar replayed: Whether a search it read answered from a recording.
+    :ivar made: The claims it set out to check, in the order it checked them (:func:`web_order`'s spread): what a
+        caller dropping checks after the step drops last-made first, so no unit loses its checks by its place. Empty
+        where the step made none in an order of its own, and a record's place in it is then its claim's.
     """
 
     calls: tuple[ClaimCall, ...]
@@ -410,12 +458,13 @@ class WebCheck:
     loss: KnownClaimLoss | None = None
     failure: str | None = None
     replayed: bool = False
+    made: tuple[int, ...] = ()
 
 
 def web_definition(budget: WebBudget, repairs: RepairBudget, guidance: str) -> str:
     """A digest of everything that shapes a web check's verdict: the prompts with the host's guidance, the reply
     schemas, the templates, the failures it names, the citation rule, the quote cap, the budget, the repair budget, the
-    attempts and the title cap. No client is read, so a criterion's fingerprint states it from the criterion alone.
+    attempts, the title cap, and the order the budget is spent in (:func:`web_order`). No client is read, so a criterion's fingerprint states it from the criterion alone.
 
     :param budget: The criterion's web budget.
     :param repairs: Its repair budget, which the web step holds on its own.
@@ -445,6 +494,7 @@ def web_definition(budget: WebBudget, repairs: RepairBudget, guidance: str) -> s
             "repairs": repairs.model_dump(mode="json"),
             "attempts": _ATTEMPTS,
             "title_chars": _TITLE_CHARS,
+            "order": _ORDER_RULE,
         }
     )
 
@@ -644,14 +694,16 @@ class WebChecker:
         search: Search,
         ledger: RoleUsageLedger,
         calls_before: int,
-        checked_before: int = 0,
+        checked: Sequence[int] = (),
         repairs_spent: int = 0,
     ) -> WebCheck:
-        """Check each nominated claim on the web, in order, within the cell's budget.
+        """Check the nominated claims on the web within the cell's budget, spread across its units (:func:`web_order`).
 
-        A web step a stored grade lost is finished by calling this again over the claims it left ``lost``, with what
-        it had already spent of the cell's budgets, so the claims it checked are never searched again and the cell's
-        bounds hold across both.
+        Up to ``max_checked_per_cell`` are checked, in the spread order; the rest read ``skipped_cap``. The checks are
+        made in that order, so a budget refusing one mid-way still leaves those made spread; the records are returned
+        in claim order. A web step a stored grade lost is finished by calling this again over the claims it left
+        ``lost``, with what it had already spent of the cell's budgets, so the claims it checked are never searched
+        again, the cell's bounds hold across both, and the spread goes on where it stopped.
 
         :param claims: The cell's claims, as listed.
         :param nominated: The positions of the claims the judge nominated, each a world claim that restates nothing,
@@ -660,18 +712,18 @@ class WebChecker:
         :param ledger: The cell's ``judge`` ledger.
         :param calls_before: How many of the grade's calls precede this step's, so each deciding call is a place in
             the grade's calls.
-        :param checked_before: How many of the cell's claims were already checked, which count against
-            ``max_checked_per_cell``.
+        :param checked: The positions of the cell's claims already checked, which count against
+            ``max_checked_per_cell`` and as their units' turns.
         :param repairs_spent: How many answers the step already asked again, which count against its repair budget.
         :return: The calls, the records and each nominated claim's outcome, with the step's loss if it failed.
             **Every way the step fails is its own loss, never the criterion's**, as the ground step's is: a reply cut
             short (``cut_short``), unreadable after its attempts (``unreadable``), an answer still failing within the
             repair budget (``repair_budget_spent``), the port failing a search (``port_error``, raised by ``search``)
-            and the provider failing a call (``provider_error``). The claim it struck and every later one read
-            ``lost``; the checks already decided stand, and so does every verdict case evidence decided, since how
+            and the provider failing a call (``provider_error``). The claim it struck and every one after it in the
+            step's order read ``lost``; the checks already decided stand, and so does every verdict case evidence decided, since how
             many claims the judge doubts differs by arm and must not decide whether a cell keeps its truth reading. A
             budget's refusal, the run's cost cap (``cost_cap``) or the criterion's own hold (``hold_exceeded``), is no
-            loss: the claim it struck and every later one read ``skipped_cap``, counted under ``web_skipped``.
+            loss: the claim it struck and every one after it read ``skipped_cap``, counted under ``web_skipped``.
         :raises ValueError: ``ledger`` is not the ``judge`` role's, or a nominated position is no world claim that
             restates nothing.
         :raises ApparatusError: The rig could not serve a call or a search (a replay's miss), which fails the run.
@@ -689,13 +741,13 @@ class WebChecker:
                 f"claims {stray} are nominated for the web check, and are no world claims that restate nothing"
             )
         calls: list[ClaimCall] = []
-        if checked_before < 0 or repairs_spent < 0:
-            raise ValueError(
-                f"a web step resumes after {checked_before} checks and {repairs_spent} repairs; neither is below 0"
-            )
+        if repairs_spent < 0:
+            raise ValueError(f"a web step resumes after {repairs_spent} repairs, which is below 0")
+        if stray := sorted(p for p in checked if p >= len(cell)):
+            raise ValueError(f"claims {stray} are named as already checked, and the cell lists {len(cell)} claims")
         repairs = _Budget(left=max(self.repairs.max_items_per_cell - repairs_spent, 0))
         order = list(nominated)
-        budgeted = [p for at, p in enumerate(order) if checked_before + at < self.budget.max_checked_per_cell]
+        budgeted = web_order(cell, order, checked=checked)[: max(self.budget.max_checked_per_cell - len(checked), 0)]
 
         async def one(position: int) -> tuple[WebCheckRecord, int | None]:
             return await self._check_one(position, cell[position], search, calls, ledger, repairs)
@@ -710,11 +762,12 @@ class WebChecker:
         outcomes.update({position: left for position in order if position not in decided})
         return WebCheck(
             calls=tuple(calls),
-            records=tuple(records),
+            records=tuple(sorted(records, key=lambda record: record.claim)),
             outcomes=outcomes,
             loss=None if lost.failed is None else lost.failed.loss,
             failure=None if lost.failed is None else str(lost.failed),
             replayed=repairs.replayed,
+            made=tuple(budgeted),
         )
 
     async def recheck(
@@ -734,8 +787,9 @@ class WebChecker:
         step's own repair budget; the new record keeps the stored check's searches, addresses and windows, and, where
         the stored check was made of another proposition, names it (``searched_for``). Every verdict so rests on the
         original run's searches and windows, cut for the wording then: nothing is searched for today's. A stored
-        check that read no window stands, inconclusive, with no call. Claims are read in claim order up to
-        ``max_checked_per_cell``; a paired claim past it reads ``skipped_cap``, as one past the budget does live. A
+        check that read no window stands, inconclusive, with no call. Claims are read in the order the budget is spent in
+        live (:func:`web_order`) up to ``max_checked_per_cell``; a paired claim past it reads ``skipped_cap``, as one
+        past the budget does live. A
         nominated claim with no stored check at its place is never searched: it reads ``skipped_unstored`` (stored as
         ``skipped_cap`` with ``web_unstored``) and unverifiable, and costs no budget. Every failure is the step's own,
         as :meth:`check` reads it.
@@ -765,7 +819,7 @@ class WebChecker:
                 f"claims {stray} are nominated for the web check, and are no world claims that restate nothing"
             )
         paired = _paired(cell, nominated, stored)
-        order = [position for position in nominated if position in paired]
+        order = web_order(cell, [position for position in nominated if position in paired])
         budgeted = order[: self.budget.max_checked_per_cell]
         calls: list[ClaimCall] = []
         repairs = _Budget(left=self.repairs.max_items_per_cell)
@@ -800,11 +854,12 @@ class WebChecker:
         outcomes.update({position: WebGraded("skipped_unstored") for position in nominated if position not in paired})
         return WebCheck(
             calls=tuple(calls),
-            records=tuple(records),
+            records=tuple(sorted(records, key=lambda record: record.claim)),
             outcomes=outcomes,
             loss=None if lost.failed is None else lost.failed.loss,
             failure=None if lost.failed is None else str(lost.failed),
             replayed=any(paired[position].replayed for position in decided),
+            made=tuple(budgeted),
         )
 
     async def reread(

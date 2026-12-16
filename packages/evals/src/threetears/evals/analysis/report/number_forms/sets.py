@@ -426,7 +426,7 @@ def _bundle_stated(bundle: AnalysisContextBundle) -> list[_Width]:
     surface = bundle_decision_surface(bundle)
     found: list[_Gathered] = [
         (_set_key(comparison.name, comparison.reading), _half_width(comparison.interval), "change")
-        for family in bundle.multiple_comparisons.families
+        for family in bundle.multiple_comparisons.stated_families()
         for comparison in family.comparisons
     ]
     for cell in surface.cells:

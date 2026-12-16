@@ -305,7 +305,9 @@ class PageForms:
             bundle = report.bundle
             surface = bundle_decision_surface(bundle)
             compared = [
-                comparison for family in bundle.multiple_comparisons.families for comparison in family.comparisons
+                comparison
+                for family in bundle.multiple_comparisons.stated_families()
+                for comparison in family.comparisons
             ]
             held = _contrast_places(bundle, surface, report_rulers(surface, bundle.measure_catalog), compared, campaign)
             forms._contrast_places = {**held, **forms._contrast_places}
@@ -348,7 +350,9 @@ class PageForms:
         forms._bundle = bundle
         surface = bundle_decision_surface(bundle)
         rulers = report_rulers(surface, bundle.measure_catalog)
-        compared = [comparison for family in bundle.multiple_comparisons.families for comparison in family.comparisons]
+        compared = [
+            comparison for family in bundle.multiple_comparisons.stated_families() for comparison in family.comparisons
+        ]
         forms._contrast_places = _contrast_places(bundle, surface, rulers, compared, campaign)
         guardrails = bundle.guardrails.checks if bundle.guardrails is not None else []
         forms._change_money = _change_money(

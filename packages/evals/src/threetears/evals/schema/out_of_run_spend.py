@@ -190,6 +190,16 @@ class OutOfRunSpend(CoreDocumentModel):
             "each call was admitted on `priced_ceiling_usd` under `cap_usd`."
         ),
     )
+    provider_unit: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The unit the row's provider bills, when it is no model call: ``query`` for a search a claims re-check "
+            "sent to the host's web search port, whose identity `model` then names. A row with one carries no tokens. "
+            "None = a model call. Left out of the document when unset."
+        ),
+    )
     created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("doc_type")
@@ -224,6 +234,16 @@ class OutOfRunSpend(CoreDocumentModel):
                 raise ValueError("a raised call names the exception's class in failure")
         elif self.failure is not None:
             raise ValueError("a completed call carries no failure")
+        if self.provider_unit is not None:
+            tokens = [
+                name
+                for name in ("prompt_tokens", "completion_tokens", "reasoning_tokens")
+                if getattr(self, name) is not None
+            ]
+            if tokens:
+                raise ValueError(
+                    f"a row of a provider's {self.provider_unit!r} unit carries no tokens, and has {tokens}"
+                )
         return self
 
     @model_validator(mode="after")

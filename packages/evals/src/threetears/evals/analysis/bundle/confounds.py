@@ -292,7 +292,7 @@ def confound_catalog(bundle: AnalysisContextBundle, *, profile: HostProfile) -> 
     emitted += [confound for arm in bundle.design.contrasts for confound in arm.mechanism_confounds]
     emitted += [
         confound
-        for family in bundle.multiple_comparisons.families
+        for family in bundle.multiple_comparisons.stated_families()
         for comparison in family.comparisons
         for confound in comparison.mechanism_confounds
     ]

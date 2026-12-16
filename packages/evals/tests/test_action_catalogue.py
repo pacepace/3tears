@@ -186,6 +186,7 @@ def test_every_engine_action_is_noun_verb_and_classed() -> None:
         "claim_read_answer": "write",
         "claim_read_close": "write",
         "claim_read_repeat": "spend",
+        "claim_recheck": "spend",
         "claim_read_get": "read",
         "claim_reads_list": "read",
         "writer_case_archive": "write",
@@ -206,6 +207,7 @@ def test_every_engine_action_is_noun_verb_and_classed() -> None:
         "blind_read_review",
         "claim_read_repeat",
         "result_regrade_claims",
+        "claim_recheck",
     }
     assert {action.name for action in engine_actions_in_catalogue() if action.permission == "spend"} == {
         action.name for action in engine_actions_in_catalogue() if action.long_running

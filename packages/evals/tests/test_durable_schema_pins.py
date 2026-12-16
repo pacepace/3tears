@@ -61,7 +61,8 @@ PINNED_DURABLE_SCHEMA_MINOR = 18
 #: Each durable type's validation JSON schema, normalised as the core pins normalise it, by ``doc_type``.
 DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     # Re-taken under durable 17.18: every durable type's ``schema_minor`` default moved, and the template gained
-    # ``unit_rubric``. Under 17.16 the campaign gained ``dispositions`` (``ArmDisposition``). Under 17.15 the campaign's arm gained ``reference``. Under 17.14 the schedule's declaration gained ``bars`` (``ScheduleBars``). Under 17.13 the schedule's watch gained ``thresholds``
+    # ``unit_rubric``. Under 17.17 the campaign's aspect design gained ``primary_readings`` and the aspect
+    # ``primary_readings_declared_at``. Under 17.16 the campaign gained ``dispositions`` (``ArmDisposition``). Under 17.15 the campaign's arm gained ``reference``. Under 17.14 the schedule's declaration gained ``bars`` (``ScheduleBars``). Under 17.13 the schedule's watch gained ``thresholds``
     # (``MeasureThreshold``). Under 17.12: every durable type's ``schema_minor`` default moved, and the schedule
     # (``eval_schedule``) is a new type. (Under 17.11 a rating's shape gained ``confirmed_draft`` (``ConfirmedDraft``);
     # under 17.10 the claim read (``claim_read``) was a new type; under 17.9 the
@@ -74,7 +75,7 @@ DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     "case_set": "d1bb01fbbd47948a5fc752872ebbf68957b643493f492bae1a9eb848313e5371",
     "claim_read": "2fdffd71f509d95ec3fc3e5270abd91a84a664ab37fabdca289d2d69dc345e21",
     "eval_analyst_gap": "674e725f6bcb30f32b19332be8356c3d5651674eeb4d9996929a09d2938f02ab",
-    "eval_campaign": "8b509002df074f2da0f71fbb6044cfc6e1fed8d65382b97128f0b7a53b8c0928",
+    "eval_campaign": "29ccf88dc085831da7e96ffec0319a9a513f43df2ff9514c7f51193008983ceb",
     "eval_schedule": "89cdf3f4820596a4636fbe67144f68898b246666bdf35ed9996592fd5ae92bfa",
     "eval_template": "80f940c8625b3b7a542e127c4d5ddbac0016f3d6ad798b93013332f35794288c",
     "eval_test_case": "451572e60c8849cd68adbb9bd4dd673bbfca1df3518031fa00993437007a13f1",

@@ -89,16 +89,18 @@ PINNED_CORE_SCHEMA_MINOR = 37
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
     # Re-taken at 15.37, which records what each unit-scoped rubric dimension's judge left on each unit
-    # (``EvalResult.unit_scores``); every type's ``schema_minor`` default moved with it. (At 15.34 a sweep's arm gained
+    # (``EvalResult.unit_scores``), after 15.36 let an out-of-run ledger row be a search
+    # (``OutOfRunSpend.provider_unit``) and 15.35 recorded how a cell's web budget reached its units
+    # (``ClaimTally.web_units``); every type's ``schema_minor`` default moved with each. (At 15.34 a sweep's arm gained
     # ``SweepArmArguments.replicate``.)
     "eval_action_job": "3b94ca8955412c00a29d5eef4ef2e893a0647f165a44c0acc48380f815ecc830",
     "eval_analysis_attempt": "810ff6479ad12ed8eaa9b1b7b67ee7eac8b759ffc53ccc383e79b41aa61765f2",
     "eval_generation_slot": "d6b91db6240f2f8630d8672f26ccf0f459f4e0b082d9dffef1d4e8cdb4bfff28",
     "eval_judge_temperature_check": "07997e909085a82830d7ab3bfeb8ffa270d2b5b710d4454f8f3eb245dd860f1a",
     "eval_launch": "89381cfbf8d9ac94b3ed9003aa53d670c212580ee127acabdb09348c879dd727",
-    "eval_out_of_run_spend": "c33cbb2696525267333d0d5b376da9a06b4b774233a584da27dc664c1dc5091c",
+    "eval_out_of_run_spend": "3e541d82edfd5fb8520feff0dba14024c948931244c6895b73a222888596c694",
     "eval_regrade_guard": "951c25761638547cbafed0474bf9fe0762024f33b8fa8467de82fe8439f528ab",
-    "eval_result": "dbb3366ce2fffc5fb95a2e2517a7e1c9d51e41863d37bd49ddc511f374caca1c",
+    "eval_result": "9d29ed19f0a81a3477b46fa1523cbf5a974108e12f21ba73e60bc2c469f964c1",
     "eval_run": "66b354948ff85d16049d9d43e094d89ddcf9c516c76da8513f9e7ce233c882f8",
     "eval_schedule_fire": "9389e4b9d479af3400983d0f23b331129bdb1eac99d3492dd2d812f5f5989ef7",
     "eval_second_judge_pass": "616f7906b8ed202c2d4b719e47bb6d91b18d75a4d81495515c324847b809a9b7",

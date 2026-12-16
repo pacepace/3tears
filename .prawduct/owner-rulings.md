@@ -5,6 +5,65 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-13 (#1475 guard; tidy; test-cache sweep).** The owner said "yes to all recs" on three asks. (1) #1475: two
+appliers of a claims re-grade on one result are kept apart by a per-result guard held in the store, on the job-lease
+machinery, taken by every applying path (the `result_regrade_claims` job, `regrade(apply=True)`, `rejudge_result`): a
+second applier anywhere is refused by name before anything is spent, and a crashed holder's guard lapses with its
+lease. A new stored record kind (a core schema minor) is accepted for it. Not an in-process lock, which leaves two
+processes racing. (2) Remove the five merged local branches the git-tidy advisory lists. (3) Run the janitor's test
+check sweep over testament's uncacheable-test causes, with its before-and-after measurement.
+
+*Reading (this session's, not the owner's words), for item (3):* the ask put to the owner was "Should I start the
+test-caching cleanup now, or leave it? 20 causes stop testament caching tests, the biggest being the clock read in
+`core/ddl/row_epoch.py`. I'd measure before and after." "Yes to all recs" therefore approves phase 1 of test
+cacheability now, measured before and after, under the 2026-12-03 and 2026-12-10 rulings below: testament's per-test
+pin turned on in `.testament.toml`, the tests made to pass pinned and on the real clock, and no package or product
+structure added for the test tool. It lands in `build-plan-test-cacheability-p1.md` on `chore/test-cacheability-p1`
+(stacked on #1410), with the `packages/evals` part on `chore/test-cacheability-p1-evals` for the evals line. Items (1)
+and (2) are the evals line's, recorded on `evals/main` (ea4371512), and this branch does nothing for them.
+
+**2026-12-10.** On how tests stop reading the live clock and randomness, the owner turned from `threetears.ambient`:
+"I have become deeply skeptical of ambient, mainly for the new package it requires. I don't think the maintainer will
+accept, and I think he'd be right to not structure packages to satisfy a test tool", then "let's pivot to the new
+approach to cacheability". The new approach: testament pins the wall clock and entropy per test
+(brookstalley/testament#1470). As testament's owner settled it the same day: off by default, on per suite with
+`[suites.<s>.pin]`, applied only when testament runs the suite (never on plain pytest, so laptop and GitHub runs stay on
+the real clock and no test may assert the anchor's date); the clock starts at the anchor and keeps running; a test that
+needs exact stamps, or must compare with an outside clock, takes a marker the project registers, which freezes the clock
+or turns the pin off for that test; no fixture and no published plugin. 3tears' product code and package graph do not change for it. This replaces the
+2026-12-03 rulings that created `3tears-ambient` and made `ambient.real_now()` the exception route. Then: "just kill
+ambient, it will only confuse people": `feat/ambient` and its working branches were deleted unpushed, and the
+uncommitted `uuid-utils` removal with them.
+
+**2026-12-09.** Asked whether to decline caching for the `loop_timing` suite, whose verdict measures the host rather
+than the code, the owner said "yes to all". Landed in `.testament.toml` as `uncacheable` on the three exclusive timing
+suites (`loop_timing`, and `integration_timing` / `integration_yugabyte_timing`, which run the same `loop_timing`-marked
+tests over the integration services), held by `tests/enforcement/test_exclusive_suites_are_loop_timing.py`. The same
+answer approved filing testament's per-test clock and entropy pin as a testament issue, in place of a 3tears package.
+
+**2026-12-03.** On the five items left after phase 0 and phase 1 were built: "Yes to all". (1) Open the phase-0 PR
+(`chore/test-cacheability`) now. (2) Confirmed: every package that reads through `threetears.ambient` declares
+`3tears-ambient` in its dependency floor, and `ambient.real_now()` is the standard's one exception route, for an instant
+an outside party compares with its own clock (`build-plan-ambient.md`, `architecture.md` § Direction). (3) The 14
+Hypothesis `@given` tests stay declared uncacheable rather than converted to fixed draws (`build-plan-test-cacheability.md`).
+(4) iam's timing-equalisation hash keeps its fixed salt (`packages/iam/src/threetears/iam/passwords.py`). (5) Acknowledged:
+the maintainer registers `3tears-ambient`'s PyPI trusted publisher before the release that first ships it
+(`docs/releasing.md`).
+
+**2026-12-03.** On where the ambient-source owners live: "Yes to ambient". A new zero-dependency family package,
+`3tears-ambient` (`threetears.ambient`), owns the wall clock, ids, non-secret randomness and host facts. It is released
+in lockstep like every family member; the maintainer registers the new name on PyPI. Lands in the build plan on
+`feat/ambient` and that package's README.
+
+**2026-12-03.** On test cacheability, after the testament and prawduct sessions answered: "Yes phase 0 and 1 now, but also
+consider how large and sprawling 3tears is ... no hacks, aim for plumbing testability, standards for low level
+clock/random/other access through in order to enable caching and simplicity." Scope: phase 0 (process-wide and
+import-time reads, a suite of its own for the tests that read release tags, hypothesis) and phase 1 (owners for the clock
+and randomness in production code, pinned per test). The bar is a family-wide standard for how code reaches the clock,
+randomness and other ambient sources, not per-site patches. Phases 2 and 3 (the tests' own reads; turning on the
+`Test caching` switch) wait for a measured rerun. Phase 0 lands in `build-plan-test-cacheability.md` on
+`chore/test-cacheability`; phase 1, the family-wide standard, in `build-plan-ambient.md` on `feat/ambient`.
+
 **2026-12-03** (derived, not newly given). Whether 0.97.0 keeps a copy's read of the old whole-table record
 (`legacy_whole_record`), which #1395 left open when it kept develop's contract step. Derived from the owner's
 rolling-upgrade ruling of 2026-11-12 (`rolling_upgrade`: a release reads what the release before it writes, during a
@@ -662,3 +721,125 @@ it would remove. Instead, trafilatura never reads the clock: the search leaf's c
 already reads the time and passes it into trafilatura's date settings (and htmldate's, if it reads the clock too), so
 testament's `set_date_params` cause goes wherever it happens. Built on a branch off develop and opened as a PR into
 develop, not merged by us. Owner: "1 yes".
+
+**2026-12-15 (test speed).** After an investigation of slow gates (CI 6 -> 31 min median, pass rate 3-9%; the
+`integration_yugabyte` suite ~47-51k test-s a full run against the unit suite's ~16.7k), the owner said "yes to all
+recs": (1) the YugabyteDB suites (`integration_yugabyte`, `integration_yugabyte_timing`) leave the per-merge gate
+(`check-all.sh`) and run at the develop/main boundary, nightly, and on branches touching SQL or the database
+backends; their per-test cost is then profiled and fixed. (2) The unit suite retries a failure once on another runner
+(`[suites.default.retry] failed = 1`), reported as flaky, and the worst flakes are fixed or quarantined, starting with
+`test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it` (21%). (3) Production-size
+and Chromium render-check tests move to a suite run at the develop/main boundary, not on every merge into
+`evals/main`; done after (1) and (2). Also granted as direction: the gate's pool suites run concurrently rather than
+in series, CI's lint/typecheck run as their own job and loop_timing beside the unit suite, main is merged back into
+develop promptly after a release tag, and the two always-red CI integration tests are fixed or removed. Not granted:
+merging into `develop` or `main`, a release.
+
+**2026-12-15 (testament areas).** After an investigation of testament areas (integration_yugabyte's cost is 78.8%
+agent and 0% evals, tier 2 serves no integration suite, and recorded footprints are too broad to select by), asked
+(1) whether to add a chunk declaring area inputs from the package dependency graph for the integration suites, the
+per-merge gate running them with `--changed-since` against the nearest long-lived branch, the unit suite left to tier
+2; (2) whether to file on testament's tracker the coordinator timeouts on `areas check` and `cacheability` and the
+unexplained breadth of the footprints. The owner: "1 yes", "2 yes and then send @testament a link". Chunk 07 of
+`build-plan-test-speed.md`.
+
+**2026-12-15 (tier-2 footprints).** testament's session traced the footprints' breadth (brookstalley/testament#1603)
+to the root conftest's `pytest_collection_finish`, which resolves every loaded package's lazy names outside any test,
+so each lazily served submodule joins every test's tier-2 closure. Asked whether to add a chunk narrowing that step,
+keeping the guarantee that no import runs under a frozen clock, starting with a measurement of the reruns the breadth
+costs. The owner: "1 yes". Chunk 08 of `build-plan-test-speed.md`.
+
+**2026-12-15 (lazy __dir__).** testament's session read its own code: import edges are kept per (project, importer
+blob, target) for 14 days and followed from every closure, so any pass resolving every lazy name (the session-wide
+one, or a per-test one) puts every lazy submodule in every closure that reaches the package's `__init__`; charging an
+edge to one test is unsound. Asked whether to drop `__dir__` from the 15 lazily served package `__init__`s and remove
+every lazy-name resolver, at the cost of `dir()` and tab completion no longer listing lazy names, 7 contract probes
+deriving the lazy surface from `__all__`/`TYPE_CHECKING` instead of `dir()`, and a lazy name first read under a
+running freeze failing in that test rather than being guarded. The owner: "1 yes". Chunk 08 of
+`build-plan-test-speed.md`.
+
+**2026-12-15 (test speed to develop).** Asked whether to merge `chore/test-speed` into evals/main and push once the
+boundary gate and cumulative review pass, the owner asked whether the branch is specific to evals: "If it's against
+develop in general we should open it and propose it for merge independently of evals/main". It is not evals-specific
+(CI, the gate scripts, `.testament.toml`, the root conftest, the lazy packages). Its own commits are replayed onto
+`chore/test-speed-develop`, cut from develop, and proposed to develop as a pull request, which the owner merges. Where
+the evals line differs, develop keeps its own: the held-cap test fix does not apply (develop has no held-cap tests),
+and evals' `providers` and `testing` roots are not lazy there. This amends the 2026-12-15 (test speed) ruling's
+"not granted: merging into develop" to "proposed to develop for the owner to merge".
+
+**2026-12-15 (test speed to evals/main).** Asked whether `chore/test-speed` should also merge into evals/main, or reach
+it only when develop next merges in, the owner: "yes, it should merge into evals/main so that work benefits". It merges
+into evals/main once the boundary gate (YugabyteDB included) and the cumulative Critic pass, beside the separate
+develop pull request of the replayed commits.
+
+**2026-12-15 (first imports and the loop-stall guard).** The boundary's YugabyteDB run failed two intention tests on
+loop stalls from importing `threetears.langgraph.middleware` (and `langchain.agents`, ~1.3 s cold) inside a test's loop
+turn: with Chunk 08's resolvers gone, the first test to read a lazy name pays its import, so which test stalls depends
+on its batch. Asked to choose between (A) the loop-stall guard counting no time spent running a module's first import,
+(B) fixing each test as it surfaces, and (C) restoring the resolver, the owner: "1 A". A second import of a module is a
+dict lookup, so excluding first-import time hides no recurring stall.
+
+**2026-12-15 (test speed: PR and merge goals).** The owner set four goals for landing the test-speed work: (1) improve
+3tears test performance for all users, starting with develop; (2) evals/main gets the benefits while the evals
+mega-PR to develop continues; (3) the develop improvements are not blocked waiting on evals; (4) one PR to develop per
+area: one PR for test improvements, and evals/main carries evals-specific test changes but not unrelated ones.
+
+**2026-12-15 (test speed: one lineage).** Replaces the earlier ruling to merge chore/test-speed into evals/main. The
+owner approved ("yes that's much improved"): chore/test-speed-develop, cut from develop, is the only test-speed
+branch. It gets the remaining fixes, its own boundary gate and Critic, and one PR into develop, merged by the owner
+whenever. After its gate it merges into evals/main too, so evals/main and develop carry the same commits. The
+evals-only pieces (the evals.providers and evals.testing lazy inits, the evals part of the retry-cap test, their
+CHANGELOG wording) go in a small chore/test-speed-evals branch into evals/main. chore/test-speed is retired, not
+merged. Changes the develop PR needs are made on the develop branch and merged into evals/main again.
+
+**2026-12-15 (test speed: fold the cacheability PRs; unstack #1461).** Develop has other open test-speed PRs. Asked
+(1) whether the test-speed PR lands first on its own (A), folds in #1410 and #1492 (test cacheability phases 0 and 1)
+and closes them (B), or waits for them (C), the owner: "path B is better". Asked (2) whether #1461 (core and
+enforcement long poles, stacked on the evals mega-PR #1447) moves onto develop as a follow-up so it is not blocked on
+evals, the owner: "agreed".
+
+**2026-12-15 (#1461's two parts).** Most of #1461 changes code that exists only on the evals line. Asked (1) whether its
+develop part (the private-binding and public-API scan speed-ups and the worker-process testament declines, moved onto
+develop as perf/test-long-poles-develop) folds into the test-speed PR or stays a follow-up PR, the owner: "yes A is
+cleaner" (fold it in). Asked (2) whether its evals-line part (copy-follower keys off the loop, the held-cap and
+100,000-key tests at scale) is carried into evals/main with the evals branch, #1461 closing once both parts land, the
+owner: "yes carry into evals/main".
+
+**2026-12-15 (test-speed PR review).** The owner: when the test-speed PR to develop is ready, do not merge it; give
+the owner its URL, and the owner gets it reviewed.
+
+**2026-12-15 (test-speed review past develop's release-record reds).** The Critic's verify-resolutions round on
+`chore/test-speed-develop` refused to start: the recorded test evidence carries 3 failures (test_api_surface x2,
+test_changelog_names_consumer_changes), red on develop itself until main's v0.96.7 records reach it with #1447, and
+the gate cannot mark a failure as outside the branch (unit suite 64,705 passed, 0 failed). Asked whether to run the
+round with `--force`, the 3 reds recorded as develop's, or hold the PR until #1447 or a records-only PR, the owner:
+"1 yes force". Not granted: forcing any later round past reds this branch causes.
+
+**2026-12-15 (.25 for Discodon's #1550-#1554).** Discodon filed #1550-#1554 (A/A on the page, primary readings,
+rubric dims judged per unit, the web budget spread across units, and an offline re-check of unverifiable claims).
+Each is built on its own branch from evals/main. The owner: "when the evals work is ready for discodon to pick up,
+please work with @discodon to land a new pin and enable their testing". Taken as: each branch merges into evals/main
+with a true merge once its Critic passes and its tests pass (the evals package plus `tests/enforcement/`, or the whole
+suite for a branch touching files outside `packages/evals`). Then evals/main merges into
+`integrate/discodon-search-extract`, the whole suite runs (a consumer pin), the statistics certificate is made current
+for every file, and `discodon-search-extract.25` is tagged and pushed. The tag and SHA go to the Discodon session,
+along with what each issue added and how to exercise it. A branch not ready in time waits for the next tag.
+Not granted: a paid run on Discodon's behalf, merging into develop or main.
+
+**2026-12-15 (.25 branches: the Critic's verify pass on scoped evidence).** The Critic's verify-resolutions refuses to
+start without recorded whole-suite evidence. The 2026-12-15 (test scope for evals/main) ruling verifies an
+evals-only branch on the evals package's tests plus `tests/enforcement/`, and the gate cannot express that. Asked
+whether verify-resolutions runs with `--force` on each .25 branch (#1550-#1554, #1559) whose own package's tests plus
+`tests/enforcement/` are green, the whole suite running once on the .25 integration branch before the tag, or
+whether each branch runs the whole suite, the owner: "1 yes". Not granted: forcing past a red in the branch's own scope,
+or tagging without the whole suite green on the integration branch.
+
+**2026-12-16 (.25 tagged past two filed integration-timing reds).** The whole suite on the .25 integration tree
+(`integrate/discodon-search-extract` at 67fbac904) came back green except `integration_timing`: two failures,
+`test_rebuild_streams_speed_at_real_size` (#1555, core delta-fold) and
+`test_multi_pod_rbac.py::test_a_walked_change_applies_as_fast_as_a_bare_keyed_read` (#1549, MCP RBAC). Both are filed,
+sit in code .25 does not change, and failed on `evals/main` before any .25 branch merged in. Lint, typecheck, unit
+(71,314 passed), release, the pinned-version suites, integration (2,487 passed) and the statistics certificate
+(223 of 223) are green. Asked whether to tag `.25` with the two recorded in the tag message and pin notes, or to hold
+the tag until #1555 and #1549 are fixed, the owner: "Yes to all". This covers these two filed reds on this tag only.
+#1555, which has failed every run on 2026-12-15, is to be looked at as a real failure under load, not retried as a flake.

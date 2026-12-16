@@ -291,8 +291,8 @@ class Verdict(EvalDocumentModel):
     aspect: str | None = Field(
         default=None,
         description=(
-            "The aspect whose question's family tested a contrast; None for the exploratory family, and for a bar or "
-            "guardrail."
+            "The aspect whose question's family tested a contrast; None for the family of an aspect asked no question, "
+            "and for a bar or guardrail."
         ),
     )
     delta: float | None = Field(default=None, description="Arm mean minus control mean; None for a bar.")

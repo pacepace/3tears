@@ -56,6 +56,7 @@ from threetears.evals.kernel.host.eval_host import (
     PersonOperation,
     TemplateCaseFields,
     TemplateChecks,
+    WebSearchFactory,
 )
 from threetears.evals.kernel.host.kinds import (
     ActsOn,
@@ -202,6 +203,7 @@ __all__ = [
     "ViewedClaim",
     "ViewedDroppedClaim",
     "ViewedSegment",
+    "WebSearchFactory",
     "When",
     "WorldCapability",
     "WorldConformanceError",

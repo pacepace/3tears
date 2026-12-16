@@ -122,6 +122,7 @@ from threetears.evals.schema.models import (
     ClaimJudgeCounts,
     ClaimCut,
     ClaimTally,
+    ClaimUnitWeb,
     CutSegment,
     ClientRequestSettings,
     ContextComponents,
@@ -408,8 +409,13 @@ _CLAIM_TALLY_FIXED: Final = frozenset(
         "ground_asked",
     }
 )
+#: How a cell's web budget reached one unit: every field as stored (an empty list of them is left out, as unset).
+_CLAIM_UNIT_WEB: Final[Mapping[str, Any]] = _derived(ClaimUnitWeb, fixed=frozenset({"unit", "nominated", "checked"}))
+
 _CLAIM_TALLY: Final[Mapping[str, Any]] = _derived(
-    ClaimTally, fixed=_CLAIM_TALLY_FIXED, nested={"by_judge": _Each(_CLAIM_COUNTS)}
+    ClaimTally,
+    fixed=_CLAIM_TALLY_FIXED,
+    nested={"by_judge": _Each(_CLAIM_COUNTS), "web_units": _Each(_CLAIM_UNIT_WEB)},
 )
 
 #: The cut a cell's claim tallies are counted under: part of the definitions its claim readings are read under.
@@ -803,6 +809,7 @@ _DECLARATION_EVIDENCE: Final[tuple[str, ...]] = (
     "question",
     "asked_at",
     "margin_declared_at",
+    "primary_readings_declared_at",
     "design",
     "control",
     "margin",

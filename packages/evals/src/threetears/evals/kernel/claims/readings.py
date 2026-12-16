@@ -54,6 +54,7 @@ from threetears.evals.schema import (
     ClaimJudgeCounts,
     ClaimLoss,
     ClaimTally,
+    ClaimUnitWeb,
     EvidenceProvenance,
     EvalTemplate,
 )
@@ -892,6 +893,10 @@ def claim_tally(
     - **Replayed web checks**: the tally carries the grade's ``web_replayed``, so a page can say its web verdicts read
       a recording, never a live search; and its ``web_stored``, so a re-grade's web readings over the checks its cell
       stored pool apart from a live search's (:func:`~threetears.evals.kernel.scoring.claim_definitions`).
+    - **The web budget's reach per unit** (``web_units``): for each unit holding a claim the judge nominated for the
+      web step, its nominated claims that restate nothing and how many were checked, read off each claim's unit as the
+      cut places it, the claims outside every unit under None. A cell that nominated nothing, or whose criterion has no
+      web budget, has none.
 
     :param grade: The criterion's grade of the cell.
     :param evidence: The claim evidence it graded.
@@ -924,6 +929,8 @@ def claim_tally(
     groups: dict[tuple[object, ...], list[GradedClaim]] = {}
     calls: dict[tuple[object, ...], ClaimCall] = {}
     units_with_false: set[int] = set()
+    # unit -> [nominated, checked], over the claims the web budget was spent on (each that restates nothing).
+    web_units: dict[int | None, list[int]] = {}
     session = true = 0
     for place, claim in enumerate(grade.claims):
         if claim.segment >= len(evidence.segments):
@@ -966,6 +973,11 @@ def claim_tally(
             raise ValueError(f"world claim {place} names no call that decided it")
         if claim.verdict == "contradicted" and asserted(claim) and unit is not None:
             units_with_false.add(unit)
+        # A claim no web step was asked about (``web`` none: the criterion has no web budget) is no budget's to reach.
+        if claim.nominated_by is not None and claim.restates is None and claim.web != "none":
+            reached = web_units.setdefault(unit, [0, 0])
+            reached[0] += 1
+            reached[1] += claim.web == "checked"
         true += asserted(claim) and claim.verdict in ("supported", "true_ungrounded")
         call = grade.calls[claim.decided_by]
         key = (
@@ -993,6 +1005,12 @@ def claim_tally(
         # Provenance: whether the engine dropped the cell's text maps at the trace's cap. No count reads it.
         maps_dropped=evidence.maps_dropped,
         asserted_true=true,
+        web_units=tuple(
+            ClaimUnitWeb(unit=unit, nominated=nominated, checked=checked)
+            for unit, (nominated, checked) in sorted(
+                web_units.items(), key=lambda item: (item[0] is None, item[0] or 0)
+            )
+        ),
         dropped=len(grade.dropped),
         dropped_specific=sum(asserted_specific_world(item) for item in grade.dropped),
         # A cell that declared no documents asked no ground step, whatever calls its grade holds.

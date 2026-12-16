@@ -1,25 +1,31 @@
-"""pytest plugin: no test starts a freeze that imports under the fake clock, and none leaves the clock frozen.
+"""pytest plugin: no test leaves the clock frozen, and a leaked freeze blames only the test that leaked it.
 
-freezegun's ``start()`` swaps ``datetime.date`` and ``datetime.datetime`` for its fakes and only then reads every
-attribute of every loaded module, to repoint the ones bound to the real clock. Reading an attribute a package serves
-lazily (a module ``__getattr__``, as ``threetears.evals`` serves ``Model``) imports the module that defines it, under
-the fakes. A pydantic model there declaring a ``date`` field cannot build on ``FakeDate``, so ``start()`` raises
-partway, after it froze the clock and before ``with`` had entered: nothing ever calls ``stop()``. The clock stays
-frozen for every later test in the process, and an import of that model in any of them fails the same way. That needs
-only one process holding a freeze and a lazy package nobody had read yet, which a runner interleaving packages
-(the testament pool) gives and a per-package shard does not.
+freezegun's ``start()`` swaps ``datetime.date`` and ``datetime.datetime`` for its fakes and only then reads every name
+``dir()`` lists of every loaded module, to repoint the ones bound to the real clock. Reading a name a package serves
+lazily (a module ``__getattr__``) imports the module that defines it, under the fakes, and a pydantic model there
+declaring a ``date`` field cannot build on ``FakeDate``: ``start()`` raises partway, after it froze the clock and before
+``with`` had entered, so nothing ever calls ``stop()`` and the clock stays frozen for every later test in the process.
+The workspace's lazy packages list in ``dir()`` only the names they hold, so a freeze reads none they serve lazily and
+imports nothing (``tests/enforcement/test_lazy_names_unlisted.py``). Nothing resolves lazy names ahead of a freeze: a
+pass reading every one records, for testament, an import edge from each package to every module it serves, and every
+test reaching the package is then keyed on all of them.
 
-So before each test's fixtures are set up, every lazy ``threetears`` name already loaded is resolved on the real
-clock, and after the test the freezes running must be the ones that ran before it. A test that leaves a freeze
-running fails at teardown; every test after it that would run on that freeze fails at setup, naming the test that
-leaked it, so a leak blames only the test that made it. A freeze enclosing a group of tests on purpose (a class
-decorator, a class- or module-scoped fixture) is not a leak: each test in it starts and ends inside it.
+A test's own code reading a lazily served name for the first time inside a freeze still imports its module under
+the fakes, and a pydantic model there fails to build (``PydanticSchemaGenerationError`` naming ``FakeDatetime`` or
+``FakeDate``). That fails the test that did it, and only when nothing earlier in its process read the name. The
+failure's report then carries a "frozen clock" section saying so and what to do: read the name, or import its module,
+before the freeze starts (owner ruling 2026-12-15, lazy __dir__).
+
+What this plugin still guards is the leak, whatever made it: after each test the freezes running must be the ones that
+ran before it. A test that leaves a freeze running fails at teardown; every test after it that would run on that freeze
+fails at setup, naming the test that leaked it, so a leak blames only the test that made it. A freeze enclosing a group
+of tests on purpose (a class decorator, a class- or module-scoped fixture) is not a leak: each test in it starts and
+ends inside it.
 """
 
 from __future__ import annotations
 
-import sys
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 
 import freezegun
 import freezegun.api
@@ -34,25 +40,34 @@ import pytest
 freezegun.configure(extend_ignore_list=["huggingface_hub"])
 
 
-def resolve_lazy_names() -> None:
-    """Resolve every name a loaded ``threetears`` module serves lazily (a module ``__getattr__``), until none is left.
+#: What a failing test's report says when its error names a freezegun fake: what ran under the freeze, and the fix.
+_UNDER_A_FREEZE = (
+    "This test's error names freezegun's fake clock types: a module was imported while a freeze ran, and something "
+    "there (a pydantic model with a date or datetime field) was built on the fakes. Most likely the test read a name a "
+    "threetears package serves lazily for the first time inside the freeze, which imports the module serving it. "
+    "Nothing resolves lazy names ahead of a freeze (tests/clock_isolation.py): read the name, or import its module, "
+    "before the freeze starts. Whether an earlier test in the same process read it decides whether this fails, so "
+    "the same test can pass alone and fail in a batch."
+)
 
-    A freeze started afterwards reads only objects that already exist, so it imports nothing under its fakes. A name
-    whose module needs an extra this environment lacks raises ``ImportError`` here as it would to a reader, and a
-    freeze's own walk skips it the same way; it is skipped.
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    """Add the ``frozen clock`` section to the report of a test whose error names a freezegun fake.
+
+    :param item: The test.
+    :ptype item: pytest.Item
+    :param call: The phase that ran, with its error if it raised.
+    :ptype call: pytest.CallInfo[None]
+    :return: The phase's report.
+    :rtype: pytest.TestReport
     """
-    seen = 0
-    while seen != len(sys.modules):
-        seen = len(sys.modules)
-        for name, module in list(sys.modules.items()):
-            if name.startswith("threetears.") and module is not None and "__getattr__" in vars(module):
-                # every name dir() lists that the module does not hold is served by its __getattr__: the names a
-                # freeze's walk reads, dunders included
-                for attribute in set(dir(module)) - set(vars(module)):
-                    try:
-                        getattr(module, attribute)
-                    except ImportError:  # NOSILENT: an extra this environment lacks; a freeze's walk skips it too
-                        continue
+    report = yield
+    if report.failed and call.excinfo is not None and "FakeDate" in str(call.excinfo.value):
+        report.sections.append(("frozen clock", _UNDER_A_FREEZE))
+    return report
 
 
 #: Each freeze a test left running, by the test that left it, so a later test's setup can name it while it runs.
@@ -62,22 +77,6 @@ _LEAKS: list[tuple[str, object]] = []
 def _running() -> list[object]:
     """The freezes running now, outermost first: freezegun's stack of clock factories, one per started freeze."""
     return list(freezegun.api.freeze_factories)
-
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_runtest_setup(item: pytest.Item) -> None:
-    """Resolve the lazy names before any of the test's fixtures is set up, a class- or module-scoped freeze included.
-
-    Under a running freeze the names would be read on its fakes, the hazard itself; a freeze nested inside it walks no
-    module, so nothing is read then either.
-
-    :param item: The test about to be set up.
-    :ptype item: pytest.Item
-    :return: Nothing.
-    :rtype: None
-    """
-    if not _running():
-        resolve_lazy_names()
 
 
 @pytest.fixture(autouse=True)

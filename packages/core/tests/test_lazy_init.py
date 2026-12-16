@@ -28,8 +28,19 @@ def _type_checking_names(init_path: Path) -> set[str]:
     :return: exported names (aliases respected) from the TC block
     :rtype: set[str]
     """
+    return {alias.asname or alias.name for stmt in _type_checking_imports(init_path) for alias in stmt.names}
+
+
+def _type_checking_imports(init_path: Path) -> list[ast.ImportFrom]:
+    """the ``from ... import`` statements inside the file's ``if TYPE_CHECKING:`` blocks.
+
+    :param init_path: path to the package ``__init__.py``
+    :ptype init_path: Path
+    :return: the statements, in source order
+    :rtype: list[ast.ImportFrom]
+    """
     tree = ast.parse(init_path.read_text())
-    names: set[str] = set()
+    imports: list[ast.ImportFrom] = []
     for node in tree.body:
         if not isinstance(node, ast.If):
             continue
@@ -37,13 +48,29 @@ def _type_checking_names(init_path: Path) -> set[str]:
         is_tc = (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
             isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
         )
-        if not is_tc:
-            continue
-        for stmt in node.body:
-            if isinstance(stmt, ast.ImportFrom):
-                for alias in stmt.names:
-                    names.add(alias.asname or alias.name)
-    return names
+        if is_tc:
+            imports.extend(stmt for stmt in node.body if isinstance(stmt, ast.ImportFrom))
+    return imports
+
+
+def _import_type_checking_modules(package_name: str) -> None:
+    """import, from this file, every module the package's ``TYPE_CHECKING`` block names, and a lazy one's in turn.
+
+    So a lazy package's ``__getattr__`` finds each module already loaded when a test reads its names. testament
+    records an import edge from the in-tree frame that starts a module's body, keeps it, and follows it from every
+    test's closure that reaches the importer: imported by ``__getattr__``, each module would join the closure of
+    every test that imports the package; imported here, the edge is this test file's. The block is the lazy map's
+    twin (``test_type_checking_block_matches_lazy``); a name served through another lazy package (core's
+    ``Sandbox``, from ``security``) is followed into that package's block.
+
+    :param package_name: the dotted name of the lazy package
+    :ptype package_name: str
+    """
+    package = importlib.import_module(package_name)
+    for stmt in _type_checking_imports(Path(package.__file__ or "")):
+        assert stmt.module is not None and stmt.level == 0, f"{package_name}: a relative TYPE_CHECKING import"
+        if "__getattr__" in vars(importlib.import_module(stmt.module)):
+            _import_type_checking_modules(stmt.module)
 
 
 def _declared_lazy_names(init_path: Path) -> set[str]:
@@ -101,6 +128,9 @@ class TestLazySurfaceConsistency:
         assert _type_checking_names(init_path) == _declared_lazy_names(init_path)
 
     def test_every_public_name_resolves(self) -> None:
+        """each name is still read through the package attribute; the modules are imported first so the import
+        edges are this file's (``_import_type_checking_modules``)."""
+        _import_type_checking_modules(core.__name__)
         for name in core.__all__:
             assert getattr(core, name) is not None
 
@@ -112,10 +142,13 @@ class TestLazySurfaceConsistency:
         else:
             raise AssertionError("expected AttributeError")
 
-    def test_dir_includes_lazy_names(self) -> None:
-        listing = dir(core)
-        assert "DataStore" in listing
-        assert "BaseCollection" in listing
+    def test_dir_lists_only_the_names_it_holds(self) -> None:
+        """``dir()`` lists no lazily served name before it is read: freezegun's start reads every name ``dir()`` lists
+        of every loaded module, so a listed one is imported, on the fake clock, by whichever freeze reads it first
+        (``tests/enforcement/test_lazy_names_unlisted.py``). It replaces the check that ``dir()`` listed the lazy
+        names, so nothing here sees what tab completion and introspection offer before a name is read: only the
+        names the package holds."""
+        assert set(dir(core)) == set(vars(core))
 
 
 class TestImportCost:
@@ -156,6 +189,8 @@ class TestLazySubpackageConsistency:
         assert _type_checking_names(init_path) == _declared_lazy_names(init_path)
 
     def test_every_public_name_resolves(self, package_name: str) -> None:
+        """as the core package's own test, for each lazy subpackage."""
+        _import_type_checking_modules(package_name)
         package = importlib.import_module(package_name)
         for name in package.__all__:
             assert getattr(package, name) is not None
@@ -165,6 +200,7 @@ class TestLazySubpackageConsistency:
         with pytest.raises(AttributeError, match="definitely_not_an_attribute"):
             getattr(package, "definitely_not_an_attribute")
 
-    def test_dir_includes_lazy_names(self, package_name: str) -> None:
+    def test_dir_lists_only_the_names_it_holds(self, package_name: str) -> None:
+        """as the core package's own test, for each lazy subpackage."""
         package = importlib.import_module(package_name)
-        assert set(package.__all__) <= set(dir(package))
+        assert set(dir(package)) == set(vars(package))

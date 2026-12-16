@@ -715,6 +715,24 @@ CORE_SCHEMA_VERSION: int = 15
 #:   where every read takes it from. An older build reads it under its newer-minor tolerance and writes it back; one
 #:   taking such a sweep up launches the arm as its first set-up.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v15.35** — a claim tally records how a cell's web budget reached its units: ``ClaimTally.web_units`` (default
+#:   empty, left out while empty), each a ``ClaimUnitWeb`` (``unit``, an integer or None for the claims outside every
+#:   unit; ``nominated``, the unit's world claims that restate nothing the judge nominated for the web check;
+#:   ``checked``, how many of them were checked), one per unit holding a nominated claim, in unit order, None last,
+#:   counted under the cut the result records. The web budget is now spread across units (round-robin, each round's
+#:   unit order drawn from the cell's claims), which moves every web criterion's fingerprint, so cells checked before
+#:   and after are two definitions and never pool; no stored value changes meaning. In no identity, key, label key or
+#:   digest; a bundle's tally fingerprint leaves the field out while empty. A tally stored before it reads empty, and a
+#:   re-tally of its grade fills it. An older build reads it under its newer-minor tolerance and writes it back.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v15.36** — an out-of-run ledger row can be a provider's unit other than a model call:
+#:   ``OutOfRunSpend.provider_unit`` (default None, left out while None), ``query`` for a search a claims re-check
+#:   sent to the host's web search port, the row's ``model`` then naming the port's identity. A row with one carries no
+#:   tokens. Its cost, ceiling and cap read as every row's, so an out-of-run total sums it; the spend report counts it
+#:   apart from model calls (``OutOfRunSpendTotals.n_searches``). In no
+#:   identity, key, label key or digest. A row stored before it is a model call, as it always was. An older build reads
+#:   it under its newer-minor tolerance and writes it back.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 #: - **v15.37** — a result records what each unit-scoped rubric dimension's judge left on each unit of its cut:
 #:   ``EvalResult.unit_scores`` (dimension -> ``UnitDimScores``: ``segmentation``, the cut's name; ``judge_config_id``,
 #:   what asked every unit; ``units``, one ``UnitScore`` per unit in order, each holding exactly one of ``score`` (a
@@ -1283,6 +1301,18 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   ``not_advanced`` or ``stopped``; its reason; who decided, as a call records it; the campaign's runs and the
 #:   bundle's fingerprint at the time), one per arm at most. A disposition removes no arm from any reading, so an older
 #:   build reading none reads the same campaign and the same readings, its pages leaving the decisions unsaid.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v17.17** — an aspect's design may declare the readings its question is decided on:
+#:   ``AspectDesign.primary_readings`` (reading names, each once, default empty), set with the aspect's question as its
+#:   bars are. Written only when stated, so a design stating none is stored, keyed and fingerprinted exactly as v17.16
+#:   stored it, and every campaign stored before reads as stating none: its decision family is every reading on its
+#:   asked axes, as before. With it stated, the aspect's decision family is those readings alone and every other
+#:   reading on the asked axes is read in an exploratory family of its own; neither is in a variant key or a
+#:   measurement context. Primary readings set on an aspect a create adopts (its ``primary_readings``, beside
+#:   ``margins``) are dated then, in ``Aspect.primary_readings_declared_at`` (default None, written only when set), as a
+#:   margin added at adoption is in ``margin_declared_at``; None reads as declared with the aspect (``asked_at``). A
+#:   v17.16 build reading a campaign at this minor keeps both fields opaquely, writes them back, and reads the aspect's
+#:   family as it did before the field.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 #: - **v17.18** — a template may declare rubric dimensions judged once per unit of the host's cut (#1552):
 #:   ``EvalTemplate.unit_rubric`` (a list of ``RubricDim``, each pass_fail, whose names and readings' names, ``<name>``

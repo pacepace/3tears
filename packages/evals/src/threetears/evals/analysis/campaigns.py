@@ -328,7 +328,7 @@ class AspectSource(EvalBaseModel):
 
 class CampaignAuthoring(EvalBaseModel):
     """What a create may say, as :func:`create_campaign` validates it: the campaign's names, its question, arms,
-    aspects and floors, and the margins of the aspects it adopts."""
+    aspects and floors, and the margins and primary readings of the aspects it adopts."""
 
     name: str = Field(min_length=1)
     subject_id: str = Field(min_length=1)
@@ -341,6 +341,7 @@ class CampaignAuthoring(EvalBaseModel):
     aspects: list[AspectDefinition] = Field(default_factory=list)
     floors: list[FloorDefinition] = Field(default_factory=list)
     margins: dict[str, Margin] = Field(default_factory=dict)
+    primary_readings: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class _AddressedArm(NamedTuple):
@@ -366,7 +367,8 @@ def create_campaign(
 
     ``definition`` names ``name``, ``subject_id`` and ``behavior`` (required), and optionally ``subject_kind``,
     ``description``, ``question``, ``arms`` (:class:`ArmDefinition`), ``aspects`` (:class:`AspectDefinition`),
-    ``floors`` (:class:`FloorDefinition`) and ``margins`` (an adopted aspect's label to its margin). A name it does
+    ``floors`` (:class:`FloorDefinition`), ``margins`` (an adopted aspect's label to its margin) and
+    ``primary_readings`` (an adopted aspect's label to its primary readings). A name it does
     not declare is refused; server-owned fields (:data:`CAMPAIGN_SERVER_FIELDS`) are ignored.
 
     **Each aspect is a template and its runs.** Its template is the one it names, else the one every run it holds
@@ -383,7 +385,9 @@ def create_campaign(
     campaign id, or :class:`AspectSource` to relabel a campaign's one aspect) whose aspects this one adopts whole —
     template, runs, design, margin, when its design was declared and when its question was asked (``asked_at``) —
     with their floors and arms. An adopted aspect's readings stay as confirmatory as they were: nothing added here
-    re-dates it. What is added is dated now, by itself: a margin (``Aspect.margin_declared_at``), a floor
+    re-dates it. What is added is dated now, by itself: a margin (``Aspect.margin_declared_at``), primary readings
+    (``primary_readings``, an adopted aspect's label to the readings its question is decided on, set on its design and
+    dated in ``Aspect.primary_readings_declared_at``), a floor
     (``Floor.declared_at``), a control or candidate arm not already the source's (``CampaignArm.named_at``), and a
     question (the campaign's ``declared_at``). With no question given, the sources' questions are joined, each once.
     Two adopted aspects under one label, or a run two sources hold, are refused naming them. Each criterion's time is
@@ -444,7 +448,7 @@ def create_campaign(
     question = authored.question or QUESTION_SEPARATOR.join(
         dict.fromkeys(source.question for source in sources if source.question)
     )
-    adopted = _adopted_aspects(sources, authored.margins, at=now)
+    adopted = _adopted_aspects(sources, authored.margins, authored.primary_readings, at=now)
     own = [
         _declared_aspect(storage, scope_id, aspect, label=label, at=now)
         for label, aspect in _labelled(authored.aspects, authored.behavior)
@@ -519,8 +523,8 @@ def create_campaign(
 
     # A gate, not a page: a declaration this host cannot honour is refused before any run is launched. An adopted
     # aspect's design was gated when its source declared it, so it is gated again only when this create adds a
-    # floor on it, which is read against its template.
-    floored = {floor.aspect for floor in authored.floors}
+    # floor on it, which is read against its template, or primary readings, which name its readings.
+    floored = {floor.aspect for floor in authored.floors} | set(authored.primary_readings)
     own_labels = {aspect.label for aspect in own}
     for aspect in campaign.aspects:
         if aspect.design is not None and (aspect.label in own_labels or aspect.label in floored):
@@ -634,27 +638,64 @@ def _sources(storage: CampaignStore, named: Sequence[AspectSource], scope_id: st
     return found
 
 
-def _adopted_aspects(sources: Sequence[EvalCampaign], margins: Mapping[str, float], *, at: str) -> list[Aspect]:
-    """Every source's aspects, whole, with a margin given at adoption set and dated ``at``.
+def _adopted_aspects(
+    sources: Sequence[EvalCampaign],
+    margins: Mapping[str, float],
+    primary_readings: Mapping[str, list[str]],
+    *,
+    at: str,
+) -> list[Aspect]:
+    """Every source's aspects, whole, with a margin or primary readings given at adoption set and dated ``at``.
 
-    Rebuilt through validation, so a margin the caller gave is held to the bounds every stored margin is.
+    Rebuilt through validation, so a margin the caller gave is held to the bounds every stored margin is, and
+    primary readings to a design's rules (each named once, none blank); which readings they may name is the
+    declaration gate's, run on the created campaign.
 
-    :raises ValidationFailedError: A margin names no adopted aspect.
+    :raises ValidationFailedError: A margin or primary readings name no adopted aspect, or primary readings name one
+        declaring no design.
     """
     adopted = [aspect for source in sources for aspect in source.aspects]
     labels = {aspect.label for aspect in adopted}
-    if stray := sorted(set(margins) - labels):
+    listed = f"adopted aspects: {', '.join(map(repr, sorted(labels))) or 'none'}"
+    for given, noun, on_own in (
+        (margins, "a margin", "declare an own aspect's margin on it"),
+        (primary_readings, "primary readings", "declare an own aspect's primary readings in its design"),
+    ):
+        if stray := sorted(set(given) - labels):
+            field = "margins" if given is margins else "primary_readings"
+            raise ValidationFailedError(
+                f"{field} names {', '.join(map(repr, stray))}, which is no adopted aspect: {noun} given beside aspects "
+                "is for an aspect this create adopts",
+                remedy=f"{on_own}; {listed}",
+            )
+    if undesigned := sorted(
+        aspect.label for aspect in adopted if aspect.label in primary_readings and aspect.design is None
+    ):
         raise ValidationFailedError(
-            f"margins names {', '.join(map(repr, stray))}, which is no adopted aspect: a margin given beside aspects "
-            "is for an aspect this create adopts",
-            remedy=f"declare an own aspect's margin on it; adopted aspects: {', '.join(map(repr, sorted(labels))) or 'none'}",
+            f"primary_readings names {', '.join(map(repr, undesigned))}, which declares no design: primary readings "
+            "scope a declared question's decision family",
+            remedy="adopt an aspect that declares a design, or declare one on an own aspect",
         )
-    return [
-        Aspect.model_validate({**aspect.model_dump(), "margin": margins[aspect.label], "margin_declared_at": at})
-        if aspect.label in margins
-        else aspect
-        for aspect in adopted
-    ]
+    amended = []
+    for aspect in adopted:
+        if aspect.label not in margins and aspect.label not in primary_readings:
+            amended.append(aspect)
+            continue
+        fields = aspect.model_dump()
+        if aspect.label in margins:
+            fields.update(margin=margins[aspect.label], margin_declared_at=at)
+        if aspect.design is not None and aspect.label in primary_readings:
+            fields.update(
+                design={**aspect.design.model_dump(), "primary_readings": primary_readings[aspect.label]},
+                primary_readings_declared_at=at,
+            )
+        try:
+            amended.append(Aspect.model_validate(fields))
+        except ValidationError as e:
+            raise ValidationFailedError(
+                f"invalid adoption of aspect {aspect.label!r}: {e}", remedy=SCHEMA_REMEDY
+            ) from e
+    return amended
 
 
 def _refuse_collisions(sources: Sequence[EvalCampaign], own: Sequence[Aspect]) -> None:
@@ -1328,7 +1369,9 @@ def update_campaign(
         declared_here = {aspect.label for aspect in aspects} if "aspects" in updates else set()
         # A declaration written anew is asked anew: before any run, so nothing it re-dates was read yet.
         aspects = [
-            aspect.model_copy(update={"asked_at": now, "margin_declared_at": None})
+            aspect.model_copy(
+                update={"asked_at": now, "margin_declared_at": None, "primary_readings_declared_at": None}
+            )
             if aspect.design is not None
             else aspect
             for aspect in _merit_axes_follow_the_question(aspects, question, own=declared_here)
