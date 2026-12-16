@@ -181,10 +181,14 @@ def _defining_modules(root: ModuleType) -> list[ModuleType]:
 
 @pytest.mark.parametrize("root_name", LAZY_ROOTS)
 def test_a_lazy_root_serves_each_name_from_its_defining_module(root_name: str) -> None:
-    """A lazy root holds every name of ``__all__``, as an eager one did, and refuses any other by name."""
+    """A lazy root holds every name of ``__all__``, as an eager one did, and refuses any other by name.
+
+    Each name is read by name: ``dir()`` lists a lazily served one only once read (a freeze's start reads every name
+    ``dir()`` lists, ``tests/enforcement/test_lazy_names_unlisted.py``), so nothing here sees what introspection offers
+    before then.
+    """
     root = import_module(root_name)
     below = _defining_modules(root)
-    assert set(root.__all__) <= set(dir(root))
     for name in root.__all__:
         served = getattr(root, name)
         home = getattr(served, "__module__", None)
@@ -246,7 +250,7 @@ def test_the_root_declares_the_ladder_and_no_more_than_ten_names_of_it() -> None
 
     assert sorted(ladder) == sorted(LADDER)
     assert len(ladder) <= 10
-    assert set(LADDER) <= set(dir(threetears.evals))
+    assert all(hasattr(threetears.evals, name) for name in LADDER)
 
 
 def test_a_name_the_root_does_not_serve_is_refused_as_any_module_refuses_it() -> None:

@@ -86,8 +86,10 @@ DEFAULT_MAX_PASSWORD_LENGTH: Final[int] = 64
 #: A precomputed argon2id hash of a value no caller can supply, used only to spend the
 #: hashing cost on paths where there is no real hash to verify against (see
 #: :func:`equalize_verify_cost`). Computed once at import so the first request does not pay
-#: for it.
-_DUMMY_HASH: Final[str] = _HASHER.hash("threetears-iam/timing-equalization")
+#: for it, by the shared hasher so it costs what a real verify costs. Its salt is fixed: a salt
+#: guards stored hashes of values people choose, and this one's value is no one's, so a random
+#: salt (``os.urandom``) would buy nothing and make every importing process read randomness.
+_DUMMY_HASH: Final[str] = _HASHER.hash("threetears-iam/timing-equalization", salt=b"timing-equalizer")
 
 
 class PasswordPolicyError(Exception):

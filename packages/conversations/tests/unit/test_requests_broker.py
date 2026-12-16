@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID, uuid7
+from uuid import UUID
 
 import pytest
 
@@ -39,14 +39,14 @@ from threetears.conversations.requests import (
 )
 from .static_resolver import StaticAddressResolver
 
-_CUSTOMER = uuid7()
-_CONVERSATION = uuid7()
-_AGENT = Address.agent(uuid7())
-_HELPER_AGENT = Address.agent(uuid7())
-_ALICE = Address.user(uuid7())
-_BOB = Address.user(uuid7())
-_CAROL = Address.user(uuid7())
-_GROUP = uuid7()
+_CUSTOMER = UUID("01930000-0000-7000-8002-000000000001")
+_CONVERSATION = UUID("01930000-0000-7000-8002-000000000002")
+_AGENT = Address.agent(UUID("01930000-0000-7000-8002-000000000003"))
+_HELPER_AGENT = Address.agent(UUID("01930000-0000-7000-8002-000000000004"))
+_ALICE = Address.user(UUID("01930000-0000-7000-8002-000000000005"))
+_BOB = Address.user(UUID("01930000-0000-7000-8002-000000000006"))
+_CAROL = Address.user(UUID("01930000-0000-7000-8002-000000000007"))
+_GROUP = UUID("01930000-0000-7000-8002-000000000008")
 _APPROVERS = Address.right("tool.approve", "tools.mail.1")
 
 

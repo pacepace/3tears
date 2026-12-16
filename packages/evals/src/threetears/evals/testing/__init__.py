@@ -178,8 +178,3 @@ if not TYPE_CHECKING:
         if (defined_in := _LAZY_EXPORTS.get(name)) is not None:
             return getattr(import_module(defined_in), name)
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    """Every name the module holds, the lazily served ones among them."""
-    return sorted({*globals(), *_LAZY_EXPORTS})

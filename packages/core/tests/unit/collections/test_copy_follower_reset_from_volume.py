@@ -47,8 +47,9 @@ from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections.change_notes import NotedKeysCursor, NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
+from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
-from threetears.core.collections.copy_key_work import INLINE_KEYS, heard_scopes_job  # noqa: E402
+from threetears.core.collections.copy_key_work import HEARD_INLINE_TEXT_KEYS, INLINE_KEYS, heard_scopes_job  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
     CopyFollower,
     FollowedTable,
@@ -104,6 +105,11 @@ _COLUMNS = (
 )
 _NAMES = tuple(column.name for column in _COLUMNS)
 _TYPES = rail_arrow_types(_COLUMNS)
+
+#: the page a pass stages in a test of 100,000-key commits: the copy's own default. Each page is some ten DuckDB
+#: statements; at 50 keys a page such a test made some 20 times the copy's statements (tens of thousands of pages), and
+#: they, not what it proves, were its time. Its pages are still many: a 100,000-key commit is a hundred of them
+_VOLUME_PAGE = DEFAULT_PAGE_SIZE
 
 _OPENED: list[Callable[[], None]] = []
 
@@ -336,9 +342,12 @@ class _World:
         fulls: VolumeFulls | None = None,
         recreate: Any = None,
         shared: bool = False,
+        page_size: int = 50,
     ) -> None:
         """``shared``: the copy is the copy's worker backend (``copy_stages.SharedCopyStages``: each change applied in
-        its apply worker, a reload staged in its reload worker), not the in-process DuckDB published as shared Arrow."""
+        its apply worker, a reload staged in its reload worker), not the in-process DuckDB published as shared Arrow.
+        ``page_size``: the keys a page of a pass stages (and an L3 read reads); 50 makes a small test's pass page, and a
+        test of 100,000-key commits takes the copy's own default (:data:`_VOLUME_PAGE`)."""
         self.volume = volume
         self.l3, self.log, self.lock = _L3(), _Log(), _Scopes()
         tables = [_followed(_RESET), _followed(_OTHER), _followed(_PLAIN)]
@@ -366,7 +375,7 @@ class _World:
             settled=self.lock.settled,
             generation=self.log.current,
             changes=self.log,
-            page_size=50,
+            page_size=page_size,
             stamp_table="scope_epochs",
             fulls=fulls or VolumeFulls(volume, [_followed(_RESET), _followed(_OTHER)], poll_seconds=0.01),
             beats=beats,
@@ -3290,19 +3299,100 @@ async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_i
     assert world.l3.statements[_RESET] == 0
 
 
+def _big_commit(world: _World, rows: list[tuple[str, int, int]]) -> str:
+    """a commit too big to list its rows (decision 21): L3 changed, its delta file saved, its record naming the file
+    with its keys unknown, as the writer records a commit past a record's bound. Its epoch."""
+    world.l3.put(_RESET, rows)
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
+    file = write_delta_file(world.volume, delta, f"w{world.writes}")
+    world.log.count[_RESET] += 1
+    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, token)] = EpochChange(
+        table=_RESET,
+        token=token,
+        keys_unknown=True,
+        noted_between=(datetime.now(UTC), datetime.now(UTC)),
+        delta_file=file,
+    )
+    world.lock.commit(*{f"state:{row[0]}" for row in rows})
+    return token
+
+
 #: the states a load over a standing backlog names: every state the table's backlog holds, as an LSF load does
 _LOAD_STATES = tuple(f"S{n}" for n in range(10))
 
+#: the held-cap tests' scale: every bound their backlog and their commits reach, and the commits themselves, a twentieth
+#: of the copy's own (:func:`_held_cap_scaled`): HELD_WHILE_WAITING_CAP (500,000), PASS_STAGE_KEYS (250,000),
+#: ``copy_key_work.HEARD_INLINE_TEXT_KEYS`` (100,000) and the 100,000-key commits. Why (#1463, 2026-12-09): at the
+#: copy's own sizes the counting test built a 1,000,000-key backlog and heard 100,000 keys more, 150-460 s a run while
+#: it paged at 50 keys and made its keys on the loop, and still ~25 s once it paged as the copy does (64717a504) and
+#: made them off the loop (e34afcbe0), the default suite's longest test by far (its p99 is 3.5 s). What it proves is a ratio, never a size: the backlog twice the cap and four passes' bound, heard in
+#: the worker as one batch (past HEARD_INLINE_TEXT_KEYS) while each commit is heard on the loop (at it); the keys heard
+#: in the wait a fifth of the cap, six fifths for the trip. Measured on the pool with a probe (2026-12-09): at full size
+#: the tests sent the same worker jobs as at this scale, a job for job (``taken_job``, ``merged_job``,
+#: ``heard_scopes_job`` and the rest), once HEARD_INLINE_TEXT_KEYS was scaled too. The unscaled bounds stay unscaled
+#: because neither size reaches them: a commit (5,000 keys) is past ``copy_key_work.INLINE_KEYS`` (2,000) and
+#: ``_TAKEN_INLINE_KEYS`` (500) as 100,000 was; KEPT_STAGE_ROWS is never compared (no scope is left out of a change, so
+#: no stage carries kept keys), and a drain held at most 11 messages against ``_MESSAGES_PER_TURN`` (2,000)
+_HELD_SCALE = 20
+_HELD_CAP = copy_follower.HELD_WHILE_WAITING_CAP // _HELD_SCALE
+_HELD_BOUND = copy_follower.PASS_STAGE_KEYS // _HELD_SCALE
+_HELD_INLINE = HEARD_INLINE_TEXT_KEYS // _HELD_SCALE
+_HELD_COMMIT = 100_000 // _HELD_SCALE
+_HELD_BACKLOG = len(_LOAD_STATES) * _HELD_COMMIT
+
+
+@pytest.fixture
+def _held_cap_scaled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """HELD_WHILE_WAITING_CAP, PASS_STAGE_KEYS and HEARD_INLINE_TEXT_KEYS at the held-cap tests' scale
+    (:data:`_HELD_SCALE`), as this file's other cap tests patch the cap; fails if a ratio the tests prove drifts."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", _HELD_CAP)
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", _HELD_BOUND)
+    monkeypatch.setattr(copy_follower, "HEARD_INLINE_TEXT_KEYS", _HELD_INLINE)
+    # the backlog: past the cap, more than one pass's bound, heard in the worker as one batch
+    assert _HELD_BACKLOG > _HELD_CAP and _HELD_BACKLOG > 2 * _HELD_BOUND and _HELD_BACKLOG > _HELD_INLINE
+    # a commit: under the cap alone and over it six times, heard on the loop, its keys taken in the worker
+    assert _HELD_COMMIT < _HELD_CAP < 6 * _HELD_COMMIT and INLINE_KEYS < _HELD_COMMIT <= _HELD_INLINE
+
+
+@pytest.fixture
+def _kept_past_the_loop() -> Iterator[list[_World]]:
+    """the worlds a test of a large backlog keeps alive until its teardown, off the event loop.
+
+    Why: the fake log keeps each commit's record decoded, a ``ChangedRow`` a key (four Python objects), which no log
+    holds (a real record is bounded at 256 KiB). At the copy's own cap these tests held 1.1-1.6M of them; held only by
+    the test's coroutine, they were all freed in the turn of the loop that ended it, 0.6-1.4 s of loop-thread CPU in C
+    with no Python frame, and the loop-stall guard failed the test there ("held by: the callback <Handle
+    Task.task_wakeup()> (no sample)", 2026-12-09). Scaled (:data:`_HELD_SCALE`) they hold a twentieth of that; kept
+    here still, they are freed in the fixture's teardown, a synchronous one, outside any turn of the loop. Each kept
+    follower is stopped first, so a test that failed before its own stop leaves no follower hearing the registry (the
+    loop's runner, torn down before this fixture, has already cancelled and finished its tasks)."""
+    kept: list[_World] = []
+    yield kept
+    for world in kept:
+        world.follower.stop()
+    kept.clear()
+
 
 async def _backlog_then_a_load(world: _World) -> str:
-    """the copy started; 1,000,000 keys pending over ten states (ten commits of 100,000, heard and not yet applied),
-    then a load's intent naming every one of those states: one pass hears them all, begins the load's wait and puts
-    the whole backlog back for the load's states. The load's file."""
+    """the copy started; :data:`_HELD_BACKLOG` keys pending over ten states (ten commits of :data:`_HELD_COMMIT`, heard
+    and not yet applied), past the cap and more than two passes' bound, then a load's intent naming every one of those
+    states: one pass hears them all, begins the load's wait and puts the whole backlog back for the load's states. The
+    load's file.
+
+    Each commit is recorded too big to list (:func:`_big_commit`), as the writer records a commit past a record's size
+    bound (``epoch_change.changed_row_runs``: some 2,000 keys of this table; a commit here is :data:`_HELD_COMMIT`,
+    5,000). A record that lists its keys is made a key batch on the loop, sized by that bound (the registry's
+    catch-up). At the copy's own cap one record listing a 100,000-key commit put 100,000 keys of that work in one turn
+    of the loop, 0.3-2.6 s of its CPU against the loop-stall guard's 0.25 s, and a log holding 1,100,000 listed rows as
+    Python objects gave every full collection millions of objects to walk."""
     await world.started()
     for n, state in enumerate(_LOAD_STATES):
-        # the writer's side, off the loop: a commit of 100,000 rows built and recorded is the test's, not the copy's
-        rows = [(state, geo, n) for geo in range(100_000)]
-        await asyncio.to_thread(world.write, _RESET, rows)
+        # the writer's side, off the loop: a commit built and recorded is the test's, not the copy's
+        rows = [(state, geo, n) for geo in range(_HELD_COMMIT)]
+        await asyncio.to_thread(_big_commit, world, rows)
     world.writes += 1
     delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
     delta.clears([{"state": state} for state in _LOAD_STATES])
@@ -3312,31 +3402,38 @@ async def _backlog_then_a_load(world: _World) -> str:
     world.lock.commit(*(f"state:{state}" for state in _LOAD_STATES))
     await world.follower.catch_up()
     assert "file_unconfirmed" in world.follower.status().waiting_for_file[_RESET]
-    assert world.follower.status().pending.get(_RESET, 0) >= 1_000_000, "the backlog is pending behind the wait"
+    assert world.follower.status().pending.get(_RESET, 0) >= _HELD_BACKLOG, "the backlog is pending behind the wait"
+    assert _HELD_BACKLOG > copy_follower.HELD_WHILE_WAITING_CAP, "the backlog is past the cap"
     return file
 
 
 async def _heard_while_waiting(world: _World, keys: int) -> None:
-    for start in range(0, keys, 100_000):
-        rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
-        await asyncio.to_thread(world.write, _RESET, rows)
+    for start in range(0, keys, _HELD_COMMIT):
+        rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(_HELD_COMMIT)]
+        # recorded as the backlog's commits are (_backlog_then_a_load): too big to list
+        await asyncio.to_thread(_big_commit, world, rows)
         await world.follower.catch_up()
 
 
 async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it(
-    _volume: Path,
+    _volume: Path, _kept_past_the_loop: list[_World], _held_cap_scaled: None
 ) -> None:
     """Flips if a load's wait counts the backlog pending before it toward HELD_WHILE_WAITING_CAP (decision 29's
-    2026-12-07 amendment): 1,000,000 keys pending, a load naming every state they hold begins its wait, a pass puts the
-    backlog back, 100,000 keys are heard during the wait, and the load's record confirms its file. No cap trip, no
-    wait for a full, no ask for one; the copy ends equal to L3 with no L3 statement. Today's state, local run 15
-    (2026-12-07): all 9 trips came 0-22 s into a wait with 518k-1.58M counted, at most 122k heard during any wait."""
+    2026-12-07 amendment): a backlog of twice the cap pending, a load naming every state it holds begins its wait, a
+    pass puts the backlog back, a fifth of the cap is heard during the wait, and the load's record confirms its file.
+    No cap trip, no wait for a full, no ask for one; the copy ends equal to L3 with no L3 statement. Scaled a twentieth
+    (:data:`_HELD_SCALE`): a 50,000-key backlog, 5,000 heard, a cap of 25,000; at the copy's own cap it was 1,000,000,
+    100,000 and 500,000. Today's state, local run 15 (2026-12-07): all 9 trips came 0-22 s into a wait with 518k-1.58M
+    counted, at most 122k heard during any wait."""
     asks = _JoinAsks()
-    world = _World(_volume, recreate=asks)
+    world = _World(_volume, recreate=asks, page_size=_VOLUME_PAGE)
+    _kept_past_the_loop.append(world)
     file = await _backlog_then_a_load(world)
-    await _heard_while_waiting(world, 100_000)
+    heard = _HELD_COMMIT
+    assert heard < copy_follower.HELD_WHILE_WAITING_CAP
+    await _heard_while_waiting(world, heard)
     assert _RESET not in world.follower.status().waiting_for_full, world.follower.status().waiting_for_full
-    assert _held_gauge() <= 100_000
+    assert _held_gauge() <= heard
 
     # the hub's record confirming the load's file: L3 holds the load (its states cleared, its rows written)
     def landed() -> None:
@@ -3359,14 +3456,20 @@ async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_
     world.follower.stop()
 
 
-async def test_keys_heard_after_a_wait_began_past_the_held_cap_still_trip_it(_volume: Path) -> None:
-    """Flips if the cap's memory bound gives way for what a wait adds: over the same 1,000,000-key backlog, 600,000
-    keys heard after the load's wait began pass HELD_WHILE_WAITING_CAP (500,000), and the table stops holding and waits
-    for the writer's full of the states it forgot, as before."""
+async def test_keys_heard_after_a_wait_began_past_the_held_cap_still_trip_it(
+    _volume: Path, _kept_past_the_loop: list[_World], _held_cap_scaled: None
+) -> None:
+    """Flips if the cap's memory bound gives way for what a wait adds: over the same backlog, six fifths of
+    HELD_WHILE_WAITING_CAP heard after the load's wait began pass it, and the table stops holding and waits for the
+    writer's full of the states it forgot, as before. Scaled a twentieth (:data:`_HELD_SCALE`): 30,000 keys heard past
+    a cap of 25,000; at the copy's own cap, 600,000 past 500,000."""
     asks = _JoinAsks()
-    world = _World(_volume, recreate=asks)
+    world = _World(_volume, recreate=asks, page_size=_VOLUME_PAGE)
+    _kept_past_the_loop.append(world)
     await _backlog_then_a_load(world)
-    await _heard_while_waiting(world, 600_000)
+    heard = 6 * _HELD_COMMIT
+    assert heard > copy_follower.HELD_WHILE_WAITING_CAP
+    await _heard_while_waiting(world, heard)
     assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
@@ -4573,27 +4676,6 @@ async def test_a_change_held_by_file_whose_file_is_gone_when_the_full_lands_wait
     world.follower.stop()
 
 
-def _big_commit(world: _World, rows: list[tuple[str, int, int]]) -> str:
-    """a commit too big to list its rows (decision 21): L3 changed, its delta file saved, its record naming the file
-    with its keys unknown, as the writer records a commit past a record's bound. Its epoch."""
-    world.l3.put(_RESET, rows)
-    world.writes += 1
-    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
-    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
-    file = write_delta_file(world.volume, delta, f"w{world.writes}")
-    world.log.count[_RESET] += 1
-    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
-    world.log.records[(_RESET, token)] = EpochChange(
-        table=_RESET,
-        token=token,
-        keys_unknown=True,
-        noted_between=(datetime.now(UTC), datetime.now(UTC)),
-        delta_file=file,
-    )
-    world.lock.commit(*{f"state:{row[0]}" for row in rows})
-    return token
-
-
 async def test_files_held_past_the_full_are_read_a_pass_bound_at_a_time_in_epoch_order_each_once(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4606,7 +4688,7 @@ async def test_files_held_past_the_full_are_read_a_pass_bound_at_a_time_in_epoch
     run 15 (2026-12-07): a table waited 17 min while some 3.8M of its rows were written, fulls 9-11 min apart."""
     monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
     bound = copy_follower.PASS_STAGE_KEYS
-    world = _World(_volume, recreate=_JoinAsks())
+    world = _World(_volume, recreate=_JoinAsks(), page_size=_VOLUME_PAGE)
     await _past_cap(world)
     epochs: list[str] = []
     va: list[tuple[str, int, int]] = []

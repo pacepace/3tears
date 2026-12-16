@@ -16,9 +16,12 @@ here runs a test or reaches the pool.
 
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
+import signal
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,13 +49,23 @@ command = ["uv", "run", "pytest", "-m", "integration"]
 default_selection = ["{_SUITE_FILE}", "{_SUITE_DIR}/"]
 """
 
-#: a stand-in executable: appends one line to ``calls``, its name and then each argument tab-separated, and one
-#: to ``gates``, its name and then every variable it was given named like one of test.sh's environment gates
-#: (starting RECORD, TAVILY or THREETEARS_LIVE); then exits ``code``
+#: a stand-in's first lines: append one line to ``{calls}``, its name and then each argument tab-separated, in ONE
+#: write, so the suites the script sends at once never split each other's lines
+_RECORD_CALL = (
+    'tab="$(printf \'\\t\')"; line="$(basename "$0")"\n'
+    'for arg in "$@"; do line="$line$tab$arg"; done\n'
+    'printf "%s\\n" "$line" >> "{calls}"\n'
+)
+
+#: a stand-in executable: appends one line to ``calls`` (``_RECORD_CALL``), and one to ``gates``, its name and then
+#: every variable it was given named like one of test.sh's environment gates (starting RECORD, TAVILY or
+#: THREETEARS_LIVE); then exits ``code``
 _RECORDER = (
     "#!/bin/sh\n"
-    '{{ printf "%s" "$(basename "$0")"; printf "\\t%s" "$@"; printf "\\n"; }} >> "{calls}"\n'
-    '{{ printf "%s" "$(basename "$0")"; for gate in $(env | cut -d= -f1 | grep -E "^(RECORD|TAVILY|THREETEARS_LIVE)" | sort); do printf "\\t%s" "$gate"; done; printf "\\n"; }} >> "{gates}"\n'
+    + _RECORD_CALL
+    + 'line="$(basename "$0")"; for gate in $(env | cut -d= -f1 | grep -E "^(RECORD|TAVILY|THREETEARS_LIVE)" | sort); '
+    'do line="$line$tab$gate"; done\n'
+    'printf "%s\\n" "$line" >> "{gates}"\n'
     "exit {code}\n"
 )
 
@@ -134,7 +147,8 @@ def repo(tmp_path: Path) -> Path:
     for name in ("test.sh", "test-integration.sh"):
         shutil.copy(_REPO_ROOT / "scripts" / name, root / "scripts" / name)
         (root / "scripts" / name).chmod(0o755)
-    shutil.copy(_REPO_ROOT / "scripts" / "integration_marks.py", root / "scripts" / "integration_marks.py")
+    for helper in ("_route.sh", "integration_marks.py", "gate_scope.py", "integration_areas.py"):
+        shutil.copy(_REPO_ROOT / "scripts" / helper, root / "scripts" / helper)
     (root / ".testament.toml").write_text(_MANIFEST)
     for directory in (_CORE_DIR, _SUITE_DIR, _NATS_DIR, "packages/models/tests"):
         (root / directory).mkdir(parents=True)
@@ -142,7 +156,28 @@ def repo(tmp_path: Path) -> Path:
         (root / path).write_text(_MARKED)
     # a package's own unit tests, beside its integration directory
     (root / "packages" / "scheduled-jobs" / "tests" / "test_unit.py").write_text("def test_u() -> None:\n    pass\n")
+    # a repository of its own, so what the script reads of "this branch" is this one, never one enclosing tmp_path
+    _git(root, "init", "-q")
     return root
+
+
+def _git(root: Path, *args: str) -> str:
+    """Run git in the miniature repo, as a fixed author.
+
+    :param root: the miniature repo root
+    :ptype root: Path
+    :param args: git's arguments
+    :ptype args: str
+    :return: what git printed
+    :rtype: str
+    """
+    return subprocess.run(
+        ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
 
 
 def _run(
@@ -616,10 +651,7 @@ exclusive = true
 #: a ``testament`` stand-in that records each call as ``_RECORDER`` does and exits ``{timing}`` for the timing suite's
 #: run and ``{suite}`` for any other
 _SUITE_RECORDER = (
-    "#!/bin/sh\n"
-    '{{ printf "%s" "$(basename "$0")"; printf "\\t%s" "$@"; printf "\\n"; }} >> "{calls}"\n'
-    'case " $* " in *" integration_timing "*) exit {timing} ;; esac\n'
-    "exit {suite}\n"
+    "#!/bin/sh\n" + _RECORD_CALL + 'case " $* " in *" integration_timing "*) exit {timing} ;; esac\nexit {suite}\n'
 )
 
 
@@ -674,10 +706,10 @@ class TestTheSpeedTestsRunApart:
         """
         run = _timing_run(repo, ["-rs"])
         assert run.returncode == 0, run.stderr
-        assert [call[1:] for call in run.calls] == [
-            [*_POOL, _SUITE_FILE, _SUITE_DIR, "-rs"],
-            [*_TIMING_POOL, _SUITE_FILE, _SUITE_DIR, "-rs"],
-        ]
+        # sent at once, so in no fixed order
+        assert sorted(call[1:] for call in run.calls) == sorted(
+            [[*_POOL, _SUITE_FILE, _SUITE_DIR, "-rs"], [*_TIMING_POOL, _SUITE_FILE, _SUITE_DIR, "-rs"]]
+        )
 
     def test_without_the_timing_suite_the_suite_runs_alone(self, repo: Path) -> None:
         """Flips if a manifest declaring no timing suite is sent a run of one.
@@ -784,9 +816,7 @@ _YUGABYTE_ORDER = ["integration", "integration_timing", "integration_yugabyte", 
 #: a ``testament`` stand-in that records each call as ``_RECORDER`` does and exits the status given for the suite it
 #: is sent (``--suite <name>``)
 _PER_SUITE_RECORDER = (
-    "#!/bin/sh\n"
-    '{{ printf "%s" "$(basename "$0")"; printf "\\t%s" "$@"; printf "\\n"; }} >> "{calls}"\n'
-    'case " $* " in\n'
+    "#!/bin/sh\n" + _RECORD_CALL + 'case " $* " in\n'
     '  *" integration_yugabyte_timing "*) exit {yugabyte_timing} ;;\n'
     '  *" integration_yugabyte "*) exit {yugabyte} ;;\n'
     '  *" integration_timing "*) exit {timing} ;;\n'
@@ -795,7 +825,12 @@ _PER_SUITE_RECORDER = (
 )
 
 
-def _yugabyte_run(repo: Path, args: list[str], statuses: tuple[int, int, int, int] = (0, 0, 0, 0)) -> _Run:
+def _yugabyte_run(
+    repo: Path,
+    args: list[str],
+    statuses: tuple[int, int, int, int] = (0, 0, 0, 0),
+    env: dict[str, str] | None = None,
+) -> _Run:
     """Run the staged ``test-integration.sh`` under the YugabyteDB manifest, ``testament`` exiting each suite's status.
 
     :param repo: the miniature repo root
@@ -804,6 +839,8 @@ def _yugabyte_run(repo: Path, args: list[str], statuses: tuple[int, int, int, in
     :ptype args: list[str]
     :param statuses: the exits of the integration suite, its speed tests, and both again on YugabyteDB
     :ptype statuses: tuple[int, int, int, int]
+    :param env: extra environment for the run
+    :ptype env: dict[str, str] | None
     :return: what the run did
     :rtype: _Run
     """
@@ -821,7 +858,7 @@ def _yugabyte_run(repo: Path, args: list[str], statuses: tuple[int, int, int, in
     result = subprocess.run(
         ["bash", str(repo / "scripts" / "test-integration.sh"), *args],
         cwd=repo,
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", **(env or {})},
         capture_output=True,
         text=True,
         timeout=30,
@@ -845,9 +882,10 @@ class TestTheSuitesRunAgainOnYugabyteDB:
         """
         run = _yugabyte_run(repo, ["-rs"])
         assert run.returncode == 0, run.stderr
-        assert [call[1:] for call in run.calls] == [
+        # sent at once, so in no fixed order
+        assert sorted(call[1:] for call in run.calls) == sorted(
             ["run", "--suite", name, "--", _SUITE_FILE, _SUITE_DIR, "-rs"] for name in _YUGABYTE_ORDER
-        ]
+        )
 
     def test_a_package_runs_its_part_on_both_engines(self, repo: Path) -> None:
         """Flips if a package's run leaves YugabyteDB out.
@@ -858,9 +896,9 @@ class TestTheSuitesRunAgainOnYugabyteDB:
         :rtype: None
         """
         run = _yugabyte_run(repo, ["scheduled-jobs"])
-        assert [call[1:] for call in run.calls] == [
+        assert sorted(call[1:] for call in run.calls) == sorted(
             ["run", "--suite", name, "--", _SUITE_DIR] for name in _YUGABYTE_ORDER
-        ]
+        )
 
     @pytest.mark.parametrize(
         ("statuses", "status"),
@@ -932,3 +970,620 @@ class TestTheSuitesRunAgainOnYugabyteDB:
         run = _run(repo, ["scheduled-jobs"], testament=False)
         assert run.call("uv") == ["run", "pytest", _SUITE_DIR, *_LOCAL_MARKS]
         assert run.call("testament") is None
+
+
+#: a docs-only change, which reaches no database
+_DOCS = "docs/notes.md"
+
+
+def _branch(repo: Path, changed: list[str], *, commit: bool = True, unmarked: tuple[str, ...] = ()) -> None:
+    """Commit the miniature repo as ``origin/develop``, then change ``changed`` on top of it.
+
+    :param repo: the miniature repo root
+    :ptype repo: Path
+    :param changed: paths to write, relative to the root
+    :ptype changed: list[str]
+    :param commit: whether the changes are committed, or left in the worktree (untracked)
+    :ptype commit: bool
+    :param unmarked: Python files among ``changed`` written with no integration mark (any other is marked)
+    :ptype unmarked: tuple[str, ...]
+    :return: nothing
+    :rtype: None
+    """
+    (repo / ".testament.toml").write_text(_YUGABYTE_MANIFEST)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "update-ref", "refs/remotes/origin/develop", "HEAD")
+    for path in changed:
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        marked = path.endswith(".py") and path not in unmarked
+        (repo / path).write_text(_MARKED if marked else "def test_u() -> None:\n    pass\n")
+    if commit and changed:
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "change")
+
+
+def _suites_sent(run: _Run) -> list[str]:
+    """The suites a dry run would send to the pool, from its printed commands.
+
+    :param run: a dry run's result
+    :ptype run: _Run
+    :return: each suite's name, as printed
+    :rtype: list[str]
+    """
+    return [shlex.split(line.split(": ", 1)[1])[2] for line in run.stdout.splitlines()]
+
+
+class TestTheYugabyteDBSuitesRunWhereTheChangeReachesTheDatabase:
+    """the YugabyteDB suites cost about three times the unit suite a run, so the per-merge gate sends them only for a
+    change that reaches the database, when asked, or at the boundary; and says which, and why."""
+
+    def test_a_change_reaching_no_database_runs_neither_yugabytedb_suite(self, repo: Path) -> None:
+        """Flips if a branch of docs, a module outside the database paths and an unmarked unit test still pays for the
+        YugabyteDB suites, or the skip goes unsaid.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        unit_test, module = "packages/evals/tests/test_plain.py", "packages/evals/src/threetears/evals/report.py"
+        _branch(repo, [_DOCS, unit_test, module], unmarked=(unit_test, module))
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == ["integration", "integration_timing"]
+        assert (
+            "the YugabyteDB suites are not run: nothing this branch changed since origin/develop reaches the database"
+            in run.stderr
+        )
+        assert "--yugabyte" in run.stderr and "check-all.sh --boundary" in run.stderr
+
+    @pytest.mark.parametrize(
+        "changed",
+        [
+            pytest.param("packages/agent/memory/src/threetears/agent/memory/migrations/m_0042.py", id="a-migration"),
+            pytest.param("packages/core/src/threetears/core/backends/dialect.py", id="a-backend"),
+            pytest.param("packages/core/src/threetears/core/ddl/row_epoch.py", id="ddl"),
+            pytest.param("packages/epoch/src/threetears/epoch/schema.sql", id="sql"),
+            pytest.param("packages/nats/tests/integration/test_new.py", id="an-integration-directory"),
+            pytest.param("packages/evals/tests/test_marked_elsewhere.py", id="an-integration-mark-elsewhere"),
+            pytest.param("tests/pg_template.py", id="the-template-harness"),
+        ],
+    )
+    def test_a_change_reaching_the_database_runs_both(self, repo: Path, changed: str) -> None:
+        """Flips if a change to SQL, a migration, a backend, an integration test or the database harness skips
+        YugabyteDB.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param changed: the one path the branch changes
+        :ptype changed: str
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS, changed])
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert (
+            f"the YugabyteDB suites run: this branch's changes since origin/develop reach the database ({changed}"
+            in (run.stderr)
+        )
+
+    def test_a_scope_check_that_fails_runs_both(self, repo: Path) -> None:
+        """Flips if ``gate_scope.py`` failing (a crash, an unreadable path) skips YugabyteDB: the gate cannot tell what
+        the branch changed, so it runs them, and says why.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        (repo / "scripts" / "gate_scope.py").write_text("raise RuntimeError('the scope check broke')\n")
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert "the YugabyteDB suites run: scripts/gate_scope.py could not tell what this branch changed" in run.stderr
+
+    def test_an_uncommitted_change_counts(self, repo: Path) -> None:
+        """Flips if only committed changes are read, so a gate run before committing skips YugabyteDB.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, ["packages/core/src/threetears/core/backends/new_backend.py"], commit=False)
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+
+    def test_the_branch_is_read_against_the_nearest_long_lived_branch(self, repo: Path) -> None:
+        """Flips if a branch cut from ``evals/main`` is read against develop, where every commit evals/main holds
+        past develop (a migration among them) would count as the branch's own.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, ["packages/core/src/threetears/core/ddl/evals_line.py"])
+        _git(repo, "update-ref", "refs/remotes/origin/evals/main", "HEAD")
+        (repo / _DOCS).parent.mkdir(parents=True, exist_ok=True)
+        (repo / _DOCS).write_text("a docs change on a branch cut from evals/main\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "docs")
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert _suites_sent(run) == ["integration", "integration_timing"]
+        assert "since origin/evals/main" in run.stderr
+
+    def test_with_no_long_lived_branch_to_read_against_both_run(self, repo: Path) -> None:
+        """Flips if a clone the script cannot read a branch from skips YugabyteDB on a guess.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert "no long-lived branch" in run.stderr
+
+    @pytest.mark.parametrize(
+        ("args", "env", "why"),
+        [
+            pytest.param(["--yugabyte"], {}, "--yugabyte", id="asked"),
+            pytest.param([], {"THREETEARS_GATE": "boundary"}, "THREETEARS_GATE=boundary", id="the-boundary"),
+        ],
+    )
+    def test_asked_or_at_the_boundary_both_run_whatever_changed(
+        self, repo: Path, args: list[str], env: dict[str, str], why: str
+    ) -> None:
+        """Flips if ``--yugabyte`` or the boundary gate leaves YugabyteDB out of a docs-only branch.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param args: the script's arguments besides ``--dry-run``
+        :ptype args: list[str]
+        :param env: extra environment
+        :ptype env: dict[str, str]
+        :param why: the reason the script gives
+        :ptype why: str
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        run = _yugabyte_run(repo, [*args, "--dry-run"], env=env)
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert f"the YugabyteDB suites run: {why}" in run.stderr
+
+
+def _lock(versions: dict[str, str]) -> str:
+    """A ``uv.lock`` locking each distribution at its version, as uv writes one ``[[package]]`` entry per package.
+
+    :param versions: each distribution's locked version
+    :ptype versions: dict[str, str]
+    :return: the lock's text
+    :rtype: str
+    """
+    entries = [
+        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\nsource = {{ registry = "https://pypi.org/simple" }}\n'
+        for name, version in versions.items()
+    ]
+    return 'version = 1\nrevision = 3\nrequires-python = ">=3.14"\n' + "".join(entries)
+
+
+#: the lock the miniature repo's base holds
+_BASE_LOCK = {"asyncpg": "0.31.0", "sqlalchemy": "2.1.3", "httpx": "0.28.0", "pytest": "9.0.1"}
+
+
+def _lock_branch(repo: Path, moved: dict[str, str]) -> None:
+    """Commit the miniature repo with :data:`_BASE_LOCK` as ``origin/develop``, then commit the lock with ``moved``.
+
+    :param repo: the miniature repo root
+    :ptype repo: Path
+    :param moved: the versions the branch locks instead
+    :ptype moved: dict[str, str]
+    :return: nothing
+    :rtype: None
+    """
+    (repo / "uv.lock").write_text(_lock(_BASE_LOCK))
+    _branch(repo, [])
+    (repo / "uv.lock").write_text(_lock({**_BASE_LOCK, **moved}))
+    _git(repo, "commit", "-q", "-am", "lock")
+
+
+class TestALockChangeReachesTheDatabaseWhenADatabasePackageMoves:
+    """``uv.lock`` changes most weeks, so its change alone runs no YugabyteDB suite; a database package's locked version
+    moving does, since the driver or SQL layer is the change most likely to behave differently there."""
+
+    @pytest.mark.parametrize(
+        ("moved", "named"),
+        [
+            pytest.param({"asyncpg": "0.32.0"}, "asyncpg 0.31.0 -> 0.32.0", id="the-driver"),
+            pytest.param({"sqlalchemy": "2.1.4", "httpx": "0.28.1"}, "sqlalchemy 2.1.3 -> 2.1.4", id="the-sql-layer"),
+            pytest.param({"pgvector": "0.5.0"}, "pgvector absent -> 0.5.0", id="one-newly-locked"),
+        ],
+    )
+    def test_a_database_package_s_bump_runs_both(self, repo: Path, moved: dict[str, str], named: str) -> None:
+        """Flips if a branch that only moves a database package in the lock skips YugabyteDB, or the gate does not say
+        which package moved.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param moved: the versions the branch locks
+        :ptype moved: dict[str, str]
+        :param named: what the gate's reason names
+        :ptype named: str
+        :return: nothing
+        :rtype: None
+        """
+        _lock_branch(repo, moved)
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert f"reach the database (uv.lock moves {named})" in run.stderr
+
+    def test_an_unrelated_package_s_bump_runs_neither(self, repo: Path) -> None:
+        """Flips if every lock change runs YugabyteDB.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _lock_branch(repo, {"httpx": "0.28.1", "pytest": "9.0.2"})
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == ["integration", "integration_timing"]
+        assert "nothing this branch changed since origin/develop reaches the database" in run.stderr
+
+    def test_a_lock_it_cannot_read_at_the_base_runs_both(self, repo: Path) -> None:
+        """Flips if a lock the base never held (so no version to compare against) skips YugabyteDB on a guess.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [])
+        (repo / "uv.lock").write_text(_lock({"httpx": "0.28.1"}))
+        _git(repo, "add", "uv.lock")
+        _git(repo, "commit", "-q", "-m", "lock")
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert "the YugabyteDB suites run: could not read the database packages' locked versions" in run.stderr
+
+
+#: an integration test in the suite's selection, importing a helper of another package's tests by its absolute name
+#: and one of its own package's by a relative one
+_IMPORTING_TEST = (
+    _MARKED + "\nfrom packages.core.tests.dialect_support import pg_dialect\nfrom ..jobs_support import make_job\n"
+)
+
+
+class TestAHelperAnIntegrationTestImportsReachesTheDatabase:
+    """a test-side module an integration test imports, directly or through another, is part of that test: its change
+    can change what the test does on a database, though it is no ``test_*.py`` and lies in no integration directory."""
+
+    @pytest.mark.parametrize(
+        "helper",
+        [
+            pytest.param("packages/core/tests/dialect_support.py", id="imported-directly"),
+            pytest.param("packages/scheduled-jobs/tests/jobs_support.py", id="imported-relatively"),
+            pytest.param("tests/schema_support.py", id="through-another-helper"),
+        ],
+    )
+    def test_a_changed_helper_runs_both(self, repo: Path, helper: str) -> None:
+        """Flips if a change to a helper an integration test loads skips YugabyteDB.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param helper: the one path the branch changes
+        :ptype helper: str
+        :return: nothing
+        :rtype: None
+        """
+        (repo / f"{_SUITE_DIR}/test_jobs.py").write_text(_IMPORTING_TEST)
+        (repo / "packages/core/tests/dialect_support.py").write_text("from tests.schema_support import columns\n")
+        (repo / "packages/scheduled-jobs/tests/jobs_support.py").write_text("make_job = 1\n")
+        (repo / "tests").mkdir(exist_ok=True)
+        (repo / "tests/schema_support.py").write_text("columns = 1\n")
+        _branch(repo, [helper], unmarked=(helper,))
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == _YUGABYTE_ORDER
+        assert f"reach the database ({helper})" in run.stderr
+
+    def test_a_helper_only_a_unit_test_imports_runs_neither(self, repo: Path) -> None:
+        """Flips if any changed module under ``tests/`` runs YugabyteDB, not only one an integration test loads.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        helper = "packages/scheduled-jobs/tests/unit_support.py"
+        (repo / "packages/scheduled-jobs/tests/test_unit.py").write_text("from .unit_support import x\n")
+        _branch(repo, [helper], unmarked=(helper,))
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == ["integration", "integration_timing"]
+
+
+def _changed_since(run: _Run) -> list[list[str]]:
+    """Each printed command's ``--changed-since`` and its ref (empty when the command has none), in print order.
+
+    :param run: a dry run's result
+    :ptype run: _Run
+    :return: one entry per command
+    :rtype: list[list[str]]
+    """
+    found: list[list[str]] = []
+    for line in run.stdout.splitlines():
+        words = shlex.split(line.split(": ", 1)[1])
+        at = words.index("--changed-since") if "--changed-since" in words else -1
+        found.append(words[at : at + 2] if at >= 0 else [])
+    return found
+
+
+#: a ``testament`` stand-in that records each call as ``_RECORDER`` does, says as testament does that the change
+#: selects no area of the suite it is sent, and exits 5 (nothing run)
+_NO_AREA = (
+    "#!/bin/sh\n"
+    + _RECORD_CALL
+    + 'echo "testament: --changed-since origin/develop (merge-base 0123456789): 1 changed files; suite x: no area '
+    'selected (every changed path ignored); nothing to run" >&2\n'
+    "exit 5\n"
+)
+
+
+class TestTheIntegrationAreasAChangeReaches:
+    """a whole run on the pool sends ``--changed-since`` the nearest long-lived branch to every suite, so testament runs
+    only the areas the branch's changes reach; the boundary, ``--all`` and a named selection run every area, and a
+    change no area reaches is a pass that says so."""
+
+    def test_the_per_merge_run_reads_the_changes_against_the_nearest_branch(self, repo: Path) -> None:
+        """Flips if a whole run sends any suite without ``--changed-since``, or against another base than the one the
+        YugabyteDB answer reads (``scripts/gate_scope.py``), or says nothing of it.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, ["packages/core/src/threetears/core/ddl/evals_line.py"])
+        _git(repo, "update-ref", "refs/remotes/origin/evals/main", "HEAD")
+        (repo / _DOCS).parent.mkdir(parents=True, exist_ok=True)
+        (repo / _DOCS).write_text("a change on a branch cut from evals/main\n")
+        run = _yugabyte_run(repo, ["--dry-run", "-rs"])
+        assert run.returncode == 0, run.stderr
+        assert _suites_sent(run) == ["integration", "integration_timing"]
+        assert _changed_since(run) == [["--changed-since", "origin/evals/main"]] * 2
+        assert "only the integration areas this branch's changes since origin/evals/main reach run" in run.stderr
+
+    def test_the_flag_reaches_testament_ahead_of_the_paths(self, repo: Path) -> None:
+        """Flips if test.sh hands ``--changed-since`` to pytest rather than testament, or drops it.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        (repo / ".testament.toml").write_text(_MANIFEST)  # the integration suite alone, so testament is called once
+        run = _run(repo, ["-rs"])
+        assert run.returncode == 0, run.stderr
+        assert run.call("testament") == [
+            "run",
+            "--suite",
+            "integration",
+            "--changed-since",
+            "origin/develop",
+            "--",
+            _SUITE_FILE,
+            _SUITE_DIR,
+            "-rs",
+        ]
+
+    @pytest.mark.parametrize(
+        ("args", "env", "why"),
+        [
+            pytest.param(["--all"], {}, "--all", id="all"),
+            pytest.param([], {"THREETEARS_GATE": "boundary"}, "THREETEARS_GATE=boundary", id="the-boundary"),
+        ],
+    )
+    def test_the_boundary_and_all_run_every_area(
+        self, repo: Path, args: list[str], env: dict[str, str], why: str
+    ) -> None:
+        """Flips if ``--all`` or the boundary gate narrows any suite to the areas a change reaches, or does not say so.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param args: the script's arguments besides ``--dry-run``
+        :ptype args: list[str]
+        :param env: extra environment
+        :ptype env: dict[str, str]
+        :param why: the reason the script gives
+        :ptype why: str
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        run = _yugabyte_run(repo, [*args, "--dry-run"], env=env)
+        assert run.returncode == 0, run.stderr
+        assert _changed_since(run) and not any(_changed_since(run))
+        assert f"every integration area runs: {why}" in run.stderr
+
+    def test_with_no_long_lived_branch_every_area_runs(self, repo: Path) -> None:
+        """Flips if a clone the script cannot read a base from narrows the suites on a guess.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _yugabyte_run(repo, ["--dry-run"])
+        assert not any(_changed_since(run))
+        assert "every integration area runs: scripts/gate_scope.py found no base: no long-lived branch" in run.stderr
+
+    @pytest.mark.parametrize(
+        "named", [pytest.param(["scheduled-jobs"], id="a-package"), pytest.param([_SUITE_FILE], id="a-path")]
+    )
+    def test_a_named_selection_runs_as_named(self, repo: Path, named: list[str]) -> None:
+        """Flips if a package or a path someone asked for is narrowed again by what the branch changed.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param named: the package or path named
+        :ptype named: list[str]
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        run = _yugabyte_run(repo, [*named, "--dry-run"])
+        assert run.returncode == 0, run.stderr
+        assert _changed_since(run) and not any(_changed_since(run))
+
+    @pytest.mark.parametrize(
+        ("stand_in", "status"),
+        [
+            pytest.param(_NO_AREA, 0, id="no-area-selected"),
+            pytest.param(
+                _PER_SUITE_RECORDER.format(calls="{calls}", suite=5, timing=5, yugabyte=5, yugabyte_timing=5),
+                5,
+                id="nothing-collected-otherwise",
+            ),
+        ],
+    )
+    def test_a_change_no_area_reaches_is_a_pass_that_says_so(self, repo: Path, stand_in: str, status: int) -> None:
+        """Flips if a docs-only change ends the gate on testament's exit 5 when no area was selected, or if a 5 that
+        testament did not explain as "no area selected" (an area that collected nothing) reads as that pass.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param stand_in: the ``testament`` stand-in's script, ``{calls}`` left to fill in
+        :ptype stand_in: str
+        :param status: the run's expected exit
+        :ptype status: int
+        :return: nothing
+        :rtype: None
+        """
+        _branch(repo, [_DOCS])
+        _timing_run(repo, ["--dry-run"])  # stages the timing manifest and the stand-ins
+        bin_dir = repo.parent / "bin"
+        calls = repo.parent / "calls.txt"
+        (bin_dir / "testament").write_text(stand_in.replace("{calls}", str(calls)))
+        result = subprocess.run(
+            ["bash", str(repo / "scripts" / "test-integration.sh")],
+            cwd=repo,
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        sent = [line.split("\t") for line in calls.read_text().splitlines()]
+        assert sorted(call[3] for call in sent) == ["integration", "integration_timing"]
+        assert all(call[4:6] == ["--changed-since", "origin/develop"] for call in sent), sent
+        assert result.returncode == status, result.stderr
+        said = "no integration area reaches this change (since origin/develop): nothing to run, which is a pass"
+        assert (said in result.stderr) == (status == 0), result.stderr
+
+
+#: a ``testament`` stand-in under which the suites pass only when sent together: the integration suite's run waits
+#: (up to ten seconds) for the timing suite's to start, and fails if it never does, as it never would were the
+#: timing suite sent after it
+_TOGETHER = (
+    "#!/bin/sh\n"
+    'case " $* " in *" integration_timing "*) : > "{marker}"; echo "timing ran"; exit 0 ;; esac\n'
+    "waited=0\n"
+    'while [ ! -e "{marker}" ]; do\n'
+    "  waited=$((waited + 1)); [ $waited -gt 100 ] && exit 1; sleep 0.1\n"
+    "done\n"
+    'echo "suite ran"\n'
+    "exit 0\n"
+)
+
+#: a ``testament`` stand-in that records its pid, then sleeps as a long pool run would
+_LONG_RUN = '#!/bin/sh\necho $$ >> "{pids}"\nexec sleep 60\n'
+
+
+def _alive(pid: int) -> bool:
+    """Whether process ``pid`` still runs (a zombie, ended and waiting to be reaped, does not).
+
+    :param pid: the process id
+    :ptype pid: int
+    :return: True while it runs
+    :rtype: bool
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat = Path(f"/proc/{pid}/stat")
+    return not (stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+
+
+class TestTheSuitesAreSentAtOnce:
+    """the suites wait on the pool's runners, not this machine, so they are sent together; each one's output is
+    printed whole, and none outlives the script."""
+
+    def test_the_suites_run_together_and_each_one_s_output_reads_whole(self, repo: Path) -> None:
+        """Flips if the suites run one after another again, or a suite's output is lost.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _timing_run(repo, ["--dry-run"])  # stages the timing manifest and the stand-ins
+        bin_dir = repo.parent / "bin"
+        (bin_dir / "testament").write_text(_TOGETHER.format(marker=repo.parent / "timing-started"))
+        result = subprocess.run(
+            ["bash", str(repo / "scripts" / "test-integration.sh")],
+            cwd=repo,
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        suite = result.stderr.index("=== test-integration.sh: suite integration (exit 0) ===")
+        timing = result.stderr.index("=== test-integration.sh: suite integration_timing (exit 0) ===")
+        assert suite < result.stderr.index("suite ran") < timing < result.stderr.index("timing ran")
+
+    def test_an_ended_script_leaves_no_pool_run_behind(self, repo: Path) -> None:
+        """Flips if stopping the script leaves a suite's testament client running, which would hold its pool run.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        _timing_run(repo, ["--dry-run"])
+        bin_dir = repo.parent / "bin"
+        pids = repo.parent / "pids.txt"
+        (bin_dir / "testament").write_text(_LONG_RUN.format(pids=pids))
+        script = subprocess.Popen(
+            ["bash", str(repo / "scripts" / "test-integration.sh")],
+            cwd=repo,
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        started: list[int] = []
+        for _ in range(200):
+            started = [int(line) for line in pids.read_text().split()] if pids.exists() else []
+            if len(started) == 2:
+                break
+            time.sleep(0.05)
+        assert len(started) == 2, "both suites' runs should have started"
+        script.send_signal(signal.SIGTERM)
+        assert script.wait(timeout=10) != 0
+        for _ in range(100):
+            if not any(_alive(pid) for pid in started):
+                break
+            time.sleep(0.05)
+        assert not [pid for pid in started if _alive(pid)], "a suite's run outlived the script"

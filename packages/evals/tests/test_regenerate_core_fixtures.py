@@ -7,6 +7,8 @@ are read here by driving its functions directly, never by running it over the re
 
 from __future__ import annotations
 
+import pytest
+
 from packages.evals.tests.script_loader import load_script
 
 regenerate = load_script("regenerate_core_fixtures.py")
@@ -15,6 +17,7 @@ regenerate = load_script("regenerate_core_fixtures.py")
 # --- a released corpus is never regenerated ----------------------------------------------------------------------
 
 
+@pytest.mark.release_tags
 def test_a_corpus_a_tagged_tree_holds_is_refused_by_name() -> None:
     """Read against a tag whose tree holds ``v14/``: the refusal names the tag and the major that is the remedy."""
     refusal = regenerate.released_corpus_refusal(14, "v0.66.0-evaladopt.22")
@@ -28,11 +31,13 @@ def test_a_corpus_a_tagged_tree_holds_is_refused_by_name() -> None:
     assert "deletes every stored v14 core document" in refusal
 
 
+@pytest.mark.release_tags
 def test_a_release_that_shipped_no_corpus_lets_it_be_written() -> None:
     """v0.65.0 shipped no 3tears-evals, so no store it wrote holds a core document of any version."""
     assert regenerate.released_corpus_refusal(14, "v0.65.0") is None
 
 
+@pytest.mark.release_tags
 def test_a_checkout_without_release_tags_refuses_rather_than_guessing() -> None:
     refusal = regenerate.released_corpus_refusal(14, None)
 

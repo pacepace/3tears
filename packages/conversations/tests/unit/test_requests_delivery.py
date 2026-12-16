@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
-from uuid import UUID, uuid7
+from uuid import UUID
 
 import pytest
 
@@ -41,10 +41,10 @@ from threetears.conversations.requests import (
 )
 from .static_resolver import StaticAddressResolver
 
-_CUSTOMER = uuid7()
-_ASKER = Address.agent(uuid7())
-_HELPER = Address.agent(uuid7())
-_ALICE = Address.user(uuid7())
+_CUSTOMER = UUID("01930000-0000-7000-8003-000000000001")
+_ASKER = Address.agent(UUID("01930000-0000-7000-8003-000000000002"))
+_HELPER = Address.agent(UUID("01930000-0000-7000-8003-000000000003"))
+_ALICE = Address.user(UUID("01930000-0000-7000-8003-000000000004"))
 
 
 class _Channel(DeliveryChannel):

@@ -1,0 +1,85 @@
+name: YugabyteDB nightly
+
+# The integration suite and its speed tests on YugabyteDB, the database the platform runs on, every night over
+# develop and evals/main, on the testament pool. The per-merge gate leaves them out (a full run costs about three
+# times the unit suite), so this, ci.yml's `yugabyte` job on a pull request into develop or main, and
+# `scripts/check-all.sh --boundary` are where they run. Reported, never a required status: GitHub's runners have no
+# YugabyteDB, so nothing stands in when the pool cannot take the run.
+#
+# A workflow of its own, not a `schedule:` trigger on ci.yml: every ci.yml job is the per-change gate, keyed to the
+# push or pull request it runs for, and a schedule would start all of them (route, the unit route, static, check,
+# integration) unless each grew a guard. A schedule runs this file as the default branch holds it, against the
+# default branch, so each matrix entry checks out its ref by name.
+#
+# The pool's cache stays on for these suites (scripts/ci-unit-pool.sh, THE YUGABYTEDB RUNS): a ref that has not
+# moved since the last night is served the result its tree already earned rather than run again.
+
+on:
+  schedule:
+    # 06:23 UTC: off the hour, when GitHub's scheduler is least likely to delay or drop a run
+    - cron: "23 6 * * *"
+
+# Read-only token, stated rather than inherited (tests/enforcement/test_workflow_hardening.py).
+permissions:
+  contents: read
+
+jobs:
+  yugabyte:
+    name: integration on YugabyteDB (${{ matrix.ref }}, testament pool)
+    # TESTAMENT_CI "off" keeps CI off the pool on purpose; with nothing to fall back to, the nightly does not run
+    if: vars.TESTAMENT_CI != 'off'
+    runs-on: ubuntu-latest
+    strategy:
+      # each ref reports, so one ref's failure does not hide the other's
+      fail-fast: false
+      matrix:
+        include:
+          - ref: develop
+            artifact: develop
+          - ref: evals/main
+            artifact: evals-main
+    steps:
+      # fetch-depth 0: the client sends the worktree as a commit whose objects it walks, with the release tags the
+      # manifest asks for
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "latest"
+
+      # The key only for the schedule, this file's one trigger, which runs in this repository and never for a fork:
+      # stated per event, as ci.yml states it, so a trigger added here later does not inherit the key unexamined.
+      - name: Test integration on YugabyteDB (testament pool)
+        id: yugabyte
+        env:
+          TESTAMENT_KEY: ${{ github.event_name == 'schedule' && secrets.TESTAMENT_KEY || '' }}
+          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
+          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
+          TESTAMENT_BRANCH: ${{ matrix.ref }}
+          OUT: ${{ runner.temp }}/testament
+        run: ./scripts/ci-unit-pool.sh run integration_yugabyte
+
+      # whatever the suite above ended, so one failure does not hide the other
+      - name: Test integration speed tests on YugabyteDB (testament pool, each batch alone on a quiet runner)
+        id: yugabyte_timing
+        if: "!cancelled()"
+        env:
+          TESTAMENT_KEY: ${{ github.event_name == 'schedule' && secrets.TESTAMENT_KEY || '' }}
+          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
+          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
+          TESTAMENT_BRANCH: ${{ matrix.ref }}
+          OUT: ${{ runner.temp }}/testament
+        run: ./scripts/ci-unit-pool.sh run integration_yugabyte_timing
+
+      # the envelopes and JUnit reports, for reading a run after the fact; never the verdict
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: testament-yugabyte-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/testament
+          if-no-files-found: ignore
