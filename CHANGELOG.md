@@ -39,6 +39,14 @@ the table's mark withheld, `None` as for a table with no mark, until the catch-u
 known, so an entry without it encodes byte for byte as before; an older reader ignores it, and a manifest without it
 loads. A checkpoint start keeps its walk marks as before.
 
+**Added**: a consumer can tell a withheld mark from no mark. `current()`'s marks (`HeldMarks`) carry `withheld`, the
+tables whose mark reads `None` because it is withheld, built with the marks under the same pin;
+`CopyFollower.withheld()` answers the same beside `marks()`; `GenerationMarks.withheld(table)` and
+`withheld_at(table, token)` answer it per table. A table with no mark at all is never named. Why: `None` alone read as
+"the copy holds no change of this table", so a reports set pass would record its set's position without the table and
+its cuts' listings would lack it; a consumer naming withheld tables waits for the catch-up instead. Expand only:
+`current()` and `marks()` keep their shapes.
+
 ### core: a writer whose epoch log aged past a full's floor reads the durable list from the floor
 
 **Fixed** (owner-approved, cobalt dev 2026-12-16: lsf_projections' floor `:942421` stuck, 38,180 cleanup entries
