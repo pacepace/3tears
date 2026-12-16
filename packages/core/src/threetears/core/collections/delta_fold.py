@@ -3654,13 +3654,24 @@ class DeltaFolds:
         self, table: FoldedTable, pages: AsyncGenerator[Any, None], page_size: int
     ) -> tuple[str, int, tuple[Any, ...] | None]:
         """a table's first page written beside the full, as :meth:`_written_beside` writes them, which ends its plain
-        read there when it is full: more may follow, read split by the lead. After a short one the plain read is asked
-        once more: a table it ended is read whole in one statement; a second page (the broker cut the first by its
-        bytes, or a walk of YugabyteDB's hashed lead read one lead's rows) ends it there instead.
+        read there when it is full and holds one state: that state alone is more than a page, so more follows, read
+        split by the lead. Else the plain read is asked once more, and a second page ends it there: a table it ended
+        is read whole; past it, the rest is read split by the lead. That second page follows a short first one (the
+        broker cut it by its bytes, or a walk of YugabyteDB's hashed lead read one lead's rows) and a full one that
+        holds several states.
 
-        Why the first page alone: the second is sized to the broker's reply cap (keyset's "How many rows a page asks
-        for"), a fifth of a 766k-row table read by one stream before the split (2026-11-25: six streams' read 2.0x one
-        stream's with it).
+        Why the first page alone when it holds one state: the second is sized to the broker's reply cap (keyset's "How
+        many rows a page asks for"), a fifth of a 766k-row table read by one stream before the split (2026-11-25: six
+        streams' read 2.0x one stream's with it).
+
+        Why a second page when it holds several: a first page that holds several states says only that the first
+        states are small, of a small table or of a big one, and a part past it is a statement, a file and a split of
+        its own, whatever its rows. Cut there into ``streams`` x 8 parts, a 20,000-row table was read in 49 reads of
+        ~400 rows, and the six streams' read of the speed test's tables ran slower than one stream's (brooks-nuc,
+        2026-12-16: 0.72-0.81x in 833 reads; 1.16-1.37x at one part a stream). The reply-sized second page reads a small
+        table to its end, and the rest of a big one is still cut into ``streams`` x 8 parts: a big table whose first
+        state is small pays one reply's rows read by one stream, never a tail of a few big parts read alone (run 18:
+        254 s). No estimate from the first page would do: it holds at most a page of rows, whatever the table's size.
 
         :param table: the table
         :ptype table: FoldedTable
@@ -3681,7 +3692,7 @@ class DeltaFolds:
                 async for page in held:
                     await asyncio.to_thread(sink.write, page)
                     taken += 1
-                    if page.num_rows and (page.num_rows >= page_size or taken == 2):
+                    if page.num_rows and (taken == 2 or (page.num_rows >= page_size and _one_state(page, table))):
                         # more may follow: the rest is read split by the lead, from past this page's last key
                         after = _last_key(page, table.key)
                         break
@@ -4882,6 +4893,22 @@ async def _kept_pages(reader: _Reader, table: FoldedTable, prefixed: Sequence[tu
                 pins=pins,
             ):
                 yield page
+
+
+def _one_state(page: Any, table: FoldedTable) -> bool:
+    """whether a page of a table its state leads holds rows of one state alone: its first row's and its last's (the
+    page is in key order, its state first).
+
+    :param page: a non-empty page
+    :ptype page: pyarrow.Table
+    :param table: the table, its state leading its key
+    :ptype table: FoldedTable
+    :return: whether it holds one state
+    :rtype: bool
+    """
+    assert table.scope is not None  # noqa: S101 -- probed only when its state leads (_splits)
+    states = page.column(table.scope[0])
+    return bool(states[0] == states[page.num_rows - 1])
 
 
 def _last_key(page: Any, key: Sequence[str]) -> tuple[Any, ...]:

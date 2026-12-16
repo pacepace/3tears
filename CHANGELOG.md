@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a rebuild reads a small table on, and cuts only a table that outlasts a reply (#1555)
+
+**Fix:** the writer's rebuild of its fulls from L3 cut every table its state leads into `streams` x 8 parts past
+its first page, whatever its size (0.96.6: the reads that keep every stream busy). A small table was read in dozens of
+reads of a few hundred rows, each a statement, a file and a split of its own, and the six streams' read of the speed
+test's tables ran slower than one stream's: 0.72-0.81x on brooks-nuc, 1.0-1.2x on brooks-nas and markpace-mbp, where
+the 2.0x it is held to passed before 0.96.6. A first page that holds several states is now followed by one page sized
+to the broker's reply cap: a small table ends in it and is read whole; a table that outlasts it is cut as before. A
+first page inside one state (a big state) is cut past it as before.
+
 ## v0.96.7 -- 2026-12-08
 
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
