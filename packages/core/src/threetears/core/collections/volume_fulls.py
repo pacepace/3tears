@@ -945,6 +945,16 @@ class FullTable:
         ignores the key (``FullTable.decode`` reads its fields by name, as prod's 3tears of 2026-12-13 does; pinned by
         ``test_volume_full_commit_gated.py``). A copy refuses to start a table from a full without it while a scope of
         the table is withheld (``CopyFollower``'s ``UngatedFullRefusedError``)
+    :ivar data_mark: ``(floor, data)``: the table's newest record that is not quiet-time cleanup's at or before the
+        full's floor (:func:`full_table_floor`), as the writer knew it when it set that floor (the quiet pass's newest
+        data read, a fold's own record), with the floor it is of; None when the writer said none (an older writer, a
+        rebuild, a recovery). Read through :meth:`data_at`, which answers it only for that very floor, so a publish that
+        moves the floor without saying the data drops it rather than lies. A copy loading the full starts with it as
+        where its data stands (``GenerationMarks.adopt_full``). Written only when known, so an entry with none encodes
+        byte for byte as before, and an older reader ignores the key (:meth:`decode` reads its fields by name).
+        Why (cobalt dev 2026-12-16): a quiet move takes a full's floor to the log's head by the manifest alone; a copy
+        cold-started from it handed the head (:1050283) out as its data mark until its first catch-up read the data
+        (:945032), a file-set pass between recorded the head as the set's position, and 306 cuts were refused
     """
 
     version: str
@@ -952,6 +962,47 @@ class FullTable:
     folded_below: int | None = None
     open: tuple[str, ...] = ()
     commit_gated: bool = False
+    data_mark: tuple[str, str] | None = None
+
+    def data_at(self, floor: str) -> str | None:
+        """the table's newest data record at or before ``floor``, when this entry carries it for that very floor
+        (:attr:`data_mark`): a mark of the floor's incarnation, naming a record, at or below it. None otherwise.
+
+        :param floor: the floor a copy loads the table at (:func:`full_table_floor`)
+        :ptype floor: str
+        :return: the data's token, or None
+        :rtype: str | None
+        """
+        if self.data_mark is None or self.data_mark[0] != floor:
+            return None
+        data, at = split_generation_token(self.data_mark[1]), split_generation_token(floor)
+        if data is None or at is None or data[0] != at[0] or not 0 < data[1] <= at[1]:
+            return None
+        return self.data_mark[1]
+
+    def kept_data_mark(self, table: str, records: Collection[str]) -> tuple[str, str] | None:
+        """the data mark this entry is published with by a fold or recovery that may have moved its floor: the one it
+        carries when it is of the floor the entry stands at now; else the floor itself when that is one of ``records``
+        (a commit of the table the publish carried, so the table's newest data record at or before it is itself); else
+        none, and a copy loading the full withholds the table's data mark until it reads it
+        (``GenerationMarks.adopt_full``). Never a guess: a floor moved past the mark's onto no record known drops it.
+
+        :param table: the table, for the floor's error
+        :ptype table: str
+        :param records: the tokens of the table's commits the publish carried, folded or not
+        :ptype records: Collection[str]
+        :return: ``(floor, data)``, or None
+        :rtype: tuple[str, str] | None
+        """
+        try:
+            floor = full_table_floor(table, self)
+        except ValueError:
+            # NOSILENT: versions that are no tokens, or of two incarnations, have no floor a copy loads at: no mark is
+            # said, which only withholds a copy's mark until it reads the table's newest
+            return None
+        if self.data_at(floor) is not None:
+            return self.data_mark
+        return (floor, floor) if floor in records else None
 
     def covers(self, file: str) -> bool:
         """whether this full holds the change of ``file``, a delta file of the table, exactly by its name: its write's
@@ -1008,6 +1059,9 @@ class FullTable:
         if self.commit_gated:
             # written only when true: an ungated table encodes as before, and an older reader ignores the key
             body["commit_gated"] = True
+        if self.data_mark is not None:
+            # written only when known: an entry with none encodes as before, and an older reader ignores the key
+            body["data_mark"] = {"floor": self.data_mark[0], "data": self.data_mark[1]}
         return body
 
     @classmethod
@@ -1021,12 +1075,20 @@ class FullTable:
         :rtype: FullTable
         """
         below = body.get("folded_below")
+        said = body.get("data_mark")
+        # an entry an older writer published says none: its copies withhold the table's data mark until they read it
+        data_mark = (
+            (said["floor"], said["data"])
+            if isinstance(said, Mapping) and isinstance(said.get("floor"), str) and isinstance(said.get("data"), str)
+            else None
+        )
         return cls(
             version=str(body["version"]),
             parts=tuple(FullPart.decode(part) for part in body["parts"]),
             folded_below=None if below is None else int(below),
             open=tuple(sorted(_relative_file(str(file)) for file in body.get("open", ()))),
             commit_gated=body.get("commit_gated") is True,
+            data_mark=data_mark,
         )
 
     def covered_as(self, *, folded_below: int | None, open_files: Iterable[str]) -> FullTable:

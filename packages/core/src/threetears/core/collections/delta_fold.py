@@ -8939,9 +8939,12 @@ def recovery_round(
     )
     tables_now = dict(current.tables)
     flag = gated[0] and (gated[1] or entry.commit_gated)
+    reread = replace(entry, parts=tuple(parts), commit_gated=flag)
     tables_now[table.name] = (
-        # the states re-read alone: the table's version and claims as they were (no leftover file read)
-        replace(entry, parts=tuple(parts), commit_gated=flag)
+        # the states re-read alone: the table's version and claims as they were (no leftover file read); its data mark
+        # kept only while the floor stands where it was said (a recovery's token is no record it can vouch for), and a
+        # full recovered whole says none: its copies read where the data stands (GenerationMarks.adopt_full)
+        replace(reread, data_mark=reread.kept_data_mark(table.name, ()))
         if claims_kept
         else FullTable(version=token, parts=tuple(parts), commit_gated=flag).covered_as(
             folded_below=below, open_files=open_files
@@ -9032,7 +9035,18 @@ def _quiet_entry(
     if newest > floor and not quiet_by_list:
         return None
     head = f"{incarnation}:{last_seq}"
-    return replace(entry, version=head, parts=tuple(replace(part, version=head) for part in entry.parts))
+    # the head is no record of the table: the manifest says beside it where the table's data stands, so a copy loading
+    # the full never hands the head out as its data mark (cobalt dev 2026-12-16: a cold-started pod handed :1050283 out
+    # until its catch-up read :945032; a set pass between recorded the head as the set's position, and 306 cuts were
+    # refused). The newest data record the pass read, when it is at or below the floor (nothing a reader sees lies past
+    # the floor, so it is the data's at the head too); else the mark the entry kept for this floor; else none said
+    data = f"{incarnation}:{newest}" if 0 < newest <= floor else entry.data_at(f"{incarnation}:{floor}")
+    return replace(
+        entry,
+        version=head,
+        parts=tuple(replace(part, version=head) for part in entry.parts),
+        data_mark=None if data is None else (head, data),
+    )
 
 
 def _walk_from(entry: FullTable, incarnation: str, newest: int, *, asked: bool) -> str | None:
@@ -9759,6 +9773,8 @@ def fold_round(
             tables_now[table] = FullTable(
                 version=_newest(table, [entry.version, new_part.version]),
                 parts=tuple(p for p in entry.parts if p.scope != scope) + (new_part,),
+                # judged against the floor the round leaves, before the publish (FullTable.kept_data_mark)
+                data_mark=entry.data_mark,
             )
             folded.append((table, scope, how, new_part.rows))
             folded_shares.update(state_shares)
@@ -9823,6 +9839,10 @@ def fold_round(
     # carries. A table owed a rebuild or a recovery keeps the coverage it had: its files are not folded, and its
     # recovery reads by that coverage
     folded_tables = {table for table, _, _, _ in folded}
+    # each table's commit records in the round (function-local): a floor that is one of them is a record of the table
+    records: dict[str, set[str]] = {}
+    for share in shares:
+        records.setdefault(share[0], set()).add(share[3])
     for name, entry in list(tables_now.items()):
         if name in config and name not in owed:
             tables_now[name] = replace(
@@ -9836,6 +9856,7 @@ def fold_round(
                     vouched=gate is not None and name in gate[2],
                     folded=name in folded_tables,
                 ),
+                data_mark=entry.kept_data_mark(name, records.get(name, set())),
             )
     try:
         published = publish_full_manifest(base, term=term, tables=tables_now, holding=holding)

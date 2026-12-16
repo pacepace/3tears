@@ -21,6 +21,24 @@ cut's check heals a position already lifted. The list's own walk keeps the stric
 root and list workers (the reports pod's `KeyedSource.delta_root` / `list_workers`) to `check_full` to get the list
 half.
 
+### core: a full carries where its table's data stands, and a copy never hands its floor out as that mark
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16: a reports pod cold-started from a full the writer's quiet pass had
+moved to the log's head handed that head, `:1050283`, out as the table's data mark until its first catch-up read the
+table's newest data record, `:945032`; a file-set pass between, 02:47:10Z, recorded the head as the set's position of
+demographic_analysis and race_detail, and every later cut pinned `:945032` below it and was refused,
+`FullBelowSetError`: 306 refusals, the sets stuck, old files served). The writer now records beside each full's table
+entry where the table's data stands at the full's floor (`FullTable.data_mark`, `(floor, data)`, manifest key
+`data_mark`): the quiet pass (`quiet_round`, by the log or by the durable list) the newest data record it read, or the
+mark it kept for that floor; a fold round its mark while the floor stands, or the floor itself when it is a commit the
+round carried, else none; a rebuild or whole recovery none. A copy loading a full (`CopyFollower`'s cold start, reload
+and landing) starts its marks there (`GenerationMarks.adopt_full`): `marks()` and `current()` hand the data's mark out
+from the first moment. A full whose entry says none for the floor loaded (a manifest an older writer published) has
+the table's mark withheld, `None` as for a table with no mark, until the catch-up reads the table's newest
+(`saw_newest`) or applies a record of it: late, never past the data. Expand/contract: the key is written only when
+known, so an entry without it encodes byte for byte as before; an older reader ignores it, and a manifest without it
+loads. A checkpoint start keeps its walk marks as before.
+
 ### core: a writer whose epoch log aged past a full's floor reads the durable list from the floor
 
 **Fixed** (owner-approved, cobalt dev 2026-12-16: lsf_projections' floor `:942421` stuck, 38,180 cleanup entries
