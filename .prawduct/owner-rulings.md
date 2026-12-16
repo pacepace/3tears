@@ -886,3 +886,11 @@ this session; the maintainers' review decides it. The PR states what is proven a
 naming what is still owed (a 2.0x on brooks-nas or markpace-mbp, and the review of the redesigned fix); (2) the
 enforcement-scan memo declaration (64c0ad50e) reaches develop through #1558, the test-speed PR, not on its own;
 (3) brooks-nuc's runner drops its `exclusive` label, taking it off the timing suites (done by the owner on that host).
+
+**2026-12-16 (#1566 is in the next Discodon tag, done once and completely).** The owner, relayed by the Discodon
+session, on whether the unit judge's host material goes into the next tag: "Yes, but again once, and correctly"; and on
+Discodon's side, "no interim release. let's just get it right hte first time". Discodon holds its next release for it.
+Read by this session, not said by the owner: the tag waits until #1566 is whole (the unit call, a re-judge, a second
+judge and an authored case all send one joined text, and the join is documented) and takes #1563 item 8 with it (the run
+summary, the label queue and blind reads read unit verdicts), since without that no person can check the judge. No date
+was set. Discodon runs the candidate commit against its own tests before the tag.
