@@ -1,0 +1,112 @@
+---
+artifact: build-plan
+version: 1
+scope: evals-unit-material-1566
+branch: evals/unit-material-1566
+base: evals/main
+governed_by:
+  - artifact: project-preferences
+    dispositions:
+      - "a failure reaches the caller or is recorded (docs/exceptions.md) → conforms: no broad handler; a cell with no stored claim evidence is counted as left out of a queue or a read, with its reason"
+      - "leading underscores are a stability contract → conforms: tests go through the runner, the actions and unit_judge_evidence"
+      - "lockstep family versions; API growth ships in a MINOR → conforms: no version bump (work PRs never bump)"
+      - "a schema minor is shipped once a consumer pins a commit that writes it → conforms: .27 is pinned, so each field goes in the next core or durable minor; nothing shipped is reshaped"
+partition: "Serial, one builder in the worktree .claude/wt/evals-unit-material-1566: 01, 03 and 04 all edit schema/models.py and share the per-unit evidence. The coordinating session reviews, runs the declared suites and merges into evals/main."
+last_validated: 2026-12-16
+lifecycle: active
+---
+
+# Build plan: a unit judge reads the host's material, and people can check its verdicts (#1566, #1563 item 8)
+
+## Goals
+
+**Response taken:** Proceed, citing #1566, #1563 item 8 and the owner ruling of 2026-12-16 ("Yes, but again once, and
+correctly").
+
+**Problem.** (1) A unit dimension's judge (#1552) reads the cell's subject, its case material and one unit's segments.
+What a conversation's research delivered lives in the transcript, which the unit call replaces, so the judge answers
+from memory or cannot tell, and a can't-tell leaves the rate's denominator. (2) The run summary, the label queue and
+blind reads read `rubric_scores` alone, so no person can check a unit judge's verdicts.
+
+**Success:**
+1. A kind may hand one optional text for the whole cell that only the unit judge's calls read, joined to the case
+   material. A per-cell judge, the claim lister and every claims call never see it.
+2. It is stored on the cell's trace, so a later lens can send the very call. Absent, every call, prompt, fingerprint,
+   digest and stored document is today's, byte for byte.
+3. A host can build an authored judge case from the rendering a live cell gets: the join is documented and reachable
+   from code, and such a case has the live unit's label key and judge config id.
+4. The run summary has a line for each unit dimension: its rate and how many units it was read over.
+5. The label queue offers a unit's verdict to a person, who sees exactly what the judge read of that unit; the label is
+   stored, leaves the queue, and is paired with the judge's score of that unit.
+6. A blind read can ask a unit dimension; its answers become such labels, and a reviewer that is the unit judge's own
+   model is refused, as for any criterion.
+
+**Constraints.** Consumer (Discodon, agreed on #1566): one text for the whole cell, never split by unit, since the
+failure graded is one unit's story told over another's and the judge must see both findings to name it. Discodon runs
+its own tests on the candidate commit before the tag. Stored results of .27 read unchanged.
+
+**Decisions (inferred by this session, not the owner's, flagged for the boundary review):**
+1. **`ClaimEvidence.unit_material: str | None`**, beside the segments the host cuts. Not on `JudgeEvidence`, which every
+   per-cell judge reads and whose three strings are the label key.
+2. **The join lives in `unit_judge_evidence` alone**: the cell's case material, a blank line, then the unit material as
+   the host wrote it. No heading is added: a host that wants one writes it. A host builds a case from that function's
+   returned `case_material` and `artifact`.
+3. **Outside the claims evidence digest** (no claims call reads it, so changing it changes no grade), **inside the
+   trace's size cap** (it is stored there).
+4. **A person's label of a unit names the unit**: `CalibrationRating.unit`, in the rating's derived id only when set, so
+   every stored id stands. The label key already identifies the unit's text.
+5. **A blind read asks cell criteria or unit criteria, never both**: an item shows one text, a cell's output or one unit.
+   A mix is refused, naming two reads as the remedy. Units of one case are clustered as that case's items are today,
+   never counted as independent cases.
+
+**Out of scope, said so** (agreed with the consumer, for a later tag; nothing stored here would change for them): the
+second judge, judge repeat, temperature and drift lenses over unit dimensions, re-judging a unit whose call failed, the
+quick path, freezing judge cases from stored units. They stay on the CHANGELOG's "Not yet" list.
+
+**Level:** High on 01 and 02. Medium on 03 and 04: what would raise it is reading how blind reads cluster and how
+`judge_agreement` pairs a rating, which each chunk does first.
+
+## Build Chunks
+
+### Chunk 01: the unit material, stored and read by the unit call alone
+
+- `packages/evals/src/threetears/evals/schema/models.py` (`ClaimEvidence.unit_material`, left out of the document when
+  None), `packages/evals/src/threetears/evals/schema/versioning.py` (the next core minor, additive),
+  `packages/evals/src/threetears/evals/kernel/unit_rubric.py` (the join),
+  `packages/evals/docs/judges-and-calibration.md` ("Calibrating it" names `case_material` as well as `artifact`, and the
+  join; what a host puts in it).
+- Tests: a unit call's prompt holds the joined text, and a per-cell judge's and the lister's do not; absent, the unit
+  call, its label key and the stored document are unchanged; the claims digest does not move with it; the trace cap
+  counts it; an authored case built from `unit_judge_evidence` has the live unit's label key and config id.
+- **Done when:** those pass, with the schema pins and surface snapshot updated.
+
+### Chunk 02: the run summary reads unit verdicts
+
+- `packages/evals/src/threetears/evals/analysis/summary.py`: a line for each unit dimension, through
+  `projected_unit_dim_readings` (never a second computation of the rate); a trial's judged grades name its units'.
+- Tests: the rate and unit count; a lost cell and a can't-tell cell counted apart; a run with no unit dimension prints
+  as before.
+
+### Chunk 03: a person labels a unit from the queue
+
+- `CalibrationRating.unit` (next durable minor), `packages/evals/src/threetears/evals/run/ratings.py`,
+  `packages/evals/src/threetears/evals/analysis/label_queue.py`, `packages/evals/src/threetears/evals/ops/label_queue.py`
+  (criteria worded from `unit_rubric` too), `packages/evals/src/threetears/evals/kernel/storage.py` (a batch read of the
+  cells' claim evidence beside `load_judge_evidence`, one store call), and the pairing in
+  `packages/evals/src/threetears/evals/analysis/agreement.py`.
+- Tests: two units of one cell are two items, each showing its own `unit_judge_evidence`; labelling one leaves the
+  other; the label pairs with that unit's score and no other; every cell item's handle and every stored rating's id is
+  unchanged.
+
+### Chunk 04: a blind read asks a unit dimension
+
+- `packages/evals/src/threetears/evals/analysis/blind_read.py`, `packages/evals/src/threetears/evals/ops/blind_reads.py`.
+- Tests: a read over a unit dimension shows one unit an item; closing it writes unit labels that pair; a mixed read is
+  refused with its remedy; the unit judge's own model is refused as reviewer; a read of cell criteria draws, shows and
+  closes as before.
+
+### Chunk 05: records
+
+- `CHANGELOG.md` (what a host does; the "Not yet" list corrected), the change record under `.prawduct/changes/`,
+  `packages/evals/api/surface.json`, the toy host exercising `unit_material` end to end.
+- **Type:** cumulative-final
