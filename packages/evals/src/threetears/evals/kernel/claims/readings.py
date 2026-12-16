@@ -47,6 +47,7 @@ from threetears.evals.kernel.claims.extraction import asserted, asserted_specifi
 from threetears.evals.kernel.metrics import CLAIMS_FAMILY, MetricDescriptor, describe_rubric_dim, list_metrics
 from threetears.evals.kernel.host.measures import MeasureRegistry
 from threetears.evals.kernel.numbers import spell_share
+from threetears.evals.kernel.unit_rubric import describe_unit_dim_reading
 from threetears.evals.schema import (
     ClaimEvidence,
     ClaimGrade,
@@ -68,6 +69,7 @@ from threetears.evals.schema.models import (
     GradedClaim,
     RubricScale,
     request_settings_order,
+    unit_dim_reading_names,
     rubric_dim_scale,
 )
 
@@ -722,8 +724,10 @@ def describe_judged_reading(
     instruments: Mapping[str, str],
     units: Mapping[str, str] | None = None,
     measures: MeasureRegistry | None = None,
+    unit_dims: Mapping[str, str] | None = None,
 ) -> MetricDescriptor:
-    """Describe a reading of the judged namespace: a claim criterion's reading, or a rubric dimension.
+    """Describe a reading of the judged namespace: a claim criterion's reading, a unit dimension's, or a rubric
+    dimension.
 
     The one dispatch every reader of a judged name goes through, so a claim reading is never described on a rubric
     scale it was not answered on, and a rubric dimension never as a rate.
@@ -734,10 +738,15 @@ def describe_judged_reading(
     :param units: What a page calls one unit of each criterion (``EvalTemplate.claim_unit_names``); ``unit`` where
         none is named.
     :param measures: The host's measure registry, which describes the readings it derives from a criterion.
+    :param unit_dims: The unit dimension each unit reading belongs to, by reading name
+        (:func:`~threetears.evals.kernel.unit_rubric.unit_dim_instruments`).
     :return: The descriptor.
     :raises ValueError: ``name`` is no claim reading and no scale was recorded for it, or a claim reading neither the
         engine nor ``measures`` describes.
     """
+    dim = (unit_dims or {}).get(name)
+    if dim is not None:
+        return describe_unit_dim_reading(name, dim=dim)
     criterion = instruments.get(name)
     if criterion is not None:
         return describe_claim_reading(
@@ -770,6 +779,9 @@ def template_claim_readings(
 ) -> dict[str, MetricDescriptor]:
     """Every reading a template's claim criteria give, described, by name: what a bar may name before any result.
 
+    A template's unit dimensions' readings join them (their rate and its n), described as unit readings: judged
+    readings that are no rubric dimension's level.
+
     :param template: The template.
     :param measures: The host's measure registry, whose readings derived from one of the template's criteria join the
         criterion's own; None for the engine's alone.
@@ -787,6 +799,11 @@ def template_claim_readings(
             name: descriptor
             for criterion in template.claim_criteria
             for name, descriptor in derived_descriptors(measures, criterion.name).items()
+        },
+        **{
+            name: describe_unit_dim_reading(name, dim=dim.name)
+            for dim in template.unit_rubric
+            for name in unit_dim_reading_names(dim.name)
         },
     }
 

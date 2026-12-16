@@ -185,6 +185,52 @@ def test_a_selected_config_scores_only_a_dimension_declared_configured() -> None
     assert _plan(host, configured, {TONE: config.id}).config_ids == {TONE: config.id}
 
 
+# --- a unit dimension declares its judge as a rubric dimension does --------------------------------------------
+
+UNIT = "dj.answers"
+
+
+def _unit(judge: Any = None) -> RubricDim:
+    return RubricDim(name=UNIT, description="The segment answers the listener.", scale="pass_fail", judge=judge)
+
+
+def _with_unit(unit: RubricDim) -> tuple[Any, EvalTemplate]:
+    """A host storing a template whose one judged dimension is the unit dimension ``unit``."""
+    host, template = _stored()
+    template = template.model_copy(update={"unit_rubric": [unit]})
+    host.storage.save_template(template)
+    return host, template
+
+
+def test_a_unit_dimension_that_declares_no_judge_is_refused_at_launch() -> None:
+    host, template = _with_unit(_unit())
+
+    with pytest.raises(ValidationFailedError, match=r"'dj\.answers' is judged but declares no judge"):
+        _plan(host, template)
+
+
+def test_a_configured_unit_dimension_is_judged_by_its_config_and_a_launch_may_select_one() -> None:
+    host, template = _with_unit(_unit(judge="configured"))
+    with pytest.raises(ValidationFailedError, match=r"'dj\.answers' declares judge: \"configured\""):
+        _plan(host, template)
+
+    active = make_judge_config(scope_id=TOYHOST_SCOPE, rubric_dim_id=UNIT)
+    archived = make_judge_config(scope_id=TOYHOST_SCOPE, rubric_dim_id=UNIT, archived=True)
+    host.storage.save_judge_config(active)
+    host.storage.save_judge_config(archived)
+
+    assert _plan(host, template).config_ids == {UNIT: active.id}
+    assert _plan(host, template, {UNIT: archived.id}).config_ids == {UNIT: archived.id}
+
+
+def test_an_unjudged_kind_is_refused_for_a_template_declaring_a_unit_dimension() -> None:
+    host, template = _with_unit(_unit(judge="builtin"))
+
+    with pytest.raises(ValueError, match="an unjudged kind renders no judge evidence") as refused:
+        plan_judge(host, template, "judge-a", judged_artifact=JudgedArtifact.UNJUDGED)
+    assert "'dj.answers'" in str(refused.value)
+
+
 # --- the quick path declares for itself -------------------------------------------------------------------------
 
 

@@ -14,6 +14,7 @@ from itertools import batched
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from threetears.evals.kernel.claims.readings import claim_instruments, describe_judged_reading
+from threetears.evals.kernel.unit_rubric import unit_dim_instruments
 from threetears.evals.analysis.contention import withhold_contended_latency
 from threetears.evals.kernel.numbers import format_number
 from threetears.evals.kernel.run_pages import RUN_RESULTS_PAGE
@@ -272,6 +273,8 @@ def planning_readings(
     answered_scales: dict[str, dict[str, RubricScale]] = {}
     # Each claim reading's criterion, as its rows carry it: a claim reading is described as one, never on a scale.
     claim_rows: list[tuple[str, str]] = []
+    # Each unit reading's unit dimension, likewise: a rate of units, never a level on a scale.
+    unit_rows: list[tuple[str, str]] = []
     classified_cases: set[str] = set()
     boundary: set[str] = set()
     kept: dict[str, _RunRepeats] = {}
@@ -304,6 +307,8 @@ def planning_readings(
                     run_scales[record.rubric_dim] = record.rubric_scale
                 if record.instrument is not None and record.rubric_dim:
                     claim_rows.append((record.rubric_dim, record.instrument))
+                if record.unit_dim is not None and record.rubric_dim:
+                    unit_rows.append((record.rubric_dim, record.unit_dim))
             # One memo per page, not per read: it holds each walked result, so a read-long memo would hold the history
             # the page-at-a-time walk exists not to hold. Within the page, each name is described once.
             with measures_walked_once():
@@ -336,6 +341,7 @@ def planning_readings(
                 for case_id, value in by_case.items():
                     repeats.setdefault(reading, {}).setdefault(run.id, {}).setdefault(case_id, []).append(value)
     instruments = claim_instruments(claim_rows)
+    unit_dims = unit_dim_instruments(unit_rows)
     readings = []
     for (kind, name), by_run in sorted(repeats.items()):
         if kind == "measure":
@@ -350,7 +356,9 @@ def planning_readings(
         else:
             if name in boundary:
                 continue
-            judged = describe_judged_reading(name, scales=scales, instruments=instruments, measures=profile.measures)
+            judged = describe_judged_reading(
+                name, scales=scales, instruments=instruments, measures=profile.measures, unit_dims=unit_dims
+            )
             if judged.higher_is_better is None:
                 continue
             higher, value_range = judged.higher_is_better, judged.value_range

@@ -16,7 +16,9 @@ from threetears.evals.analysis.agreement import (
     claim_judge_keys,
     judge_key,
     tier_for_judges,
+    unit_judge_keys,
 )
+from threetears.evals.kernel.unit_rubric import describe_unit_dim_reading, unit_dim_instruments
 from threetears.evals.kernel.evidence_tiers import (
     JudgedEvidenceTier,
     JudgeEvidenceTier,
@@ -228,13 +230,18 @@ def _judged_bar_tier(
         for result in non_faulted(members)
         for dimension, record in judged_values(judged_rows.get(result.id, []))
         if dimension == bar.name
-        for judge in _judges_of(result, dimension, record.instrument)
+        for judge in _judges_of(result, dimension, record.instrument, record.unit_dim)
     ]
     return tier_for_judges(tiers, served)
 
 
-def _judges_of(result: ResultView, dimension: str, instrument: str | None) -> list[JudgeKey]:
-    """The judges behind one counted value on a judged bar: a claim reading's every deciding key, a dimension's one."""
+def _judges_of(
+    result: ResultView, dimension: str, instrument: str | None, unit_dim: str | None = None
+) -> list[JudgeKey]:
+    """The judges behind one counted value on a judged bar: a claim reading's every deciding key, a unit dimension's
+    every key that scored a unit, a dimension's one."""
+    if unit_dim is not None:
+        return unit_judge_keys(result, unit_dim)
     if instrument is not None:
         return claim_judge_keys(result, dimension, criterion=instrument)
     key = judge_key(result, dimension)
@@ -289,6 +296,9 @@ def bar_adjudications(
         name: describe_judged_reading(name, scales={}, instruments=instruments, measures=profile.measures)
         for name in instruments
     }
+    # A unit dimension's readings likewise: its rate, a share of units, and its n.
+    unit_dims = unit_dim_instruments((record.rubric_dim, record.unit_dim) for record in records)
+    claimed.update({name: describe_unit_dim_reading(name, dim=dim) for name, dim in unit_dims.items()})
     goal_state_checks = {outcome.expression for result in all_results for outcome in result.goal_state_outcomes}
     counted_by_cell = {key: non_faulted(members) for key, members in results_by_cell.items()}
 

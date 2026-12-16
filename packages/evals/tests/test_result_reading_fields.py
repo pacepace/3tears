@@ -640,6 +640,7 @@ PINNED: dict[str, frozenset[str]] = {
             "claim_cut",
             "claim_failures",
             "claim_tallies",
+            "unit_scores",
             "judge_error",
             "judge_model",
             "judge_repeats",
@@ -832,6 +833,7 @@ PINNED: dict[str, frozenset[str]] = {
             "claim_cut",
             "claim_failures",
             "claim_tallies",
+            "unit_scores",
             "judge_error",
             "judge_model",
             "judge_repeats",
@@ -964,6 +966,7 @@ PINNED: dict[str, frozenset[str]] = {
             "claim_cut",
             "claim_failures",
             "claim_tallies",
+            "unit_scores",
             "judge_error",
             "judge_model",
             "k_iteration",
@@ -1701,6 +1704,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
         # with no verdict across it.
         "regressed": frozenset(
             {
+                "unit_scores",
                 "async_deliveries",
                 "async_deliveries[].model_copy()",
                 "async_deliveries[].substituted",
@@ -1788,6 +1792,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
         ),
         "toyhost": frozenset(
             {
+                "unit_scores",
                 "candidate_code_raised",
                 "claim_cut",
                 "claim_failures",

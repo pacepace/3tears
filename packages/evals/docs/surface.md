@@ -35,7 +35,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 105 names a host implements or hands the engine
+## The host's contract: 106 names a host implements or hands the engine
 
 ### Ports a host implements (20)
 
@@ -60,7 +60,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `run.KindFactory`: Builds the candidate kind for one cell.
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
-### What a host builds and hands the engine (85)
+### What a host builds and hands the engine (86)
 
 - `schema.CellTrace`: What one cell's tracing yielded — filled by the sink, read by the engine.
 - `schema.Clock`: What returns the current instant, timezone-aware (UTC).
@@ -99,6 +99,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `kernel.host.SweepableRegistry`: The declared inputs for one host, validated at construction.
 - `kernel.host.TemplateChecks`: The questions about a template, and about one of its own cases, that only the host can answer, and the kinds it launches, read wherever a template or a template case is admitted.
 - `kernel.host.Triggered`: State that arrives on a condition rather than at t=0.
+- `kernel.host.WebSearchFactory`: Builds the host's web search port (`WebSearch`) for one unit of the engine's work that searches the web after a run: a claims re-check calls it once per job, before it prices anything, and that one port makes every search of the job and prices its worst case.
 - `kernel.host.WorldRegistry`: One host's world declarations, its resolution table, and the algebra over them.
 - `run.ArmPlan`: What one arm of a launch will run, as its kind says before its launcher runs.
 - `run.CallCeiling`: The most one call of an arm's cells can cost, priced before launch: its largest call's ceiling, or a floor.
@@ -874,12 +875,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 111 | a host implements it or hands it to the engine |
+| `bound` | 112 | a host implements it or hands it to the engine |
 | `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
 | `invoked` | 110 | a function a host's own code calls, to make the engine act or do one step its way |
 | `received` | 290 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 562 | |
+| all | 563 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

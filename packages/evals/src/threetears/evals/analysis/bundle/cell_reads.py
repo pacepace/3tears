@@ -17,8 +17,10 @@ from threetears.evals.analysis.agreement import (
     claim_judge_keys,
     judge_key,
     tier_for_judges,
+    unit_judge_keys,
 )
 from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier
+from threetears.evals.kernel.unit_rubric import UNIT_LOST_OUTCOME, unit_dim_instruments
 from threetears.evals.analysis.arms import surface_order
 from threetears.evals.analysis.cells import Cell
 from threetears.evals.analysis.permutation import sequential_permutation_p, stratified_hypergeometric_totals
@@ -52,7 +54,7 @@ from threetears.evals.kernel.claims.readings import (
     claim_reading_ranks,
     describe_judged_reading,
 )
-from threetears.evals.schema.models import SCALES
+from threetears.evals.schema.models import SCALES, unit_dim_reading_names
 from threetears.evals.schema.reading_states import StateOf
 from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.kernel.result_condition import (
@@ -152,11 +154,13 @@ def judged_values(records: list[ScoreRecord]) -> Iterator[tuple[str, ScoreRecord
 
 #: The outcomes of a judged row with no value that an arm counts: the judge could not tell, the harness faulted the
 #: result, and, on a claim reading, its criterion lost the cell, its tally waits on its stored grade, the candidate said
-#: nothing in it, or, on a reading the host derives, its claim reader could not read the cell.
+#: nothing in it, or, on a reading the host derives, its claim reader could not read the cell; on a unit dimension's
+#: rate, a unit's failed call lost the cell.
 _NULL_JUDGED_OUTCOMES: frozenset[str] = frozenset(
     {
         JUDGE_CANNOT_TELL_OUTCOME,
         ResultOutcome.INFRA_EXCLUDE.value,
+        UNIT_LOST_OUTCOME,
         CLAIM_LOST_OUTCOME,
         CLAIM_PENDING_OUTCOME,
         CLAIM_SILENT_OUTCOME,
@@ -238,6 +242,7 @@ def judged_measures(
     cell_of_result = {result.id: key for key, members in results_by_cell.items() for result in members}
     boundary = boundary_dimensions(result_by_id.values())
     instruments = claim_instruments((record.rubric_dim, record.instrument) for record in records)
+    unit_dims = unit_dim_instruments((record.rubric_dim, record.unit_dim) for record in records)
     scored: dict[str, dict[CellKey, list[ScoreRecord]]] = {}
     for dimension, record in judged_rows_with_nulls(records):
         key = cell_of_result.get(record.result_id)
@@ -249,6 +254,10 @@ def judged_measures(
         criterion = instruments.get(dimension)
         if criterion is not None and not claim_reading_ranks(dimension, criterion=criterion, measures=registry):
             continue
+        # A unit dimension's rate ranks; its n is no reading of its own, carried on the rate's arms (`n_units`).
+        unit_dim = unit_dims.get(dimension)
+        if unit_dim is not None and dimension != unit_dim:
+            continue
         scales = {
             row.rubric_scale for rows in scored[dimension].values() for row in rows if row.rubric_scale is not None
         }
@@ -259,7 +268,12 @@ def judged_measures(
         # A claim reading carries none either, and is described as its criterion's reading.
         recorded = {dimension: scale for scale in scales}
         descriptor = describe_judged_reading(
-            dimension, scales=recorded, instruments=instruments, units=claim_units, measures=registry
+            dimension,
+            scales=recorded,
+            instruments=instruments,
+            units=claim_units,
+            measures=registry,
+            unit_dims=unit_dims,
         )
         arms = []
         for key in sorted(scored[dimension]):
@@ -269,6 +283,7 @@ def judged_measures(
             pending = [row for row in rows if row.outcome == CLAIM_PENDING_OUTCOME]
             unread = [row for row in rows if row.outcome == CLAIM_UNREAD_OUTCOME]
             silent = [row for row in rows if row.outcome == CLAIM_SILENT_OUTCOME]
+            unit_lost = [row for row in rows if row.outcome == UNIT_LOST_OUTCOME]
             counted = [row for row in rows if row.outcome not in _UNCOUNTED_JUDGED_OUTCOMES]
             valued = [row for row in counted if row.value is not None]
             values = [float(row.value) for row in valued if row.value is not None]
@@ -276,7 +291,9 @@ def judged_measures(
             # The whole judge behind each counted score — dimension, scale, served model and config — so an arm
             # can only carry a tier measured for the very judges that scored it.
             served = [
-                judge for row in valued for judge in _judges_of(result_by_id[row.result_id], dimension, criterion)
+                judge
+                for row in valued
+                for judge in _judges_of(result_by_id[row.result_id], dimension, criterion, unit_dim)
             ]
             arms.append(
                 JudgedArm(
@@ -293,12 +310,15 @@ def judged_measures(
                         - len(pending)
                         - len(unread)
                         - len(silent)
+                        - len(unit_lost)
                     ),
                     n_cannot_tell=len(cannot_tell),
                     n_claim_lost=len(lost),
                     n_claim_pending=len(pending),
                     n_claim_unread=len(unread),
                     n_claim_silent=len(silent),
+                    n_unit_lost=len(unit_lost),
+                    n_units=0 if unit_dim is None else _units_scored(scored, unit_dim, key, valued),
                     n_web_skipped=(0 if criterion is None else _web_skipped_cells(results_by_cell[key], criterion)),
                     n_web_unstored=(0 if criterion is None else _web_unstored_cells(results_by_cell[key], criterion)),
                     n_web_lost=0 if criterion is None else _web_lost_cells(results_by_cell[key], criterion),
@@ -336,10 +356,13 @@ def judged_measures(
                 bar_threshold=bars.get(dimension),
                 arms=arms,
                 instrument=criterion,
-                reader_name=_claim_reader_name(descriptor, criterion),
+                unit_dim=unit_dim,
+                reader_name=descriptor.reader_name
+                if unit_dim is not None
+                else _claim_reader_name(descriptor, criterion),
                 withheld=(
                     StateOf(state="withheld", reason="trials_lost")
-                    if criterion is not None and _differential_claim_loss(scored[dimension])
+                    if (criterion is not None or unit_dim is not None) and _differential_claim_loss(scored[dimension])
                     else None
                 ),
             )
@@ -398,8 +421,32 @@ def _claim_reader_name(descriptor: MetricDescriptor, criterion: str | None) -> s
     return f"{named} ({criterion})"
 
 
-def _judges_of(result: ResultView, dimension: str, criterion: str | None) -> list[JudgeKey]:
-    """The judges behind one counted value: a claim reading's every deciding judge key, a dimension's one score's."""
+def _units_scored(
+    scored: Mapping[str, Mapping[CellKey, list[ScoreRecord]]],
+    dim: str,
+    key: CellKey,
+    valued: Sequence[ScoreRecord],
+) -> int:
+    """The units a unit dimension's judge scored over the cells an arm's rate counted: the rate's own n, summed off the
+    rate's count rows (``<dim>_units``) of the same results."""
+    counted = {row.result_id for row in valued}
+    _, count = unit_dim_reading_names(dim)
+    return int(
+        sum(
+            row.value
+            for row in scored.get(count, {}).get(key, [])
+            if row.value is not None and row.result_id in counted
+        )
+    )
+
+
+def _judges_of(
+    result: ResultView, dimension: str, criterion: str | None, unit_dim: str | None = None
+) -> list[JudgeKey]:
+    """The judges behind one counted value: a claim reading's every deciding judge key, a unit dimension's every key
+    that scored a unit, a dimension's one score's."""
+    if unit_dim is not None:
+        return unit_judge_keys(result, unit_dim)
     if criterion is not None:
         return claim_judge_keys(result, dimension, criterion=criterion)
     judge = judge_key(result, dimension)
@@ -441,7 +488,7 @@ _CLAIM_LOSS_LEVEL = 0.05
 #: claims by selection), so the test of uneven loss counts them alike. Only a lost cell counts as a loss; a pending one
 #: normally settles on its own, so a reading withheld for an uneven backlog is read again once it settles.
 _UNREAD_CLAIM_OUTCOMES: frozenset[str] = frozenset(
-    {CLAIM_LOST_OUTCOME, CLAIM_SILENT_OUTCOME, CLAIM_UNREAD_OUTCOME, CLAIM_PENDING_OUTCOME}
+    {CLAIM_LOST_OUTCOME, CLAIM_SILENT_OUTCOME, CLAIM_UNREAD_OUTCOME, CLAIM_PENDING_OUTCOME, UNIT_LOST_OUTCOME}
 )
 
 

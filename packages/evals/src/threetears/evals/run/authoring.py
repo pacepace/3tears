@@ -382,7 +382,7 @@ def judge_declaration_defects(
     """
     chosen = dict(selected or {})
     defects: list[tuple[str, str]] = []
-    for dim in template.rubric:
+    for dim in (*template.rubric, *template.unit_rubric):
         name = dim.name
         create = f'run.create_judge_config, rubric_dim_id "{name}"'
         if dim.judge is None:

@@ -6,6 +6,47 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: `WebSearchFactory` is host contract
+
+`threetears.evals.kernel.host.WebSearchFactory`, the type of `EvalHost.web_search` (`Callable[[], WebSearch]`, the factory
+a claims re-check calls once per job), moves from provisional to host-contract, beside `WebSearch` itself. A host can
+now name it to type the field without binding to a provisional name.
+
+**Consumers:** a host that typed the field as `Callable[[], WebSearch]` can import `WebSearchFactory` instead. Nothing
+else changes.
+
+### evals: rubric dimensions judged once per unit of the host's cut (#1552)
+
+**Added:** a template may declare rubric dimensions on `EvalTemplate.unit_rubric` (durable minor 17.18). Each is asked
+once per unit of the cut the kind already renders for claim criteria (`CandidateOutput.claim_evidence`). The judge is
+shown that unit's segments, each headed by its tags, against the cell's case material
+(`threetears.evals.kernel.unit_rubric.unit_judge_evidence`), on the dimension's ordinary rubric call worded as a
+document. A unit dimension is pass/fail, and the template refuses one whose readings' names a rubric dimension, a claim
+criterion or another unit dimension already takes. A unit dimension is read as a capability, so a boundary one is
+refused wherever a template is admitted: it is not supported yet, and never read as a gain. What the judge left on each
+unit is stored on `EvalResult.unit_scores` (`UnitDimScores`, `UnitScore`; core minor 15.37): a score, a can't-tell or a
+failure per unit. A unit's failure is never a `judge_error`.
+
+The readings are computed on read. `<dim>` is the share of a cell's scored units that pass, ranked like a claim
+criterion's per-unit share (higher is better, 0 to 1, a mean over cells, compared on the t-path). `<dim>_units` is its
+n, a diagnostic. A cell with no unit carries no reading, never 0. A cell a unit's failed call lost is counted apart
+(`JudgedArm.n_unit_lost`), and a differential loss withholds the rate as it withholds a claim reading. Each arm carries
+the units its rate was read over (`JudgedArm.n_units`). Score rows mark unit readings with `ScoreRecord.unit_dim`, and
+bundle measures with `JudgedMeasure.unit_dim`. The report input names a judged reading's unit dimension
+(`Judged.unit_dim`) and carries each arm's units (`Judged.units`) and the cells a unit's failure lost (`Judged.lost`),
+each left out while unset; a withheld rate's figures are marked withheld, as a claim reading's are, and the examples
+are never failures on a rate no trial scores. Each arm stands on the tiers of the judges that scored its units
+(`threetears.evals.analysis.agreement.unit_judge_keys`). Like a claim reading, the rate ranks arms and no bar,
+floor or pass reads it: a bar naming it is refused as ranks-only.
+
+The unit calls run in the dims' judge phase after the rubric, under its one hold on the cost cap, which prices every
+unit's call before the first is sent. A launch resolves and may select their judge configs as for any dimension. The
+launch floor still counts the rubric's calls alone. A run of a template with unit dimensions needs a judge and a kind a
+judge reads, and refuses output that renders no claim evidence. A unit dimension is calibrated through judge cases like
+any dimension: a case authored on it with one unit as its output (the `artifact` of `unit_judge_evidence`) asks the run's call on that unit,
+under the same label key and judge config. Not yet: re-judging a stored cell's lost units, the repeat, second-judge and
+temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units.
+
 ### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
 
 **Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,

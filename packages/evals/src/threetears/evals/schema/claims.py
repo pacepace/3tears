@@ -32,6 +32,7 @@ class Segment(EvalDocumentModel, CoreShapeModel):
     )
     tags: dict[str, str] = Field(
         default_factory=dict,
-        description="The host's own labels for this piece (an entity id, a section name), opaque to the engine and "
-        "never shown to a model. A host's derived readings read them.",
+        description="The host's own labels for this piece (an entity id, a section name, the question it answers), "
+        "opaque to the engine. A host's derived readings read them, and a unit dimension's judge is shown the tags of "
+        "each segment of the unit it judges, beside the segment; no claim criterion's call is shown them.",
     )

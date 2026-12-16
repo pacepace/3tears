@@ -642,7 +642,20 @@ class Judged(_Part):
         exclude_if=lambda value: not value,
         description="On a claim reading: the cells it lost, by arm, where any did: its criterion's, and on a "
         "groundedness reading (the grounded and unresolved shares) its ground step's alone too, which its mean leaves "
-        "out, so it is a share over fewer cells than were graded.",
+        "out, so it is a share over fewer cells than were graded. On a unit dimension's rate: the cells a unit's "
+        "failed call lost, by arm, which its mean leaves out.",
+    )
+    # A unit dimension's rate's alone, and left out of the document while unset, as a claim reading's fields are.
+    unit_dim: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The unit dimension this reading is the rate of: the share of each cell's units its judge passed, "
+        "a mean over cells on 0 to 1, never a score of the trial.",
+    )
+    units: dict[str, int] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="On a unit dimension's rate: the units its judge scored, by arm, where any were: the rate's n.",
     )
     resolved: dict[str, Number] = Field(
         default_factory=dict,

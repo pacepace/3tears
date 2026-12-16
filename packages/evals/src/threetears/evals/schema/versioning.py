@@ -733,7 +733,15 @@ CORE_SCHEMA_VERSION: int = 15
 #:   identity, key, label key or digest. A row stored before it is a model call, as it always was. An older build reads
 #:   it under its newer-minor tolerance and writes it back.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 36
+#: - **v15.37** — a result records what each unit-scoped rubric dimension's judge left on each unit of its cut:
+#:   ``EvalResult.unit_scores`` (dimension -> ``UnitDimScores``: ``segmentation``, the cut's name; ``judge_config_id``,
+#:   what asked every unit; ``units``, one ``UnitScore`` per unit in order, each holding exactly one of ``score`` (a
+#:   ``RubricScore``), ``cannot_tell`` and ``error``; default empty, left out while empty), so a result stored before
+#:   it is stored byte for byte as before. Each unit's score carries its own label key, over the unit's evidence as the
+#:   judge read it. In no identity, key or digest; a unit's failure is never a ``judge_error``. An older build reads a
+#:   result carrying it under its newer-minor tolerance, keeps it and writes it back; it reads no unit dimension's rate.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 37
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
@@ -1306,7 +1314,14 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   v17.16 build reading a campaign at this minor keeps both fields opaquely, writes them back, and reads the aspect's
 #:   family as it did before the field.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 17
+#: - **v17.18** — a template may declare rubric dimensions judged once per unit of the host's cut (#1552):
+#:   ``EvalTemplate.unit_rubric`` (a list of ``RubricDim``, each pass_fail, whose names and readings' names, ``<name>``
+#:   and ``<name>_units``, no rubric dimension, claim criterion or other unit dimension holds; default empty), written
+#:   only when declared, so a template without one is stored, digested and measured exactly as v17.17 stored it. A unit
+#:   dimension is measured content (``measured_template_digest``, ``template_digest``). A v17.17 build reading a template
+#:   at this minor keeps the field opaquely and writes it back; its runs of it judge no unit.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 18
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

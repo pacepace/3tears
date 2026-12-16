@@ -878,17 +878,22 @@ class _Builder:
                 held = checks.setdefault(measure.name, [])
                 held.extend(check for check in measure.checks if check not in held)
         # A claim reading, as the lead aspect's judged measures hold it: its criterion, its reader name, whether it is
-        # withheld, and each arm's cells lost, pending, past the web budget and with no stored web check.
+        # withheld, and each arm's cells lost, pending, past the web budget and with no stored web check. A unit
+        # dimension's rate likewise: its dimension, its reader name, whether it is withheld, and each arm's units and
+        # cells lost.
         claimed = {measure.name: measure for measure in self.lead.judged_measures if measure.instrument is not None}
+        united = {measure.name: measure for measure in self.lead.judged_measures if measure.unit_dim is not None}
         judged: dict[str, Judged] = {}
         for dimension, by_aspect in figures.items():
             tier = tiers.get(dimension)
             claim = claimed.get(dimension)
+            unit = united.get(dimension)
+            read = claim or unit
             per_arm = by_aspect.get(self.lead.aspect, {})
-            if claim is not None and claim.withheld is not None:
-                per_arm = {label: stat.model_copy(update={"state": claim.withheld}) for label, stat in per_arm.items()}
+            if read is not None and read.withheld is not None:
+                per_arm = {label: stat.model_copy(update={"state": read.withheld}) for label, stat in per_arm.items()}
             judged[dimension] = Judged(
-                label=claim.reader_name if claim is not None else None,
+                label=read.reader_name if read is not None else None,
                 scale=tier.scale if tier is not None else described.get(dimension),
                 tier=evidence[dimension],
                 judge_model=tier.judge_model if tier is not None else None,
@@ -899,13 +904,16 @@ class _Builder:
                 checks=checks.get(dimension, []),
                 by_aspect={label: arms for label, arms in by_aspect.items() if label != self.lead.aspect},
                 **(_claim_counts(claim, self.arm) if claim is not None else {}),
+                **(_unit_counts(unit, self.arm) if unit is not None else {}),
             )
         return judged
 
     def primary_judged(self, judged: Mapping[str, Judged]) -> str | None:
         """The judged dimension the examples are failures on: one a floor reads, else the first pass/fail one, else
-        the first; a reserved axis (``__outcome__``) only when nothing else is judged."""
-        named = [dimension for dimension in judged if not dimension.startswith("__")] or list(judged)
+        the first; a reserved axis (``__outcome__``) only when nothing else is judged. Never a unit dimension's rate:
+        a trial scores none, so no trial fails on it."""
+        scored = [dimension for dimension in judged if judged[dimension].unit_dim is None]
+        named = [dimension for dimension in scored if not dimension.startswith("__")] or scored
         floored = [status.reading for status in self.bundle.readings.floors if status.reading in named]
         passing = [dimension for dimension in named if judged[dimension].scale == "pass_fail"]
         chosen = floored or passing or named
@@ -1228,17 +1236,24 @@ def _graded_by(rule: PassRule) -> Literal["judged", "checked"] | None:
     return "judged" if rule.dimensions else "checked" if rule.checks else None
 
 
+def _counted_by_arm(
+    measure: JudgedMeasure, arm: Callable[[str], str], count: Callable[[JudgedArm], int]
+) -> dict[str, int]:
+    """``count`` of each of ``measure``'s arms, by arm label, where it is not 0."""
+    found: dict[str, int] = {}
+    for held in measure.arms:
+        if count(held):
+            found[arm(held.variant_key)] = found.get(arm(held.variant_key), 0) + count(held)
+    return found
+
+
 def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str, Any]:
     """A claim reading's criterion and its arms' cells lost, pending, unread by the host's reader, silent, past the
     web budget, lost to a failed web step and read from a recorded web, by arm label, each where any arm has one; and
     on a grounded share each arm's bracket, where it has one."""
 
     def by_arm(count: Callable[[JudgedArm], int]) -> dict[str, int]:
-        found: dict[str, int] = {}
-        for held in measure.arms:
-            if count(held):
-                found[arm(held.variant_key)] = found.get(arm(held.variant_key), 0) + count(held)
-        return found
+        return _counted_by_arm(measure, arm, count)
 
     return {
         "instrument": measure.instrument,
@@ -1254,6 +1269,16 @@ def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str
         "web_lost": by_arm(lambda held: held.n_web_lost),
         "web_replayed": by_arm(lambda held: held.n_web_replayed),
         "maps_dropped": by_arm(lambda held: held.n_maps_dropped),
+    }
+
+
+def _unit_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str, Any]:
+    """A unit dimension's rate's dimension, and its arms' units scored and cells a unit's failure lost, by arm label,
+    each where any arm has one."""
+    return {
+        "unit_dim": measure.unit_dim,
+        "units": _counted_by_arm(measure, arm, lambda held: held.n_units),
+        "lost": _counted_by_arm(measure, arm, lambda held: held.n_unit_lost),
     }
 
 

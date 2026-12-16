@@ -59,6 +59,7 @@ from threetears.evals.schema.models import (
 )
 from threetears.evals.kernel.surface import FrontierDominance
 from threetears.evals.kernel.claims.readings import projected_claim_readings
+from threetears.evals.kernel.unit_rubric import projected_unit_dim_readings
 from threetears.evals.kernel.result_condition import (
     JUDGE_CANNOT_TELL_OUTCOME,
     ResultOutcome,
@@ -1110,6 +1111,11 @@ class ScoreRecord(EvalBaseModel):
     # a rate or a share, never a 1-5 level, so a reader tells it from a dimension by this coordinate alone.
     instrument: str | None = None
 
+    # The unit dimension a unit reading's row reads (``EvalTemplate.unit_rubric``), set on those `score` rows and on no
+    # other: its rate and its n live in the judged namespace (their names on `rubric_dim`), carry no rubric scale, and
+    # are a share of units and a count, never a 1-5 level or one trial's pass, so a reader tells them by this alone.
+    unit_dim: str | None = None
+
     # The goal-state check a `goal_state` row reports, as its expression — set on those rows and on no other.
     # A coordinate of its own rather than `rubric_dim`, which is pinned to template rubric dimensions: a check
     # is code-graded and a dimension is judged, and a `rubric_dim` pivot that pooled the two would mean
@@ -1852,6 +1858,23 @@ def project_score_records(
                         instrument=criterion,
                         value=None if faulted else value,
                         # A harness fault outranks a loss or a pending tally: the cell's own evidence is in doubt.
+                        **({**coordinates, "outcome": missing} if missing is not None and not faulted else coordinates),
+                    )
+                )
+
+        # One row per reading of each unit dimension the judge asked on the cell: its rate and its n, by the unit
+        # dimension on `unit_dim`. A cell with no unit carries none, never a 0; a cell a unit's failed call lost is the
+        # rate's null row, outcome `unit_lost`, which an arm counts apart; one whose every unit the judge could not tell
+        # is the rate's null `judge_cannot_tell` row. Never part of the composite or a trial's pass. A harness-faulted
+        # result's rows are null, as its rubric rows are.
+        for dim in sorted(result.unit_scores):
+            for reading, value, missing in projected_unit_dim_readings(dim, result.unit_scores[dim]):
+                records.append(
+                    ScoreRecord(
+                        metric=METRIC_SCORE,
+                        rubric_dim=reading,
+                        unit_dim=dim,
+                        value=None if faulted else value,
                         **({**coordinates, "outcome": missing} if missing is not None and not faulted else coordinates),
                     )
                 )

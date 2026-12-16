@@ -4704,12 +4704,21 @@ def _judge_configs(
     :raises ValueError: ``judged_artifact`` declares a kind no judge reads.
     """
     if judged_artifact is JudgedArtifact.UNJUDGED:
+        if template.unit_rubric:
+            raise ValueError(
+                "an unjudged kind renders no judge evidence, whose case material a unit dimension reads each unit "
+                "against; its template declares " + ", ".join(repr(dim.name) for dim in template.unit_rubric)
+            )
         if template.claim_criteria:
             # A kind graded by code scores no dimension; its template's claim criteria are graded by the judge alone,
             # on the built-in prompts, which no config supplies.
             return [], {}
         raise ValueError("an unjudged kind has no judge to build; its grade is the kind's own measures")
-    dim_ids = scored_dim_ids([dim.name for dim in template.rubric], judged_artifact)
+    # A unit dimension is judged by a config of its own name as a rubric dimension is, so a launch may select one.
+    dim_ids = [
+        *scored_dim_ids([dim.name for dim in template.rubric], judged_artifact),
+        *(dim.name for dim in template.unit_rubric),
+    ]
     chosen = _resolve_selected_judge_configs(storage, dict(selection or {}), dim_ids, template.scope_id)
     configs = {}
     for dim_id in dim_ids:
