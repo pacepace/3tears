@@ -34,6 +34,7 @@ __all__ = [
     "ObjectHandle",
     "ObjectListing",
     "ObjectStore",
+    "PresignedUploadStore",
     "TextProvider",
     "TranscriptionProvider",
     "VisionProvider",
@@ -614,5 +615,48 @@ class ObjectStore(Protocol):
         :ptype expires_in: int
         :return: presigned URL
         :rtype: str
+        """
+        ...
+
+
+@runtime_checkable
+class PresignedUploadStore(Protocol):
+    """An object store that can sign a time-limited URL a client uploads to directly.
+
+    Separate from :class:`ObjectStore` on purpose: adding a method there would break every existing implementer and
+    test fake. A store signs an upload only when the bytes a client sends straight to the backend are the bytes it
+    would have written itself, so a store that transforms on write (client-side encryption) or has no server to sign
+    for (a filesystem) does not implement this, and a caller checks ``isinstance(store, PresignedUploadStore)``
+    before relying on it.
+    """
+
+    async def presigned_put_url(
+        self,
+        key: str,
+        *,
+        content_type: str,
+        size_bytes: int,
+        expires_in: int = 300,
+        tagging: str | None = None,
+    ) -> str:
+        """Presigned PUT URL that accepts exactly one upload: this size, this type, (when given) this tag.
+
+        The size, type and tag are part of the signature, so the backend refuses an upload that sends any other.
+        The client must send them as headers (``Content-Type``, ``Content-Length``, and ``x-amz-tagging`` when
+        ``tagging`` is given).
+
+        :param key: object key to write
+        :ptype key: str
+        :param content_type: the one MIME type the upload may carry
+        :ptype content_type: str
+        :param size_bytes: the exact byte length the upload must have; at least 1
+        :ptype size_bytes: int
+        :param expires_in: URL validity in seconds; at least 1
+        :ptype expires_in: int
+        :param tagging: URL-encoded object tags the upload must send (``a=b&c=d``), or ``None`` for none
+        :ptype tagging: str | None
+        :return: presigned URL
+        :rtype: str
+        :raises ValueError: when ``size_bytes`` or ``expires_in`` is below 1
         """
         ...

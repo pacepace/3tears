@@ -13,9 +13,11 @@ skips rather than fails.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
 
+import httpx
 import pytest
 
 from threetears.object_store.s3 import S3ObjectStore
@@ -142,4 +144,120 @@ async def test_put_get_roundtrip_multipart_large(
     got = await _collect(store.open_read(key))
     assert got == payload
 
+    await store.delete(key)
+
+
+# --- presigned uploads: the signed size, type and tag are what the store enforces ---
+
+_UPLOAD = b"id,name\n1,a\n2,b\n"
+_UPLOAD_TAGS = "kind=upload"
+
+
+def _upload_headers(content_type: str, size: int, tagging: str | None = None) -> dict[str, str]:
+    headers = {"Content-Type": content_type, "Content-Length": str(size)}
+    if tagging is not None:
+        headers["x-amz-tagging"] = tagging
+    return headers
+
+
+async def _put(url: str, body: bytes, headers: dict[str, str]) -> httpx.Response:
+    """PUT ``body`` to a presigned URL with exactly ``headers`` (test helper only).
+
+    :param url: presigned PUT URL
+    :ptype url: str
+    :param body: bytes to send
+    :ptype body: bytes
+    :param headers: headers to send, Content-Length included as given
+    :ptype headers: dict[str, str]
+    :return: the store's response
+    :rtype: httpx.Response
+    """
+    async with httpx.AsyncClient() as client:
+        return await client.put(url, content=body, headers=headers)
+
+
+@pytest.mark.asyncio
+async def test_presigned_upload_accepts_the_exact_upload_and_reads_back(
+    s3_container: tuple[str, str],
+    s3_credentials: tuple[str, str],
+) -> None:
+    """An upload with the signed size and type lands, and streams back byte for byte."""
+    endpoint, bucket = s3_container
+    store = _store(endpoint, bucket, s3_credentials)
+    key = "itest/upload/exact.csv"
+
+    url = await store.presigned_put_url(key, content_type="text/csv", size_bytes=len(_UPLOAD))
+    response = await _put(url, _UPLOAD, _upload_headers("text/csv", len(_UPLOAD)))
+
+    assert response.status_code == 200, response.text
+    assert await _collect(store.open_read(key)) == _UPLOAD
+    await store.delete(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "content_type"),
+    [
+        pytest.param(_UPLOAD + b"x", "text/csv", id="one-byte-over"),
+        pytest.param(_UPLOAD[:-1], "text/csv", id="one-byte-under"),
+        pytest.param(_UPLOAD, "application/zip", id="wrong-content-type"),
+    ],
+)
+async def test_presigned_upload_refuses_another_size_or_type(
+    s3_container: tuple[str, str],
+    s3_credentials: tuple[str, str],
+    body: bytes,
+    content_type: str,
+) -> None:
+    """An upload whose size or type differs from the signed one is refused, and nothing is stored."""
+    endpoint, bucket = s3_container
+    store = _store(endpoint, bucket, s3_credentials)
+    key = f"itest/upload/refused-{len(body)}-{content_type.replace('/', '-')}.csv"
+
+    url = await store.presigned_put_url(key, content_type="text/csv", size_bytes=len(_UPLOAD))
+    response = await _put(url, body, _upload_headers(content_type, len(body)))
+
+    assert response.status_code == 403, response.text
+    assert key not in [k async for k in store.list_keys(prefix="itest/upload/")]
+
+
+@pytest.mark.asyncio
+async def test_presigned_upload_refuses_after_it_expires(
+    s3_container: tuple[str, str],
+    s3_credentials: tuple[str, str],
+) -> None:
+    """An upload sent after the URL's expiry is refused."""
+    endpoint, bucket = s3_container
+    store = _store(endpoint, bucket, s3_credentials)
+    key = "itest/upload/expired.csv"
+
+    url = await store.presigned_put_url(key, content_type="text/csv", size_bytes=len(_UPLOAD), expires_in=1)
+    await asyncio.sleep(2.5)
+    response = await _put(url, _UPLOAD, _upload_headers("text/csv", len(_UPLOAD)))
+
+    assert response.status_code == 403, response.text
+    assert key not in [k async for k in store.list_keys(prefix="itest/upload/")]
+
+
+@pytest.mark.asyncio
+async def test_presigned_upload_with_a_signed_tag_refuses_an_upload_that_omits_it(
+    s3_container: tuple[str, str],
+    s3_credentials: tuple[str, str],
+) -> None:
+    """A signed tag is a required header: sending the tag lands the upload, leaving it out is refused.
+
+    Only the refusal is asserted for a missing tag; the tag read back is not (the S3 server the suite runs does
+    not implement GetObjectTagging).
+    """
+    endpoint, bucket = s3_container
+    store = _store(endpoint, bucket, s3_credentials)
+    key = "itest/upload/tagged.csv"
+
+    url = await store.presigned_put_url(key, content_type="text/csv", size_bytes=len(_UPLOAD), tagging=_UPLOAD_TAGS)
+    untagged = await _put(url, _UPLOAD, _upload_headers("text/csv", len(_UPLOAD)))
+    assert untagged.status_code == 403, untagged.text
+    assert key not in [k async for k in store.list_keys(prefix="itest/upload/")]
+
+    tagged = await _put(url, _UPLOAD, _upload_headers("text/csv", len(_UPLOAD), _UPLOAD_TAGS))
+    assert tagged.status_code == 200, tagged.text
     await store.delete(key)

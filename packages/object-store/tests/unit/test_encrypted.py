@@ -13,14 +13,23 @@ import pytest
 from cryptography.exceptions import InvalidTag
 from pydantic import SecretStr
 
-from threetears.interfaces.media import ObjectListing, ObjectStore
+from threetears.interfaces.media import ObjectListing, ObjectStore, PresignedUploadStore
 from threetears.object_store.encrypted import EncryptedObjectStore
+from threetears.object_store.s3 import S3ObjectStore
 
 
 def test_conforms_to_object_store_protocol() -> None:
     # mypy verifies the signatures structurally; runtime_checkable verifies the method set.
     store: ObjectStore = EncryptedObjectStore(_MemStore(), _PASS, scrypt_n=_FAST_N)
     assert isinstance(store, ObjectStore)
+
+
+def test_does_not_sign_uploads_even_over_a_store_that_can() -> None:
+    # an upload signed straight to the backend would skip the encryption on put, so the wrapper must not pass the
+    # inner store's upload signing through.
+    inner = S3ObjectStore(endpoint_url="http://minio:9000", access_key="k", secret_key="s", bucket="b")
+    assert isinstance(inner, PresignedUploadStore)
+    assert not isinstance(EncryptedObjectStore(inner, _PASS, scrypt_n=_FAST_N), PresignedUploadStore)
 
 
 # a low scrypt factor so a per-object KDF doesn't dominate the suite (crypto is unchanged).
