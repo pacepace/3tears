@@ -78,6 +78,8 @@ read of each followed table's newest epoch, from NATS.
 (which table's, with its last error, from the new `TableFollower.why_not_watching()`), a table not stamped, or the
 access cache not followed or not trusted (`AclCache.why_not_followed()`). `None` when trusted; memory only. The
 untrusted warning carries it in its message and under `why`, still once per untrusted spell.
+`follow_access_shape_answers` and `follow_access_tables` hand the follower's reason to what they follow, with the same
+signatures: a caller changes nothing.
 
 ### core: a shared Arrow worker answers before it hands freed memory back
 
