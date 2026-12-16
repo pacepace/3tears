@@ -865,3 +865,14 @@ one) and #1549 (`test_a_walked_change_applies_as_fast_as_a_bare_keyed_read`, mea
 passed) and the statistics certificate (223 of 223) are green. Asked whether to tag `.26` past them and whether to
 investigate and fix them, the owner: "Yes to tag, and yes to investigate and fix". Covers these two filed reds on this
 tag only; the next tag needs them fixed or a new ruling.
+
+**2026-12-16 (.27 past the same two timing reds; brooks-nuc off ratio tests; #1555's fix backported).** Asked three
+things, the owner: "Yes to all". (1) `.27` (`integrate/discodon-search-extract` at 85238b6b0: the seeded judge case on
+a unit dimension is written) is tagged past the same two filed `integration_timing` reds, #1555 and #1549, both on
+brooks-nuc, with everything else green (lint, typecheck, unit 71,367, release 19, integration 2,487, certificate
+current). Covers these two reds on this tag only. (2) Speed-ratio tests stop running on brooks-nuc: a 4-CPU runner
+cannot show 2.0x at six streams (1.12-1.54x even before cfa862b4b), and #1549's walked change there is the slow cores'
+cost of two concurrent round trips, so its reds there say nothing about the code. Done by routing (`.testament.toml`
+or #1498), never by a looser bound. (3) #1555's fix (`fix/rebuild-part-size`: a rebuild cuts a small table into as
+few parts as its rows warrant) is backported to release/0.96.x, where cfa862b4b shipped in v0.96.6, once a brooks-nas
+or markpace-mbp run shows the 2.0x and the Critic has cleared it.
