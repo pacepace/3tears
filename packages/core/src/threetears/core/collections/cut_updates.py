@@ -2095,8 +2095,9 @@ async def check_full(
     a ``reader`` that walks: no record of the table between the pin and the floor, and nothing the walk cannot vouch
     for (a broken chain, a reset), and the table does not refuse. Judged as the data marks are: only a record that is
     not quiet-time cleanup's own delete between the pin and the floor is a write (a newest record there is walked to
-    the same way, cleanup's walked past), and where the log has aged past the pin the durable delta list is read from
-    the pin's place instead (given ``list_root`` and ``list_workers``). A write between the pin and the floor, a walk
+    the same way, cleanup's walked past), and given ``list_root`` and ``list_workers`` the durable delta list is read
+    first, from the pin's place, the log only past the list's end (walked as above only where the list cannot cover the
+    span; the list alone where the log has aged past the pin). A write between the pin and the floor, a walk
     that cannot vouch, or a span the list cannot cover refuses as before. Without ``reader`` every table counts, as
     before.
 
@@ -2157,10 +2158,11 @@ async def check_full(
         # record of the table lies between them. That walk reads only the table's own records since the pin.
         # data_only (cobalt dev 2026-12-16: positions :1050283, pins :945032, 306 refused cuts in demographic_analysis
         # 186 / race_detail 120): cleanup's own deletes between pin and floor change no row a reader sees, so they are
-        # walked past, as the data marks pass them; where the log aged past the pin, the durable list is read from the
-        # pin's place (key (table, incarnation): the place by halving, then the blocks forward to the floor, in
-        # list_workers, off the loop), never from the list's start. A data record between, or a span neither can cover,
-        # still refuses.
+        # walked past, as the data marks pass them; the durable list is read first, from the pin's place (key (table,
+        # incarnation): the place by halving, then the blocks forward to the floor, in list_workers, off the loop),
+        # never from the list's start, the log only past the list's end (11:35Z the same day: the log's walk from the
+        # pin pulled ~100k records, ~64 MiB a pod, and NATS cut both pods off as slow consumers); the log's walk only
+        # where the list cannot cover the span. A data record between, or a span neither can cover, still refuses.
         # spans (cobalt dev 2026-12-16, after a cold start: 72 loop stalls in 2 minutes, up to 106 ms each): each
         # claimed cut walked the same ~100k cleanup records from the pin :945032 to the head :1050406 and judged them on
         # the loop; given the move's QuietSpans the span is walked once a move, and judged off the loop

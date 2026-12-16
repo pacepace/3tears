@@ -1317,12 +1317,18 @@ async def quiet_past(
     when no record of its own between the two counts is a write: quiet-time cleanup's own deletes
     (:attr:`EpochChange.cleanup`, set by the record's cleanup floor, whether or not it names its newest data record)
     change no row a reader sees, so they are walked past. A newest record between the two counts is then walked to as
-    one past the count read up to is. And where the log's front has passed the start (the walk cannot be complete),
-    given ``list_root`` and ``list_workers`` and a reader that walks, the durable delta list is read instead
-    (:func:`delta_list_past`, from the start's place found by halving, never from the list's start): quiet when it
-    covers the span and names no record that is not cleanup's. A span it cannot cover (no list, thinned, a gap, a tail
-    the log let go) is not quiet. The list's walk never passes ``data_only``: its walk must find every record, a
-    cleanup record's included (each is a list place).
+    one past the count read up to is. Given ``list_root`` and ``list_workers`` and a reader that walks, every table
+    that would be walked, or whose start the log's front has passed (the walk cannot be complete), is answered from the
+    durable delta list first (:func:`delta_list_past`, from the start's place found by halving, never from the list's
+    start; the log read only for its tail past the list's end): quiet when it covers the span, names no record that is
+    not cleanup's, and its tail's walk met no reset; refused when it covers the span and names a write or its tail met
+    a reset. A span it cannot cover (no list, begun again, thinned, a gap, a tail the log let go) falls back to the
+    log's walk where the log still holds the start, else is not quiet. The list's walk never passes ``data_only``: its
+    walk must find every record, a cleanup record's included (each is a list place).
+
+    WHY the list first (cobalt dev 2026-12-16 11:35Z): with the log still holding the pin :945032, a full's check
+    walked it record by record to the head ~:1050406, ~100k cleanup records, ~64 MiB a pod over NATS, and both pods
+    were cut off as slow consumers, the move hung: a scan in disguise. The list answers the same span by key.
 
     WHY (cobalt dev 2026-12-16): demographic_analysis and race_detail's set positions were lifted to a quiet-moved
     full's token (:1050283, the log's head, a record of another table) while every replica's copy pinned the tables at
@@ -1352,10 +1358,11 @@ async def quiet_past(
     start and one more ``newest_epochs`` of those tables. Nothing when ``marks`` names no table with a valid token.
     With ``data_only``, a table whose newest record lies between the two counts is walked the same way (its own records
     from the start to that newest: on 2026-12-16 dev, the cleanup records of one table since its pin), and a table
-    whose start the log's front has passed reads its durable list instead (:func:`delta_list_past`: key (table,
-    incarnation); about ``2 * log2(B)`` existence checks and ``log2(B)`` blocks to find the start's place in a list of
-    B blocks, then ``ceil(R / 128) + 1`` blocks forward for the R entries up to the count read up to, in a worker that
-    hands back only the summary; never a block before the start's, never a listing, nothing from L3).
+    whose start the log's front has passed, given the lists, reads its durable list first (:func:`delta_list_past`: key
+    (table, incarnation); about ``2 * log2(B)`` existence checks and ``log2(B)`` blocks to find the start's place in a
+    list of B blocks, then ``ceil(R / 128) + 1`` blocks forward for the R entries up to the count read up to, in a
+    worker that hands back only the summary; never a block before the start's, never a listing, nothing from L3; the
+    log only past the list's end), and walks the log only where the list cannot cover the span.
 
     :param reader: the epoch log
     :ptype reader: EpochLogNewest
@@ -1428,16 +1435,35 @@ async def _quiet_past(
                 or (data_only and found < newest.get(table, 0) <= upto and front <= start + 1)
             )
         }
-        if written_after and isinstance(reader, EpochChangeReader):
-            quiet |= await _quiet_before_a_later_write(reader, written_after, data_only=data_only)
         aged = [
             table
             for table, ((incarnation, start), _found, _upto) in starts.items()
-            if table not in quiet and state.incarnation == incarnation and front > start + 1
+            if table not in quiet
+            and table not in written_after
+            and state.incarnation == incarnation
+            and front > start + 1
         ]
-        if data_only and aged and list_root is not None and list_workers is not None:
-            if isinstance(reader, EpochChangeReader):
-                quiet |= await _quiet_in_the_list(reader, list_root, list_workers, {t: starts[t] for t in aged})
+        # the tables the durable list answered (vouched quiet, or named a write between): never walked in the log
+        answered: set[str] = set()  # function-local
+        if (
+            data_only
+            and (written_after or aged)
+            and list_root is not None
+            and list_workers is not None
+            and isinstance(reader, EpochChangeReader)
+        ):
+            # WHY the list first, by key (cobalt dev 2026-12-16 11:35Z): a full's check walked the log record by record
+            # from the pin :945032 to the head ~:1050406, ~100k quiet-time cleanup records, ~64 MiB a pod, and NATS cut
+            # both pods off as slow consumers: the move hung. The list holds the same records' facts in blocks of 128,
+            # read in a worker by (table, incarnation) from the pin's place; the log is read only for its tail past the
+            # list's end (the writer's lag), by the table's key. Where the list cannot vouch, the walk below, as before
+            vouched, answered = await _quiet_in_the_list(
+                reader, list_root, list_workers, {table: starts[table] for table in (*written_after, *aged)}
+            )
+            quiet |= vouched
+        walked = {table: span for table, span in written_after.items() if table not in answered}
+        if walked and isinstance(reader, EpochChangeReader):
+            quiet |= await _quiet_before_a_later_write(reader, walked, data_only=data_only)
     return frozenset(quiet)
 
 
@@ -1445,20 +1471,25 @@ async def _quiet_in_the_list(
     reader: EpochChangeReader,
     root: Path,
     workers: ProcessWorkers,
-    aged: Mapping[str, tuple[tuple[str, int], int, int]],
-) -> set[str]:
-    """the tables of ``aged`` (each one's start passed by the log's front) whose durable list, read from the count
-    already read up to the count read up to (:func:`delta_list_past`), covers the span and names no record in it that
-    is not quiet-time cleanup's. A list that cannot cover it (no list, the start before it or thinned, a gap, the log
-    letting go of the tail past the list's reach) or cannot be read is not quiet: the caller keeps its refusal.
+    asked: Mapping[str, tuple[tuple[str, int], int, int]],
+) -> tuple[set[str], set[str]]:
+    """the tables of ``asked`` whose durable list, read from the count already read up to the count read up to
+    (:func:`delta_list_past`), answers the span: those it covers, and of them those it vouches quiet (it names no record
+    in the span that is not quiet-time cleanup's, and the walk of the log's tail past it met no reset of any database:
+    rule 3 of :func:`_quiet_before_a_later_write`). A list that cannot cover the span (no list, begun again after the
+    start, thinned, a gap, the log letting go of the tail past the list's reach) or cannot be read answers nothing: the
+    caller walks the log as before where it can, else keeps its refusal.
 
-    WHY (cobalt dev 2026-12-16): the pins :945032 lay before the log's front, so no walk could vouch for the cleanup
-    records between them and the set positions :1050283; the list holds every record as long as the files, each entry
-    saying whether it is cleanup's (the writer reads it the same way for its own aged log, ``DeltaFolds._list_past``).
+    WHY first (cobalt dev 2026-12-16): the pins :945032 lay before the log's front, so no walk could vouch for the
+    cleanup records between them and the set positions :1050283; and where the log still held them (11:35Z), its
+    walk read ~100k records, ~64 MiB a pod, over NATS, and both pods were cut off as slow consumers. The list holds every
+    record as long as the files, each entry saying whether it is cleanup's (the writer reads it the same way for its own
+    aged log, ``DeltaFolds._list_past``).
 
     Reads, by key (table, incarnation), one :func:`delta_list_past` a table, gathered: the start's place by halving, the
-    blocks forward from it to the count read up to, in a worker; only where the list ends before that count, one walk of
-    the table's own records from where it ends.
+    blocks forward from it to the count read up to (``ceil(R / 128) + 1`` for R entries: ~100k entries ~790 blocks), in
+    a worker that hands back only the summary; only where the list ends before that count, one walk of the table's own
+    records from where it ends (the writer's lag, a list round's records), never from the start.
 
     :param reader: the epoch log
     :ptype reader: EpochChangeReader
@@ -1466,20 +1497,26 @@ async def _quiet_in_the_list(
     :ptype root: Path
     :param workers: the process workers the blocks are read in
     :ptype workers: ProcessWorkers
-    :param aged: per table, its start (incarnation, count), the count read, and the count read up to
-    :ptype aged: Mapping[str, tuple[tuple[str, int], int, int]]
-    :return: the tables the list vouches quiet
-    :rtype: set[str]
+    :param asked: per table, its start (incarnation, count), the count read, and the count read up to
+    :ptype asked: Mapping[str, tuple[tuple[str, int], int, int]]
+    :return: (the tables the list vouches quiet, the tables it answered: vouched, or a write or a reset in the span)
+    :rtype: tuple[set[str], set[str]]
     :raises GenerationUnavailableError: when the log cannot be read
     """
-    names = tuple(aged)
+    names = tuple(asked)
     pasts = await asyncio.gather(
         *(
             _list_past_or_unsure(reader, root, workers, table, f"{incarnation}:{found}", f"{incarnation}:{upto}")
-            for table, ((incarnation, _start), found, upto) in aged.items()
+            for table, ((incarnation, _start), found, upto) in asked.items()
         )
     )
-    return {table for table, past in zip(names, pasts, strict=True) if past.complete and past.written is None}
+    answered = {table for table, past in zip(names, pasts, strict=True) if past.complete}
+    vouched = {
+        table
+        for table, past in zip(names, pasts, strict=True)
+        if past.complete and past.written is None and not past.tail_resets
+    }
+    return vouched, answered
 
 
 async def _list_past_or_unsure(
@@ -2276,6 +2313,9 @@ class DeltaListPast:
         clear (``owed`` ``cleared``)
     :ivar blocks_read: the list blocks opened, the floor's search and the range's
     :ivar detail: for a span the log's walk left incomplete, the walk as text for a log line; else None
+    :ivar tail_resets: the walk of the log's tail past the list met a reset of some database (``EpochWalk.resets``):
+        its rollup may have taken a record of the table from the tail with no later record naming it, so a full's quiet
+        check (:func:`quiet_past`) does not vouch from it (rule 3 of :func:`_quiet_before_a_later_write`)
     """
 
     complete: bool
@@ -2285,6 +2325,7 @@ class DeltaListPast:
     cleared: tuple[tuple[str, str], ...] = ()
     blocks_read: int = 0
     detail: str | None = field(default=None, compare=False)
+    tail_resets: bool = False
 
 
 def _past_job(
@@ -2404,6 +2445,7 @@ async def delta_list_past(
     blocks = at.blocks_read + opened
     if status != "ok":
         return DeltaListPast(complete=False, reason=status, blocks_read=blocks)
+    tail_resets = False
     if ended:
         start = reached if reached is not None and _seq(reached) > _seq(last) else last
         if _seq(start) < high[1]:
@@ -2416,6 +2458,7 @@ async def delta_list_past(
                     blocks_read=blocks,
                     detail=_walk_detail(walk, start, last, reached, upto),
                 )
+            tail_resets = bool(walk.resets)
             asked = frozenset(files)  # function-local
             if written is None:
                 written = next((change.token for change in walk.changes if not change.cleanup), None)
@@ -2438,7 +2481,12 @@ async def delta_list_past(
                 ),
             )
     return DeltaListPast(
-        complete=True, written=written, named=frozenset(named), cleared=tuple(cleared), blocks_read=blocks
+        complete=True,
+        written=written,
+        named=frozenset(named),
+        cleared=tuple(cleared),
+        blocks_read=blocks,
+        tail_resets=tail_resets,
     )
 
 

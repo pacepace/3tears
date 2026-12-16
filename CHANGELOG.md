@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a full's quiet check reads the durable delta list first, the epoch log only past its end
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16 11:35Z: a full's rule-2 check walked the epoch log record by record
+from the pin :945032 to the head ~:1050406, about 100k quiet-time cleanup records, ~64 MiB a pod; NATS cut both pods
+off as slow consumers and the move hung). `delta_list.quiet_past` with `data_only` (`cut_updates.check_full`), given
+`list_root` and `list_workers`, now answers every table it would walk, or whose start the log aged past, from the
+table's durable list first (by (table, incarnation): the pin's place by halving, the blocks forward to the floor, in a
+worker), and reads the log only for the table's records past the list's end (the writer's lag). The list answers quiet
+when it covers the span, names only cleanup's records and its tail met no reset of any database; it refuses when it
+names a write or its tail met a reset. Where it cannot cover the span (no list, begun again, thinned, a gap, a tail the
+log let go) the log is walked as before. `DeltaListPast.tail_resets` (new, default False) says the tail's walk met a
+reset. Verdicts are unchanged but for one tightening (a span the log aged past whose tail met another database's
+reset was vouched from the list; it now refuses, as the log's walk always did); the check over 105,374 cleanup records
+now reads 64 log records (the tail) where it read all of them.
+
 ### core: a file set's live chain records the data version its rows were read at
 
 **Added** (owner-approved, cobalt dev 2026-12-16: on roll 10 both replicas pinned data version 30151; recent_updates,
