@@ -444,6 +444,8 @@ The host contract — what a consuming product declares, and what the engine nev
   <br>`'judge'` | `'simulator'` | `'analysis'` | `'variation'` | `'proposer'` | `'analyst'`
 - **`PersonOperation`** · *host contract* · literal · The operations a host's person check is asked about: each is the catalogue action the caller called, by its name.
   <br>`'result_rate_person'` | `'label_queue_rate'` | `'blind_read_answer'` | `'blind_read_sitting_answer'` | `'claim_read_answer'` | `'campaign_record'` | `'campaign_disposition'` | `'judge_case_author'`
+- **`WebSearchFactory`** · *host contract* · type alias · Builds the host's web search port (`WebSearch`) for one unit of the engine's work that searches the web after a run: a claims re-check calls it once per job, before it prices anything, and that one port makes every search of the job and prices its worst case.
+  <br>`Callable[[], 'WebSearch']`
 
 **Constants**
 
