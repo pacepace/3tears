@@ -1163,7 +1163,9 @@ async def plan_reads(
     """each table's range read from its durable delta list once, by the cut's list position (3tears
     ``delta_file_ranges_at``: the list's blocks by name, then the log by key for what the list has not reached): the
     range for the worker to walk, or the table's walk when it is decided with no file read (a new incarnation; a range
-    the list can never give, by its final reason; a range of no record; a wait where the cut stands).
+    the list can never give, by its final reason; a range of no record, among them an empty span, a position at or past
+    the token it reads up to, known with no list read, so a table lifted to exactly ``upto`` has no key; a wait where
+    the cut stands).
 
     A range the list cannot give *yet* (a passing reason, :data:`PASSING_REASONS`) is walked up to the last position
     the list or log holds before the first missing record (the reason's ``first_missing``): that part is 3tears'
@@ -1303,18 +1305,25 @@ async def _plan_reads(
     workers: ProcessWorkers,
     whole_on_reset: bool,
 ) -> tuple[dict[str, TableRead | TableWalk], tuple[JobCost, ...]]:
-    """:func:`plan_reads` from the given positions, no table lifted."""
+    """:func:`plan_reads` from the given positions, no table lifted. A table whose position is at or past the token it
+    reads up to (:func:`_empty`) is known with no key, its list unread."""
     base = Path(root)
     planned: dict[str, TableRead | TableWalk] = {}
     asked: dict[str, tuple[DeltaListPosition, str]] = {}
     tables = [source.table for source in sources]
-    places = await asyncio.gather(
-        *(_placed(reader, base, table, start[table], workers) for table in tables if not _apart(start, upto, table))
-    )
+    read = [table for table in tables if not _apart(start, upto, table) and not _empty(start, upto, table)]
+    places = await asyncio.gather(*(_placed(reader, base, table, start[table], workers) for table in read))
     costs = [cost for _at, costed, _detail in places for cost in costed]
     placed = iter((at, detail) for at, _costed, detail in places)
     for table in tables:
         end = upto[table]
+        if _empty(start, upto, table):
+            # WHY (cobalt dev 2026-12-16): quiet geography tables stood at the very token the copy holds them at
+            # (945032), before their restarted lists; the span was empty, yet the list was asked and answered
+            # ``before_list``, the data-mark lift went to that same token and was asked again: unknown forever, every
+            # cut reading them failed at every move. Nothing moves in an empty span: known, no key, no list read
+            planned[table] = _decided(end, None, listed_at(start[table])[1])
+            continue
         if _apart(start, upto, table):
             # a new incarnation, and the cut records no list place to carry over: no range spans the two
             planned[table] = _decided(end, "incarnation")
@@ -1382,6 +1391,13 @@ def _names_a_reset(span: DeltaFileRange) -> bool:
     """whether the list names a reset among the range's records (the entry's ``reset``, written at the fold from
     the record: ``delta_list._delta_list_entry``): read off the records the range read already holds, no file."""
     return any(record.reset for record in span.records)
+
+
+def _empty(start: Mapping[str, str], upto: Mapping[str, str], table: str) -> bool:
+    """whether a cut's position is at or past the token it reads up to, of one incarnation (``RecordedPosition.covers``:
+    counts compare only within one): no record lies in the span, so no key can have moved. Positions of different
+    incarnations are never empty here (:func:`_apart`, or 3tears' carry onto a restored log, decides them)."""
+    return RecordedPosition.parse(start[table]).covers(RecordedPosition.parse(upto[table]))
 
 
 def _apart(start: Mapping[str, str], upto: Mapping[str, str], table: str) -> bool:

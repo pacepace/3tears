@@ -1658,12 +1658,15 @@ async def _set_pass(
     claims: CutClaims | None = None,
     writer: FileSetWriter | None = None,
     walks: RangeWalks | None = None,
+    wanted: Mapping[str, str] | None = None,
 ) -> SetUpdate:
     """a set's pass over ``cuts`` (each ``_spec(cut)`` unless ``specs`` gives its own), each cut's choice ``choices``';
     under the caller's ``claims`` when given (``pod`` then names nothing), else under claims the pass builds over
     ``pod``'s lease; through ``writer`` when given, else a new one; its reads sharing the caller's pass's ``walks``
-    when given (``UpdatePass.walks``)."""
+    when given (``UpdatePass.walks``); ``wanted`` the copy's positions when given, else the log's head for each."""
     at = replace(_at(pool, lists, volume, copy), walks=walks)
+    if wanted is not None:
+        at = replace(at, wanted=dict(wanted))
     with copy.store.lease(at.copy.version):
         return await update_set(
             cast(KvBucketLike, positions),
@@ -2783,6 +2786,33 @@ async def test_a_files_gone_settle_lifts_a_quiet_tables_token_before_its_restart
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
     assert UnknownReason.BEFORE_LIST not in done.keys_unknown.values()
     # the results' change before the reset (S07's) is read with it: the results table's position is the first files'
+    assert done.named == ("VA", "S07") and _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
+
+
+async def test_a_pass_whose_quiet_table_stands_at_the_copys_token_before_its_restarted_list_names_its_keys(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds the empty-span rule for a set's pass (cobalt dev 2026-12-16: three quiet geography tables stood at
+    :945032, the very token the copy held them at, before their restarted lists; every pass answered them
+    ``before_list`` and 746 cuts of 16 sets failed at every move, forever). LSF is written once before the cuts' first
+    files and never again, its list begun again past it, and the copy holds it at that same token. Flips if the pass
+    answers LSF's keys unknown (on the code before it, ``before_list``) or does not read and write the results' change
+    by its keys. No data mark is published: an empty span needs none."""
+    await _set_up(volume, night_parts)
+    reset_at = volume.log.commit(RESULTS_TABLE, written_file(volume.root, results_delta([("S07", _S07_GEO)]), "r1"))
+    count = int(reset_at.rpartition(":")[2])
+    volume.log.fold(volume.root, [table for table in SOURCES if table != LSF_TABLE])
+    volume.log.fold(volume.root, [LSF_TABLE], starts_after=count)
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    wanted = {**dict.fromkeys(SOURCES, volume.log.head()), LSF_TABLE: volume.start[LSF_TABLE]}
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS, wanted=wanted)
+    assert LSF_TABLE not in done.keys_unknown, f"the quiet table's empty span was answered {done.keys_unknown}"
     assert done.named == ("VA", "S07") and _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
 
 

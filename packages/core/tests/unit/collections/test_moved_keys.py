@@ -1013,12 +1013,15 @@ async def test_a_range_or_record_that_cannot_name_its_keys_makes_that_tables_key
         _close(moved)
 
 
-def _quiet_before_its_list(root: Path) -> tuple[MovedLog, str, str]:
+def _quiet_before_its_list(root: Path, *, between: int = 0) -> tuple[MovedLog, str, str]:
     """a reset's world (cobalt dev 2026-12-16): the results table written once at its cut's position and quiet since,
-    the races written after; both lists begun again after the results' position, the results' holding none of its
-    records. Blocking. Returns the log, the results' position and the races'."""
+    the races written after (``between`` more times before their position); both lists begun again after the races'
+    position, the results' holding none of its records. Blocking. Returns the log, the results' position and the
+    races'."""
     log = MovedLog()
     start_results = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    for _ in range(between):
+        log.add(_RACES, rows=[ChangedRow(ids=["x"])])
     start_races = log.add(_RACES, rows=[ChangedRow(ids=["x"])])
     located = TableDelta(
         name=_RACES, types=rail_arrow_types(_RACE_COLUMNS), key=("item_key",), scope_column=SCOPE_COLUMN
@@ -1068,6 +1071,72 @@ async def test_a_quiet_table_before_its_restarted_list_is_judged_by_the_writers_
             assert results.reached_at is None
         races_moved = moved.tables[_RACES]
         assert races_moved.verdict is KeysVerdict.KNOWN and _keys(moved, _RACES, "VA") == [("G1",)]
+    finally:
+        _close(moved)
+
+
+@pytest.mark.parametrize("span", ["at", "past", "lifted-to-upto"])
+async def test_an_empty_span_before_its_restarted_list_is_known_with_no_key_and_no_list_read(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path, span: str
+) -> None:
+    """Flips if a table whose position is at or past the token it reads up to (an empty span: nothing can have moved)
+    is answered by the durable list rather than known with no key: ``at``, the cobalt dev case of 2026-12-16 (quiet
+    geography tables, position == the copy's token 945032, before their restarted lists, the writer's data mark
+    vouching them: lifted to that same token, then answered ``before_list`` forever, 746 cuts failing at every move);
+    ``past``, the position past the copy's token; ``lifted-to-upto``, a position before the copy's token that the data
+    mark lifts to exactly it (its keys "none when it is E", never read again from the list). No list block, placing
+    job or manifest read for it past the one placing of a position before the copy's token. Fails on the code before
+    it, which answered ``at`` and ``lifted-to-upto`` ``before_list`` and read the list for ``past``."""
+    root = tmp_path / "delta"
+    log, start_results, start_races = await asyncio.to_thread(_quiet_before_its_list, root, between=1)
+    head = log.head()
+    # the writer's full vouches the results unchanged since their position (its mark at it, its floor the head)
+    await asyncio.to_thread(_published_mark, root, head, start_results)
+    # a token after the results' position and before both restarted lists
+    before_lists = f"{start_results.rpartition(':')[0]}:{int(start_results.rpartition(':')[2]) + 1}"
+    start, upto = {
+        "at": (start_results, start_results),
+        "past": (before_lists, start_results),
+        "lifted-to-upto": (start_results, before_lists),
+    }[span]
+    lifted = REGISTRY.get_sample_value("moved_keys_quiet_lifted_total", {"table": RESULTS_TABLE}) or 0.0
+    moved = await moved_keys(
+        pool, log, [RESULTS], {RESULTS_TABLE: start}, {RESULTS_TABLE: upto}, root, list_workers=lists, asks=NamedAsks()
+    )
+    try:
+        results = moved.tables[RESULTS_TABLE]
+        assert results.verdict is KeysVerdict.KNOWN and results.reason is None and results.why is None, (
+            f"an empty span was answered {results.why!r}"
+        )
+        assert results.rows is None and results.of_cut("VA") is None and results.prefixes is None, "a key moved"
+        assert results.files_read == 0 and results.key_rows_read == 0 and results.list_blocks_read == 0
+        # the position before the copy's token is placed once (before its list), then lifted: nothing read after
+        placings = 1 if span == "lifted-to-upto" else 0
+        assert len(moved.list_costs) == placings, "the durable list was read for an empty span"
+        assert results.reached == upto
+        if span != "lifted-to-upto":
+            # at or past the copy's token, nothing to lift: no manifest read, no lift said
+            after = REGISTRY.get_sample_value("moved_keys_quiet_lifted_total", {"table": RESULTS_TABLE}) or 0.0
+            assert after == lifted, "an empty span was lifted by the data mark"
+    finally:
+        _close(moved)
+
+
+async def test_a_span_with_a_record_in_it_is_still_read_from_the_list(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a position before the token it reads up to (``S < E``, one incarnation) is answered known-empty with
+    no read: the range is read from the durable list and its keys named, as before the empty-span rule."""
+    root = tmp_path / "delta"
+    log = MovedLog()
+    start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 1)]), "v1"))
+    moved = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start})
+    try:
+        results = moved.tables[RESULTS_TABLE]
+        assert results.verdict is KeysVerdict.KNOWN and results.reached == log.head()
+        assert results.list_blocks_read > 0 and results.files_read == 1
+        assert _keys(moved, RESULTS_TABLE, "VA") == [("VA", 1)]
     finally:
         _close(moved)
 
