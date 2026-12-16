@@ -33,21 +33,29 @@ from packages.evals.tests.unit_rubric_support import (
     unit_judged_run,
 )
 from threetears.evals.kernel.candidate_kind import CandidateKind, CandidateOutput
+from threetears.evals.kernel.claims import grading as grading_module
+from threetears.evals.kernel.claims.grading import claim_payload_bytes
 from threetears.evals.kernel.identity import IDENTITY_VERSION, DerivedVariantIdentity, compute_variant_key
 from threetears.evals.kernel.judge_cases import JudgeCase
 from threetears.evals.kernel.unit_rubric import projected_unit_dim_readings, unit_judge_evidence
+from threetears.evals.run import runner as runner_module
 from threetears.evals.run.judge_kind import author_judge_case
 from threetears.evals.run.judge_service import JudgeContext
 from threetears.evals.run.lifecycle import rejudge_result
 from threetears.evals.run.ratings import rate_result
 from threetears.evals.run.runner import RunnerOptions, judge_requests, run_one_result
-from threetears.evals.schema import Segment, UnitDimScores
+from threetears.evals.schema import Segment, TextMap, TextMapPiece, UnitDimScores
+from threetears.evals.schema import models as models_module
 from threetears.evals.schema.models import (
+    ClaimCriterion,
     ClaimEvidence,
     EvalTemplate,
     EvalTestCase,
+    EvidenceDocument,
     JudgedArtifact,
     JudgeEvidence,
+    PageBudget,
+    RepairBudget,
     fingerprint_judged_output,
 )
 from threetears.evals.schema.values import SweepableValue
@@ -312,3 +320,65 @@ async def test_a_launched_runs_failed_rubric_dimension_is_rejudged_and_its_units
         )
     )
     assert rated.rated is not None, rated.rated_withheld
+
+
+# --- a cut the trace cannot hold -----------------------------------------------------------------------------------
+
+
+def _capped(monkeypatch: pytest.MonkeyPatch, cap: int) -> None:
+    """Hold every reader of the trace's cap to ``cap`` bytes."""
+    for module in (models_module, grading_module, runner_module):
+        monkeypatch.setattr(module, "CLAIM_TRACE_BYTES", cap)
+
+
+_CLAIMS = ClaimCriterion(
+    name="ferry.claims",
+    pages=PageBudget(per_document_chars=2000, total_chars=4000, window_chars=1000),
+    repairs=RepairBudget(rounds=1, max_items_per_cell=4),
+    judge="builtin",
+)
+
+
+@pytest.mark.parametrize("criteria", [[], [_CLAIMS]], ids=["units alone", "beside a claim criterion"])
+async def test_a_cut_past_the_traces_cap_loses_its_units_before_any_is_asked_and_the_cell_is_recorded(
+    monkeypatch: pytest.MonkeyPatch, criteria: list[ClaimCriterion]
+) -> None:
+    """Decided before a unit's call is paid for, by the rule the claims phase keeps: each unit is lost saying what to
+    shorten, the rubric's score and its spend stand, and the cell is stored rather than ending its run."""
+    template = ferry_template(rubric=True).model_copy(update={"claim_criteria": criteria})
+    _capped(monkeypatch, claim_payload_bytes(FERRY_CUT, {}))
+    host, judge = toyhost_host(), FakeUnitJudge()
+
+    run = await stored_unit_run(host, template, [[RESEARCHED_CUT]], judge=judge)
+
+    (result,) = off_loop(host.storage.query_eval_results_by_run, run.id, run.scope_id)
+    units = result.unit_scores[UNIT_DIM].units
+    assert [unit.unit for unit in units] == [0, 1] and all(unit.score is None for unit in units)
+    assert all("CLAIM_TRACE_BYTES" in (unit.error or "") and "unit material" in (unit.error or "") for unit in units)
+    assert [score.dim for score in result.rubric_scores] == [CELL_DIM] and result.judge_error is None
+    assert len(judge.prompts) == 1, "the rubric's call alone was made"
+    (row,) = [row for row in result.usage if row.role == "judge"]
+    assert row.call_count == 1 and row.cost_usd == pytest.approx(0.001)
+    trace = off_loop(host.storage.load_eval_trace, result.id, run.scope_id)
+    assert trace is not None and trace.claim_evidence is None, "what the trace cannot hold is not stored"
+    assert result.claim_failures == dict.fromkeys((c.name for c in criteria), "evidence_over_cap")
+
+
+async def test_a_cut_whose_text_maps_alone_pass_the_cap_is_judged_and_stored_without_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = "The last ferry leaves at 22:10."
+    whole = (0, len(text))
+    source = TextMap(document=f"doc_{'0' * 64}", pieces=(TextMapPiece(at=whole, from_=whole, decoder="identity@1"),))
+    page = EvidenceDocument(id="timetable", provenance="case", title="Timetable", text=text, source=source)
+    mapped = FERRY_CUT.model_copy(update={"documents": (page,)})
+    assert claim_payload_bytes(mapped, {}, maps=True) > claim_payload_bytes(mapped, {}), "the control: a map is there"
+    _capped(monkeypatch, claim_payload_bytes(mapped, {}))
+    host, judge = toyhost_host(), FakeUnitJudge()
+
+    run = await stored_unit_run(host, ferry_template(), [[mapped]], judge=judge)
+
+    (result,) = off_loop(host.storage.query_eval_results_by_run, run.id, run.scope_id)
+    assert len(judge.prompts) == 2 and all(unit.score is not None for unit in result.unit_scores[UNIT_DIM].units)
+    trace = off_loop(host.storage.load_eval_trace, result.id, run.scope_id)
+    assert trace is not None and trace.claim_evidence == mapped.without_maps()

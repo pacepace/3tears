@@ -89,6 +89,7 @@ class FakeUnitJudge:
     raises_on: str | None = None
     hangs_on: str | None = None
     usd_per_call: float | None = None
+    model_name: str = UNIT_JUDGE
     prompts: list[str] = field(default_factory=list)
 
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
