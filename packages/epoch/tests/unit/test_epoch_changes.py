@@ -879,6 +879,68 @@ class TestTheQuietPass:
         finally:
             await watcher.stop()
 
+    @pytest.mark.parametrize("history", ["never_written", "aged_out"])
+    async def test_a_table_the_log_holds_no_epoch_of_is_sighted_at_start_not_an_interval_later(
+        self, bus: _Lossy, history: str
+    ) -> None:
+        """owner's ruling 2026-12-16 (cobalt dev: a fresh hub answered the access-shape prewarm 503 for about six
+        hours after every start): a table with no epoch in the log is pushed nothing by its watch, so only the quiet
+        pass sights it; the follower runs its first pass at start, not a whole interval (six hours here) later."""
+        if history == "never_written":
+            await EpochGenerationSource(bus).advance_with_change(_KEPT, [ChangedRow(ids=["k0"])])
+        else:
+            await _aged_out_once_written(bus)
+        state = await _log(bus).state()
+        assert state is not None
+        assert await EpochGenerationReader(bus).read(_TABLE) == f"{state.incarnation}:0", "the log holds no epoch of it"
+        pod = _Pod(bus, scope="fresh")
+        await pod.registry.start_invalidation_listener(pod.bus)
+        follower = TableFollower(pod.registry, pod.reader, [_TABLE])
+        assert quiet_pass_interval(state) == timedelta(hours=6)
+        follower.start()
+        try:
+            marks = pod.registry.generation_marks
+            for _ in range(100):
+                if marks.recorded(_TABLE) is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert marks.recorded(_TABLE) == f"{state.incarnation}:{state.last_seq}", (
+                "sighted at start with no write, and vouched to the log's head"
+            )
+            assert not pod.registry.behind_on(_TABLE)
+        finally:
+            await follower.stop()
+
+    async def test_a_first_pass_that_fails_is_logged_loudly_and_not_retried_before_the_interval(
+        self, bus: _Lossy, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """owner's ruling 2026-12-16: the pass at start that fails is an error in the log, and the next pass waits its
+        whole interval: no tight retry against a log that cannot be read."""
+        await EpochGenerationSource(bus).advance_with_change(_KEPT, [ChangedRow(ids=["k0"])])
+        pod = _Pod(bus, scope="fresh")
+        await pod.registry.start_invalidation_listener(pod.bus)
+        reads: list[Sequence[str]] = []
+
+        async def unreadable(tables: Sequence[str]) -> Any:
+            reads.append(tables)
+            raise GenerationUnavailableError("the epoch change log could not be read: down")
+
+        monkeypatch.setattr(pod.reader, "newest_epochs", unreadable)
+        follower = TableFollower(pod.registry, pod.reader, [_TABLE])
+        with caplog.at_level(logging.ERROR):
+            follower.start()
+            try:
+                for _ in range(100):
+                    if reads:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.2)
+            finally:
+                await follower.stop()
+        assert len(reads) == 1, "one pass at start, the next only an interval later"
+        assert any("a quiet pass failed" in r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR)
+        assert pod.registry.generation_marks.recorded(_TABLE) is None
+
     async def test_two_followers_passing_at_different_heads_hold_the_same_mark_at_their_data(self, bus: _Lossy) -> None:
         """owner's ruling 2026-12-15 (cobalt dev: two replicas at the same data held 951388 and 951416): the quiet pass
         moves each follower's walk to the head it read, and the mark at the data stays the table's newest record."""
