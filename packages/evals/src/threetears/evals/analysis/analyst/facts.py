@@ -1673,7 +1673,7 @@ def _late_touch(report_input: ReportInput, late: LateCriterion) -> _Touch:
     criterion, name = late.criterion, late.name
     # Named by what it applies to, never by its key alone: two aspects' floors would otherwise read alike.
     on = " in ".join(part for part in reversed(late_subject(report_input, late)) if part) or name
-    said = f"the {criterion}{' on ' + on if on else ''} was set after the results"
+    said = f"the {criterion.replace('_', ' ')}{' on ' + on if on else ''} was set after the results"
     keys = [f"late_criteria.{_late_name(late)}.set_at"]
     if criterion == "aspect":
         return _Touch(aspects=[a.id for a in report_input.aspects if a.asked], says=said, keys=keys)

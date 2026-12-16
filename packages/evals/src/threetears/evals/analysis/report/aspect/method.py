@@ -204,7 +204,7 @@ def _no_margin_blocks(bundle: AnalysisContextBundle) -> list[ReportBlock]:
     names = list(
         dict.fromkeys(
             tested.name
-            for family in bundle.multiple_comparisons.families
+            for family in bundle.multiple_comparisons.stated_families()
             for tested in family.comparisons
             if tested.name in catalog and tested.reading == "measure" and tested.margin_source is None
         )
@@ -435,7 +435,7 @@ def _uncarried(bundle: AnalysisContextBundle) -> list[str]:
     names = [name for name in bundle.measure_catalog if name not in carried]
     names += [
         comparison.name
-        for family in bundle.multiple_comparisons.families
+        for family in bundle.multiple_comparisons.stated_families()
         for comparison in family.comparisons
         if min(comparison.control.n_cases, comparison.contrast.n_cases) == 0
     ]

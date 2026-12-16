@@ -552,7 +552,11 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when unverifiable claims came to be re-checked on the web after the run (#1553): the
 #: action list, the input schema (its ``recheck_*`` and ``max_recheck_cost_usd`` parameters), the help index and a help
 #: page gain ``claim_recheck``. Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "5a1e4aa03f16eba25a1096d2f67e3ad2b682ba42d3365a7c2fa28b33113374ba"
+#: The evals tool moved again when an aspect's design came to declare its primary readings (#1551): the campaign
+#: actions' ``aspects`` description names ``primary_readings``, and campaign_create takes ``primary_readings`` for the
+#: aspects it adopts (its help page and input schema list it). With each of those as it was, the digest is the one
+#: before: nothing else moved. The two landed together for discodon-search-extract.25, the digest serving both.
+_EVALS_BYTES = "e67d2382197093aa70af97c5f765df824e6255a41e1dfa417a4789a680f4727b"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

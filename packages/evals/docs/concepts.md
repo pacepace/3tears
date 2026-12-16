@@ -593,7 +593,9 @@ column) is the arm's mean minus the control's, over the cases the test read: in 
 own unit otherwise. Its **interval** is where the true difference plausibly lies, widened so that every interval
 tested together holds at once, 95% of the time. The **adjusted p** (Holm's, in the folded Statistics table) is the
 p-value corrected for every comparison in its family. A separation needs that p below 0.05 and an interval that
-excludes zero. See [reading a comparison](reading-reports.md#reading-a-comparison).
+excludes zero. A design that declares its **primary readings** (`AspectDesign.primary_readings`) makes its family those
+readings alone; every other reading is read in an exploratory family, corrected on its own, shown in a table of its own
+and never part of the decision. See [reading a comparison](reading-reports.md#reading-a-comparison).
 
 #### Advice
 What to do on a comparison, said above its verdict on the first grader's reading: `switch` to the candidate once the

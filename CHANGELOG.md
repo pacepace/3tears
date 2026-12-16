@@ -117,6 +117,35 @@ the spread. A re-grade (`result_regrade_claims`) searches nothing: it re-reads t
 claim-order step chose, so its cell keeps that sampling, and its stored-web readings pool only with other re-graded
 cells.
 
+### evals: a design declares the readings its question is decided on (#1551)
+
+**Added:** `AspectDesign.primary_readings` (durable minor 17.17): the readings a campaign's question is decided on on
+an aspect, declared with the question, each a measure by its key, a goal-state check by its verbatim text, a judged
+dimension by its name, or `passed` for the overall pass rate. The aspect's decision family
+(`multiple_comparisons.families`, `ComparisonFamily.primary_readings`) is then those readings alone, Holm-corrected
+together, the pass rate in it only where named; every other reading the question's axes cover is read in
+`MultipleComparisons.exploratory`, corrected by Holm's method as a family of its own at the same α, labelled
+exploratory (`reading_scope.exploratory_measures`, `exploratory_dimensions`), shown on the aspect page in its own
+table (`exploratory_comparisons`) with its disclosure, and read by no verdict, gate, first screen or call. A primary
+reading no contrast carried is named in the decision family's disclosure. Each is timed as the aspect's bars are, at
+its `asked_at`, and named as a late criterion of the new kind `primary_reading` where that is after the aspect's first
+result; it still scopes the family (disclosed, never enforced). The declaration gate refuses a name that no family on
+the asked axes could hold (unknown, no better end, text or categorical, a per-label classifier statistic, a guardrail,
+or off the asked axes), listing the names offered, and refuses primary readings on a campaign asking no question. The
+MCP `campaign_create` and `campaign_update` `aspects` description names the field.
+
+Set on a finished round: `create_campaign` and MCP `campaign_create` take `primary_readings` (an adopted aspect's
+label to its readings) beside `aspects_from`, as `margins` is taken. The readings are set on the adopted aspect's
+design and dated now in the new `Aspect.primary_readings_declared_at` (`AspectDeclaration.primary_readings_declared_at`
+in the bundle), so only they are named late where results were already stored; the adopted aspect keeps its
+`asked_at`, the decision family narrows to them, and the source campaign is left as it was. A name the aspect cannot
+decide on, an aspect not adopted, or one declaring no design is refused.
+
+**Consumers:** nothing changes for a design declaring none: it is stored, fingerprinted and read byte for byte as
+before, and the bundle shape stays 66. A reader matching `LateCriterion.criterion` exhaustively adds
+`primary_reading`. A 17.16 build reads a campaign declaring primary readings keeping them opaquely, and reads its
+family as it did before the field.
+
 ### evals: the control run twice, read against itself as an A/A check (#842)
 
 **Added:** an arm can be set up twice in one campaign and its second set-up read against its first as a check of the

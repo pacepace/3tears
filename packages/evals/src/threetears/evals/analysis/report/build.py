@@ -380,7 +380,11 @@ def _page(
     contrasts_read = contrast_verdicts(bundle, surface, arm_labels=arm_labels, forms=forms)
     # The readings no declared question asked about are said with what was not tested, after what code says there.
     noted = _question_blocks(bundle)
-    contrasts = _contrast_blocks(bundle, surface, contrasts_read, guardrails_read, charts, names, rulers, forms)
+    # The leads beside declared primary readings, for their own table: no verdict line reads one.
+    leads_read = contrast_verdicts(bundle, surface, arm_labels=arm_labels, forms=forms, exploratory=True)
+    contrasts = _contrast_blocks(
+        bundle, surface, contrasts_read, guardrails_read, charts, names, rulers, forms, leads_read
+    )
     contrasts += _bar_blocks(surface, bars_read, rulers, forms)
     notes = [block for block in contrasts if block.section == "methods"]
     contrasts = [block for block in contrasts if block.section != "methods"]

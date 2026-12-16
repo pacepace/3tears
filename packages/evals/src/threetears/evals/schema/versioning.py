@@ -1294,7 +1294,19 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   bundle's fingerprint at the time), one per arm at most. A disposition removes no arm from any reading, so an older
 #:   build reading none reads the same campaign and the same readings, its pages leaving the decisions unsaid.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 16
+#: - **v17.17** — an aspect's design may declare the readings its question is decided on:
+#:   ``AspectDesign.primary_readings`` (reading names, each once, default empty), set with the aspect's question as its
+#:   bars are. Written only when stated, so a design stating none is stored, keyed and fingerprinted exactly as v17.16
+#:   stored it, and every campaign stored before reads as stating none: its decision family is every reading on its
+#:   asked axes, as before. With it stated, the aspect's decision family is those readings alone and every other
+#:   reading on the asked axes is read in an exploratory family of its own; neither is in a variant key or a
+#:   measurement context. Primary readings set on an aspect a create adopts (its ``primary_readings``, beside
+#:   ``margins``) are dated then, in ``Aspect.primary_readings_declared_at`` (default None, written only when set), as a
+#:   margin added at adoption is in ``margin_declared_at``; None reads as declared with the aspect (``asked_at``). A
+#:   v17.16 build reading a campaign at this minor keeps both fields opaquely, writes them back, and reads the aspect's
+#:   family as it did before the field.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 17
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

@@ -378,8 +378,11 @@ ASPECTS_DESCRIPTION = (
     "lever or open-family member this host declares; reader_name, what every page calls the lever, omitted takes the "
     "name the host declares for it), held_fixed ({stimulus: controlled|uncontrolled, stimulus_reason "
     "(required when uncontrolled), apparatus: commissioned|witnessed}), and optionally merit_axes, bars "
-    "([{measure_id, threshold, direction}], no looser than the registered ones), guardrail_margins, merit_priority and "
-    "intended_repetitions. margin, in points of a 0-100 pass rate, is how far a candidate may fall below the control "
+    "([{measure_id, threshold, direction}], no looser than the registered ones), guardrail_margins, merit_priority, "
+    "intended_repetitions and primary_readings ([reading, ...]: the readings the question is decided on, declared "
+    "before the results, each a measure key, a goal-state check's verbatim text, a judged dimension or passed for the "
+    "pass rate, on an asked merit axis; the decision family is then those alone, every other reading is reported as "
+    "exploratory under its own correction, and one declared after the first result is named as set late). margin, in points of a 0-100 pass rate, is how far a candidate may fall below the control "
     "there before it is shown worse: optional and never assumed, it makes a question of a control a non-inferiority "
     "one, a question without it is a superiority question read against zero, and a campaign naming no control never "
     "states one (it holds its arms to bars). template_id "
@@ -401,6 +404,15 @@ FLOORS_DESCRIPTION = (
 MARGINS_DESCRIPTION = (
     "An adopted aspect's label to its margin, in points of a 0-100 pass rate, more than 0 and less than 100: a margin "
     "declared at adoption, carrying the time it was added."
+)
+
+#: What primary readings given at adoption are, said once.
+PRIMARY_READINGS_DESCRIPTION = (
+    "An adopted aspect's label to its primary readings ([reading, ...], as an aspect's design names them): set on the "
+    "aspect's design at adoption, so the question is decided on those readings alone and every other reading is "
+    "reported as exploratory, carrying the time they were set. Set after the aspect's first stored result, each is "
+    "named as set late; the adopted aspect keeps its own times. A reading the aspect's asked axes cannot decide on is "
+    "refused, listing the ones offered."
 )
 
 #: What adopting another campaign's aspects means, said once.
@@ -477,6 +489,7 @@ class CampaignDefinition(EvalBaseModel):
     aspects: list[dict[str, Any]] = Field(default_factory=list, description=ASPECTS_DESCRIPTION)
     floors: list[dict[str, Any]] = Field(default_factory=list, description=FLOORS_DESCRIPTION)
     margins: dict[str, Margin] = Field(default_factory=dict, description=MARGINS_DESCRIPTION)
+    primary_readings: dict[str, list[str]] = Field(default_factory=dict, description=PRIMARY_READINGS_DESCRIPTION)
     aspects_from: list[str | dict[str, str]] = Field(default_factory=list, description=ASPECTS_FROM_DESCRIPTION)
     exploratory: bool = Field(default=False, description=EXPLORATORY_DESCRIPTION)
 

@@ -443,8 +443,8 @@ def late_id(late: LateCriterion) -> str:
 
 
 def late_subject(report_input: ReportInput, late: LateCriterion) -> tuple[str | None, str | None]:
-    """What a late criterion applies to: the aspect a floor is read on and the reading it names, or the measure a bar
-    or a guardrail names.
+    """What a late criterion applies to: the aspect a floor is read on and the reading it names, or the measure a bar,
+    a primary reading or a guardrail names.
 
     A floor carries its aspect and reading beside its key, so nothing is parsed out of the key, whose parts may hold a
     slash. An input built before a floor carried them names the floor's aspect by the aspect its reads are on, and no
@@ -460,7 +460,7 @@ def late_subject(report_input: ReportInput, late: LateCriterion) -> tuple[str | 
         if late.aspect is not None:
             return late.aspect, late.reading
         return next((read.aspect for read in report_input.floors if read.floor == late.name), None), None
-    if late.criterion in ("bar", "guardrail"):
+    if late.criterion in ("bar", "primary_reading", "guardrail"):
         return None, late.name
     return None, None
 

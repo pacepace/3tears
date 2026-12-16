@@ -280,9 +280,10 @@ def _contrast_blocks(
     names: dict[str, ArmName],
     rulers: Rulers,
     forms: PageForms,
+    leads_read: Sequence[Verdict] = (),
 ) -> list[ReportBlock]:
     """The contrasts against the control, their charts, the guardrails, and the readings by stratum and label, in the
-    page's ``forms``.
+    page's ``forms``; the leads beside declared primary readings (``leads_read``) in a table of their own.
 
     Engine text that explains how they were tested goes to the methods' closed ``Disclosures`` fold.
     """
@@ -290,7 +291,7 @@ def _contrast_blocks(
     blocks: list[ReportBlock] = []
     blocks.extend(_self_judging_blocks(bundle, surface, arm))
     blocks.extend(_guardrail_standing_blocks(bundle, arm))
-    blocks.extend(_comparison_blocks(bundle, surface, contrasts_read, charts, arm, rulers, forms))
+    blocks.extend(_comparison_blocks(bundle, surface, contrasts_read, charts, arm, rulers, forms, leads_read))
     blocks.extend(_readings_blocks(bundle, surface, names, rulers, forms))
     blocks.extend(_guardrail_blocks(surface, bundle.guardrails, guardrails_read, rulers, forms))
     blocks.extend(
