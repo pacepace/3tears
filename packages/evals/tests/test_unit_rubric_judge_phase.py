@@ -160,12 +160,16 @@ def test_every_units_call_is_priced_into_the_phases_one_hold() -> None:
 @pytest.mark.parametrize(
     "cut", [FERRY_CUT, FERRY_CUT.model_copy(update={"unit_material": "Research: the 22:10 is last."})]
 )
-def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_unit(cut: ClaimEvidence) -> None:
+@pytest.mark.parametrize("subject", [None, "The ferry desk's assistant."])
+def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_unit(
+    cut: ClaimEvidence, subject: str | None
+) -> None:
     """Calibrated through judge cases like any dimension: a case whose output is one unit as its judge reads it, over the
-    the case material it is read against (the cell's, its unit material joined), is keyed to the same label and asked by the same config as the run's call on that unit."""
+    case material it is read against (the cell's, its unit material joined) and the cell's subject, is keyed to the same
+    label and asked by the same config as the run's call on that unit."""
     template = ferry_template()
     service = unit_judge_service(FakeUnitJudge())
-    evidence = CASE_EVIDENCE
+    evidence = CASE_EVIDENCE.model_copy(update={"subject": subject})
     run_call = service.unit_requests(
         template.unit_rubric,
         JudgeContext(
@@ -184,6 +188,7 @@ def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_un
         UNIT_DIM,
         output=read.artifact,
         case_material=read.case_material,
+        subject=read.subject,
         expected="fail",
         note="noon is not the last ferry",
         author="rater@example.org",
