@@ -704,7 +704,8 @@ def test_a_reset_files_bytes_are_bounded_by_the_rows_its_transaction_wrote(tmp_p
 
 def test_every_reason_delta_range_keys_waits_for_is_an_exported_constant() -> None:
     """a reader tells a wait's reason by name (the reports' ``moved_keys`` passes ``owed`` and ``log_restoring``,
-    stops at ``unconfirmed``; ``list_not_started``, a list its writer has not begun, joins them), so every ``why`` a
+    stops at ``unconfirmed``; ``list_not_started``, a list its writer has not begun, and ``list_not_reached``, a list
+    whose tail the walk cannot vouch within a bound, join them), so every ``why`` a
     ``wait`` answer carries is a constant ``epoch_change`` exports, never a bare literal: a new wait reason cannot be
     added without a name a consumer can import. Read from the function's own source, so a new
     ``DeltaRangeKeys(outcome="wait", ...)`` is held to it as soon as it is written."""
@@ -730,9 +731,10 @@ def test_every_reason_delta_range_keys_waits_for_is_an_exported_constant() -> No
             assert isinstance(leaf, ast.Name), f"a wait's why is a named constant, not {ast.unparse(leaf)}"
             assert leaf.id in epoch_change.__all__, f"{leaf.id} is exported by epoch_change"
             named.add(leaf.id)
-    assert named == {"LIST_NOT_STARTED", "LOG_RESTORING", "OWED_WAIT", "UNCONFIRMED_WAIT"}
+    assert named == {"LIST_NOT_STARTED", "LIST_NOT_REACHED", "LOG_RESTORING", "OWED_WAIT", "UNCONFIRMED_WAIT"}
     assert {getattr(epoch_change, name) for name in named} == {
         "list_not_started",
+        "list_not_reached",
         "log_restoring",
         "owed",
         "unconfirmed",

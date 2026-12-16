@@ -29,6 +29,7 @@ from threetears.core.frozen_state import frozen, with_entries, with_entry, witho
 from threetears.core.collections.invalidation_rows import InvalidatedRows, key_batch, row_ids
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.epoch_change import (
+    LIST_NOT_REACHED,
     LIST_NOT_STARTED,
     LOG_RESTORING,
     RECORD_DROPPED,
@@ -130,12 +131,14 @@ OWED_FILE_WAIT: Final = "owed_file"
 
 #: the reasons a catch-up from the durable list (:meth:`CollectionRegistry.catch_up_from_list`) waits on, reading the
 #: list again next pass, rather than recovering the table: the writer has not begun this log's list yet, the log is
-#: being restored from the mark's own, the log moved under the walk after the list's end, or a file the list names is
-#: owed by its table's owner and not written yet (as the log's walk waits on it). Every other reason the list gives
+#: being restored from the mark's own, the log moved under the walk after the list's end, the list has not reached the
+#: mark and the log's tail past it cannot be vouched within a bounded walk (the writer's next round lists it), or a file
+#: the list names is owed by its table's owner and not written yet (as the log's walk waits on it). Every other reason
+#: the list gives
 #: (before its start, a gap, thinned, no list, the log let go past the list's end, another log with no lineage, a record
 #: naming no file, a file not on the volume or unreadable that is not a failed load request's, a list disagreeing with
 #: the mark) is a recovery from the writer's full, as an aged-out table always was
-_LIST_WAITS: Final = frozenset({LIST_NOT_STARTED, LOG_RESTORING, "record_missing", OWED_FILE_WAIT})
+_LIST_WAITS: Final = frozenset({LIST_NOT_STARTED, LIST_NOT_REACHED, LOG_RESTORING, "record_missing", OWED_FILE_WAIT})
 
 
 @dataclass(frozen=True, slots=True)

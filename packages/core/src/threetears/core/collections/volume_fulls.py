@@ -182,6 +182,7 @@ __all__ = [
     "fingerprint_comparable",
     "fingerprint_kinds",
     "fingerprint_sum",
+    "every_full_data_mark",
     "full_data_marks",
     "full_table_floor",
     "other_columns_parts",
@@ -1972,24 +1973,51 @@ def full_data_marks(root: str, tables: tuple[str, ...]) -> tuple[tuple[str | Non
     :return: per table, in order, its floor and data mark
     :rtype: tuple[tuple[str | None, str | None], ...]
     """
+    manifest = _readable_full_manifest(root)
+    return tuple(_data_mark_of(manifest, table) for table in tables)
+
+
+def every_full_data_mark(root: str) -> tuple[tuple[str, str | None, str | None], ...]:
+    """every table's floor and data mark in the current full (:func:`full_data_marks`, each table the manifest holds):
+    ``(table, floor, data mark)``; nothing when no full is published or the current manifest does not read back. A
+    worker's job (blocking): the manifest's JSON is decoded there and only these triples come back, one a table of the
+    full (tens, never rows).
+
+    What a move's checks read once (``delta_list.QuietSpans.full_data_marks``): every refused cut of a move asks the
+    same manifest, so one decode answers them all, whatever tables each asks.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :return: per table of the full, its floor and data mark
+    :rtype: tuple[tuple[str, str | None, str | None], ...]
+    """
+    manifest = _readable_full_manifest(root)
+    if manifest is None:
+        return ()
+    return tuple((table, *_data_mark_of(manifest, table)) for table in sorted(manifest.tables))
+
+
+def _readable_full_manifest(root: str) -> FullManifest | None:
+    """the current full manifest, None when none is published or it does not read back. Blocking."""
     try:
-        manifest = current_full_manifest(Path(root))
+        return current_full_manifest(Path(root))
     except OSError, ValueError, KeyError:
         # NOSILENT: a manifest that cannot be read vouches nothing, and the check that asked refuses loudly (its
         # WARNING and refused-fulls count)
-        manifest = None
-    marks: list[tuple[str | None, str | None]] = []  # function-local
-    for table in tables:
-        entry = None if manifest is None else manifest.tables.get(table)
-        floor: str | None = None
-        if entry is not None:
-            try:
-                floor = full_table_floor(table, entry)
-            except ValueError:
-                # NOSILENT: versions that are no tokens, or of two incarnations, name no floor: nothing vouched
-                floor = None
-        marks.append((floor, None if entry is None or floor is None else entry.data_at(floor)))
-    return tuple(marks)
+        return None
+
+
+def _data_mark_of(manifest: FullManifest | None, table: str) -> tuple[str | None, str | None]:
+    """``table``'s floor in ``manifest`` and its data mark for that floor; ``(None, None)`` where it vouches nothing."""
+    entry = None if manifest is None else manifest.tables.get(table)
+    floor: str | None = None
+    if entry is not None:
+        try:
+            floor = full_table_floor(table, entry)
+        except ValueError:
+            # NOSILENT: versions that are no tokens, or of two incarnations, name no floor: nothing vouched
+            floor = None
+    return floor, None if entry is None or floor is None else entry.data_at(floor)
 
 
 def claimed_holding(root: Path) -> tuple[int, int] | None:

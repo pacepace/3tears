@@ -207,6 +207,7 @@ __all__ = [
     "EpochChangeReader",
     "EpochLogExtent",
     "EpochLogNewest",
+    "LIST_NOT_REACHED",
     "LIST_NOT_STARTED",
     "LOG_RESTORING",
     "OWED_WAIT",
@@ -274,6 +275,17 @@ LOG_RESTORING: Final = "log_restoring"
 #: writer begins it at its next round, and the same read then gives the range. Told apart from ``no_list`` (the table no
 #: writer has ever listed: final) by the table's list directory, by name (``delta_list``, "No list yet")
 LIST_NOT_STARTED: Final = "list_not_started"
+
+#: the reason a range read by list position (``delta_list.delta_file_ranges_at``, ``delta_list.delta_list_position``,
+#: ``delta_list.delta_list_past``) answers when the walk of the log's tail past the writer's list stopped short of a
+#: quiet mark (a record of another table) with the table written again past it, and the second walk that would vouch
+#: nothing of the table lay between is more than ``delta_list._WALKED_SPAN`` records to read: a wait, never final. The
+#: writer's next list round lists the table's records to its generation (its newest record, past the mark), and the same
+#: read then reads the span from the list by key, with no walk; a record the log really dropped there is the list's gap
+#: (``list_gap``), as before. WHY (cobalt dev 2026-12-16): that second walk ran from the writer's reach to the table's
+#: newest whatever the span, after an idle or restarted writer the ~100k cleanup records from :945032 to :1050406
+#: (~64 MiB a pod over NATS), which tripped NATS' slow-consumer limit on both pods
+LIST_NOT_REACHED: Final = "list_not_reached"
 
 #: the reason the epoch log's walk (``threetears.epoch.EpochGenerationReader.changes_after``) answers when it stopped
 #: short of the generation read under the mark's own incarnation, the log's front not past the mark: a record of the
@@ -1650,11 +1662,13 @@ class DeltaRangeKeys:
         is the whole change; ``unknown``: some are not (the reader starts again from a full of the table); ``wait``: a
         record names its file unconfirmed and nothing has confirmed or superseded it yet, so no reader may pass it; or
         the reader's log is still being restored (:data:`LOG_RESTORING`); or the writer has not begun the table's list
-        of the reader's log yet (:data:`LIST_NOT_STARTED`). A wait's ``why`` is always one of :data:`LIST_NOT_STARTED`,
-        :data:`LOG_RESTORING`, :data:`OWED_WAIT` and :data:`UNCONFIRMED_WAIT`, never a bare literal
+        of the reader's log yet (:data:`LIST_NOT_STARTED`); or its list has not reached the reader's position and the
+        log's tail cannot be vouched within a bounded walk (:data:`LIST_NOT_REACHED`). A wait's ``why`` is always one of
+        :data:`LIST_NOT_STARTED`, :data:`LIST_NOT_REACHED`, :data:`LOG_RESTORING`, :data:`OWED_WAIT` and
+        :data:`UNCONFIRMED_WAIT`, never a bare literal
     :ivar why: what decided it (``aged_out``, ``incomplete``, ``reset``, ``no_file``, ``file_unread``,
         ``recreated_partial``, ``unnamed_reach``, ``unconfirmed``, ``owed``, ``log_restoring``,
-        ``list_not_started``); None when known.
+        ``list_not_started``, ``list_not_reached``); None when known.
         ``recreated`` is no longer
         answered (plan T8): a recreated file names its commit's keys
     :ivar token: the epoch whose record decided it; None when known, or when the range itself did
@@ -1677,6 +1691,9 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
       lands;
     - the range is ``incomplete`` because the table's writer has not begun its list of the reader's log yet
       (:data:`LIST_NOT_STARTED`): wait, why ``list_not_started``; the writer's next round begins it;
+    - the range is ``incomplete`` because the writer's list has not reached the reader's position and the log's tail
+      past it cannot be vouched within a bounded walk (:data:`LIST_NOT_REACHED`): wait, why ``list_not_reached``; the
+      writer's next round lists it;
     - the range is otherwise not ``complete`` (``aged_out``, ``incomplete``): unknown, a record may be missing;
     - a record superseded within the range (a load's intent, :attr:`DeltaFileRecord.superseded`) is skipped: the later
       record naming its file carries it; quiet-time cleanup's (:attr:`DeltaFileRecord.cleanup`) is skipped: it moves
@@ -1744,6 +1761,10 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
             # the writer lists the table and has not begun this log's list: its next round does, and the same range
             # read then gives the range (delta_list), so this is a wait, never unknown
             return DeltaRangeKeys(outcome="wait", why=LIST_NOT_STARTED, token=span.first_missing)
+        if span.reason == LIST_NOT_REACHED:
+            # the writer's list has not reached the reader's position, and vouching the log's tail would walk more than
+            # a bounded span: its next round lists it, and the same range read then gives the range, a wait
+            return DeltaRangeKeys(outcome="wait", why=LIST_NOT_REACHED, token=span.first_missing)
         return DeltaRangeKeys(outcome="unknown", why=span.outcome)
     for record in span.records:
         if record.superseded or record.cleanup:

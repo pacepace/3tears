@@ -254,6 +254,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 
 import pyarrow as pa
@@ -315,7 +316,7 @@ from threetears.core.collections.moved_rows import (
     RowsVerdict,
     moved_rows,
 )
-from threetears.core.collections.volume_fulls import full_data_marks
+from threetears.core.collections.volume_fulls import every_full_data_mark, full_data_marks
 from threetears.core.coordination import KVLease
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.process_workers import ProcessWorkers
@@ -2185,7 +2186,7 @@ async def check_full(
         )
         floor = {table: above for table, above in floor.items() if table not in quiet}
         if floor and list_root is not None and list_workers is not None:
-            floor = await _past_the_data_marks(floor, pins, list_root, list_workers)
+            floor = await _past_the_data_marks(floor, pins, list_root, list_workers, spans)
     if floor:
         cut = CutKey(spec.set_name, spec.cut)
         _REFUSED_FULLS.inc()
@@ -2197,7 +2198,11 @@ async def check_full(
 
 
 async def _past_the_data_marks(
-    floor: Mapping[str, str], pins: Mapping[str, RecordedPosition], root: Path, workers: ProcessWorkers
+    floor: Mapping[str, str],
+    pins: Mapping[str, RecordedPosition],
+    root: Path,
+    workers: ProcessWorkers,
+    spans: QuietSpans | None = None,
 ) -> dict[str, str]:
     """of the tables the quiet rule refused, those the writer's data mark in the current full does not vouch for:
     a table is let through when its floor there is of the pin's incarnation, at or past the set's floor, and its data
@@ -2212,7 +2217,10 @@ async def _past_the_data_marks(
     refusal ends at the writer's next quiet move of the table at the latest.
 
     Reads, only on this refusing path, by name: the current full manifest, in a worker that hands back each table's
-    floor and data mark alone (``volume_fulls.full_data_marks``). Nothing that grows with the span.
+    floor and data mark alone (``volume_fulls.full_data_marks``). Nothing that grows with the span. Given the move's
+    ``spans``, the manifest is read once a move, every table's pair (``volume_fulls.every_full_data_mark``: one a
+    table of the full), and every refused check of the move answered from that read (``QuietSpans.full_data_marks``):
+    a move stranded on a span nothing else answers decodes the manifest once, never once a refused cut.
 
     :param floor: per refused table, the set's floor
     :ptype floor: Mapping[str, str]
@@ -2222,11 +2230,24 @@ async def _past_the_data_marks(
     :ptype root: Path
     :param workers: the process workers the manifest is read in
     :ptype workers: ProcessWorkers
+    :param spans: the caller's move's answers, which hold its one read of the manifest; None reads it for this check
+    :ptype spans: QuietSpans | None
     :return: the tables still refused, with their floor
     :rtype: dict[str, str]
     """
     names = tuple(floor)
-    marks = await workers.run(full_data_marks, str(root), names)
+    if spans is None:
+        marks = await workers.run(full_data_marks, str(root), names)
+    else:
+
+        async def every_mark() -> Mapping[str, tuple[str | None, str | None]]:
+            # read-only: the move's askers share it
+            return MappingProxyType(
+                {table: (at, data) for table, at, data in await workers.run(every_full_data_mark, str(root))}
+            )
+
+        known = await spans.full_data_marks(str(root), every_mark)
+        marks = tuple(known.get(table, (None, None)) for table in names)
     held: dict[str, str] = {}  # function-local
     for table, (at, data) in zip(names, marks, strict=True):
         pin, above = pins[table], RecordedPosition.parse(floor[table])
