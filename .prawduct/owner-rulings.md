@@ -852,3 +852,7 @@ git-tidy` lists are deleted now. (3) The testament-cache causes are worked as on
 measurement, after #1558 lands, starting with trafilatura's clock read in `set_date_params`. (4) The flaky
 `test_tools_for.py::TestEachCallerIsServedItsOwnTools::test_two_callers_are_listed_their_own_tools[stateless-2025-11-25]`
 gets its own backlog item. Separately, Discodon's pin move to .25 is the owner's go in Discodon's own session.
+
+**2026-12-16 (merged remote branches deleted).** Asked whether the merged branches on origin that `prawduct-hook
+git-tidy` lists (38 when asked, each reachable from `origin/evals/main`) are deleted too, the owner: "Yes tidy". Covers
+merged branches only; a branch tidy cannot prove merged stays.
