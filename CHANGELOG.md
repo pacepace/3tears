@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### observe: a stall's thread stacks no longer leave every thread's frames in a reference cycle
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16: reports pods printed "Exception ignored while finalizing file
+<_io.BytesIO>: BufferError: Existing exports of data: object cannot be re-sized" at 04:35:01Z, during a 219 s
+browser-files move of 317 worker jobs, and 04:36:02Z). `LoopWatchdog`'s stall line read every thread's frames
+(`sys._current_frames()`), a dict holding the watchdog's own frame, whose caller's frame held the dict: a cycle only a
+full collection freed, keeping every thread's frame read with the locals it had when it returned. A pool's feeder
+thread caught mid-send kept its pickled call's `memoryview` over a `BytesIO` (`Connection._send`'s `buf`), which the
+collector could not close. The dict is now let go as the line is made; the line is unchanged.
+
 ### core: a full's check against a set position lifted to a quiet head judges as the data marks do
 
 **Fixed** (owner-approved, cobalt dev 2026-12-16: demographic_analysis and race_detail's set positions lifted to a
