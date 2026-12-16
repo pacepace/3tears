@@ -1549,6 +1549,10 @@ class DeltaFolds:
         #: once both fulls' floors of its table are at or past it and every copy is too (:meth:`_delete_covered`).
         #: A read-only snapshot replaced whole
         self._owed_at: Mapping[str, str] = MappingProxyType({})
+        #: each table whose owed files on the volume the quiet pass looked at this holding (:meth:`_place_owed_left`):
+        #: None when none was left unplaced (never looked at again this holding), else the floor, as a token, the
+        #: leftovers were judged at (their list read again only once the floor moved). A read-only snapshot
+        self._owed_looked: Mapping[str, str | None] = MappingProxyType({})
         #: each table whose list showed a record that is not cleanup's past its full's floor, onto that floor: the quiet
         #: pass reads its list again only once the floor moved (:meth:`_listed_quiet`). A read-only snapshot
         self._listed_written: Mapping[str, str] = MappingProxyType({})
@@ -2196,6 +2200,9 @@ class DeltaFolds:
         self._unread = MappingProxyType({})
         self._vouched_floors = MappingProxyType({})
         self._judged_floors = MappingProxyType({})
+        # every table's owed files on the volume are looked at again by the quiet pass the rounds run right after this
+        # start (_place_owed_left): another holding may have left some since
+        self._owed_looked = MappingProxyType({})
         # each table's list as this writer last wrote it, and its point, end with the holding too: another holding
         # (another pod on the volume) may have added to the list since, so each table's head is read again from the
         # volume by name at its first list round of this holding (_advance_list). Cost: one head read (and one reach
@@ -3867,6 +3874,10 @@ class DeltaFolds:
         )
         if not judged:
             return
+        # the tables' owed files on the volume, listed BEFORE the log's head is read below: an owed file is written by
+        # its owner only after it read the record naming it, so every file listed here has its record at or before
+        # that head, and the walk up to it would name it were the record past the full's floor (_place_owed_left)
+        owed_left = await self._owed_on_volume(judged)
         try:
             # each table judged by its newest record that is not quiet-time cleanup's, where the log says it (the same
             # keyed reads): a cleanup record changes nothing a reader sees, so it never makes a table written. WHY
@@ -3896,6 +3907,9 @@ class DeltaFolds:
             if name not in self._fresh and name not in self._recover and name not in self._fileless
         )
         busy = tuple(name for name in judged if self._unfolded_or_in_flight(name))
+        # placed at the floor this pass judges from, before the pass moves it: the previous full keeps that floor, so
+        # both fulls hold the file as soon as the pass publishes
+        await self._place_owed_left(owed_left, judged, f"{state.incarnation}:{state.last_seq}")
         listed = await self._listed_quiet(state, newest, judged, busy)
         asked, self._quiet_asked = self._quiet_asked, frozenset()
         try:
@@ -4671,6 +4685,113 @@ class DeltaFolds:
                 known[file] = token
         if known != self._owed_at:
             self._owed_at = MappingProxyType(known)
+
+    async def _owed_on_volume(self, judged: Sequence[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """the owed files (``owed-<uuid7 hex>``) on the volume of each of ``judged`` whose owed files the quiet pass
+        looks at (:meth:`_place_owed_left`): not looked at yet this holding, or with leftovers not placed. Nothing when
+        the fold keeps its files (decision 51: an owed file is kept like any delta file).
+
+        Read: one listing of each such table's own directory, by name (``<table>/owed-*.arrow``), off the event loop;
+        no file opened, no row read. Under ``retention="delete"`` that directory holds only the delta files no full
+        covers yet and these, a handful; a table placed in full is not listed again this holding.
+
+        :param judged: the tables the quiet pass judges
+        :ptype judged: Sequence[str]
+        :return: each looked-at table with its owed files (none for a table with none)
+        :rtype: tuple[tuple[str, tuple[str, ...]], ...]
+        :raises OSError: never: a volume that fails the listing is logged, and those tables are looked at next pass
+        """
+        if self.retention != "delete":
+            return ()
+        looked = self._owed_looked
+        look = tuple(name for name in judged if name not in looked or looked[name] is not None)
+        if not look:
+            return ()
+        try:
+            return await asyncio.to_thread(_owed_files_of, self.root, look)
+        except OSError as error:
+            # NOSILENT: logged; nothing placed, so nothing deleted, and the next quiet pass lists again
+            log.warning(
+                "the writer's quiet pass could not list tables' owed files on the volume; it lists again next pass",
+                extra={"extra_data": {"tables": list(look[:20]), "error": repr(error)}},
+            )
+            return ()
+
+    async def _place_owed_left(
+        self, owed_left: Sequence[tuple[str, tuple[str, ...]]], judged: Sequence[str], head: str
+    ) -> None:
+        """place each owed file on the volume (``owed_left``, :meth:`_owed_on_volume`) that no record walk of this
+        holding placed, by the rule a recovery places its own (:meth:`_owed_resets_past`): one the log's walk, or the
+        durable list, from the full's floor up to ``head`` does not name is held by the full, placed at the floor; one
+        it names as a reset's clear is placed at its record. :meth:`_delete_covered` then deletes it once both fulls'
+        floors and every copy are past it. A span the walk and the list cannot cover places nothing: the file is kept
+        (never deleted on a guess), its table read again only once its floor moves.
+
+        WHY (2026-12-16 cobalt dev: ``lsf_projections/owed-01a2771256627783991d9eb66a3becd9.arrow``, its record
+        ``:941718``, the full's floor ``:942421``): only a record walk placed an owed file (the start's, the list round's,
+        a recovery's), and none walks below the floor. Once the quiet pass moved a full whose log had aged past its
+        floor, no recovery ran, so an owed file listed below it was never placed and never deleted; it sat on the volume
+        (an owed file carries no write version, so no full covers it by its name). Prod's older release likely left the
+        same.
+
+        Reads, by key, only for a table with an owed file on the volume not placed: the table's walk past its floor to
+        ``head`` (the log's records of that table, or the list's blocks from the floor's place, ``ceil(R / 128) + 1`` for
+        R entries, in a worker), never below the floor. ``head`` is read after the files were listed, so each file's
+        record is at or before it (an owed file is written only after its record was read).
+
+        :param owed_left: each looked-at table and its owed files on the volume
+        :ptype owed_left: Sequence[tuple[str, tuple[str, ...]]]
+        :param judged: the tables the pass still judges (none owed a rebuild or a recovery: those place their own)
+        :ptype judged: Sequence[str]
+        :param head: the log's head the pass read, after the listing
+        :ptype head: str
+        :return: nothing
+        :rtype: None
+        """
+        if not owed_left:
+            return
+        current = await acurrent_full_manifest(self.root)
+        if current is None:
+            return
+        still = frozenset(judged)  # function-local: read-only
+        for name, files in owed_left:
+            if name not in still:
+                continue
+            left = tuple(file for file in files if file not in self._owed_at)
+            if not left:
+                self._owed_looked = with_entry(self._owed_looked, name, None)
+                continue
+            entry = current.tables.get(name)
+            floor = entry.floor() if entry is not None else None
+            if floor is None:
+                continue
+            at = f"{floor[0]}:{floor[1]}"
+            if self._owed_looked.get(name) == at:
+                continue  # judged at this floor already: read again once it moves
+            try:
+                await self._owed_resets_past(name, head, left)
+            except GenerationUnavailableError as error:
+                # NOSILENT: logged; nothing placed, so the files are kept, and the next quiet pass reads again
+                log.warning(
+                    "the writer's quiet pass could not walk the log past a table's floor to place its owed files; kept",
+                    extra={"extra_data": {"table": name, "floor": at, "files": list(left[:20]), "error": str(error)}},
+                )
+                continue
+            unplaced = tuple(file for file in left if file not in self._owed_at)
+            self._owed_looked = with_entry(self._owed_looked, name, at if unplaced else None)
+            log.info(
+                "owed delta files left on the volume placed by the full's floor: each is deleted once both fulls and "
+                "every copy are past it; any left unplaced are kept",
+                extra={
+                    "extra_data": {
+                        "table": name,
+                        "floor": at,
+                        "upto": head,
+                        "placed": [file for file in left if file not in unplaced][:20],
+                        "kept": list(unplaced[:20]),
+                    }
+                },
+            )
 
     async def _held_past(self, *, changes: EpochChangeReader | None, name: str, start: str, token: str) -> bool:
         """walk ``name``'s records from ``start`` to ``token`` once more, after a restored record's recovery read its
@@ -7978,11 +8099,38 @@ def _is_owed_name(file: str) -> bool:
     return PurePosixPath(file).name.startswith("owed-") and delta_file_version(file) is None
 
 
+def _owed_files_of(root: Path, tables: Sequence[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """each of ``tables`` with its owed files (``<table>/owed-<uuid7 hex>.arrow``) on the volume; blocking.
+
+    Read: one listing by name of each table's own directory, matching ``owed-*.arrow``; no file opened. A name starting
+    with a dot (a file being written) never matches.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param tables: the tables
+    :ptype tables: Sequence[str]
+    :return: each table with its owed files, under the root (none for a table with none or no directory)
+    :rtype: tuple[tuple[str, tuple[str, ...]], ...]
+    :raises OSError: when the volume fails a lookup with anything but "not there"
+    """
+    found: list[tuple[str, tuple[str, ...]]] = []
+    for table in tables:
+        directory = root / table
+        # by the volume's answer alone (volume_lookup): a volume error is raised, never read as no file
+        if not directory_on_volume(directory):
+            found.append((table, ()))
+            continue
+        files = (f"{table}/{path.name}" for path in directory.glob("owed-*.arrow"))
+        found.append((table, tuple(sorted(file for file in files if _is_owed_name(file)))))
+    return tuple(found)
+
+
 def _leftover_delta_files(root: Path, table: str, told: Collection[str]) -> tuple[list[str], int]:
     """every delta file of ``table`` on the volume the current full does not cover (decision 53: its name's version at
     or above the full's claim, or listed open; or of the older, unversioned name, read as before for one release) and
-    no full in use names; blocking. The one listing of the volume a writer makes: only a recovery (decision 28), when no
-    epoch log names the files. Only names are listed: a covered file is never opened, so the kept history (decision 51)
+    no full in use names; blocking. The one listing of a table's delta files a writer makes: only a recovery (decision
+    28), when no epoch log names the files (the quiet pass lists only a table's owed files, :func:`_owed_files_of`).
+    Only names are listed: a covered file is never opened, so the kept history (decision 51)
     costs no read, and a damaged old file never fails the recovery.
 
     :param root: the delta files' root
