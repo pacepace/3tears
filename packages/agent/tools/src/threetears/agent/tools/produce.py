@@ -32,7 +32,7 @@ from threetears.interfaces.media import (
 )
 from threetears.observe import get_logger
 
-from threetears.agent.tools.call_scope import current_scope, no_call_scope_message
+from threetears.agent.tools.call_scope import current_scope, no_call_scope_message, owning_scope_label
 from threetears.agent.tools.context_envelope import CallContext
 
 __all__ = [
@@ -55,11 +55,8 @@ class ProduceObjectError(RuntimeError):
 def _scope_label(context: CallContext) -> str:
     """Derive the owning-context key segment from the verified call context.
 
-    Prefers the most specific verified owner present: the engagement (the
-    authorized owning context when a call runs inside one), then the
-    conversation, then the agent. The chosen value lands as the ``scope``
-    segment of the object key, so derivatives of one engagement /
-    conversation co-locate under a readable prefix.
+    The label itself is :func:`~threetears.agent.tools.call_scope.owning_scope_label` (shared with the upload
+    helper); this adds the produce path's refusal when there is none.
 
     :param context: the verified per-call identity envelope
     :ptype context: CallContext
@@ -68,13 +65,8 @@ def _scope_label(context: CallContext) -> str:
     :rtype: str
     :raises ProduceObjectError: when the context carries no owning identifier
     """
-    if context.engagement_id is not None:
-        label = f"engagement-{context.engagement_id}"
-    elif context.conversation_id is not None:
-        label = f"conversation-{context.conversation_id}"
-    elif context.agent_id is not None:
-        label = f"agent-{context.agent_id}"
-    else:
+    label = owning_scope_label(context)
+    if label is None:
         raise ProduceObjectError(
             "cannot scope a produced object: the call context carries no engagement, conversation, or agent identifier"
         )

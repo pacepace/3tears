@@ -6,6 +6,28 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### interfaces, object-store, agent-tools: a signed URL a client uploads one file to
+
+**Added:** `threetears.interfaces.media.PresignedUploadStore`, a runtime-checkable Protocol for a store that can sign an
+upload: `presigned_put_url(key, *, content_type, size_bytes, expires_in=300, tagging=None)`. It is separate from
+`ObjectStore`, so no existing implementer or fake changes. `S3ObjectStore` implements it, signing `ContentType`,
+`ContentLength` and (when given) `Tagging`, so S3 refuses an upload of another size or type, or one that leaves the tag
+out; it signs on the same worker thread and kept client as `presigned_get_url`, and refuses `size_bytes` or
+`expires_in` below 1 with `ValueError`. `EncryptedObjectStore` and `FilesystemObjectStore` do not implement it (an
+upload straight to the backend would skip the encryption; a filesystem has nothing to sign).
+
+`threetears.agent.tools.upload`: `presign_upload(filename=, content_type=, size_bytes=, expires_in=, tagging=)` reads
+the store and the verified customer off the call scope, builds the key under `UPLOADS_CATEGORY` (`uploads`) and
+returns a frozen `UploadTicket` (`object_key`, `url`, the exact `headers` the client sends, an aware-UTC
+`expires_at`). `require_own_upload(key)` and `is_upload_key(key, customer_id)` hold that a key is one of that
+customer's uploads: the customer prefix and `uploads` in its place in the key layout, so an export's key, another
+customer's key and a crafted path fail. Both fail closed with `UploadError` (no call scope, no store, a store that
+cannot sign uploads, no verified customer), which never carries the URL. `threetears.agent.tools.call_scope` gains
+`owning_scope_label(context)`, the scope label `produce` already used, now shared.
+
+**Consumers:** nothing to change. A host that signs uploads wires an `S3ObjectStore` (not an `EncryptedObjectStore`)
+into the tool pod.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until

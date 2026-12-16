@@ -64,6 +64,7 @@ __all__ = [
     "enter_call_scope",
     "get_current_context",
     "no_call_scope_message",
+    "owning_scope_label",
     "register_call_cleanup",
     "tool_context_provider",
 ]
@@ -283,6 +284,28 @@ def no_call_scope_message(caller: str) -> str:
         "dispatches (enter_call_scope); in a LangGraph graph, a tool wrapped by to_langchain_tool "
         "installs one from config['configurable']['call_context'], which this call's config did not carry."
     )
+
+
+def owning_scope_label(context: CallContext) -> str | None:
+    """derive the owning-context key segment from a verified call context.
+
+    Prefers the most specific verified owner present: the engagement (the authorized owning context when a call
+    runs inside one), then the conversation, then the agent. The label lands as the ``scope`` segment of an object
+    key, so objects of one engagement or conversation co-locate under a readable prefix.
+
+    :param context: the verified per-call identity envelope
+    :ptype context: CallContext
+    :return: ``engagement-`` / ``conversation-`` / ``agent-`` plus the id, or ``None`` when the context carries none
+        of the three
+    :rtype: str | None
+    """
+    if context.engagement_id is not None:
+        return f"engagement-{context.engagement_id}"
+    if context.conversation_id is not None:
+        return f"conversation-{context.conversation_id}"
+    if context.agent_id is not None:
+        return f"agent-{context.agent_id}"
+    return None
 
 
 _current_scope: ContextVar[ToolCallScope | None] = ContextVar(
