@@ -6595,11 +6595,18 @@ async def _started_with_states(world: _World, sizes: dict[str, int]) -> None:
     world.l3.statements = dict.fromkeys(world.l3.statements, 0)
 
 
+def _l3_holds_built(world: _World, sizes: dict[str, int], votes: int) -> None:
+    """L3 holds :func:`_arrow_rows` of ``sizes`` and ``votes``, the rows built here (on the caller's thread)."""
+    _l3_holds(world, _arrow_rows(sizes, votes))
+
+
 async def _load_covered(world: _World, sizes: dict[str, int], votes: int) -> str:
     """a load of every state in ``sizes`` (its record's prefixes name each; ``sizes`` its new rows a state), its
     delta file gone because the writer's next full covers it, and that full published (written off the loop); the
     load's epoch."""
-    await asyncio.to_thread(_l3_holds, world, _arrow_rows(sizes, votes))
+    # the rows built on the thread too: built here, as the call's argument, they held one turn 0.318 s of loop-thread
+    # CPU in the pool (2026-12-15, limit 0.300 s there), the test's own setup
+    await asyncio.to_thread(_l3_holds_built, world, sizes, votes)
     world.log.count[_RESET] += 1
     token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
     world.log.records[(_RESET, token)] = EpochChange(
