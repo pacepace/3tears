@@ -27,6 +27,19 @@ before its whole settle published, read before each pin as `WriterCopy.of`'s `se
 once the settle has published and before it tells its listeners, so the pin a listener's consumer then takes says
 True. Expand only: every other caller and shape is unchanged.
 
+### core: a move's full checks walk a quiet span once, and judge it off the event loop
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16, after a cold start: 72 event-loop stalls in 2 minutes,
+04:33:58-04:35:59Z, 4.9 s in all, up to 106 ms each, in `delta_list._quiet_before_a_later_write`). Every claimed cut's
+full check (`cut_updates.check_full` -> `delta_list.quiet_past`) walked the same span of its table's records, the pin
+`:945032` to the head `:1050406` (about 100k, nearly all quiet-time cleanup's), and judged each record on the loop. A
+walk of 512 records or more is now judged on a thread taking turns with the loop, its records let go there (a
+night-sized walk held the loop 108.6 ms in one turn in the test, now under 5 ms). New `delta_list.QuietSpans`: made
+once a move by the caller and passed as `spans=` to `check_full` (and `quiet_past`), it answers a table's span asked
+again in the move (same table, pin and floor) from the first run, concurrent askers awaiting the one run; a failed run
+keeps nothing. Verdicts unchanged. Consumers make one a move and pass it to each full's check (the reports pod's
+`check_report_full`).
+
 ### core: a full's check against a set position lifted to a quiet head judges as the data marks do
 
 **Fixed** (owner-approved, cobalt dev 2026-12-16: demographic_analysis and race_detail's set positions lifted to a

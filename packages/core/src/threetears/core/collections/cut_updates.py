@@ -276,7 +276,13 @@ from threetears.core.collections.cut_claims import (
     standing_of,
 )
 from threetears.core.collections.cut_update_costs import CutUpdateCosts, Making, making
-from threetears.core.collections.delta_list import RecordedPosition, delta_list_position, position_text, quiet_past
+from threetears.core.collections.delta_list import (
+    QuietSpans,
+    RecordedPosition,
+    delta_list_position,
+    position_text,
+    quiet_past,
+)
 from threetears.core.collections.epoch_change import EpochChangeReader, EpochLogNewest
 from threetears.core.collections.failed_cuts import (
     FailedCut,
@@ -2059,6 +2065,7 @@ async def check_full(
     reader: EpochLogNewest | None = None,
     list_root: Path | None = None,
     list_workers: ProcessWorkers | None = None,
+    spans: QuietSpans | None = None,
 ) -> None:
     """rule 2 of the set position (the owner, 2026-12-08): refuse a cut's full older than the set's position or than
     the cut's own listing (clause ii). Run under the full's claim, before any of its rows is read.
@@ -2108,6 +2115,11 @@ async def check_full(
     :ptype list_root: Path | None
     :param list_workers: the process workers the lists' blocks are read in (off the event loop); None reads no list
     :ptype list_workers: ProcessWorkers | None
+    :param spans: the caller's move's answers of the quiet rule (:class:`~threetears.core.collections.delta_list.
+        QuietSpans`), made once a move and handed to each of its fulls' checks: a table's span from the pin to the floor
+        asked again is answered from the first check's walk (cobalt dev 2026-12-16: every claimed cut of a move walked
+        the same ~100k records from :945032 to :1050406 on its own); None walks for this check alone
+    :ptype spans: QuietSpans | None
     :raises FullBelowSetError: when the full is older; nothing may be written, and the replica tries again with a newer
         pin on its next move
     :raises GenerationUnavailableError: when ``reader`` is given and the log cannot be read
@@ -2138,7 +2150,10 @@ async def check_full(
         # walked past, as the data marks pass them; where the log aged past the pin, the durable list is read from the
         # pin's place (key (table, incarnation): the place by halving, then the blocks forward to the floor, in
         # list_workers, off the loop), never from the list's start. A data record between, or a span neither can cover,
-        # still refuses
+        # still refuses.
+        # spans (cobalt dev 2026-12-16, after a cold start: 72 loop stalls in 2 minutes, up to 106 ms each): each
+        # claimed cut walked the same ~100k cleanup records from the pin :945032 to the head :1050406 and judged them on
+        # the loop; given the move's QuietSpans the span is walked once a move, and judged off the loop
         pins = {table: RecordedPosition.parse(reached[table]) for table in floor}
         quiet = await quiet_past(
             reader,
@@ -2146,6 +2161,7 @@ async def check_full(
             data_only=True,
             list_root=list_root,
             list_workers=list_workers,
+            spans=spans,
         )
         floor = {table: above for table, above in floor.items() if table not in quiet}
     if floor:

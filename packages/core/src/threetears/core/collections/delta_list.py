@@ -220,7 +220,7 @@ from threetears.core.collections.epoch_change import (
     LogRestoring,
 )
 from threetears.core.collections.generation import split_generation_token
-from threetears.core.loop_turns import LoopTurns
+from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied_in_turns
 from threetears.core.process_workers import JobCost, ProcessWorkers, job_cost, job_costs, with_job_costs
 from threetears.core.utils.atomic_write import atomic_write_sync
 from threetears.interfaces.errors import PicklesWhole
@@ -235,6 +235,7 @@ __all__ = [
     "DeltaListPast",
     "DeltaListPosition",
     "DeltaListRange",
+    "QuietSpans",
     "RecordedPosition",
     "append_delta_list_job",
     "begin_delta_list_job",
@@ -1306,6 +1307,7 @@ async def quiet_past(
     data_only: bool = False,
     list_root: Path | None = None,
     list_workers: ProcessWorkers | None = None,
+    spans: QuietSpans | None = None,
 ) -> frozenset[str]:
     """the tables of ``marks`` the log can hold no record of between what their reader already has and how far it
     reads (module docstring, "A quiet table marked past the reach"): the one rule, shared by the list's walk
@@ -1367,10 +1369,29 @@ async def quiet_past(
     :ptype list_root: Path | None
     :param list_workers: the process workers the lists' blocks are read in; None reads no list
     :ptype list_workers: ProcessWorkers | None
+    :param spans: the caller's move's answers (:class:`QuietSpans`): a table's span asked before in the move is
+        answered from that run, never walked again; None runs every table here
+    :ptype spans: QuietSpans | None
     :return: the tables nothing of which the log can hold between their count read and their count read up to
     :rtype: frozenset[str]
     :raises GenerationUnavailableError: when the log cannot be read
     """
+    if spans is not None:
+        return await spans.quiet_past(
+            reader, marks, data_only=data_only, list_root=list_root, list_workers=list_workers
+        )
+    return await _quiet_past(reader, marks, data_only=data_only, list_root=list_root, list_workers=list_workers)
+
+
+async def _quiet_past(
+    reader: EpochLogNewest,
+    marks: Mapping[str, tuple[str, int, int]],
+    *,
+    data_only: bool,
+    list_root: Path | None,
+    list_workers: ProcessWorkers | None,
+) -> frozenset[str]:
+    """:func:`quiet_past`'s one run over ``marks``."""
     starts = {
         table: (split, found, upto)
         for table, (start, found, upto) in marks.items()
@@ -1506,7 +1527,9 @@ async def _quiet_before_a_later_write(
 
     Cost, only on this refusing path, by key: one walk of the table's own records since the start (the reader's pin
     or the writer's reach: tonight 704241 to 704269, a handful of records), never another table's; one more
-    ``newest_epochs`` of the walked tables (the log's state, then one read a key).
+    ``newest_epochs`` of the walked tables (the log's state, then one read a key). The records are judged off the
+    event loop from :data:`_INLINE_JUDGED` on (:func:`_judged_walks`): a full's check after a long quiet stretch walks
+    one record a cleanup since its pin (about 100k on cobalt dev 2026-12-16).
 
     :param reader: the epoch log, which walks a table's records and reads their newest
     :ptype reader: EpochChangeReader
@@ -1519,24 +1542,27 @@ async def _quiet_before_a_later_write(
     :raises GenerationUnavailableError: when the log cannot be read
     """
     names = tuple(written)
-    # key: each table's own keys in the log, from its start to its own newest record
-    walks = await asyncio.gather(
-        *(
-            reader.changes_after(table, f"{incarnation}:{start}", f"{incarnation}:{newest}")
-            for table, ((incarnation, start), _found, _upto, newest) in written.items()
-        )
-    )
-    walked = [
-        table
-        for table, walk in zip(names, walks, strict=True)
-        if walk.complete
-        and not walk.resets
-        and not any(change.whole_table and change.reason == RESET_REASON for change in walk.changes)
-        and not any(
-            written[table][1] < _seq(change.token) <= written[table][2] and not (data_only and change.cleanup)
-            for change in walk.changes
+    spans = tuple((found, upto) for _start, found, upto, _newest in written.values())
+    # key: each table's own keys in the log, from its start to its own newest record. Held in a one-item list the judge
+    # takes the walks from, so its thread holds their only reference and lets their records go there (_judged_walks)
+    held = [
+        list(
+            await asyncio.gather(
+                *(
+                    reader.changes_after(table, f"{incarnation}:{start}", f"{incarnation}:{newest}")
+                    for table, ((incarnation, start), _found, _upto, newest) in written.items()
+                )
+            )
         )
     ]
+    # WHY off the loop (cobalt dev 2026-12-16, after a cold start: 72 loop stalls in 2 minutes, 04:33:58-04:35:59Z,
+    # 4.9 s in all, up to 106 ms each, in this judging): each claimed cut's full check walked the table's records from
+    # its pin (:945032) to the head (:1050406), about 100k records nearly all quiet-time cleanup's, and judged each on
+    # the loop. A walk of :data:`_INLINE_JUDGED` records or more is judged on a thread taking turns with the loop
+    if sum(len(walk.changes) for walk in held[0]) < _INLINE_JUDGED:
+        walked = _judged_walks(names, spans, held, data_only, None)
+    else:
+        walked = await asyncio.to_thread(_judged_walks, names, spans, held, data_only, asyncio.get_running_loop())
     quiet: set[str] = set()  # function-local
     if walked and isinstance(reader, EpochLogNewest):
         # key: the walked tables' own keys; the log's state, then each key's last record, read after the walks
@@ -1550,6 +1576,207 @@ async def _quiet_before_a_later_write(
             and newest.get(table, 0) == written[table][3]
         }
     return quiet
+
+
+#: below this many records in all, a :func:`_quiet_before_a_later_write`'s walks are judged on the event loop, from it
+#: on on a thread taking turns with it (:func:`_judged_walks`), as :data:`_INLINE_ENTRIES` bounds the list's entries.
+#: Measured 2026-12-16 on the test pool (brooks-nas): 105,374 cleanup records judged on the loop held it 108.6 ms, about
+#: 1 us a record, against a thread's round trip of 24-26 us (:data:`_INLINE_ENTRIES`); 512 records are about 0.5 ms,
+#: :data:`threetears.core.loop_turns._HOLD_SECONDS`
+_INLINE_JUDGED: Final = 512
+
+
+def _vouched(walk: EpochWalk, found: int, upto: int, data_only: bool, turns: LoopTurns | None) -> bool:
+    """whether ``walk`` vouches that its table holds no record after ``found`` and at or before ``upto``: rules 1-3 of
+    :func:`_quiet_before_a_later_write` (rule 4 is read after, on the loop). Taking ``turns`` every
+    :data:`~threetears.core.loop_turns.STEP_ITEMS` records on a thread; None on the loop itself.
+
+    :param walk: the table's walk from its start to its newest record
+    :ptype walk: EpochWalk
+    :param found: the count already read
+    :ptype found: int
+    :param upto: the count read up to
+    :ptype upto: int
+    :param data_only: cleanup's own deletes between the two counts are not writes
+    :ptype data_only: bool
+    :param turns: the thread's turns with the caller's loop; None on the loop
+    :ptype turns: LoopTurns | None
+    :return: whether the walk vouches
+    :rtype: bool
+    """
+    if not walk.complete or walk.resets:
+        return False
+    changes = walk.changes
+    # two passes, as the judging always made them: a reset anywhere in the walk refuses before any token is read
+    for index, change in enumerate(changes):
+        if turns is not None and index % STEP_ITEMS == 0:
+            turns.take()
+        if change.whole_table and change.reason == RESET_REASON:
+            return False
+    for index, change in enumerate(changes):
+        if turns is not None and index % STEP_ITEMS == 0:
+            turns.take()
+        if found < _seq(change.token) <= upto and not (data_only and change.cleanup):
+            return False
+    return True
+
+
+def _judged_walks(
+    names: tuple[str, ...],
+    spans: tuple[tuple[int, int], ...],
+    held: list[list[EpochWalk]],
+    data_only: bool,
+    loop: asyncio.AbstractEventLoop | None,
+) -> list[str]:
+    """the tables of ``names`` whose walk vouches for its span (:func:`_vouched`): on a thread taking turns with
+    ``loop``, or on the loop itself with ``loop`` None.
+
+    On a thread the walks are taken out of ``held`` (the caller keeps no other reference to them) and their records let
+    go here, a slice at a time with the loop's turns between (:func:`~threetears.core.loop_turns.emptied_in_turns`):
+    about 100k records of one walk (cobalt dev 2026-12-16) dropped by their last reference on the loop would be freed
+    there in one stretch.
+
+    :param names: each walk's table, in order
+    :ptype names: tuple[str, ...]
+    :param spans: each table's count already read and count read up to, in order
+    :ptype spans: tuple[tuple[int, int], ...]
+    :param held: one item, the walks in ``names``' order; emptied
+    :ptype held: list[list[EpochWalk]]
+    :param data_only: cleanup's own deletes between the two counts are not writes
+    :ptype data_only: bool
+    :param loop: the caller's event loop, handed the turns; None when run on it
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :return: the tables vouched for, in order
+    :rtype: list[str]
+    """
+    walks = held.pop()
+    turns = LoopTurns(loop) if loop is not None else None
+    walked = [
+        table
+        for table, (found, upto), walk in zip(names, spans, walks, strict=True)
+        if _vouched(walk, found, upto, data_only, turns)
+    ]
+    if turns is not None:
+        while walks:
+            records = list(walks.pop().changes)
+            # the walk and its tuple are gone; what held the records is this list alone, emptied in slices
+            emptied_in_turns([records], turns)
+    return walked
+
+
+@dataclass(frozen=True, slots=True)
+class _Asked:
+    """one table's span asked of :class:`QuietSpans`, and the run of :func:`quiet_past` that answers it."""
+
+    table: str
+    start: str
+    found: int
+    upto: int
+    data_only: bool
+    lists: bool
+    answer: asyncio.Task[frozenset[str]]
+
+    def same(self, table: str, start: str, found: int, upto: int, data_only: bool, lists: bool) -> bool:
+        """whether this is the same question."""
+        return (table, start, found, upto, data_only, lists) == (
+            self.table,
+            self.start,
+            self.found,
+            self.upto,
+            self.data_only,
+            self.lists,
+        )
+
+
+class QuietSpans:
+    """one move's answers of :func:`quiet_past`, by table and span: a span asked again (the same table, start, count
+    read and count read up to) is answered from the first run's verdict, never walked again. The caller makes one a
+    move and hands it to every full's check of the move (``cut_updates.check_full(spans=)``); it holds nothing past the
+    move. Use from the serving loop; its state is replaced whole, never changed in place.
+
+    WHY (cobalt dev 2026-12-16, after a cold start: 72 loop stalls in 2 minutes, 4.9 s in all): every claimed cut's
+    full check of one move asked the same span of the same table (its set's position :1050406 past the move's pin
+    :945032, about 100k cleanup records between), and each walked the log and judged every record for itself. A move's
+    cuts share its pin, and a set's cuts its position, so one walk answers them all.
+
+    A run that fails (the log unreadable) or is cancelled answers nothing kept: its askers are raised what it raised,
+    and the next asker runs again. Concurrent askers of a span in flight await the one run (never a second walk); an
+    asker cancelled leaves the run going for the others.
+
+    :ivar runs: the runs of :func:`quiet_past` made
+    :ivar shared: the tables answered from a run already made or in flight
+    """
+
+    __slots__ = ("_asked", "runs", "shared")
+
+    def __init__(self) -> None:
+        self._asked: tuple[_Asked, ...] = ()
+        self.runs = 0
+        self.shared = 0
+
+    def _found(self, table: str, start: str, found: int, upto: int, data_only: bool, lists: bool) -> _Asked | None:
+        """the same question asked in this move; None for none (a few a move: a table a report set)."""
+        return next((asked for asked in self._asked if asked.same(table, start, found, upto, data_only, lists)), None)
+
+    def _settled(self, answer: asyncio.Task[frozenset[str]]) -> None:
+        """a run ended: one that failed or was cancelled is let go, its questions asked again by the next asker."""
+        if answer.cancelled() or answer.exception() is not None:
+            self._asked = tuple(asked for asked in self._asked if asked.answer is not answer)
+
+    async def quiet_past(
+        self,
+        reader: EpochLogNewest,
+        marks: Mapping[str, tuple[str, int, int]],
+        *,
+        data_only: bool = False,
+        list_root: Path | None = None,
+        list_workers: ProcessWorkers | None = None,
+    ) -> frozenset[str]:
+        """:func:`quiet_past` of ``marks``, each table's span answered from this move's run that asked it first; the
+        tables none asked yet in one run of their own.
+
+        :param reader: the epoch log
+        :ptype reader: EpochLogNewest
+        :param marks: per table, its reading's start token, the count already read, and the count it reads up to
+        :ptype marks: Mapping[str, tuple[str, int, int]]
+        :param data_only: as :func:`quiet_past`
+        :ptype data_only: bool
+        :param list_root: as :func:`quiet_past`
+        :ptype list_root: Path | None
+        :param list_workers: as :func:`quiet_past`
+        :ptype list_workers: ProcessWorkers | None
+        :return: the tables nothing of which the log can hold between their count read and their count read up to
+        :rtype: frozenset[str]
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        lists = list_root is not None and list_workers is not None
+        # function-local: each table's run, found or made here
+        answers: dict[str, asyncio.Task[frozenset[str]]] = {}
+        unasked: dict[str, tuple[str, int, int]] = {}
+        for table, (start, found, upto) in marks.items():
+            asked = self._found(table, start, found, upto, data_only, lists)
+            if asked is None:
+                unasked[table] = (start, found, upto)
+            else:
+                answers[table] = asked.answer
+        self.shared += len(answers)
+        if unasked:
+            run = asyncio.ensure_future(
+                _quiet_past(reader, unasked, data_only=data_only, list_root=list_root, list_workers=list_workers)
+            )
+            run.add_done_callback(self._settled)
+            self._asked = (
+                *self._asked,
+                *(_Asked(table, *span, data_only, lists, run) for table, span in unasked.items()),
+            )
+            self.runs += 1
+            answers.update(dict.fromkeys(unasked, run))
+        quiet: set[str] = set()  # function-local
+        for table, answer in answers.items():
+            # shielded: an asker cancelled leaves the run going for the move's other askers
+            if table in await asyncio.shield(answer):
+                quiet.add(table)
+        return frozenset(quiet)
 
 
 def _walk_detail(walk: EpochWalk, start: str, list_end: str, reach: str | None, upto: str) -> str:
