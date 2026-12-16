@@ -26,7 +26,8 @@ campaign holding a rating that carries what was rated could be assembled into a 
 
 ## Consumer note
 Render what the unit judge must know beside the case into `unit_material`, whole, with your own heading if it needs one.
-Author a unit dimension's judge cases from both strings `unit_judge_evidence` returns. A queue or a blind read over unit
+Author a unit dimension's judge cases from the `artifact`, `case_material` and `subject`
+`threetears.evals.kernel.unit_judge_evidence` returns. A queue or a blind read over unit
 dimensions uses the operation names your `attests_person` already answers (`label_queue_rate`, `blind_read_answer`). A
 store class of your own behind the lenses gains `query_unit_ratings`. An older build's operator wipe, deletes and
 campaign exports miss `unit_rating` documents.

@@ -10,11 +10,12 @@ packages (bumped in lock-step).
 
 **Added:** a kind may hand its unit dimensions' judge what it must know beside the case, such as what the candidate's
 research found: `ClaimEvidence.unit_material` (core minor 15.38), one text for the whole cell. Every unit's call reads
-it at the end of the case material, after a blank line, exactly as written, under no heading of the engine's. No
-per-cell judge, claim lister or claims call reads it. It is stored on the cell's trace, so the very call can be sent
-again, and counts towards `CLAIM_TRACE_BYTES`; it moves no claim grade's evidence digest. Without one, every call, label
-key, digest and stored document is unchanged. Where the cell's claim evidence, its unit material included, is larger than
-its trace holds, no unit is asked: each is recorded lost with what to shorten, and the cell keeps its other scores.
+it at the end of the case material, after a blank line, as written, under no heading of the engine's (whitespace at the
+ends of the joined text is dropped, as from every authored judge case). No per-cell judge, claim lister or claims call
+reads it. It is stored on the cell's trace, so the very call can be sent again, and counts towards `CLAIM_TRACE_BYTES`;
+it moves no claim grade's evidence digest. Without one, every call, label key, digest and stored document is unchanged.
+Where the cell's claim evidence, its unit material included, is larger than its trace holds, no unit is asked: each is
+recorded lost with what to shorten, and the cell keeps its other scores.
 
 A run's summary (`summarize_run`, `run_get`) has a line for each unit dimension, in `EvalSummary.dimension_lines` after
 the judged dimensions': the mean share of a result's units that pass, over how many results and units, and how many
@@ -52,7 +53,9 @@ wipe, its deletes and its campaign exports do not know the type and leave such d
 newest build. It lists, opens, serves and answers a blind read over units, and closes one without writing its ratings,
 each listed as not written; closing it again on this build writes them. It runs a judge case of a unit as one of a whole
 output, and its trials say so: run a judge campaign over unit cases on this build. Its boot lists the unit cases this
-build seeded under `needs_reset` and writes none of them.
+build seeded under `needs_reset` and writes none of them. A unit result `.26` or `.27` stored over a case material or
+subject with whitespace at its ends cannot be labelled or blind-read on this build, since its label key is over the
+untrimmed text: run the template again.
 
 **Consumers:** a judge case on a unit dimension that `discodon-search-extract.26` or `.27` stored does not say it is of
 a unit, so it is read as a case of a whole output: its runs, recorded again or not, give a profile for whole outputs,
@@ -61,9 +64,10 @@ this build (`judge_template_create` then `judge_case_author`, or a new template 
 record its runs (`judge_profiles_record`).
 
 A host whose unit judge needs the research renders it into `unit_material` beside the `segments` it already cuts. Author
-a judge case on a unit dimension from both strings `unit_judge_evidence` returns, its `artifact` as the output and its
-`case_material` as the case material: a case over the cell's case material alone asks another question once the cell
-carries a unit material. A host that reads the lenses or a bundle through a store class of its own rather than
+a judge case on a unit dimension from what `threetears.evals.kernel.unit_judge_evidence` returns (host-contract): its
+`artifact` as the output, its `case_material` as the case material and its `subject` as the subject. A case that leaves
+out the subject of a cell that has one, or is over the cell's case material alone once the cell carries a unit material,
+asks another question. A host that reads the lenses or a bundle through a store class of its own rather than
 `EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it is called only where a unit was scored.
 
 ### evals: a campaign whose results people rated assembles its bundle
@@ -135,7 +139,7 @@ else changes.
 **Added:** a template may declare rubric dimensions on `EvalTemplate.unit_rubric` (durable minor 17.18). Each is asked
 once per unit of the cut the kind already renders for claim criteria (`CandidateOutput.claim_evidence`). The judge is
 shown that unit's segments, each headed by its tags, against the cell's case material
-(`threetears.evals.kernel.unit_rubric.unit_judge_evidence`), on the dimension's ordinary rubric call worded as a
+(`threetears.evals.kernel.unit_judge_evidence`), on the dimension's ordinary rubric call worded as a
 document. A unit dimension is pass/fail, and the template refuses one whose readings' names a rubric dimension, a claim
 criterion or another unit dimension already takes. A unit dimension is read as a capability, so a boundary one is
 refused wherever a template is admitted: it is not supported yet, and never read as a gain. What the judge left on each
@@ -158,11 +162,11 @@ The unit calls run in the dims' judge phase after the rubric, under its one hold
 unit's call before the first is sent. A launch resolves and may select their judge configs as for any dimension. The
 launch floor still counts the rubric's calls alone. A run of a template with unit dimensions needs a judge and a kind a
 judge reads, and refuses output that renders no claim evidence. A unit dimension is calibrated through judge cases like
-any dimension: a case authored on it from the `artifact` and `case_material` `unit_judge_evidence` returns for one unit
-asks the run's call on that unit, under the same label key and judge config. People check its verdicts from the label
-queue and a blind read (#1566, above). Not yet: re-judging a stored cell's lost units, the repeat, second-judge and
-temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units or from people's
-labels of them.
+any dimension: a case authored on it from the `artifact`, `case_material` and `subject` `unit_judge_evidence` returns
+for one unit asks the run's call on that unit, under the same label key and judge config. People check its verdicts from
+the label queue and a blind read (#1566, above). Not yet: re-judging a stored cell's lost units, the repeat,
+second-judge and temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units or
+from people's labels of them.
 
 ### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
 

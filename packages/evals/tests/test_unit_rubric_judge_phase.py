@@ -158,14 +158,18 @@ def test_every_units_call_is_priced_into_the_phases_one_hold() -> None:
 
 
 @pytest.mark.parametrize(
-    "cut", [FERRY_CUT, FERRY_CUT.model_copy(update={"unit_material": "Research: the 22:10 is last."})]
+    "cut", [FERRY_CUT, FERRY_CUT.model_copy(update={"unit_material": "Research: the 22:10 is last.\n"})]
 )
-def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_unit(cut: ClaimEvidence) -> None:
+@pytest.mark.parametrize("subject", [None, "The ferry desk's assistant.\n"])
+def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_unit(
+    cut: ClaimEvidence, subject: str | None
+) -> None:
     """Calibrated through judge cases like any dimension: a case whose output is one unit as its judge reads it, over the
-    the case material it is read against (the cell's, its unit material joined), is keyed to the same label and asked by the same config as the run's call on that unit."""
+    case material it is read against (the cell's, its unit material joined) and the cell's subject, is keyed to the same
+    label and asked by the same config as the run's call on that unit."""
     template = ferry_template()
     service = unit_judge_service(FakeUnitJudge())
-    evidence = CASE_EVIDENCE
+    evidence = CASE_EVIDENCE.model_copy(update={"subject": subject})
     run_call = service.unit_requests(
         template.unit_rubric,
         JudgeContext(
@@ -184,6 +188,7 @@ def test_a_judge_case_authored_on_one_unit_asks_the_call_the_run_asks_of_that_un
         UNIT_DIM,
         output=read.artifact,
         case_material=read.case_material,
+        subject=read.subject,
         expected="fail",
         note="noon is not the last ferry",
         author="rater@example.org",
@@ -211,8 +216,9 @@ async def test_every_units_call_reads_the_cells_unit_material_after_its_case_mat
     result, trace = await _cell(judge, ferry_template(rubric=True), ferry_output(RESEARCHED_CUT))
 
     rubric_call, first, second = judge.prompts
-    joined = f"{CASE_EVIDENCE.case_material}\n\n{RESEARCH}"
-    assert joined in first and joined in second, "each unit's call reads the whole text, as written"
+    joined = f"{CASE_EVIDENCE.case_material}\n\n{RESEARCH}".strip()
+    assert "\n\n  Research:" in joined, "only the ends of the joined text are trimmed, never the material's start"
+    assert joined in first and joined in second, "each unit's call reads the whole text, its ends trimmed"
     assert "night boat" not in rubric_call, "a per-cell judge never reads it"
     assert trace.claim_evidence == RESEARCHED_CUT and trace.judge_evidence == CASE_EVIDENCE
     for unit, scored in enumerate(result.unit_scores[UNIT_DIM].units):

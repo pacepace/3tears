@@ -363,6 +363,7 @@ from threetears.evals.kernel.set_grade import (
     SetGrader,
     SetRefusal,
 )
+from threetears.evals.kernel.unit_rubric import unit_judge_evidence
 from threetears.evals.kernel.usage_capture import (
     RoleUsageLedger,
     count_substituted,
@@ -688,6 +689,9 @@ __all__ = [
     "resolve_variant_identity",
     "withhold_failure_detail",
     "failed_call_output",
+    # What a unit dimension's judge reads of one unit: a host builds a judge case on the dimension from it, so the case
+    # asks the very call a run asks.
+    "unit_judge_evidence",
     "CALIBRATION_MIN_AGREEMENT",
     "CALIBRATION_MIN_RESULTS",
     "SEPARATION_MIN_AGREEMENT",

@@ -628,6 +628,9 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.kernel.host.default_cell_timeout",
         "threetears.evals.kernel.EvalStorage",
         "threetears.evals.kernel.withhold_failure_detail",
+        # What a host builds a judge case on a unit dimension from: its own join of the case and unit material would drift
+        # from the one a live unit's call sends.
+        "threetears.evals.kernel.unit_judge_evidence",
         "threetears.evals.schema.ProviderFailureDescriber",
         "threetears.evals.schema.CompletionClient",
         "threetears.evals.schema.CompletionResult",

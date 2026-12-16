@@ -53,6 +53,14 @@ def _scores(*units: UnitScore) -> UnitDimScores:
     return UnitDimScores(segmentation="answers-v1", judge_config_id="builtin:abc", units=units)
 
 
+def test_a_unit_of_control_characters_alone_is_still_read() -> None:
+    """Flips if a unit's text is trimmed again by another rule than its segment's was: Python's drops separators a
+    segment keeps, which left an empty artifact and failed the whole cell."""
+    cut = _CLAIMS.model_copy(update={"segments": (Segment(unit=0, text="\x1f"),)})
+
+    assert unit_judge_evidence(_EVIDENCE, cut, 0).artifact == "\x1f"
+
+
 def test_the_judge_reads_one_units_segments_under_their_tags_against_the_cells_case_material() -> None:
     first = unit_judge_evidence(_EVIDENCE, _CLAIMS, 0)
 
