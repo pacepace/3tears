@@ -13,9 +13,10 @@ once per unit of the cut the kind already renders for claim criteria (`Candidate
 shown that unit's segments, each headed by its tags, against the cell's case material
 (`threetears.evals.kernel.unit_rubric.unit_judge_evidence`), on the dimension's ordinary rubric call worded as a
 document. A unit dimension is pass/fail, and the template refuses one whose readings' names a rubric dimension, a claim
-criterion or another unit dimension already takes. What the judge left on each unit is stored on
-`EvalResult.unit_scores` (`UnitDimScores`, `UnitScore`; core minor 15.37): a score, a can't-tell or a failure per unit.
-A unit's failure is never a `judge_error`.
+criterion or another unit dimension already takes. A unit dimension is read as a capability, so a boundary one is
+refused wherever a template is admitted: it is not supported yet, and never read as a gain. What the judge left on each
+unit is stored on `EvalResult.unit_scores` (`UnitDimScores`, `UnitScore`; core minor 15.37): a score, a can't-tell or a
+failure per unit. A unit's failure is never a `judge_error`.
 
 The readings are computed on read. `<dim>` is the share of a cell's scored units that pass, ranked like a claim
 criterion's per-unit share (higher is better, 0 to 1, a mean over cells, compared on the t-path). `<dim>_units` is its

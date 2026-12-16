@@ -4627,7 +4627,8 @@ async def judge_dims(
                 if sink is not None:
                     await refresh_prices(judge_service.client_for(request))
             except Exception as e:  # prawduct:ok-broad-except — judge boundary; pricing builds the dim's client, whose refusal is this dim's alone
-                # NOSILENT: this dim's outcome is unscored with this error, which the result's judge errors carry.
+                # NOSILENT: this call's outcome is unscored with this error, which the result carries: a dim's in its
+                # judge errors, a unit call's on its unit in ``unit_scores``.
                 contain(
                     e,
                     log=log,
@@ -4661,7 +4662,8 @@ async def judge_dims(
                 except (
                     Exception
                 ) as e:  # prawduct:ok-broad-except — judge boundary; one dim's crash must not discard its siblings
-                    # NOSILENT: this dim's outcome is unscored with this error, which the result's judge errors carry.
+                    # NOSILENT: this call's outcome is unscored with this error, which the result carries: a dim's in its
+                    # judge errors, a unit call's on its unit in ``unit_scores``.
                     contain(
                         e,
                         log=log,

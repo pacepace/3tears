@@ -66,6 +66,11 @@ Defining units stays the host's: the engine reads the kind's `ClaimEvidence` and
    whose units it could not tell is a `judge_cannot_tell` null row; a cell with no unit has no row at all.
 8. **A row marker of its own, `ScoreRecord.unit_dim`**, never `instrument`: every `instrument` reader means a claim
    criterion (its unit noun, its claim check, its web counts). `describe_judged_reading` dispatches on it.
+9. **A boundary unit dimension is refused** (coordinator, 2026-12-16), wherever a template is admitted, since every
+   admission builds the template through its model's validator: a unit dimension's rate is ranked as a capability
+   and nothing reads its axis, so a boundary one would be read as a gain. Refusing is reversible: a later minor can
+   admit one once there is a design for it. Holding a unit rate as a guardrail is that design, and no one has asked
+   for it yet.
 
 **Out of scope, said so:** re-judging a unit dim's failed units, the judge-repeat / second-judge / temperature / drift
 lenses over unit dims, the quick path, freezing judge cases from a stored result's units and rating a unit through

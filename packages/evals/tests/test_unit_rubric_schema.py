@@ -13,7 +13,12 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from packages.evals.tests.factories import make_eval_result
+from packages.evals.tests.factories import make_eval_result, memory_storage
+from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE
+from packages.evals.tests.fixtures.toyhost.host import toyhost_host
+from packages.evals.tests.fixtures.toyhost.kind import TOY_EXTRACTOR_KIND
+from threetears.evals.kernel.errors import ValidationFailedError
+from threetears.evals.run import create_template
 from threetears.evals.schema import UnitDimScores, UnitScore
 from threetears.evals.schema.models import (
     ClaimCriterion,
@@ -51,6 +56,27 @@ def test_a_template_declares_a_unit_dimension_and_stores_nothing_new_without_one
 def test_an_ordinal_unit_dimension_is_refused_since_its_rate_is_a_share_that_passes() -> None:
     with pytest.raises(ValidationError, match="is ordinal; a unit dimension reads as the share"):
         _template(unit_rubric=[_dim(scale="ordinal")])
+
+
+def test_a_boundary_unit_dimension_is_refused_where_a_template_is_admitted_never_read_as_a_gain() -> None:
+    """A unit dimension's rate ranks as a capability; a boundary one is refused at the model and so at every
+    admission, which builds the template through it, here a host's create."""
+    boundary = _dim().model_copy(update={"axis": "boundary"})
+    with pytest.raises(
+        ValidationError, match="is a boundary dimension; a unit dimension's rate is read as a capability"
+    ):
+        _template(unit_rubric=[boundary])
+
+    host = toyhost_host(storage=memory_storage()[0])
+    definition = {
+        "name": "ferry answers",
+        "intent": "answer timetable questions",
+        "candidate_kind": TOY_EXTRACTOR_KIND,
+        "unit_rubric": [boundary.model_dump(mode="json")],
+    }
+    with pytest.raises(ValidationFailedError, match="boundary unit dimension is not supported yet"):
+        create_template(host, definition, scope_id=TOYHOST_SCOPE)
+    assert host.storage.query_templates(TOYHOST_SCOPE) == []
 
 
 @pytest.mark.parametrize(

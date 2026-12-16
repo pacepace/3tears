@@ -2026,10 +2026,11 @@ def unit_dim_reading_names(dim: str) -> tuple[str, str]:
 
 
 def _refuse_unit_rubric_misfit(template: EvalTemplate) -> None:
-    """Refuse a unit dimension that is not pass/fail, or whose name, or a name its readings take, another holds.
+    """Refuse a unit dimension that is not pass/fail, that is a boundary dimension, or whose name, or a name its
+    readings take, another holds.
 
     :param template: The template.
-    :raises ValueError: A unit dimension is ordinal; or one of its reading names is a rubric dimension's, another unit
+    :raises ValueError: A unit dimension is ordinal, or a boundary dimension; or one of its reading names is a rubric dimension's, another unit
         dimension's, or a claim criterion's name or one a criterion's readings own (``<criterion>_...``).
     """
     for dim in template.unit_rubric:
@@ -2037,6 +2038,13 @@ def _refuse_unit_rubric_misfit(template: EvalTemplate) -> None:
             raise ValueError(
                 f"unit dimension {dim.name!r} is {dim.scale}; a unit dimension reads as the share of a cell's units "
                 "that pass, so it is pass_fail"
+            )
+        if dim.axis != "capability":
+            # Its rate is ranked as a gain; held as a guardrail it would need a design of its own, so it is refused
+            # rather than read as a gain.
+            raise ValueError(
+                f"unit dimension {dim.name!r} is a boundary dimension; a unit dimension's rate is read as a capability, "
+                "and a boundary unit dimension is not supported yet: declare it on the rubric, or as capability"
             )
     rubric = {dim.name for dim in template.rubric}
     criteria = [criterion.name for criterion in template.claim_criteria]
