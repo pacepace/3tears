@@ -3567,7 +3567,11 @@ class DeltaFolds:
                 tuple(
                     _ReadStep("part", step.after if index == 0 else None, part, ranged)
                     for index, part in enumerate(
-                        _spread(states, _parts_for(len(states), step.per_state, step.parts), contiguous=ranged)
+                        _spread(
+                            states,
+                            _parts_for(len(states), step.per_state, step.parts // _PARTS_PER_STREAM, step.parts),
+                            contiguous=ranged,
+                        )
                     )
                 ),
             )
@@ -4609,8 +4613,8 @@ _PARTS_PER_STREAM: Final = 8
 #: ~400 rows. On brooks-nuc (2026-12-16, the speed test's 17 tables at a tenth of 2026-11-24's size) the six streams'
 #: read was 0.72-0.81x one stream's in 833 reads, its fourteen small tables 13.2 stream-seconds against 0.42 s read
 #: whole; one part a stream read it 1.16-1.37x. At ~400k rows a second a stream, 50,000 rows is ~0.1 s of reading, so
-#: a part's own cost stays small beside it, and a big table (more rows a state than its first page holds) is cut as
-#: before
+#: a part's own cost stays small beside it; a table is still cut at least once a stream (:func:`_parts_for` says why),
+#: and a big table (more rows a state than its first page holds) is cut as before
 _PART_ROWS_AT_LEAST: Final = 50_000
 
 
@@ -4721,18 +4725,27 @@ def _first_read(table: FoldedTable, streams: int, *, kept: bool = False) -> _Rea
     return _ReadStep("whole")
 
 
-def _parts_for(states: int, per_state: float | None, most: int) -> int:
+def _parts_for(states: int, per_state: float | None, least: int, most: int) -> int:
     """how many parts a split table's states past its first page are cut into: as many as its estimated rows fill at
-    :data:`_PART_ROWS_AT_LEAST` rows a part, at least one and at most ``most``.
+    :data:`_PART_ROWS_AT_LEAST` rows a part, at least ``least`` (one a stream) and at most ``most``.
 
     The estimate is its first page's: read from the table's start, every state that page held but the last was read
-    whole, so their rows a state, times the states left, is about the rows left. A first page inside one state says
-    only that a state holds more than a page, and the table is cut into ``most``, as before.
+    whole, so their rows a state, times the states left, is about the rows left (high, if anything: the last state's
+    rows are counted and the state is not). A first page inside one state says only that a state holds more than a
+    page, and the table is cut into ``most``, as before.
+
+    WHY at least one a stream: the first page sees only the first states, and a night's states are uneven (a big
+    state beside small ones). A table whose first states are small and later ones big, cut into one part, would be
+    read by one stream to its end, the long tail ``_PARTS_PER_STREAM`` was set to end (run 18: 254 s alone). One part a
+    stream is the shape the rebuild had before that, under which the speed test passed at 2.0x on brooks-nas and
+    markpace-mbp; a small table pays a part a stream, not eight.
 
     :param states: the states left to read
     :ptype states: int
     :param per_state: the rows a state the first page estimates; None when it held no whole state
     :ptype per_state: float | None
+    :param least: the fewest parts (``streams``: the probe's ``parts`` over :data:`_PARTS_PER_STREAM`)
+    :ptype least: int
     :param most: the most parts (``streams`` x :data:`_PARTS_PER_STREAM`)
     :ptype most: int
     :return: the parts
@@ -4740,7 +4753,7 @@ def _parts_for(states: int, per_state: float | None, most: int) -> int:
     """
     if per_state is None:
         return most
-    return max(1, min(most, math.ceil(states * per_state / _PART_ROWS_AT_LEAST)))
+    return max(least, min(most, math.ceil(states * per_state / _PART_ROWS_AT_LEAST)))
 
 
 def _next_read(

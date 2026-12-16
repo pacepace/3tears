@@ -300,16 +300,17 @@ def test_the_rebuild_keeps_its_streams_busy_and_reads_a_small_table_first(tmp_pa
         assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
 
 
-def test_a_table_of_few_rows_a_state_is_read_past_its_first_page_in_one_part(
+def test_a_table_of_few_rows_a_state_is_read_past_its_first_page_in_one_part_a_stream(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Flips if a table whose first page holds several whole states is cut past it as a big table is: into ``streams``
-    x 8 parts, whatever its size. Such a table (here 3 rows a state, 20 states: its first page of 10 rows holds three
-    whole states) is small, and each part is a statement, a file and a split of its own: cut so, a 20,000-row table was
-    read in 49 reads, and the six streams' read of the speed test's tables ran slower than one stream's (brooks-nuc,
-    2026-12-16: 0.72-0.81x). Its read is then its first page and one part: two files. A table of more rows a state than
-    a page (b_big: 40 a state) is still cut into many."""
-    tables = {"few": _Shape((3,) * 20), "b_big": _Shape((40,) * 12)}
+    """Flips if a table whose first page holds several whole states is cut past it as a big table is, into ``streams``
+    x 8 parts whatever its size, or into fewer parts than streams. Such a table (here 3 rows a state, 20 states: its
+    first page of 10 rows holds three whole states) is small, and each part is a statement, a file and a split of its
+    own: cut so, a 20,000-row table was read in 49 reads, and the six streams' read of the speed test's tables ran
+    slower than one stream's (brooks-nuc, 2026-12-16: 0.72-0.81x). Its read is then its first page and one part a
+    stream; never fewer, since later states may be big (``skewed``: small first states, then states of 100 rows, is cut
+    the same). A table of more rows a state than a page (b_big: 40 a state) is still cut into many."""
+    tables = {"few": _Shape((3,) * 20), "skewed": _Shape((3,) * 4 + (100,) * 16), "b_big": _Shape((40,) * 12)}
     caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
 
     asyncio.run(_rebuilt(tmp_path, tables), loop_factory=_VirtualLoop)
@@ -319,7 +320,7 @@ def test_a_table_of_few_rows_a_state_is_read_past_its_first_page_in_one_part(
         for record in caplog.records
         if record.getMessage() == "a table read from L3 for its full's rebuild"
     }
-    assert files["few"] == 2, files
+    assert files["few"] == files["skewed"] == 1 + _SHAPE.streams, files
     assert files["b_big"] > _SHAPE.streams, files
     manifest = current_full_manifest(tmp_path)
     assert manifest is not None

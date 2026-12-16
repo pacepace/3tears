@@ -13,8 +13,8 @@ its first page, whatever its size (0.96.6: the reads that keep every stream busy
 reads of a few hundred rows, each a statement, a file and a split of its own, and the six streams' read of the speed
 test's tables ran slower than one stream's: 0.72-0.81x on brooks-nuc, 1.0-1.2x on brooks-nas and markpace-mbp, where
 the 2.0x it is held to passed before. The rows a state its first page read now estimate the table's rows, and it is
-cut into parts of at least 50,000 rows (at most `streams` x 8). A table whose first page lies inside one state is cut
-as before.
+cut into parts of at least 50,000 rows: at least one a stream (later states may be big: one part would leave one
+stream reading the rest alone), at most `streams` x 8. A table whose first page lies inside one state is cut as before.
 
 ### evals: a seeded judge case on a unit dimension is written
 
