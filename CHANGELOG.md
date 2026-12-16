@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: `WebSearchFactory` is host contract
+
+`threetears.evals.kernel.host.WebSearchFactory`, the type of `EvalHost.web_search` (`Callable[[], WebSearch]`, the factory
+a claims re-check calls once per job), moves from provisional to host-contract, beside `WebSearch` itself. A host can
+now name it to type the field without binding to a provisional name.
+
+**Consumers:** a host that typed the field as `Callable[[], WebSearch]` can import `WebSearchFactory` instead. Nothing
+else changes.
+
 ### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
 
 **Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,

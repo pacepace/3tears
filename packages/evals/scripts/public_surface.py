@@ -579,6 +579,9 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.kernel.host.ClaimView",
         # The host's web search, which claims grading's web check sends its queries to.
         "threetears.evals.schema.WebSearch",
+        # What EvalHost.web_search holds: the factory claim_recheck calls once per job for a fresh WebSearch, so a
+        # host's port can read its hot-reloaded rate and settings per job. A host names it to type that field (#1553).
+        "threetears.evals.kernel.host.WebSearchFactory",
         # Taught by the host guide (docs/adopting-a-host.md): a grader of the host's own skipping the pass entry, a
         # delete the host composes from catalogue actions, and a campaign form's declarable axes.
         "threetears.evals.analysis.declarable_axes",

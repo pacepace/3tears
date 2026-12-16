@@ -3888,8 +3888,8 @@
     },
     "threetears.evals.kernel.host.WebSearchFactory": {
       "kind": "type alias",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "Callable[[], 'WebSearch']",
+      "tier": "host-contract"
     },
     "threetears.evals.kernel.host.When": {
       "kind": "type alias",
