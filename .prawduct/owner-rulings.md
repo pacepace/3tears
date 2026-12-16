@@ -843,3 +843,12 @@ sit in code .25 does not change, and failed on `evals/main` before any .25 branc
 (223 of 223) are green. Asked whether to tag `.25` with the two recorded in the tag message and pin notes, or to hold
 the tag until #1555 and #1549 are fixed, the owner: "Yes to all". This covers these two filed reds on this tag only.
 #1555, which has failed every run on 2026-12-15, is to be looked at as a real failure under load, not retried as a flake.
+
+**2026-12-16 (housekeeping after .25).** Asked four things, the owner: "Yes to all recommendations".
+(1) The unintegrated test-speed delegate branches `chore/test-speed-02-ci` and `chore/test-speed-03-flake` are compared
+against PR #1558 (`chore/test-speed-develop`): one whose work #1558 already carries is abandoned, with that recorded as
+the reason; one holding work #1558 lacks goes back to the owner. (2) The merged local branches that `prawduct-hook
+git-tidy` lists are deleted now. (3) The testament-cache causes are worked as one sweep, with a before-and-after
+measurement, after #1558 lands, starting with trafilatura's clock read in `set_date_params`. (4) The flaky
+`test_tools_for.py::TestEachCallerIsServedItsOwnTools::test_two_callers_are_listed_their_own_tools[stateless-2025-11-25]`
+gets its own backlog item. Separately, Discodon's pin move to .25 is the owner's go in Discodon's own session.
