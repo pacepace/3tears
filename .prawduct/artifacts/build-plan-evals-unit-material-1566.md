@@ -10,7 +10,7 @@ governed_by:
       - "a failure reaches the caller or is recorded (docs/exceptions.md) → conforms: no broad handler; a cell with no stored claim evidence is counted as left out of a queue or a read, with its reason"
       - "leading underscores are a stability contract → conforms: tests go through the runner, the actions and unit_judge_evidence"
       - "lockstep family versions; API growth ships in a MINOR → conforms: no version bump (work PRs never bump)"
-      - "a schema minor is shipped once a consumer pins a commit that writes it → conforms: .27 is pinned, so each field goes in the next core or durable minor; nothing shipped is reshaped"
+      - "a schema minor is shipped once a consumer pins a commit that writes it → conforms: .27 is pinned, so each addition goes in the next core or durable minor, nothing shipped is reshaped, and every document this writes is loaded with .27's code"
 partition: "Serial, one builder in the worktree .claude/wt/evals-unit-material-1566: 01, 03 and 04 all edit schema/models.py and share the per-unit evidence. The coordinating session reviews, runs the declared suites and merges into evals/main."
 last_validated: 2026-12-16
 lifecycle: active
@@ -53,11 +53,27 @@ its own tests on the candidate commit before the tag. Stored results of .27 read
    returned `case_material` and `artifact`.
 3. **Outside the claims evidence digest** (no claims call reads it, so changing it changes no grade), **inside the
    trace's size cap** (it is stored there).
-4. **A person's label of a unit names the unit**: `CalibrationRating.unit`, in the rating's derived id only when set, so
-   every stored id stands. The label key already identifies the unit's text.
+4. **A person's label of a unit is a document of its own** (revised 2026-12-16, coordinator): a new durable type,
+   `unit_rating` (`UnitRating`), its `unit` required and in its derived id, sharing `CalibrationRating`'s fields and
+   rules through one base. `CalibrationRating` does not change.
+   - *First form, dropped:* `CalibrationRating.unit`, in the derived id only when set. A shipped build re-derives a
+     rating's id from four fields and refuses one that differs, so `.27`, sharing the store, refused such a rating, and
+     `query_calibration_ratings` raised for the whole scope: one unit label broke its queue, agreement and bundles. The
+     ledger's rule makes a newer document an older reader refuses a major. With the unit out of the id, one person's
+     labels of two units of a cell overwrote each other. An older build never reads a new type, so a new type is a minor.
+   - No reader of `CalibrationRating` can meet a unit label. They are read only where wanted: the label queue, the
+     pairing with that unit's judge score, and the agreement and calibration tier built on it. Never
+     `person_scores_by_result`, the whole-cell agreement rows or `_cases_of_labels`.
+   - This build's operator wipe covers the type. An older build's wipe and deletes miss it (the ledger's two disclosed
+     costs of a new type), which the CHANGELOG says.
 5. **A blind read asks cell criteria or unit criteria, never both**: an item shows one text, a cell's output or one unit.
-   A mix is refused, naming two reads as the remedy. Units of one case are clustered as that case's items are today,
-   never counted as independent cases.
+   A mix is refused, naming two reads as the remedy. Revised 2026-12-16, coordinator:
+   - **One unit is drawn per case**, among every unit of the case's repeats, so a case is one item, as it is today. The
+     first wording ("clustered, never counted as independent cases") had no mechanism behind it: the catch rate's exact
+     interval takes every answer as independent, which two units of one case are not. The label queue offers every unit.
+   - **A unit read is over one arm.** A control/candidate pair is refused, saying why: the read checks the judge, and
+     unit k of one arm is not unit k of the other, nor read against the same material.
+   - `BlindOutput.unit` stores which unit an output is, so a read knows it once the result is gone.
 
 6. (Builder, Chunk 01) A blank `unit_material` is refused, as a document's text is: a host with nothing to say leaves it
    out.
@@ -97,7 +113,7 @@ quick path, freezing judge cases from stored units. They stay on the CHANGELOG's
 
 ### Chunk 03: a person labels a unit from the queue
 
-- `CalibrationRating.unit` (next durable minor), `packages/evals/src/threetears/evals/run/ratings.py`,
+- `UnitRating` (a new durable type, the next durable minor), `packages/evals/src/threetears/evals/run/ratings.py`,
   `packages/evals/src/threetears/evals/analysis/label_queue.py`, `packages/evals/src/threetears/evals/ops/label_queue.py`
   (criteria worded from `unit_rubric` too), `packages/evals/src/threetears/evals/kernel/storage.py` (a batch read of the
   cells' claim evidence beside `load_judge_evidence`, one store call), and the pairing in
@@ -108,9 +124,10 @@ quick path, freezing judge cases from stored units. They stay on the CHANGELOG's
 
 ### Chunk 04: a blind read asks a unit dimension
 
-- `packages/evals/src/threetears/evals/analysis/blind_read.py`, `packages/evals/src/threetears/evals/ops/blind_reads.py`.
+- `BlindOutput.unit` (the next durable minor), `packages/evals/src/threetears/evals/analysis/blind_read.py`,
+  `packages/evals/src/threetears/evals/ops/blind_reads.py`.
 - Tests: a read over a unit dimension shows one unit an item; closing it writes unit labels that pair; a mixed read is
-  refused with its remedy; the unit judge's own model is refused as reviewer; a read of cell criteria draws, shows and
+  refused with its remedy, and so is a pair; a case is one item however many units it holds; the unit judge's own model is refused as reviewer; a read of cell criteria draws, shows and
   closes as before.
 
 ### Chunk 05: records
