@@ -462,7 +462,8 @@ def _store_case(
     and the case's content, so freezing or authoring the same thing twice names the stored case. A case a reset
     carried into the template under that same identity (``copies``, :func:`_carried_copies`) is the stored case too.
     ``seed_name`` is the corpus name a seeded case is written with; a case already stored is never rewritten to carry
-    one.
+    one. A stored case authored on a unit dimension before cases recorded it is marked as one
+    (``EvalTestCase.judged_per_unit``), keeping its id and content.
     """
     digest = case.content_digest()
     case_id = _case_id(template, source_result_id, dim, digest, copies)
@@ -482,8 +483,12 @@ def _store_case(
                 stratum=dim,
                 content_hash=digest,
                 seed_name=seed_name,
+                judged_per_unit=case.per_unit,
             )
         )
+    elif case.per_unit and not stored.judged_per_unit:
+        # Stored before a case said so: the same case, now known to be of one unit. Nothing it was measured on moves.
+        storage.save_test_case(stored.model_copy(update={"judged_per_unit": True}))
     return FrozenJudgeCase(
         test_case_id=case_id,
         source_run_id=case.source.run_id,
@@ -610,6 +615,7 @@ def author_judge_case(
             collected_by=collected_by,
             subject=subject,
             judged_artifact=judged_artifact,
+            per_unit=any(dim.name == criterion for dim in criterion_template.unit_rubric),
         )
     except ValidationError as refused:
         raise ValidationFailedError(

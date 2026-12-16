@@ -26,6 +26,10 @@ profile that decides nothing either is not read. The tier read is flagged on the
 (:class:`~threetears.evals.kernel.JudgeTierFromProfile`): which profile, when and on which cases it was measured,
 and the campaign's own two criteria it was read in place of — never presented as the campaign's own.
 
+**A profile measured on whole outputs is never read for a unit dimension, nor the reverse.** The criterion's digest, which
+the profile is found by, says whether it was asked per unit
+(:func:`~threetears.evals.kernel.judge_cases.judge_criterion_digest`).
+
 **A profile of another judge is never read.** The profile is looked up by its id, which derives from the whole judge
 (dim, scale, served model, config, temperature) and the criterion's wording, so a judge whose model, prompt (a new
 versioned config) or temperature changed, or a criterion reworded since, finds no profile: the old one is stale. A
@@ -185,10 +189,12 @@ def _criterion_of(template: EvalTemplate, key: JudgeKey) -> str | None:
     if key.rubric_dim in (TRANSCRIPT_DIM_ID, OUTCOME_DIM_ID):
         # A reserved axis's criterion is the engine's own, asked on 1-5 (as a judge case freezes it).
         return judge_criterion_digest(key.rubric_dim, key.scale, None) if key.scale == "ordinal" else None
-    criteria = [dim for dim in (*template.rubric, *template.unit_rubric) if dim.name == key.rubric_dim]
+    criteria = [
+        dim for dim in (template.unit_rubric if key.per_unit else template.rubric) if dim.name == key.rubric_dim
+    ]
     if len(criteria) != 1 or criteria[0].scale != key.scale:
         return None  # not in the rubric, named twice, or moved to another scale since the score was given
-    return judge_criterion_digest(key.rubric_dim, key.scale, criteria[0])
+    return judge_criterion_digest(key.rubric_dim, key.scale, criteria[0], per_unit=key.per_unit)
 
 
 def judged_criteria(
@@ -297,6 +303,7 @@ def _tiers_with_judge_profiles(
                 judge_config_id=tier.judge_config_id,
                 judge_temperature=tier.judge_temperature,
                 judge_sent_settings=tier.judge_sent_settings,
+                per_unit=tier.per_unit,
                 tier=decided,
                 calibration=calibration,
                 separation=separation,

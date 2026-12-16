@@ -1347,7 +1347,15 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   the field; it writes no rating at such a read's close, since it finds no judge score of the dimension on the whole
 #:   result, and lists each as not written. Closing the read again on this build writes them.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 20
+#: - **v17.21** — a test case may say its judge case is of one unit (#1566): ``EvalTestCase.judged_per_unit`` (default
+#:   False, left out while False), set on an authored judge case whose criterion is a unit dimension. A judge profile
+#:   recorded from such cases stores the criterion's digest marked ``unit:`` (``unit_criterion_digest``), so it is never
+#:   read for the same criterion asked of whole outputs, nor the reverse. In no digest, identity or case id, so every
+#:   case stored before it keeps all three. Beside the case's payload and not in it: an older build's judge kind refuses
+#:   a payload key it does not know, and reads such a case as it always did, its profile that of the criterion asked of
+#:   whole outputs.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 21
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

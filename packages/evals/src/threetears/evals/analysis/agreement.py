@@ -136,6 +136,10 @@ class JudgeKey(NamedTuple):
     hashable; :func:`sent_settings_from_key` reads it back. ``None`` is unverified — the client did not report what it
     sent — and is its own group too: the same model asked alike but sent a reasoning budget in one call and an effort
     word in another, or sent something nobody recorded, is not shown to be one judge.
+
+    ``per_unit`` is whether it was asked of one unit of an output (a unit dimension) and not of the whole. One judge may
+    be asked one criterion both ways, by two templates, and how it reads a whole output does not show how it reads a
+    unit: so each is its own group, and neither's agreement, tier or stored profile is ever read for the other.
     """
 
     rubric_dim: str
@@ -144,6 +148,7 @@ class JudgeKey(NamedTuple):
     judge_config_id: str | None
     judge_temperature: JudgeTemperature | None = None
     judge_sent_settings: str | None = None
+    per_unit: bool = False
 
 
 def sent_settings_key(settings: ClientRequestSettings | None) -> str | None:
@@ -222,7 +227,8 @@ def unit_judge_keys(result: ResultView, dim: str) -> list[JudgeKey]:
     """The judges behind a cell's rate on a unit dimension: one key per judge that scored any of its units.
 
     Each unit's call is the dimension's ordinary rubric call over one unit, so its key is a rubric dimension's: the
-    dimension, its scale, the served model, the config that asked every unit, the temperature and settings. A cell
+    dimension, its scale, the served model, the config that asked every unit, the temperature and settings; and that it
+    was asked per unit. A cell
     whose units two judges scored (a fallback model served a retry) names both, so its arm carries the weaker tier.
 
     :param result: The result.
@@ -248,6 +254,7 @@ def _unit_judge_key(dim: str, judge_config_id: str, score: ScoreView) -> JudgeKe
         judge_config_id,
         score.judge_temperature,
         sent_settings_key(score.judge_sent_settings),
+        per_unit=True,
     )
 
 
@@ -282,9 +289,9 @@ def claim_judge_keys(result: ResultView, reading: str, *, criterion: str) -> lis
     ]
 
 
-def judge_sort_key(key: JudgeKey) -> tuple[str, str, str, str, str, str]:
+def judge_sort_key(key: JudgeKey) -> tuple[str, str, str, str, str, str, str]:
     """Order keys by dimension, scale, judge, config, temperature and sent settings, an unnamed judge, the built-in
-    prompt, an unrecorded temperature or unverified settings first.
+    prompt, an unrecorded temperature or unverified settings first; then whole outputs before units.
 
     :param key: The judge.
     :return: The sort key.
@@ -297,6 +304,7 @@ def judge_sort_key(key: JudgeKey) -> tuple[str, str, str, str, str, str]:
         key.judge_config_id or "",
         "" if temperature is None else str(temperature),
         key.judge_sent_settings or "",
+        "unit" if key.per_unit else "",
     )
 
 
@@ -313,6 +321,8 @@ def judge_key_of(entry: DimensionAgreement | SelfAgreementDimension | JudgeEvide
         entry.judge_config_id,
         entry.judge_temperature,
         sent_settings_key(entry.judge_sent_settings),
+        # No unit's score is repeated by a run, so a self-agreement row is always a whole output's.
+        per_unit=not isinstance(entry, SelfAgreementDimension) and entry.per_unit,
     )
 
 
@@ -348,6 +358,11 @@ class DimensionAgreement(EvalDocumentModel):
             "The request settings the judge's calls were sent with, as each score recorded them (``RubricScore.judge_sent_settings``); "
             "None = unverified, the client not reporting them: an unknown judge, never a match for a recorded one."
         ),
+    )
+    per_unit: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the scores are of units of results, on a unit dimension; left out where they are of whole results.",
     )
     n: int = Field(
         ge=1,
@@ -653,6 +668,7 @@ def _agreement_of(paired: _PairedRatings) -> JudgeAgreement:
                 judge_config_id=key.judge_config_id,
                 judge_temperature=key.judge_temperature,
                 judge_sent_settings=sent_settings_from_key(key.judge_sent_settings),
+                per_unit=key.per_unit,
                 n=numbers.n,
                 results=numbers.results,
                 raters=numbers.raters,
@@ -1549,11 +1565,12 @@ def judge_evidence_tiers(
     :param judged: Every judge a judged score was read under (:func:`judge_key`).
     :param units: Each unit dimension's judge's agreement with people on the units they labelled
         (:func:`unit_judge_agreement`), what calibrates it; None where no unit was labelled. A judge that scored one
-        criterion of both whole results and units is calibrated by the whole results.
+        criterion of whole results and of units has a tier for each, each decided on its own labels.
     :return: The tiers, ordered by dimension, scale, judge and judge config.
     """
+    # The two never share a key (``JudgeKey.per_unit``), so neither overwrites the other.
     calibrations = {
-        judge_key_of(d): d for d in (*(units.dimensions if units is not None else ()), *agreement.dimensions)
+        judge_key_of(d): d for d in (*agreement.dimensions, *(units.dimensions if units is not None else ()))
     }
     repeats = {judge_key_of(d): d for d in self_agreement.dimensions}
     keys = {*(JudgeKey(*key) for key in judged), *calibrations, *repeats}
@@ -1581,6 +1598,7 @@ def judge_evidence_tiers(
                 judge_config_id=key.judge_config_id,
                 judge_temperature=key.judge_temperature,
                 judge_sent_settings=sent_settings_from_key(key.judge_sent_settings),
+                per_unit=key.per_unit,
                 tier=tier_of(calibration, separation),
                 calibration=calibration,
                 separation=separation,
@@ -1592,8 +1610,8 @@ def judge_evidence_tiers(
 def tier_for_judges(tiers: Iterable[JudgeEvidenceTier], judges: Iterable[JudgeKey]) -> JudgedEvidenceTier:
     """The tier a reading stands on when ``judges`` served its scores: the weakest of theirs.
 
-    Looked up by the whole :class:`JudgeKey` — dimension, scale, served model, config, temperature and sent settings —
-    so a reading
+    Looked up by the whole :class:`JudgeKey` — dimension, scale, served model, config, temperature, sent settings and
+    whether it was asked per unit — so a reading
     can only ever carry the tier measured for the very judge behind it. A cell whose scores were served by
     two judges pools two judges' readings, and the composite can bear only what the weaker can. A judge
     with no entry is ``undetermined``: nothing measured it.

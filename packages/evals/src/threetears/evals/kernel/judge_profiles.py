@@ -142,7 +142,13 @@ class EvalJudgeProfile(EvalDocumentModel):
             "not report them), a judge of its own, never a match for a recorded one."
         ),
     )
-    criterion_digest: str = Field(min_length=1, description="The criterion as the cases worded it (its digest).")
+    criterion_digest: str = Field(
+        min_length=1,
+        description=(
+            "The criterion as the cases worded it (its digest). One starting `unit:` was asked of one unit of an "
+            "output (a unit dimension), and is never read for the same words asked of whole outputs, nor the reverse."
+        ),
+    )
     id: str = Field(
         default_factory=lambda data: _derived_profile_id(data),
         description="Derived from the judge and the criterion: one profile per judge per criterion.",

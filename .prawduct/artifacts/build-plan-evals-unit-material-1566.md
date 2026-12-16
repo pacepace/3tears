@@ -93,6 +93,15 @@ its own tests on the candidate commit before the tag. Stored results of .27 read
     stays distinct results, and one rater's units of one result enter the interval as one fully dependent measurement.
 12. (Builder, Chunk 04) A read naming no criteria asks those of whole outputs, and the unit dimensions only where nothing
     else was judged, so every existing call draws what it drew.
+13. (Builder, Chunk 01, review) A cell whose claim evidence is over the trace's limit asks no unit: each is recorded lost
+    with what to shorten, decided by the claims phase's own check before any unit call.
+14. (Builder, Chunk 03, review) Whether a judge was asked per unit is part of `JudgeKey`, so agreement, tiers and every
+    lookup by key keep the two apart. A tier and an agreement row say so (`per_unit`, left out while false).
+15. (Builder, Chunk 03, review) A unit criterion's digest is the whole-output digest marked `unit:`. The stored judge
+    profile and judge trial already hold that digest, so neither changes shape and `.27` reads both.
+16. (Builder, Chunk 03, review) A judge case says it is of one unit on its test case (`EvalTestCase.judged_per_unit`,
+    durable 17.21), not in its payload, which `.27` would refuse to launch. Cases authored before are marked when their
+    corpus is seeded or they are authored again; until then their profile is read for whole outputs, as it was.
 
 **Out of scope, said so** (agreed with the consumer, for a later tag; nothing stored here would change for them): the
 second judge, judge repeat, temperature and drift lenses over unit dimensions, re-judging a unit whose call failed, the

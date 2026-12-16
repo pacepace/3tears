@@ -3271,6 +3271,16 @@ class EvalTestCase(DurableDocumentModel):
             "`content_hash` is what was seeded), and one seeded before `.32`."
         ),
     )
+    judged_per_unit: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "For an authored judge case: its criterion is a unit dimension's (`EvalTemplate.unit_rubric`) and its "
+            "output one unit, so what a judge shows on it is how it reads a unit, and is never read as how it reads a "
+            "whole output. In no digest and no identity key. Left out where False: every other case, and one authored "
+            "before durable 17.21, until it is authored again or its corpus is seeded again, as a boot does."
+        ),
+    )
     carried_from: str | None = Field(
         default=None,
         min_length=1,

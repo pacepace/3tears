@@ -78,7 +78,9 @@ __all__ = [
     "JudgeTrialOutcome",
     "judge_case_of",
     "judge_case_payload",
+    "asked_per_unit",
     "judge_criterion_digest",
+    "unit_criterion_digest",
     "judge_trial_of",
 ]
 
@@ -352,6 +354,11 @@ class AuthoredJudgeCase(EvalBaseModel):
             raise ValueError("an authored judge case's output is one a judge reads: a document or a transcript")
         return self
 
+    per_unit: bool = Field(
+        default=False,
+        description="Whether the criterion is a unit dimension's and the output one unit, as its judge reads it.",
+    )
+
     @property
     def expected_score(self) -> int:
         """The verdict as the stored score it stands for: 1 (pass) or 0 (fail), or the 1-5 score."""
@@ -396,6 +403,14 @@ class JudgeCase(EvalBaseModel):
         default_factory=list, description="Person ratings of the output on the criterion; empty for an unlabelled case."
     )
     source: JudgeCaseSource
+    per_unit: bool = Field(
+        default=False,
+        exclude=True,
+        description=(
+            "Whether the criterion is asked of one unit of an output. Stored beside the case, on its test case "
+            "(`EvalTestCase.judged_per_unit`), and in no dump or digest of the case itself."
+        ),
+    )
 
     @model_validator(mode="after")
     def _an_authored_case_is_labelled_by_its_verdict(self) -> Self:
@@ -448,6 +463,7 @@ class JudgeCase(EvalBaseModel):
                     author=authored.author, note=authored.note, collected_by=authored.collected_by
                 )
             ),
+            per_unit=authored.per_unit,
         )
 
     @classmethod
@@ -477,11 +493,11 @@ class JudgeCase(EvalBaseModel):
         """A digest of the criterion as the case asks it: its id, scale and wording.
 
         Two cases of one dim worded differently are two criteria, so a readout never pools a judge's answers to
-        two questions under one name.
+        two questions under one name; and so are two worded alike, one asked of a whole output and one of a unit.
 
         :return: The digest.
         """
-        return judge_criterion_digest(self.dim, self.scale, self.criterion)
+        return judge_criterion_digest(self.dim, self.scale, self.criterion, per_unit=self.per_unit)
 
     def content_digest(self) -> str:
         """A digest of everything the case freezes, its labels included — what makes two freezes the same case.
@@ -504,8 +520,12 @@ class JudgeCase(EvalBaseModel):
         return canonical_digest(frozen)
 
 
-def judge_criterion_digest(dim: str, scale: RubricScale, criterion: RubricDim | None) -> str:
-    """A digest of one criterion as a judge is asked it: its id, scale and wording (#628).
+#: What marks a criterion's digest as asked per unit. No digest of a whole output's criterion holds a colon.
+_PER_UNIT = "unit:"
+
+
+def judge_criterion_digest(dim: str, scale: RubricScale, criterion: RubricDim | None, *, per_unit: bool = False) -> str:
+    """A digest of one criterion as a judge is asked it: its id, scale and wording (#628), and whether of one unit.
 
     The one derivation behind :meth:`JudgeCase.criterion_digest` and the stored judge profile's criterion, so a
     campaign whose judge read a template's rubric dimension finds the profile measured on cases frozen from it, and
@@ -515,10 +535,35 @@ def judge_criterion_digest(dim: str, scale: RubricScale, criterion: RubricDim | 
     :param scale: The scale it is answered on.
     :param criterion: The rubric dimension as the template words it; None for a reserved axis, whose criterion is
         the engine's own.
+    :param per_unit: Whether it is asked of one unit of an output (a unit dimension): another question than the same
+        words asked of the whole, so a profile measured on one is never found for the other.
     :return: The digest.
     """
     wording = None if criterion is None else criterion.model_dump(mode="json")
-    return canonical_digest({"dim": dim, "scale": scale, "criterion": wording})
+    digest = canonical_digest({"dim": dim, "scale": scale, "criterion": wording})
+    return unit_criterion_digest(digest) if per_unit else digest
+
+
+def unit_criterion_digest(criterion_digest: str) -> str:
+    """The digest of a criterion asked per unit: the digest of the same words asked of a whole output, marked ``unit:``.
+
+    In the digest and not in a field beside it, because a judge profile and a judge trial already store a criterion by
+    its digest: so the two are told apart in documents whose shape does not change, which an older build reads, and
+    wherever the digest is shown (:func:`asked_per_unit` reads it back).
+
+    :param criterion_digest: The digest of the criterion asked of a whole output.
+    :return: The digest of it asked of one unit.
+    """
+    return _PER_UNIT + criterion_digest
+
+
+def asked_per_unit(criterion_digest: str) -> bool:
+    """Whether a criterion's digest is of one asked of one unit of an output, and not of the whole.
+
+    :param criterion_digest: The digest (:func:`judge_criterion_digest`).
+    :return: True for a unit dimension's.
+    """
+    return criterion_digest.startswith(_PER_UNIT)
 
 
 def judge_case_payload(case: JudgeCase) -> dict[str, Any]:
@@ -553,9 +598,10 @@ def judge_case_of(test_case: EvalTestCase) -> JudgeCase | None:
     if not isinstance(payload, dict) or JUDGE_CASE_KEY not in payload:
         return None
     try:
-        return JudgeCase.model_validate(payload[JUDGE_CASE_KEY])
+        case = JudgeCase.model_validate(payload[JUDGE_CASE_KEY])
     except ValidationError as exc:
         raise ValueError(f"test case {test_case.id!r} carries an unreadable judge case: {exc}") from exc
+    return case.model_copy(update={"per_unit": True}) if test_case.judged_per_unit else case
 
 
 class JudgeTrial(EvalBaseModel):

@@ -13,7 +13,8 @@ research found: `ClaimEvidence.unit_material` (core minor 15.38), one text for t
 it at the end of the case material, after a blank line, exactly as written, under no heading of the engine's. No
 per-cell judge, claim lister or claims call reads it. It is stored on the cell's trace, so the very call can be sent
 again, and counts towards `CLAIM_TRACE_BYTES`; it moves no claim grade's evidence digest. Without one, every call, label
-key, digest and stored document is unchanged.
+key, digest and stored document is unchanged. Where the cell's claim evidence, its unit material included, is larger than
+its trace holds, no unit is asked: each is recorded lost with what to shorten, and the cell keeps its other scores.
 
 A run's summary (`summarize_run`, `run_get`) has a line for each unit dimension, in `EvalSummary.dimension_lines` after
 the judged dimensions': the mean share of a result's units that pass, over how many results and units, and how many
@@ -26,11 +27,16 @@ A person can check a unit dimension's judge from the label queue. `label_queue_l
 an item of its own, showing exactly what the judge read of it, and `label_queue_rate` records the label; both keep their
 names, so a host's `attests_person` is asked about `label_queue_rate` as before. The label is a new durable document
 type, `unit_rating` (`UnitRating`, durable minor 17.19), which names its unit and carries what was rated. It pairs with
-the judge's score of that unit's very text and no other (`threetears.evals.analysis.agreement.unit_judge_agreement`).
-A bundle reads it apart from agreement on whole results (`AnalysisContextBundle.unit_judge_agreement`, left out where
+the judge's score of that unit's very text and no other (`threetears.evals.analysis.agreement.unit_judge_agreement`). A
+bundle reads it apart from agreement on whole results (`AnalysisContextBundle.unit_judge_agreement`, left out where
 nobody labelled a unit), decides the unit dimension's evidence tier on it, counting distinct results and never units,
-and is fingerprinted over it. `CalibrationRating` is unchanged, and no read of calibration ratings returns a unit's
-label. A campaign's export carries its runs' unit ratings, and the operator wipe deletes them with the durable types.
+and is fingerprinted over it. One judge may be asked one criterion of whole outputs by one template and of units by
+another: each has its own agreement, its own tier (`JudgeEvidenceTier.per_unit`, left out where it is of whole outputs)
+and its own stored judge profile, and neither is ever read for the other. A judge case authored on a unit dimension says
+so (`EvalTestCase.judged_per_unit`, durable minor 17.21; `judge_cases_list` shows it), and the profile recorded from
+such cases is the unit dimension's, its criterion digest starting `unit:`. `CalibrationRating` is unchanged, and no read
+of calibration ratings returns a unit's label. A campaign's export carries its runs' unit ratings, and the operator wipe
+deletes them with the durable types.
 
 A blind read can ask unit dimensions: `blind_read_create` with them in `criteria`, over one arm. An item is a case, shown
 as one unit of it exactly as the judge read it, one unit drawn per case so that the answers stay independent; the close
@@ -45,11 +51,17 @@ wipe, its deletes and its campaign exports do not know the type and leave such d
 the newest build. It lists, opens, serves and answers a blind read over units, and closes one without writing its
 ratings, each listed as not written; closing it again on this build writes them.
 
-**Consumers:** a host whose unit judge needs the research renders it into `unit_material` beside the `segments` it
-already cuts. Author a judge case on a unit dimension from both strings `unit_judge_evidence` returns, its `artifact`
-as the output and its `case_material` as the case material: a case over the cell's case material alone asks another
-question once the cell carries a unit material. A host that reads the lenses or a bundle through a store class of its
-own rather than `EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it is called only where a unit was scored.
+**Consumers:** a unit dimension's judge no longer takes its tier from a stored judge profile recorded before this build,
+since nothing says whether it was measured on units. Record it again over the same judge runs (`judge_profiles_record`),
+which calls no model: the cases must first say they are of a unit, which a boot does for every case its seed corpus
+holds, and authoring a case again does for any other. A unit judge whose profile had decided its tier reads
+`undetermined` until then. The profile recorded before stays stored under the criterion's plain digest, so a judge of
+whole outputs asked the very same words would still read it. A host whose unit judge needs the research renders it into
+`unit_material` beside the `segments` it already cuts. Author a judge case on a unit dimension from both strings
+`unit_judge_evidence` returns, its `artifact` as the output and its `case_material` as the case material: a case over
+the cell's case material alone asks another question once the cell carries a unit material. A host that reads the lenses
+or a bundle through a store class of its own rather than `EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it
+is called only where a unit was scored.
 
 ### evals: a campaign whose results people rated assembles its bundle
 
