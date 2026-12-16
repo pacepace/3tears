@@ -272,6 +272,14 @@ The case's call is then the run's call on that unit, under the same label key an
 tier applies to the run's units. A case authored over the cell's case material alone, where the cell carries a unit
 material, asks another question and has another label key.
 
+**Checking it against people.** Each unit the judge scored is an item of the label queue (`label_queue_list`, Step 5),
+shown as the judge read it: the case material with your unit material joined, and that unit's segments under their
+tags. A person's label is stored as a `UnitRating` (`unit_rating`), a document of its own beside `CalibrationRating`,
+and names the unit. It pairs with the judge's score of that very text, and with any byte-identical unit's, never with
+another unit at the same place. `AnalysisContextBundle.unit_judge_agreement` reads the pairs, apart from the agreement
+on whole results, and the unit dimension's evidence tier is decided on them. Its floor counts distinct results: ten
+units of one result are one result, and one person's units of it count as one measurement in the bounds.
+
 ## Step 4: run the judge
 
 ```python

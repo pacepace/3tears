@@ -33,6 +33,7 @@ from packages.evals.tests.factories import (
     make_rubric_dim,
     make_template,
     make_test_case,
+    make_unit_rating,
     minimal_aspect_design,
 )
 from threetears.evals.kernel.declaration import Aspect, CampaignArm, CampaignCall, CostLower, Floor, RateDrop
@@ -127,14 +128,21 @@ def stored_models() -> list[type[EvalBaseModel]]:
             if sub not in seen:
                 seen.add(sub)
                 stack.append(sub)
-    return sorted(
-        (
-            model
-            for model in seen
-            if model.__module__.startswith("threetears.evals.") and "doc_type" in model.model_fields
-        ),
-        key=lambda model: model.__name__,
-    )
+    declaring = {
+        model for model in seen if model.__module__.startswith("threetears.evals.") and "doc_type" in model.model_fields
+    }
+    # A private base two stored types share declares the field and names no type, so nothing is ever stored as one. It is
+    # left out only where every model built on it is in the set; any other model with no ``doc_type`` default stays, and
+    # fails by name in :func:`doc_type_of`.
+    bases = {
+        model
+        for model in declaring
+        if model.__name__.startswith("_")
+        and model.model_fields["doc_type"].is_required()
+        and (built := set(model.__subclasses__()))
+        and built <= declaring
+    }
+    return sorted(declaring - bases, key=lambda model: model.__name__)
 
 
 def doc_type_of(model: type[EvalBaseModel]) -> str:
@@ -199,6 +207,19 @@ _RATED_CRITERION = RubricDim(name="conversation.tone", description="Warm and on 
 #: The label key a sampled judge score and the rating of it carry (#628): the sample result's tone score, read
 #: off one rendered output on the tone dimension's definition.
 _LABEL_KEY = label_key_of(_RATED_EVIDENCE, _RATED_CRITERION)
+
+#: What the unit rating's sample rated: one unit, its tags heading its text, over the case material and what the host
+#: gave the judge beside it.
+_RATED_UNIT_EVIDENCE = JudgeEvidence(
+    case_material="the summer timetable: first 06:40, last 22:10\n\nResearch: the 22:10 is a night boat.",
+    artifact="[question=When is the last ferry?]\nThe last ferry leaves at 22:10.",
+)
+_RATED_UNIT_CRITERION = RubricDim(
+    name="ferry.answers_the_question",
+    description="The answer says when the ferry asked about leaves.",
+    scale="pass_fail",
+)
+_UNIT_LABEL_KEY = label_key_of(_RATED_UNIT_EVIDENCE, _RATED_UNIT_CRITERION)
 
 #: A claim as a claim read shows it: the claim, its excerpt in its segment, a case passage and a web window.
 _CLAIM_VIEW = ClaimItemView(
@@ -280,6 +301,22 @@ _SAMPLES: dict[str, Callable[[], EvalBaseModel]] = {
             goal_outcomes=[GoalStateOutcome(expression="queue.length >= 1", passed=True)],
             judged_artifact=JudgedArtifact.TRANSCRIPT,
             evidence=_RATED_EVIDENCE,
+        ),
+    ),
+    "UnitRating": lambda: make_unit_rating(
+        unit=2,
+        rubric_dim=_RATED_UNIT_CRITERION.name,
+        output_fingerprint=_UNIT_LABEL_KEY.output_fingerprint,
+        criterion_fingerprint=_UNIT_LABEL_KEY.criterion_fingerprint,
+        source="label_queue:c-1",
+        collected_by="agent:test",
+        rated=RatedOutput(
+            dim=_RATED_UNIT_CRITERION.name,
+            scale="pass_fail",
+            criterion=_RATED_UNIT_CRITERION,
+            intent="Answer timetable questions.",
+            judged_artifact=JudgedArtifact.DOCUMENT,
+            evidence=_RATED_UNIT_EVIDENCE,
         ),
     ),
     "EvalSweep": lambda: EvalSweep(

@@ -62,6 +62,14 @@ is listed with which, so a dimension's n can be reconciled with the ratings peop
 another model's opinion of the same output, so it is listed as ``rated_by_an_agent`` and never pooled
 into a dimension's pairs, its kappa or its raters.
 
+**A unit dimension's judge is read against people apart** (:func:`unit_judge_agreement`, #1566). It scores each unit of a
+result, and a person's label of one is a :class:`~threetears.evals.schema.models.UnitRating`. The matching rule is the
+one above over units: a label pairs with the judge's score of that unit only where the two carry one label key, never
+by the unit's index alone, and with the score of every byte-identical unit, once per judge. The figures are the same
+statistic, and a result is still what they count: several units of one result are one result in ``results`` and in the
+kappas' weights, and one rater's units of it enter the interval as one measurement, taken as fully dependent
+(:func:`agreement_interval`), since they come of one output judged in one cell.
+
 Pure: the caller hands in the ratings and the results they rate, and nothing here reads storage.
 The bundle and the judge profiles both read agreement through :func:`judge_agreement`, so the two never
 compute it two ways.
@@ -71,7 +79,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 
 from pydantic import Field
@@ -107,6 +115,7 @@ if TYPE_CHECKING:
         CalibrationRating,
         LabelKey,
         RaterKind,
+        UnitRating,
     )
 
 
@@ -223,19 +232,23 @@ def unit_judge_keys(result: ResultView, dim: str) -> list[JudgeKey]:
     scores = result.unit_scores.get(dim)
     if scores is None:
         return []
-    keys = [
-        JudgeKey(
-            dim,
-            unit.score.scale,
-            unit.score.served_model,
-            scores.judge_config_id,
-            unit.score.judge_temperature,
-            sent_settings_key(unit.score.judge_sent_settings),
+    return list(
+        dict.fromkeys(
+            _unit_judge_key(dim, scores.judge_config_id, unit.score) for unit in scores.units if unit.score is not None
         )
-        for unit in scores.units
-        if unit.score is not None
-    ]
-    return list(dict.fromkeys(keys))
+    )
+
+
+def _unit_judge_key(dim: str, judge_config_id: str, score: ScoreView) -> JudgeKey:
+    """The judge behind one unit's score on ``dim``: what served it, under the config that asked every unit."""
+    return JudgeKey(
+        dim,
+        score.scale,
+        score.served_model,
+        judge_config_id,
+        score.judge_temperature,
+        sent_settings_key(score.judge_sent_settings),
+    )
 
 
 def claim_judge_keys(result: ResultView, reading: str, *, criterion: str) -> list[JudgeKey]:
@@ -391,11 +404,16 @@ class UnpairedRating(EvalDocumentModel):
     result_id: str = Field(min_length=1, description="The result it rates.")
     rubric_dim: str = Field(min_length=1, description="The dimension it rates.")
     rater: str = Field(min_length=1, description="Who rated.")
+    unit: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The unit it rates, of a unit dimension's rating; None (left out) on a rating of the result.",
+    )
     reason: UnpairedReason = Field(
         description=(
             "`result_unresolved`: the rated result is not among those read (deleted since, or not a member of what "
             "was read). `dimension_unscored`: the result carries no judge score on the dimension now (re-judged "
-            "without it). `scale_changed`: the judge's score is on another scale than the rating. "
+            "without it), or, of a unit, none of the text the rater read. `scale_changed`: the judge's score is on another scale than the rating. "
             "`rated_by_an_agent`: an agent wrote it, so it is another model's opinion, never a person's agreement "
             "with the judge."
         ),
@@ -432,38 +450,47 @@ class _Pair(NamedTuple):
 
 
 class _PairedRatings(NamedTuple):
-    """Every rating read, as :func:`_pair_ratings` sorted it: the pairs per judge, the unpaired, and the count."""
+    """Every rating read, as :func:`_paired` sorted it: the pairs per judge, the unpaired, and the count."""
 
     groups: dict[JudgeKey, list[_Pair]]
     unpaired: list[UnpairedRating]
     read: int
 
 
-def _pair_ratings(
-    ratings: Iterable[CalibrationRating], results: Iterable[ResultView], *, rated_by: RaterKind = "person"
+class _JudgedPlace(NamedTuple):
+    """One judge score where it stands: on a result's dimension, or on one unit of it."""
+
+    result_id: str
+    unit: int | None
+    score: ScoreView
+    judge: JudgeKey
+
+
+def _paired[R: (CalibrationRating, UnitRating)](
+    ratings: Iterable[R],
+    own: Callable[[R], _JudgedPlace | UnpairedReason],
+    by_label: Mapping[LabelKey, Sequence[_JudgedPlace]],
+    *,
+    unit_of: Callable[[R], int | None],
+    rated_by: RaterKind,
 ) -> _PairedRatings:
-    """Pair each rating with the judge's score on its dimension, on its result or the same output — the ONE matching
-    rule.
+    """Pair each rating with the judge's score of what it rates, there or on the same output — the ONE matching rule.
 
-    ``rated_by`` is whose ratings are paired: people's (the default, and the only reading that is agreement with
-    people), or agents' (a reference reviewer's answers, read apart as agreement with that model). A rating of the
-    other kind is listed unpaired, never pooled.
+    ``rated_by`` is whose ratings are paired: people's, or agents' (a reference reviewer's answers, read apart as
+    agreement with that model). A rating of the other kind is listed unpaired, never pooled.
 
-    A rating pairs with its own result's score, then with every other result's score carrying its label key (#628),
-    entering each judge (:class:`JudgeKey`) once; it is unpaired only when it entered none, with its own result's
-    reason. See the module docstring.
-
-    Read by :func:`judge_agreement` and :func:`person_scores_by_result`, so the ratings agreement reads and the
-    ratings a prediction-powered estimate combines with the judge's scores are one set (#598).
+    A rating pairs with the score where it was given, then with every other score carrying its label key (#628),
+    entering each judge (:class:`JudgeKey`) once; it is unpaired only when it entered none, with the reason its own
+    place gives. See the module docstring.
 
     :param ratings: The ratings to read.
-    :param results: The results they may rate. A rating whose result is not here, and whose label key reaches no
-        score here, is unpaired (``result_unresolved``).
+    :param own: The score a rating was given on, or why there is none.
+    :param by_label: Every stamped score a label may reach, by its label key, in result order.
+    :param unit_of: The unit a rating rates; None for one of a result.
+    :param rated_by: Whose ratings are paired.
     :return: The pairs grouped by judge, the ratings that could not be paired (and why), and how many were read.
+    :raises ValueError: An agreement with agents is handed a person's rating.
     """
-    results = list(results)
-    by_id = {result.id: result for result in results}
-    by_label = _scores_by_label_key(results)
     groups: dict[JudgeKey, list[_Pair]] = {}
     unpaired: list[UnpairedRating] = []
     read = 0
@@ -475,37 +502,97 @@ def _pair_ratings(
                 raise ValueError(
                     f"an agreement with {rated_by} ratings reads those alone; {rating.id!r} is a {rating.rater_kind}'s"
                 )
-            unpaired.append(_unpaired(rating, "rated_by_an_agent"))
+            unpaired.append(_unpaired(rating, "rated_by_an_agent", unit_of(rating)))
             continue
         # The judges this label has entered: one entry per judge, whichever route found it.
         entered: set[JudgeKey] = set()
-        reason: UnpairedReason | None = None
-        result = by_id.get(rating.result_id)
-        score = None if result is None else result.judge_score(rating.rubric_dim)
-        key = None if result is None else judge_key(result, rating.rubric_dim)
-        if result is None:
-            reason = "result_unresolved"
-        elif score is None or key is None:
-            reason = "dimension_unscored"
-        elif score.scale != rating.scale:
-            reason = "scale_changed"
-        else:
-            groups.setdefault(key, []).append(_Pair(score.score, rating.score, rating.rater, result.id))
-            entered.add(key)
+        given_on = own(rating)
+        if isinstance(given_on, _JudgedPlace):
+            groups.setdefault(given_on.judge, []).append(
+                _Pair(given_on.score.score, rating.score, rating.rater, given_on.result_id)
+            )
+            entered.add(given_on.judge)
         if rating.label_key is not None:
-            for other, other_score in by_label.get(rating.label_key, ()):
-                other_key = judge_key(other, other_score.dim)
-                # Its own result was read above; a judge it already entered is not entered twice.
-                if other.id == rating.result_id or other_key is None or other_key in entered:
+            for place in by_label.get(rating.label_key, ()):
+                # Where it was given was read above; a judge it already entered is not entered twice.
+                if (place.result_id, place.unit) == (rating.result_id, unit_of(rating)) or place.judge in entered:
                     continue
-                if other_score.scale != rating.scale:
+                if place.score.scale != rating.scale:
                     continue
-                groups.setdefault(other_key, []).append(_Pair(other_score.score, rating.score, rating.rater, other.id))
-                entered.add(other_key)
+                groups.setdefault(place.judge, []).append(
+                    _Pair(place.score.score, rating.score, rating.rater, place.result_id)
+                )
+                entered.add(place.judge)
         if not entered:
-            assert reason is not None  # its own result paired, or said why not
-            unpaired.append(_unpaired(rating, reason))
+            assert not isinstance(given_on, _JudgedPlace)  # where it was given paired, or said why not
+            unpaired.append(_unpaired(rating, given_on, unit_of(rating)))
     return _PairedRatings(groups, unpaired, read)
+
+
+def _pair_ratings(
+    ratings: Iterable[CalibrationRating], results: Iterable[ResultView], *, rated_by: RaterKind = "person"
+) -> _PairedRatings:
+    """Pair each rating with the judge's score on its dimension, on its result or the same output (:func:`_paired`).
+
+    Read by :func:`judge_agreement` and :func:`person_scores_by_result`, so the ratings agreement reads and the
+    ratings a prediction-powered estimate combines with the judge's scores are one set (#598).
+
+    :param ratings: The ratings to read.
+    :param results: The results they may rate. A rating whose result is not here, and whose label key reaches no
+        score here, is unpaired (``result_unresolved``).
+    :return: The pairs grouped by judge, the ratings that could not be paired (and why), and how many were read.
+    """
+    results = list(results)
+    by_id = {result.id: result for result in results}
+
+    def own(rating: CalibrationRating) -> _JudgedPlace | UnpairedReason:
+        result = by_id.get(rating.result_id)
+        if result is None:
+            return "result_unresolved"
+        score, key = result.judge_score(rating.rubric_dim), judge_key(result, rating.rubric_dim)
+        if score is None or key is None:
+            return "dimension_unscored"
+        return "scale_changed" if score.scale != rating.scale else _JudgedPlace(result.id, None, score, key)
+
+    return _paired(ratings, own, _scores_by_label_key(results), unit_of=lambda _rating: None, rated_by=rated_by)
+
+
+def _pair_unit_ratings(
+    ratings: Iterable[UnitRating], results: Iterable[ResultView], *, rated_by: RaterKind = "person"
+) -> _PairedRatings:
+    """Pair each unit's rating with the judge's score of that unit, or of a byte-identical one (:func:`_paired`).
+
+    A unit is found by its index and held to its text: the score there counts only where its label key is the
+    rating's, so a label never reads against what another unit, or another cut, holds at its index.
+
+    :param ratings: The unit ratings to read.
+    :param results: The results they may rate.
+    :return: The pairs grouped by judge, the ratings that could not be paired (and why), and how many were read.
+    """
+    results = list(results)
+    resolved = {result.id for result in results}
+    places: dict[tuple[str, str, int], _JudgedPlace] = {}
+    by_label: dict[LabelKey, list[_JudgedPlace]] = {}
+    for result in results:
+        for dim, scores in result.unit_scores.items():
+            for unit in scores.units:
+                if unit.score is None or (key := unit.score.label_key) is None:
+                    continue
+                place = _JudgedPlace(
+                    result.id, unit.unit, unit.score, _unit_judge_key(dim, scores.judge_config_id, unit.score)
+                )
+                places[(result.id, dim, unit.unit)] = place
+                by_label.setdefault(key, []).append(place)
+
+    def own(rating: UnitRating) -> _JudgedPlace | UnpairedReason:
+        if rating.result_id not in resolved:
+            return "result_unresolved"
+        place = places.get((rating.result_id, rating.rubric_dim, rating.unit))
+        if place is None or place.score.label_key != rating.label_key:
+            return "dimension_unscored"
+        return "scale_changed" if place.score.scale != rating.scale else place
+
+    return _paired(ratings, own, by_label, unit_of=lambda rating: rating.unit, rated_by=rated_by)
 
 
 def judge_agreement(
@@ -523,7 +610,30 @@ def judge_agreement(
     :return: The agreement per (dimension, scale, judge, judge config), and the ratings that could not be paired.
     :raises ValueError: ``rated_by="agent"`` and a rating that is a person's.
     """
-    groups, unpaired, read = _pair_ratings(ratings, results, rated_by=rated_by)
+    return _agreement_of(_pair_ratings(ratings, results, rated_by=rated_by))
+
+
+def unit_judge_agreement(
+    ratings: Iterable[UnitRating], results: Iterable[ResultView], *, rated_by: RaterKind = "person"
+) -> JudgeAgreement:
+    """How each unit dimension's judge agreed with people on the units they labelled: :func:`judge_agreement` over units.
+
+    Read apart from agreement on whole results, never pooled with it: a rating of a unit and a rating of a result are
+    two document types, and neither reading is handed the other's.
+
+    :param ratings: The unit ratings to read.
+    :param results: The results whose units they may rate.
+    :param rated_by: As :func:`judge_agreement`.
+    :return: The agreement per (dimension, scale, judge, judge config): ``n`` the units paired, ``results`` the distinct
+        results they are of. And the ratings that could not be paired, each naming its unit.
+    :raises ValueError: As :func:`judge_agreement`.
+    """
+    return _agreement_of(_pair_unit_ratings(ratings, results, rated_by=rated_by))
+
+
+def _agreement_of(paired: _PairedRatings) -> JudgeAgreement:
+    """The agreement paired ratings give, per judge, and those that could not be paired."""
+    groups, unpaired, read = paired
     dimensions = []
     for key in sorted(groups, key=judge_sort_key):
         numbers = _agreement_numbers(key.scale, groups[key])
@@ -574,28 +684,32 @@ def person_scores_by_result(
     return scores
 
 
-def _scores_by_label_key(results: Sequence[ResultView]) -> dict[LabelKey, list[tuple[ResultView, ScoreView]]]:
-    """Every stamped judge score, by the output and criterion it was given on, in result order.
+def _scores_by_label_key(results: Sequence[ResultView]) -> dict[LabelKey, list[_JudgedPlace]]:
+    """Every stamped judge score of a whole result, by the output and criterion it was given on, in result order.
 
     :param results: The results read.
-    :return: ``{label_key: [(result, score), ...]}`` over every judge score — rubric dimensions and the two dual-score
-        axes — that carries a key. A score with none (one restated from a judge trial) is absent.
+    :return: ``{label_key: [its place, ...]}`` over every judge score — rubric dimensions and the two dual-score
+        axes — that carries a key. A score with none (one restated from a judge trial) is absent, and so is a unit's
+        (:func:`_pair_unit_ratings`).
     """
-    found: dict[LabelKey, list[tuple[ResultView, ScoreView]]] = {}
+    found: dict[LabelKey, list[_JudgedPlace]] = {}
     for result in results:
         for score in (*result.rubric_scores, result.transcript_score, result.outcome_score):
-            if score is not None and (key := score.label_key) is not None:
-                found.setdefault(key, []).append((result, score))
+            if score is None or (label := score.label_key) is None:
+                continue
+            if (judge := judge_key(result, score.dim)) is not None:
+                found.setdefault(label, []).append(_JudgedPlace(result.id, None, score, judge))
     return found
 
 
-def _unpaired(rating: CalibrationRating, reason: UnpairedReason) -> UnpairedRating:
+def _unpaired(rating: CalibrationRating | UnitRating, reason: UnpairedReason, unit: int | None) -> UnpairedRating:
     """Name a rating that has no judge score to be read against, and why."""
     return UnpairedRating(
         rating_id=rating.id,
         result_id=rating.result_id,
         rubric_dim=rating.rubric_dim,
         rater=rating.rater,
+        unit=unit,
         reason=reason,
     )
 
@@ -735,6 +849,11 @@ def agreement_interval(
     adding them as independent reached 9.5%. With no result shared the question does not arise. The
     multiplier is Student's t on ``results - 1`` degrees of freedom.
 
+    **One rater's several items of one result** (the units of it they labelled) are one measurement of it, taken as fully
+    dependent: their contributions are added before anything else is, so ten units of one result narrow the interval no
+    more than that result can, and the degrees of freedom stay the results'. How two raters' costs on a result go
+    together is then read on each rater's mean cost there.
+
     :param estimate: The pooled figure the interval is around — it always lies inside.
     :param raters: Per rater whose kappa entered the figure: its disagreement moments under the figure's cost
         (with each item's cost), and the result each of its pairs is about.
@@ -755,11 +874,14 @@ def agreement_interval(
         observed_size = moments.observed_square / moments.observed if moments.observed > 0 else 0.0
         size = max(moments.expected_square / moments.expected, observed_size)
         shapes.append((weight / total / (moments.n * moments.expected), moments.expected, size))
-    on_result: dict[str, list[int]] = {}
+    # Who measured each result, each rater with how many items of it they measured.
+    on_result: dict[str, list[tuple[int, int]]] = {}
     for index, (_, ids) in enumerate(defined):
-        for result_id in ids:
-            on_result.setdefault(result_id, []).append(index)
-    correlation = _shared_result_correlation(defined, on_result)
+        for result_id, items in Counter(ids).items():
+            on_result.setdefault(result_id, []).append((index, items))
+    correlation = _shared_result_correlation(
+        defined, {result_id: [index for index, _ in members] for result_id, members in on_result.items()}
+    )
     # Results measured by the same raters contribute alike, so each such group is summed once and counted.
     memberships = Counter(tuple(sorted(members)) for members in on_result.values())
     results = len(measurers)
@@ -771,8 +893,8 @@ def agreement_interval(
             spreads.append(coefficient * math.sqrt(max(size * mean - mean * mean, 0.0)))
         variance = 0.0
         for members, count in memberships.items():
-            alone = sum(spreads[index] ** 2 for index in members)
-            together = sum(spreads[index] for index in members) ** 2
+            alone = sum((items * spreads[index]) ** 2 for index, items in members)
+            together = sum(items * spreads[index] for index, items in members) ** 2
             variance += count * (alone + correlation * (together - alone))
         return (estimate - candidate) ** 2 > critical * critical * variance
 
@@ -805,14 +927,15 @@ def _shared_result_correlation(
 ) -> float:
     """How alike two raters' disagreements with the judge are on a result both measured: pooled, held to [0, 1].
 
-    Each rater's per-item costs centred on its own mean, cross-multiplied over every pair of raters sharing a
-    result and normalised — one correlation for the figure. 1 (the bound) when no result is shared, where it
-    multiplies nothing.
+    Each rater's per-item costs centred on its own mean (the mean of them where a rater measured several items of a
+    result), cross-multiplied over every pair of raters sharing a result and normalised — one correlation for the
+    figure. 1 (the bound) when no result is shared, where it multiplies nothing.
     """
-    centred: dict[tuple[int, str], float] = {}
+    costs: dict[tuple[int, str], list[float]] = {}
     for index, (moments, ids) in enumerate(defined):
         for result_id, cost in zip(ids, moments.costs, strict=True):
-            centred[(index, result_id)] = cost - moments.observed
+            costs.setdefault((index, result_id), []).append(cost - moments.observed)
+    centred = {place: sum(held) / len(held) for place, held in costs.items()}
     cross = left = right = 0.0
     for result_id, members in on_result.items():
         for position, first in enumerate(members):
@@ -1368,6 +1491,8 @@ def judge_evidence_tiers(
     agreement: JudgeAgreement,
     self_agreement: JudgeSelfAgreement,
     judged: Iterable[JudgeKey],
+    *,
+    units: JudgeAgreement | None = None,
 ) -> list[JudgeEvidenceTier]:
     """Decide the evidence tier of every judge's readings on every dimension, from the two agreements.
 
@@ -1378,9 +1503,14 @@ def judge_evidence_tiers(
     :param agreement: The judge's agreement with people (:func:`judge_agreement`).
     :param self_agreement: The judge's agreement with itself (:func:`judge_self_agreement`).
     :param judged: Every judge a judged score was read under (:func:`judge_key`).
+    :param units: Each unit dimension's judge's agreement with people on the units they labelled
+        (:func:`unit_judge_agreement`), what calibrates it; None where no unit was labelled. A judge that scored one
+        criterion of both whole results and units is calibrated by the whole results.
     :return: The tiers, ordered by dimension, scale, judge and judge config.
     """
-    calibrations = {judge_key_of(d): d for d in agreement.dimensions}
+    calibrations = {
+        judge_key_of(d): d for d in (*(units.dimensions if units is not None else ()), *agreement.dimensions)
+    }
     repeats = {judge_key_of(d): d for d in self_agreement.dimensions}
     keys = {*(JudgeKey(*key) for key in judged), *calibrations, *repeats}
     tiers = []
@@ -1459,6 +1589,7 @@ __all__ = [
     "judge_key",
     "judge_key_of",
     "judge_self_agreement",
+    "unit_judge_agreement",
     "unit_judge_keys",
     "judge_sort_key",
     "person_scores_by_result",

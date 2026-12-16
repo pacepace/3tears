@@ -56,11 +56,12 @@ NEVER_MOVES = 15
 PINNED_DURABLE_SCHEMA_VERSION = 17
 
 #: The ``DURABLE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_DURABLE_SCHEMA_MINOR = 18
+PINNED_DURABLE_SCHEMA_MINOR = 19
 
 #: Each durable type's validation JSON schema, normalised as the core pins normalise it, by ``doc_type``.
 DURABLE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken under durable 17.18: every durable type's ``schema_minor`` default moved, and the template gained
+    # Re-taken under durable 17.19: every durable type's ``schema_minor`` default moved, and the unit rating
+    # (``unit_rating``) is a new type. Under 17.18 every durable type's ``schema_minor`` default moved, and the template gained
     # ``unit_rubric``. Under 17.17 the campaign's aspect design gained ``primary_readings`` and the aspect
     # ``primary_readings_declared_at``. Under 17.16 the campaign gained ``dispositions`` (``ArmDisposition``). Under 17.15 the campaign's arm gained ``reference``. Under 17.14 the schedule's declaration gained ``bars`` (``ScheduleBars``). Under 17.13 the schedule's watch gained ``thresholds``
     # (``MeasureThreshold``). Under 17.12: every durable type's ``schema_minor`` default moved, and the schedule
@@ -70,19 +71,20 @@ DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     # ``context``; under 17.7 the test case's shape gained ``reference`` (``ReferenceKey``); under 17.6 the campaign's
     # gained ``Aspect.undo`` and ``Aspect.undo_ignored``; under 17.5 the blind read's gained ``BlindPreference.shares``
     # and ``stake_items``.)
-    "blind_read": "1fa53c90748ae2445854ad0a7809ebe153ab72007a7248000d24c6e5869c9634",
-    "calibration_rating": "a11c1fb5e89e8f40f633d4091ef6b9468de7006652389cb3ac5c14c5c56c1b63",
-    "case_set": "d1bb01fbbd47948a5fc752872ebbf68957b643493f492bae1a9eb848313e5371",
-    "claim_read": "2fdffd71f509d95ec3fc3e5270abd91a84a664ab37fabdca289d2d69dc345e21",
-    "eval_analyst_gap": "674e725f6bcb30f32b19332be8356c3d5651674eeb4d9996929a09d2938f02ab",
-    "eval_campaign": "29ccf88dc085831da7e96ffec0319a9a513f43df2ff9514c7f51193008983ceb",
-    "eval_schedule": "89cdf3f4820596a4636fbe67144f68898b246666bdf35ed9996592fd5ae92bfa",
-    "eval_template": "80f940c8625b3b7a542e127c4d5ddbac0016f3d6ad798b93013332f35794288c",
-    "eval_test_case": "451572e60c8849cd68adbb9bd4dd673bbfca1df3518031fa00993437007a13f1",
-    "judge_config": "c24f53e21558081b955aa79b34b338f75fcf951fa374e0961bb948b4928d58f8",
-    "judge_config_tombstone": "3daa086a36c483090260fec4f23001cbbe7e4634a21eb181797235485e4833eb",
-    "rubric_dim": "2983e66e7f571586cf2bf6229566c3897c9ccb9aa29698f67973e88313118d4c",
-    "rubric_dim_tombstone": "08df05b6d4745d280a10c99f198b4b7fa7ec6040f941d39a585ae15af3a4a289",
+    "blind_read": "dc774fee5ae24667205189744412f66497fb01c0491b59689799c204296eaa9c",
+    "calibration_rating": "e7d44751c385833fdf964f26607004206d4d6f16e6aa8f924025374efd62c545",
+    "case_set": "0987ef40a5534f90f21b86fa3e055136923cd96b8224ac9261d2f2dfa2a38a1d",
+    "claim_read": "f4a8019501235a583d1618eac1fc8292a9882c7559d0e361c170539b8cc0f751",
+    "eval_analyst_gap": "da21041c8eebdab153dbb401237578629fac57f3d5bfc47043081ff4cddf1b1a",
+    "eval_campaign": "1d6a0ae94753cc33b46d0136b0aa6dde5a241287798c68d5382b37e5aeb4ef02",
+    "eval_schedule": "3b21209861f21bac17eeaff0c5df560d3e6431ca7c5e9427af5769c48d1b7b0b",
+    "eval_template": "f9a1ec3dfe2cfcdd5a9d0de53f806c022358bda1f3e23cf519f45fac434a6154",
+    "eval_test_case": "186facf4a91d5f0f138ae470310af99a51abc2eed1b45a189c3c2913648a046b",
+    "judge_config": "ce9f9ebca254f99d85064956c6e63c94dc6536c2da8fad6dab225f00fe3cc473",
+    "judge_config_tombstone": "21c5817ea4759c0f0168c11e9915a58ddeb04e56256f2b2fd34b70fa877c75d3",
+    "rubric_dim": "747bd34195e231a82314479139e0fe9469fd4d8573fb8c8dc878a32790b2c8c3",
+    "rubric_dim_tombstone": "e97a33272c9bf51f6388a27d5054235f653143f1e80cc11a172f5fbff1717dd8",
+    "unit_rating": "9b354503213cc66828cae02d5ea7d6aa4bb141e59d589972936160e1bb1a1fb6",
 }
 
 #: The fields the store addresses each durable type by, pinned: a durable step may never touch one.
@@ -116,6 +118,7 @@ PINNED_DURABLE_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
     "blind_read": frozenset({"id", "doc_type", "schema_version", "scope_id", "campaign_id", "created_at"}),
     "claim_read": frozenset({"id", "doc_type", "schema_version", "scope_id", "campaign_id", "created_at"}),
     "eval_schedule": frozenset({"id", "doc_type", "schema_version", "scope_id", "created_at"}),
+    "unit_rating": frozenset({"id", "doc_type", "schema_version", "scope_id", "run_id", "result_id", "rated_at"}),
 }
 
 #: The frozen durable corpus: one directory per durable major, one stored document per durable type.
@@ -161,6 +164,8 @@ FIXTURE_DIGESTS: dict[str, str] = {
     "v17/judge_config_tombstone.json": "8c91225ea1b2d7aede15d8a3d5f2bd2c2053a0a1934f9b06021f7f3b38e3a230",
     "v17/rubric_dim.json": "f22602972b2a3f87e2d6e351ebd0a35a5d8641683f655724ba253932513df012",
     "v17/rubric_dim_tombstone.json": "e9bd18ac6b00fbcaeafb76f608f2e6699b45c2df227e19b7fa398da7bc7e7c07",
+    # A unit rating as durable 17.19 first stores one: a person's label of one unit, relayed, carrying what was rated.
+    "v17/unit_rating.json": "43b87ce751a14ba50d75f50dc1696e788ff780fb5e7448a899c97719e6e24fd1",
 }
 
 

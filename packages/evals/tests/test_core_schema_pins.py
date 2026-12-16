@@ -136,6 +136,7 @@ PINNED_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
             "eval_run_id",
             "judge_evidence",
             "judged_artifact",
+            "claim_evidence",
             "schema_minor",
         }
     ),

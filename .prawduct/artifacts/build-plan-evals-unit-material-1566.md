@@ -84,6 +84,13 @@ its own tests on the candidate commit before the tag. Stored results of .27 read
    results' rates, as the report's is, never the units pooled; a result excluded as a fault of the rig is in none of it.
    Its lines print in `dimension_lines`, after the judged ones, each saying it counts units, and its shape is exported by
    no package (the consumer, 2026-12-16: its page prints those lines as they are, and it imports no shape).
+9. (Builder, Chunk 03) A person's second label of a unit replaces their first, as their second rating of a result does:
+   the derived id holds one per person per unit, and the answer says it replaced one.
+10. (Builder, Chunk 03) A unit's item and a whole output's are never one item, even under one label key, since each is
+    labelled by a document of its own type. A unit's item leaves the queue by label key alone, and its handle's digest is
+    over the unit, so two units of a result do not show that they share one.
+11. (Builder, Chunk 03) Agreement on units is `unit_judge_agreement`, by the one matching rule and statistic; `results`
+    stays distinct results, and one rater's units of one result enter the interval as one fully dependent measurement.
 
 **Out of scope, said so** (agreed with the consumer, for a later tag; nothing stored here would change for them): the
 second judge, judge repeat, temperature and drift lenses over unit dimensions, re-judging a unit whose call failed, the

@@ -3739,6 +3739,15 @@ class AnalysisContextBundle(EvalDocumentModel):
             "paired with a judge score are listed with why."
         ),
     )
+    unit_judge_agreement: JudgeAgreement | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "How each unit dimension's judge agreed with people on the units they labelled (`unit_rating`), read as "
+            "`judge_agreement` is: `n` counts units, `results` the distinct results they are of. Apart from "
+            "`judge_agreement`, which reads whole results alone. None (left out): nobody labelled a unit."
+        ),
+    )
     judge_self_agreement: JudgeSelfAgreement = Field(
         default_factory=JudgeSelfAgreement,
         description=(

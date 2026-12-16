@@ -22,10 +22,25 @@ on `EvalSummary.unit_dimensions`. It is the rate the report's rows carry. A tria
 the unit each was given on (`JudgeGrade.unit`, `CaseResult.units_cannot_tell`, `CaseResult.units_failed`). A run with no
 unit dimension prints as before.
 
+A person can check a unit dimension's judge from the label queue. `label_queue_list` offers each unit a judge scored as
+an item of its own, showing exactly what the judge read of it, and `label_queue_rate` records the label; both keep their
+names, so a host's `attests_person` is asked about `label_queue_rate` as before. The label is a new durable document
+type, `unit_rating` (`UnitRating`, durable minor 17.19), which names its unit and carries what was rated. It pairs with
+the judge's score of that unit's very text and no other (`threetears.evals.analysis.agreement.unit_judge_agreement`).
+A bundle reads it apart from agreement on whole results (`AnalysisContextBundle.unit_judge_agreement`, left out where
+nobody labelled a unit), decides the unit dimension's evidence tier on it, counting distinct results and never units,
+and is fingerprinted over it. `CalibrationRating` is unchanged, and no read of calibration ratings returns a unit's
+label. A campaign's export carries its runs' unit ratings, and the operator wipe deletes them with the durable types.
+
+**An older build sharing the store** never reads `unit_rating`, so everything else it does is unaffected. Its operator
+wipe, its deletes and its campaign exports do not know the type and leave such documents behind: wipe or export from
+the newest build.
+
 **Consumers:** a host whose unit judge needs the research renders it into `unit_material` beside the `segments` it
 already cuts. Author a judge case on a unit dimension from both strings `unit_judge_evidence` returns, its `artifact`
 as the output and its `case_material` as the case material: a case over the cell's case material alone asks another
-question once the cell carries a unit material.
+question once the cell carries a unit material. A host that reads the lenses or a bundle through a store class of its
+own rather than `EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it is called only where a unit was scored.
 
 ### evals: a campaign whose results people rated assembles its bundle
 

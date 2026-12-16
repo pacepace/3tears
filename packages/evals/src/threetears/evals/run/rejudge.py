@@ -158,6 +158,8 @@ class ReproducibleJudgeInputs(NamedTuple):
     dims: list[str]
     #: The run's judge pin, which the check refuses a run without.
     judge_model: str
+    #: The cell's claim evidence, whose units its unit dimensions were judged on; None for a cell that stores none.
+    claim_evidence: ClaimEvidence | None = None
 
 
 def reproducible_judge_inputs(
@@ -243,6 +245,7 @@ def reproducible_judge_inputs(
         configs=configs,
         dims=dims,
         judge_model=judge_model,
+        claim_evidence=trace.claim_evidence,
     )
 
 

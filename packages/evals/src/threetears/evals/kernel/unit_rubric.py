@@ -26,12 +26,12 @@ cell, or was never asked under the cost cap) loses the cell's readings, which an
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Final
 
 from threetears.evals.kernel.metrics import RUBRIC_FAMILY, MetricDescriptor
 from threetears.evals.kernel.result_condition import JUDGE_CANNOT_TELL_OUTCOME
-from threetears.evals.schema import ClaimEvidence, JudgeEvidence, Segment, UnitDimScores
+from threetears.evals.schema import ClaimEvidence, JudgeEvidence, RubricScore, Segment, UnitDimScores
 from threetears.evals.schema.models import UNIT_COUNT_SUFFIX, unit_dim_reading_names
 
 __all__ = [
@@ -41,6 +41,7 @@ __all__ = [
     "projected_unit_dim_readings",
     "unit_dim_instruments",
     "unit_judge_evidence",
+    "unit_score",
 ]
 
 #: The ``outcome`` a projected row of a unit dimension's rate carries where a unit's call failed: no value, and a loss
@@ -100,6 +101,18 @@ def unit_judge_evidence(evidence: JudgeEvidence, claims: ClaimEvidence, unit: in
     if claims.unit_material is not None:
         case_material = f"{case_material}\n\n{claims.unit_material}"
     return JudgeEvidence(subject=evidence.subject, case_material=case_material, artifact=_render_unit(segments))
+
+
+def unit_score(scores: Mapping[str, UnitDimScores], dim: str, unit: int) -> RubricScore | None:
+    """The judge's score of one unit on one unit dimension, or None where it gave none.
+
+    :param scores: What each unit dimension's judge left on the cell (``EvalResult.unit_scores``).
+    :param dim: The dimension.
+    :param unit: The unit's index.
+    :return: The score; None for a dimension not asked, a unit the cut does not hold, a can't-tell or a failed call.
+    """
+    held = scores.get(dim)
+    return None if held is None else next((each.score for each in held.units if each.unit == unit), None)
 
 
 def _lost(scores: UnitDimScores) -> bool:

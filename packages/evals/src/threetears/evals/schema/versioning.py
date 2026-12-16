@@ -892,10 +892,10 @@ CORE_ADDRESSING_FIELDS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
         "eval_run": _ADDRESSED_EVERYWHERE
         | {"status", "archived", "created_at", "cancel_requested_at", "cancel_request_reason"},
         "eval_result": _ADDRESSED_EVERYWHERE | {"eval_run_id", "test_case_id", "model"},
-        # A batch read keeps these of each trace and drops the rest (``EvalStorage.load_judge_evidence``): the
-        # projection names them on the stored bytes, so an upgrader may not rename one.
+        # A batch read keeps these of each trace and drops the rest (``EvalStorage.load_judge_evidence``,
+        # ``load_unit_evidence``): the projection names them on the stored bytes, so an upgrader may not rename one.
         "eval_trace": _ADDRESSED_EVERYWHERE
-        | {"result_id", "eval_run_id", "judge_evidence", "judged_artifact", "schema_minor"},
+        | {"result_id", "eval_run_id", "judge_evidence", "judged_artifact", "claim_evidence", "schema_minor"},
         "eval_out_of_run_spend": _ADDRESSED_EVERYWHERE | {"purpose", "launch_group_id", "template_id", "created_at"},
         "eval_sweep": _ADDRESSED_EVERYWHERE | {"cancel_requested_at", "cancel_request_reason"},
         "eval_analysis_attempt": _ADDRESSED_EVERYWHERE
@@ -1329,7 +1329,18 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   dimension is measured content (``measured_template_digest``, ``template_digest``). A v17.17 build reading a template
 #:   at this minor keeps the field opaquely and writes it back; its runs of it judge no unit.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 18
+#: - **v17.19** — a new durable type, the unit rating (#1566): ``unit_rating`` (``UnitRating``), a rater's score of a
+#:   unit dimension's verdict on one unit of one result. It carries a calibration rating's fields, each meaning what it
+#:   means there, and ``unit``, the unit's index in the result's cut, which is in its derived id; its label key is
+#:   required. A type of its own and not a field of the calibration rating, whose id every build since v15 re-derives
+#:   from four fields: a rating whose id held a unit would be refused there, and with it every read of its scope's
+#:   ratings. Stored through ``EvalStorage.save_unit_rating``; no other durable shape moves, so every document v17.18
+#:   stored is stored byte for byte as before. A bundle fingerprint reads the unit ratings its tiers stand on, and is
+#:   what it was where there are none. An older build never reads the type (every read selects by ``doc_type``); its
+#:   operator wipe of durable documents leaves these in place, and its deletes and campaign exports never reach them (a
+#:   new doc type's disclosed costs).
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 19
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

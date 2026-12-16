@@ -93,6 +93,7 @@ from threetears.evals.schema.models import (
     EvalResult,
     EvalTrace,
     JudgeConfigTombstone,
+    UnitRating,
 )
 from threetears.evals.schema.out_of_run_spend import OutOfRunSpend
 
@@ -140,6 +141,7 @@ _BEYOND_ID: Final[Mapping[str, tuple[str, ...]]] = {
         EvalTrace,
         JudgeConfigTombstone,
         OutOfRunSpend,
+        UnitRating,
     )
 }
 
@@ -611,6 +613,7 @@ def _gather(closure: _Closure, campaign: Mapping[str, Any], scope_id: str) -> No
         results.extend(closure.where("eval_result", eval_run_id=run_id))
         closure.where("eval_trace", eval_run_id=run_id)
         closure.where("calibration_rating", run_id=run_id)
+        closure.where("unit_rating", run_id=run_id)
         closure.where("eval_second_judge_pass", run_id=run_id)
         closure.where("eval_judge_temperature_check", run_id=run_id)
         closure.where("eval_out_of_run_spend", run_id=run_id)

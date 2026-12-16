@@ -71,7 +71,14 @@ from threetears.evals.ops.lenses import pivot_text
 from threetears.evals.run.reads import list_runs
 from threetears.evals.kernel.evidence_tiers import CALIBRATION_MIN_RESULTS
 from threetears.evals.schema import GoalStateOutcome, RoleUsage, RubricScore, WorldEvent
-from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, CalibrationRating, EvalResult, EvalRun, EvalTemplate
+from threetears.evals.schema.models import (
+    TRANSCRIPT_DIM_ID,
+    CalibrationRating,
+    EvalResult,
+    EvalRun,
+    EvalTemplate,
+    UnitRating,
+)
 from packages.evals.tests.factories import (
     make_calibration_rating,
     make_eval_result,
@@ -157,6 +164,9 @@ class FakeCountingStore:
         self, scope_id: str, /, *, run_ids: Sequence[str] | None = None
     ) -> list[CalibrationRating]:
         return self._inner.query_calibration_ratings(scope_id, run_ids=run_ids)
+
+    def query_unit_ratings(self, scope_id: str, /) -> list[UnitRating]:
+        return self._inner.query_unit_ratings(scope_id)
 
     def query_judge_profiles(self, scope_id: str, /) -> list[EvalJudgeProfile]:
         return self._inner.query_judge_profiles(scope_id)
