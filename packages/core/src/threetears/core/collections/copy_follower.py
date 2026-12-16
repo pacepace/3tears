@@ -746,6 +746,20 @@ def _newest_epoch(epochs: Iterable[str | None]) -> str | None:
     return f"{incarnation}:{count}"
 
 
+def _full_data(entry: FullTable | None, floor: str | None) -> str | None:
+    """where a table's data stands at the floor a copy loads it at, as the full's entry says it
+    (:meth:`FullTable.data_at`); None when the entry says none for that floor, or there is no entry or floor.
+
+    :param entry: the table's entry in the full loaded
+    :ptype entry: FullTable | None
+    :param floor: the floor the copy adopts
+    :ptype floor: str | None
+    :return: the data's token, or None
+    :rtype: str | None
+    """
+    return None if entry is None or floor is None else entry.data_at(floor)
+
+
 def _later_epoch(held: str | None, epoch: str) -> str:
     """a state's held version after a change of it at ``epoch`` applies: the later of the two, or ``epoch`` when they
     are of different incarnations (a table reset is reloaded from the volume, so the older one is gone).
@@ -8233,7 +8247,9 @@ class CopyFollower:
             rows, mark = 0, self._applied_mark
         # the reload's own bookkeeping, before anything that arrived during the apply is judged
         self._applied_mark = mark
-        self._registry.generation_marks.adopt_generation(table, floor)
+        # where the data stands as the full says it for this floor, else withheld until read: never the floor
+        # (GenerationMarks.adopt_full's why, cobalt dev 2026-12-16)
+        self._registry.generation_marks.adopt_full(table, floor, _full_data(entry or found.entries.get(table), floor))
         self._current_marks = with_entry(self._current_marks, table, floor)
         if entry is None:
             self._state_versions = with_entry(self._state_versions, table, frozen(found.versions[table]))
@@ -8368,8 +8384,9 @@ class CopyFollower:
         await self._drained()
         if self._states[table].full_after is not after:
             return self._stale_full(table, found)
-        # the table's log is walked from the full's floor, as after a swap: what the full does not hold is heard
-        self._registry.generation_marks.adopt_generation(table, floor)
+        # the table's log is walked from the full's floor, as after a swap: what the full does not hold is heard. Where
+        # the data stands as the full says it for this floor, else withheld until read (GenerationMarks.adopt_full)
+        self._registry.generation_marks.adopt_full(table, floor, _full_data(found.entries.get(table), floor))
         self._full_wait_ended(table, snapshot, kept, floor, found.versions[table], after)
         whole = None in groups
         scopes = frozenset(scope for scope in (found.versions[table] if whole else groups) if scope is not None)
@@ -9926,7 +9943,14 @@ class CopyFollower:
             if plan.num_rows and marks.get(name) == full.marks.get(name)
         )
         for name, mark in marks.items():
-            self._registry.generation_marks.adopt_generation(name, mark)
+            if mark is not None and mark == full.marks.get(name):
+                # a table at the full's floor: where its data stands as the full says it, else withheld until read,
+                # never the floor (GenerationMarks.adopt_full's why: cobalt dev 2026-12-16, a cold-started pod handed
+                # the quiet-moved floor :1050283 out as its data mark, the data at :945032, and 306 cuts were refused)
+                self._registry.generation_marks.adopt_full(name, mark, _full_data(full.entries.get(name), mark))
+            else:
+                # a checkpoint's walk mark, as before
+                self._registry.generation_marks.adopt_generation(name, mark)
         for name in sorted(full.marks):
             WHOLE_RELOADS.count("cold_start", table=name)
         if missing:

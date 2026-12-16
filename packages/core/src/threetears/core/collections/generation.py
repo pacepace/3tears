@@ -445,6 +445,9 @@ class _TableMark:
         :data:`_MAX_HELD_SPANS`: in each, ``held`` is the table's newest record at or before every count up to
         ``through``. Facts of the log, true for good, so a mark a copy's older change recorded is read at its data too
         (:meth:`GenerationMarks.held_at`)
+    :ivar withheld_from: the count of a full's floor adopted with no data mark (:meth:`GenerationMarks.adopt_full`):
+        while :attr:`held_known` is False, where the data stands at or past it is withheld from consumers (None), never
+        the floor; None when nothing is withheld
     """
 
     sighted: bool = False
@@ -455,6 +458,21 @@ class _TableMark:
     held: int | None = None
     held_known: bool = False
     spans: tuple[tuple[int, int], ...] = ()
+    withheld_from: int | None = None
+
+
+def _withheld(mark: _TableMark, count: int) -> bool:
+    """whether where the data stands at ``count`` is withheld: a full's floor adopted with no data mark, nothing known
+    of the data since (:attr:`_TableMark.withheld_from`).
+
+    :param mark: the table's mark
+    :ptype mark: _TableMark
+    :param count: a count of the mark's incarnation
+    :ptype count: int
+    :return: whether it is withheld
+    :rtype: bool
+    """
+    return mark.withheld_from is not None and not mark.held_known and count >= mark.withheld_from
 
 
 #: how many stretches one table's mark remembers (:attr:`_TableMark.spans`): one is added only when the table's newest
@@ -591,11 +609,12 @@ class GenerationMarks:
         :param table_name: the table
         :ptype table_name: str
         :return: ``{incarnation}:{count}``; :meth:`recorded` while the table's newest record is not known (a floor
-            adopted with the table's records gone from the log); ``None`` as :meth:`recorded`
+            adopted with the table's records gone from the log); ``None`` as :meth:`recorded`, and while a full's floor
+            adopted with no data mark is all that is known (:meth:`adopt_full`)
         :rtype: str | None
         """
         mark = self._tables.get(table_name)
-        if mark is None or not mark.sighted or mark.incarnation is None:
+        if mark is None or not mark.sighted or mark.incarnation is None or _withheld(mark, mark.accounted):
             return None
         return f"{mark.incarnation}:{mark.accounted if mark.held is None else mark.held}"
 
@@ -609,7 +628,8 @@ class GenerationMarks:
         :param token: a mark :meth:`recorded` answered, now or before
         :ptype token: str | None
         :return: the record's token; ``token`` itself when no stretch kept holds it (a record itself, another
-            incarnation's, or older than every stretch kept)
+            incarnation's, or older than every stretch kept); None at or past a full's floor adopted with no data mark
+            while nothing is known of the data (:meth:`adopt_full`)
         :rtype: str | None
         """
         mark = self._tables.get(table_name)
@@ -617,6 +637,8 @@ class GenerationMarks:
         if mark is None or parts is None or parts[0] != mark.incarnation:
             return token
         count = parts[1]
+        if _withheld(mark, count):
+            return None
         if mark.held is not None and mark.held <= count <= mark.accounted:
             return f"{mark.incarnation}:{mark.held}"
         for held, through in reversed(mark.spans):
@@ -644,12 +666,20 @@ class GenerationMarks:
         if mark is None or parts is None or not mark.sighted or parts[0] != mark.incarnation:
             return
         count = parts[1]
-        if count <= 0 or count > mark.accounted:
-            # ":0" names no record (the table's every record left the log): nothing is learned of the data
+        if count > mark.accounted:
+            return
+        if count <= 0:
+            # ":0" names no record (the table's every record left the log): nothing is learned of the data, and a
+            # full's floor withheld (adopt_full) is let go: the read the withhold waited for has run, and says no record
+            # of the table lies at or below the mark, so the mark stands as every mark did before data marks
+            if mark.withheld_from is not None:
+                self._tables = with_entry(self._tables, table_name, replace(mark, withheld_from=None))
             return
         if mark.held_known and mark.held is not None and count <= mark.held:
             return
-        self._tables = with_entry(self._tables, table_name, _spanned(replace(mark, held=count, held_known=True)))
+        self._tables = with_entry(
+            self._tables, table_name, _spanned(replace(mark, held=count, held_known=True, withheld_from=None))
+        )
 
     def highest_heard(self, table_name: str) -> str | None:
         """the newest generation this pod has heard any row of or accounted for, as a token.
@@ -951,6 +981,8 @@ class GenerationMarks:
                 held=None,
                 held_known=False,
                 spans=(),
+                # a floor withheld stays withheld under the restored log, from its start; one already known is not
+                withheld_from=0 if _withheld(mark, mark.accounted) else None,
             ),
         )
         return True
@@ -974,8 +1006,59 @@ class GenerationMarks:
         :rtype: None
         :raises KeyError: when ``table_name`` is not followed
         """
+        self._adopt(table_name, token, None, withhold=False)
+
+    def adopt_full(self, table_name: str, token: str | None, data: str | None) -> None:
+        """:meth:`adopt_generation` for a full's floor a copy loaded, with the table's newest data record at or before
+        it as the full's writer recorded it (``FullTable.data_at``): where the data stands is known from the first
+        moment. With none (a manifest an older writer published, or a floor no data mark is kept for), where the data
+        stands is withheld (:meth:`held` and :meth:`held_at` answer None) until it is known: the next read of the
+        table's newest epoch (:meth:`saw_newest`), or a record of the table applied.
+
+        **Why** (cobalt dev 2026-12-16): the writer's quiet pass moves a quiet table's full to the log's head by the
+        manifest alone, so a full's floor is often no record of the table. A reports pod cold-started from such a full
+        handed out the floor (:1050283) as its data mark until its first catch-up read the table's newest data record
+        (:945032); a file-set pass between recorded the floor as the set's position, and every later cut pinned
+        :945032, below it, and was refused (``FullBelowSetError``): 306 refusals, the set stuck, old files served. The
+        floor is never handed out as the data's mark: late (withheld) is survivable, a mark past the data is not.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the full's floor (``full_table_floor``), or ``None`` when its store holds none
+        :ptype token: str | None
+        :param data: the table's newest data record at or before ``token``, as the full carries it; None when it
+            carries none. One of another incarnation, past ``token`` or naming no record is taken as none
+        :ptype data: str | None
+        :return: nothing
+        :rtype: None
+        :raises KeyError: when ``table_name`` is not followed
+        """
+        self._adopt(table_name, token, data, withhold=True)
+
+    def _adopt(self, table_name: str, token: str | None, data: str | None, *, withhold: bool) -> None:
+        """:meth:`adopt_generation` (no data, nothing withheld) or :meth:`adopt_full`.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the generation adopted, or ``None``
+        :ptype token: str | None
+        :param data: where the data stands at or before ``token``, when known
+        :ptype data: str | None
+        :param withhold: whether where the data stands is withheld while ``data`` says nothing
+        :ptype withhold: bool
+        :return: nothing
+        :rtype: None
+        :raises KeyError: when ``table_name`` is not followed
+        """
         mark = self._tables[table_name]
         incarnation, count = self._parts(token)
+        said = None if data is None else split_generation_token(data)
+        held: int | None = None
+        withheld: int | None = None
+        if said is not None and said[0] == incarnation and 0 < said[1] <= count:
+            held = said[1]
+        elif withhold and incarnation is not None and count > 0:
+            withheld = count
         mark = _TableMark(
             sighted=True,
             incarnation=incarnation,
@@ -985,8 +1068,11 @@ class GenerationMarks:
                 {key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > count}
             ),
             spans=mark.spans if mark.incarnation == incarnation else (),
+            held=held,
+            held_known=held is not None,
+            withheld_from=withheld,
         )
-        self._tables = with_entry(self._tables, table_name, self._moved_on(mark))
+        self._tables = with_entry(self._tables, table_name, _spanned(self._moved_on(mark)))
 
     def _record(self, table_name: str, token: str, *, rows: int, of: int) -> None:
         """count ``rows`` rows of the advance that wrote ``token``, and move the mark on if it can.
