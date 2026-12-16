@@ -2057,6 +2057,8 @@ async def check_full(
     *,
     position_prefix: str,
     reader: EpochLogNewest | None = None,
+    list_root: Path | None = None,
+    list_workers: ProcessWorkers | None = None,
 ) -> None:
     """rule 2 of the set position (the owner, 2026-12-08): refuse a cut's full older than the set's position or than
     the cut's own listing (clause ii). Run under the full's claim, before any of its rows is read.
@@ -2074,8 +2076,17 @@ async def check_full(
     floor and the table does not refuse the full. A newest record past the floor (the table written again after the
     floor's mark) is judged by the same rule's one walk of the table's own records from the pin to that newest, given
     a ``reader`` that walks: no record of the table between the pin and the floor, and nothing the walk cannot vouch
-    for (a broken chain, a reset), and the table does not refuse. A newest record between the pin and the floor, or a
-    walk that cannot vouch, refuses as before. Without ``reader`` every table counts, as before.
+    for (a broken chain, a reset), and the table does not refuse. Judged as the data marks are: only a record that is
+    not quiet-time cleanup's own delete between the pin and the floor is a write (a newest record there is walked to
+    the same way, cleanup's walked past), and where the log has aged past the pin the durable delta list is read from
+    the pin's place instead (given ``list_root`` and ``list_workers``). A write between the pin and the floor, a walk
+    that cannot vouch, or a span the list cannot cover refuses as before. Without ``reader`` every table counts, as
+    before.
+
+    **A floor lifted to a quiet head** (cobalt dev 2026-12-16: demographic_analysis and race_detail's set positions at
+    a quiet-moved full's token :1050283, every pin at the copy's data mark :945032, only cleanup's records between and
+    the log aged past the pin; 306 refused cuts, demographic_analysis 186 and race_detail 120, every minute). The next
+    cut's check vouches for such a span and writes, which heals a position already lifted.
 
     :param positions: the bucket the sets' positions are kept in
     :ptype positions: KvBucketLike
@@ -2092,6 +2103,11 @@ async def check_full(
     :param reader: the epoch log, to tell a floor that is only a quiet mark from one past a record of the table's own;
         None counts every floor past the pin
     :ptype reader: EpochLogNewest | None
+    :param list_root: the delta files' root, which holds the durable lists, read where the log has aged past a pin;
+        None reads no list (such a table refuses, as before)
+    :ptype list_root: Path | None
+    :param list_workers: the process workers the lists' blocks are read in (off the event loop); None reads no list
+    :ptype list_workers: ProcessWorkers | None
     :raises FullBelowSetError: when the full is older; nothing may be written, and the replica tries again with a newer
         pin on its next move
     :raises GenerationUnavailableError: when ``reader`` is given and the log cannot be read
@@ -2116,11 +2132,20 @@ async def check_full(
         # A table written again past the floor (cobalt dev replay 2026-12-12: marks moved to the head 704263, the
         # tables written at 704269 before the read) is judged by the same rule's walk of its own records from the pin
         # to its newest, only there (quiet_past, "a later write"): the pin and the floor reach the same rows when no
-        # record of the table lies between them. That walk reads only the table's own records since the pin
+        # record of the table lies between them. That walk reads only the table's own records since the pin.
+        # data_only (cobalt dev 2026-12-16: positions :1050283, pins :945032, 306 refused cuts in demographic_analysis
+        # 186 / race_detail 120): cleanup's own deletes between pin and floor change no row a reader sees, so they are
+        # walked past, as the data marks pass them; where the log aged past the pin, the durable list is read from the
+        # pin's place (key (table, incarnation): the place by halving, then the blocks forward to the floor, in
+        # list_workers, off the loop), never from the list's start. A data record between, or a span neither can cover,
+        # still refuses
         pins = {table: RecordedPosition.parse(reached[table]) for table in floor}
         quiet = await quiet_past(
             reader,
             {table: (pin.token, pin.count, RecordedPosition.parse(floor[table]).count) for table, pin in pins.items()},
+            data_only=True,
+            list_root=list_root,
+            list_workers=list_workers,
         )
         floor = {table: above for table, above in floor.items() if table not in quiet}
     if floor:

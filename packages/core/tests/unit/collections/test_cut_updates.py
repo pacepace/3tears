@@ -83,7 +83,17 @@ from threetears.nats.kv import KvBucketLike
 
 from threetears.core.collections.shared_copy import KeyedRefusal, ruled_schema
 from threetears.core.collections import cut_updates as _cut_updates
-from threetears.core.collections.delta_list import RecordedPosition, delta_list_position
+from threetears.core.collections.delta_list import (
+    RecordedPosition,
+    append_delta_list_job,
+    begin_delta_list_job,
+    delta_list_entries,
+    delta_list_head_job,
+    delta_list_position,
+)
+from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource
+from threetears.epoch import generation as epoch_generation
+from packages.core.tests.copy_workers_support import as_the_pool
 from threetears.core.collections.cut_updates import (
     SET_POSITION_PREFIX,
     CannotAdvanceKind,
@@ -3201,6 +3211,150 @@ async def test_a_full_pinned_below_a_quiet_mark_whose_table_was_reset_after_it_i
     await _hold_at(positions, floor)
     refused = await _checked_by_log(positions, lsf_pin, _WalkedLog(log))
     _refusal(refused, "VA")
+
+
+# -- a floor lifted to a quiet head, only cleanup between (cobalt dev 2026-12-16) --------------------------------------
+#
+# demographic_analysis and race_detail's set positions were lifted to a quiet-moved full's token (:1050283, the log's
+# head, another table's record); every replica's pin stayed at the copy's data mark (:945032), and between them lay only
+# quiet-time cleanup's records (old ones naming no newest data record, then ones that do), the log aged past the pin.
+# 306 cuts refused every minute. Built with the hub's own log (``EpochGenerationSource``/``Reader`` over the memory
+# bus) and the writer's own list round, so the records are as the hub writes them.
+
+#: the floor quiet-time cleanup's records were worked out against (any row epoch)
+_QUIET_CLEANUP_FLOOR: Final = 7
+
+
+async def _listed_by_the_writer(root: Path, bus: FakeNatsClient, table: str) -> None:
+    """the writer's list round over every record of ``table`` the log holds, with the writer's own calls (as
+    ``test_delta_fold``'s of the same name)."""
+    state = await bus.change_log(EPOCH_CHANGES_BUCKET).state()
+    assert state is not None
+    front = f"{state.incarnation}:{max(state.held_from - 1, 0)}"
+    begin_delta_list_job(str(root), (table,))
+    head = as_the_pool(delta_list_head_job, str(root), table, state.incarnation)
+    position, through = (0, front) if head is None else (head[0], head[1])
+    now = await EpochGenerationSource(bus).current(table)
+    walk = await EpochGenerationReader(bus).changes_after(table, through, now)
+    assert walk.complete, walk
+    as_the_pool(
+        append_delta_list_job,
+        str(root),
+        table,
+        state.incarnation,
+        front,
+        tuple(await delta_list_entries(position + 1, walk.changes)),
+    )
+
+
+async def _lifted_to_a_quiet_head(
+    root: Path, monkeypatch: pytest.MonkeyPatch, *, data_between: bool = False, listed: bool = False
+) -> tuple[FakeNatsClient, str, str]:
+    """2026-12-16 dev's state for LSF: a write (the copy's data mark, the pin), then cleanup's records only (two a hub
+    built before ``newest_data`` wrote, then two a restarted hub wrote, which copy the old one forward), then records of
+    another table, the set's position at the head (a quiet mark). ``data_between``: a real write of LSF among the
+    cleanup records. ``listed``: one more cleanup record past the floor, and the writer listed LSF's records. Answers
+    the bus, the pin and the floor."""
+    bus = FakeNatsClient()
+    hub = EpochGenerationSource(bus)
+    await hub.advance_with_change(LSF_TABLE, [ChangedRow(ids=["TX", "0"])])
+    pin = await hub.advance_with_change(LSF_TABLE, [ChangedRow(ids=["TX", "1"])])
+    with monkeypatch.context() as old_hub:
+        # a hub built before the field: its cleanup records name no newest data record
+        old_hub.setattr(epoch_generation, "epoch_body_naming_data", lambda body, newest_data: body)
+        for _ in range(2):
+            await hub.advance_with_change(LSF_TABLE, [ChangedRow(ids=["TX", "0"])], cleanup_floor=_QUIET_CLEANUP_FLOOR)
+    restarted = EpochGenerationSource(bus)
+    if data_between:
+        await restarted.advance_with_change(LSF_TABLE, [ChangedRow(ids=["NC", "0"])])
+    for _ in range(2):
+        await restarted.advance_with_change(
+            LSF_TABLE, [ChangedRow(ids=["TX", "0"])], cleanup_floor=_QUIET_CLEANUP_FLOOR
+        )
+    await restarted.advance_with_change(_ELSEWHERE, [ChangedRow(ids=["x"])])
+    floor = await restarted.advance_with_change(_ELSEWHERE, [ChangedRow(ids=["x"])])
+    if listed:
+        # quiet-time cleanup goes on past the floor, and the writer lists it: the list's newest entry is past the floor
+        await restarted.advance_with_change(
+            LSF_TABLE, [ChangedRow(ids=["TX", "0"])], cleanup_floor=_QUIET_CLEANUP_FLOOR
+        )
+        await _listed_by_the_writer(root, bus, LSF_TABLE)
+    return bus, pin, floor
+
+
+async def _age_past_the_pin(bus: FakeNatsClient, floor: str) -> None:
+    """the log's retention passes the pin: every record before the floor's (another table's) leaves it."""
+    bus.change_log(EPOCH_CHANGES_BUCKET).age_out(int(floor.rpartition(":")[2]) - 1)
+
+
+async def _checked_by_the_hub_log(
+    positions: FakeKvBucket, bus: FakeNatsClient, pin: str, floor: str, root: Path, lists: ProcessWorkers
+) -> FullBelowSetError | None:
+    """rule 2's check of VA's full pinned at ``pin`` under a set position at ``floor``, with the hub's log and the
+    durable lists: None when the full may be written, else the refusal."""
+    await _hold_at(positions, {LSF_TABLE: floor})
+    try:
+        await _cut_updates.check_full(
+            cast(KvBucketLike, positions),
+            _spec("VA"),
+            NoFile(),
+            {LSF_TABLE: pin},
+            position_prefix=SET_POSITION_PREFIX,
+            reader=EpochGenerationReader(bus),
+            list_root=root,
+            list_workers=lists,
+        )
+    except FullBelowSetError as error:
+        return error
+    return None
+
+
+async def test_a_full_pinned_at_its_data_mark_below_a_quiet_head_with_only_cleanup_between_is_written(
+    tmp_path: Path, positions: FakeKvBucket, lists: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if quiet-time cleanup's records between a full's pin and a set position lifted to a quiet head count as
+    writes: they change no row a reader sees (the data marks pass them), old ones naming no newest data record as
+    well. The log still covers the pin: one walk of the table's own records vouches. Fails on the code before it (cobalt
+    dev 2026-12-16: 306 cuts refused every minute)."""
+    bus, pin, floor = await _lifted_to_a_quiet_head(tmp_path, monkeypatch)
+    assert await _checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, lists) is None
+
+
+async def test_a_full_pinned_below_a_quiet_head_the_log_aged_past_is_written_from_the_durable_list(
+    tmp_path: Path, positions: FakeKvBucket, lists: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a full pinned at its data mark, the log aged past the pin and only cleanup's records listed between
+    the pin and the set's quiet position, is refused: the durable list, read from the pin's place, says nothing was
+    written. Fails on the code before it (dev 2026-12-16: the log's front past :945033)."""
+    bus, pin, floor = await _lifted_to_a_quiet_head(tmp_path, monkeypatch, listed=True)
+    await _age_past_the_pin(bus, floor)
+    assert await _checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, lists) is None
+
+
+@pytest.mark.parametrize("aged", [False, True], ids=["log-covers", "log-aged-list-covers"])
+async def test_a_full_pinned_below_a_write_among_the_cleanup_records_is_still_refused(
+    tmp_path: Path, positions: FakeKvBucket, lists: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, aged: bool
+) -> None:
+    """Flips if a real write of the table between the pin and the floor is passed over with the cleanup records around
+    it, whether the log's walk or the durable list finds it: the full is refused, its floor named."""
+    bus, pin, floor = await _lifted_to_a_quiet_head(tmp_path, monkeypatch, data_between=True, listed=aged)
+    if aged:
+        await _age_past_the_pin(bus, floor)
+    refused = await _checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, lists)
+    _refusal(refused, "VA")
+    assert isinstance(refused, FullBelowSetError) and dict(refused.floor) == {LSF_TABLE: floor}
+
+
+async def test_a_full_pinned_below_a_quiet_head_the_log_aged_past_with_no_list_is_still_refused(
+    tmp_path: Path, positions: FakeKvBucket, lists: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a span the log aged past and no durable list covers is vouched for: nothing can say what lay between
+    the pin and the floor, so the full is refused loudly, its floor named (late, never wrong)."""
+    bus, pin, floor = await _lifted_to_a_quiet_head(tmp_path, monkeypatch)
+    await _age_past_the_pin(bus, floor)
+    refused = await _checked_by_the_hub_log(positions, bus, pin, floor, tmp_path, lists)
+    _refusal(refused, "VA")
+    assert isinstance(refused, FullBelowSetError) and dict(refused.floor) == {LSF_TABLE: floor}
 
 
 # -- a failed cut's record (the owner, 2026-12-09) ---------------------------------------------------------------------
