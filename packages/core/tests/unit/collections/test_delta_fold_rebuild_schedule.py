@@ -53,10 +53,12 @@ _Args = TypeVarTuple("_Args")
 
 @dataclass(frozen=True)
 class _Shape:
-    """a fake table: each state's rows; ``led`` when its state leads its key (split past its first page)."""
+    """a fake table: each state's rows; ``led`` when its state leads its key (split past its first page); ``note``
+    the bytes of text a row holds besides, for a table of wide rows."""
 
     states: tuple[int, ...]
     led: bool = True
+    note: int = 0
 
     @property
     def rows(self) -> int:
@@ -87,6 +89,7 @@ def _schema(name: str, shape: _Shape) -> TableSchema:
             Column("state", STRING_TYPE),
             Column("geo_id", BIGINT_TYPE),
             Column("votes", BIGINT_TYPE, nullable=True),
+            Column("note", STRING_TYPE, nullable=True),
         ],
         l1_eviction=TEST_L1_TABLE,
         delta_files=True,
@@ -95,7 +98,7 @@ def _schema(name: str, shape: _Shape) -> TableSchema:
 
 def _rows(shape: _Shape) -> list[dict[str, Any]]:
     return [
-        {"state": f"S{state:02d}", "geo_id": state * 1000 + geo, "votes": geo}
+        {"state": f"S{state:02d}", "geo_id": state * 1000 + geo, "votes": geo, "note": "n" * shape.note}
         for state, rows in enumerate(shape.states)
         for geo in range(rows)
     ]
@@ -185,7 +188,9 @@ class _TimedL3(ThreadedDuckDB):
         conn = duckdb.connect()
         for name, shape in tables.items():
             key = "state, geo_id" if shape.led else "geo_id, state"
-            conn.execute(f"CREATE TABLE {name} (state VARCHAR, geo_id BIGINT, votes BIGINT, PRIMARY KEY ({key}))")
+            conn.execute(
+                f"CREATE TABLE {name} (state VARCHAR, geo_id BIGINT, votes BIGINT, note VARCHAR, PRIMARY KEY ({key}))"
+            )
             conn.register("held", pa.Table.from_pylist(_rows(shape)))
             conn.execute(f"INSERT INTO {name} SELECT * FROM held")  # noqa: S608 - the test's own names
             conn.unregister("held")
@@ -318,30 +323,59 @@ def test_the_rebuild_keeps_its_streams_busy_and_reads_a_small_table_first(tmp_pa
         assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
 
 
-def test_a_table_whose_first_page_holds_several_states_is_read_on_and_cut_only_when_it_outlasts_a_reply(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Flips if a table whose first page holds several states is cut past it into ``streams`` x 8 parts whatever its
-    size, or if a big one whose first states are small is cut into a few big parts. A first page that holds several
-    states says only that the first states are small; each part is a statement, a file and a split of its own, and cut
-    so, a 20,000-row table was read in 49 reads and the six streams' read of the speed test's tables ran slower than one
-    stream's (brooks-nuc, 2026-12-16: 0.72-0.81x). So the read goes on to one reply-sized page (here 100 rows): ``few``
-    (60 rows) ends in it, its read the first page's file and one more; ``skewed`` (small first states, then 16 of 100
-    rows) outlasts it and is still cut into many parts, never a few read alone at the end (run 18: 254 s); ``b_big``,
-    whose first page lies inside one state, is cut past its first page as before."""
-    tables = {"few": _Shape((3,) * 20), "skewed": _Shape((3,) * 4 + (100,) * 16), "b_big": _Shape((40,) * 12)}
-    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
+class _HashedLeadL3(_TimedL3):
+    """the timed L3 as YugabyteDB, whose keyset read walks a hashed lead: a page holds one state's rows, then a few
+    states' at a time."""
 
-    asyncio.run(_rebuilt(tmp_path, _CappedL3(tables)), loop_factory=_VirtualLoop)
+    async def fetch(self, query: str, /, *params: Any) -> list[dict[str, Any]]:
+        if query.startswith("SELECT version()"):
+            return [{"v": "PostgreSQL 15.12-YB-2025.1.0.0-b0"}]
+        return await super().fetch(query, *params)
 
-    files = {
+
+def _files_read(caplog: pytest.LogCaptureFixture) -> dict[str, int]:
+    """the files each table's read from L3 was written to, by table: one a read."""
+    return {
         record.__dict__["extra_data"]["table"]: record.__dict__["extra_data"]["streams"]
         for record in caplog.records
         if record.getMessage() == "a table read from L3 for its full's rebuild"
     }
-    assert files["few"] <= 2, files
-    assert files["skewed"] > _SHAPE.streams and files["b_big"] > _SHAPE.streams, files
+
+
+@pytest.mark.parametrize("l3", [_CappedL3, _TimedL3, _HashedLeadL3])
+def test_a_small_table_is_read_whole_and_one_that_goes_on_is_cut_about_a_part_a_state(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, l3: type[_TimedL3]
+) -> None:
+    """Flips if a small table whose first page holds several states is cut past its first pages, or if a big one whose
+    first states are small is cut into a few big parts. Each part is a statement, a file and a split of its own: cut
+    so, a 20,000-row table was read in 49 reads and the six streams' read of the speed test's tables ran slower than one
+    stream's (brooks-nuc, 2026-12-16: 0.72-0.81x). What a page after the first holds is the L3's, so each kind is read:
+    one that names its reply cap (a page of 100 rows here), one that names none (10), and a hashed lead (a few states').
+
+    The probe ends at 50 pages' rows, 500 here: ``few`` (400 rows) ends in it and is one file; ``skewed`` (small first
+    states, then 24 of 100 rows) goes on past it, at least 18 of its states whole, each a part: never a few read alone at
+    the end (run 18: 254 s); ``b_big``, whose first page lies inside one state, is cut past its first page."""
+    tables = {"few": _Shape((8,) * 50), "skewed": _Shape((3,) * 4 + (100,) * 24), "b_big": _Shape((40,) * 12)}
+    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
+
+    asyncio.run(_rebuilt(tmp_path, l3(tables)), loop_factory=_VirtualLoop)
+
+    files = _files_read(caplog)
+    assert files["few"] == 1, files
+    assert files["skewed"] >= 18, files
+    assert files["b_big"] >= 12, files
     manifest = current_full_manifest(tmp_path)
     assert manifest is not None
     for name, shape in tables.items():
         assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
+
+
+def test_wide_rows_end_the_one_stream_read_by_their_bytes(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Flips if a table's first rows are read by one stream however many bytes they hold: 50,000 rows of 12 KB are
+    600 MB. The same 400 rows the test above reads whole are 60 MB here (150 KB a row), and are cut."""
+    tables = {"wide": _Shape((8,) * 50, note=150_000)}
+    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
+
+    asyncio.run(_rebuilt(tmp_path, _TimedL3(tables)), loop_factory=_VirtualLoop)
+
+    assert _files_read(caplog)["wide"] > _SHAPE.streams

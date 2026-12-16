@@ -3,13 +3,13 @@ schema: 1
 type: fix
 scope: rebuild-part-size-1555
 date: 2026-12-16
-title: A rebuild reads a small table on, and cuts only a table that outlasts a reply (#1555)
+title: A rebuild reads a small table whole, and cuts only one that goes on (#1555)
 ---
 
 The writer's rebuild of its fulls from L3 cut every state-led table into `streams` x 8 parts past its first page,
 whatever its size, so small tables were read in dozens of reads of a few hundred rows and the six streams' read ran no
-faster than one stream's. A first page that holds several states is now followed by one reply-sized page: a small
-table ends in it and is read whole, and a table that outlasts it is cut as before.
+faster than one stream's. A table whose first page holds several states is now read on by one stream until it ends or
+50 pages' rows (about 50,000) or 32 MiB are read: a small table is read whole, and a table that goes on is cut as before.
 
 ## Consumer note
 

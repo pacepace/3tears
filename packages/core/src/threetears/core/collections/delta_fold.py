@@ -3653,25 +3653,19 @@ class DeltaFolds:
     async def _probed_beside(
         self, table: FoldedTable, pages: AsyncGenerator[Any, None], page_size: int
     ) -> tuple[str, int, tuple[Any, ...] | None]:
-        """a table's first page written beside the full, as :meth:`_written_beside` writes them, which ends its plain
-        read there when it is full and holds one state: that state alone is more than a page, so more follows, read
-        split by the lead. Else the plain read is asked once more, and a second page ends it there: a table it ended
-        is read whole; past it, the rest is read split by the lead. That second page follows a short first one (the
-        broker cut it by its bytes, or a walk of YugabyteDB's hashed lead read one lead's rows) and a full one that
-        holds several states.
+        """a table's first rows written beside the full by its plain keyset read, as :meth:`_written_beside` writes them,
+        a page at a time until the table ends or :data:`_PROBED_PAGES` pages' rows or :data:`_PROBED_BYTES` are
+        written: a small table is read whole, and the rest of a bigger one is read split by the lead.
 
-        Why the first page alone when it holds one state: the second is sized to the broker's reply cap (keyset's "How
-        many rows a page asks for"), a fifth of a 766k-row table read by one stream before the split (2026-11-25: six
-        streams' read 2.0x one stream's with it).
+        A first page that is full and holds one state ends it at once: that state alone is more than a page, so more
+        follows. The next page is sized to the broker's reply cap (keyset's "How many rows a page asks for"), a fifth of
+        a 766k-row table read by one stream before the split (2026-11-25: six streams' read 2.0x one stream's with it).
 
-        Why a second page when it holds several: a first page that holds several states says only that the first
-        states are small, of a small table or of a big one, and a part past it is a statement, a file and a split of
-        its own, whatever its rows. Cut there into ``streams`` x 8 parts, a 20,000-row table was read in 49 reads of
-        ~400 rows, and the six streams' read of the speed test's tables ran slower than one stream's (brooks-nuc,
-        2026-12-16: 0.72-0.81x in 833 reads; 1.16-1.37x at one part a stream). The reply-sized second page reads a small
-        table to its end, and the rest of a big one is still cut into ``streams`` x 8 parts: a big table whose first
-        state is small pays one reply's rows read by one stream, never a tail of a few big parts read alone (run 18:
-        254 s). No estimate from the first page would do: it holds at most a page of rows, whatever the table's size.
+        Why rows and not a count of pages: a first page that holds several states says only that the first states are
+        small, of a small table or of a big one, and what the page after it holds is the L3's: a reply's rows, a page's
+        when the L3 names no cap or the table is versioned, a few states' on a hashed lead (YugabyteDB). Stopped at the
+        second page, a 20,000-row table of 50 states there was still cut into parts of about 400 rows. No estimate
+        from the pages read would do: a big table may begin with small states.
 
         :param table: the table
         :ptype table: FoldedTable
@@ -3686,13 +3680,15 @@ class DeltaFolds:
         file = f"{_REBUILD_DIR}/{table.name}/{uuid.uuid7().hex}.arrow"
         sink = await asyncio.to_thread(_RowsFile, self.root / file, pa.schema(list(types.items())))
         after: tuple[Any, ...] | None = None
-        taken = 0
+        held_bytes = 0
         try:
             async with aclosing(pages) as held:
                 async for page in held:
+                    first = sink.rows == 0
                     await asyncio.to_thread(sink.write, page)
-                    taken += 1
-                    if page.num_rows and (taken == 2 or (page.num_rows >= page_size and _one_state(page, table))):
+                    held_bytes += page.nbytes
+                    big = sink.rows >= page_size * _PROBED_PAGES or held_bytes >= _PROBED_BYTES
+                    if page.num_rows and (big or (first and page.num_rows >= page_size and _one_state(page, table))):
                         # more may follow: the rest is read split by the lead, from past this page's last key
                         after = _last_key(page, table.key)
                         break
@@ -4594,6 +4590,18 @@ def _declared_pages(
 #: last one; 8 a stream (48 at 6 streams) cuts 51 states about one a part, while a table's files beside the full stay
 #: bounded (one a part, and its first page's)
 _PARTS_PER_STREAM: Final = 8
+
+#: how many pages' rows one stream reads of a table whose first states are small before the rest is cut into parts
+#: (:meth:`DeltaFolds._probed_beside`): about 50,000 rows at the default page. Why: a part is a statement, a file and a
+#: split of its own whatever its rows, and a 20,000-row table cut into 48 was read in 49 reads of ~400 rows, the six
+#: streams' read of the speed test's tables slower than one stream's (brooks-nuc, 2026-12-16: 0.72-0.81x in 833 reads;
+#: 1.16-1.37x at one part a stream). At 50, a table of up to 50 states, each under a page, is read whole; one that
+#: goes on is cut into at most a part a state, so a big one whose first states are small pays this many rows on one
+#: stream, never a tail of a few big parts read alone (run 18: 254 s)
+_PROBED_PAGES: Final = 50
+#: the bytes (as Arrow) that end that read before its rows do: wide rows, whose pages the broker cuts short, would
+#: otherwise put hundreds of megabytes on one stream (50,000 rows of 12 KB: 600 MB). About three replies of 12 MiB
+_PROBED_BYTES: Final = 32 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
