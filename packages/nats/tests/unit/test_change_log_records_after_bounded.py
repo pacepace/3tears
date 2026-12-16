@@ -27,6 +27,7 @@ from threetears.nats import KvError, NatsChangeLog
 from threetears.nats import kv as kv_module
 from threetears.nats.change_log import ChangeLogEntry
 from threetears.nats.kv import ReconnectSignal
+from threetears.nats.read_windows import SERVER_MAX_PENDING_BYTES, ReadWindows
 
 _BUCKET = "ns-epoch_changes"
 _STREAM = f"KV_{_BUCKET}"
@@ -43,6 +44,11 @@ _HEARTBEAT_EVERY = 0.01
 #: the bound each read runs under: well past what a read that reads on needs (three refused reopens pause 1 s
 #: before each of the two after the first), and far short of forever
 _BOUND = 10.0
+
+#: the server's flow control windows (nats-server v2.14.2 consumer.go): JsFlowControlMaxPending, and a sixteenth of
+#: it for a consumer's first window, doubled by each answered request
+_WIDEST_WINDOW = 32 * 1024 * 1024
+_FIRST_WINDOW = _WIDEST_WINDOW // 16
 
 
 def _record(seq: int) -> ChangeLogEntry:
@@ -84,6 +90,8 @@ class _Plan:
     :ivar heartbeat_says_sent: the last delivery its heartbeats name: ``None`` for the last one it delivered; more
         than that is the server saying it sent deliveries that never arrived
     :ivar flow_control_after: send a flow control request after this many records; -1 for none
+    :ivar flow_control_every: send a flow control request after every this many records, as a big read's consumer
+        does each time half its window is out; 0 for none
     :ivar flow_control_reply: the reply the request names; ``None`` for this consumer's own
     :ivar stalled: heartbeats name this consumer's own flow control reply as stalled
     :ivar refused: the create is never answered (the client still reconnecting): no consumer at all
@@ -94,6 +102,7 @@ class _Plan:
     reconnect_after: int = -1
     heartbeat_says_sent: int | None = None
     flow_control_after: int = -1
+    flow_control_every: int = 0
     flow_control_reply: str | None = None
     stalled: bool = False
     refused: bool = False
@@ -113,6 +122,8 @@ class _Inbox:
         self._tail = tail
 
     async def next_msg(self, timeout: float) -> Msg:
+        # one turn of the loop a frame, as a socket read gives: concurrent reads interleave
+        await asyncio.sleep(0)
         while self._script:
             step = self._script.pop(0)
             if isinstance(step, _Reconnect):
@@ -137,6 +148,21 @@ class _Raw:
         self.is_closed = False
         self.inboxes: dict[str, _Inbox] = {}
         self.published: list[tuple[str, bytes]] = []
+        # the server's side of flow control: each consumer's window by its deliver inbox (its first when created,
+        # doubled by each answer, nats-server v2.14.2 consumer.go), and the most the connection's consumers left
+        # unread together
+        self.windows: dict[str, int] = {}
+        self.fc_inboxes: dict[str, str] = {}
+        self.most_in_flight = 0
+
+    def opened(self, inbox: str, consumer: str) -> None:
+        self.windows[inbox] = _FIRST_WINDOW
+        self.fc_inboxes[consumer] = inbox
+        self._measure()
+
+    def _measure(self) -> None:
+        live = sum(window for inbox, window in self.windows.items() if not self.inboxes[inbox].unsubscribed)
+        self.most_in_flight = max(self.most_in_flight, live)
 
     def new_inbox(self) -> str:
         return f"_INBOX.read.{next(self._names)}"
@@ -148,6 +174,10 @@ class _Raw:
 
     async def publish(self, subject: str, payload: bytes = b"") -> None:
         self.published.append((subject, payload))
+        inbox = self.fc_inboxes.get(subject.split(".")[-2]) if subject.startswith("$JS.FC.") else None
+        if inbox is not None:
+            self.windows[inbox] = min(self.windows[inbox] * 2, _WIDEST_WINDOW)
+            self._measure()
 
 
 # parity-exempt: stands in for nats-py's ConsumerInfo; the read takes only num_pending
@@ -182,18 +212,23 @@ class _JetStream:
             script.append(_delivery(record, consumer=config.name, delivery=delivery))
             if index + 1 == plan.reconnect_after:
                 script.append(_Reconnect())
-            if index + 1 == plan.flow_control_after:
+            if index + 1 == plan.flow_control_after or (
+                plan.flow_control_every and (index + 1) % plan.flow_control_every == 0
+            ):
                 script.append(_flow_control(plan.flow_control_reply or own_fc))
         said = delivery if plan.heartbeat_says_sent is None else plan.heartbeat_says_sent
         tail = _heartbeat(said, stalled=own_fc if plan.stalled else None)
         self.raw.inboxes[config.deliver_subject].load(script, tail)
+        self.raw.opened(config.deliver_subject, config.name)
         return _ConsumerInfo(num_pending=len(from_start))
 
 
-# parity-exempt: stands in for NatsClient; the read calls raw, is_closed, jetstream_context and reconnect_signal
+# parity-exempt: stands in for NatsClient; the read calls raw, is_closed, jetstream_context, reconnect_signal and
+# read_windows
 class _Client:
     def __init__(self, held: list[ChangeLogEntry], plans: list[_Plan]) -> None:
         self.reconnect_signal = ReconnectSignal()
+        self.read_windows = ReadWindows()
         self.raw = _Raw(self.reconnect_signal)
         self.js = _JetStream(self.raw, held, plans)
 
@@ -350,3 +385,25 @@ async def test_a_read_past_upto_stops_there_as_before(monkeypatch: pytest.Monkey
     assert await _read(change_log, 6) == _ALL[:6]
     assert await change_log.records_after(_KEY, 6, 6) == []
     assert len(client.js.creates) == 1
+
+
+async def test_concurrent_big_reads_on_one_connection_never_leave_more_than_its_bound_unread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cobalt dev 2026-12-16 11:35:39Z: reads on one connection, each flow controlled under the server's 64 MiB
+    ``max_pending``, together passed it and the server cut the connection. Here 30 reads at once on one client, each
+    a big read (a flow control request after every record, so each answer doubles its consumer's window to 32 MiB).
+    Flips if their consumers' windows together ever pass the server's limit less the quarter kept for the
+    connection's other traffic (before: each read answered at once, 30 x 32 MiB), or any read loses a record."""
+    plans = [_Plan(records=10, flow_control_every=1) for _ in range(30)]
+    change_log, client = _log(10, plans, monkeypatch)
+
+    async with asyncio.timeout(_BOUND):
+        reads = await asyncio.gather(*(change_log.records_after(_KEY, 0, 10) for _ in range(30)))
+
+    assert all(read == _ALL for read in reads)
+    assert len(client.js.creates) == 30, "every read took one consumer: none was cut short"
+    assert client.raw.most_in_flight > 8 * _FIRST_WINDOW, "the reads ran together and grew"
+    assert client.raw.most_in_flight <= SERVER_MAX_PENDING_BYTES - SERVER_MAX_PENDING_BYTES // 4, (
+        f"{client.raw.most_in_flight / 2**20:.0f} MiB left unread at once on one connection"
+    )

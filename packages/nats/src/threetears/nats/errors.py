@@ -36,6 +36,7 @@ __all__ = [
     "PayloadTooLargeError",
     "PublishError",
     "PublishTimeoutError",
+    "ReadWindowWaitError",
     "RequestBusyError",
     "RequestError",
     "RequestFailedError",
@@ -312,6 +313,11 @@ class KvError(NatsClientError):
     """
 
     server_error_code: int | None = None
+
+
+class ReadWindowWaitError(KvError):
+    """raised when a change log read waited too long for a read window on its connection
+    (:mod:`threetears.nats.read_windows`): the reads ahead of it are not moving, said rather than waited on."""
 
 
 class KvReadRefusedError(KvError):

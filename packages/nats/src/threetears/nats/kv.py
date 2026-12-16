@@ -125,6 +125,7 @@ if TYPE_CHECKING:
     from nats.js.kv import KeyValue
 
     from threetears.nats.client import NatsClient, PublishPin
+    from threetears.nats.read_windows import ReadWindow
     from threetears.nats.subjects import Subject
 
 __all__ = [
@@ -3542,6 +3543,9 @@ class _KeyWatchConsumer:
         :meth:`updates` ends at the first sign of a lost delivery or at a stall, so the caller reopens it past the
         last record it got rather than wait on heartbeats for records that will never come
     :ptype bounded: bool
+    :param window: a bounded read's hold on its client's read windows: a flow control request is answered only once
+        it holds the wide one (:mod:`threetears.nats.read_windows`); ``None`` answers at once
+    :ptype window: ReadWindow | None
     """
 
     __slots__ = (
@@ -3556,6 +3560,7 @@ class _KeyWatchConsumer:
         "_stream",
         "_subject",
         "_subscription",
+        "_window",
     )
 
     def __init__(
@@ -3570,9 +3575,11 @@ class _KeyWatchConsumer:
         pending: int = 0,
         reconnected: asyncio.Future[None] | None = None,
         bounded: bool = False,
+        window: ReadWindow | None = None,
     ) -> None:
         self._reconnected = reconnected
         self._bounded = bounded
+        self._window = window
         # the consumer sequence of the last delivery taken: a bounded read's deliveries are numbered 1, 2, 3 ... by
         # the server, so a number skipped is a delivery lost
         self._delivered = 0
@@ -3617,6 +3624,7 @@ class _KeyWatchConsumer:
         start_seq: int | None = None,
         reconnects: ReconnectSignal | None = None,
         bounded: bool = False,
+        window: ReadWindow | None = None,
     ) -> _KeyWatchConsumer | None:
         """subscribe a fresh inbox, then create a freshly named consumer delivering to it.
 
@@ -3650,6 +3658,8 @@ class _KeyWatchConsumer:
         :ptype reconnects: ReconnectSignal | None
         :param bounded: make a bounded read's consumer: flow controlled, ending at a lost delivery or a stall
         :ptype bounded: bool
+        :param window: a bounded read's hold on its client's read windows, which its flow control answers wait on
+        :ptype window: ReadWindow | None
         :return: the consumer, or ``None`` when it could not be created
         :rtype: _KeyWatchConsumer | None
         :raises KvError: when the NATS connection is closed
@@ -3702,6 +3712,7 @@ class _KeyWatchConsumer:
                 pending=int(getattr(info, "num_pending", 0) or 0),
                 reconnected=reconnected,
                 bounded=bounded,
+                window=window,
             )
         # NOSILENT: logged -- an absent bucket by the watch's absence record, anything else naming the
         # grant to check; the caller pauses and creates another
@@ -3816,8 +3827,13 @@ class _KeyWatchConsumer:
             if status == _STATUS_IDLE_HEARTBEAT:
                 if self._bounded:
                     # a heartbeat or a flow control request: answered, and checked for a delivery lost before it
+                    narrow = self._window is not None and not self._window.wide
                     if not await self._bounded_control(msg, headers):
                         return
+                    if narrow and self._window is not None and self._window.wide:
+                        # the wait for the wide window was the gate's, not the consumer's silence: the server sent
+                        # nothing past its window meanwhile, as it should
+                        last_heard = time.monotonic()
                     continue
                 # proof of life, and nothing to yield
                 last_heard = time.monotonic()
@@ -3948,6 +3964,7 @@ class _KeyWatchConsumer:
         :return: ``True`` once answered, or when the reply is not this consumer's (ignored, logged); ``False`` when
             the answer could not be sent
         :rtype: bool
+        :raises ReadWindowWaitError: when the read's wide window did not come free in time
         """
         tokens = reply.split(".")
         if not reply.startswith(_FLOW_CONTROL_PREFIX) or len(tokens) < 5 or tokens[-3:-1] != [self._stream, self._name]:
@@ -3958,6 +3975,11 @@ class _KeyWatchConsumer:
                 extra={"extra_data": {"subject": self._subject, "consumer": self._name, "claimed_reply": reply[:80]}},
             )
             return True
+        if self._window is not None:
+            # an answer doubles the consumer's window (nats-server v2.14.2 consumer.go processFlowControl), so it waits
+            # for the client's wide read window: the server sends nothing past the narrow window meanwhile, and the
+            # connection's reads together stay under its max_pending (threetears.nats.read_windows)
+            await self._window.widen()
         raw = self._client.raw
         try:
             # the reply names this consumer's own flow control subject, checked above
@@ -5270,7 +5292,9 @@ class NatsChangeLog:
 
         Never waits forever and never drops a record. The consumer is flow controlled, so the server holds at most
         its window (32 MiB at most, nats-server v2.14.2) unread for this read, under the 64 MiB a connection may
-        have pending before the server cuts it. A consumer that ends short -- the client reconnected, a delivery
+        have pending before the server cuts it; and the client's reads together hold at most its read windows
+        (:attr:`NatsClient.read_windows`): every read a narrow 2 MiB window, one at a time the wide 32 MiB one, so
+        no number of reads on the connection passes that limit. A consumer that ends short -- the client reconnected, a delivery
         number was skipped, a heartbeat names a delivery that never came, or nothing was delivered for three
         heartbeats -- is replaced by one reading from just past the last record taken; after
         ``_RECORDS_AFTER_REOPENS`` such replacements in a row that take nothing, the read raises.
@@ -5285,9 +5309,29 @@ class NatsChangeLog:
         :rtype: list[ChangeLogEntry]
         :raises KvBucketNotFoundError: when the broker holds no such stream
         :raises KvError: when the records cannot be read, or the read keeps ending short ("ended early")
+        :raises ReadWindowWaitError: when the read waited too long for a window on its connection
         """
         if upto <= seq:
             return []
+        async with self._client.read_windows.read(f"{self._stream} {key} after {seq}") as window:
+            return await self._records_after(key, seq, upto, window)
+
+    async def _records_after(self, key: str, seq: int, upto: int, window: ReadWindow) -> list[ChangeLogEntry]:
+        """:meth:`records_after`, holding a read window on the client's connection.
+
+        :param key: the key or filter
+        :ptype key: str
+        :param seq: the sequence to read past
+        :ptype seq: int
+        :param upto: the last sequence wanted
+        :ptype upto: int
+        :param window: the read's hold on the client's read windows, which its consumers' flow control answers wait on
+        :ptype window: ReadWindow
+        :return: the records, in sequence order
+        :rtype: list[ChangeLogEntry]
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the records cannot be read, or the read keeps ending short ("ended early")
+        """
         subject = self._subject(key)
         absence = _StreamAbsence(subject=subject, stream=self._stream)
         records: list[ChangeLogEntry] = []
@@ -5305,6 +5349,7 @@ class NatsChangeLog:
                 start_seq=after + 1,
                 reconnects=self._client.reconnect_signal,
                 bounded=True,
+                window=window,
             )
             if consumer is None:
                 if not records and not fruitless:
