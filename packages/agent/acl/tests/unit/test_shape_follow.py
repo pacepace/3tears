@@ -15,7 +15,9 @@ import pytest
 from threetears.agent.acl import ACCESS_TABLES, AccessShape, CallerAccessCache, CallerKey, ShapeDependencies
 from threetears.agent.acl.generation_follow import follow_access_shape_answers, follow_caller_memberships
 from threetears.core.collections import CollectionRegistry
+from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.testing.kv import FakeNatsClient
+from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource
 
 
 async def _listening_registry() -> CollectionRegistry:
@@ -76,6 +78,27 @@ async def test_shape_dependencies_follow_every_table_and_start_from_the_judged_g
         await following.stop()
     assert not dependencies.trusted
     assert not any(registry.has_derived_caches(table) for table in tables)
+
+
+async def test_answers_are_trusted_right_after_start_when_no_access_table_has_an_epoch_in_the_log() -> None:
+    """owner's ruling 2026-12-16 (cobalt dev: a fresh hub answered the access-shape prewarm 503 for about six hours
+    after every start, whenever an access table had no write in the log's 24 h): a table the log holds no epoch of is
+    pushed nothing by its watch, so the follower's quiet pass at start sights it; trust holds at once, with no write."""
+    bus = FakeNatsClient()
+    await EpochGenerationSource(bus).advance_with_change("precincts", [ChangedRow(ids=["p0"])])
+    state = await bus.change_log(EPOCH_CHANGES_BUCKET).state()
+    assert state is not None
+    registry = CollectionRegistry()
+    registry.configure(l2_client=bus, kv_key_scope="hub")
+    await registry.start_invalidation_listener(bus)
+    dependencies = ShapeDependencies(registry, ACCESS_TABLES)
+    following = follow_access_shape_answers(registry, dependencies, EpochGenerationReader(bus))
+    try:
+        await _until(lambda: dependencies.trusted)
+        assert dependencies.trusted, dependencies.why_untrusted()
+        assert dependencies.stamp() == dict.fromkeys(ACCESS_TABLES, f"{state.incarnation}:{state.last_seq}")
+    finally:
+        await following.stop()
 
 
 async def test_following_needs_the_listener() -> None:

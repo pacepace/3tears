@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### epoch: a table follower runs its first quiet pass at start
+
+**Fixed** (cobalt dev, 2026-12-16). A fresh hub refused the access-shape prewarm (503) for about six hours after every
+start whenever an access table had no epoch in the change log (never written, or aged out of the 24 h retention): its
+watch is pushed nothing, so only the quiet pass sights it, and `TableFollower` waited a whole pass interval (retention
+over four) before the first one. The first pass now runs as the watches start; later passes keep their interval, and a
+failed pass is logged as an error and retried only at the next interval. Reads per start: the log's state and one keyed
+read of each followed table's newest epoch, from NATS.
+
 ### agent/acl: untrusted access-shape answers say why
 
 **Fixed** (cobalt dev, 2026-12-16). Three freshly started hubs refused the access-shape prewarm (503

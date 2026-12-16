@@ -236,9 +236,10 @@ class TableFollower:
     behind (``aged_out``) for a stretch in which nothing happened. Where the reader can read the log's
     head (:class:`~threetears.epoch.generation_tick.QuietReader`, as
     :class:`~threetears.epoch.generation.EpochGenerationReader` does), the follower also runs one quiet
-    pass for all its tables (:func:`~threetears.epoch.generation_tick.quiet_marks_tick`) every
-    :func:`~threetears.epoch.generation_tick.quiet_pass_interval`, a fraction of the log's own retention:
-    it reads only NATS, moves each quiet table's mark to the log's head, and catches up any table the log
+    pass for all its tables (:func:`~threetears.epoch.generation_tick.quiet_marks_tick`) as soon as it starts
+    and then every :func:`~threetears.epoch.generation_tick.quiet_pass_interval`, a fraction of the log's own
+    retention. The pass at start sights a table the log holds no epoch of, which its watch is never pushed.
+    Each pass reads only NATS, moves each quiet table's mark to the log's head, and catches up any table the log
     holds an unapplied epoch of through the ordinary walk.
     """
 
@@ -462,11 +463,23 @@ class TableFollower:
 
 
 async def _run_quiet_passes(registry: CollectionRegistry, reader: QuietReader, tables: Sequence[str]) -> None:
-    """run the quiet pass over a follower's tables every pass interval, until cancelled.
+    """run the quiet pass over a follower's tables at once, then every pass interval, until cancelled.
 
-    The first interval is read from the log itself, so it follows the log's declared retention; a pass
-    that fails is logged and the next one runs at the same interval. Nothing is buffered: each pass reads
-    the log and judges every table there and then.
+    The first pass runs as soon as the follower's watches are started, with no wait. Each pass reads the log's
+    retention with it, so the next one follows the log's declared retention. A pass that fails is logged and
+    the next one runs a whole interval later, never sooner: there is no tight retry. Nothing is buffered:
+    each pass reads the log and judges every table there and then.
+
+    Why at once (owner's ruling 2026-12-16; cobalt dev: a fresh hub answered the access-shape prewarm 503 for
+    about six hours after every start): a table with no epoch in the log -- never written, or every record
+    aged out of the retention -- has nothing pushed by its watch, so it is never sighted and stays unstamped
+    until a pass sights it at ``<incarnation>:0``. The first pass used to wait a whole interval (the log's
+    retention over four, six hours on a 24 h log).
+
+    Reads per start, for a follower of N tables: one read of the log's state, then one keyed read per table
+    of its newest epoch (``EpochGenerationReader.newest_epochs``: a direct get of each key's last record), all
+    from NATS; never a scan of the log and never L3. A table the log holds an unapplied epoch of is walked
+    from its mark as any catch-up is. Nothing here grows with viewers.
 
     :param registry: the follower's registry
     :ptype registry: CollectionRegistry
@@ -477,24 +490,23 @@ async def _run_quiet_passes(registry: CollectionRegistry, reader: QuietReader, t
     :return: nothing; it ends only when cancelled
     :rtype: None
     """
-    try:
-        state, _ = await reader.newest_epochs(())
-        interval = quiet_pass_interval(state)
-    except GenerationUnavailableError as exc:
-        # NOSILENT: the log could not be read; the retention a source declares by default sets the first interval
-        log.warning(
-            "the quiet pass could not read the change log's retention", extra={"extra_data": {"error": str(exc)}}
-        )
-        interval = quiet_pass_interval(None)
+    # until a pass reads the log's own retention, the retention a source declares by default sets the interval
+    interval = quiet_pass_interval(None)
     while True:
-        await asyncio.sleep(interval.total_seconds())
         try:
             interval = (await quiet_marks_tick(registry, reader, tables)).interval
         except asyncio.CancelledError:
             raise
         # prawduct:allow prawduct/broad-except -- a failed pass is retried at the next interval; stopping would leave quiet tables to age out
         except Exception as exc:  # noqa: BLE001
-            contain(exc, log=log, what="a quiet pass failed; the next one runs at the same interval")
+            contain(
+                exc,
+                log=log,
+                what="a quiet pass failed; tables it did not sight stay unstamped until the next one",
+                extra={"next_in_seconds": interval.total_seconds()},
+                level="error",
+            )
+        await asyncio.sleep(interval.total_seconds())
 
 
 def follow_tables(
