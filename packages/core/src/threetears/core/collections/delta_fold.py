@@ -158,6 +158,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
 import uuid
@@ -3539,8 +3540,11 @@ class DeltaFolds:
             file, rows = await self._written_beside(table, _declared_pages(reader, table, why))
             return _ReadDone(file, rows, ())
         if step.kind == "probe":
-            file, rows, after = await self._probed_beside(table, _declared_pages(reader, table, why), reader.page_size)
-            return _ReadDone(file, rows, () if after is None else (replace(step, kind="states", after=after),))
+            file, rows, after, per_state = await self._probed_beside(
+                table, _declared_pages(reader, table, why), reader.page_size
+            )
+            follows = () if after is None else (replace(step, kind="states", after=after, per_state=per_state),)
+            return _ReadDone(file, rows, follows)
         if step.kind == "states":
             assert table.scope is not None and step.after is not None  # noqa: S101 -- probed only when its state leads
             states = await keyset_scope_values(
@@ -3562,7 +3566,9 @@ class DeltaFolds:
                 0,
                 tuple(
                     _ReadStep("part", step.after if index == 0 else None, part, ranged)
-                    for index, part in enumerate(_spread(states, step.parts, contiguous=ranged))
+                    for index, part in enumerate(
+                        _spread(states, _parts_for(len(states), step.per_state, step.parts), contiguous=ranged)
+                    )
                 ),
             )
         # a failed or cut stream's file goes with it; the others' with the rebuild's directory (_fresh_fulls)
@@ -3652,7 +3658,7 @@ class DeltaFolds:
 
     async def _probed_beside(
         self, table: FoldedTable, pages: AsyncGenerator[Any, None], page_size: int
-    ) -> tuple[str, int, tuple[Any, ...] | None]:
+    ) -> tuple[str, int, tuple[Any, ...] | None, float | None]:
         """a table's first page written beside the full, as :meth:`_written_beside` writes them, which ends its plain
         read there when it is full: more may follow, read split by the lead. After a short one the plain read is asked
         once more: a table it ended is read whole in one statement; a second page (the broker cut the first by its
@@ -3668,19 +3674,30 @@ class DeltaFolds:
         :ptype pages: AsyncGenerator[pyarrow.Table, None]
         :param page_size: the rows its first page asks for
         :ptype page_size: int
-        :return: the file, its rows, and the last key written when more may follow (None: the table is read whole)
-        :rtype: tuple[str, int, tuple | None]
+        The rows a state the pages read estimate its size: read from the table's start, every state they hold but the
+        last is whole (:func:`_parts_for`).
+
+        :return: the file, its rows, the last key written when more may follow (None: the table is read whole), and
+            the rows a state its pages estimate (None when they held no whole state)
+        :rtype: tuple[str, int, tuple | None, float | None]
         """
+        assert table.scope is not None  # noqa: S101 -- probed only when its state leads (_splits)
+        scope = table.scope[0]
         types = _table_types(table)
         file = f"{_REBUILD_DIR}/{table.name}/{uuid.uuid7().hex}.arrow"
         sink = await asyncio.to_thread(_RowsFile, self.root / file, pa.schema(list(types.items())))
         after: tuple[Any, ...] | None = None
         taken = 0
+        #: the states the pages held, a value each (at most a page's rows), and their rows
+        seen: set[Any] = set()
+        read = 0
         try:
             async with aclosing(pages) as held:
                 async for page in held:
                     await asyncio.to_thread(sink.write, page)
                     taken += 1
+                    read += page.num_rows
+                    seen.update(pc.unique(page.column(scope)).to_pylist())
                     if page.num_rows and (page.num_rows >= page_size or taken == 2):
                         # more may follow: the rest is read split by the lead, from past this page's last key
                         after = _last_key(page, table.key)
@@ -3689,7 +3706,9 @@ class DeltaFolds:
             await asyncio.to_thread(_closed_and_unlinked, sink)
             raise
         await asyncio.to_thread(sink.close)
-        return file, sink.rows, after
+        # the states before the last are whole: their rows, at most the pages', a state each
+        per_state = read / (len(seen) - 1) if len(seen) > 1 else None
+        return file, sink.rows, after, per_state
 
     async def _written_beside(self, table: FoldedTable, pages: AsyncIterator[Any]) -> tuple[str, int]:
         """write a table's rows beside the full as its read from L3 hands them, a page at a time on a thread (Arrow
@@ -4584,6 +4603,16 @@ def _declared_pages(
 #: bounded (one a part, and its first page's)
 _PARTS_PER_STREAM: Final = 8
 
+#: the fewest rows a part past a table's first page is cut to hold, as the rows the first page read estimate the table
+#: (:func:`_parts_for`). Why: a part is a statement, a file beside the full and a split in the publish, whatever its
+#: rows, and cut ``streams`` x :data:`_PARTS_PER_STREAM` regardless of size a 20,000-row table was read in 49 reads of
+#: ~400 rows. On brooks-nuc (2026-12-16, the speed test's 17 tables at a tenth of 2026-11-24's size) the six streams'
+#: read was 0.72-0.81x one stream's in 833 reads, its fourteen small tables 13.2 stream-seconds against 0.42 s read
+#: whole; one part a stream read it 1.16-1.37x. At ~400k rows a second a stream, 50,000 rows is ~0.1 s of reading, so
+#: a part's own cost stays small beside it, and a big table (more rows a state than its first page holds) is cut as
+#: before
+_PART_ROWS_AT_LEAST: Final = 50_000
+
 
 @dataclass(frozen=True, slots=True)
 class _ReadStep:
@@ -4597,6 +4626,8 @@ class _ReadStep:
     :ivar states: the part's states (``part``, ``kept``)
     :ivar ranged: the part's states read as one range (an ordered lead), not a set (``part``)
     :ivar parts: the most parts its states are cut into (``probe``, ``states``, ``kept_states``)
+    :ivar per_state: the rows a state its first page read estimates, or None when that page held no whole state
+        (``states``; :func:`_parts_for`)
     """
 
     kind: Literal["whole", "probe", "states", "part", "kept_states", "kept"]
@@ -4604,6 +4635,7 @@ class _ReadStep:
     states: tuple[Any, ...] = ()
     ranged: bool = False
     parts: int = 1
+    per_state: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4687,6 +4719,28 @@ def _first_read(table: FoldedTable, streams: int, *, kept: bool = False) -> _Rea
     if _splits(table, streams):
         return _ReadStep("probe", parts=streams * _PARTS_PER_STREAM)
     return _ReadStep("whole")
+
+
+def _parts_for(states: int, per_state: float | None, most: int) -> int:
+    """how many parts a split table's states past its first page are cut into: as many as its estimated rows fill at
+    :data:`_PART_ROWS_AT_LEAST` rows a part, at least one and at most ``most``.
+
+    The estimate is its first page's: read from the table's start, every state that page held but the last was read
+    whole, so their rows a state, times the states left, is about the rows left. A first page inside one state says
+    only that a state holds more than a page, and the table is cut into ``most``, as before.
+
+    :param states: the states left to read
+    :ptype states: int
+    :param per_state: the rows a state the first page estimates; None when it held no whole state
+    :ptype per_state: float | None
+    :param most: the most parts (``streams`` x :data:`_PARTS_PER_STREAM`)
+    :ptype most: int
+    :return: the parts
+    :rtype: int
+    """
+    if per_state is None:
+        return most
+    return max(1, min(most, math.ceil(states * per_state / _PART_ROWS_AT_LEAST)))
 
 
 def _next_read(

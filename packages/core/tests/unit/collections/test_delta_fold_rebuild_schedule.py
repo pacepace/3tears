@@ -236,20 +236,20 @@ def _in_flight(statements: Sequence[_Statement], at: float) -> list[_Statement]:
     return [each for each in statements if each.start <= at < each.end]
 
 
-async def _rebuilt(root: Path) -> _TimedL3:
-    l3 = _TimedL3(_TABLES)
+async def _rebuilt(root: Path, tables: Mapping[str, _Shape] = _TABLES) -> _TimedL3:
+    l3 = _TimedL3(tables)
     workers = ProcessWorkers(workers=1, name="test rebuild schedule")
     folds = DeltaFolds(
         root,
-        [FoldedTable.of(_schema(name, shape), scope=_SCOPE if shape.led else None) for name, shape in _TABLES.items()],
+        [FoldedTable.of(_schema(name, shape), scope=_SCOPE if shape.led else None) for name, shape in tables.items()],
         retention="delete",
         copies=NO_COPIES,
         workers=workers,
         rebuild=_SHAPE,
     )
     try:
-        rebuilt = await folds.start(l3, _Generations(list(_TABLES)), changes=_Log(), version=9, page_size=_PAGE)
-        assert sorted(rebuilt) == sorted(_TABLES)
+        rebuilt = await folds.start(l3, _Generations(list(tables)), changes=_Log(), version=9, page_size=_PAGE)
+        assert sorted(rebuilt) == sorted(tables)
     finally:
         await folds.close()
         await workers.close()
@@ -297,4 +297,31 @@ def test_the_rebuild_keeps_its_streams_busy_and_reads_a_small_table_first(tmp_pa
     manifest = current_full_manifest(tmp_path)
     assert manifest is not None
     for name, shape in _TABLES.items():
+        assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
+
+
+def test_a_table_of_few_rows_a_state_is_read_past_its_first_page_in_one_part(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a table whose first page holds several whole states is cut past it as a big table is: into ``streams``
+    x 8 parts, whatever its size. Such a table (here 3 rows a state, 20 states: its first page of 10 rows holds three
+    whole states) is small, and each part is a statement, a file and a split of its own: cut so, a 20,000-row table was
+    read in 49 reads, and the six streams' read of the speed test's tables ran slower than one stream's (brooks-nuc,
+    2026-12-16: 0.72-0.81x). Its read is then its first page and one part: two files. A table of more rows a state than
+    a page (b_big: 40 a state) is still cut into many."""
+    tables = {"few": _Shape((3,) * 20), "b_big": _Shape((40,) * 12)}
+    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
+
+    asyncio.run(_rebuilt(tmp_path, tables), loop_factory=_VirtualLoop)
+
+    files = {
+        record.__dict__["extra_data"]["table"]: record.__dict__["extra_data"]["streams"]
+        for record in caplog.records
+        if record.getMessage() == "a table read from L3 for its full's rebuild"
+    }
+    assert files["few"] == 2, files
+    assert files["b_big"] > _SHAPE.streams, files
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    for name, shape in tables.items():
         assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
