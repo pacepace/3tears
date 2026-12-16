@@ -47,6 +47,7 @@ from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.schema.models import ClientRequestSettings, EvalTemplate, EvalTestCase, VariationAxis
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.authored import strict_response_format
+from threetears.evals.kernel.claims.web import QUERY_UNIT
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.completion import CompletionProtocolDefect, sent_settings_of
 from threetears.evals.schema.logs import contain, get_logger
@@ -390,6 +391,78 @@ class OutOfRunBudget:
         spend = await self._record(admitted, outcome="completed", **storable)
         return RecordedCompletion(result, spend)
 
+    def admit_search(self, provider: str, purpose: KnownOutOfRunPurpose, price_usd: float | None) -> None:
+        """Admit one search on a provider's port at its price against what is left of the cap, or refuse it before it
+        is sent.
+
+        A search is no completion: it has no prompt to price, so it is admitted at the price its port declares (or a
+        rate names) for one ``query``, and ledgered by :meth:`ledger_search` once it is sent.
+
+        :param provider: The port's identity.
+        :param purpose: What the search is for.
+        :param price_usd: What one search costs, at most; None when nothing can say.
+        :raises ValueError: ``price_usd`` is negative or not finite.
+        :raises ValidationFailedError: Under an enforced cap, a search nothing prices, or one the cap has no room for.
+        """
+        if price_usd is not None and not (math.isfinite(price_usd) and price_usd >= 0):
+            raise ValueError(f"search {provider!r} priced at {price_usd!r}; a price is a finite amount, 0 or more")
+        if self.cap_usd is not None:
+            cap = round_half_even(self.cap_usd, 2)
+            if price_usd is None:
+                raise ValidationFailedError(
+                    f"a {purpose} search on {provider!r} cannot be priced before it is sent, and the out-of-run cap "
+                    f"${cap} is enforced, so it is refused rather than sent — unknown is not $0",
+                    remedy="give the search port a price ceiling",
+                )
+            if self._committed_usd + price_usd > self.cap_usd:
+                raise ValidationFailedError(
+                    f"a {purpose} search on {provider!r} priced at ${round_half_even(price_usd, 4)} on top of "
+                    f"${round_half_even(self._committed_usd, 4)} already admitted is above the out-of-run cap ${cap}",
+                    remedy="a larger cap, or fewer searches",
+                )
+        self._committed_usd += price_usd or 0.0
+
+    async def ledger_search(
+        self,
+        provider: str,
+        purpose: KnownOutOfRunPurpose,
+        price_usd: float | None,
+        *,
+        cost_usd: float | None = None,
+        price_source: str | None = None,
+        failure: str | None = None,
+    ) -> OutOfRunSpend:
+        """Write the ledger row of one search :meth:`admit_search` admitted and the port was sent: a row of the
+        provider's ``query`` unit, which carries no tokens.
+
+        :param provider: The port's identity, the row's ``model``.
+        :param purpose: What the search was for.
+        :param price_usd: What it was admitted at.
+        :param cost_usd: What it cost; None when nothing priced it, and for a failed search.
+        :param price_source: Where ``cost_usd`` came from; None with it.
+        :param failure: The class of what the port raised, for a failed search; None for an answered one.
+        :return: The row.
+        :raises StorageError: The row could not be written; it is kept on :attr:`unrecorded`.
+        """
+        row: dict[str, Any] = {
+            "scope_id": self.scope_id,
+            "purpose": purpose,
+            "model": provider,
+            "provider_unit": QUERY_UNIT,
+            "priced_ceiling_usd": price_usd,
+            "cap_usd": self.cap_usd,
+            "template_id": self.template_id,
+            "subject_id": self.subject_id,
+            "launch_group_id": self.launch_group_id,
+            "campaign_id": self.campaign_id,
+            "run_id": self.run_id,
+        }
+        if failure is not None:
+            spend = OutOfRunSpend(**row, outcome="raised", failure=failure)
+        else:
+            spend = OutOfRunSpend(**row, outcome="completed", cost_usd=cost_usd, price_source=price_source)
+        return await self._keep(spend)
+
     def _row(self, admitted: AdmittedCall) -> dict[str, Any]:
         """What every row of ``admitted`` records whatever the call reported: what it was, and what it was held to."""
         return {
@@ -406,7 +479,9 @@ class OutOfRunBudget:
         }
 
     async def _record(self, admitted: AdmittedCall, **reported: Any) -> OutOfRunSpend:
-        spend = OutOfRunSpend(**self._row(admitted), **reported)
+        return await self._keep(OutOfRunSpend(**self._row(admitted), **reported))
+
+    async def _keep(self, spend: OutOfRunSpend) -> OutOfRunSpend:
         # The append rides the write onto the worker, so ``recorded`` lists every row the store holds even
         # when the coroutine awaiting the write is cancelled before it reads the outcome.
         try:

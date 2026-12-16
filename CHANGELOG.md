@@ -52,6 +52,71 @@ log: `braveapi (access denied)`; an entry with no reason names the engine alone.
 engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
 ...". Hosts that match on the old wording must match on the new one; no code in this repo does.
 
+### evals: unverifiable claims re-checked on the web after the run, as a reading of their own (#1553)
+
+**Added:** the `claim_recheck` action (spend, a job). Over a campaign's runs (or one aspect's) or named runs, it asks
+the web again about every world claim a stored grade reads `unverifiable` (skipped by the run's web budget or not),
+except one case evidence both supports and contradicts, under a judge (`recheck_judge`) and a web budget
+(`recheck_queries_per_claim`, `recheck_claims_per_cell`, `recheck_results_per_query`, `recheck_page_chars`,
+`recheck_window_chars`) the caller names. The claims are the stored grade's, as listed; only the web step runs, spread
+across each cell's units. Its job's result (`job_poll`) is the reading: per arm, the claims moved to supported (a page
+stated it true), moved to contradicted (a page stated it false) and left unverifiable (inconclusive, skipped, lost),
+and per cell which claims, by their place in the grade, so a host can set it against claims whose truth it knows. The
+runs' own grades, results and traces are never written. It is priced at its worst case and refused past
+`max_recheck_cost_usd` (itself at most the host's out-of-run cap) before any call or search; each call and each search
+is then admitted at its own price, ledgered as out-of-run spend under `judge` (the run's own judge) or `second_judge`,
+a search as a row of the port's `query` unit (`OutOfRunSpend.provider_unit`, core minor 15.36). The search port is the
+host's, built per job: `EvalHost.web_search: WebSearchFactory | None = None`, where
+`WebSearchFactory = Callable[[], WebSearch]` (`threetears.evals.kernel.host`). The re-check calls it once per job,
+before it prices anything, and that one port prices the job's worst case and makes every search, so a host that
+reloads its search settings or rate mid-run never has a job mix two rates; a host with none is refused by name. A
+search is priced at
+the port's own `price_ceiling()`: no action holds a run's rate table, so a port priced only through one reads unpriced
+and the re-check is refused. The out-of-run spend report (`scope_out_of_run_spend`, `OutOfRunSpendTotals.n_searches`)
+counts searches apart from model calls. The cells are re-checked one after another in one job, whose wall-clock
+budget is sized from the claims it can check (180 s each, at least the hour an action job holds): a job that still
+stops before its end (cancelled, past that budget, or failed by the rig) keeps no reading, and what it spent stays in
+the ledger.
+
+**Consumers:** a host offering the re-check builds its `EvalHost` with `web_search=<a factory of its search port>`
+(a callable taking nothing and returning a fresh port). The jobs conformance kit holds every engine spend action to a
+happy path; `claim_recheck.happy_path` needs that factory, and on a host with none it is not applicable: the case's
+`check` returns the reason ("host has no web_search port") instead of running, and a test reports it as a skip
+(`if (reason := await case.check(build)) is not None: pytest.skip(reason)`; a test that ignores the return passes). A
+happy path signals that with the new `HappyPathNotApplicable` (`threetears.evals.actions`), and
+`JobsConformanceCase.check` now returns `str | None`. A host with a factory is held to the case in full. The reading is the job's result as JSON
+(the fields of `ClaimRecheckReading`, in `threetears.evals.ops.claim_rechecks`); it is not an exported model and the surface snapshot does
+not track it, so a host parsing it pins the field names it reads (`arms[].supported`, `.contradicted`,
+`.unverifiable`; `cells[].result_id`, `.supported`, `.contradicted`, ...). Grades stored before this build re-check
+as they are: nothing they hold is read beyond what every build since the claims web check wrote, and nothing is
+rewritten.
+
+### evals: a cell's web budget is spread across its units (#1554)
+
+**Changed:** a claim criterion's web budget (`WebBudget.max_checked_per_cell`) was spent on a cell's nominated claims
+in claim order, so in a long per-unit cell the later units were under-checked, their doubted claims read
+`skipped_cap` and so unverifiable, and `<criterion>_false_per_unit` read a floor set by how early each arm stated its
+claims. The budget now goes round-robin by unit: every unit holding a nominated claim takes one check before any takes
+a second (its own claims in claim order; the claims outside every unit are one group of their own), and each round's
+unit order is drawn from a digest of the cell's claims as listed, so which units a short round misses is not their
+place in the output and a re-grade reproduces it with no seed to keep (`kernel/claims/web.py`, `web_order`). A cell
+with no units, or one, is checked in claim order as before. The checks are made in that order, so a cost cap stopping
+the step mid-way still leaves them spread, and a grade outgrowing the trace's cap drops its checks last made first; a
+finished lost web step goes on spreading where it stopped; the grade's records stay in claim order. The rule is part
+of the web step's definition, so every claim criterion with a web budget has a new fingerprint: cells graded before
+and after are two definitions and never pool.
+
+**Added:** `ClaimTally.web_units` (core minor 15.35, left out while empty), one `ClaimUnitWeb` per unit holding a
+claim nominated for the web step (`unit`, None for the claims outside every unit; `nominated`; `checked`), so a
+per-unit reading can say how its units were sampled; a criterion with no web budget records none. A tally stored
+before it reads empty until its cell is tallied again.
+
+**Consumers:** web readings graded before this build and after it are not comparable: their criteria's fingerprints
+differ, and the older cells sampled their units in claim order. Only a new live run of the older arms puts them under
+the spread. A re-grade (`result_regrade_claims`) searches nothing: it re-reads the checks the cell stored, which the
+claim-order step chose, so its cell keeps that sampling, and its stored-web readings pool only with other re-graded
+cells.
+
 ### evals: the control run twice, read against itself as an A/A check (#842)
 
 **Added:** an arm can be set up twice in one campaign and its second set-up read against its first as a check of the

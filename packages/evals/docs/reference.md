@@ -213,7 +213,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`= 15`
 - **`CORE_RESET_DOC_TYPES`** · constant (frozenset) · Every `doc_type` a core baseline reset deletes: the core and every regenerable type, and never a durable one.
 - **`CORE_SCHEMA_MINOR`** · *host contract* · constant (int) · The core minor this build writes within `CORE_SCHEMA_VERSION`.
-  <br>`= 34`
+  <br>`= 36`
 - **`CORE_SCHEMA_VERSION`** · *host contract* · constant (int) · The core version this build writes. Every bump is a baseline reset, appends one line here and moves `CORE_BASELINE_VERSION` with it.
   <br>`= 15`
 - **`COST_CAP_ORIGINS`** · *host contract* · constant (tuple) · The values of `CostCapOrigin` this build knows, in the order its readers list them.
@@ -1650,6 +1650,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `claim_read_answer` | `write` | `claim_read_id`, `item`, `person`, `claim_answers?`, `skip?`, `answer_reason?` | Record a person's answer to one claim of a claim read, relayed by a caller the host attests. |
 | `claim_read_close` | `write` | `claim_read_id` | Close a claim read: its figures and checks are read, and later answers are refused. |
 | `claim_read_repeat` | `spend`, job | `claim_read_id`, `repeat_judge?` | Have a judge grade a claim read's claims again over their stored evidence, priced and capped. |
+| `claim_recheck` | `spend`, job | `claim_criterion`, `campaign_id?`, `run_ids?`, `read_aspect?`, `recheck_judge`, `recheck_queries_per_claim`, `recheck_claims_per_cell`, `recheck_results_per_query`, `recheck_page_chars`, `recheck_window_chars`, `max_recheck_cost_usd` | Ask the web again about the claims runs' grades read unverifiable, as a reading beside them. |
 | `claim_read_get` | `read` | `claim_read_id` | Read one claim read: what was drawn, who answered how far, its repeats, and once closed its figures. |
 | `claim_reads_list` | `read` | `campaign_id?` | List the scope's claim reads, oldest first, or those drawn over one campaign. |
 | `analysis_archive` | `write` | `analysis_id`, `archived`, `archive_reason?` | Archive a stored analysis (or restore it): marked, its insights retracted, nothing destroyed. |
@@ -1692,7 +1693,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `campaign_description` | `string` | The sweep's campaign's description. |
 | `campaign_filter` | `string` or `null` | List only the insights this campaign's analyses minted, by id; omitted lists every campaign's. |
 | `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `campaign_disposition`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`, `blind_read_sitting_create`) | `string` | A campaign's id, as campaigns_list names it. |
-| `campaign_id` (on `writer_case_mint`, `blind_read_create`, `blind_reads_list`, `label_queue_list`, `label_queue_rate`, `claim_read_create`, `claim_reads_list`) | `string` or `null` | A campaign's id, as campaigns_list names it. |
+| `campaign_id` (on `writer_case_mint`, `blind_read_create`, `blind_reads_list`, `label_queue_list`, `label_queue_rate`, `claim_read_create`, `claim_recheck`, `claim_reads_list`) | `string` or `null` | A campaign's id, as campaigns_list names it. |
 | `campaign_id` (on `bars_propose`) | `string` or `null` | The baseline campaign, as campaigns_list names it; or name schedule instead. |
 | `campaign_name` | `string` | The campaign every arm's run joins as it is created. It is created exploratory, since a sweep takes no design; declare one with campaign_create, an aspect over the sweep's run_ids and arms from from_run_ids. |
 | `candidate` (on `writer_promotion`, `writer_pairwise`) | `string` | The candidate arm, by its label or its variant key; never the control. |
@@ -1768,6 +1769,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `margins` | `object` | An adopted aspect's label to its margin, in points of a 0-100 pass rate, more than 0 and less than 100: a margin declared at adoption, carrying the time it was added. |
 | `max_cost_usd` | `number` or `null` | A per-run cost cap in dollars, at or below the host's ceiling; it can only lower that ceiling, and a value above it is refused. |
 | `max_metered_calls` | `integer` or `null` | A per-run metered-call ceiling, at or below the host's; it can only lower that ceiling. None inherits the host's. |
+| `max_recheck_cost_usd` | `number` | The most the re-check may spend, at or below the host's out-of-run cap. |
 | `max_regrade_cost_usd` | `number` | The cap: the most grading the result's claim criteria again may spend, in dollars. Refused, with nothing spent, when their price ceilings together (result_regrade with claims_definition=current reports them as claim_ceiling_usd) pass it or one cannot be priced; each criterion is held to its own ceiling while it is graded. At or below the host's run cost ceiling, as a launch's max_cost_usd is. |
 | `measure_definitions` | `object` or `null` | For measure_definition: measure key -> the definition digest those runs ran under, as the host computes it from the measure descriptors as they were. Omitted: the host's current definitions, for runs made since its last definition change. |
 | `measure_latency` | `boolean` | Declare latency under test: each run executes its cases one at a time, with no other run beside it. False runs several cases at once — far faster — and the latency then recorded is marked read under concurrency and never compared. |
@@ -1807,6 +1809,12 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `read_ids` | array of `string` | The blind reads sat together, by the ids blind_read_create returned: two or more open reads asking the same criteria, typically the control against each candidate of one campaign. |
 | `read_name` | `string` or `null` | What the read is called. |
 | `reason` | `string` or `null` | Why, recorded on a cancelled run. |
+| `recheck_claims_per_cell` | `integer` | The re-check's web budget: the most claims of one cell checked, spread across its units. |
+| `recheck_judge` | `string` | The judge's model, by id, that writes the searches and reads the pages. |
+| `recheck_page_chars` | `integer` | The re-check's web budget: the most characters of one page read, in windows. |
+| `recheck_queries_per_claim` | `integer` | The re-check's web budget: the most searches written for one claim. |
+| `recheck_results_per_query` | `integer` | The re-check's web budget: the most pages read of one search's results. |
+| `recheck_window_chars` | `integer` | The re-check's web budget: the length of one window cut from a page. |
 | `repeat_judge` | `string` or `null` | The judge's model, by id; omitted asks each run's own judge again. |
 | `repeats` | `integer` | How many times each dim is judged at each temperature. |
 | `report_doc_id` | `string` or `null` | A stored report document of the campaign, any version (analyses_list names each analysis's report_doc_id): given, the report is that document's page in place of the campaign's report; omitted, the campaign's report. |
@@ -1817,7 +1825,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `rubric_dim` | `string` | The judged dimension rated, spelled as the result's score spells it. |
 | `run_id` | `string` | A run's id, as runs_list or a launch's job names it. |
 | `run_ids` (on `campaign_runs_add`, `campaign_runs_remove`, `runs_attest`) | array of `string` | Runs, by id, as runs_list names them; every one in the caller's scope. |
-| `run_ids` (on `blind_read_create`, `label_queue_list`, `label_queue_rate`, `claim_read_create`) | array of `string` or `null` | Runs, by id, as runs_list names them; every one in the caller's scope. |
+| `run_ids` (on `blind_read_create`, `label_queue_list`, `label_queue_rate`, `claim_read_create`, `claim_recheck`) | array of `string` or `null` | Runs, by id, as runs_list names them; every one in the caller's scope. |
 | `run_labels` | array of `string` | The run's labels, replacing any it has; [] clears them. Each 1 to 64 characters, stored sorted and each once. A label names the run (a baseline, a production snapshot) and moves no key or fingerprint. |
 | `run_status` | `'pending'` \| `'running'` \| `'completed'` \| `'failed'` \| `'cancelled'` \| `'budget_stopped'` \| `'exhausted'` or `string` | Read only runs with this status, or 'all'. Completed unless named: a run still going is still adding results. |
 | `sample_fraction` | `number` | The share of the run's judged results the second judge is asked about. |

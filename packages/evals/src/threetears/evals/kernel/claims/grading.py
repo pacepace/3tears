@@ -460,33 +460,41 @@ def within_the_trace(
 
     The windows a web check read are stored on the grade, so a cell whose checks read many pages can outgrow the
     trace's cap. That is the web step's loss alone (``evidence_over_cap`` on the grade's ``web_loss``), never the
-    criterion's: the checks are kept in claim order while the grade fits, and each check past that is not kept and its
-    claim reads ``lost`` and unverifiable, so every verdict case evidence decided stands. A grade that outgrows the
-    trace with no web check of its own is the criterion's loss.
+    criterion's: the checks are kept in the order the step made them (:attr:`WebCheck.made`, spread across the cell's
+    units) while the grade fits, and each check past that is not kept and its claim reads ``lost`` and unverifiable,
+    so every verdict case evidence decided stands and no unit loses its checks by its place. The grade stores the
+    checks kept in claim order, ``kept`` among them. A grade that outgrows the trace with no web check of its own is
+    the criterion's loss.
 
     :param criterion: The criterion's name, for a loss's message.
     :param build: The grade from the web outcomes by claim, the web checks kept and the web step's loss.
     :param web: What the web step left.
     :param size: How many bytes the trace's claims payload takes with a grade in it
         (:func:`claim_payload_bytes`).
-    :param kept: Web checks stored before this step ran, which come first and are always kept: a web step finished
-        again keeps every check its grade already holds.
+    :param kept: Web checks stored before this step ran, which are always kept: a web step finished again keeps every
+        check its grade already holds.
     :return: The grade, and what failed in the web step, named (None when nothing did).
     :raises ClaimGradingFailed: The grade outgrows the trace with no check of this step's in it
         (``evidence_over_cap``).
     """
     outcomes = dict(web.outcomes)
-    records = [*kept, *web.records]
+    made = {claim: at for at, claim in enumerate(web.made)}
+    # This step's checks, last made last: the first dropped.
+    fresh = sorted(web.records, key=lambda record: (made.get(record.claim, len(made)), record.claim))
+
+    def stored() -> tuple[WebCheckRecord, ...]:
+        return tuple(sorted([*kept, *fresh], key=lambda record: record.claim))
+
     loss = web.loss
-    grade = build(outcomes, tuple(records), loss)
+    grade = build(outcomes, stored(), loss)
     held = size(grade)
     dropped: list[int] = []
-    while held > CLAIM_TRACE_BYTES and len(records) > len(kept):
-        record = records.pop()
+    while held > CLAIM_TRACE_BYTES and fresh:
+        record = fresh.pop()
         outcomes[record.claim] = WebGraded("lost")
         dropped.append(record.claim)
         loss = "evidence_over_cap"
-        grade = build(outcomes, tuple(records), loss)
+        grade = build(outcomes, stored(), loss)
         held = size(grade)
     if held > CLAIM_TRACE_BYTES:
         raise ClaimGradingFailed(
@@ -794,9 +802,10 @@ async def finish_web_step(
 ) -> GradedCriterion:
     """Finish the web step a stored grade lost (its ``web_loss``), and only that step.
 
-    The claims it left ``lost`` are checked again, in claim order, on ``search``, as the web step would have gone on
-    to check them: within what is left of the cell's budgets, the checks already made counting against
-    ``max_checked_per_cell`` and the answers already asked again against the step's repair budget. Every claim it
+    The claims it left ``lost`` are checked again on ``search``, as the web step would have gone on to check them:
+    within what is left of the cell's budgets, the checks already made counting against ``max_checked_per_cell`` and as
+    their units' turns (:func:`~threetears.evals.kernel.claims.web.web_order`), and the answers already asked again
+    against the step's repair budget. Every claim it
     already checked stands and is never searched again, and the extraction, the truth step and the ground step stand
     as stored, so truth and groundedness are exactly what they were. The new calls follow the grade's own. A web step
     that fails again is its own loss again, and truth still stands (:meth:`WebChecker.check`); checks whose windows
@@ -843,7 +852,7 @@ async def finish_web_step(
         search=search,
         ledger=RoleUsageLedger(role="judge"),
         calls_before=len(grade.calls),
-        checked_before=len(grade.web),
+        checked=tuple(record.claim for record in grade.web),
         repairs_spent=_web_repairs(grade.calls),
     )
 
