@@ -34,7 +34,9 @@ so wide rows never put hundreds of megabytes on one stream), which needs to know
 review of 26957a42e then showed that counting the table's rows alone lets one stream read on through a big state for 50
 pages, where the first page looked short (a versioned page's gone keys) or lay in a small state. **The definition the
 earlier forms lacked:** a table is big when the rows read say so, or when one of its states does: the state the read is
-in has given 4 pages' rows.
+in has given 4 pages' rows. The review of 7dc6daedd added one bound, 100 pages whatever they keep (a versioned table's
+gone keys), and one accepted cost: the read passes its limit by at most one page, which a broker that names its reply cap
+sizes to a reply, in one statement.
 
 **Not in scope, recorded:** brooks-nuc (4 CPUs) cannot show 2.0x at six streams even before cfa862b4b (1.12-1.54x).
 Owner ruling 2026-12-16: speed-ratio tests stop running there (by routing, never a looser bound), and this fix is

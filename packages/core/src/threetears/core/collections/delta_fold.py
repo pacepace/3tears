@@ -3656,8 +3656,8 @@ class DeltaFolds:
         """a table's first rows written beside the full by its plain keyset read, as :meth:`_written_beside` writes them,
         a page at a time until the table ends or is seen to be big: a small table is read whole, and the rest of a big
         one is read split by the lead. Big is any of: :data:`_PROBED_PAGES` pages' rows or :data:`_PROBED_BYTES`
-        written; the state the read is in having given :data:`_BIG_STATE_PAGES` pages' rows; a full first page of one
-        state.
+        written; :data:`_PROBED_READS` pages read, whatever they kept; the state the read is in having given
+        :data:`_BIG_STATE_PAGES` pages' rows; a full first page of one state.
 
         Why a full first page of one state ends it at once: that state alone is more than a page, so more
         follows. The next page is sized to the broker's reply cap (keyset's "How many rows a page asks for"), a fifth of
@@ -3687,7 +3687,7 @@ class DeltaFolds:
         file = f"{_REBUILD_DIR}/{table.name}/{uuid.uuid7().hex}.arrow"
         sink = await asyncio.to_thread(_RowsFile, self.root / file, pa.schema(list(types.items())))
         after: tuple[Any, ...] | None = None
-        held_bytes = 0
+        held_bytes = taken = 0
         # the state the read is in, and the rows it has given so far, over every page it spans
         state: Any = None
         given = 0
@@ -3697,13 +3697,15 @@ class DeltaFolds:
                     first = sink.rows == 0
                     await asyncio.to_thread(sink.write, page)
                     held_bytes += page.nbytes
+                    taken += 1
                     if not page.num_rows:
                         continue
                     ended_in, rows = _last_state(page, table)
                     given = given + rows if ended_in == state and rows == page.num_rows else rows
                     state = ended_in
                     if (
-                        sink.rows >= page_size * _PROBED_PAGES
+                        taken >= _PROBED_READS
+                        or sink.rows >= page_size * _PROBED_PAGES
                         or held_bytes >= _PROBED_BYTES
                         or given >= page_size * (1 if first else _BIG_STATE_PAGES)
                     ):
@@ -4610,13 +4612,18 @@ def _declared_pages(
 _PARTS_PER_STREAM: Final = 8
 
 #: how many pages' rows one stream reads of a table whose first states are small before the rest is cut into parts
-#: (:meth:`DeltaFolds._probed_beside`): about 50,000 rows at the default page. Why: a part is a statement, a file and a
+#: (:meth:`DeltaFolds._probed_beside`): about 50,000 rows at the default page, and at most one page past them, which a
+#: broker that names its reply cap sizes to a reply. Why: a part is a statement, a file and a
 #: split of its own whatever its rows, and a 20,000-row table cut into 48 was read in 49 reads of ~400 rows, the six
 #: streams' read of the speed test's tables slower than one stream's (brooks-nuc, 2026-12-16: 0.72-0.81x in 833 reads;
 #: 1.16-1.37x at one part a stream). At 50, a table of up to 50 states, each under a page, is read whole; one that
-#: goes on is cut into at most a part a state, so a big one whose first states are small pays this many rows on one
+#: goes on is cut into at most a part a state, so a big one whose first states are small pays this much on one
 #: stream, never a tail of a few big parts read alone (run 18: 254 s)
 _PROBED_PAGES: Final = 50
+#: how many pages end that read whatever rows they kept: a versioned table's gone keys are dropped once read, so one
+#: whose keys are mostly gone kept a tenth of a page's rows and took ten times the statements, one after another. Above
+#: the states a small table holds (51, or 56 with the territories), since on a hashed lead each may be a page of its own
+_PROBED_READS: Final = 100
 #: the bytes (as Arrow) that end that read before its rows do: wide rows, whose pages the broker cuts short, would
 #: otherwise put hundreds of megabytes on one stream (50,000 rows of 12 KB: 600 MB). About three replies of 12 MiB
 _PROBED_BYTES: Final = 32 * 1024 * 1024
