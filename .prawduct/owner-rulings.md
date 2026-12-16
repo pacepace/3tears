@@ -856,3 +856,12 @@ gets its own backlog item. Separately, Discodon's pin move to .25 is the owner's
 **2026-12-16 (merged remote branches deleted).** Asked whether the merged branches on origin that `prawduct-hook
 git-tidy` lists (38 when asked, each reachable from `origin/evals/main`) are deleted too, the owner: "Yes tidy". Covers
 merged branches only; a branch tidy cannot prove merged stays.
+
+**2026-12-16 (.26 tagged past the same two integration-timing reds; both investigated and fixed).** The whole suite on
+the .26 integration tree (`integrate/discodon-search-extract` at e563f1f28) is green except `integration_timing`: the
+same two filed reds as .25, #1555 (`test_rebuild_streams_speed_at_real_size`, measured 0.73x: six streams slower than
+one) and #1549 (`test_a_walked_change_applies_as_fast_as_a_bare_keyed_read`, measured 2.6x over its 2.0x bound), in code
+.26 does not change. Lint, typecheck, unit (71,366 passed), release, the pinned-version suites, integration (2,487
+passed) and the statistics certificate (223 of 223) are green. Asked whether to tag `.26` past them and whether to
+investigate and fix them, the owner: "Yes to tag, and yes to investigate and fix". Covers these two filed reds on this
+tag only; the next tag needs them fixed or a new ruling.
