@@ -4179,6 +4179,10 @@ class CopyFollower:
         #: whether a whole settle is due (:class:`_SettlesWhole`): set by a start that read L3 whole, cleared once the
         #: first pass labelled with its stamp has settled the copy whole
         self._whole_settle = False
+        #: whether the copy's derived tables are not filled yet: set as a start defers its settles (before its first
+        #: apply, :meth:`start`), cleared once the whole settle has published (:meth:`_settled_whole`). Read before each
+        #: pin of :meth:`current` (``HeldMarks.derived_whole``); unlike :attr:`_whole_settle` it holds through the start
+        self._derived_due = False
         #: when each table was last current in the registry (its mark caught up, nothing behind): a table the registry
         #: falls behind on is resolved from the change notes since then (:meth:`CollectionRegistry
         #: .resolve_behind_from_notes`), never by a warm
@@ -9645,6 +9649,8 @@ class CopyFollower:
             # the whole settle after the start derives again. The follower's due flag is set once the start ends (a
             # start that failed part way too: its applies derived nothing), so only a pass after it asks that settle.
             due = isinstance(self._backend, _SettlesWhole) and self._backend.defer_settles_until_whole()
+            # every version the start publishes holds no derived row until the whole settle (current()'s why)
+            self._derived_due = due
             try:
                 whole = await self._start_from_volume(self._fulls)
             finally:
@@ -9664,6 +9670,7 @@ class CopyFollower:
         # derived, and the first pass that labels the copy settles it whole (_SettlesWhole's why)
         if not whole and isinstance(self._backend, _SettlesWhole):
             self._whole_settle = self._backend.defer_settles_until_whole()
+            self._derived_due = self._derived_due or self._whole_settle
         self._started = True
         self._beat_wake.set()
         return whole
@@ -10694,6 +10701,9 @@ class CopyFollower:
         await backend.settle_whole()
         self._count_derived_keys()
         self._whole_settle = False
+        # cleared after the settle published and before the listeners are told: the pin a listener's consumer takes
+        # now holds the filled derived tables and says so (current()'s why)
+        self._derived_due = False
         if self._checkpoints is not None:
             # the checkpoint held back while the settle was due (_checkpoint_if_due's why), now over the settled copy
             self._checkpoint_if_due()
@@ -16217,6 +16227,16 @@ class CopyFollower:
         ruling 2026-12-15); its ``withheld``, the tables whose mark reads None because it is withheld (a full's floor
         loaded with no data mark, until the catch-up reads the table's newest), never a table with no mark at all: a
         consumer waits on those rather than taking them for tables the change holds nothing of (cobalt dev 2026-12-16).
+        Its ``derived_whole`` says whether the pinned state's derived tables are filled: False for a state published
+        before the whole settle after a start not wholly from a checkpoint (its derived tables empty).
+
+        WHY ``derived_whole`` (owner-approved, cobalt dev 2026-12-16): after a cold start the follower published the
+        full as c-21 and reached ``current`` (04:32:23.288Z), its listeners told, and published the filled derived
+        tables as c-22 only ~0.7 s later (:meth:`_settled_whole`). A reports move told at ``current`` pinned c-21 and
+        ran 219 s on it, writing cuts with the derived ``lsf_held_runs`` and ``lsf_projections_newest`` empty: first
+        views of 2,532 rows against 2,975 on earlier rolls, 443 derived rows missing, stuck. Read before each pin, as
+        ``WriterCopy.of``'s ``settle_due`` is: a settle that publishes between the read and the pin only makes the
+        state look less filled than it is, never more.
 
         A state pinned while a change was being applied may hold the change before it, which a checkpoint counts as
         held: pinned again, up to :data:`_PIN_TRIES` times; one still behind says no stamp (a checkpoint of it writes
@@ -16226,12 +16246,14 @@ class CopyFollower:
         :return: ``(state, stamp, marks)``; the stamp None and the marks empty before the first change
         :rtype: AsyncIterator[tuple[PinnedCopy, Any, Mapping[str, str | None]]]
         """
+        filled = not self._derived_due
         state = await self._copy.current()
         try:
             for _ in range(_PIN_TRIES - 1):
                 if self._holds_applied(state.mark):
                     break
                 await state.close()
+                filled = not self._derived_due
                 state = await self._copy.current()
             mark = state.mark
             if mark is None or not self._holds_applied(mark):
@@ -16239,7 +16261,7 @@ class CopyFollower:
             else:
                 stamp, marks = self._stamps.get(mark, (None, {}))
                 # each mark at the data the change holds, the walk's beside it for a checkpoint (HeldMarks' why)
-                yield state, stamp, HeldMarks(marks, self._registry.generation_marks)
+                yield state, stamp, HeldMarks(marks, self._registry.generation_marks, derived_whole=filled)
         finally:
             await state.close()
 

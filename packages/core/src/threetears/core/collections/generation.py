@@ -1243,25 +1243,35 @@ class HeldMarks(Mapping[str, str | None]):
     would record the set's position without it. Built with the marks, under the same pin and with no await between,
     so the two never disagree.
 
+    **Why** :attr:`derived_whole` (owner-approved, cobalt dev 2026-12-16): a state published after a cold start and
+    before the follower's whole settle holds the copy's derived tables empty (``CopyFollower.current``'s why: a reports
+    move pinned c-21 ~0.7 s before the filled c-22 and wrote cuts 443 derived rows short). A consumer writing from the
+    state waits on one that says False.
+
     Immutable, read on any thread: every field is built once and never changed.
 
     :ivar resume: the walk's marks, table -> token (``CopyFollower``'s stamp marks)
     :ivar withheld: the tables whose mark reads None because it is withheld (:meth:`GenerationMarks.withheld_at`),
         never a table with no mark at all
+    :ivar derived_whole: whether the pinned state's derived tables are filled: False only for a state published
+        before the whole settle after a start not wholly from a checkpoint (``CopyFollower.current``)
     """
 
-    __slots__ = ("_held", "resume", "withheld")
+    __slots__ = ("_held", "derived_whole", "resume", "withheld")
 
-    def __init__(self, resume: Mapping[str, str | None], marks: GenerationMarks) -> None:
+    def __init__(self, resume: Mapping[str, str | None], marks: GenerationMarks, *, derived_whole: bool = True) -> None:
         """read each of ``resume``'s marks at its data through ``marks``.
 
         :param resume: the walk's marks of the change
         :ptype resume: Mapping[str, str | None]
         :param marks: the registry's marks, whose stretches place each
         :ptype marks: GenerationMarks
+        :param derived_whole: whether the pinned state's derived tables are filled (read before the pin)
+        :ptype derived_whole: bool
         :return: nothing
         :rtype: None
         """
+        self.derived_whole: bool = derived_whole
         self.resume: Mapping[str, str | None] = frozen(resume)
         self._held: Mapping[str, str | None] = frozen(
             {name: marks.held_at(name, token) for name, token in resume.items()}
@@ -1303,7 +1313,10 @@ class HeldMarks(Mapping[str, str | None]):
         :return: the text
         :rtype: str
         """
-        return f"HeldMarks({dict(self._held)!r}, resume={dict(self.resume)!r}, withheld={sorted(self.withheld)!r})"
+        return (
+            f"HeldMarks({dict(self._held)!r}, resume={dict(self.resume)!r}, withheld={sorted(self.withheld)!r}, "
+            f"derived_whole={self.derived_whole!r})"
+        )
 
 
 #: the three class registries below are replaced whole under this lock: a class can be defined on any thread (an

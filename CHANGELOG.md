@@ -16,6 +16,17 @@ full collection freed, keeping every thread's frame read with the locals it had 
 thread caught mid-send kept its pickled call's `memoryview` over a `BytesIO` (`Connection._send`'s `buf`), which the
 collector could not close. The dict is now let go as the line is made; the line is unchanged.
 
+### core: a pinned copy says whether its derived tables are filled
+
+**Added** (owner-approved, cobalt dev 2026-12-16: after a cold start the follower published the full as c-21, reached
+`current` and told its listeners, and published the filled derived tables as c-22 ~0.7 s later; a reports move told at
+`current` pinned c-21 and ran 219 s on it, writing demographic_analysis and race_detail cuts with `lsf_held_runs` and
+`lsf_projections_newest` empty: 443 derived rows missing). `HeldMarks` gains `derived_whole` (keyword, default True):
+what `CopyFollower.current()` yields says False for a state published after a start not wholly from a checkpoint and
+before its whole settle published, read before each pin as `WriterCopy.of`'s `settle_due` is. The follower clears it
+once the settle has published and before it tells its listeners, so the pin a listener's consumer then takes says
+True. Expand only: every other caller and shape is unchanged.
+
 ### core: a full's check against a set position lifted to a quiet head judges as the data marks do
 
 **Fixed** (owner-approved, cobalt dev 2026-12-16: demographic_analysis and race_detail's set positions lifted to a
