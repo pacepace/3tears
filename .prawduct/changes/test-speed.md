@@ -33,6 +33,12 @@ The integration suites run the testament areas a change's files reach, helpers a
 Lazy packages no longer define `__dir__`, so freezegun's start no longer imports every lazily served name under a fake
 clock, and no lazy-name resolution runs ahead of a freeze.
 
+### Chunk 09: the evals schema, kernel and host roots are lazy (#1567)
+One name imported from `threetears.evals.schema`, `threetears.evals.kernel` or `threetears.evals.kernel.host` loads only
+the modules that name needs: `ApparatusError` loads 4 evals modules where it loaded 89, `current_cell_identity` 3 where
+it loaded 27. Hosts that import a small name gain, in import time and in what their test cache keys on. The package's
+own tests gain little, since nine in ten need `schema/models.py`.
+
 ### Also
 The loop-stall guard counts no time a turn spends in a module's first import; the dict-state walk asks each module and
 function once (#1545); a subscription chat model's class is built once a process (#1548); the test scripts share one
@@ -42,5 +48,8 @@ route rule (`scripts/_route.sh`) and guard every array expansion for bash 3.2. C
 `dir()` on a lazy package (`threetears.core` and its `backends`, `collections`, `security` and `utils`,
 `threetears.nats`, `threetears.mcp`, `threetears.evals`, and `threetears.agent`'s `identity`, `intention`,
 `knowledge`, `memory` and `tools`) lists a lazily served name only once it has been read: read `__all__` to enumerate
-a package's public names. Imports, attribute access and `__all__` are unchanged. `create_subscription_chat` builds its
-model class once a process and reads `claude_agent_sdk.ClaudeSDKClient` as each call opens its session.
+a package's public names. Imports, attribute access and `__all__` are unchanged. `dir()` on
+`threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` does not list the names they
+serve, and a submodule of one (`schema.models`) is an attribute of it only once something has imported that submodule.
+`create_subscription_chat` builds its model class once a process and reads `claude_agent_sdk.ClaudeSDKClient` as each
+call opens its session.

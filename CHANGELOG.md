@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a name imported from the schema, kernel or host root loads only what it needs (#1567)
+
+**Changed:** `threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` serve each name of
+`__all__` from its defining module on first read (PEP 562), as `threetears.evals` does, rather than importing every
+module they re-export. `from threetears.evals.kernel.host import ApparatusError` loads 4 evals modules where it loaded
+89, and `current_cell_identity` or `ExternalSpend` from the schema root 3 where it loaded 27; none of them loads pydantic.
+A host whose tool or config modules import one small name gains, in import time and in what a test cache keys those
+modules on. The package's own tests gain little: most need the stored models, which are one module.
+
+**Consumers:** import statements, the objects they give, `__all__` and the types a checker sees are unchanged. Three
+things differ for code that went around them. `dir()` and `vars()` on these roots do not list the names they serve: read
+`__all__`. A submodule is an attribute of its root (`schema.models`) only once something has imported it. And a name
+first read inside a running `freezegun` freeze has its module imported under the fake clock, where a pydantic model
+with a `datetime` field fails to build: import it at the top of the test module.
+
 ### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
 
 **Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,
