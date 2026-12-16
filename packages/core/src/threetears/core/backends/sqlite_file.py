@@ -36,8 +36,9 @@ event loop waits on the table change. Build the collections at startup, before a
 
 **Values.** A UUID, a ``NUMERIC`` (its exact decimal text), a JSONB value (JSON text), a vector (its bracketed
 text) and a ``TIMESTAMPTZ`` (its UTC instant to the microsecond, :func:`~threetears.core.cache.base.stored_instant`,
-which sorts and compares as the instant) are stored as text under a declared type the reader converts back from;
-a boolean as ``0`` / ``1``; ints and bytes as themselves. Reads answer the Python types the Postgres store answers.
+which sorts and compares as the instant) are stored as text under a declared type the reader converts back from,
+as is a calendar date (its ISO text, which sorts as the date); a boolean as ``0`` / ``1``; a float as ``REAL``; ints
+and bytes as themselves. Reads answer the Python types the Postgres store answers.
 
 **Errors.** A statement the file's constraints refuse raises the ``asyncpg`` exception Postgres raises for it
 (``asyncpg.UniqueViolationError`` for a key already held, ``NotNullViolationError`` ...), so a caller's
@@ -72,7 +73,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
@@ -138,6 +139,7 @@ _JSON_DECL: Final = "tt3_json TEXT"
 _DECIMAL_DECL: Final = "tt3_decimal TEXT"
 _BOOL_DECL: Final = "tt3_bool INTEGER"
 _VECTOR_DECL: Final = "tt3_vector TEXT"
+_DATE_DECL: Final = "tt3_date TEXT"
 
 
 def _decl_for(column: Column) -> str:
@@ -155,6 +157,9 @@ def _decl_for(column: Column) -> str:
         "numeric": _DECIMAL_DECL,
         "bool": _BOOL_DECL,
         "vector": _VECTOR_DECL,
+        "date": _DATE_DECL,
+        # REAL affinity: a whole number written to it is stored, and read back, as a float
+        "float": "REAL",
         "int": "INTEGER",
         "bigint": "INTEGER",
         "bytes": "BLOB",
@@ -175,6 +180,9 @@ def _bound(value: Any) -> Any:
         return str(value)
     if isinstance(value, datetime):
         return stored_instant(value)
+    if isinstance(value, date):
+        # after the instant: a datetime is a date too. A calendar date is kept as its ISO text
+        return value.isoformat()
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, (dict, list)):
@@ -191,6 +199,7 @@ sqlite3.register_converter("tt3_instant", _instant)
 sqlite3.register_converter("tt3_json", lambda raw: json.loads(raw.decode()))
 sqlite3.register_converter("tt3_decimal", lambda raw: Decimal(raw.decode()))
 sqlite3.register_converter("tt3_bool", lambda raw: bool(int(raw)))
+sqlite3.register_converter("tt3_date", lambda raw: date.fromisoformat(raw.decode()))
 sqlite3.register_converter("tt3_vector", lambda raw: [float(v) for v in json.loads(raw.decode())])
 
 

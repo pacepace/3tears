@@ -20,6 +20,8 @@ bytes              ``BYTES``
 int, bigint        ``INT64``
 bool               ``BOOL``
 numeric            ``NUMERIC``         with the declared precision and scale
+date               ``DATE``            a calendar date
+float              ``FLOAT64``
 vector             ``ARRAY<FLOAT64>``
 tsvector           refused             BigQuery has no text-search vector type
 =================  ==================  =============================================================
@@ -63,6 +65,8 @@ _COLUMN_TYPES: Final[Mapping[str, str]] = MappingProxyType(
         "bigint": "INT64",
         "bool": "BOOL",
         "numeric": "NUMERIC",
+        "date": "DATE",
+        "float": "FLOAT64",
         "vector": "ARRAY<FLOAT64>",
     }
 )

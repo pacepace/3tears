@@ -9,7 +9,7 @@ Two tiers, because the stores are two kinds:
   kind of one, opened by :meth:`DurableStoreContract.begin`) committing whole or not at all.
 - :class:`SqlStoreContract` -- the stores that take a registered :class:`TableSchema` and serve
   ``SchemaBackedCollection``: Postgres and SQLite. On top: typed values (UUID, ``NUMERIC`` as ``Decimal``, bytes, a
-  naive instant read as UTC), an update that rewrites the columns it names and keeps the rest, immutable columns,
+  calendar date, a float, a naive instant read as UTC), an update that rewrites the columns it names and keeps the rest, immutable columns,
   the schema's conflict mode, the NULL-safe and the ordered compare-and-swap, a scan refusing a column the table
   lacks, truncate, and raw SQL.
 
@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from collections.abc import AsyncIterator, Iterator
 from typing import Any, ClassVar
@@ -50,7 +50,9 @@ from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.collections.schema_backed import (
     BOOL_TYPE,
     BYTES_TYPE,
+    DATE_TYPE,
     DATETIMETZ_TYPE,
+    FLOAT_TYPE,
     INT_TYPE,
     JSONB_TYPE,
     NUMERIC_TYPE,
@@ -75,6 +77,9 @@ ITEMS = TableSchema(
         Column("flag", BOOL_TYPE, nullable=True),
         Column("count", INT_TYPE, nullable=True),
         Column("blob", BYTES_TYPE, nullable=True),
+        # named as a consumer names it: a transport that goes by the ``date_`` prefix must still answer a date
+        Column("date_due", DATE_TYPE, nullable=True),
+        Column("ratio", FLOAT_TYPE, nullable=True),
         Column("date_created", DATETIMETZ_TYPE, immutable=True),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
@@ -161,6 +166,8 @@ def _item(**overrides: Any) -> dict[str, Any]:
         "flag": True,
         "count": 7,
         "blob": b"\x00\x01",
+        "date_due": date(2026, 11, 3),
+        "ratio": 0.1,
         "date_created": _T0,
         "date_updated": _T0,
     }
@@ -466,9 +473,35 @@ class SqlStoreContract(DurableStoreContract):
         assert read["date_updated"].utcoffset() == timedelta(0)
         assert isinstance(read["amount"], Decimal)
         assert read["flag"] is True
+        # a date, not the instant a datetime (a date too) would be
+        assert type(read["date_due"]) is date
+        assert type(read["ratio"]) is float
+
+    async def test_a_date_is_written_from_its_iso_text_and_an_instant_is_refused(self, store: Any) -> None:
+        row = _item(date_due="2026-11-03")
+        await store.upsert("l3c_items", row)
+        read = await store.fetch_one("l3c_items", {"id": row["id"]})
+        assert read is not None
+        assert read["date_due"] == date(2026, 11, 3)
+        with pytest.raises(TypeError, match="date_due"):
+            await store.upsert("l3c_items", _item(date_due=_T0))
+
+    async def test_a_whole_number_in_a_float_column_reads_back_a_float(self, store: Any) -> None:
+        row = _item(ratio=3)
+        await store.upsert("l3c_items", row)
+        read = await store.fetch_one("l3c_items", {"id": row["id"]})
+        assert read is not None
+        assert read["ratio"] == 3.0
+        assert type(read["ratio"]) is float
+
+    async def test_a_scan_matches_a_date(self, store: Any) -> None:
+        rows = [_item(date_due=date(2026, 11, 3)), _item(date_due=date(2026, 11, 4)), _item(date_due=None)]
+        for row in rows:
+            await store.upsert("l3c_items", row)
+        assert [r["id"] for r in await store.scan("l3c_items", {"date_due": date(2026, 11, 4)})] == [rows[1]["id"]]
 
     async def test_nulls_read_back_as_none(self, store: Any) -> None:
-        row = _item(payload=None, amount=None, flag=None, count=None, blob=None)
+        row = _item(payload=None, amount=None, flag=None, count=None, blob=None, date_due=None, ratio=None)
         await store.upsert("l3c_items", row)
         assert await store.fetch_one("l3c_items", {"id": row["id"]}) == row
 

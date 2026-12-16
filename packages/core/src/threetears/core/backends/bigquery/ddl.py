@@ -68,7 +68,7 @@ _NUMERIC: Final = re.compile(r"NUMERIC\((\d+), (\d+)\)")
 #: the names the tables API answers a type under, by the name GoogleSQL writes it with
 _API_TYPES: Final = {"INT64": "INTEGER", "BOOL": "BOOLEAN", "FLOAT64": "FLOAT"}
 #: the stored types BigQuery clusters a table by
-_CLUSTERED_TYPES: Final = frozenset({"STRING", "INTEGER", "BOOLEAN", "TIMESTAMP", "NUMERIC"})
+_CLUSTERED_TYPES: Final = frozenset({"STRING", "INTEGER", "BOOLEAN", "TIMESTAMP", "NUMERIC", "DATE"})
 _MOST_CLUSTERING_COLUMNS: Final = 4
 #: the labels the store keeps on a table: a column whose stored rows still await its default, and a unique
 #: constraint or index the stored rows were found to keep
