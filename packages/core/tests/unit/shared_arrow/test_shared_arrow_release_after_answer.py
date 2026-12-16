@@ -52,7 +52,9 @@ async def test_a_job_that_grew_its_worker_answers_before_the_release_in_place(po
 
     # the next job starts once the release has ended: it sees it
     after = (await pool.run(jobs.releases_seen, read=False)).value
-    print(f"\nthe grown job answered in {answered * 1000:.1f} ms; its release takes {SLOW_RELEASE_SECONDS * 1000:.0f} ms")
+    print(
+        f"\nthe grown job answered in {answered * 1000:.1f} ms; its release takes {SLOW_RELEASE_SECONDS * 1000:.0f} ms"
+    )
     assert after - before == 1, "the grown job, and none other, released in place"
     assert answered < SLOW_RELEASE_SECONDS / 2, (
         f"the grown job answered in {answered:.3f} s: its answer waited for the release in place "
