@@ -9,6 +9,7 @@ to whoever operates one.
 
 from __future__ import annotations
 
+import functools
 import json
 from typing import Any
 
@@ -26,12 +27,14 @@ from threetears.scrape.collections import (
 from threetears.scrape.driver import NavStep, NetworkCall, RenderedPage, ScrapeDriver
 from threetears.scrape.drivers.nodriver_sidecar import NodriverSidecarDriver, NodriverSidecarError
 
-_test_registry = CollectionRegistry()
 _test_config = DefaultCoreConfig()
 
 
+@functools.cache
 def get_registry() -> CollectionRegistry:
-    return _test_registry
+    # built on first use, inside a test, not at import: a registry mints its origin id from the clock and
+    # randomness, which at import would count against every later test in the process
+    return CollectionRegistry()
 
 
 def get_config() -> DefaultCoreConfig:

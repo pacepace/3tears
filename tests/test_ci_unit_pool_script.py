@@ -10,9 +10,14 @@ it, not by reading it:
 - ``run``: the pool's outcome, ``passed``, ``failed`` or ``unreachable``, from testament's exit code
   and envelope. ``unreachable`` (the pool down or lost, no test failed) is what makes ci.yml run the
   shards; a genuine test failure never does. A retryable ending runs once more.
+- ``run`` then runs the manifest's ``release`` suite (the tests reading release tags, the one suite shipped them),
+  after a unit verdict passed or failed, and its one outcome is both suites'.
 - ``run loop_timing``: the same for the manifest's ``loop_timing`` suite (each batch alone on a quiet
   runner). Its ``unreachable`` (no verdict, ``runners_loaded`` among the causes) makes ci.yml run the
   tests serially on its own shared runner as the fallback.
+- ``run integration_yugabyte`` and ``run integration_yugabyte_timing``: the boundary's YugabyteDB suites,
+  with the same classification. Nothing falls back for them (GitHub's runners have no YugabyteDB), so
+  their ``unreachable`` exits 1: not measured, never a pass. The pool's cache stays on for them.
 
 Self-contained: the script is staged in a miniature repo under ``tmp_path`` (it derives REPO_ROOT
 from its own location), and ``curl``, ``uv`` and ``testament`` are stand-in executables that serve
@@ -395,16 +400,16 @@ class TestTheRunsOutcome:
         :ptype outcome: str
         :param exit_code: the status it must exit with
         :ptype exit_code: int
-        :param runs: how many times it must run the suite
+        :param runs: how many times it must run the unit suite; the release suite runs once more after any verdict
         :ptype runs: int
         :return: nothing
         :rtype: None
         """
-        stage.runs(*answers)
+        stage.runs(*answers, _PASSED)
         run = stage.go("run")
         assert run.outputs.get("outcome") == outcome, run.stdout
         assert run.returncode == exit_code, run.stdout
-        assert len(run.testament) == runs, run.testament
+        assert len(run.testament) == runs + (outcome != "unreachable"), run.testament
 
     def test_the_run_is_fresh_uncached_and_never_falls_back(self, stage: _Stage) -> None:
         """the required check gets the unit suite, a cold container, every test run, and no local fallback.
@@ -414,7 +419,7 @@ class TestTheRunsOutcome:
         :return: nothing
         :rtype: None
         """
-        stage.runs(_PASSED)
+        stage.runs(_PASSED, _PASSED)
         run = stage.go("run")
         args = run.testament[0].split()
         assert args[0] == "run"
@@ -434,7 +439,7 @@ class TestTheRunsOutcome:
         :return: nothing
         :rtype: None
         """
-        stage.runs(_PASSED)
+        stage.runs(_PASSED, _PASSED)
         run = stage.go("run")
         selection = run.testament[0].partition(" -- ")[2]
         assert selection == "-m not loop_timing", run.testament[0]
@@ -462,7 +467,7 @@ class TestTheRunsOutcome:
         :return: nothing
         :rtype: None
         """
-        stage.runs(_LOST, _PASSED)
+        stage.runs(_LOST, _PASSED, _PASSED)
         run = stage.go("run")
         assert "ended retryable" in run.stdout and "running it once more" in run.stdout
 
@@ -474,11 +479,147 @@ class TestTheRunsOutcome:
         :return: nothing
         :rtype: None
         """
-        stage.runs(_FAILED)
+        stage.runs(_FAILED, _PASSED)
         run = stage.go("run")
         assert "::error title=unit (testament pool)::2 test(s) failed or errored" in run.stdout
         assert "running the GitHub shards" not in run.stdout
         assert "Failed on the pool" in run.summary
+
+
+def _passed_flaky() -> tuple[int, dict[str, object]]:
+    """testament's ending for a run whose one failed test passed on its retry (``[suites.default.retry] failed = 1``).
+
+    The shape testament's client gives it (``testament/client.py``: ``classify``, ``counted_as``,
+    ``outcome_counts``): exit 0, verdict ``passed`` for the reason ``passed_flaky``; the row is the retry that
+    passed, ``outcome`` ``passed``, its first attempt under ``flaky``; ``report.counts`` counts it under ``flaky``,
+    never under ``passed`` or ``failed``; and ``--json=summary`` keeps the row in ``report.items``.
+
+    :return: the exit status and the envelope
+    :rtype: tuple[int, dict[str, object]]
+    """
+    first = {"first_outcome": "failed", "runner": "r1", "message": "E   assert 1 == 2", "duration_s": 0.1}
+    item = {"id": "tests/test_x.py::test_y", "outcome": "passed", "runner": "r2", "message": "", "flaky": first}
+    envelope = _envelope(0, counts={"passed": 39, "flaky": 1})
+    envelope["verdict"], envelope["verdict_reason"] = "passed", "passed_flaky"
+    envelope["report"] = {
+        "counts": {"passed": 39, "flaky": 1},
+        "items": [item],
+        "flaky": [{"id": item["id"], "first_outcome": "failed", "runner": "r1", "message": first["message"]}],
+    }
+    return 0, envelope
+
+
+def test_a_test_that_passed_on_its_retry_is_a_pass_with_no_error_annotation(stage: _Stage) -> None:
+    """a flaky pass is a pass: its first failure is counted as ``flaky``, not ``failed``, and its row's outcome is
+    ``passed``, so neither ``classify`` nor ``report`` reads it as a failure.
+
+    :param stage: the staged script
+    :ptype stage: _Stage
+    :return: nothing
+    :rtype: None
+    """
+    stage.runs(_passed_flaky(), _PASSED)
+    run = stage.go("run")
+    assert run.outputs.get("outcome") == "passed", run.stdout
+    assert run.returncode == 0, run.stdout
+    # the unit suite, then the release suite (TestTheReleaseRun)
+    assert len(run.testament) == 2, run.testament
+    assert "::error" not in run.stdout
+    assert "Passed on the pool" in run.summary
+    assert "'flaky': 1" in run.summary
+
+
+class TestTheReleaseRun:
+    """``run`` runs the ``release`` suite after the unit suite's verdict, and its one outcome is both suites'."""
+
+    @pytest.mark.parametrize(
+        ("answers", "outcome", "exit_code"),
+        [
+            pytest.param([_PASSED, _PASSED], "passed", 0, id="both-passed"),
+            pytest.param([_PASSED, _FAILED], "failed", 1, id="release-failed"),
+            pytest.param([_FAILED, _FAILED], "failed", 1, id="both-failed"),
+            pytest.param([_FAILED, _LOST, _LOST], "failed", 1, id="unit-failed-release-lost"),
+            pytest.param([_PASSED, _LOST, _LOST], "unreachable", 0, id="release-lost-so-the-shards-run"),
+            pytest.param([_PASSED, _LOST, _PASSED], "passed", 0, id="release-lost-then-passed-on-the-retry"),
+            pytest.param([_PASSED, _NOTHING_COLLECTED], "failed", 1, id="release-collected-nothing"),
+        ],
+    )
+    def test_the_outcome(
+        self, stage: _Stage, answers: list[tuple[int, dict[str, object] | None]], outcome: str, exit_code: int
+    ) -> None:
+        """the two suites' endings make one outcome: a failure anywhere is red, and a release suite with no
+        verdict after a passing unit suite sends CI to the shards, which run both.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param answers: what each run answers, the unit suite's first
+        :ptype answers: list[tuple[int, dict[str, object] | None]]
+        :param outcome: the outcome it must report
+        :ptype outcome: str
+        :param exit_code: the status it must exit with
+        :ptype exit_code: int
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(*answers)
+        run = stage.go("run")
+        assert run.outputs.get("outcome") == outcome, run.stdout
+        assert run.returncode == exit_code, run.stdout
+        assert len(run.testament) == len(answers), run.testament
+
+    def test_the_release_suite_runs_fresh_uncached_and_whole(self, stage: _Stage) -> None:
+        """the suite by name, a cold container, every test run, no local fallback, and its own selection.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_PASSED, _PASSED)
+        run = stage.go("run")
+        args = run.testament[1].split()
+        assert {"--fresh", "--no-cache", "--no-fallback", "--json=summary"} <= set(args)
+        assert args[args.index("--suite") + 1] == "release", args
+        assert "--" not in args, args
+        assert args[args.index("--junit-xml") + 1].endswith("/release.xml"), args
+        assert (stage.root / "out" / "release-envelope.json").exists()
+        assert "### release-tag readers (testament pool" in run.summary
+
+    def test_a_release_failure_is_named_as_the_release_suite_s(self, stage: _Stage) -> None:
+        """
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_PASSED, _FAILED)
+        run = stage.go("run")
+        assert "::error title=unit (testament pool)::the release suite: 2 test(s) failed or errored" in run.stdout
+
+    def test_both_failures_are_named(self, stage: _Stage) -> None:
+        """one failure does not hide the other.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_FAILED, (1, _envelope(1, counts={"passed": 3, "failed": 1})))
+        run = stage.go("run")
+        assert "2 test(s) failed or errored (exit 1); and the release suite: 1 test(s) failed" in run.outputs["why"]
+
+    def test_a_lost_unit_run_runs_no_release_suite(self, stage: _Stage) -> None:
+        """the shards run both suites' tests then, so the pool is not asked again.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_LOST, _LOST, _PASSED)
+        run = stage.go("run")
+        assert run.outputs["outcome"] == "unreachable"
+        assert all("--suite default" in call for call in run.testament), run.testament
 
 
 _RUNNERS_LOADED_75 = _unavailable("runners_loaded", retryable=True)
@@ -597,6 +738,135 @@ class TestTheLoopTimingRun:
         assert run.testament == []
 
 
+_YUGABYTE_SUITES = [
+    pytest.param("integration_yugabyte", id="yugabyte"),
+    pytest.param("integration_yugabyte_timing", id="yugabyte-timing"),
+]
+
+
+class TestTheYugabyteRuns:
+    """``run integration_yugabyte[_timing]`` runs the boundary's suites, and no verdict is red, never a pass."""
+
+    @pytest.mark.parametrize("suite", _YUGABYTE_SUITES)
+    @pytest.mark.parametrize(
+        ("answers", "outcome", "exit_code", "runs"),
+        [
+            pytest.param([_PASSED], "passed", 0, 1, id="passed"),
+            pytest.param([_FAILED], "failed", 1, 1, id="a-test-failed"),
+            pytest.param([_RUNNERS_LOADED_75, _PASSED], "passed", 0, 2, id="no-quiet-runner-then-passed"),
+            pytest.param([_RUNNERS_LOADED_75, _RUNNERS_LOADED_75], "unreachable", 1, 2, id="no-quiet-runner-twice"),
+            pytest.param([_LOST, _LOST], "unreachable", 1, 2, id="connection-lost-twice"),
+            pytest.param([_NO_RUNNER], "unreachable", 1, 1, id="no-runner"),
+            pytest.param([_NOTHING_COLLECTED], "failed", 1, 1, id="nothing-collected"),
+        ],
+    )
+    def test_the_outcome(
+        self,
+        stage: _Stage,
+        suite: str,
+        answers: list[tuple[int, dict[str, object] | None]],
+        outcome: str,
+        exit_code: int,
+        runs: int,
+    ) -> None:
+        """each ending's outcome and attempts as for the other suites; only ``passed`` exits 0.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param suite: the YugabyteDB suite
+        :ptype suite: str
+        :param answers: what each run answers
+        :ptype answers: list[tuple[int, dict[str, object] | None]]
+        :param outcome: the outcome it must report
+        :ptype outcome: str
+        :param exit_code: the status it must exit with
+        :ptype exit_code: int
+        :param runs: how many times it must run the suite
+        :ptype runs: int
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(*answers)
+        run = stage.go("run", suite)
+        assert run.outputs.get("outcome") == outcome, run.stdout
+        assert run.returncode == exit_code, run.stdout
+        assert len(run.testament) == runs, run.testament
+
+    @pytest.mark.parametrize("suite", _YUGABYTE_SUITES)
+    def test_the_run_is_the_suite_fresh_whole_and_cached(self, stage: _Stage, suite: str) -> None:
+        """the suite by name, a cold container, no local fallback, no selection of its own, and the cache on.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param suite: the YugabyteDB suite
+        :ptype suite: str
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_PASSED)
+        run = stage.go("run", suite)
+        args = run.testament[0].split()
+        assert args[0] == "run"
+        assert {"--fresh", "--no-fallback", "--json=summary"} <= set(args)
+        assert "--no-cache" not in args, "a nightly over a ref that has not moved is served its tree's result"
+        assert args[args.index("--suite") + 1] == suite, args
+        assert "--" not in args, args
+        assert "--changed-since" not in args, "the boundary runs every area, never only those a change reaches"
+        assert args[args.index("--junit-xml") + 1].endswith(f"/{suite}.xml"), args
+        assert (stage.root / "out" / f"{suite}-envelope.json").exists()
+        assert f"### {suite} (testament pool, on YugabyteDB" in run.summary
+
+    @pytest.mark.parametrize("suite", _YUGABYTE_SUITES)
+    def test_no_verdict_is_red_and_says_nothing_falls_back(self, stage: _Stage, suite: str) -> None:
+        """no verdict is an error under the suite's own title: nothing stands in, so it is never a pass.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param suite: the YugabyteDB suite
+        :ptype suite: str
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_RUNNERS_LOADED_75, _RUNNERS_LOADED_75)
+        run = stage.go("run", suite)
+        assert run.returncode == 1
+        assert f"::error title={suite} route::the pool gave no verdict on the {suite} suite" in run.stdout
+        assert "no YugabyteDB to fall back to" in run.stdout
+        assert "shared GitHub runner" not in run.stdout + run.summary, "no serial run stands in for these suites"
+        assert "GitHub shards" not in run.stdout + run.summary
+        assert "No verdict from the pool" in run.summary and "runners_loaded" in run.outputs["why"]
+
+    @pytest.mark.parametrize("suite", _YUGABYTE_SUITES)
+    def test_a_test_failure_is_named(self, stage: _Stage, suite: str) -> None:
+        """a failure is an error annotation under the suite's own title.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param suite: the YugabyteDB suite
+        :ptype suite: str
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_FAILED)
+        run = stage.go("run", suite)
+        assert f"::error title={suite} (testament pool)::2 test(s) failed or errored" in run.stdout
+        assert "Failed on the pool" in run.summary
+
+    def test_a_client_that_cannot_be_had_is_red(self, stage: _Stage) -> None:
+        """the console down means nothing ran: no verdict, and with nothing to fall back to, red.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.unreachable_console()
+        run = stage.go("run", "integration_yugabyte")
+        assert run.outputs.get("outcome") == "unreachable", run.stdout
+        assert run.returncode == 1
+        assert run.testament == []
+
+
 class TestTheClientDownload:
     """the client is installed only from an https console, only when the download checks out."""
 
@@ -608,7 +878,7 @@ class TestTheClientDownload:
         :return: nothing
         :rtype: None
         """
-        stage.runs(_PASSED)
+        stage.runs(_PASSED, _PASSED)
         run = stage.go("run")
         assert run.installed and run.outputs["outcome"] == "passed"
         assert _KEY not in (stage.stage / "curl.argv").read_text()
@@ -847,11 +1117,13 @@ class TestTheRoute:
         pytest.param(["probe"], id="unknown-mode"),
         pytest.param(["run", "integration"], id="unknown-suite"),
         pytest.param(["route", "loop_timing"], id="route-takes-no-suite"),
+        pytest.param(["route", "integration_yugabyte"], id="route-takes-no-yugabyte-suite"),
+        pytest.param(["run", "integration_timing"], id="not-a-ci-suite"),
         pytest.param(["run", "loop_timing", "extra"], id="too-many"),
     ],
 )
 def test_an_unknown_mode_is_refused(stage: _Stage, args: list[str]) -> None:
-    """the script takes ``route``, or ``run`` with ``default`` or ``loop_timing``, and nothing else.
+    """the script takes ``route``, or ``run`` with ``default``, ``loop_timing`` or a YugabyteDB suite, and nothing else.
 
     :param stage: the staged script
     :ptype stage: _Stage

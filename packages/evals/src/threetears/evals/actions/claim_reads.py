@@ -13,14 +13,15 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Annotated, Any, get_args
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from threetears.evals.actions import render
-from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage
+from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage, HappyPathNotApplicable
 from threetears.evals.actions.params import CampaignId, ReadAspect
 from threetears.evals.kernel.claims.cuts import cut_of
 from threetears.evals.kernel.claims.grading import claim_evidence_digest, criterion_fingerprint, criterion_steps
 from threetears.evals.kernel.claims.grading import grade_tally
+from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.claim_reads import (
@@ -36,6 +37,7 @@ from threetears.evals.ops.claim_reads import (
     claim_read_sheet,
     claim_reads_list,
 )
+from threetears.evals.ops.claim_rechecks import claim_recheck
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted
 from threetears.evals.ops.runs import PERSON_DESCRIPTION
@@ -51,6 +53,7 @@ from threetears.evals.schema.models import (
     GradedClaim,
     PageBudget,
     RepairBudget,
+    WebBudget,
     eval_trace_doc_id,
 )
 
@@ -134,6 +137,45 @@ class ClaimReadRepeatParams(EvalBaseModel):
     ] = None
 
 
+class ClaimRecheckParams(EvalBaseModel):
+    """``claim_recheck``."""
+
+    claim_criterion: Annotated[
+        str, Field(min_length=1, description="A claim criterion, by name, as the runs' template declares it.")
+    ]
+    campaign_id: Annotated[str | None, get_args(CampaignId)[1]] = None
+    run_ids: Annotated[
+        list[str] | None,
+        Field(description="Runs, by id, as runs_list names them; every one in the caller's scope."),
+    ] = None
+    read_aspect: Annotated[str | None, get_args(ReadAspect)[1]] = None
+    recheck_judge: Annotated[
+        str, Field(min_length=1, description="The judge's model, by id, that writes the searches and reads the pages.")
+    ]
+    recheck_queries_per_claim: Annotated[
+        int, Field(ge=1, description="The re-check's web budget: the most searches written for one claim.")
+    ]
+    recheck_claims_per_cell: Annotated[
+        int,
+        Field(
+            ge=1, description="The re-check's web budget: the most claims of one cell checked, spread across its units."
+        ),
+    ]
+    recheck_results_per_query: Annotated[
+        int, Field(ge=1, description="The re-check's web budget: the most pages read of one search's results.")
+    ]
+    recheck_page_chars: Annotated[
+        int, Field(ge=1, description="The re-check's web budget: the most characters of one page read, in windows.")
+    ]
+    recheck_window_chars: Annotated[
+        int, Field(ge=1, description="The re-check's web budget: the length of one window cut from a page.")
+    ]
+    max_recheck_cost_usd: Annotated[
+        float,
+        Field(gt=0, description="The most the re-check may spend, at or below the host's out-of-run cap."),
+    ]
+
+
 class ClaimReadsListParams(EvalBaseModel):
     """``claim_reads_list``."""
 
@@ -207,6 +249,37 @@ async def _repeat(host: OpsHost, caller: Caller, params: ClaimReadRepeatParams) 
     return await claim_read_repeat(host, params.claim_read_id, caller.scope_id, judge_model=params.repeat_judge)
 
 
+async def _recheck(host: OpsHost, caller: Caller, params: ClaimRecheckParams) -> JobsStarted:
+    try:
+        web = WebBudget(
+            max_queries_per_claim=params.recheck_queries_per_claim,
+            max_checked_per_cell=params.recheck_claims_per_cell,
+            results_per_query=params.recheck_results_per_query,
+            page_chars=params.recheck_page_chars,
+            window_chars=params.recheck_window_chars,
+        )
+    except ValidationError as invalid:
+        raise ValidationFailedError(
+            f"the re-check's web budget is not one a claim criterion could declare: {invalid.errors()[0]['msg']}",
+            remedy=(
+                "name a window no longer than a page (recheck_window_chars <= recheck_page_chars), and a budget whose "
+                "windows fit a trace: lower recheck_claims_per_cell, recheck_queries_per_claim, "
+                "recheck_results_per_query or recheck_page_chars"
+            ),
+        ) from invalid
+    return await claim_recheck(
+        host,
+        caller.scope_id,
+        criterion=params.claim_criterion,
+        judge_model=params.recheck_judge,
+        web=web,
+        max_recheck_cost_usd=params.max_recheck_cost_usd,
+        campaign_id=params.campaign_id,
+        run_ids=params.run_ids,
+        aspect=params.read_aspect,
+    )
+
+
 async def _get(host: OpsHost, caller: Caller, params: ClaimReadParams) -> ClaimReadLine:
     eval_host = host.eval_host
     return await run_blocking(
@@ -234,10 +307,9 @@ _CONFORMANCE_CRITERION = ClaimCriterion(
 _CONFORMANCE_SENTENCE = "The reading room opened in 1921."
 
 
-async def _repeat_path(stage: ConformanceStage) -> Mapping[str, Any]:
-    """A claim read over a copy of the sample's finished run graded under a claim criterion, each cell's one claim
-    stored as unverifiable: a repeat of it asks the judge about every claim, whatever the host's kind renders.
-    Arranged in the stage host's own store."""
+async def _graded_run(stage: ConformanceStage) -> tuple[str, str]:
+    """A copy of the sample's finished run graded under :data:`_CONFORMANCE_CRITERION`, each cell's one claim stored
+    as unverifiable, arranged in the stage host's own store; the copy's id and its judge."""
     run_id = await stage.finished_run()
     eval_host = stage.host.eval_host
     run = await run_blocking(
@@ -252,6 +324,14 @@ async def _repeat_path(stage: ConformanceStage) -> Mapping[str, Any]:
     graded = await run_blocking(
         eval_host.blocking_executor, _graded_copy, eval_host, run_id, stage.caller.scope_id, fingerprint
     )
+    return graded, run.judge_model
+
+
+async def _repeat_path(stage: ConformanceStage) -> Mapping[str, Any]:
+    """A claim read over a graded copy of the sample's run (:func:`_graded_run`): a repeat of it asks the judge about
+    every claim, whatever the host's kind renders."""
+    graded, _ = await _graded_run(stage)
+    eval_host = stage.host.eval_host
     line = await run_blocking(
         eval_host.blocking_executor,
         partial(
@@ -265,6 +345,31 @@ async def _repeat_path(stage: ConformanceStage) -> Mapping[str, Any]:
         stage.caller.scope_id,
     )
     return {"claim_read_id": line.read_id}
+
+
+async def _recheck_path(stage: ConformanceStage) -> Mapping[str, Any]:
+    """A re-check of a graded copy of the sample's run (:func:`_graded_run`) on the host's own search port, by its own
+    judge, at the smallest web budget: the judge writes a search for every cell's claim. Capped at the host's
+    out-of-run cap, or a dollar where it enforces none. Not applicable on a host that offers no search port: the
+    re-check is a capability a host opts into by wiring one.
+
+    :raises HappyPathNotApplicable: The host has no ``web_search`` port.
+    """
+    if stage.host.eval_host.web_search is None:
+        raise HappyPathNotApplicable("host has no web_search port")
+    graded, judge = await _graded_run(stage)
+    cap = stage.host.out_of_run_cap()
+    return {
+        "claim_criterion": _CONFORMANCE_CRITERION.name,
+        "run_ids": [graded],
+        "recheck_judge": judge,
+        "recheck_queries_per_claim": 1,
+        "recheck_claims_per_cell": 1,
+        "recheck_results_per_query": 1,
+        "recheck_page_chars": 400,
+        "recheck_window_chars": 200,
+        "max_recheck_cost_usd": cap if cap is not None else 1.0,
+    }
 
 
 def _graded_copy(eval_host: EvalHost, run_id: str, scope_id: str, fingerprint: str) -> str:
@@ -334,7 +439,7 @@ def _graded_copy(eval_host: EvalHost, run_id: str, scope_id: str, fingerprint: s
 
 
 def claim_read_actions(workflow: str) -> tuple[Action, ...]:
-    """The claim read's seven actions, in the order help lists them.
+    """The claim read's seven actions and the claims re-check, in the order help lists them.
 
     :param workflow: The help index's group they are listed under.
     :return: The actions.
@@ -426,6 +531,38 @@ def claim_read_actions(workflow: str) -> tuple[Action, ...]:
                 "The run's own judge (the grader against itself) or another (a second judge). Claims are kept as "
                 "listed and the web read again over the stored windows; nothing is searched. Priced at the worst "
                 "case its repair budget allows and refused over the out-of-run cap before any call."
+            ),
+        ),
+        Action(
+            name="claim_recheck",
+            summary="Ask the web again about the claims runs' grades read unverifiable, as a reading beside them.",
+            workflow=workflow,
+            permission="spend",
+            params=ClaimRecheckParams,
+            result=JobsStarted,
+            handler=_recheck,
+            render=render.render_jobs_started,
+            long_running=True,
+            happy_path=_recheck_path,
+            example={
+                "claim_criterion": "answers.claims",
+                "campaign_id": "0193a1b2-campaign",
+                "recheck_judge": "provider/judge-model",
+                "recheck_queries_per_claim": 2,
+                "recheck_claims_per_cell": 6,
+                "recheck_results_per_query": 3,
+                "recheck_page_chars": 4000,
+                "recheck_window_chars": 600,
+                "max_recheck_cost_usd": 5.0,
+            },
+            detail=(
+                "Over a campaign's runs (or one aspect's, read_aspect) or named runs: every world claim a grade reads "
+                "unverifiable, skipped by the run's web budget or not, but none case evidence both supports and "
+                "contradicts. The named judge searches the host's web port within the web budget named, spread "
+                "across each cell's units. The job's result reads per arm the claims moved to supported, moved to "
+                "contradicted and left unverifiable, and per cell which; the runs' grades are never changed. Priced "
+                "at its worst case and refused past max_recheck_cost_usd before any call or search; each call and "
+                "search is ledgered as out-of-run spend."
             ),
         ),
         Action(

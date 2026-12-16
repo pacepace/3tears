@@ -429,6 +429,7 @@ def _context_for(
         own_test_imports = frozenset(
             (bindings[entry], entry[1]) for entry in own_test_entries[relative] if entry in bindings
         )
+    patch_names, own_objects = _file_names(tree)
     return _FileContext(
         repo_root=repo_root,
         path=path,
@@ -439,8 +440,8 @@ def _context_for(
         confinement=relative in confined,
         confined=confined_paths,
         own_test_imports=own_test_imports,
-        patch_names=_patch_names(tree),
-        own_objects=_own_objects(tree),
+        patch_names=patch_names,
+        own_objects=own_objects,
         module_files=module_files,
     )
 
@@ -467,49 +468,42 @@ def _nearest_ancestor_named(path: Path, repo_root: Path, names: frozenset[str]) 
     return found
 
 
-def _patch_names(tree: ast.Module) -> frozenset[str]:
-    """local names bound to ``patch`` by an import from ``unittest.mock`` or ``mock``.
+def _file_names(tree: ast.Module) -> tuple[frozenset[str], frozenset[str]]:
+    """what the file's calls are judged against, read in one walk of it.
 
-    A bare ``patch(...)`` is a patch only when the file imported it as one; any other function of
-    that name is somebody else's.
-
-    :param tree: the parsed module
-    :ptype tree: ast.Module
-    :return: the local names
-    :rtype: frozenset[str]
-    """
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in _MOCK_MODULES:
-            for alias in node.names:
-                if alias.name == "patch":
-                    names.add(alias.asname or alias.name)
-    return frozenset(names)
-
-
-def _own_objects(tree: ast.Module) -> frozenset[str]:
-    """names the file defines by ``def``/``class`` and binds in no other way anywhere in it.
-
-    A name that is both defined and assigned, imported or taken as a parameter cannot be trusted to
-    be the definition at the call, so it is not the file's own.
+    - the patch names: local names bound to ``patch`` by an import from ``unittest.mock`` or
+      ``mock``. A bare ``patch(...)`` is a patch only when the file imported it as one; any other
+      function of that name is somebody else's.
+    - the own objects: names the file defines by ``def``/``class`` and binds in no other way
+      anywhere in it. A name that is both defined and assigned, imported or taken as a parameter
+      cannot be trusted to be the definition at the call, so it is not the file's own.
 
     :param tree: the parsed module
     :ptype tree: ast.Module
-    :return: the names
-    :rtype: frozenset[str]
+    :return: the patch names, and the own objects
+    :rtype: tuple[frozenset[str], frozenset[str]]
     """
+    patch: set[str] = set()
     defined: set[str] = set()
     other: set[str] = set()
-    for node in ast.walk(tree):
+    pending: list[ast.AST] = [tree]
+    while pending:
+        node = pending.pop()
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             defined.add(node.name)
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
-            other.add(node.id)
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Store | ast.Del):
+                other.add(node.id)
+            # a name has no child but its load / store / del context
+            continue
         elif isinstance(node, ast.Import | ast.ImportFrom):
             other.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in _MOCK_MODULES:
+                patch.update(alias.asname or alias.name for alias in node.names if alias.name == "patch")
         elif isinstance(node, ast.arg):
             other.add(node.arg)
-    return frozenset(defined - other)
+        pending.extend(child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.expr_context))
+    return frozenset(patch), frozenset(defined - other)
 
 
 def _scan_tree(tree: ast.Module, context: _FileContext) -> None:
@@ -534,6 +528,9 @@ def _visit(node: ast.AST, context: _FileContext, class_privates: frozenset[str])
     :ptype class_privates: frozenset[str]
     """
     for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.expr_context):
+            # a load / store / del marker: no rule reads one, and it has no children
+            continue
         inner = class_privates | _declared_privates(child) if isinstance(child, ast.ClassDef) else class_privates
         if isinstance(child, ast.Import):
             context.imports_examined += 1

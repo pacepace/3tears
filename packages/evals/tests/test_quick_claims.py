@@ -398,15 +398,17 @@ async def test_a_cut_makes_each_entry_a_unit_and_names_it() -> None:
 
 
 async def test_a_doubted_claim_is_checked_on_the_search_given_and_a_skipped_one_is_said() -> None:
-    """No case evidence covers the claims, so the grader doubts them, and the web decides what its budget reaches."""
+    """No case evidence covers the claims, so the grader doubts them, and the web decides what its budget reaches: an
+    answer of two sentences, one unit, so its budget goes in claim order (across units it is spread, which
+    ``test_claims_web`` proves)."""
     page = WebPage(url="https://example.org/wexley", title="Wexley", text="The Wexley bridge opened in 1932.")
     search = _FakeSearch(page)
 
     async def two_claims(case: dict[str, Any]) -> list[str]:
         return [FALSE["Wexley"], "The Wexley market opens on Sundays."]
 
-    def each(case: Mapping[str, Any], answer: list[str]) -> list[str]:
-        return answer
+    def each(case: Mapping[str, Any], answer: list[str]) -> list[Segment]:
+        return [Segment(text=text, unit=0) for text in answer]
 
     budget = WebBudget(
         max_queries_per_claim=1, max_checked_per_cell=1, results_per_query=1, page_chars=400, window_chars=200
@@ -426,7 +428,7 @@ async def test_a_doubted_claim_is_checked_on_the_search_given_and_a_skipped_one_
         assert (first.verdict, first.graded_against, first.web) == ("contradicted", "web", "checked")
         assert (second.verdict, second.web) == ("unverifiable", "skipped_cap")
     page_text = report_markdown(result.report)
-    assert "| False claims per answer (answer.claims, judged) | 0.50 ± 0 | 2 |" in page_text
+    assert "| False claims per answer (answer.claims, judged) | 1.0 ± 0 | 2 |" in page_text
     caveats = {
         caveat.id: caveat.cls
         for caveat in cast("list[Any]", report_input(campaign_bundle(result.report.bundle)).caveat_list)

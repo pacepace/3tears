@@ -446,6 +446,17 @@ class Aspect(_Part):
         exclude_if=lambda value: value is None,
         description="Whether any margin a reader could plausibly hold changes a reading on the aspect.",
     )
+    # Left out of the document while empty, and never part of the digest (:data:`_ASPECT_OUTSIDE_THE_DIGEST`): it is
+    # read off the bundle's checks, so an input over an arm set up twice digests as it did before the field.
+    aa: list[Check] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "The aspect's A/A checks of the rig, whatever each came to: an arm set up twice read against its first "
+            "set-up, per reading, with the arms it covers. `Contrast.aa` is the one covering a contrast; this is every "
+            "one, so a met or undecided check is stated even where it sets nothing aside."
+        ),
+    )
     looks: Looks | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -1617,7 +1628,7 @@ _OUTSIDE_THE_DIGEST = frozenset({"caveat_list", "first_screen"})
 
 #: The keys of each aspect no digest reads, for the same reason: its looks are counted from stored facts about the
 #: campaign at read time (a run joining, a re-judge), which move no input the author gave.
-_ASPECT_OUTSIDE_THE_DIGEST = frozenset({"looks"})
+_ASPECT_OUTSIDE_THE_DIGEST = frozenset({"looks", "aa"})
 
 
 def report_input_digest(report_input: ReportInput) -> str:

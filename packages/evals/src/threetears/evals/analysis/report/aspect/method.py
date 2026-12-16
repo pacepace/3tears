@@ -204,7 +204,7 @@ def _no_margin_blocks(bundle: AnalysisContextBundle) -> list[ReportBlock]:
     names = list(
         dict.fromkeys(
             tested.name
-            for family in bundle.multiple_comparisons.families
+            for family in bundle.multiple_comparisons.stated_families()
             for tested in family.comparisons
             if tested.name in catalog and tested.reading == "measure" and tested.margin_source is None
         )
@@ -306,6 +306,8 @@ def _method_blocks(
         blocks.append(routed)
     if (latency := setup_disclosure("latency", bundle, arm, forms=forms)) is not None:
         blocks.append(latency)
+    if (aa := setup_disclosure("aa", bundle, arm, forms=forms)) is not None:
+        blocks.append(aa)
     for _, sentence in sorted(bundle.short_runs.items()):
         say("runs", sentence)
     for negative in bundle.negative_values:
@@ -433,7 +435,7 @@ def _uncarried(bundle: AnalysisContextBundle) -> list[str]:
     names = [name for name in bundle.measure_catalog if name not in carried]
     names += [
         comparison.name
-        for family in bundle.multiple_comparisons.families
+        for family in bundle.multiple_comparisons.stated_families()
         for comparison in family.comparisons
         if min(comparison.control.n_cases, comparison.contrast.n_cases) == 0
     ]

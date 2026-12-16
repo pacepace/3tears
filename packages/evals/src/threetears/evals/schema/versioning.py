@@ -715,7 +715,25 @@ CORE_SCHEMA_VERSION: int = 15
 #:   where every read takes it from. An older build reads it under its newer-minor tolerance and writes it back; one
 #:   taking such a sweep up launches the arm as its first set-up.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 34
+#: - **v15.35** — a claim tally records how a cell's web budget reached its units: ``ClaimTally.web_units`` (default
+#:   empty, left out while empty), each a ``ClaimUnitWeb`` (``unit``, an integer or None for the claims outside every
+#:   unit; ``nominated``, the unit's world claims that restate nothing the judge nominated for the web check;
+#:   ``checked``, how many of them were checked), one per unit holding a nominated claim, in unit order, None last,
+#:   counted under the cut the result records. The web budget is now spread across units (round-robin, each round's
+#:   unit order drawn from the cell's claims), which moves every web criterion's fingerprint, so cells checked before
+#:   and after are two definitions and never pool; no stored value changes meaning. In no identity, key, label key or
+#:   digest; a bundle's tally fingerprint leaves the field out while empty. A tally stored before it reads empty, and a
+#:   re-tally of its grade fills it. An older build reads it under its newer-minor tolerance and writes it back.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v15.36** — an out-of-run ledger row can be a provider's unit other than a model call:
+#:   ``OutOfRunSpend.provider_unit`` (default None, left out while None), ``query`` for a search a claims re-check
+#:   sent to the host's web search port, the row's ``model`` then naming the port's identity. A row with one carries no
+#:   tokens. Its cost, ceiling and cap read as every row's, so an out-of-run total sums it; the spend report counts it
+#:   apart from model calls (``OutOfRunSpendTotals.n_searches``). In no
+#:   identity, key, label key or digest. A row stored before it is a model call, as it always was. An older build reads
+#:   it under its newer-minor tolerance and writes it back.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 36
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
@@ -1276,7 +1294,19 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   bundle's fingerprint at the time), one per arm at most. A disposition removes no arm from any reading, so an older
 #:   build reading none reads the same campaign and the same readings, its pages leaving the decisions unsaid.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 16
+#: - **v17.17** — an aspect's design may declare the readings its question is decided on:
+#:   ``AspectDesign.primary_readings`` (reading names, each once, default empty), set with the aspect's question as its
+#:   bars are. Written only when stated, so a design stating none is stored, keyed and fingerprinted exactly as v17.16
+#:   stored it, and every campaign stored before reads as stating none: its decision family is every reading on its
+#:   asked axes, as before. With it stated, the aspect's decision family is those readings alone and every other
+#:   reading on the asked axes is read in an exploratory family of its own; neither is in a variant key or a
+#:   measurement context. Primary readings set on an aspect a create adopts (its ``primary_readings``, beside
+#:   ``margins``) are dated then, in ``Aspect.primary_readings_declared_at`` (default None, written only when set), as a
+#:   margin added at adoption is in ``margin_declared_at``; None reads as declared with the aspect (``asked_at``). A
+#:   v17.16 build reading a campaign at this minor keeps both fields opaquely, writes them back, and reads the aspect's
+#:   family as it did before the field.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 17
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

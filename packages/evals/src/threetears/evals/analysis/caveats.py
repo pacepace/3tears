@@ -150,7 +150,7 @@ from threetears.evals.analysis.separation import (
     level_share,
     stat_spread,
 )
-from threetears.evals.analysis.checks import Looks
+from threetears.evals.analysis.checks import Check, Looks
 from threetears.evals.analysis.significance import MeasuredRate, SeparationTest, looks_false_separation, plan_kept
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
 from threetears.evals.kernel.declaration import ArmDisposition, CampaignCall
@@ -190,6 +190,8 @@ CLASS_OF_KIND: Final[Mapping[str, CaveatClass | None]] = MappingProxyType(
         "judge_partly_uncalibrated": "C",
         "judge_unstated": "C",
         "check": "C",
+        # B: the A/A check did not show the test setup level, so the evidence is not what it appears.
+        "aa_check": "B",
         # D: the test's level is loosened.
         "looks": "D",
         "best_of_n": "D",  # default: a pick among several is the same loosening
@@ -263,6 +265,7 @@ _REMEDY_OF_KIND: Final[Mapping[str, Remedy]] = MappingProxyType(
         "judge_partly_uncalibrated": "check_against_people",
         "judge_unstated": "record_and_rerun",
         "check": "check_against_people",
+        "aa_check": "add_cases",
         "looks": "declare_looks",
         "best_of_n": "confirm_on_fresh_cases",
         "unsettled": "add_cases",
@@ -440,8 +443,8 @@ def late_id(late: LateCriterion) -> str:
 
 
 def late_subject(report_input: ReportInput, late: LateCriterion) -> tuple[str | None, str | None]:
-    """What a late criterion applies to: the aspect a floor is read on and the reading it names, or the measure a bar
-    or a guardrail names.
+    """What a late criterion applies to: the aspect a floor is read on and the reading it names, or the measure a bar,
+    a primary reading or a guardrail names.
 
     A floor carries its aspect and reading beside its key, so nothing is parsed out of the key, whose parts may hold a
     slash. An input built before a floor carried them names the floor's aspect by the aspect its reads are on, and no
@@ -457,7 +460,7 @@ def late_subject(report_input: ReportInput, late: LateCriterion) -> tuple[str | 
         if late.aspect is not None:
             return late.aspect, late.reading
         return next((read.aspect for read in report_input.floors if read.floor == late.name), None), None
-    if late.criterion in ("bar", "guardrail"):
+    if late.criterion in ("bar", "primary_reading", "guardrail"):
         return None, late.name
     return None, None
 
@@ -931,6 +934,39 @@ def _checks(report_input: ReportInput) -> Iterator[CaveatEntry]:
             )
 
 
+def _aa_checks(report_input: ReportInput) -> Iterator[CaveatEntry]:
+    """A caveat per aspect and reason whose A/A check did not show the test setup level (anything but ``met``): an arm
+    set up twice that separated from itself, read undecided, or could not be read. A ``met`` check qualifies nothing.
+
+    Checks of one reason are one caveat, naming the readings they covered and the arms they speak for, so a separated
+    one lists only its separated readings and is silenced where the setup already set those aside
+    (:func:`~threetears.evals.analysis.first_screen.subsumed`). Its reach is the report's on an asked aspect, and
+    scoped on one no question asked about, as a looks caveat's is.
+    """
+    asked = asked_aspects(report_input)
+    for aspect in report_input.aspects:
+        by_reason: dict[Reason | None, list[Check]] = {}
+        for check in (check for check in aspect.aa if check.result != "met"):
+            reason = check.reason if check.reason is not None else (check.state.reason if check.state else None)
+            by_reason.setdefault(reason, []).append(check)
+        reach: CaveatReach = "report" if aspect.asked or not asked else "scoped"
+        for reason, short in by_reason.items():
+            readings = list(
+                dict.fromkeys(f"{aspect.id}/{check.reading.partition(':')[2]}" for check in short if check.reading)
+            )
+            yield _entry(
+                report_input,
+                f"aa_check:{aspect.id}:{reason or short[0].result}",
+                "aa_check",
+                reach,
+                readings=readings,
+                arms=sorted({arm for check in short for arm in check.covers_arms}),
+                check=short[0].result,
+                reason=reason,
+                coordinate=short[0].coordinate if reason == "identity_unrecorded" else None,
+            )
+
+
 #: The verdicts that claim something of a reading (a gain, a drop, a change within the margin, an equivalence): what a
 #: look past the plan loosens. Not separated, unclear and untested claim nothing.
 _CLAIMS: Final = frozenset({"better", "worse", "improved", "regressed", "within_margin", "equivalent"})
@@ -1093,7 +1129,13 @@ def from_states(report_input: ReportInput, bundle: CampaignBundle | None = None)
     :return: The caveats, each holder's in the input's order then the bundle's, then the checks', then the looks'.
     """
     facts = [*_input_facts(report_input), *(_bundle_facts(bundle) if bundle is not None else ())]
-    return [*_from_facts(report_input, facts), *_checks(report_input), *_claims(report_input), *_looks(report_input)]
+    return [
+        *_from_facts(report_input, facts),
+        *_checks(report_input),
+        *_aa_checks(report_input),
+        *_claims(report_input),
+        *_looks(report_input),
+    ]
 
 
 #: The claim caveats, by the count on a claim reading's input that raises each.

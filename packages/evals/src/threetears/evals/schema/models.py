@@ -7898,6 +7898,30 @@ class ClaimCut(CoreShapeModel):
     )
 
 
+class ClaimUnitWeb(CoreShapeModel):
+    """How a cell's web budget reached one of its units: the claims there the judge nominated for the web check, and
+    how many of them were checked (:attr:`ClaimTally.web_units`). What a per-unit reading's web sampling is read from."""
+
+    model_config = _CLAIM_RECORD
+
+    unit: int | None = Field(
+        ge=0, description="The unit, under the cut the tally counts under; None for the claims outside every unit."
+    )
+    nominated: int = Field(
+        ge=1, description="Its world claims that restate nothing the judge nominated for the web check."
+    )
+    checked: int = Field(ge=0, description="Of them, those checked on the web (`GradedClaim.web` `checked`).")
+
+    @model_validator(mode="after")
+    def _checked_were_nominated(self) -> Self:
+        """:raises ValueError: More claims checked than nominated."""
+        if self.checked > self.nominated:
+            raise ValueError(
+                f"unit {self.unit}: {self.checked} claims checked on the web, of {self.nominated} nominated"
+            )
+        return self
+
+
 class ClaimTally(CoreShapeModel):
     """A cell's counts under one claim criterion, derived from its grade, on the result
     (:attr:`EvalResult.claim_tallies`) so every reading is computed without reading the trace."""
@@ -8000,6 +8024,15 @@ class ClaimTally(CoreShapeModel):
         "judge. None (left out) for a tally stored before the count, which no other count gives, so the readings that "
         "need it are absent.",
     )
+    web_units: tuple[ClaimUnitWeb, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="How the cell's web budget reached its units: one entry per unit holding a claim nominated for the "
+        "web check, the claims outside every unit under unit None last, each with its nominated claims that restate "
+        "nothing and how many were checked, in unit order. The budget is spread across units (each unit takes one "
+        "check before any takes another), so a per-unit reading can say how its units were sampled. Empty (left out) "
+        "where nothing was nominated, and on a tally stored before the field, which a re-tally of its grade fills.",
+    )
     derived: dict[str, float] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -8057,6 +8090,14 @@ class ClaimTally(CoreShapeModel):
                 "a silent cell's tally counts no unit, no claim and no dropped item, loses no step and carries no "
                 "derived reading"
             )
+        if self.silent and self.web_units:
+            raise ValueError("a silent cell's tally reaches no unit with the web budget")
+        units = [entry.unit for entry in self.web_units]
+        placed = sorted(unit for unit in units if unit is not None)
+        if units != [*placed, *([None] if None in units else [])] or len(set(units)) != len(units):
+            raise ValueError(f"a tally's web units are each listed once, in unit order, None last: {units}")
+        if placed and placed[-1] >= self.units:
+            raise ValueError(f"a tally's web units name unit {placed[-1]}, and it counts {self.units} units")
         if self.ground_loss == "documents_undeclared" and self.documents_declared:
             raise ValueError("a tally lost its ground step to undeclared documents, and the cell declared them")
         if self.dropped_specific > self.dropped:

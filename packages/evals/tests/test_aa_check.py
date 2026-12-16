@@ -398,7 +398,12 @@ class TestASeparatedCheckSetsTheCoveredImprovementsAside:
         assert contrast.aa is not None and contrast.aa.result == "not_met"
         assert contrast.state is not None
         assert (contrast.state.state, contrast.state.reason) == ("set_aside", "identical_arms_separated")
-        raised = [caveat for caveat in read.caveat_list or () if caveat.reason == "identical_arms_separated"]
+        # The contrast sets its improvement aside; the check's own caveat (kind `aa_check`, #1550) states the check.
+        raised = [
+            caveat
+            for caveat in read.caveat_list or ()
+            if caveat.reason == "identical_arms_separated" and caveat.kind != "aa_check"
+        ]
         assert raised and {caveat.state for caveat in raised} == {"set_aside"}
         assert not shown_better(read, contrast.arm), "a set-aside improvement moves no standing"
 

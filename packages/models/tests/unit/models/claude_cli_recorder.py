@@ -123,8 +123,8 @@ def _tripwire_init(self: Any, *_args: Any, **_kwargs: Any) -> None:
 def recording_cli(answer: list[Any] | None = None) -> Iterator[list[CliInput]]:
     """every SDK client binding patched to record what each call sends; pooling off meanwhile.
 
-    A model must be BUILT inside the block as well as called there: the subscription model class
-    captures ``ClaudeSDKClient`` when it is built.
+    A model must be called inside the block: the subscription model reads ``ClaudeSDKClient`` as each
+    call opens its session.
 
     :param answer: the SDK messages every call is answered with, in order; a plain ``ok`` when omitted
     :ptype answer: list[Any] | None

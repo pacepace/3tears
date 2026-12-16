@@ -19,7 +19,11 @@ Clients a host builds outside that factory are not watched, so a host routes eve
   arranges what its work needs and names the parameters; its call must make no request, must return
   ``JobsStarted``, and each job, polled through ``job_poll`` to its end, must have made at least one request. The
   last is the positive control: a happy path that never reaches the work passes the first two vacuously, and is
-  refused here as vacuous.
+  refused here as vacuous. A happy path whose work needs an optional capability the host does not offer (a claims
+  re-check's search port, ``EvalHost.web_search``) raises
+  :class:`~threetears.evals.actions.HappyPathNotApplicable`: the case is not applicable to that host, and its check
+  returns the reason instead of running, so a host that has not wired the capability is not failed for it. A host
+  that has is held to the case in full.
 
 **A call returns before its job's model work goes on.** A handler that starts its job and then awaits it makes no
 request in its call — the request is the job's — and returns ``JobsStarted``, yet the transport call still waits
@@ -35,7 +39,8 @@ host's action cannot be forgotten. Under pytest::
 
     @pytest.mark.parametrize("case", jobs_conformance_cases(my_catalogue()), ids=lambda case: case.name)
     async def test_my_actions_keep_the_job_rule(case) -> None:
-        await case.check(build_my_conformance_host)
+        if (not_applicable := await case.check(build_my_conformance_host)) is not None:
+            pytest.skip(not_applicable)
 
 Plain Python: it imports no test runner.
 """
@@ -50,7 +55,14 @@ from typing import Any
 from threetears.evals.kernel.numbers import spell_declared
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.schema.logs import contain, get_logger
-from threetears.evals.actions import Action, ActionCatalogue, Caller, ConformanceSample, ConformanceStage
+from threetears.evals.actions import (
+    Action,
+    ActionCatalogue,
+    Caller,
+    ConformanceSample,
+    ConformanceStage,
+    HappyPathNotApplicable,
+)
 from threetears.evals.kernel import EvalServiceError
 from threetears.evals.kernel.job_context import running_job
 from threetears.evals.kernel.host import CompletionClients
@@ -271,11 +283,13 @@ class JobsConformanceCase:
     :ivar name: ``<action>.<rule>``, for a test id.
     :ivar rule: The rule, in a sentence.
     :ivar check: Runs the case against a host the builder makes; raises :class:`JobsConformanceFailure` when broken.
+        Returns None when the case held, or why it does not apply to that host (a happy path's
+        :class:`~threetears.evals.actions.HappyPathNotApplicable`), which a test reports as a skip.
     """
 
     name: str
     rule: str
-    check: Callable[[BuildConformanceHost], Awaitable[None]]
+    check: Callable[[BuildConformanceHost], Awaitable[str | None]]
 
 
 def _fail(action: Action, rule: str, observed: str) -> JobsConformanceFailure:
@@ -335,14 +349,19 @@ def _call_case(action: Action, call_return_timeout_s: float) -> JobsConformanceC
 def _happy_path_case(action: Action, timeout_s: float, call_return_timeout_s: float) -> JobsConformanceCase:
     rule = "its happy path makes no request in its call, returns JobsStarted, and its job makes one"
 
-    async def check(build: BuildConformanceHost) -> None:
+    async def check(build: BuildConformanceHost) -> str | None:
         assert action.happy_path is not None  # a spend action declares one, or is refused when declared
         guard = CompletionGuard(call_return_timeout_s=call_return_timeout_s)
         # A host's build seeds its store, and a store is never called on the loop.
         built = await run_blocking(None, build, guard)
         host, caller = built.host, built.caller
         try:
-            arranged = await action.happy_path(ConformanceStage(host=host, caller=caller, sample=built.sample))
+            try:
+                arranged = await action.happy_path(ConformanceStage(host=host, caller=caller, sample=built.sample))
+            except HappyPathNotApplicable as absent:
+                # Not a pass: the case never ran. The reason goes back to the caller, which reports it as a skip.
+                log.info("eval.jobs_conformance case=%s.happy_path not_applicable=%s", action.name, absent)
+                return f"{action.name}.happy_path is not applicable: {absent}"
             try:
                 params = action.params.model_validate(dict(arranged))
             except ValueError as invalid:  # a pydantic ValidationError is one
@@ -379,6 +398,7 @@ def _happy_path_case(action: Action, timeout_s: float, call_return_timeout_s: fl
                     "its job ran to its end and made no completion request, so its happy path never reached the work "
                     "— the case is vacuous; make the happy path arrange what the work needs",
                 )
+            return None
         finally:
             await host.launch.job_manager.shutdown()
 

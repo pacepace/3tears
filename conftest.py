@@ -33,7 +33,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 
 import pytest
-from hypothesis import HealthCheck, settings
+from hypothesis import HealthCheck, is_hypothesis_test, settings
 
 # No test reaches the Hugging Face Hub. ``huggingface_hub`` (loaded through ``voyageai`` and ``tokenizers``) fetches
 # its agent-harness registry from huggingface.co the first time ``huggingface_hub.cli`` is imported, unless a copy
@@ -79,8 +79,12 @@ warnings.filterwarnings(
 # both become bounds on the runner's load rather than the code: a property test failed "Input generation is slow"
 # beside other work while its property held (#1278). Neither says anything about the behaviour under test, so the
 # workspace's profile turns both off; every property and example a test states still runs.
+#
+# It also keeps no example database (``database=None``): Hypothesis would otherwise save the examples a run found under
+# ``.hypothesis/`` and replay them in later runs, so a test's result would hang on what earlier runs left behind. A
+# failing example worth keeping is pinned on its test with ``@example``, where review sees it.
 # tests/test_hypothesis_profile.py holds every Hypothesis test to it.
-settings.register_profile("workspace", deadline=None, suppress_health_check=[HealthCheck.too_slow])
+settings.register_profile("workspace", deadline=None, suppress_health_check=[HealthCheck.too_slow], database=None)
 settings.load_profile("workspace")
 
 # ``tests.contain_tripwire`` fails a test whose code under test contained a programming error
@@ -105,8 +109,6 @@ pytest_plugins = [
 # workspace installs them all, a narrower environment skips what it lacks
 import freezegun  # noqa: E402
 
-from tests.clock_isolation import resolve_lazy_names  # noqa: E402
-
 try:
     import duckdb
 except ImportError:  # NOSILENT: an extra this environment lacks; its first connect is then no test's to pay
@@ -120,42 +122,6 @@ try:
     import PIL.Image
 except ImportError:  # NOSILENT: Pillow absent; its plugin registry is then no test's to fill
     PIL = None  # type: ignore[assignment]
-
-
-#: the threetears packages whose lazy attributes are already resolved in this process
-_RESOLVED_LAZY: set[str] = set()
-
-
-def _resolve_lazy_attributes() -> None:
-    """resolve every lazy attribute of each threetears package loaded so far, once a package.
-
-    A package whose ``__init__`` serves its names lazily (a module ``__getattr__``, with ``__dir__`` listing them)
-    imports a submodule on the first read of a name. ``freezegun.freeze_time`` reads every attribute of every
-    loaded module when it starts, after it has put ``FakeDatetime`` in place of ``datetime.datetime``: a lazy name
-    read then imports its module under the freeze, and a pydantic model there with a ``datetime`` field is built on
-    ``FakeDatetime`` and fails (``threetears.core.collections.epoch_change``). The failed start leaves the freeze
-    half applied, so the tests after it in the same process see a fake clock. Which test met it first depended on
-    whether anything earlier in the process had already imported the package. Resolving the names before each test,
-    as the scan would, takes the import out of the freeze.
-    """
-    for name, module in list(sys.modules.items()):
-        if name in _RESOLVED_LAZY or not name.startswith("threetears") or module is None:
-            continue
-        _RESOLVED_LAZY.add(name)
-        if "__getattr__" not in vars(module) or "__dir__" not in vars(module):
-            continue
-        for attribute in dir(module):
-            try:
-                getattr(module, attribute)
-            except ImportError, AttributeError:
-                # an optional extra not installed: freezegun's own scan skips the name the same way
-                continue
-
-
-@pytest.fixture(autouse=True)
-def _lazy_attributes_resolved_outside_any_freeze() -> None:
-    """every loaded threetears package's lazy names resolved before the test (:func:`_resolve_lazy_attributes`)."""
-    _resolve_lazy_attributes()
 
 
 #: a page with a title, a heading and a short paragraph: enough for trafilatura's first read to take both of its paths
@@ -175,11 +141,12 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     red on one runner and green on another. Paid here, after every test module is imported and before any test runs,
     in order:
 
-    - the loaded packages' lazy names resolved (:func:`_resolve_lazy_attributes`, ``resolve_lazy_names``), so the
-      freeze below imports nothing under its fake clock (``tests/clock_isolation.py``);
     - one ``freeze_time`` start and stop: freezegun's first start reads every attribute of every loaded module and
       caches what it found a module, and a later start reads only modules new since. The first start measured ~115 ms on
-      a laptop and stalled a pool runner's loop 1.9 s (2026-11-26); a later one, ~14 ms;
+      a laptop and stalled a pool runner's loop 1.9 s (2026-11-26); a later one, ~14 ms. It reads only what ``dir()``
+      lists, and a workspace package serving names lazily lists only the names it holds, so the walk imports nothing
+      and runs no workspace code: code run here, outside any test, is in the closure testament keys every test of the
+      process on, with every module it imports (``tests/enforcement/test_lazy_names_unlisted.py``);
     - ``PIL.Image.init()``: Pillow imports every image plugin on the first open or save that needs one, ~29 ms
       (2026-11-26; 17 ms on a laptop's second run, 575 ms cold off disk);
     - one in-memory DuckDB connection: its first open, ~5 ms, ~1 ms over a later one (2026-11-26, a laptop);
@@ -198,8 +165,6 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     """
     if session.config.option.collectonly:
         return
-    _resolve_lazy_attributes()
-    resolve_lazy_names()
     # a datetime, not a string: freezegun parses a string by reading the clock, which testament counts against every
     # test of the process as a clock read in a hook
     freezer = freezegun.freeze_time(datetime(2026, 1, 1, tzinfo=UTC))
@@ -264,16 +229,28 @@ def _package_of(nodeid: str) -> str:
 #: the longest test id the suite accepts (the longest in it today is about 650)
 _MAX_TEST_ID_LENGTH = 1024
 
+#: why no Hypothesis test's result is reused (testament's ``uncacheable`` mark; measured on the pool, 2026-12-03)
+_HYPOTHESIS_UNCACHEABLE = (
+    "Hypothesis reads the wall clock on every @given run (StateForActualGivenExecution's start timestamp, "
+    "unconditional in 6.168), seeds random per example and reads its cache of the source's constants; no setting "
+    "turns these off"
+)
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """put every test of one package on one xdist worker, in its usual order.
+    """put every test of one package on one xdist worker, in its usual order, and declare every Hypothesis test
+    uncacheable.
 
     under ``--dist loadgroup`` a package's tests run in one process exactly as they do serially, so
     a test meets no neighbour from its own package it would not meet in a serial run, and two tests
     of one package never hold a shared resource at once. packages share nothing at runtime, so
     splitting the suite at that boundary is the conservative cut. it is also faster than spreading
     single tests, because each worker imports fewer packages. without xdist the marker is inert.
+
+    a Hypothesis test reads the clock, seeds ``random`` and reads Hypothesis's constants cache on every run
+    (:data:`_HYPOTHESIS_UNCACHEABLE`), so testament could never reuse its result; the ``uncacheable`` mark says so on
+    purpose, with why, rather than leaving it a cause to fix.
 
     :param items: the collected tests
     :ptype items: list[pytest.Item]
@@ -291,3 +268,5 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         )
     for item in items:
         item.add_marker(pytest.mark.xdist_group(_package_of(item.nodeid)))
+        if isinstance(item, pytest.Function) and is_hypothesis_test(item.obj):
+            item.add_marker(pytest.mark.uncacheable(_HYPOTHESIS_UNCACHEABLE))

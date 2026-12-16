@@ -36,6 +36,13 @@ from typing import Final, Literal
 from threetears.evals.analysis.arms import arm_names, short_digest
 from threetears.evals.analysis.contention import reader_latency_sentence
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, CriterionKind, LateCriterion
+from threetears.evals.analysis.report.campaign.aa_words import (
+    aa_checks_of,
+    aa_opens,
+    aa_replayed,
+    aa_sentences,
+    aa_separated,
+)
 from threetears.evals.analysis.report.campaign.common import named_arms
 from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.campaign.warnings import listed, where
@@ -74,7 +81,7 @@ __all__ = [
 _EXPLORATORY = "Exploratory comparison."
 
 #: A report-wide disclosure's kind, each with a line on the first screen.
-_Kind = Literal["late", "untimed", "latency", "settings", "judge"]
+_Kind = Literal["late", "untimed", "latency", "settings", "judge", "aa"]
 
 #: The id each report-wide caveat line carries, by its kind: the mark a fold leaves it out by.
 _CAVEAT_ANCHORS: dict[_Kind, str] = {
@@ -83,6 +90,7 @@ _CAVEAT_ANCHORS: dict[_Kind, str] = {
     "latency": "caveat-latency",
     "settings": "caveat-settings",
     "judge": "caveat-judge",
+    "aa": "caveat-aa",
 }
 
 #: What each report-wide caveat line speaks for, by its kind. A judge's is said as how its scores were measured;
@@ -93,11 +101,12 @@ _CAVEAT_SOURCES: dict[_Kind, DisclosureSource] = {
     "latency": "measurement",
     "settings": "measurement",
     "judge": "measurement",
+    "aa": "apparatus",
 }
 
 #: A disclosure whose detail is stated in full one step down: on an aspect's own page in its methods (the judge's in
 #: what was not tested), on a campaign's page as a row of Design & provenance.
-_SetupKind = Literal["latency", "settings", "judge", "judge_checked", "cost"]
+_SetupKind = Literal["latency", "settings", "judge", "judge_checked", "cost", "aa"]
 
 #: The id an aspect's own line stating a disclosure in full carries, by its kind.
 _SETUP_ANCHORS: dict[_SetupKind, str] = {
@@ -106,13 +115,15 @@ _SETUP_ANCHORS: dict[_SetupKind, str] = {
     "judge": "setup-judge",
     "judge_checked": "setup-judge-checked",
     "cost": "setup-cost",
+    "aa": "setup-aa",
 }
 
 #: What an aspect's own methods line stating a disclosure in full speaks for, by its kind.
-_SETUP_SOURCES: dict[Literal["latency", "settings", "cost"], DisclosureSource] = {
+_SETUP_SOURCES: dict[Literal["latency", "settings", "cost", "aa"], DisclosureSource] = {
     "latency": "measurement",
     "settings": "measurement",
     "cost": "cost",
+    "aa": "apparatus",
 }
 
 #: Each disclosure's name in the Design & provenance table, in the order its rows are laid out.
@@ -122,6 +133,7 @@ _SETUP_NAMES: tuple[tuple[_SetupKind, str], ...] = (
     ("judge", "judge scores directional"),
     ("judge_checked", "judge checked against people"),
     ("cost", "cost as routed"),
+    ("aa", "A/A check"),
 )
 
 #: The tables stating the report-wide disclosures' detail, on a campaign's page and an aspect's own.
@@ -176,7 +188,37 @@ def _lines(bundles: Sequence[AnalysisContextBundle], names: AspectNames | None =
         lines.append(("settings", _SETTINGS_LINE.format(where=where(unconfirmed, total))))
     if directional := [named(bundle.aspect) for bundle in bundles if _directional_sentences(bundle)]:
         lines.append(("judge", _JUDGE_LINE.format(where=where(directional, total))))
+    if opened := [bundle for bundle in bundles if aa_opens(bundle)]:
+        lines.append(("aa", _aa_line(opened, [named(bundle.aspect) for bundle in opened], total)))
     return lines
+
+
+def _aa_line(opened: Sequence[AnalysisContextBundle], names: Sequence[str], total: int) -> str:
+    """The first screen's one line on the A/A checks that did not show the setup level: the aspects where one separated
+    (the setup alone moves a reading there), then those where none could be made because both set-ups replayed a
+    recording, then those where one came out undecided or does not speak for every arm."""
+    separated: list[str] = []
+    replayed: list[str] = []
+    rest: list[str] = []
+    for bundle, name in zip(opened, names, strict=True):
+        short = [check for check in aa_checks_of(bundle) if check.result != "met"]
+        if any(aa_separated(check) for check in short):
+            separated.append(name)
+        elif all(aa_replayed(check) for check in short):
+            replayed.append(name)
+        else:
+            rest.append(name)
+    said = []
+    if separated:
+        said.append(
+            f"The A/A check separated on {where(separated, total)}: an arm set up twice read differently from itself, "
+            "so the test setup alone moves those readings."
+        )
+    if rest:
+        said.append(f"The A/A check does not show the test setup level for every arm on {where(rest, total)}.")
+    if replayed:
+        said.append(f"The A/A check could not be made on {where(replayed, total)}: both set-ups replayed a recording.")
+    return " ".join(said)
 
 
 #: What a late criterion of each kind is called where the late line names what was set late.
@@ -185,6 +227,7 @@ _LATE_NOUNS: dict[CriterionKind, str] = {
     "control": "control",
     "margin": "margin",
     "bar": "bar",
+    "primary_reading": "primary reading",
     "guardrail": "guardrail margin",
     "floor": "floor",
 }
@@ -291,7 +334,7 @@ def priced_aspects(bundles: Sequence[AnalysisContextBundle]) -> list[str]:
 
 
 def setup_disclosure(
-    kind: Literal["latency", "settings", "cost"],
+    kind: Literal["latency", "settings", "cost", "aa"],
     bundle: AnalysisContextBundle,
     arm: Callable[[str], str],
     *,
@@ -511,6 +554,8 @@ def _setup_detail(
         return " ".join(checked) or None
     if kind == "cost":
         return COST_ROUTING_CAVEAT if priced_aspects([bundle]) else None
+    if kind == "aa":
+        return " ".join(aa_sentences(bundle, arm)) or None
     sentence = reader_latency_sentence((bundle.latency_contended or "").strip())
     if not sentence:
         return None
@@ -714,10 +759,13 @@ def _aspects_cell(names: Sequence[str], total: int) -> str:
 
 
 def _criterion_words(bundle: AnalysisContextBundle, late: LateCriterion, forms: PageForms) -> str:
-    """Which criterion of its kind ``late`` is, as a row names it: a bar by its measure, a guardrail by its dimension,
-    a floor by what it says, in the page's forms."""
+    """Which criterion of its kind ``late`` is, as a row names it: a bar by its measure, a primary reading as its
+    design names it (a measure by its name), a guardrail by its dimension, a floor by what it says, in the page's
+    forms."""
     if late.criterion == "bar" and late.name is not None:
         return measure_name_of(bundle, late.name)
+    if late.criterion == "primary_reading" and late.name is not None:
+        return measure_name_of(bundle, late.name) if late.name in bundle.measure_catalog else late.name
     if late.criterion == "guardrail" and late.name is not None:
         return judged_name(late.name)
     if late.criterion == "floor" and bundle.declared is not None:
@@ -728,8 +776,13 @@ def _criterion_words(bundle: AnalysisContextBundle, late: LateCriterion, forms: 
 
 
 def _criterion_noun(kind: CriterionKind, what: str) -> str:
-    """A criterion as its row names it: ``aspect``, ``control``, ``margin``, ``bar on cost``, ``guardrail margin on
-    tone``, ``floor that no pass rate drops by more than 10 points``."""
+    """A criterion as its row names it: ``aspect``, ``control``, ``margin``, ``bar on cost``, ``primary reading
+    accuracy``, ``guardrail margin on tone``, ``floor that no pass rate drops by more than 10 points``."""
     if kind in ("aspect", "control", "margin") or not what:
         return kind
-    return {"bar": f"bar on {what}", "guardrail": f"guardrail margin on {what}", "floor": f"floor that {what}"}[kind]
+    return {
+        "bar": f"bar on {what}",
+        "primary_reading": f"primary reading {what}",
+        "guardrail": f"guardrail margin on {what}",
+        "floor": f"floor that {what}",
+    }[kind]
