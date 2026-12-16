@@ -27,7 +27,7 @@ from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.runs import PERSON_DESCRIPTION, LaunchArguments, TemplateLine, attested_person
 from threetears.evals.run.authoring import get_template
 from threetears.evals.run.judge_kind import JudgeCaseFreezeReport, author_judge_case, freeze_judge_cases
-from threetears.evals.schema.base import EvalBaseModel, VerbatimText
+from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.models import EvalTemplate, JudgedArtifact, RubricDim, RubricScale
 
 
@@ -123,10 +123,8 @@ class JudgeCaseAuthor(EvalBaseModel):
         description="The subject template whose rubric dimension the case is judged on, as templates_list names it.",
     )
     criterion: str = Field(min_length=1, description="The rubric dimension's name on that template.")
-    output: VerbatimText = Field(min_length=1, description="The output under review, as the judge reads it.")
-    case_material: VerbatimText = Field(
-        min_length=1, description="What the output is judged against: its source, or its facts."
-    )
+    output: str = Field(min_length=1, description="The output under review, as the judge reads it.")
+    case_material: str = Field(min_length=1, description="What the output is judged against: its source, or its facts.")
     expected: AuthoredVerdict = Field(
         description=(
             "The verdict the output must get: 'pass' or 'fail' (or 1 / 0) on a pass/fail dimension, a score from 1 to "
@@ -142,7 +140,7 @@ class JudgeCaseAuthor(EvalBaseModel):
             "its runs' judge does."
         ),
     )
-    subject: VerbatimText | None = Field(
+    subject: str | None = Field(
         default=None, description="Who or what produced the output, as the judge should know it; omitted for none."
     )
     judged_artifact: Literal["document", "transcript"] = Field(

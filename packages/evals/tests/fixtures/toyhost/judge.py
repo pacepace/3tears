@@ -203,7 +203,9 @@ def _field_verdict(user: str) -> dict[str, object]:
     material, output = user.split(_MATERIAL_HEADING, 1)[1].split(_OUTPUT_HEADING, 1)
     if READER_HEADING not in material:
         return {"reasoning": "nothing says what was read", "criteria_scores": {FIELD_READ_DIM: "cannot tell"}}
-    returned = dict(line.split(": ", 1) for line in material.split(READER_HEADING, 1)[1].splitlines() if ": " in line)
+    # an empty value on the last line has lost its trailing space: a unit call's case material is trimmed at its ends
+    lines = [line.partition(":") for line in material.split(READER_HEADING, 1)[1].splitlines() if ":" in line]
+    returned = {name: value.removeprefix(" ") for name, _, value in lines}
     tag, value = output.strip().split("\n", 1)
     name = tag.strip("[]").removeprefix("field=")
     read = bool(returned[name].strip()) and returned[name] == value

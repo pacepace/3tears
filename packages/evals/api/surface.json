@@ -2018,7 +2018,7 @@
     },
     "threetears.evals.kernel.AuthoredJudgeCase": {
       "kind": "model",
-      "signature": "AuthoredJudgeCase(criterion: RubricDim, output: VerbatimText, case_material: VerbatimText, intent: str, expected: AuthoredVerdict, author: str, note: str, collected_by: str | None = None, subject: VerbatimText | None = None, judged_artifact: JudgedArtifact = JudgedArtifact.DOCUMENT, per_unit: bool = False)",
+      "signature": "AuthoredJudgeCase(criterion: RubricDim, output: str, case_material: str, intent: str, expected: AuthoredVerdict, author: str, note: str, collected_by: str | None = None, subject: str | None = None, judged_artifact: JudgedArtifact = JudgedArtifact.DOCUMENT, per_unit: bool = False)",
       "tier": "stable"
     },
     "threetears.evals.kernel.AuthoredVerdict": {
@@ -4753,7 +4753,7 @@
     },
     "threetears.evals.run.SeedJudgeCase": {
       "kind": "model",
-      "signature": "SeedJudgeCase(judge_template: str, criterion_template: str, criterion: str, output: VerbatimText, case_material: VerbatimText, expected: AuthoredVerdict, note: str, author: str, scenario: str | None = None, subject: VerbatimText | None = None, judged_artifact: Literal['document', 'transcript'] = 'document', name: str | None = None)",
+      "signature": "SeedJudgeCase(judge_template: str, criterion_template: str, criterion: str, output: str, case_material: str, expected: AuthoredVerdict, note: str, author: str, scenario: str | None = None, subject: str | None = None, judged_artifact: Literal['document', 'transcript'] = 'document', name: str | None = None)",
       "tier": "host-contract"
     },
     "threetears.evals.run.SeedOutcome": {
@@ -7448,7 +7448,7 @@
     },
     "threetears.evals.ops.JudgeCaseAuthor": {
       "kind": "model",
-      "signature": "JudgeCaseAuthor(template_id: Annotated[str, LaunchArguments.model_fields['template_id']], criterion_template_id: str, criterion: str, output: VerbatimText, case_material: VerbatimText, expected: AuthoredVerdict, note: str, scenario: str | None = None, subject: VerbatimText | None = None, judged_artifact: Literal['document', 'transcript'] = 'document', person: str | None = None)",
+      "signature": "JudgeCaseAuthor(template_id: Annotated[str, LaunchArguments.model_fields['template_id']], criterion_template_id: str, criterion: str, output: str, case_material: str, expected: AuthoredVerdict, note: str, scenario: str | None = None, subject: str | None = None, judged_artifact: Literal['document', 'transcript'] = 'document', person: str | None = None)",
       "tier": "stable"
     },
     "threetears.evals.ops.JudgeCasesFreeze": {

@@ -216,8 +216,9 @@ async def test_every_units_call_reads_the_cells_unit_material_after_its_case_mat
     result, trace = await _cell(judge, ferry_template(rubric=True), ferry_output(RESEARCHED_CUT))
 
     rubric_call, first, second = judge.prompts
-    joined = f"{CASE_EVIDENCE.case_material}\n\n{RESEARCH}"
-    assert joined in first and joined in second, "each unit's call reads the whole text, as written"
+    joined = f"{CASE_EVIDENCE.case_material}\n\n{RESEARCH}".strip()
+    assert "\n\n  Research:" in joined, "only the ends of the joined text are trimmed, never the material's start"
+    assert joined in first and joined in second, "each unit's call reads the whole text, its ends trimmed"
     assert "night boat" not in rubric_call, "a per-cell judge never reads it"
     assert trace.claim_evidence == RESEARCHED_CUT and trace.judge_evidence == CASE_EVIDENCE
     for unit, scored in enumerate(result.unit_scores[UNIT_DIM].units):
