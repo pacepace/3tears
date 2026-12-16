@@ -29,6 +29,8 @@ The components:
   (:class:`~threetears.evals.kernel.result_reading.ResultReading`, :data:`_RESULT`), in id order.
 - ``cases``: each case the results name that the store holds, with the stratum it is filed under.
 - ``ratings``: each person's or model's rating of a judged output the assembly read (:data:`_RATING`).
+- ``unit_ratings``: each rating of one unit the assembly read (:data:`_UNIT_RATING`), which a unit dimension's judge's
+  tier stands on. Left out where there is none, so a campaign with none fingerprints as it did.
 - ``judge_profiles``: each stored judge profile a judge's tier consulted: its id, when it was measured and recorded,
   the cases and the runs that measured it. Which profiles are consulted is the tier rule's choice, so a change to
   that rule can move this component with no store write (accepted: the rule decides a printed tier).
@@ -135,6 +137,7 @@ from threetears.evals.schema.models import (
     MeasureRemeasure,
     RunCompleteness,
     RunDisclosure,
+    UnitRating,
     VariationCounts,
 )
 from threetears.evals.schema.subject import SubjectSnapshot
@@ -706,19 +709,24 @@ _RATING: Final[Mapping[str, Any]] = dict.fromkeys(
         "rater_kind",
         "scale",
         "score",
-        "rated",
         "rated_withheld",
         "output_fingerprint",
         "criterion_fingerprint",
     ),
     _AS_STORED,
 )
+#: A unit's rating: a rating's evidence, and which unit.
+_UNIT_RATING: Final[Mapping[str, Any]] = {**_RATING, "unit": _AS_STORED}
 _RATING_NOT: Final[Mapping[str, str]] = {
     "doc_type": "the store's name for the document",
     "schema_version": "the shape the store wrote it in",
     "schema_minor": "the shape the store wrote it in",
     "scope_id": "stated once, in the declaration",
     "reason": "the rater's prose about the score; the score is the evidence",
+    "rated": (
+        "a copy of what was rated, for a judge case to be frozen from: which output and criterion it was is the "
+        "label key's two fingerprints, which are evidence, and no reading of a bundle reads the copy"
+    ),
     "source": "where the person gave it: provenance of the relay, not what they gave",
     "collected_by": "who relayed it: provenance of the relay, not what they gave",
     "rated_at": "when it was given; a rating given again replaces the one it restates",
@@ -891,6 +899,7 @@ _census(BudgetStop, _BUDGET_STOP)
 _census(HoldRefusal, _HOLD_REFUSAL)
 _census(JobLoss, _RUN["lost"], _LOSS_NOT)
 _census(CalibrationRating, _RATING, _RATING_NOT)
+_census(UnitRating, _UNIT_RATING, _RATING_NOT)
 _census(EvalInsight, _INSIGHT, _INSIGHT_NOT)
 _census(EvalCaseStratum, {"id": _AS_STORED, "stratum": _AS_STORED}, {"name": "a name: presentation"})
 _census(Bar, _BAR, _BAR_NOT)
@@ -968,6 +977,11 @@ class EvidenceManifest(EvalDocumentModel):
     n_judge_profiles: int = Field(ge=0, description="Stored judge profiles consulted.")
     insights: str = Field(description="Digest of each prior insight read as of the cutoff and each one retracted.")
     n_insights: int = Field(ge=0, description="Prior insights read.")
+    unit_ratings: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Digest of each rating of one unit read; None (left out) where there is none.",
+    )
     claim_reads: str | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -1227,6 +1241,7 @@ def evidence_manifest(
     insights: Sequence[EvalInsight],
     retracted_insights: Mapping[str, str],
     claim_reads: Sequence[ClaimRead] = (),
+    unit_ratings: Sequence[UnitRating] = (),
 ) -> EvidenceManifest:
     """The manifest of one assembly: what it read, each kind digested (see the module).
 
@@ -1240,6 +1255,7 @@ def evidence_manifest(
     :param results: Every result read, taken as the store returned it.
     :param cases: Each case the results name, as read.
     :param ratings: Each rating read.
+    :param unit_ratings: Each rating of one unit read.
     :param tiers: The judges' tiers, which name each stored profile consulted.
     :param insights: Every prior insight read as of the cutoff, retracted ones included, before the carried cap.
     :param retracted_insights: Each retracted insight's id, to the archived analysis that minted it.
@@ -1274,6 +1290,11 @@ def evidence_manifest(
             }
         ),
         n_insights=len(insights),
+        unit_ratings=input_digest(
+            sorted((_take(rating, _UNIT_RATING) for rating in unit_ratings), key=lambda rating: rating["id"])
+        )
+        if unit_ratings
+        else None,
         claim_reads=input_digest(
             sorted((_claim_read_evidence(read) for read in claim_reads), key=lambda read: read["id"])
         )

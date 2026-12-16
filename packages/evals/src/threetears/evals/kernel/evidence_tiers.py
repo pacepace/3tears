@@ -339,6 +339,11 @@ class JudgeEvidenceTier(EvalDocumentModel):
             "gets its own tier. None = unverified (the client did not report them), never a match for a recorded one."
         ),
     )
+    per_unit: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the readings are of units of results, on a unit dimension; left out where they are of whole results. One judge asked one criterion both ways has a tier for each, and neither is read for the other.",
+    )
     tier: JudgedEvidenceTier = Field(description="The tier the two criteria decide — see `tier_of`.")
     calibration: TierCriterion = Field(description="The judge's agreement with people's ratings of the same results.")
     separation: TierCriterion = Field(description="The judge's agreement with its own repeated scores.")

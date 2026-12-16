@@ -1368,7 +1368,12 @@ def _seed_judge_cases(
             continue
         try:
             frozen = freeze_seeded_judge_case(
-                storage, template=judge, scope_id=scope_id, authored=authored, seed_name=case.name
+                storage,
+                template=judge,
+                scope_id=scope_id,
+                authored=authored,
+                seed_name=case.name,
+                held=held[judge.id],
             )
         except StorageError:
             failed += 1

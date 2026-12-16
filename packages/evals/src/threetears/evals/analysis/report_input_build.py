@@ -132,6 +132,7 @@ from threetears.evals.analysis.style import (
     trial_dimension,
 )
 from threetears.evals.kernel.campaign import VariantIndexEntry
+from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier
 from threetears.evals.kernel.host.bars import PassCriterion, pass_threshold_label
 from threetears.evals.kernel.host.sweepables import CANDIDATE_MODEL_LEVER
 from threetears.evals.kernel.metrics import (
@@ -853,7 +854,12 @@ class _Builder:
     def judged(self) -> dict[str, Judged]:
         """Every judged dimension: its scale, tier, judge and calibration, and each arm's mean on the lead aspect and
         on every other."""
-        tiers = {tier.rubric_dim: tier for aspect in reversed(self.ordered) for tier in aspect.judge_evidence_tiers}
+        tiers = {
+            (tier.rubric_dim, _of_units(aspect, tier)): tier
+            for aspect in reversed(self.ordered)
+            for tier in aspect.judge_evidence_tiers
+        }
+        per_unit = self.per_unit()
         # What a dimension was answered on, as the bundle froze it beside its scores: a ratio scale is a pass rate, an
         # interval one 1 to 5. A dimension no judge tier covers (the reserved dual-score axes among them) still has it.
         described = {
@@ -885,7 +891,7 @@ class _Builder:
         united = {measure.name: measure for measure in self.lead.judged_measures if measure.unit_dim is not None}
         judged: dict[str, Judged] = {}
         for dimension, by_aspect in figures.items():
-            tier = tiers.get(dimension)
+            tier = tiers.get((dimension, per_unit.get(dimension, False)))
             claim = claimed.get(dimension)
             unit = united.get(dimension)
             read = claim or unit
@@ -907,6 +913,16 @@ class _Builder:
                 **(_unit_counts(unit, self.arm) if unit is not None else {}),
             )
         return judged
+
+    def per_unit(self) -> dict[str, bool]:
+        """Whether each judged dimension is read per unit, as the first aspect reading it does, the lead's first: two
+        aspects' templates may ask one criterion of whole outputs and of units, each with a judge's tier of its own,
+        and a dimension's row states the tier of what it reads."""
+        read: dict[str, bool] = {}
+        for aspect in self.ordered:
+            for measure in aspect.judged_measures:
+                read.setdefault(measure.name, measure.unit_dim is not None)
+        return read
 
     def primary_judged(self, judged: Mapping[str, Judged]) -> str | None:
         """The judged dimension the examples are failures on: one a floor reads, else the first pass/fail one, else
@@ -1120,6 +1136,7 @@ class _Builder:
         latency: dict[str, None] = {}
         short: dict[str, ShortRun] = {}
         unreported: dict[str, None] = {}
+        per_unit = self.per_unit()
         for aspect in self.ordered:
             for criterion in aspect.reading_scope.late_criteria:
                 late.setdefault(
@@ -1132,7 +1149,10 @@ class _Builder:
                     )
                 )
             for tier in aspect.judge_evidence_tiers:
-                tiers.setdefault(tier.rubric_dim, tier.tier)
+                # Listed by dimension, so a dimension read both ways lists the tier its own row states.
+                of_units = _of_units(aspect, tier)
+                if per_unit.get(tier.rubric_dim, of_units) == of_units:
+                    tiers.setdefault(tier.rubric_dim, tier.tier)
             for dimension in _confounds_named(aspect):
                 if dimension in aspect.confound_catalog:
                     confounds.setdefault(dimension, aspect.confound_catalog[dimension])
@@ -1245,6 +1265,16 @@ def _counted_by_arm(
         if count(held):
             found[arm(held.variant_key)] = found.get(arm(held.variant_key), 0) + count(held)
     return found
+
+
+def _of_units(aspect: AnalysisContextBundle, tier: JudgeEvidenceTier) -> bool:
+    """Whether a tier is of the units of an aspect's outputs: as it says, or, in a bundle stored before a tier said so,
+    as the aspect's measure of that dimension does (``unit_dim``). A bundle holding a tier that says it is one needs no
+    inference: its others are of whole outputs."""
+    return tier.per_unit or (
+        any(measure.name == tier.rubric_dim and measure.unit_dim is not None for measure in aspect.judged_measures)
+        and not any(other.per_unit and other.rubric_dim == tier.rubric_dim for other in aspect.judge_evidence_tiers)
+    )
 
 
 def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str, Any]:

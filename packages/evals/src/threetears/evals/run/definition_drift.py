@@ -1198,9 +1198,11 @@ def _reset_template(
             frozen[own_case.name] = written_case.id
             entries.append(_entry(survey.readings[case_key], written_case.id, f"a case of revision {revision}"))
     else:
+        # All the new revision holds: the copies just carried.
+        held = {case.content_hash: copies[case.id] for case in carry if case.content_hash is not None}
         for case_key, (case, authored, _digest) in survey.built_of(admitted.name):
             stored = freeze_seeded_judge_case(
-                storage, template=written, scope_id=scope, authored=authored, seed_name=case.name
+                storage, template=written, scope_id=scope, authored=authored, seed_name=case.name, held=held
             )
             if case.name:
                 frozen[case.name] = stored.test_case_id

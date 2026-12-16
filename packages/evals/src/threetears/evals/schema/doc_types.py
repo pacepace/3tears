@@ -26,7 +26,7 @@ reading.
 
 **Lifecycle follows from whether the document can be made again, and from who made it**, not from its origin. A
 ``derived`` document is always regenerable. What a person authored — a template, a rubric dim, a judge config and
-their tombstones, a case set, a test case, a calibration rating, a campaign — is ``durable``: nothing can make it again, and it
+their tombstones, a case set, a test case, a calibration rating, a unit rating, a campaign — is ``durable``: nothing can make it again, and it
 must outlive every core baseline reset. So is an analyst's gap note (``eval_analyst_gap``), which a model said in a paid
 session or code saw during one, and which no later read can make again. Neither kind's version space ever resets
 (:mod:`threetears.evals.schema.versioning`). Every other input or record is kept unless the engine can make it
@@ -116,6 +116,8 @@ DOC_TYPE_FACTS: Final[Mapping[str, DocTypeFacts]] = MappingProxyType(
         "eval_result": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_trace": DocTypeFacts(origin="record", lifecycle="kept"),
         "calibration_rating": DocTypeFacts(origin="record", lifecycle="durable"),
+        # A person's label of one unit of a result, as a unit dimension's judge read it. Authored, like a rating.
+        "unit_rating": DocTypeFacts(origin="record", lifecycle="durable"),
         # A blind read: the drawn order and what people (and a declared model) answered of it. Authored, like a rating.
         "blind_read": DocTypeFacts(origin="record", lifecycle="durable"),
         # A claim read: one claim criterion's graded claims drawn by stratum, and what people answered of them.

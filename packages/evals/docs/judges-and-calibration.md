@@ -232,6 +232,16 @@ ferry_template = EvalTemplate(
 The judge is asked once per unit. Each call shows it that unit's segments, in order, each headed by the segment's
 `tags` (`[question=When is the last ferry?]`), read against the cell's case material
 (`threetears.evals.kernel.unit_rubric.unit_judge_evidence`). It never sees another unit, or a segment that is no unit's.
+
+**What the judge must know beside the case.** A conversation's research lives in its transcript, which a unit's call
+never shows, so a judge asked "is this intro's story about the track it introduces?" would answer from memory or not at
+all. Put what the research found in `ClaimEvidence.unit_material`, one text your kind renders for the whole cell. Every
+unit's call reads it at the end of the case material, after a blank line, exactly as you wrote it. The engine adds no
+heading, so write your own if the judge needs one. Give the whole of it, never cut by unit: a unit that tells another
+unit's story is caught only by a judge that can see both stories. No per-cell judge and no claims call reads it. It is
+stored on the cell's trace and counts towards the trace's claims cap (`CLAIM_TRACE_BYTES`, 3 MiB). Without one, the
+judge reads the case material alone.
+
 A unit dimension is pass/fail. The template refuses one whose readings' names another dimension or a claim criterion
 already takes.
 
@@ -248,14 +258,32 @@ reading rather than reading a partial share. The arm counts these cells apart (`
 at shares that differ beyond chance withhold the rate, as a claim reading is withheld. A unit's failure is never a
 `judge_error`, so the trial keeps its pass and its other scores.
 
+A run's summary prints the rate on a line of its own, with the results and units it was read over and the results left
+out, each reason apart. A trial read for a person (`CaseResult`) lists each unit's grade by its unit.
+
 **What it costs.** A cell of N units makes N calls per unit dimension. They run in the dims' judge phase after the
 rubric, under the phase's one hold on the cost cap, which prices every unit's call before the first is sent. The launch
 floor still counts the rubric's calls alone, because how many units a cell holds is known only once the kind has run.
 
 **Calibrating it.** Judge cases work the same way as for any dimension. Author a case (`judge_case_author`) on the
-dimension with one unit as its judge reads it as the output (the `artifact` of `threetears.evals.kernel.unit_rubric.unit_judge_evidence`) and the
-cell's case material. The case's call is the run's call on that unit, under the same label key and judge config, so its
-judge's evidence tier applies to the run's units.
+dimension from what `threetears.evals.kernel.unit_rubric.unit_judge_evidence` returns for one unit: its `artifact` as
+the output and its `case_material` as the case material, which is the cell's own with the unit material joined to it.
+The case's call is then the run's call on that unit, under the same label key and judge config, so its judge's evidence
+tier applies to the run's units. A case authored over the cell's case material alone, where the cell carries a unit
+material, asks another question and has another label key. A case is of a unit because the dimension it is authored on is:
+the same text authored on a dimension of whole outputs is another case, and calibrates that dimension alone.
+
+**Checking it against people.** Each unit the judge scored is an item of the label queue (`label_queue_list`, Step 5),
+shown as the judge read it: the case material with your unit material joined, and that unit's segments under their
+tags. A person's label is stored as a `UnitRating` (`unit_rating`), a document of its own beside `CalibrationRating`,
+and names the unit. It pairs with the judge's score of that very text, and with any byte-identical unit's, never with
+another unit at the same place. `AnalysisContextBundle.unit_judge_agreement` reads the pairs, apart from the agreement
+on whole results, and the unit dimension's evidence tier is decided on them. Its floor counts distinct results: ten
+units of one result are one result, and one person's units of it count as one measurement in the bounds.
+
+For a random sample instead of the most disputed first, draw a blind read over the unit dimension
+(`blind_read_create` with the dimension in `criteria`, over one arm). It shows one unit of each case, and its close
+writes the same labels.
 
 ## Step 4: run the judge
 
@@ -931,7 +959,8 @@ never a write when a run completes, because which runs make up one measurement i
 several runs, and a run abandoned halfway should not overwrite a full measurement.
 
 **What a profile holds.** One `EvalJudgeProfile` per judge and criterion. The judge is everything `JudgeKey` keys:
-dim, scale, served model, config, temperature and the request settings its calls were sent with. The criterion is its wording (`criterion_digest`). The profile
+dim, scale, served model, config, temperature, the request settings its calls were sent with, and whether it was asked
+of whole outputs or per unit. The criterion is its wording (`criterion_digest`). The profile
 stores both agreements as the tiers read them (figure, bounds, pairs and distinct cases), parse validity, the
 number of cases, the case-set fingerprint, the runs, `measured_at` (the latest trial's `scored_at`) and
 `recorded_at`. Recording again replaces the profile of the same judge and criterion, and the receipt says when the
@@ -954,6 +983,11 @@ when it was measured, on how many cases (and their fingerprint), by which runs, 
 it stood in for. Its `calibration` and `separation` are the profile's. The report's tier sentence reads "read from
 the judge's stored profile ..., measured at ... on N frozen cases". The profile is part of the bundle, so a profile
 re-recorded or newly read changes the bundle's fingerprint.
+
+**Whole outputs and units have a profile each.** How a judge reads a whole output does not show how it reads one unit, so
+a judge asked the same words both ways has two profiles, two tiers and two agreements, and neither is read for the
+other. A profile measured on a unit dimension's cases has a `criterion_digest` starting `unit:`, and
+`JudgeEvidenceTier.per_unit` says it of a tier.
 
 **A changed judge reads no profile.** A profile is found by an id derived from the whole judge and the criterion's
 wording. Change the model, the prompt (a new `JudgeConfig` version, or a release that rewords the built-in prompt

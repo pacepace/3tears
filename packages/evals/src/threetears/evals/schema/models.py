@@ -12,7 +12,7 @@ Four managed shapes carry an evaluation:
 
 Schema rule: every stored entity carries ``schema_version``, and a read is strict — an unknown field
 or a missing required one is refused, never coerced. The evidence core (the template, test case, run,
-result, trace, calibration rating, case set and the definitions with their tombstones here; the campaign,
+result, trace, calibration and unit ratings, case set and the definitions with their tombstones here; the campaign,
 sweep and analysis attempt in the kernel) is kept: a stored read of an older core major upgrades it
 through registered upgraders, a newer major or a pre-release version is refused, and a newer minor of
 this build's major — additive by rule — is read, keeping what this build does not declare for the next
@@ -1406,41 +1406,38 @@ class RubricProposal(EvalBaseModel):
     )
 
 
-def _calibration_rating_id(result_id: str, rubric_dim: str, rater: str, rater_kind: str) -> str:
-    """The id of one rater's rating of one dimension of one result, as a person or as an agent.
+def _rating_id(prefix: str, *rated: str | int) -> str:
+    """The id of one rater's rating of one thing: ``prefix`` and the digest of what was rated, by whom and as what.
 
-    Derived rather than minted, because "this rater's score for this dimension of this result" is
-    one fact: a rater who rates the same dimension again is correcting themselves, and the write
-    replaces the earlier rating instead of standing beside it as a second, disagreeing human. Two
-    raters of one dimension are two ratings, which is what agreement pools.
+    Derived rather than minted, because "this rater's score for this thing" is one fact: a rater who rates the same
+    thing again is correcting themselves, and the write replaces the earlier rating instead of standing beside it as
+    a second, disagreeing human. Two raters of one thing are two ratings, which is what agreement pools.
 
     The rater's kind is part of the fact. A host may let an agent act under a person's identity
     (an MCP tool calling as the account it serves), so one ``rater`` can write a person's rating and
-    an agent's of the same dimension; they are different facts — only the person's calibrates the
+    an agent's of the same thing; they are different facts — only the person's calibrates the
     judge — and an id without the kind would let either silently overwrite the other.
 
-    :param result_id: The rated result.
-    :param rubric_dim: The rated dimension.
-    :param rater: Who rated it.
-    :param rater_kind: Whether a ``person`` or an ``agent`` wrote it.
-    :return: ``rating:`` and the digest of the four, so it can never collide with the result's own id or
-        its trace sibling's in a shared partition.
+    :param prefix: The kind of rating (``rating``, ``unit-rating``), so an id can never collide with the result's own,
+        its trace sibling's or another kind of rating's in a shared partition.
+    :param rated: The fields that identify the rating, in order (``_RatingDocument.identified_by``).
+    :return: The id.
     """
-    return "rating:" + canonical_digest([result_id, rubric_dim, rater, rater_kind])
+    return f"{prefix}:{canonical_digest(list(rated))}"
 
 
-def _derived_rating_id(data: dict[str, Any]) -> str:
+def _derived_rating_id(prefix: str, identified_by: Sequence[str], data: Mapping[str, Any]) -> str:
     """The default ``id`` of a rating, from the fields validated before it.
 
     Blank when one of them failed validation, which is then the error the construction reports.
     """
     try:
-        return _calibration_rating_id(data["result_id"], data["rubric_dim"], data["rater"], data["rater_kind"])
+        return _rating_id(prefix, *(data[name] for name in identified_by))
     except KeyError:
         return ""
 
 
-#: Who wrote a calibration rating: a ``person``, whose rating is the human side of judge calibration, or an
+#: Who wrote a rating: a ``person``, whose rating is the human side of judge calibration, or an
 #: ``agent`` (a model acting through a tool), whose rating is not.
 RaterKind = Literal["person", "agent"]
 
@@ -1503,50 +1500,23 @@ class ConfirmedDraft(EvalDocumentModel, CoreShapeModel):
     source: str = Field(min_length=1, description="Where the person confirmed it, as the relaying caller names it.")
 
 
-class CalibrationRating(DurableDocumentModel):
-    """A rater's score for one judged dimension of one result — a person's, or an agent's.
+class _RatingDocument(DurableDocumentModel):
+    """What the two stored ratings share: a rater's score of something a judge scored, bound to what was read.
 
-    A person's is the human side of judge calibration. Only a person's rating is agreement with people; an agent's (``rater_kind="agent"``) is stored and listed,
-    never paired with the judge (:func:`threetears.evals.analysis.judge_agreement`).
+    Never stored itself: :class:`CalibrationRating` is a rating of a dimension judged once per result, and
+    :class:`UnitRating` one of a unit dimension's on one unit. They are two document types because a build that knows
+    only the first must never meet the second (``unit_rating``, durable v17.19), and no code that reads one type can be
+    handed the other: neither is a subclass of the other.
 
-    A standalone document, never embedded on the result: a rating is written after the run, by
-    someone who is not the run, and a result is a measurement the engine does not rewrite to add an
-    opinion about it. The judge's side is never copied here. Agreement pairs this score with the
-    score the result carries for the same dimension when it is read, so a re-judged result is
-    compared with the judge that now scores it, and a rating cannot drift from the judge it claims
-    to be read against.
-
-    Written through :func:`threetears.evals.run.rate_result`, which reads the result first: the
-    run, the scale and the existence of a judge score to calibrate are taken from it, never from
-    the caller. Read by the bundle (``AnalysisContextBundle.judge_agreement``) and by a reporter
-    run's calibration read, both through :func:`threetears.evals.analysis.judge_agreement`.
-
-    One per ``(result, dimension, rater, rater_kind)``: the ``id`` is derived from the four, and a stored
-    id that disagrees with its own fields is refused.
-
-    **Also bound to what was read** (#628): ``output_fingerprint`` and ``criterion_fingerprint`` are the
-    :class:`LabelKey` of the judge score it rates, copied from that score when the rating is written. The key
-    is a second address, not a second identity — the id stays the result's — and it is what lets the label hold
-    for every judgement of a byte-identical output on the same criterion: a judge reading another result, in
-    another run, whose evidence is the same, and a frozen judge case looked up by the key
-    (``EvalStorage.query_calibration_ratings(label_key=...)``). A rating of a score that carries no label key
-    carries none either, and is read by its result alone.
-
-    **Durable, and carrying what was rated** (durable v15.1). A rating is what people author: it outlives every core
-    baseline reset, which deletes the run, result and trace it was given on. So it carries the content it rated
-    (``rated``, proven against its label key), from which a judge case is frozen with no result read
-    (``freeze_judge_cases(from_labels=True)``); ``run_id`` and ``result_id`` are provenance, and may dangle. When the
-    content cannot be rebuilt (a template edited after the run, a score with no label key), the person's judgment
-    is still stored, with ``rated_withheld`` saying why, and every reader that rebuilds cases from labels names it.
-
-    **A person's rating relayed for them says who relayed it** (durable v16.1). A person's verdicts often reach the
-    store through someone else, an agent or a host's import, rather than the person's own write. Such a rating carries
-    ``collected_by`` (the caller the host attested for that person, through ``EvalHost.attests_person``) and
-    ``source`` (where the person gave it), so it reads as a person's and still names the
-    caller that put it there. An agent's rating carries neither: it is its writer's own.
+    ``identified_by`` names the fields the ``id`` is derived from, and ``id_prefix`` what it starts with; ``called`` is
+    what a refusal calls the rating.
     """
 
-    doc_type: Literal["calibration_rating"] = "calibration_rating"
+    identified_by: ClassVar[tuple[str, ...]]
+    id_prefix: ClassVar[str]
+    called: ClassVar[str]
+
+    doc_type: str
     schema_version: DurableSchemaVersion = DURABLE_SCHEMA_VERSION
     scope_id: str = Field(min_length=1, description="The scope of the rated result.")
     run_id: str = Field(min_length=1, description="The run the rated result belongs to, read off the result.")
@@ -1585,13 +1555,7 @@ class CalibrationRating(DurableDocumentModel):
             "relayed names the agent beside the person."
         ),
     )
-    id: str = Field(
-        default_factory=lambda data: _derived_rating_id(data),
-        description=(
-            "Derived from (result_id, rubric_dim, rater, rater_kind): one rating per rater, per kind of rater, per "
-            "dimension per result."
-        ),
-    )
+    id: str = Field(default="")
     scale: RubricScale = Field(description="The dimension's scale on the rated result, read off the judge's score.")
     score: int = Field(
         strict=True, description="1-5 on the ordinal scale; 1 (pass) or 0 (fail) on pass/fail. A bool is not a score."
@@ -1644,18 +1608,10 @@ class CalibrationRating(DurableDocumentModel):
         ),
     )
 
-    @field_validator("doc_type")
-    @classmethod
-    def check_doc_type(cls, v: str) -> str:
-        """Reject documents loaded into the wrong model class."""
-        if v != "calibration_rating":
-            raise ValueError(f"doc_type must be 'calibration_rating', got '{v}'")
-        return v
-
     @property
     def label_key(self) -> LabelKey | None:
         """The output and criterion this label holds for, or None when the rated score carried no key."""
-        return _label_key_halves(self.output_fingerprint, self.criterion_fingerprint, "calibration rating")
+        return _label_key_halves(self.output_fingerprint, self.criterion_fingerprint, self.called)
 
     @property
     def labelled_by(self) -> LabelledBy:
@@ -1664,44 +1620,21 @@ class CalibrationRating(DurableDocumentModel):
             return "person"
         return "confirmed_draft" if self.confirmed_draft is not None else "agent"
 
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Self:
-        """The stored read, which states why a rating written before durable v15.1 carries no rated content.
-
-        A rating stored at durable v15.0 (by ``.25``, or by a build that did not know the field) carries neither
-        ``rated`` nor ``rated_withheld``; it is read with ``rated_withheld`` set to
-        :data:`RATING_WRITTEN_BEFORE_CONTENT`. A rating at v15.1 or later that carries neither is refused as drift,
-        a later major's first minor (v16.0) included: only v15.0 predates the field.
-
-        :param data: The stored document, as the store returned it.
-        :return: The rating.
-        :raises ValidationError: As :meth:`~threetears.evals.schema.base.CoreDocumentModel.from_dict`.
-        """
-        if (
-            isinstance(data, Mapping)
-            and "rated" not in data
-            and "rated_withheld" not in data
-            and data.get("schema_version") == DURABLE_BASELINE_VERSION
-            and data.get("schema_minor", 0) == 0
-        ):
-            data = {**data, "rated_withheld": RATING_WRITTEN_BEFORE_CONTENT}
-        return super().from_dict(data)
-
     @model_validator(mode="after")
-    def _score_on_scale_and_id_derived(self) -> CalibrationRating:
+    def _score_on_scale_and_id_derived(self) -> Self:
         """Refuse a score its scale cannot hold, half a label key, rated content that is not what the key says or
         not stated either way, half a relay record or one on an agent's rating, and an id that is not the one its
         fields derive."""
         low, high = SCALES[self.scale].scores
         if not low <= self.score <= high:
             raise ValueError(f"score {self.score!r} is not on the {self.scale} scale of {self.rubric_dim!r}")
-        key = _label_key_halves(self.output_fingerprint, self.criterion_fingerprint, "calibration rating")
+        key = _label_key_halves(self.output_fingerprint, self.criterion_fingerprint, self.called)
         self._check_rated(key)
         self._check_relayed()
-        derived = _calibration_rating_id(self.result_id, self.rubric_dim, self.rater, self.rater_kind)
+        derived = _rating_id(self.id_prefix, *(getattr(self, name) for name in self.identified_by))
         if self.id != derived:
             raise ValueError(
-                f"id {self.id!r} is not the one (result_id, rubric_dim, rater, rater_kind) derive ({derived!r}): a rating "
+                f"id {self.id!r} is not the one ({', '.join(self.identified_by)}) derive ({derived!r}): a rating "
                 "under another id would stand beside the rater's own rating of the same thing instead of replacing it"
             )
         return self
@@ -1735,7 +1668,7 @@ class CalibrationRating(DurableDocumentModel):
         """
         if (self.rated is None) == (self.rated_withheld is None):
             raise ValueError(
-                "a calibration rating carries what was rated (rated) or says why it does not (rated_withheld), "
+                f"a {self.called} carries what was rated (rated) or says why it does not (rated_withheld), "
                 f"exactly one of them; this one sets {'both' if self.rated is not None else 'neither'}"
             )
         rated = self.rated
@@ -1763,6 +1696,146 @@ class CalibrationRating(DurableDocumentModel):
                 "the rated criterion's fingerprint is not the rating's criterion_fingerprint: the content is not the "
                 "question the rater answered"
             )
+
+
+class CalibrationRating(_RatingDocument):
+    """A rater's score for one judged dimension of one result — a person's, or an agent's.
+
+    A person's is the human side of judge calibration. Only a person's rating is agreement with people; an agent's (``rater_kind="agent"``) is stored and listed,
+    never paired with the judge (:func:`threetears.evals.analysis.judge_agreement`).
+
+    A standalone document, never embedded on the result: a rating is written after the run, by
+    someone who is not the run, and a result is a measurement the engine does not rewrite to add an
+    opinion about it. The judge's side is never copied here. Agreement pairs this score with the
+    score the result carries for the same dimension when it is read, so a re-judged result is
+    compared with the judge that now scores it, and a rating cannot drift from the judge it claims
+    to be read against.
+
+    Written through :func:`threetears.evals.run.rate_result`, which reads the result first: the
+    run, the scale and the existence of a judge score to calibrate are taken from it, never from
+    the caller. Read by the bundle (``AnalysisContextBundle.judge_agreement``) and by a reporter
+    run's calibration read, both through :func:`threetears.evals.analysis.judge_agreement`.
+
+    One per ``(result, dimension, rater, rater_kind)``: the ``id`` is derived from the four, and a stored
+    id that disagrees with its own fields is refused.
+
+    **Also bound to what was read** (#628): ``output_fingerprint`` and ``criterion_fingerprint`` are the
+    :class:`LabelKey` of the judge score it rates, copied from that score when the rating is written. The key
+    is a second address, not a second identity — the id stays the result's — and it is what lets the label hold
+    for every judgement of a byte-identical output on the same criterion: a judge reading another result, in
+    another run, whose evidence is the same, and a frozen judge case looked up by the key
+    (``EvalStorage.query_calibration_ratings(label_key=...)``). A rating of a score that carries no label key
+    carries none either, and is read by its result alone.
+
+    **Durable, and carrying what was rated** (durable v15.1). A rating is what people author: it outlives every core
+    baseline reset, which deletes the run, result and trace it was given on. So it carries the content it rated
+    (``rated``, proven against its label key), from which a judge case is frozen with no result read
+    (``freeze_judge_cases(from_labels=True)``); ``run_id`` and ``result_id`` are provenance, and may dangle. When the
+    content cannot be rebuilt (a template edited after the run, a score with no label key), the person's judgment
+    is still stored, with ``rated_withheld`` saying why, and every reader that rebuilds cases from labels names it.
+
+    **A person's rating relayed for them says who relayed it** (durable v16.1). A person's verdicts often reach the
+    store through someone else, an agent or a host's import, rather than the person's own write. Such a rating carries
+    ``collected_by`` (the caller the host attested for that person, through ``EvalHost.attests_person``) and
+    ``source`` (where the person gave it), so it reads as a person's and still names the
+    caller that put it there. An agent's rating carries neither: it is its writer's own.
+    """
+
+    identified_by: ClassVar[tuple[str, ...]] = ("result_id", "rubric_dim", "rater", "rater_kind")
+    id_prefix: ClassVar[str] = "rating"
+    called: ClassVar[str] = "calibration rating"
+
+    doc_type: Literal["calibration_rating"] = "calibration_rating"
+    id: str = Field(
+        default_factory=lambda data: _derived_rating_id(
+            CalibrationRating.id_prefix, CalibrationRating.identified_by, data
+        ),
+        description=(
+            "Derived from (result_id, rubric_dim, rater, rater_kind): one rating per rater, per kind of rater, per "
+            "dimension per result."
+        ),
+    )
+
+    @field_validator("doc_type")
+    @classmethod
+    def check_doc_type(cls, v: str) -> str:
+        """Reject documents loaded into the wrong model class."""
+        if v != "calibration_rating":
+            raise ValueError(f"doc_type must be 'calibration_rating', got '{v}'")
+        return v
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Self:
+        """The stored read, which states why a rating written before durable v15.1 carries no rated content.
+
+        A rating stored at durable v15.0 (by ``.25``, or by a build that did not know the field) carries neither
+        ``rated`` nor ``rated_withheld``; it is read with ``rated_withheld`` set to
+        :data:`RATING_WRITTEN_BEFORE_CONTENT`. A rating at v15.1 or later that carries neither is refused as drift,
+        a later major's first minor (v16.0) included: only v15.0 predates the field.
+
+        :param data: The stored document, as the store returned it.
+        :return: The rating.
+        :raises ValidationError: As :meth:`~threetears.evals.schema.base.CoreDocumentModel.from_dict`.
+        """
+        if (
+            isinstance(data, Mapping)
+            and "rated" not in data
+            and "rated_withheld" not in data
+            and data.get("schema_version") == DURABLE_BASELINE_VERSION
+            and data.get("schema_minor", 0) == 0
+        ):
+            data = {**data, "rated_withheld": RATING_WRITTEN_BEFORE_CONTENT}
+        return super().from_dict(data)
+
+
+class UnitRating(_RatingDocument):
+    """A rater's score for a unit dimension's verdict on one unit of one result (durable v17.19, #1566).
+
+    A template's unit dimension (``EvalTemplate.unit_rubric``) is judged once per unit of the result's cut, and this is
+    the human side of that judgement: ``rubric_dim`` names the unit dimension and ``unit`` the unit, by its index in
+    the cut (``Segment.unit``). Every other field is a :class:`CalibrationRating`'s and means what it means there: what
+    was rated is what the judge read of that unit (:func:`~threetears.evals.kernel.unit_rubric.unit_judge_evidence`).
+
+    One per ``(result, dimension, unit, rater, rater_kind)``, so one person's labels of two units of a result stand
+    beside each other. **Always bound to what was read**: its label key is required, and it pairs with a judge's score
+    only of that very text (:func:`~threetears.evals.analysis.agreement.unit_judge_agreement`), never by its index alone.
+
+    Written through :func:`threetears.evals.run.ratings.rate_unit`. A document type of its own, which no read of
+    calibration ratings returns: agreement on whole results, a prediction-powered estimate and a judge case frozen from
+    labels read none of these.
+    """
+
+    identified_by: ClassVar[tuple[str, ...]] = ("result_id", "rubric_dim", "unit", "rater", "rater_kind")
+    id_prefix: ClassVar[str] = "unit-rating"
+    called: ClassVar[str] = "unit rating"
+
+    doc_type: Literal["unit_rating"] = "unit_rating"
+    id: str = Field(
+        default="",
+        description=(
+            "Derived from (result_id, rubric_dim, unit, rater, rater_kind): one rating per rater, per kind of rater, "
+            "per unit per dimension per result."
+        ),
+    )
+    unit: int = Field(ge=0, description="The unit rated, by its index in the result's cut (`Segment.unit`, from 0).")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _id_from_its_fields(cls, data: Any) -> Any:
+        """Give a rating built without an ``id`` the one its fields derive; a stored one keeps its own, which is checked."""
+        if isinstance(data, Mapping) and "id" not in data:
+            return {**data, "id": _derived_rating_id(cls.id_prefix, cls.identified_by, data)}
+        return data
+
+    @model_validator(mode="after")
+    def _bound_to_what_was_read(self) -> Self:
+        """Refuse a unit's rating with no label key: an index names no text, so only the key says which unit it is of.
+
+        :raises ValueError: That.
+        """
+        if self.label_key is None:
+            raise ValueError("a unit rating carries the label key of the judge's score of that unit, and this has none")
+        return self
 
 
 # =============================================================================
@@ -3196,6 +3269,16 @@ class EvalTestCase(DurableDocumentModel):
             "it tells a case nobody edited, whose corpus moved (a relabelled stratum included), from one an operator "
             "changed. In no digest pre-image and no identity key. None for a case no seed wrote, a judge case (whose "
             "`content_hash` is what was seeded), and one seeded before `.32`."
+        ),
+    )
+    judged_per_unit: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "For an authored judge case: its criterion is a unit dimension's (`EvalTemplate.unit_rubric`) and its "
+            "output one unit, so what a judge shows on it is how it reads a unit, and is never read as how it reads a "
+            "whole output. Set when the case is written and never after, and part of its `content_hash` and id where "
+            "True. Left out where False: every other case, which digests as it did."
         ),
     )
     carried_from: str | None = Field(
@@ -6971,7 +7054,9 @@ class ClaimEvidence(CoreShapeModel):
     """What a cell's claims are listed from and graded against, as its kind rendered it.
 
     Stored on the cell's trace (:attr:`EvalTrace.claim_evidence`), beside its judge evidence and never in it, so no
-    rubric label key reads it. The case's key facts are not here: the engine reads them off the case.
+    per-cell dimension's judge or label key reads it. A unit dimension's judge reads its segments and
+    :attr:`unit_material` (:func:`~threetears.evals.kernel.unit_rubric.unit_judge_evidence`). The case's key facts are
+    not here: the engine reads them off the case.
 
     **What is provenance here, in one place.** A document's text map, and the record of the maps' drop, are a host's
     provenance and decide nothing: :attr:`DOCUMENT_PROVENANCE` names a document's provenance fields,
@@ -6979,6 +7064,9 @@ class ClaimEvidence(CoreShapeModel):
     it, and :meth:`without_maps` as it is stored where its maps would not fit. Every reader that sets provenance aside
     (the evidence digest, the claims payload's size and the trace's cap, the documents' cap, a re-cut's comparison)
     reads it through these, so a provenance field added later is set aside everywhere at once.
+
+    :attr:`unit_material` is not provenance: a unit dimension's judge is graded on it. But no claims call reads it, so
+    no digest of what a claim was graded on does either; it is stored, so every cap decision counts it.
     """
 
     model_config = _CLAIM_RECORD
@@ -7007,6 +7095,16 @@ class ClaimEvidence(CoreShapeModel):
         description="The run's own record (a play order, a game state), host-shaped, for a host's reading of session "
         "claims against it: stored as written, read by no prompt and by nothing in the engine.",
     )
+    unit_material: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="What a unit dimension's judge (`EvalTemplate.unit_rubric`) must know of this cell beside its case "
+        "material, such as what the candidate looked up: one text for the whole cell, joined to the end of the "
+        "case material in every unit's call (`unit_judge_evidence`), as written. Give it whole and never cut by unit: "
+        "a unit that tells another unit's story is caught only by a judge shown both. No per-cell judge and no claims "
+        "call reads it, so it moves no claim grade's digest; it counts towards CLAIM_TRACE_BYTES. None (left out): "
+        "the judge reads the case material alone.",
+    )
     maps_dropped: bool = Field(
         default=False,
         exclude_if=lambda value: not value,
@@ -7015,6 +7113,11 @@ class ClaimEvidence(CoreShapeModel):
         "everything else at the caps, so its drop costs no grade, web check or reading, and is recorded here and on "
         "each tally (`ClaimTally.maps_dropped`), which a report names as a caveat. Left out while False.",
     )
+
+    @field_validator("unit_material", mode="after")
+    @classmethod
+    def _unit_material_not_blank(cls, text: str | None) -> str | None:
+        return None if text is None else _not_blank(text, "a cell's unit material")
 
     @model_validator(mode="after")
     def _units_numbered_and_documents_capped(self) -> Self:
@@ -7069,21 +7172,23 @@ class ClaimEvidence(CoreShapeModel):
     def provenance_free(self) -> dict[str, Any]:
         """This evidence as every digest reads it: its JSON dump without its documents' provenance
         (:attr:`DOCUMENT_PROVENANCE`) and without the record of the maps' drop, so a map added, fixed or dropped moves
-        no digest.
+        no digest; and without :attr:`unit_material`, which no claims call reads.
 
         :return: The dump.
         """
-        return self.model_dump(mode="json", exclude_none=False, exclude=self._provenance())
+        return self.model_dump(mode="json", exclude_none=False, exclude=self._outside_the_digest())
 
     def measured(self) -> dict[str, Any]:
         """This evidence as every cap decision measures it: as it would be stored with its maps dropped, its documents
         without their provenance and the record of a drop counted as written, whether or not one is. A decision so
         reserves the record's bytes, and a stored payload (maps dropped, the drop recorded) is never larger than the
-        size it was decided at; evidence with maps and without them is decided alike.
+        size it was decided at; evidence with maps and without them is decided alike. The unit material is counted
+        where the cell has one: it is stored beside the rest.
 
         :return: The dump the decision measures.
         """
-        return {**self.provenance_free(), "maps_dropped": True}
+        material = {} if self.unit_material is None else {"unit_material": self.unit_material}
+        return {**self.provenance_free(), **material, "maps_dropped": True}
 
     def _carries_provenance(self) -> bool:
         """Whether any document holds a provenance field (:attr:`DOCUMENT_PROVENANCE`) set."""
@@ -7093,9 +7198,14 @@ class ClaimEvidence(CoreShapeModel):
             for name in self.DOCUMENT_PROVENANCE
         )
 
-    def _provenance(self) -> dict[str, Any]:
-        """The dump's exclusion of every provenance field: each document's, and the record of the maps' drop."""
-        return {"documents": {"__all__": set(self.DOCUMENT_PROVENANCE)}, "maps_dropped": True}
+    def _outside_the_digest(self) -> dict[str, Any]:
+        """The dump's exclusion of what no claim is graded on: each document's provenance, the record of the maps' drop,
+        and the unit material."""
+        return {
+            "documents": {"__all__": set(self.DOCUMENT_PROVENANCE)},
+            "maps_dropped": True,
+            "unit_material": True,
+        }
 
 
 def _spans_beside_ids(ids: tuple[str, ...], spans: tuple[TextSpan | None, ...]) -> None:
@@ -8391,7 +8501,8 @@ class EvalTrace(CoreDocumentModel):
         read = stored_read(info)
         if read:
             # A stored trace is held to what every build stored it under: without its provenance, which a build before
-            # the maps measured without too (it kept them unread). It is read as stored, maps and all, never refused
+            # the maps measured without too (it kept them unread), and without its unit material, which the write
+            # that stored it counted. It is read as stored, maps and all, never refused
             # for them and never changed: only a write decides a drop (stored_claim_evidence), with the reservation.
             held = self._claims_bytes(None if self.claim_evidence is None else self.claim_evidence.provenance_free())
         else:
@@ -10025,6 +10136,7 @@ __all__ = [
     "AsyncDeliveryStatus",
     "AsyncExternalSpend",
     "CalibrationRating",
+    "UnitRating",
     "CassetteDeliveryOutcome",
     "CassetteKey",
     "CassetteSeam",

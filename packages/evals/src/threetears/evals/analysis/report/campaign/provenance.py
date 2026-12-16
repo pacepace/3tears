@@ -418,7 +418,9 @@ def _rubric_sentences(bundle: AnalysisContextBundle) -> list[str]:
             criterion.results_needed or criterion.min_results,
         )
         dims = by_judge.setdefault(key, [])
-        if (dim := judged_name(tier.rubric_dim)) not in dims:
+        # A unit dimension's says so: the same dimension asked of whole outputs is calibrated apart.
+        dim = judged_name(tier.rubric_dim) + (" (each unit)" if tier.per_unit else "")
+        if dim not in dims:
             dims.append(dim)
     said = []
     for (judge, none_yet, more), dims in by_judge.items():

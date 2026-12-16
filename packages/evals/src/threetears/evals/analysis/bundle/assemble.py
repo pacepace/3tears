@@ -48,11 +48,12 @@ from threetears.evals.analysis.agreement import (
     judge_self_agreement,
     inter_judge_agreement,
     person_scores_by_result,
+    unit_judge_agreement,
 )
 from threetears.evals.analysis.judge_drift import judge_drift
 from threetears.evals.analysis.judge_noise import with_rescore_noise
 from threetears.evals.analysis.revisions import refuse_pooled_revisions
-from threetears.evals.analysis.judge_profiles import judged_ratings, judges_tiers
+from threetears.evals.analysis.judge_profiles import judged_ratings, judged_unit_ratings, judges_tiers
 from threetears.evals.analysis.arms import arm_names
 from threetears.evals.analysis.contention import (
     withheld_latency,
@@ -97,6 +98,7 @@ from threetears.evals.kernel.metrics import (
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.models import (
     CalibrationRating,
+    UnitRating,
     EvalResult,
     MeasureDeclaration,
     replicate_of,
@@ -285,6 +287,11 @@ class CampaignReadStore(Protocol):
     ) -> list[CalibrationRating]:
         """Every calibration rating within a scope, or of the results of any of several runs, oldest first, in one read
         — unpaged."""
+        ...
+
+    def query_unit_ratings(self, scope_id: str, /) -> list[UnitRating]:
+        """Every unit rating within a scope, oldest first, in one read: what people said of the units a unit
+        dimension's judge scored, asked only where one scored any."""
         ...
 
     def query_insights(self, scope_id: str, /, *, subject_id: str) -> list[EvalInsight]:
@@ -755,7 +762,10 @@ def _assembled(
     # leaves undetermined reads its tier from the stored profile of that very judge and criterion when the profile
     # decides one (#628); the entry names the profile, so the tier is never presented as the campaign's own, and the
     # profile's identity is in the fingerprint's pre-image with it.
-    tiers = judges_tiers(storage, scope_id, runs, results, ratings=ratings, templates=templates)
+    unit_ratings = judged_unit_ratings(storage, scope_id, results)
+    tiers = judges_tiers(
+        storage, scope_id, runs, results, ratings=ratings, unit_ratings=unit_ratings, templates=templates
+    )
     # Each claim criterion's judge check: the latest closed read over the campaign of the criterion its grades were
     # made under, read once; the reads it stands on are in the fingerprint's pre-image, as a consulted profile is.
     # Asked only where a member run's template declares a claim criterion: a bundle grading no claims has no judge of
@@ -883,6 +893,7 @@ def _assembled(
         # calibrates a judge the bundle does not otherwise read — unless it labels an output a member's judge
         # scored (#628), which `judged_ratings` reads too.
         judge_agreement=judge_agreement(ratings, results),
+        unit_judge_agreement=unit_judge_agreement(unit_ratings, results) if unit_ratings else None,
     )
     # The judge's reliability, before anything judged is summarised: every judged reading carries the
     # tier these two agreements decide for the judges that served it.
@@ -1192,6 +1203,7 @@ def _assembled(
         results=read,
         cases=case_facts,
         ratings=ratings,
+        unit_ratings=unit_ratings,
         tiers=tiers,
         # Every insight read as of the cutoff, before the cap on how many the bundle carries.
         insights=ledger,

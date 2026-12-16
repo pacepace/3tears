@@ -150,7 +150,7 @@ def test_an_arm_stands_on_the_judges_that_scored_its_units() -> None:
     run = make_eval_run(status="completed", candidate_model=_GOOD, template_id="tpl")
     result = _result(run, _GOOD, 0, _units(1, 0, None))
 
-    assert unit_judge_keys(result, _DIM) == [JudgeKey(_DIM, "pass_fail", "judge-a", _CONFIG, None, None)]
+    assert unit_judge_keys(result, _DIM) == [JudgeKey(_DIM, "pass_fail", "judge-a", _CONFIG, None, None, per_unit=True)]
 
 
 def test_the_unit_judge_s_criterion_and_tier_are_read_and_its_rate_stands_on_the_tier_measured_for_it() -> None:
@@ -160,7 +160,7 @@ def test_the_unit_judge_s_criterion_and_tier_are_read_and_its_rate_stands_on_the
     template = make_template(id="tpl", unit_rubric=[dim], created_at=_BEFORE, updated_at=_BEFORE)
     run = make_eval_run(status="completed", candidate_model=_GOOD, template_id="tpl")
     results = [_result(run, _GOOD, case, _units(1, 0)) for case in range(3)]
-    key = JudgeKey(_DIM, "pass_fail", "judge-a", _CONFIG, None, None)
+    key = JudgeKey(_DIM, "pass_fail", "judge-a", _CONFIG, None, None, per_unit=True)
 
     criteria = judged_criteria([run], {run.id: results}, {"tpl": template})
     tiers = judges_tiers(
@@ -173,7 +173,7 @@ def test_the_unit_judge_s_criterion_and_tier_are_read_and_its_rate_stands_on_the
     )
     _, measures = _read({_GOOD: [_units(1, 0)] * 3}, tiers=[_calibrated(key)])
 
-    assert criteria[key] == judge_criterion_digest(_DIM, "pass_fail", dim)
+    assert criteria[key] == judge_criterion_digest(_DIM, "pass_fail", dim, per_unit=True)
     assert [judge_key_of(tier) for tier in tiers] == [key]
     ((arm,),) = [measure.arms for measure in measures if measure.name == _DIM]
     assert arm.evidence_tier == "calibrated"
@@ -215,6 +215,7 @@ def _calibrated(key: JudgeKey) -> JudgeEvidenceTier:
         judge_model=key.judge_model,
         judge_config_id=key.judge_config_id,
         judge_temperature=key.judge_temperature,
+        per_unit=key.per_unit,
         tier="calibrated",
         calibration=TierCriterion(
             state="met",

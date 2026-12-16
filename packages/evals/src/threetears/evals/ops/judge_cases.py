@@ -250,6 +250,11 @@ class JudgeCaseEntry(EvalBaseModel):
     test_case_id: str = Field(description="The case's id: what a case set lists, and what case_set_mint takes.")
     criterion: str = Field(description="The criterion it is judged on: a rubric dim's name, or a reserved axis id.")
     scale: RubricScale = Field(description="The criterion's scale: 'pass_fail' or 'ordinal'.")
+    per_unit: bool = Field(
+        description=(
+            "Whether the case is of one unit of an output, its criterion a unit dimension's, and not of a whole output."
+        )
+    )
     authored_by: str | None = Field(
         description="Who wrote the case by hand; None for a case frozen from a stored result or a label."
     )
@@ -327,6 +332,7 @@ def judge_cases_list(host: EvalHost, template_id: str, scope_id: str) -> JudgeCa
                 test_case_id=stored.id,
                 criterion=case.dim,
                 scale=case.scale,
+                per_unit=case.per_unit,
                 authored_by=authored.author if authored is not None else None,
                 collected_by=authored.collected_by if authored is not None else None,
                 expected=case.labels[0].score if authored is not None else None,

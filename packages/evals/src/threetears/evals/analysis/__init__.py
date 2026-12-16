@@ -396,6 +396,7 @@ from threetears.evals.analysis.summary import (
     RunMeasureSummary,
     StratumSummary,
     UNPRICED,
+    UnitDimensionSummary,
     dollars_text,
     summarize_run,
 )
@@ -473,6 +474,7 @@ __all__ = [
     "JudgeGrade",
     "RunMeasureSummary",
     "StratumSummary",
+    "UnitDimensionSummary",
     "MeasureLine",
     "MeasureState",
     "ProviderUnits",
