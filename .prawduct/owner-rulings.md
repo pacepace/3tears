@@ -405,3 +405,5 @@ older than 0.113.0 refuses the manifest. Owner: "Yes to both please".
 
 **2026-12-16 (the memo declaration rides #1558).** The enforcement-scan memo declaration reaches develop through #1558,
 the test-speed PR, not on its own. Owner: "Yes to all recs".
+
+**2026-12-09 (evening).** On #1463: testament confirmed that a forkserver `ProcessPoolExecutor` cannot be made cacheable (its children are forked by a server over a unix socket), and the supported route is an in-process mode for tests whose subject is not the worker. Owner: "that's fine -- we should just mark tests uncacheable to avoid the noise." So tests that reach the copy's worker process are declared uncacheable, with a why, in place of building an in-process mode for them. One `site` entry in `.testament.toml` naming the worker start function covers every such test (testament's `site` route), so they read `declared` and stop being reported as a cause. CLAUDE.md's "never edit `.testament.toml`" is about getting past a pool that gave no verdict; this declaration is the owner's ask, not a workaround.
