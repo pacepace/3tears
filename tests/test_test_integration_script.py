@@ -1048,6 +1048,8 @@ class TestTheYugabyteDBSuitesRunWhereTheChangeReachesTheDatabase:
             pytest.param("packages/nats/tests/integration/test_new.py", id="an-integration-directory"),
             pytest.param("packages/evals/tests/test_marked_elsewhere.py", id="an-integration-mark-elsewhere"),
             pytest.param("tests/pg_template.py", id="the-template-harness"),
+            pytest.param("docker/testament.Dockerfile", id="the-pools-image"),
+            pytest.param("scripts/check-test-services.sh", id="the-images-service-check"),
         ],
     )
     def test_a_change_reaching_the_database_runs_both(self, repo: Path, changed: str) -> None:

@@ -447,3 +447,26 @@ def test_a_modules_first_import_is_not_counted_and_the_rest_of_the_turn_is(pytes
     assert "FAILED test_subject.py::test_a_turn_that_holds_the_loop_after_its_first_imports" in out
     assert "held by: test_subject.hold_the_loop_with_cpu" in out
     assert re.search(r"\(0\.2\d\d s more went to first imports, not counted\)", out), out
+
+
+_WARNED = """
+import warnings
+
+
+async def test_the_warning_names_this_file():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        import warns_its_importer  # noqa: F401
+    assert [warning.filename for warning in caught] == [__file__]
+"""
+
+
+def test_a_warning_a_module_raises_for_its_importer_names_the_importer(pytester: pytest.Pytester) -> None:
+    """Flips if timing first imports puts a frame between a module and its importer: a ``stacklevel=2`` deprecation
+    raised on import then named the timer's file, and a consumer's filter on its own module stopped matching."""
+    _host_at(pytester, 1.0)
+    pytester.makepyfile(
+        warns_its_importer="import warnings\n\nwarnings.warn('moved', DeprecationWarning, stacklevel=2)\n",
+        test_subject=_WARNED,
+    )
+    pytester.runpytest_subprocess(*_PLUGIN, "-q", "-p", "no:randomly").assert_outcomes(passed=1)

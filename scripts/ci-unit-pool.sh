@@ -91,7 +91,7 @@
 #
 # THE YUGABYTEDB RUNS (`run integration_yugabyte`, `run integration_yugabyte_timing`; the same outputs and
 # classification):
-#   testament run --suite <suite> --fresh --no-fallback --json=summary
+#   testament run --suite <suite> --fresh --no-cache --no-fallback --json=summary
 # The manifest's integration suite and its speed tests again on YugabyteDB, the boundary's suites: ci.yml's `yugabyte`
 # job on a pull request into develop or main, and yugabyte-nightly.yml over develop and evals/main. No selection: the
 # suites' own expressions over their default_selection (packages/ and tests/) are what test-integration.sh's paths
@@ -99,10 +99,9 @@
 # (tests/enforcement/test_integration_suite_selection.py). No --changed-since either: the boundary runs every area of
 # the suites, where the per-merge gate (scripts/test-integration.sh) runs only those a change reaches. The timing
 # suite is `exclusive`, so no quiet runner ends it
-# `runners_loaded` (no verdict), as for loop_timing. Two differences from the unit and loop_timing runs:
-# - the cache stays on (no --no-cache): neither run is a required check, and a nightly over a ref that has not moved
-#   would otherwise spend the suite's whole cost (tens of thousands of test-seconds) to learn what the last night
-#   already did; testament keys a served result by the tree it ran on.
+# `runners_loaded` (no verdict), as for loop_timing. Every run is the suites' whole cost (tens of thousands of
+# test-seconds), whether or not the ref moved: the manifest declares them uncacheable, their services being outside the
+# tree. One difference from the unit and loop_timing runs:
 # - `unreachable` exits 1, not 0: GitHub's runners have no YugabyteDB, so nothing falls back, and a job that took no
 #   verdict is red (not measured), never a pass.
 #
@@ -351,10 +350,6 @@ pool_run() {
             heading="### integration_yugabyte_timing (testament pool, on YugabyteDB, each batch alone on a quiet runner)"
             ;;
     esac
-    # the YugabyteDB suites keep the cache (THE YUGABYTEDB RUNS, above)
-    case "$name" in
-        integration_yugabyte*) options=(--fresh --no-fallback --json=summary) ;;
-    esac
     for attempt in 1 2; do
         code=0
         if [ "$name" = default ]; then
@@ -449,7 +444,7 @@ run() {
     esac
 }
 
-# --- what happened, on the run's page: counts, error, and each failing test
+# --- what happened, on the run's page: counts, error, and each failing or flaky test
 report() {
     python3 - "$1" "$2" <<'PY'
 import json, os, sys
@@ -477,6 +472,15 @@ if d is not None:
         lines.append(f"- `{i['id']}` {i['outcome']} on {i.get('runner')}: {last}")
         title = i["id"].replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
         print(f"::error title={title}::{last.replace('%', '%25')}")
+    # a test that failed, then passed on its retry: the run is a pass, and each one is named with its first failure,
+    # so whoever opened the pull request learns of a race it brought
+    for i in (r.get("flaky") or [])[:50]:
+        text = (i.get("message") or "").strip().splitlines() or [""]
+        said = [t[1:].strip() for t in text if t.startswith("E ")]
+        last = (said[0] if said else text[-1])[:300]
+        lines.append(f"- `{i['id']}` {i.get('first_outcome')} on {i.get('runner')}, then passed on its retry: {last}")
+        title = i["id"].replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
+        print(f"::warning title={title}::failed, then passed on its retry: {last.replace('%', '%25')}")
 summary = os.environ.get("GITHUB_STEP_SUMMARY")
 if summary:
     with open(summary, "a") as f:

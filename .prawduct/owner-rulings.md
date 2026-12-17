@@ -390,3 +390,18 @@ round with `--force`, the 3 reds recorded as develop's, or hold the PR until #14
 testament with advice on test caching that we can fold in to the existing test PR". The issue is #1567 (lazy package
 roots for `threetears.evals.schema` and `threetears.evals.kernel.host`); the PR is #1558. The wider test-caching sweep
 still follows #1558's landing (owner, the same day).
+
+**2026-12-13 (cacheability: testament guide, CPU override)** (of six asks; the other four are the evals line's). The owner
+said "yes to all recommendations, but the testament block should at least go in testing.md". (2) testament's
+agent-instructions block goes into `docs/testing.md`, the repo's own additions kept (tests run through the scripts,
+which hand off to testament; the no-verdict rule), not into `CLAUDE.md`. (3) `effective_cpu_count()` reads a
+`THREETEARS_CPUS` override before the cgroup quota, and `.testament.toml`'s `env` sets it, so the cgroup read stops
+blocking test caching. This amends the 2026-12-10 ruling's "product code ... do not change for it", for this one
+variable.
+
+**2026-12-15 (the testament memo grant).** When the pool runs the testament release carrying #1586, `.testament.toml`
+gains `[cache] memo = [".cache/enforcement-scans/**"]`, and the memo class is granted. From then on a testament client
+older than 0.113.0 refuses the manifest. Owner: "Yes to both please".
+
+**2026-12-16 (the memo declaration rides #1558).** The enforcement-scan memo declaration reaches develop through #1558,
+the test-speed PR, not on its own. Owner: "Yes to all recs".

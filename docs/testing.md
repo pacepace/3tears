@@ -100,7 +100,7 @@ Docker daemon itself, which the pool's image has none of, and `secrets` one that
 credential, which never ships to a runner; both run on this machine
 (`tests/enforcement/test_docker_marker.py` and `test_secrets_marker.py` hold them to it). A
 `-m` given to `test.sh` narrows that selection: testament sends `-m "(<manifest's>) and
-(<yours>)"`. The manifest is `fallback = "pool-only"` (testament 0.45.1 or later): when the pool
+(<yours>)"`. The manifest is `fallback = "pool-only"`: when the pool
 can't take a run, it exits 2 naming the key instead of running the suite on your machine.
 
 `-x`, `--maxfail`, `--lf`, `--ff`, `--sw` and `-n` need one local pytest process, and `-s`,
@@ -155,7 +155,7 @@ pool. Testament names the cause:
   the pool;
 - `machine_not_set_up`: this machine has no key; `unauthorized` or `revoked`: its key was revoked;
 - `bad_manifest` with "a key it doesn't know may need a newer one": this machine's testament is
-  older than 0.45.1.
+  older than this manifest needs (above); upgrade it.
 
 `testament run --probe` and `testament status` say whether the pool answers.
 
@@ -197,7 +197,7 @@ to the shards or a GitHub runner: with the pool down a release waits for it (`do
   `TESTAMENT_OFF_REASON="no pool here" ./scripts/ci-unit-tests.sh`, and the rest of `check-all.sh`'s
   steps by hand (`lint.sh`, `typecheck.sh`, `test-mcp-floor.sh -q`, `test-otel-floor.sh -q`,
   `test-sidecar.sh`).
-- With testament installed but not enrolled, holding a revoked key, or older than 0.45.1, every
+- With testament installed but not enrolled, holding a revoked key, or older than this manifest needs, every
   run exits 2. Run named files with `TESTAMENT=off TESTAMENT_OFF_REASON="..."`, or upgrade (above)
   and enrol (`testament login --console <the pool's console address>`).
 
@@ -373,10 +373,10 @@ verdict, since GitHub's runners have no YugabyteDB to stand in when the pool can
 
 Each runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
 `run integration_yugabyte_timing` whatever the first ended: `testament run --suite <suite> --fresh
---no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
-`test-integration.sh`'s paths do, every area of it (no `--changed-since`). Two differences from the unit route: the cache stays on, so a ref
-that has not moved since the last night is served its tree's result rather than spending the
-suite's whole cost again; and a run the pool gives no verdict (lost, or `runners_loaded` for the
+--no-cache --no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
+`test-integration.sh`'s paths do, every area of it (no `--changed-since`). Each run is the suites'
+whole cost, whether or not the ref moved: the manifest declares them uncacheable, since their services are outside the
+tree. Unlike the unit route, a run the pool gives no verdict (lost, or `runners_loaded` for the
 timing suite) is red, not measured, never a pass, since nothing falls back.
 
 ### The pinned clock

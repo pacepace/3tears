@@ -195,10 +195,10 @@ names, so the walk imports them under the fake clock (brookstalley/testament#160
   | `kernel.host`: `EvalHost` | 89 | 5 |
   | `schema`: `current_cell_identity` | 27 | 3 |
   | `schema`: `ExternalSpend` | 27 | 3 |
-  | `schema`: `RubricDim` (in `schema/models.py`) | 27 | 21 |
+  | `schema`: `RubricDim` (in `packages/evals/src/threetears/evals/schema/models.py`) | 27 | 21 |
 
 - **What it does not do:** our own evals tests barely move (a commit of the last 30 days touches 70.6% of test files,
-  70.3% after, estimated from import graphs), since nine in ten of them need `schema/models.py`, which holds about half
+  70.3% after, estimated from import graphs), since nine in ten of them need `packages/evals/src/threetears/evals/schema/models.py`, which holds about half
   the schema's names. Splitting that module is the larger lever, and is not this chunk.
 - **Deliverables:** `packages/evals/src/threetears/evals/schema/__init__.py`,
   `packages/evals/src/threetears/evals/kernel/__init__.py` and
@@ -207,7 +207,7 @@ names, so the walk imports them under the fake clock (brookstalley/testament#160
   for type checkers, no `__dir__` (Chunk 08's rule); the CHANGELOG entry; the change record.
 - **Acceptance:** `from <root> import <name>` works for every name in `__all__` and gives the same object as its defining
   module; importing a root alone loads none of its submodules; importing `ApparatusError` or `current_cell_identity`
-  through its root does not load `schema/models.py` (measured in a fresh interpreter); the API surface snapshot is unchanged.
+  through its root does not load `packages/evals/src/threetears/evals/schema/models.py` (measured in a fresh interpreter); the API surface snapshot is unchanged.
   Held by `packages/evals/tests/test_import_time.py` over all three roots.
 - **Import order:** checked once, not kept as a test: each of the 439 evals modules imported first in a process of its own
   (forked after the third-party packages loaded) costs about 7 CPU-minutes. No import cycle passes through `schema` or
