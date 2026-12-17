@@ -12,7 +12,7 @@ import sys
 import threading
 import tracemalloc
 from concurrent.futures.process import BrokenProcessPool
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -106,6 +106,35 @@ def _version_rows(store: SharedArrowStore, table: str, schema: pa.Schema) -> pa.
     with read_version(store.root, current.name) as mapped:
         rows = mapped.tables.get(table, schema.empty_table())
         return pa.table({name: rows[name].combine_chunks() for name in schema.names}, schema=schema)
+
+
+async def _copy_rows(store: SharedArrowStore, table: str, schema: pa.Schema) -> pa.Table:
+    """:func:`_version_rows` on a thread, for a copy of a million rows: every part's file mapped and its columns
+    combined is the test's own read, never the loop's.
+
+    **Why** (2026-12-17): on the loop, the 1,100,000 rows' read held it 0.395 s of loop-thread CPU in one turn on a
+    pool host (the 0.97.0 release's unit gate, host factor 1.00, past the loop-stall guard's 0.25 s), where a warm
+    laptop takes 8.5 ms: the parts' pages faulted in from a cold page cache. The same holds for every whole read of
+    the parts below (:func:`_parts_in_key_order`, :func:`_locator_bound`)."""
+    return await asyncio.to_thread(_version_rows, store, table, schema)
+
+
+def _parts_in_key_order(store: SharedArrowStore, table: str, key: Sequence[str], *, sorted_too: bool = False) -> None:
+    """each part of ``table`` the current version holds says it is in ``key`` order (and, ``sorted_too``, is): every
+    part read whole, so the async tests run it on a thread (:func:`_copy_rows`' why)."""
+    current = store.current
+    assert current is not None
+    for path in held_parts(store.root, current.name, table).values():
+        written = _held(path)
+        assert arrow_keys.states_key_order(written.schema, key), (table, path)
+        if sorted_too:
+            assert written.replace_schema_metadata(None).equals(_sorted(written, key)), (table, path)
+
+
+def _locator_bound(paths: Iterable[Path]) -> int:
+    """the values a key's search of every locator part in ``paths`` compares at most: ``log2`` of each part's values
+    and one probe more. Every part read whole, so the async tests run it on a thread (:func:`_copy_rows`' why)."""
+    return sum(math.ceil(math.log2(_held(path).num_rows + 1)) + 1 for path in paths)
 
 
 def _sorted(rows: pa.Table, key: Sequence[str]) -> pa.Table:
@@ -943,11 +972,7 @@ class TestAChangeFindsItsLocatorValuesByKey:
             assert current is not None
             located = held_parts(store.root, current.name, f"{_LOCATED}items")
             assert len(located) == _SCOPES
-            bound = 0
-            for path in located.values():
-                with pa.memory_map(str(path)) as source:
-                    held = pa.ipc.open_file(source).read_all().num_rows
-                bound += math.ceil(math.log2(held + 1)) + 1
+            bound = await asyncio.to_thread(_locator_bound, located.values())
             # three held items written again where they are, one new, one moved to another scope
             same = np.array([7, count // 2, count - 1])
             change = pa.concat_tables(
@@ -962,7 +987,7 @@ class TestAChangeFindsItsLocatorValuesByKey:
             assert 0 < applied.located <= change.num_rows * bound, (applied.located, change.num_rows * bound)
             # item 12 left P00 for P30, the new item landed in P10: those parts' locator alone
             assert applied.parts[f"{_LOCATED}items"] == {"P00": True, "P10": True, "P30": True}
-            assert _version_rows(store, "items", _ITEMS).num_rows == count + 1
+            assert (await _copy_rows(store, "items", _ITEMS)).num_rows == count + 1
         finally:
             await backend.close()
 
@@ -1116,12 +1141,17 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
             current = store.current
             assert current is not None
             located = held_parts(store.root, current.name, located_name)
-            unordered = _unordered(_held(located["P20"]), 7)
-            bound = sum(math.ceil(math.log2(_held(path).num_rows + 1)) + 1 for path in located.values())
-            store.publish(
-                "old-1", {located_name: Parts(Locator().located.schema, {"P20": unordered})}, base=current.name
+            # the parts' whole reads and the unordered part's write on a thread (:func:`_copy_rows`' why)
+            unordered = await asyncio.to_thread(lambda: _unordered(_held(located["P20"]), 7))
+            bound = await asyncio.to_thread(_locator_bound, located.values())
+            await asyncio.to_thread(
+                store.publish,
+                "old-1",
+                {located_name: Parts(Locator().located.schema, {"P20": unordered})},
+                base=current.name,
             )
-            assert _content(held_parts(store.root, "old-1", located_name)["P20"])[1] is False
+            old = held_parts(store.root, "old-1", located_name)["P20"]
+            assert (await asyncio.to_thread(_content, old))[1] is False
             # two held items written again where they are: one in the unordered part, one elsewhere
             same = np.array([20 * per + 3, 5 * per + 9])
             change = _items(same, _scope_names(same, per))
@@ -1134,10 +1164,10 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
             after = store.current
             assert after is not None
             files = held_parts(store.root, after.name, located_name)
-            assert all(_content(path)[1] for path in files.values())
-            repaired = _held(files["P20"])
+            assert await asyncio.to_thread(lambda: all(_content(path)[1] for path in files.values()))
+            repaired = await asyncio.to_thread(_held, files["P20"])
             assert repaired.replace_schema_metadata(None).equals(_sorted(unordered, ("value",)))
-            assert _version_rows(store, "items", _ITEMS).num_rows == count
+            assert (await _copy_rows(store, "items", _ITEMS)).num_rows == count
             # the next change finds the repaired part in order: nothing left to repair
             again = await backend.apply([ChangePage(ROWS, "items", _items(same[:1], _scope_names(same[:1], per)))])
             assert again.reordered == 0
@@ -1267,6 +1297,12 @@ def million_items() -> pa.Table:
 
 
 @pytest.fixture(scope="module")
+def million_epoched(million_items: pa.Table) -> pa.Table:
+    """the million items, every one at epoch 20 (a sync fixture: never on a test's event loop)."""
+    return million_items.append_column("epoch", pa.array(np.full(_MILLION, 20), pa.int64()))
+
+
+@pytest.fixture(scope="module")
 def new_items() -> pa.Table:
     """100,000 items the copy does not hold, each beside a held item of its scope, drawn at random."""
     places = np.sort(np.random.default_rng(5).choice(_MILLION, _NEW, replace=False))
@@ -1331,14 +1367,9 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             # a token kept or not by the changed rows' own columns: three rows rewritten in place, every column of
             # theirs compared with the held row's
             assert applied.stamped <= change.num_rows * len(_ITEMS), applied.stamped
-            held = _version_rows(store, "items", _ITEMS)
+            held = await _copy_rows(store, "items", _ITEMS)
             assert held.num_rows == _MILLION + (1 if rule.locator is not None else 2)
-            current = store.current
-            assert current is not None
-            for path in held_parts(store.root, current.name, "items").values():
-                written = _held(path)
-                assert arrow_keys.states_key_order(written.schema, rule.key)
-                assert written.replace_schema_metadata(None).equals(_sorted(written, rule.key))
+            await asyncio.to_thread(_parts_in_key_order, store, "items", rule.key, sorted_too=True)
         finally:
             await backend.close()
 
@@ -1368,18 +1399,19 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             assert 0 < written <= (2 if rule.locator is not None else 1) * landed + (1 if rule.locator else 0), (
                 applied.parts
             )
+            await asyncio.to_thread(_parts_in_key_order, store, "items", rule.key)
             current = store.current
             assert current is not None
-            for path in held_parts(store.root, current.name, "items").values():
-                assert arrow_keys.states_key_order(_held(path).schema, rule.key)
-            found = keyed_version_rows(store.root, current.name, rule, change.slice(0, 1).select(list(rule.key)))
+            found = await asyncio.to_thread(
+                keyed_version_rows, store.root, current.name, rule, change.slice(0, 1).select(list(rule.key))
+            )
             assert found.rows["n"].to_pylist() == change["n"].to_pylist()[:1]
         finally:
             await backend.close()
 
     @pytest.mark.parametrize("rule", [_BY_ITEM, _ORDINARY], ids=["located", "with-its-scope"])
     async def test_five_flagged_keys_compare_at_most_five_held_epochs(
-        self, store: SharedArrowStore, million_items: pa.Table, rule: PartRule
+        self, store: SharedArrowStore, million_items: pa.Table, million_epoched: pa.Table, rule: PartRule
     ) -> None:
         """Flips if the newer-row compare (``apply(keep_newer=True)``) reads held rows beyond the epoch at each
         replaced written row's place, searches again, or turns the older row's key away by deleting it. The five rows'
@@ -1390,8 +1422,7 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
         schema = _ITEMS.append(pa.field("epoch", pa.int64()))
         backend = await _backend(store, ("items", schema, rule))
         try:
-            held_rows = million_items.append_column("epoch", pa.array(np.full(_MILLION, 20), pa.int64()))
-            await backend.apply([ChangePage(ROWS, "items", held_rows)], whole={"items"})
+            await backend.apply([ChangePage(ROWS, "items", million_epoched)], whole={"items"})
             change = _five(rule).append_column("epoch", pa.array([12, 25, 20, 1, 1], pa.int64()))
             applied = await backend.apply([ChangePage(ROWS, "items", change)], keep_newer=True)
             width = len(rule.key)
@@ -1405,22 +1436,26 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             assert applied.stamped <= change.num_rows * len(schema), applied.stamped
             current = store.current
             assert current is not None
-            kept = keyed_version_rows(store.root, current.name, rule, change.slice(0, 1).select(list(rule.key)))
+            kept = await asyncio.to_thread(
+                keyed_version_rows, store.root, current.name, rule, change.slice(0, 1).select(list(rule.key))
+            )
             assert kept.rows["n"].to_pylist() == [million_items["n"][7].as_py()]
             assert kept.rows["epoch"].to_pylist() == [20]
-            assert _version_rows(store, "items", schema).num_rows == _MILLION + (1 if rule.locator is not None else 2)
+            assert (await _copy_rows(store, "items", schema)).num_rows == _MILLION + (
+                1 if rule.locator is not None else 2
+            )
         finally:
             await backend.close()
 
     async def test_five_flagged_keys_two_moved_compare_at_most_five_and_map_no_part_more_than_unflagged(
-        self, tmp_path: Path, million_items: pa.Table
+        self, tmp_path: Path, million_epoched: pa.Table
     ) -> None:
         """Flips if the compare of a row moving between parts (2026-12-05) searches its held part again, reads more of
         it than the epoch at the place the move already finds, or maps a part the same change unflagged does not. Five
         rows into a located million-row table, every held row at epoch 20: three written back in place (one at 12,
         turned away) and two moved to another scope's part (one at 1, turned away; one at 25, moved)."""
         schema = _ITEMS.append(pa.field("epoch", pa.int64()))
-        held_rows = million_items.append_column("epoch", pa.array(np.full(_MILLION, 20), pa.int64()))
+        held_rows = million_epoched
         moved = pa.concat_tables(
             [
                 _held_items(np.array([12]), scopes=pa.array(["P30"])),
@@ -1439,7 +1474,11 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
                 if flagged:
                     current = store.current
                     assert current is not None
-                    found = keyed_version_rows(store.root, current.name, _BY_ITEM, moved.select(["item"])).rows
+                    found = (
+                        await asyncio.to_thread(
+                            keyed_version_rows, store.root, current.name, _BY_ITEM, moved.select(["item"])
+                        )
+                    ).rows
                     places = dict(
                         zip(
                             found["item"].to_pylist(),
@@ -1448,7 +1487,7 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
                         )
                     )
                     assert places == {24: ("P00", 20), 2 * (10 * _PER + 5): ("P40", 25)}, places
-                    assert _version_rows(store, "items", schema).num_rows == _MILLION
+                    assert (await _copy_rows(store, "items", schema)).num_rows == _MILLION
             finally:
                 await backend.close()
         applied, unflagged = runs[True], runs[False]
@@ -1488,13 +1527,9 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             assert applied.matched <= matched, (applied.matched, matched)
             # every part grew: no column of one compared
             assert applied.stamped == 0, applied.stamped
-            assert _version_rows(store, "items", _ITEMS).num_rows == _MILLION + _NEW
-            current = store.current
-            assert current is not None
+            assert (await _copy_rows(store, "items", _ITEMS)).num_rows == _MILLION + _NEW
             for table, key in (("items", rule.key), (f"{_LOCATED}items", ("value",))):
-                for path in held_parts(store.root, current.name, table).values():
-                    written = _held(path)
-                    assert arrow_keys.states_key_order(written.schema, key), (table, path)
+                await asyncio.to_thread(_parts_in_key_order, store, table, key)
         finally:
             await backend.close()
 
@@ -1535,7 +1570,7 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             assert counted == (0,) * len(counted), counted
             after = _files(store, "items")
             assert after == {part: held for part, held in before.items() if part != "Q"}
-            assert _version_rows(store, "items", _ITEMS).num_rows == _MILLION
+            assert (await _copy_rows(store, "items", _ITEMS)).num_rows == _MILLION
         finally:
             await backend.close()
 
