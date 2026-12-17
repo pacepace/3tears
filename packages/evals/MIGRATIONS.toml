@@ -58,6 +58,15 @@
 # callers.
 
 [[release]]
+version = "0.97.1"
+since = "v0.97.0"
+summary = """
+A core fix only: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages. No public
+name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
 version = "0.97.0"
 since = "v0.96.7"
 summary = """

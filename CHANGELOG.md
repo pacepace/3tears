@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.97.1 -- 2026-12-17
+
 ### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
 
 **Fixed** (in since 0.96.7; a hub test saw rows evicted from one L1 table while another kept all of theirs). Nothing
