@@ -104,13 +104,8 @@ def _model_streaming(messages: list[Any]) -> Iterator[None]:
 
 async def _collect_chunks(messages: list[Any]) -> list[Any]:
     """Every message chunk a caller streaming one call receives, in order."""
-    # ``create_subscription_chat`` MUST run inside the patch context: it calls
-    # ``_subscription_model_cls()``, which does ``from claude_agent_sdk import
-    # ClaudeSDKClient`` -- a module-level import whose result is captured as a
-    # CLOSURE variable in ``_astream`` at THAT moment. Patching
-    # ``claude_agent_sdk.ClaudeSDKClient`` after that import already ran has no
-    # effect on the already-bound closure -- the real class stays in use, and
-    # ``_astream`` would launch a REAL Claude Code CLI subprocess call.
+    # the model reads ``claude_agent_sdk.ClaudeSDKClient`` as each call opens its session, so the call
+    # must run inside the patch, or it would launch a REAL Claude Code CLI subprocess
     with _model_streaming(messages):
         model = create_subscription_chat(DEFAULT_CHAT_MODEL, "sk-ant-oat01-faketokenfortest")
         chunks = [chunk async for chunk in model.astream([HumanMessage(content="hi")])]
@@ -231,3 +226,24 @@ class TestTokenLevelStreaming:
         assert final.response_metadata["session_id"] == "sess-42"
         assert final.response_metadata["total_cost_usd"] == 0.01
         assert final.response_metadata["finish_reason"] == "stop"
+
+
+class TestOneClassAProcess:
+    """The subscription model class is built once a process, and reads the SDK client at each call (#1548)."""
+
+    def test_every_subscription_model_is_one_class(self) -> None:
+        """Flips if each model builds its own class: a build is ~0.3 s of CPU, spent on the caller's loop."""
+        first = create_subscription_chat(DEFAULT_CHAT_MODEL, "sk-ant-oat01-faketokenfortest")
+        second = create_subscription_chat(DEFAULT_CHAT_MODEL, "sk-ant-oat01-anotherfaketoken")
+        assert type(first) is type(second)
+
+    async def test_a_client_patched_after_the_model_was_built_is_the_one_it_runs(self) -> None:
+        """Flips if the class keeps the client it saw when built: one class serves every later client."""
+        model = create_subscription_chat(DEFAULT_CHAT_MODEL, "sk-ant-oat01-faketokenfortest")
+        messages = [
+            AssistantMessage(content=[TextBlock(text="from the late client")], model=DEFAULT_CHAT_MODEL),
+            _result_message(),
+        ]
+        with _model_streaming(messages):
+            chunks = [chunk async for chunk in model.astream([HumanMessage(content="hi")])]
+        assert "from the late client" in "".join(str(chunk.content) for chunk in chunks)

@@ -583,8 +583,11 @@ def test_every_public_root_declares_what_it_binds() -> None:
 
 
 #: Each public root, imported first in a fresh interpreter, must load. Eager roots turn a submodule import into a
-#: whole-package import, so an import cycle surfaces only when a root is the FIRST thing a process imports.
-_ROOT_PROBE = "import importlib\nimportlib.import_module({module!r})\n"
+#: whole-package import, so an import cycle surfaces only when a root is the FIRST thing a process imports. A lazy
+#: root imports nothing until a name is read, so each name of ``__all__`` is read too.
+_ROOT_PROBE = (
+    "import importlib\nroot = importlib.import_module({module!r})\nfor name in root.__all__:\n    getattr(root, name)\n"
+)
 
 
 @pytest.mark.parametrize("relative", PUBLIC_ROOTS)

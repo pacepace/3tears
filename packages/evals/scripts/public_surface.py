@@ -1947,9 +1947,10 @@ def _version_key(tag: str) -> tuple[int, int, int] | None:
 def newest_release_tag(every: Iterable[str], version: str) -> str | None:
     """The release the working tree's records follow: the newest final release tag at or below ``version``.
 
-    **Wherever the tag is.** A release is tagged on ``main``, and ``develop`` never merges ``main`` back, so a
-    release's tag is never behind ``develop``'s HEAD: read by reachability, ``develop`` would hold its records
-    against the release before, and fail the moment a real release is cut. A final release at or below the version
+    **Wherever the tag is.** A release is tagged on ``main``, and reaches ``develop`` only when ``main`` is merged
+    back (``docs/releasing.md`` asks for that at once), so until then the tag is not behind ``develop``'s HEAD, nor
+    behind any branch cut from it: read by reachability, such a tree would hold its records against the release
+    before, and the merge that brings the release's records in would fail its own check. A final release at or below the version
     the tree prepares has shipped, and the tree's records follow it. A pre-release tag is not a release
     (:data:`_RELEASE_TAG`) and is never followed, wherever it is.
 

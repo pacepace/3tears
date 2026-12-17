@@ -103,19 +103,17 @@ class TestMemoryPackageNeverWritesNamespaces:
             f"create (Subjects.hub_memory_namespace_ensure). found: {violations}"
         )
 
-    def test_the_walker_sees_a_write_when_one_exists(self) -> None:
+    def test_the_walker_sees_a_write_when_one_exists(self, tmp_path: Path) -> None:
         """self-check: an empty result must mean "none", not "cannot see any".
 
         without this the test above passes just as happily against a walker that
         matches nothing at all, which is the failure mode that makes a
-        structural gate worthless.
+        structural gate worthless. The probe module is written under the test's
+        temporary directory, never into the source tree a concurrent scan walks.
         """
-        probe = _MEMORY_SRC.parent / "__enforcement_probe__.py"
+        probe = tmp_path / "__enforcement_probe__.py"
         probe.write_text("async def f(deps):\n    await deps.namespace_collection.save_entity(x)\n")
-        try:
-            found = _namespace_writes(probe)
-        finally:
-            probe.unlink()
+        found = _namespace_writes(probe)
         assert len(found) == 1
         assert "namespace_collection.save_entity" in found[0]
 
