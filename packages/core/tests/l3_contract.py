@@ -521,6 +521,32 @@ class SqlStoreContract(DurableStoreContract):
         assert read is not None
         assert read["date_updated"] == _T0
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "2026-01-02T03:04:05+00:00",
+            "2026-01-01T22:04:05-05:00",
+            "2026-01-02T03:04:05Z",
+            # no offset: taken as UTC, as a naive instant is
+            "2026-01-02T03:04:05",
+            "2026-01-02 03:04:05",
+        ],
+    )
+    async def test_an_instant_is_written_from_its_iso_text(self, store: Any, text: str) -> None:
+        row = _item(date_updated=text)
+        await store.upsert("l3c_items", row)
+        read = await store.fetch_one("l3c_items", {"id": row["id"]})
+        assert read is not None
+        assert read["date_updated"] == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+        assert read["date_updated"].utcoffset() == timedelta(0)
+
+    @pytest.mark.parametrize("value", ["last tuesday", "", 1767323045])
+    async def test_a_value_that_is_no_instant_is_refused_and_nothing_is_stored(self, store: Any, value: Any) -> None:
+        row = _item(date_updated=value)
+        with pytest.raises((TypeError, ValueError), match="instant"):
+            await store.upsert("l3c_items", row)
+        assert await store.fetch_one("l3c_items", {"id": row["id"]}) is None
+
     async def test_an_update_rewrites_the_columns_it_names_and_keeps_the_rest(self, store: Any) -> None:
         row = _item()
         await store.upsert("l3c_items", row)

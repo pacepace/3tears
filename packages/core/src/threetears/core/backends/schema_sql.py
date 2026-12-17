@@ -196,20 +196,57 @@ def coerce_datetime_for_write_tz(value: Any) -> datetime | None:
     ambiguity: naive inputs are interpreted as UTC; aware inputs are
     normalized via ``astimezone(UTC)``. ``None`` pass-through.
 
-    :param value: datetime input (aware / naive) or ``None``
+    An instant's ISO 8601 text is parsed and held to the same rule, so
+    every store takes the same values: one engine binds text to a
+    timestamp column and another refuses it. Text that names a calendar
+    date and no time is refused, as is any value of another type: a date
+    is not an instant, and which instant was meant depends on a zone.
+
+    :param value: a datetime (aware / naive), its ISO 8601 text, or ``None``
     :ptype value: Any
     :return: aware-UTC datetime or ``None``
     :rtype: datetime | None
+    :raises ValueError: when text is not the ISO 8601 text of an instant
+    :raises TypeError: when the value is of no type an instant is read from
     """
     if value is None:
         result: datetime | None = None
+    elif isinstance(value, str):
+        result = coerce_datetime_for_write_tz(_instant_from_text(value))
     elif not isinstance(value, datetime):
-        result = value
+        raise TypeError(
+            f"an instant is written from a datetime or its ISO 8601 text; got {type(value).__name__}",
+        )
     elif value.tzinfo is None:
         result = value.replace(tzinfo=UTC)
     else:
         result = value.astimezone(UTC)
     return result
+
+
+def _instant_from_text(text: str) -> datetime:
+    """parse the ISO 8601 text of an instant.
+
+    :param text: the text
+    :ptype text: str
+    :return: the instant, naive when the text holds no offset
+    :rtype: datetime
+    :raises ValueError: when the text is not ISO 8601, or names a date and no time
+    """
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        named_a_date = False
+    else:
+        named_a_date = True
+    if named_a_date:
+        raise ValueError(
+            f"{text!r} names a calendar date and not an instant: pass the time and the offset that are meant",
+        )
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError as err:
+        raise ValueError(f"{text!r} is not the ISO 8601 text of an instant") from err
 
 
 def coerce_datetime_for_read_tz(value: Any) -> datetime | None:
