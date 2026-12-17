@@ -45,7 +45,7 @@ class _Store:
     def table_policies(self) -> dict[str, Any]:
         return {}
 
-    def side_bytes(self) -> int:
+    def file_bytes(self) -> int:
         return 0
 
 
