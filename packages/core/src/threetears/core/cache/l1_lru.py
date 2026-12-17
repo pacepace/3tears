@@ -77,6 +77,7 @@ from threetears.core.eviction import (
     policy_declare,
     policies_declared,
 )
+from threetears.core.loop_turns import LoopTurns, stepped
 from threetears.core.packed_keys import NO_KEYS, key_text, packed, parts_of, texts
 from threetears.observe import BuildOnce, FrozenWeakValues, contain, get_logger
 
@@ -367,6 +368,13 @@ def _folded(table: _Table) -> _Table:
     rest in order of use. Columns are copied in slices (C); the loops are over the hand-offs' rows and one pass over
     the held keys' texts.
 
+    Every loop over rows takes turns (:class:`LoopTurns`; a sleep, since the ledger's thread serves the whole process
+    and knows no one loop). Why: a fold of 100,000 keys is 40 ms of Python on an M-series laptop and 120-130 ms on the
+    CI pool's slowest Linux runner, and with none the event loop waited for the interpreter lock through nearly all of
+    it: each system call in a loop's turn (its select, its wake-up pipe's reads) lets the lock go, and the fold took it
+    back for another 5 ms switch interval every time. One tick of the loop was 71-125 ms late in 12 runs of 12 on that
+    runner while 100,000 keys left L1. The garbage collector had no part in it: no pass ran over 3 ms.
+
     :param table: the table
     :ptype table: _Table
     :return: the table, folded
@@ -374,10 +382,12 @@ def _folded(table: _Table) -> _Table:
     """
     if not table.pending:
         return table
+    turns = LoopTurns()
     # function-local: each named key's latest use, (bytes, tick, order); _TOUCH waits for the held row's bytes
     latest: dict[str, tuple[int, float, int]] = {}
     for batch in table.pending:
-        for text, size, tick, seq in zip(texts(batch.texts), batch.sizes, batch.ticks, batch.seqs, strict=True):
+        uses = zip(texts(batch.texts), batch.sizes, batch.ticks, batch.seqs, strict=True)
+        for text, size, tick, seq in stepped(uses, turns):
             if size != _TOUCH:
                 latest[text] = (size, tick, seq)
                 continue
@@ -388,24 +398,24 @@ def _folded(table: _Table) -> _Table:
                 latest[text] = (before[0], tick, seq)
     held = table.held
     names = texts(held.texts)
-    cuts = [row for row, text in enumerate(names) if text in latest]
+    cuts = [row for row, text in stepped(enumerate(names), turns) if text in latest]
     kept: list[str] = []
     sizes, ticks, seqs = array("q"), array("d"), array("q")
     start = 0
-    for cut in [*cuts, len(names)]:
+    for cut in stepped([*cuts, len(names)], turns):
         kept += names[start:cut]
         sizes += held.sizes[start:cut]
         ticks += held.ticks[start:cut]
         seqs += held.seqs[start:cut]
         start = cut + 1
-    for cut in cuts:
+    for cut in stepped(cuts, turns):
         use = latest[names[cut]]
         if use[0] == _TOUCH:
             latest[names[cut]] = (held.sizes[cut], use[1], use[2])
     # the hand-offs' rows are in order of use already: each key follows the rest at its latest use (a walk, never a
     # sort, which would hold the GIL in C for the whole of it)
     for batch in table.pending:
-        for text, seq in zip(texts(batch.texts), batch.seqs, strict=True):
+        for text, seq in stepped(zip(texts(batch.texts), batch.seqs, strict=True), turns):
             use = latest[text]
             if use[2] == seq and use[0] >= 0:
                 kept.append(text)

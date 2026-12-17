@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the L1 ledger's fold takes turns with the event loop
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- `L1Ledger`: folding a large write's or eviction's keys into a table's recency ran on the ledger's own thread but kept
+  the interpreter lock through nearly all of it, so one tick of the event loop was 71-125 ms late on the slowest runner
+  while 100,000 keys left L1 (15-57 ms on a laptop). The fold's loops over rows now take turns (`LoopTurns`): 6-20 ms
+  on the same laptop, where the fold itself takes up to about 1.8x as long on its thread.
+
 ### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
 
 **Fixed** (in since 0.96.7; a hub test saw rows evicted from one L1 table while another kept all of theirs). Nothing

@@ -5,8 +5,10 @@ replace: checked here against that model over a random workload, under threads, 
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import random
+import sys
 import threading
 import time
 import tracemalloc
@@ -17,7 +19,7 @@ from typing import Any
 import pytest
 
 from threetears.core.cache.l1_lru import L1Ledger
-from threetears.core.testing.loop_lateness import quietly
+from threetears.core.testing.loop_lateness import HostTicker, Tick, added_lateness, quietly, ticks_while, trusted
 
 #: the ledger's evict-to share and the rows of a write it checks against the budget at a time (l1_lru's own)
 _EVICT_TO = 0.9
@@ -373,3 +375,53 @@ class TestAtAMillionRows:
 
         taken = quietly(per_touch, host_may_be_late=_HOST_MAY_BE_LATE, threads=1)
         assert taken < 2e-6, f"a touch took its caller {taken * 1e6:.2f} us"
+
+
+def _before_a_fold(keys: list[str]) -> tuple[L1Ledger, _Store]:
+    """a step-by-step ledger holding ``keys``, with their deletion handed off and not yet taken (and its store, which
+    the ledger holds weakly)."""
+    ledger, store = L1Ledger(budget=1 << 40, thread=False), _Store()
+    ledger.written(store, "rows", [((key,), 300) for key in keys])
+    ledger.drain(fold=True)
+    ledger.removed(store, "rows", [(key,) for key in keys])
+    return ledger, store
+
+
+def _one_fold(keys: list[str]) -> float:
+    """how long taking and folding the deletion of ``keys`` takes here, on the calling thread."""
+    ledger, _store = _before_a_fold(keys)
+    started = time.perf_counter()
+    ledger.drain(fold=True)
+    return time.perf_counter() - started
+
+
+@pytest.mark.loop_timing
+class TestTheLoopRunsWhileTheLedgerFolds:
+    async def test_a_ticker_is_never_held_while_100k_deleted_keys_fold(self) -> None:
+        """Flips if a fold on the ledger's thread keeps the interpreter lock through its loops over rows.
+
+        The switch interval is set past the whole fold, so the loop runs only when the fold lets it: under the default
+        5 ms the loop's wait was several intervals long, as many as its turn made system calls, and how many is the
+        host's chance (15-57 ms late over 24 runs on one host)."""
+        keys = [f"k{index:07d}" for index in range(100_000)]
+        one_fold = await asyncio.to_thread(_one_fold, keys)
+        bound = one_fold / 3
+
+        async def folding() -> tuple[list[Tick], list[Tick]]:
+            ledger, _store = await asyncio.to_thread(_before_a_fold, keys)
+            interval = sys.getswitchinterval()
+            with HostTicker() as host:
+                sys.setswitchinterval(5.0)
+                try:
+                    ticks = await ticks_while(lambda: asyncio.to_thread(ledger.drain, fold=True), every=0.002)
+                finally:
+                    sys.setswitchinterval(interval)
+            assert ledger.status()["evictable_bytes"] == 0, "the deletion was not folded"
+            return ticks, host.ticks
+
+        ticks, host = await trusted(folding, lambda measured: measured, host_may_be_late=bound)
+        worst = added_lateness(ticks, host, every=0.002)
+        assert worst < bound, (
+            f"the loop was held {worst * 1000:.0f} ms while 100k deleted keys folded (the fold takes "
+            f"{one_fold * 1000:.0f} ms)"
+        )
