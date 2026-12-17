@@ -34,7 +34,7 @@ import botocore.session  # type: ignore[import-untyped]
 from aiobotocore.session import get_session  # type: ignore[import-untyped]
 from botocore.config import Config as BotoConfig  # type: ignore[import-untyped]
 from botocore.exceptions import ClientError  # type: ignore[import-untyped]
-from threetears.interfaces.media import ObjectListing, ObjectStore
+from threetears.interfaces.media import ObjectListing, ObjectStore, PresignedUploadStore
 from threetears.observe import get_logger
 
 __all__ = ["S3ObjectStore"]
@@ -94,6 +94,12 @@ _DEFAULT_READ_TIMEOUT_SECONDS = 900.0
 #: connections the kept client holds at most: every request of a store shares it, and a load reads a few states'
 #: files at once, several files a state (botocore's default is 10, which would queue them)
 _MAX_POOL_CONNECTIONS = 64
+
+#: the largest object S3 takes in one PUT (a signed upload is one PUT, never multipart)
+_MAX_PUT_BYTES = 5 * 1024**3
+
+#: the longest S3 lets a SigV4 URL live: 7 days
+_MAX_PRESIGN_SECONDS = 7 * 24 * 60 * 60
 
 
 class S3ObjectStore:
@@ -236,12 +242,14 @@ class S3ObjectStore:
             config=self._config(),
         )
 
-    def _presign(self, key: str, expires_in: int) -> str:
-        """presign a GET of one key with the store's synchronous client, built on first use and kept; run on a
+    def _presign(self, operation: str, params: dict[str, Any], expires_in: int) -> str:
+        """presign one operation with the store's synchronous client, built on first use and kept; run on a
         worker thread.
 
-        :param key: object key
-        :ptype key: str
+        :param operation: botocore operation to sign (``get_object`` / ``put_object``)
+        :ptype operation: str
+        :param params: the operation's parameters, less the bucket (added here)
+        :ptype params: dict[str, Any]
         :param expires_in: URL validity in seconds
         :ptype expires_in: int
         :return: presigned URL
@@ -259,8 +267,29 @@ class S3ObjectStore:
                 )
             presigner = self._presigner
         url: str = presigner.generate_presigned_url(
-            "get_object", Params={"Bucket": self._bucket, "Key": key}, ExpiresIn=expires_in
+            operation, Params={"Bucket": self._bucket, **params}, ExpiresIn=expires_in
         )
+        return url
+
+    async def _sign(self, operation: str, params: dict[str, Any], expires_in: int) -> str:
+        """presign one operation: on a worker thread with the kept synchronous client when the store opened its own
+        session, through the injected session on the loop otherwise.
+
+        :param operation: botocore operation to sign (``get_object`` / ``put_object``)
+        :ptype operation: str
+        :param params: the operation's parameters, less the bucket
+        :ptype params: dict[str, Any]
+        :param expires_in: URL validity in seconds
+        :ptype expires_in: int
+        :return: presigned URL
+        :rtype: str
+        """
+        if self._presigns_off_loop:
+            return await asyncio.to_thread(self._presign, operation, params, expires_in)
+        async with self._client() as client:
+            url: str = await client.generate_presigned_url(
+                operation, Params={"Bucket": self._bucket, **params}, ExpiresIn=expires_in
+            )
         return url
 
     async def ensure_bucket(self) -> None:
@@ -556,18 +585,51 @@ class S3ObjectStore:
         :return: presigned URL
         :rtype: str
         """
-        if self._presigns_off_loop:
-            return await asyncio.to_thread(self._presign, key, expires_in)
-        async with self._client() as client:
-            url: str = await client.generate_presigned_url(
-                "get_object",
-                Params={"Bucket": self._bucket, "Key": key},
-                ExpiresIn=expires_in,
-            )
-        return url
+        return await self._sign("get_object", {"Key": key}, expires_in)
+
+    async def presigned_put_url(
+        self,
+        key: str,
+        *,
+        content_type: str,
+        size_bytes: int,
+        expires_in: int = 300,
+        tagging: str | None = None,
+    ) -> str:
+        """Presigned PUT URL that accepts only this size, this type and (when given) this tag.
+
+        ``ContentType``, ``ContentLength`` and ``Tagging`` are signed, so they become signed headers
+        (``content-length``, ``content-type``, ``x-amz-tagging``) and S3 refuses an upload that sends another size or
+        type, or leaves the tag out. The client must send those headers. Signed the way :meth:`presigned_get_url` is.
+        The URL works until it expires, not once: whoever holds it can send another body of the same size and type and
+        replace the object. Signed with temporary credentials (an IAM role), it also stops working when they do.
+
+        :param key: object key to write
+        :ptype key: str
+        :param content_type: the one MIME type the upload may carry
+        :ptype content_type: str
+        :param size_bytes: the exact byte length the upload must have; 1 to 5 GiB, S3's limit for one PUT
+        :ptype size_bytes: int
+        :param expires_in: URL validity in seconds; 1 to 604800 (7 days), S3's limit for a signed URL
+        :ptype expires_in: int
+        :param tagging: URL-encoded object tags the upload must send (``a=b&c=d``), or ``None`` for none
+        :ptype tagging: str | None
+        :return: presigned URL
+        :rtype: str
+        :raises ValueError: when ``size_bytes`` or ``expires_in`` is outside those ranges
+        """
+        if not 1 <= size_bytes <= _MAX_PUT_BYTES:
+            raise ValueError(f"size_bytes must be from 1 to {_MAX_PUT_BYTES}, got {size_bytes}")
+        if not 1 <= expires_in <= _MAX_PRESIGN_SECONDS:
+            raise ValueError(f"expires_in must be from 1 to {_MAX_PRESIGN_SECONDS}, got {expires_in}")
+        params: dict[str, Any] = {"Key": key, "ContentType": content_type, "ContentLength": size_bytes}
+        if tagging is not None:
+            params["Tagging"] = tagging
+        return await self._sign("put_object", params, expires_in)
 
 
 #: static conformance guarantee -- S3ObjectStore must satisfy the ObjectStore
 #: contract this package exists to implement. mypy verifies the structural
 #: match here; a missing or mismatched method fails type-checking.
 _OBJECTSTORE_IMPL: type[ObjectStore] = S3ObjectStore
+_PRESIGNED_UPLOAD_IMPL: type[PresignedUploadStore] = S3ObjectStore

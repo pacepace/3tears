@@ -27,12 +27,14 @@ from uuid import uuid7
 
 from threetears.interfaces.media import (
     OBJECT_HANDLE_METADATA_KEY,
+    PENDING_UPLOADS_CATEGORY,
     ObjectHandle,
     build_object_key,
+    object_key_category,
 )
 from threetears.observe import get_logger
 
-from threetears.agent.tools.call_scope import current_scope, no_call_scope_message
+from threetears.agent.tools.call_scope import current_scope, no_call_scope_message, owning_scope_label
 from threetears.agent.tools.context_envelope import CallContext
 
 __all__ = [
@@ -55,11 +57,8 @@ class ProduceObjectError(RuntimeError):
 def _scope_label(context: CallContext) -> str:
     """Derive the owning-context key segment from the verified call context.
 
-    Prefers the most specific verified owner present: the engagement (the
-    authorized owning context when a call runs inside one), then the
-    conversation, then the agent. The chosen value lands as the ``scope``
-    segment of the object key, so derivatives of one engagement /
-    conversation co-locate under a readable prefix.
+    The label itself is :func:`~threetears.agent.tools.call_scope.owning_scope_label` (shared with the upload
+    helper); this adds the produce path's refusal when there is none.
 
     :param context: the verified per-call identity envelope
     :ptype context: CallContext
@@ -68,13 +67,8 @@ def _scope_label(context: CallContext) -> str:
     :rtype: str
     :raises ProduceObjectError: when the context carries no owning identifier
     """
-    if context.engagement_id is not None:
-        label = f"engagement-{context.engagement_id}"
-    elif context.conversation_id is not None:
-        label = f"conversation-{context.conversation_id}"
-    elif context.agent_id is not None:
-        label = f"agent-{context.agent_id}"
-    else:
+    label = owning_scope_label(context)
+    if label is None:
         raise ProduceObjectError(
             "cannot scope a produced object: the call context carries no engagement, conversation, or agent identifier"
         )
@@ -127,7 +121,8 @@ async def stream_result_to_object_store(
         actual number of bytes streamed, not the advisory hint
     :rtype: ObjectHandle
     :raises ProduceObjectError: when called outside a call scope, when the pod
-        has no object store wired, or when the context has no verified customer
+        has no object store wired, when the context has no verified customer, or when ``category`` is the one
+        reserved for client uploads
     """
     scope = current_scope()
     if scope is None:
@@ -152,6 +147,9 @@ async def stream_result_to_object_store(
         created=created if created is not None else datetime.now(UTC),
         filename=filename,
     )
+    # judged on the built key, so a spelling the key builder folds into the reserved one is refused too.
+    if object_key_category(key) == PENDING_UPLOADS_CATEGORY:
+        raise ProduceObjectError(f"category {PENDING_UPLOADS_CATEGORY!r} is reserved for files a client uploaded")
     # count the bytes actually streamed so the handle records the TRUE size,
     # not the caller's advisory hint (which may be wrong or absent).
     streamed = 0

@@ -6,6 +6,38 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### interfaces, object-store, agent-tools: a signed URL a client uploads a file to
+
+**Added:** `threetears.interfaces.media.PresignedUploadStore`, a runtime-checkable Protocol for a store that can sign an
+upload: `presigned_put_url(key, *, content_type, size_bytes, expires_in=300, tagging=None)`. It is separate from
+`ObjectStore`, so no existing implementer or fake changes. `S3ObjectStore` implements it, signing `ContentType`,
+`ContentLength` and (when given) `Tagging`, so S3 refuses an upload of another size or type, or one that leaves the tag
+out. It signs on the same worker thread and kept client as `presigned_get_url`, and raises `ValueError` outside S3's own
+limits (1 byte to 5 GiB, 1 second to 7 days). `EncryptedObjectStore` and `FilesystemObjectStore` do not implement it (an
+upload straight to the backend would skip the encryption; a filesystem has nothing to sign).
+
+`threetears.agent.tools.upload`: `presign_upload(filename=, content_type=, size_bytes=, expires_in=, tagging=)` reads
+the store and the verified customer off the call scope, builds the key under the new
+`threetears.interfaces.media.PENDING_UPLOADS_CATEGORY` (`pending-uploads`) and returns a frozen `UploadTicket`
+(`object_key`, `url`, the exact `headers` the client sends, an aware-UTC `expires_at`). `require_own_upload(key)` refuses
+any key that is not one of that customer's pending uploads, and logs why without the key. Both fail closed with
+`UploadError`, which never carries the URL. `threetears.agent.tools.call_scope` gains `owning_scope_label(context)`, the
+scope label `produce` already used, now shared.
+
+`threetears.interfaces.media.object_key_category(key)` answers the category of a key `build_object_key` made, or `None` for
+one it could not have made, so one module owns the key layout.
+
+**Changed:** `stream_result_to_object_store` raises `ProduceObjectError` for the category `pending-uploads`, so a
+produced object can't pass as a client's upload. Nothing in the Hub, the SDK or the survey product uses that name.
+
+**Consumers:** nothing to change. To take uploads, wire an `S3ObjectStore` (not an `EncryptedObjectStore`) into the tool
+pod. An upload is temporary: it is in no catalog, and its URL can replace it, even just after it expires. The tool that accepts one
+copies it through `stream_result_to_object_store`, returns that handle and deletes the upload. Uploads nobody accepts are
+the host's to remove, by its orphan sweep or a bucket lifecycle rule on the signed tag. An upload from a browser needs a
+CORS rule on the bucket allowing `PUT` from the page's origin with `Content-Type` (and `x-amz-tagging` when a tag is
+signed). On AWS a tagged upload also needs `s3:PutObjectTagging`. Signing checks neither, so without them the pod logs a
+signed upload and the browser's is refused.
+
 ### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
 
 **Fixed** (in since 0.96.7; a hub test saw rows evicted from one L1 table while another kept all of theirs). Nothing

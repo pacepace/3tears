@@ -152,6 +152,19 @@ def test_object_handle_result_metadata_wraps_under_the_key() -> None:
     assert metadata == {OBJECT_HANDLE_METADATA_KEY: handle.to_metadata()}
 
 
+@pytest.mark.parametrize("category", ["pending-uploads", "Pending Uploads"])
+async def test_the_category_reserved_for_client_uploads_is_refused(category: str) -> None:
+    """A produced object there would pass as a file a client uploaded; any spelling the key builder folds is refused."""
+    store = _FakeStore()
+    context = CallContext(customer_id=_CUSTOMER, conversation_id=_CONVERSATION)
+    async with enter_call_scope(_scope(store, context)):
+        with pytest.raises(ProduceObjectError, match="reserved"):
+            await stream_result_to_object_store(
+                _abytes(b"x"), filename="r.pdf", content_type="application/pdf", category=category
+            )
+    assert store.puts == []
+
+
 async def test_handle_size_is_counted_not_the_hint() -> None:
     """A wrong size_hint never lands on the handle; the streamed count does."""
     store = _FakeStore()

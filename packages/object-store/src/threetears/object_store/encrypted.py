@@ -174,6 +174,8 @@ class EncryptedObjectStore:
     def list_entries(self, prefix: str | None = None) -> AsyncIterator[ObjectListing]:
         return self._inner.list_entries(prefix)
 
+    # deliberately NO presigned_put_url (PresignedUploadStore): a client uploading straight to the backend would skip
+    # the encryption this wrapper applies on put, leaving plaintext at rest.
     async def presigned_get_url(self, key: str, *, expires_in: int = 300) -> str:
         # yields a URL to the CIPHERTEXT — the caller must decrypt client-side.
         return await self._inner.presigned_get_url(key, expires_in=expires_in)

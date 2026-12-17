@@ -41,10 +41,12 @@ from threetears.interfaces.media import GeneratedImage, ImageGenerationBackend
 The Protocols media providers (`3tears-models`, `3tears-object-store`)
 implement and media consumers (`3tears-agent-tools`) accept: `VisionProvider`,
 `ReferenceVisionProvider`, `TextProvider`, `TranscriptionProvider`,
-`ImageGenerationBackend`, `MediaStorage` and `ObjectStore`. The value types
+`ImageGenerationBackend`, `MediaStorage`, `ObjectStore` and `PresignedUploadStore`
+(a store that can also sign an upload). The value types
 that cross them: `MediaInfo`, `GeneratedImage`, `ObjectHandle`,
 `ObjectListing` and `MediaSizeLimitExceeded`. Plus the extraction-status and
-generation-metadata constants, and the object-key builder `build_object_key`.
+generation-metadata constants, and the object-key builder `build_object_key`
+with its reader `object_key_category`.
 
 `MediaFacets` carries the additive carrier facets: rights status, pixel
 dimensions, and whether a locator points at the file itself or at the page
