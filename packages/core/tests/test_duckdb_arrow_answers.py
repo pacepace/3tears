@@ -11,9 +11,14 @@ storing what its dict row stores.
 
 from __future__ import annotations
 
-import time
+import os
+import subprocess
+import sys
+import threading
+import tracemalloc
 from decimal import Decimal
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import Column, MetaData, Numeric, String, Table
@@ -23,7 +28,7 @@ pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
 from threetears.core.cache.base import stored_decimal  # noqa: E402
-from threetears.core.cache.duckdb import DuckDBBackend, arrow_rows, query_arrow  # noqa: E402
+from threetears.core.cache.duckdb import DuckDBBackend, arrow_rows, query_arrow, read_arrow  # noqa: E402
 
 
 @pytest.fixture()
@@ -108,20 +113,64 @@ def test_arrow_rows_are_made_a_piece_at_a_time(backend: Any) -> None:
     assert len(answer.asked) == 1 and answer.asked[0] < 1000
 
 
-def test_execute_arrow_lets_go_of_the_interpreter_lock() -> None:
-    """a large answer written as Arrow holds the lock briefly; made Python rows, for as long as it is large."""
+#: the source the query of :func:`test_execute_arrow_lets_go_of_the_interpreter_lock` reads: a process apart from
+#: this interpreter that writes ``go`` into the pipe if this interpreter answers while the query waits on the pipe, or
+#: ``late`` if it says nothing for the seconds it is given
+_SOURCE = r"""
+import select, sys
+with open(sys.argv[1], "w") as pipe:
+    print("open", flush=True)
+    said, _, _ = select.select([sys.stdin], [], [], float(sys.argv[2]))
+    pipe.write("said\n" + ("go\n" if said and sys.stdin.readline() == "go\n" else "late\n"))
+sys.stdin.read()
+"""
+
+
+def test_execute_arrow_lets_go_of_the_interpreter_lock(tmp_path: Path) -> None:
+    """DuckDB works with the lock let go, and the answer is written as Arrow without a Python object a row.
+
+    Counted in what happens, never timed. The query reads a pipe whose writer, another process, writes ``go`` only if
+    this interpreter runs Python (reads ``open`` and answers) while the query is inside ``execute_arrow``; a call
+    holding the lock while it works leaves the writer unanswered, and it writes ``late``. Then the answer: a Python
+    object is made only with the lock held, and ``fetchall`` makes one of every value in one call, holding the lock for
+    as long as the answer is large; ``execute_arrow`` makes none of its rows (Python's own allocations stay under a
+    byte a row, where ``fetchall``'s peak at some 475 a row here).
+
+    It once compared this thread's CPU time for the two answers, which a busy host failed (markpace-mbp, 2026-12-17:
+    0.097 s against 0.472 s, about 0.01 s on a quiet one): a CPU clock counts DuckDB's own work done on this thread
+    with the lock let go, and a busy host leaves more of that work here.
+    """
     made = DuckDBBackend()
     made.initialize(MetaData())
-    sql = "SELECT range AS i, range * 1.5 AS f, 'name' || range AS s FROM range(300000)"
-    started = time.thread_time()
-    made.execute_arrow(sql)
-    arrow_cpu = time.thread_time() - started
-    started = time.thread_time()
-    made.execute_query(sql)
-    rows_cpu = time.thread_time() - started
+    pipe = tmp_path / "source"
+    os.mkfifo(pipe)
+    source = subprocess.Popen(  # noqa: S603  this interpreter, running _SOURCE
+        [sys.executable, "-c", _SOURCE, str(pipe), "20"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    answers: list[Any] = []
+    sql = f"SELECT said FROM read_csv('{pipe}', header = true, columns = {{'said': 'VARCHAR'}})"
+    query = threading.Thread(target=lambda: answers.append(made.execute_arrow(sql)))
+    query.start()
+    assert source.stdout is not None and source.stdin is not None
+    # the writer's open returns once the query has opened the pipe: the query is inside execute_arrow
+    assert source.stdout.readline() == "open\n"
+    source.stdin.write("go\n")
+    source.stdin.close()
+    query.join(30)
+    assert source.wait(30) == 0
+    assert not query.is_alive()
+    assert answers[0].column("said").to_pylist() == ["go"]
+
+    rows = "SELECT range AS i, range * 1.5 AS f, 'name' || range AS s FROM range({})"
+    made.execute_arrow(rows.format(1))
+    tracemalloc.start()
+    try:
+        made.execute_arrow(rows.format(300_000))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
     made.reset()
-    # this thread's own CPU: DuckDB's work is on its threads, and the Arrow is written there
-    assert arrow_cpu < rows_cpu / 10, (arrow_cpu, rows_cpu)
+    assert peak < 300_000, peak
 
 
 def test_a_text_numeric_is_stored_as_its_dict_row_is(backend: Any) -> None:
@@ -168,3 +217,30 @@ def test_a_read_snapshots_cursor_answers_arrow_alike(backend: Any) -> None:
     with backend.read_snapshot() as cursor:
         answer = query_arrow(cursor, sql)
     assert answer.equals(backend.execute_arrow(sql))
+
+
+class _RowsAlone:
+    """a read answering rows alone (``execute_query``), no Arrow of its own: what a consumer's test doubles were."""
+
+    def __init__(self, backend: Any) -> None:
+        self._backend = backend
+
+    def execute_query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        return list(self._backend.execute_query(sql, params))
+
+
+def test_read_arrow_answers_the_reads_own_arrow(backend: Any) -> None:
+    """Flips if ``read_arrow`` answers anything but the read's own ``execute_arrow`` (its parameters bound, each
+    column's DuckDB type named): rows made Python dicts and back lose the types (a UUID a string, a HUGEINT's sum)."""
+    sql = "SELECT * FROM every_type WHERE i = ?"
+    answer = read_arrow(backend, sql, (1,))
+    assert answer.equals(backend.execute_arrow(sql, (1,)))
+    assert answer.num_rows == 1
+    assert answer.schema.field("u").metadata == backend.execute_arrow(sql, (1,)).schema.field("u").metadata
+
+
+def test_read_arrow_refuses_a_read_with_no_arrow_of_its_own(backend: Any) -> None:
+    """Flips if ``read_arrow`` falls back to a read's dict rows (``execute_query`` made Arrow by ``from_pylist``):
+    a read that answers no Arrow is refused, never answered another way."""
+    with pytest.raises(AttributeError, match="execute_arrow"):
+        read_arrow(cast(Any, _RowsAlone(backend)), "SELECT * FROM every_type")

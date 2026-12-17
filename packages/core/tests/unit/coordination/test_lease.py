@@ -26,7 +26,7 @@ from threetears.core.serialization import deserialize_from_json, json_datetime, 
 
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 
-from .virtual_time import in_virtual_time
+from threetears.core.testing import in_virtual_time
 
 
 async def _make_lease(

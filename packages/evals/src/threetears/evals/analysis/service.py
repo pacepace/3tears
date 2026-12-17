@@ -418,8 +418,13 @@ async def _offloaded_result[**P, T](
     :raises Exception: Whatever the write raised.
     """
     work = asyncio.ensure_future(run_blocking(executor, fn, *args, **kwargs))
-    cancelled = await wait_through_cancellation(work)
-    return work.result(), cancelled
+    try:
+        cancelled = await wait_through_cancellation(work)
+        return work.result(), cancelled
+    finally:
+        # it holds the write's error, which raises through this frame: let go, or error -> traceback -> this frame ->
+        # future -> error is a cycle only a full collection frees, with every local of every frame in it
+        del work
 
 
 class WrittenAttempt(NamedTuple):

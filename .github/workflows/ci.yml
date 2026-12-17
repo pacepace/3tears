@@ -9,7 +9,12 @@ on:
     # ever stamps it and the PR blocks forever on a check that cannot run.
     # Found the first time a hotfix needed to reach main without shipping the
     # unreleased work sitting on develop.
+    # `release/0.96.x` (the 0.96 maintenance line) is not listed here: a PR into it runs that line's
+    # own ci.yml, which lists it; develop's never did.
     branches: [develop, main]
+    # ready_for_review on top of the default three: a draft runs nothing (the gate on `route` and
+    # `integration` below), so marking it ready is the event that runs the suite once.
+    types: [opened, synchronize, reopened, ready_for_review]
   # The merged develop head, not just the pre-merge PR ref. A PR check runs
   # against a throwaway merge ref whose SHA nobody keeps, so the commit that
   # actually lands on develop carries no status of its own. Stamping it here
@@ -43,7 +48,14 @@ jobs:
   #   (outcome `unreachable`: never a test failure, which fails CI on the pool's verdict).
   # A job's `if:` cannot read a secret, so `route` turns everything it decided into outputs.
   # docs/testing.md, "CI on the testament pool".
+  #
+  # A draft pull request runs no suite (owner ruling 2026-12-04): drafts are pushed to often, and one
+  # full run comes when the PR is marked ready for review (`ready_for_review` above). Skipping `route`
+  # skips `unit-pool` and `unit` with it; `check` still runs (`always()`) and goes RED on a draft, never
+  # skipped: a skipped job reads as success to a required context, and after "ready for review" that
+  # stale success would stand on the head commit until the new run's `check` starts, ~25 minutes later.
   route:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -288,8 +300,14 @@ jobs:
           TIMING: ${{ needs.unit-pool.outputs.timing }}
           TIMING_WHY: ${{ needs.unit-pool.outputs.timing_why }}
           TIMING_FALLBACK: ${{ needs.unit-pool.outputs.timing_fallback }}
+          # 'true' only on a draft pull request, which skips `route` (see its gate): red, with the way out
+          DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           level=notice
+          if [ "${DRAFT:-}" = true ] && [ -z "$ROUTE" ]; then
+            echo "::error title=draft::a draft pull request runs no CI; mark it ready for review to run the suite once"
+            exit 1
+          fi
           case "$ROUTE" in
             true)
               if [ "$POOL_OUTCOME" = unreachable ]; then
@@ -430,13 +448,21 @@ jobs:
   # status and gates the release PR, and these need services `check` does not.
   # Folding them in would make every docs-only PR wait on a database.
   integration:
+    # no run on a draft pull request: one when it is marked ready for review (see `route`)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     services:
       # Postgres only. NATS needs a command argument and is started in a step below.
       postgres:
         # pgvector, not plain postgres: the shared fixture is vector-capable for
         # every consumer regardless of collection order (see `db_image`).
-        image: pgvector/pgvector:pg16
+        # Pinned by release tag AND digest, the same image as
+        # threetears.core.testing.fixtures.PGVECTOR_IMAGE (held equal by
+        # tests/enforcement/test_testament_image_services.py): the floating
+        # `pg16` tag moved to pgvector 1.0.0 under every run on 2026-12-08.
+        # Move it on purpose: change both in one commit, with the new tag's
+        # digest from `docker buildx imagetools inspect pgvector/pgvector:<tag>`.
+        image: pgvector/pgvector:1.0.0-pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test

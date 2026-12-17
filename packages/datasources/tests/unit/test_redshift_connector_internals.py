@@ -19,8 +19,9 @@ import textwrap
 from unittest.mock import MagicMock
 
 from redshift_connector.core import Connection
+from redshift_connector.cursor import Cursor
 
-from threetears.datasources.drivers._redshift_connector_internals import connection_socket
+from threetears.datasources.drivers._redshift_connector_internals import connection_socket, result_type_modifiers
 
 
 def _attributes_assigned_in_init() -> set[str]:
@@ -64,3 +65,25 @@ def test_a_connection_without_a_socket_answers_none() -> None:
     """a connection object that carries no socket at all yields ``None``, never an AttributeError."""
     assert connection_socket(object()) is None
     assert connection_socket(MagicMock(spec=["cursor", "commit", "close"])) is None
+
+
+def test_the_installed_redshift_connector_still_keeps_each_result_columns_type_modifier_where_the_driver_reads_it() -> (
+    None
+):
+    """``Connection.handle_ROW_DESCRIPTION`` keeps ``type_modifier`` per column on the cursor's ``ps["row_desc"]``,
+    and ``Cursor.description`` reads the same list: what :func:`result_type_modifiers` reads."""
+    handler = inspect.getsource(Connection.handle_ROW_DESCRIPTION)
+    described = inspect.getsource(Cursor)
+    assert '"type_modifier"' in handler and 'cursor.ps["row_desc"].append(field)' in handler, (
+        f"redshift_connector {importlib.metadata.version('redshift-connector')} no longer keeps each result column's "
+        "type_modifier on the cursor's row description. Read _redshift_connector_internals' docstring."
+    )
+    assert 'self.ps["row_desc"]' in described
+
+
+def test_a_cursor_with_no_row_description_has_no_modifiers() -> None:
+    cursor = MagicMock(spec=[])
+    assert result_type_modifiers(cursor) is None
+    kept = MagicMock()
+    kept.ps = {"row_desc": [{"type_modifier": 260}, {"type_modifier": -1}]}
+    assert result_type_modifiers(kept) == (260, -1)

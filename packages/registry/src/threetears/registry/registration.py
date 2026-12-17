@@ -314,7 +314,10 @@ class RegistrationHandler:
         a queue group would have saved -- every replica rewriting the
         bucket on every heartbeat -- is gone instead: :class:`ToolCatalog`
         writes an entry only when its content changes, so an idle
-        platform writes nothing from any replica.
+        platform writes nothing from any replica. for the same reason
+        the subscription is ``one_of_several_answerers``: a replica whose
+        handler fails sends no failure answer, which could otherwise beat
+        another replica's real answer to the pod.
 
         :param nc: connected canonical NATS wrapper client
         :ptype nc: NatsClient
@@ -324,7 +327,9 @@ class RegistrationHandler:
         self._nc = nc
         subject = Subjects.tools_register()
         # sender-posture: verified-token open R4 -- bootstrap JWT pinned to the signer, not bound to the body, no jti
-        self._sub = await nc.subscribe(subject=subject, cb=self.handle_registration)
+        # every replica answers every registration (no queue group, above) and the first answer wins, so a failure
+        # answer from one replica could beat a real answer from another: this subscription sends none
+        self._sub = await nc.subscribe(subject=subject, cb=self.handle_registration, one_of_several_answerers=True)
         if self._authenticator is None:
             log.warning(
                 "registration handler running in open mode: no authenticator is wired, so no publisher "

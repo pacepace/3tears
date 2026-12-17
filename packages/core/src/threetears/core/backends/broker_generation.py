@@ -65,14 +65,20 @@ keeps the two answers the same.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Any, Final, Protocol, runtime_checkable
+from types import MappingProxyType
+from typing import Any, Final, Protocol, TypedDict, runtime_checkable
 
+from threetears.core.backends.protocol import LoadAnswer, LoadOutcome
 from threetears.core.ddl.row_epoch import UntouchedScopesError
-from threetears.core.exceptions import GenerationNotCommittedError, GenerationUnavailableError
+from threetears.core.exceptions import (
+    CommittedEpochHeldError,
+    GenerationNotCommittedError,
+    GenerationUnavailableError,
+)
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.observe import BuildOnce, get_logger
 
@@ -81,7 +87,10 @@ __all__ = [
     "CLEANUP_DELETE_FIELD",
     "CLEANUP_FLOOR_FIELD",
     "COMMIT_SCOPES_FIELD",
+    "COMMIT_S_MAX_FIELD",
+    "COMMIT_LISTED_FIELD",
     "COMMIT_S_MIN_FIELD",
+    "COPY_PREFIXES_FIELD",
     "DELTA_FILES_FIELD",
     "LOAD_LANE_FIELD",
     "LOAD_WRITE_VERSION_FIELD",
@@ -90,25 +99,36 @@ __all__ = [
     "GENERATION_BY_EPOCH",
     "GENERATION_UNAVAILABLE_ERROR_CODE",
     "HUB_CAPABILITIES_FIELD",
+    "MARKER_VERSIONS",
     "STAMPS_EPOCH_FIELD",
     "STAMP_S_MIN_FIELD",
+    "BlockNamed",
     "BrokerGenerationSource",
+    "CopyPrefixesEntry",
     "GenerationReader",
     "collecting_advanced_generations",
     "collecting_load_answers",
     "committed_generations_record",
     "forget_reply_generations",
     "named_changed_rows",
+    "named_in_block",
     "named_commit_generation",
+    "named_commit_s_max",
+    "named_listed_tables",
     "named_commit_s_min",
     "named_commit_scopes",
+    "named_copy_prefixes",
     "named_delta_files",
     "named_unconfirmed_delta_files",
     "naming_changed_rows",
     "naming_commit_generations",
+    "naming_commit_s_max",
+    "naming_listed_tables",
     "naming_commit_s_min",
     "naming_commit_scopes",
+    "naming_copy_prefixes",
     "naming_delta_files",
+    "naming_in_block",
     "naming_unconfirmed_delta_files",
     "note_load_answer",
     "note_advanced_generation",
@@ -122,6 +142,7 @@ __all__ = [
     "note_sent_request",
     "releasing_sent_requests",
     "note_statement_stamp",
+    "read_copy_prefixes",
     "record_reply_generations",
     "reply_generations_since",
     "StampedScopes",
@@ -148,6 +169,13 @@ HUB_CAPABILITIES_FIELD: Final = "hub_capabilities"
 #: advances nothing for them, and the copy would be silently stale. A new name on the wire: a hub that switched tables
 #: by their trigger announces the old one, which a pod on this release refuses (the outage-window cutover)
 GENERATION_BY_EPOCH: Final = "generation_by_epoch"
+
+#: the broker writes a run marker's and a table reset's write version: it reads ``source_version`` on a prefix delete
+#: and on a reset (the one empty prefix) and stamps it on each marker (``RUN_MARKER_VERSION``). A broker built before it
+#: ignores the field without an error, and every marker it writes is unversioned, so a dead write's clear counts for
+#: every reader. A writer that stamps its markers refuses such a hub at its start
+#: (:func:`~threetears.core.collections.run_markers.require_marker_versions`). The hub imports this name.
+MARKER_VERSIONS: Final = "marker_versions"
 
 #: the request field naming, for each table a collection's write changes, the rows it changes:
 #: ``{table: [ChangedRow, ...]}``, each row as ``ChangedRow`` dumps it (``ids``, and the optional
@@ -176,8 +204,69 @@ DELTA_FILES_FIELD: Final = "delta_files"
 LOAD_LANE_FIELD: Final = "lane"
 LOAD_WRITE_VERSION_FIELD: Final = "write_version"
 
+
+class BlockNamed[T]:
+    """what one naming block (``naming_delta_files``, ``naming_commit_s_min``, ...) named, read only while that block is
+    open: :func:`naming_in_block` closes it as the block ends, and :func:`named_in_block` then reads the default.
+
+    WHY (a dev hub's log keeper, 2026-12-09): a task created inside a block copies the context, so before this a
+    long-lived task spawned during a commit's settle (the hub fence's retry task) went on naming that commit's ``s_min``
+    on the epoch record of every write it made for the rest of its life: records 40 and 70 minutes younger than the
+    stamp, which the scrub flagged as below a later mark's restore floor. A write of a table the commit named a delta
+    file for would have named that commit's file. A task spawned inside the block that writes while it is open (the
+    settle's own ``asyncio.gather``) is part of the commit and still reads it. No timer: the block's own end closes it.
+    The one field written after creation is ``open``, once: by the block that made it, or, for a write's statement stamp
+    (:func:`note_statement_stamp`), which no block encloses, by the advance that takes it or the note that supersedes it.
+    Every context holding the object sees the close, a copy made by ``asyncio.shield`` or a spawned task included.
+    """
+
+    __slots__ = ("open", "value")
+
+    def __init__(self, value: T) -> None:
+        self.value = value
+        self.open = True
+
+
+@contextmanager
+def naming_in_block[T](var: ContextVar[BlockNamed[T] | None], value: T) -> Iterator[None]:
+    """name ``value`` in ``var`` for this block only (:class:`BlockNamed`): replaces what an enclosing block named, and a
+    task started inside the block reads it only until the block ends.
+
+    :param var: the naming's context variable
+    :ptype var: ContextVar[BlockNamed[T] | None]
+    :param value: what the block names
+    :ptype value: T
+    :return: a context in which it is named
+    :rtype: Iterator[None]
+    """
+    held = BlockNamed(value)
+    token = var.set(held)
+    try:
+        yield
+    finally:
+        held.open = False
+        var.reset(token)
+
+
+def named_in_block[T](var: ContextVar[BlockNamed[T] | None], default: T) -> T:
+    """what the open block named in ``var`` (:func:`naming_in_block`); ``default`` outside one, or once the block that
+    named it in this context has ended.
+
+    :param var: the naming's context variable
+    :ptype var: ContextVar[BlockNamed[T] | None]
+    :param default: what no open block names
+    :ptype default: T
+    :return: the named value, or ``default``
+    :rtype: T
+    """
+    held = var.get()
+    return held.value if held is not None and held.open else default
+
+
 #: the delta files of the commit being made in this context, by table (:func:`naming_delta_files`)
-_DELTA_FILES: ContextVar[Mapping[str, str]] = ContextVar("threetears_commit_delta_files", default={})
+_DELTA_FILES: ContextVar[BlockNamed[Mapping[str, str]] | None] = ContextVar(
+    "threetears_commit_delta_files", default=None
+)
 
 
 @contextmanager
@@ -192,11 +281,8 @@ def naming_delta_files(files: Mapping[str, str]) -> Iterator[None]:
     :return: a context in which the commit names them
     :rtype: Iterator[None]
     """
-    token = _DELTA_FILES.set(dict(files))
-    try:
+    with naming_in_block(_DELTA_FILES, MappingProxyType(dict(files))):
         yield
-    finally:
-        _DELTA_FILES.reset(token)
 
 
 def named_delta_files() -> dict[str, str]:
@@ -205,12 +291,134 @@ def named_delta_files() -> dict[str, str]:
     :return: table -> its delta file's name; empty when the commit names none
     :rtype: dict[str, str]
     """
-    return dict(_DELTA_FILES.get())
+    named: Mapping[str, str] = named_in_block(_DELTA_FILES, EMPTY)
+    return dict(named)
+
+
+#: the request field naming, for each table a commit dropped key prefixes of from the COPY only, those prefixes and the
+#: prefixes the commit's own writes of the table reach: ``{table: {"copy": [prefix, ...], "reach": [prefix, ...]}}``,
+#: each prefix the key's leading columns and their values as text (``{"state": "PA", "run_id": "7"}``). Sent on
+#: ``l3.tx.commit`` beside :data:`DELTA_FILES_FIELD`; the commit ran no statement for the ``copy`` prefixes, and L3
+#: keeps every row under them (``CallerTransaction.record_copy_only_prefixes``; the owner's ruling of 2026-12-03 on the
+#: rows the copy's settle lets go). The broker records each such table as ONE whole-table record: its ``prefixes`` the
+#: key prefixes the session's ``l3.tx.delete_prefixes`` deleted of the table, then each of ``reach`` not already named
+#: (never empty: a commit names copy prefixes only of a table it also wrote), its ``copy_prefixes`` exactly ``copy``
+#: (``EpochChange.copy_prefixes``), and the commit's delta file of the table, as for any commit. Keyed writes of the
+#: table in the same session are admitted beside them: nothing was deleted. A table named here is never recorded by
+#: its rows. The hub imports this name, and reads the field with :func:`read_copy_prefixes`.
+#:
+#: **Also on ``l3.load_files``** (and its lane subject), beside :data:`DELTA_FILES_FIELD`, on the LAST request of a load
+#: alone (``SchemaBackedCollection.load_files`` with ``LoadDelta.copy_only_prefixes``), the same shape: ``reach`` is the
+#: load's ``key_prefixes``. The broker runs no statement for the ``copy`` prefixes and records the request as ever (one
+#: whole-table record, ``prefixes`` its ``key_prefixes``, the request's delta file) with ``copy_prefixes`` exactly
+#: ``copy``, ONLY when every transaction of the request committed: a request that failed part way is recorded naming
+#: its file unconfirmed and no copy prefix (``EpochChange`` refuses both together), so a drop never applies without
+#: the rows that justify it, and the load's rerun carries it again on its own last request
+COPY_PREFIXES_FIELD: Final = "copy_prefixes"
+
+
+class CopyPrefixesEntry(TypedDict):
+    """one table's entry of :data:`COPY_PREFIXES_FIELD`.
+
+    :ivar copy: the prefixes dropped from the copy only, as text, each once, at least one
+    :ivar reach: the prefixes the commit's own writes of the table reach, as text, each once, at least one
+    """
+
+    copy: list[dict[str, str]]
+    reach: list[dict[str, str]]
+
+
+def _entry_prefixes(table: str, part: str, given: Any) -> list[dict[str, str]]:
+    """one part of a :data:`COPY_PREFIXES_FIELD` entry, checked: at least one prefix, each columns as text, each once.
+
+    :param table: the table, for the error
+    :ptype table: str
+    :param part: ``copy`` or ``reach``, for the error
+    :ptype part: str
+    :param given: the part as the request carried it
+    :ptype given: Any
+    :return: the prefixes
+    :rtype: list[dict[str, str]]
+    :raises ValueError: when it is not that shape
+    """
+    if not isinstance(given, list) or not given:
+        raise ValueError(f"{COPY_PREFIXES_FIELD}: {table!r} names no {part} prefix")
+    named: list[dict[str, str]] = []
+    # function-local: each prefix already named, by its columns and values, so a repeat is found in one lookup. The hub
+    # checks this field on its event loop; a search of the list for each prefix held the loop 0.7 s at 5,000 prefixes
+    seen: set[frozenset[tuple[str, str]]] = set()
+    for prefix in given:
+        if (
+            not isinstance(prefix, dict)
+            or not prefix
+            or not all(isinstance(column, str) and isinstance(value, str) for column, value in prefix.items())
+        ):
+            raise ValueError(f"{COPY_PREFIXES_FIELD}: {table!r}'s {part} prefix {prefix!r} is not columns as text")
+        columns = frozenset(prefix.items())
+        if columns not in seen:
+            seen.add(columns)
+            named.append(dict(prefix))
+    return named
+
+
+def read_copy_prefixes(value: Any) -> dict[str, CopyPrefixesEntry]:
+    """:data:`COPY_PREFIXES_FIELD` as a request carried it, checked: what the broker reads before it records anything.
+
+    :param value: the field's value
+    :ptype value: Any
+    :return: table -> its entry
+    :rtype: dict[str, CopyPrefixesEntry]
+    :raises ValueError: when it is not that shape: a table named with no copy prefix or no reach, a prefix that names
+        no column, or a value that is not text
+    """
+    if not isinstance(value, dict):
+        raise ValueError(f"{COPY_PREFIXES_FIELD}: not a map of tables")
+    read: dict[str, CopyPrefixesEntry] = {}
+    for table, entry in value.items():
+        if not isinstance(table, str) or not isinstance(entry, dict) or set(entry) != {"copy", "reach"}:
+            raise ValueError(f"{COPY_PREFIXES_FIELD}: {table!r}'s entry names exactly copy and reach")
+        read[table] = CopyPrefixesEntry(
+            copy=_entry_prefixes(table, "copy", entry["copy"]), reach=_entry_prefixes(table, "reach", entry["reach"])
+        )
+    return read
+
+
+#: the copy prefixes of the commit being made in this context, by table (:func:`naming_copy_prefixes`)
+_COPY_PREFIXES: ContextVar[BlockNamed[Mapping[str, CopyPrefixesEntry]] | None] = ContextVar(
+    "threetears_commit_copy_prefixes", default=None
+)
+
+
+@contextmanager
+def naming_copy_prefixes(entries: Mapping[str, CopyPrefixesEntry]) -> Iterator[None]:
+    """name the copy prefixes of the commit made inside this block, by table: its ``l3.tx.commit`` carries them
+    (:data:`COPY_PREFIXES_FIELD`). Replaces, never adds to, what an enclosing block named.
+
+    :param entries: table -> its entry; empty names none
+    :ptype entries: Mapping[str, CopyPrefixesEntry]
+    :return: a context in which the commit names them
+    :rtype: Iterator[None]
+    """
+    with naming_in_block(_COPY_PREFIXES, MappingProxyType(dict(entries))):
+        yield
+
+
+def named_copy_prefixes() -> dict[str, CopyPrefixesEntry]:
+    """the copy prefixes of the commit being made in this context, by table, as :data:`COPY_PREFIXES_FIELD` carries
+    them.
+
+    :return: table -> its entry; empty when the commit names none
+    :rtype: dict[str, CopyPrefixesEntry]
+    """
+    named: Mapping[str, CopyPrefixesEntry] = named_in_block(_COPY_PREFIXES, EMPTY)
+    return dict(named)
 
 
 #: the tokens the broker's reply to the commit being settled in this context named, by table
 #: (:func:`naming_commit_generations`): read-only, replaced whole by each block
-_COMMIT_GENERATIONS: ContextVar[Mapping[str, str]] = ContextVar("threetears_commit_generations", default=EMPTY)
+_COMMIT_GENERATIONS: ContextVar[BlockNamed[Mapping[str, str]] | None] = ContextVar(
+    "threetears_commit_generations", default=None
+)
 
 
 @contextmanager
@@ -230,11 +438,8 @@ def naming_commit_generations(tokens: Mapping[str, str]) -> Iterator[None]:
     :return: a context in which they are named
     :rtype: Iterator[None]
     """
-    token = _COMMIT_GENERATIONS.set(frozen(tokens))
-    try:
+    with naming_in_block(_COMMIT_GENERATIONS, frozen(tokens)):
         yield
-    finally:
-        _COMMIT_GENERATIONS.reset(token)
 
 
 def named_commit_generation(table_name: str) -> str | None:
@@ -246,7 +451,7 @@ def named_commit_generation(table_name: str) -> str | None:
     :return: the token; None outside a settle, or when the reply named none for the table
     :rtype: str | None
     """
-    return _COMMIT_GENERATIONS.get().get(table_name)
+    return named_in_block(_COMMIT_GENERATIONS, EMPTY).get(table_name)
 
 
 #: the request field naming the scopes a commit's transaction touched (the states, ``state:CA``, as the writer's
@@ -259,7 +464,9 @@ def named_commit_generation(table_name: str) -> str | None:
 COMMIT_SCOPES_FIELD: Final = "scopes"
 
 #: the unconfirmed delta files of the advance being made in this context, by table (:func:`naming_unconfirmed_delta_files`)
-_UNCONFIRMED_DELTA_FILES: ContextVar[Mapping[str, str]] = ContextVar("threetears_unconfirmed_delta_files", default={})
+_UNCONFIRMED_DELTA_FILES: ContextVar[BlockNamed[Mapping[str, str]] | None] = ContextVar(
+    "threetears_unconfirmed_delta_files", default=None
+)
 
 
 @contextmanager
@@ -275,11 +482,8 @@ def naming_unconfirmed_delta_files(files: Mapping[str, str]) -> Iterator[None]:
     :return: a context in which the advance names them unconfirmed
     :rtype: Iterator[None]
     """
-    token = _UNCONFIRMED_DELTA_FILES.set(dict(files))
-    try:
+    with naming_in_block(_UNCONFIRMED_DELTA_FILES, MappingProxyType(dict(files))):
         yield
-    finally:
-        _UNCONFIRMED_DELTA_FILES.reset(token)
 
 
 def named_unconfirmed_delta_files() -> dict[str, str]:
@@ -288,23 +492,26 @@ def named_unconfirmed_delta_files() -> dict[str, str]:
     :return: table -> its unconfirmed delta file's name; empty when none is named
     :rtype: dict[str, str]
     """
-    return dict(_UNCONFIRMED_DELTA_FILES.get())
+    named: Mapping[str, str] = named_in_block(_UNCONFIRMED_DELTA_FILES, EMPTY)
+    return dict(named)
 
 
 #: where an ``l3.load_files`` request made in this context notes the broker's answer: the rows the broker says it
-#: committed, success or failure (:func:`collecting_load_answers`); None when nothing collects them
-_LOAD_ANSWERS: ContextVar[list[int] | None] = ContextVar("threetears_load_answers", default=None)
+#: committed, each file's, and the stopped load's outcome, success or failure (:func:`collecting_load_answers`); None
+#: when nothing collects them
+_LOAD_ANSWERS: ContextVar[list[LoadAnswer] | None] = ContextVar("threetears_load_answers", default=None)
 
 
 @contextmanager
-def collecting_load_answers(into: list[int]) -> Iterator[None]:
-    """collect into ``into`` the rows the broker answered it committed, for each ``l3.load_files`` request made inside
-    this block, success or failure (:func:`note_load_answer`). How a pod tells a request the broker answered (it owns
-    the request's epoch record: one naming the file unconfirmed when rows committed, none when none did) from one that
-    had no answer (a cancel, a lost reply). ``into`` is the caller's own, local to the one request.
+def collecting_load_answers(into: list[LoadAnswer]) -> Iterator[None]:
+    """collect into ``into`` the broker's answer to each ``l3.load_files`` request made inside this block, success or
+    failure (:func:`note_load_answer`). How a pod tells a request the broker answered (it owns the request's epoch
+    record: one naming the file unconfirmed when rows committed or may have, none when none did) from one that had no
+    answer (a cancel, a lost reply), and, from a broker that names it, exactly what of a stopped request landed. ``into``
+    is the caller's own, local to the one request.
 
-    :param into: the rows each answer named, appended as answers arrive
-    :ptype into: list[int]
+    :param into: each answer, appended as answers arrive
+    :ptype into: list[LoadAnswer]
     :return: a context in which answers are collected
     :rtype: Iterator[None]
     """
@@ -315,21 +522,25 @@ def collecting_load_answers(into: list[int]) -> Iterator[None]:
         _LOAD_ANSWERS.reset(token)
 
 
-def note_load_answer(rows: int) -> None:
+def note_load_answer(rows: int, *, files: tuple[int, ...] | None = None, outcome: LoadOutcome | None = None) -> None:
     """note the broker's answer to an ``l3.load_files`` request, where this context collects them; nothing otherwise.
 
     :param rows: the rows the answer says the broker committed
     :ptype rows: int
+    :param files: each file's committed rows, in request order; None when the answer named none
+    :ptype files: tuple[int, ...] | None
+    :param outcome: a stopped load's outcome, from a broker that names it; None when it names none
+    :ptype outcome: LoadOutcome | None
     :return: nothing
     :rtype: None
     """
     into = _LOAD_ANSWERS.get()
     if into is not None:
-        into.append(rows)
+        into.append(LoadAnswer(rows=rows, files=files, outcome=outcome))
 
 
 #: the scopes the commit being made in this context touched (:func:`naming_commit_scopes`)
-_COMMIT_SCOPES: ContextVar[tuple[str, ...]] = ContextVar("threetears_commit_scopes", default=())
+_COMMIT_SCOPES: ContextVar[BlockNamed[tuple[str, ...]] | None] = ContextVar("threetears_commit_scopes", default=None)
 
 
 @contextmanager
@@ -343,11 +554,8 @@ def naming_commit_scopes(scopes: Sequence[str]) -> Iterator[None]:
     :return: a context in which the commit names them
     :rtype: Iterator[None]
     """
-    token = _COMMIT_SCOPES.set(tuple(scopes))
-    try:
+    with naming_in_block(_COMMIT_SCOPES, tuple(scopes)):
         yield
-    finally:
-        _COMMIT_SCOPES.reset(token)
 
 
 def named_commit_scopes() -> tuple[str, ...]:
@@ -356,7 +564,7 @@ def named_commit_scopes() -> tuple[str, ...]:
     :return: the scopes; empty when the commit names none
     :rtype: tuple[str, ...]
     """
-    return _COMMIT_SCOPES.get()
+    return named_in_block(_COMMIT_SCOPES, ())
 
 
 #: the request field naming the lowest row epoch a commit's transaction stamped (``s_min``; the row epoch's hybrid
@@ -368,7 +576,7 @@ def named_commit_scopes() -> tuple[str, ...]:
 COMMIT_S_MIN_FIELD: Final = "s_min"
 
 #: the lowest row epoch the commit being made in this context stamped (:func:`naming_commit_s_min`)
-_COMMIT_S_MIN: ContextVar[int | None] = ContextVar("threetears_commit_s_min", default=None)
+_COMMIT_S_MIN: ContextVar[BlockNamed[int | None] | None] = ContextVar("threetears_commit_s_min", default=None)
 
 
 @contextmanager
@@ -382,11 +590,8 @@ def naming_commit_s_min(s_min: int | None) -> Iterator[None]:
     :return: a context in which the commit names it
     :rtype: Iterator[None]
     """
-    token = _COMMIT_S_MIN.set(s_min)
-    try:
+    with naming_in_block(_COMMIT_S_MIN, s_min):
         yield
-    finally:
-        _COMMIT_S_MIN.reset(token)
 
 
 def named_commit_s_min() -> int | None:
@@ -395,7 +600,79 @@ def named_commit_s_min() -> int | None:
     :return: the stamp; None when the commit names none
     :rtype: int | None
     """
-    return _COMMIT_S_MIN.get()
+    return named_in_block(_COMMIT_S_MIN, None)
+
+
+#: the request field naming the highest row epoch a commit's transaction stamped (``s_max``), sent on ``l3.tx.commit``
+#: beside :data:`COMMIT_S_MIN_FIELD` when the transaction stamped any: one BIGINT. A broker that knows it names it on
+#: every epoch record it writes for the commit (``EpochChange.s_max``), so the durable list of delta files keeps the
+#: commit's bracket ``[s_min, s_max]`` and the writer can read its rows back from L3 by an epoch range once its record
+#: has left the log (``delta_recreate``, plan T9). Expand only: a broker built before it ignores it (its request model
+#: drops unknown fields), and its records name none. The hub imports this name.
+COMMIT_S_MAX_FIELD: Final = "s_max"
+
+#: the highest row epoch the commit being made in this context stamped (:func:`naming_commit_s_max`)
+_COMMIT_S_MAX: ContextVar[BlockNamed[int | None] | None] = ContextVar("threetears_commit_s_max", default=None)
+
+
+@contextmanager
+def naming_commit_s_max(s_max: int | None) -> Iterator[None]:
+    """name the highest row epoch the commit made inside this block stamped: its ``l3.tx.commit`` carries it
+    (:data:`COMMIT_S_MAX_FIELD`), and an advance a process writes its own record for names it
+    (:func:`~threetears.core.collections.generation.advance_for_write`). Replaces what an enclosing block named.
+
+    :param s_max: the stamp; None names none (a commit that stamped no row, or one that did not land)
+    :ptype s_max: int | None
+    :return: a context in which the commit names it
+    :rtype: Iterator[None]
+    """
+    with naming_in_block(_COMMIT_S_MAX, s_max):
+        yield
+
+
+def named_commit_s_max() -> int | None:
+    """the highest row epoch the commit being made in this context stamped, as :data:`COMMIT_S_MAX_FIELD` carries it.
+
+    :return: the stamp; None when the commit names none
+    :rtype: int | None
+    """
+    return named_in_block(_COMMIT_S_MAX, None)
+
+
+#: the request field naming the writer's tables that have a durable list of delta files, sent on ``l3.tx.commit`` and
+#: ``l3.load_files`` by a pod whose writer keeps lists (``DeltaFolds.listed_tables``): a list of table names. A broker
+#: that knows it appends every epoch record of such a table kept (``Nats-TTL: never``, on a log that keeps records), so
+#: a record stays in the log until the list holds it and the hub removes it (plan 2 T7b; the owner's ruling: told
+#: on each commit, as one optional field). Expand only: a pod that sends none and a broker that ignores it (its request
+#: model drops unknown fields) both keep today's behaviour exactly: no record is kept. The hub imports this name.
+COMMIT_LISTED_FIELD: Final = "listed_tables"
+
+#: the tables with a durable list, as the commit being made in this context names them (:func:`naming_listed_tables`)
+_COMMIT_LISTED: ContextVar[BlockNamed[frozenset[str]] | None] = ContextVar("threetears_commit_listed", default=None)
+
+
+@contextmanager
+def naming_listed_tables(tables: Collection[str]) -> Iterator[None]:
+    """name the tables with a durable list for the commits made inside this block: an advance a process writes its
+    own record for keeps those tables' records (:func:`~threetears.core.collections.generation.advance_for_write`), as
+    the broker does for :data:`COMMIT_LISTED_FIELD`. Replaces what an enclosing block named.
+
+    :param tables: the table names
+    :ptype tables: Collection[str]
+    :return: a context in which the commits name them
+    :rtype: Iterator[None]
+    """
+    with naming_in_block(_COMMIT_LISTED, frozenset(tables)):
+        yield
+
+
+def named_listed_tables() -> frozenset[str]:
+    """the tables with a durable list, as the commit being made in this context names them.
+
+    :return: their names; empty when none is named
+    :rtype: frozenset[str]
+    """
+    return named_in_block(_COMMIT_LISTED, frozenset())
 
 
 #: the request field saying whether the write a request carries stamps row epochs: ``true`` for rows of a table that
@@ -459,13 +736,31 @@ def stamping_write(s_min: int | None, *, table: str | None = None) -> Iterator[N
 #: an argument: the stamp is drawn (``CallerTransaction.stamp_for``) and sent (``SqlL3Backend``, :func:`stamping_write`)
 #: below the collection whose advance writes the record (``advance_for_write``), in the same task, and every write path
 #: between them would otherwise carry it. A one-statement write is its own commit, so its ``s_min`` is its own stamp; a
-#: transaction's commit names its own (:func:`naming_commit_s_min`), never above a stamp noted here
-_STATEMENT_STAMPS: ContextVar[tuple[tuple[str, int], ...]] = ContextVar("threetears_statement_stamps", default=())
+#: transaction's commit names its own (:func:`naming_commit_s_min`), never above a stamp noted here.
+#:
+#: Each stamp is held in a :class:`BlockNamed`, open from its note until the advance that takes it (or a later note of
+#: the table that folds it in) closes it, and a closed one is never read again. WHY (cobalt dev hub, 2026-12-10, on
+#: code whose commit-naming variables were already held this way): a long-lived task (the hub fence's tend pass,
+#: every 10 minutes)
+#: wrote ``nats_pod_connections`` through ``bypassing_write``, whose advance runs under ``asyncio.shield``, in a COPY
+#: of the task's context. A plain tuple taken there was cleared in the copy only, so the task kept its first stamp and
+#: named it on every later record: the log keeper flagged 21 such records, the stamp 600 s to 6,680 s below their
+#: marks' restore floor. A close reaches every context holding the stamp, the task's own included, whatever context
+#: the advance ran in; so a second write of the task names its own stamp. A task spawned between a note and its take
+#: shares the holder: an advance it makes in that window names the write's stamp (it is part of that write), never one
+#: after the write's own advance took it. Why not take the stamp before the shield and pass it: the take is deep in
+#: ``advance_for_write`` under ``invalidate_cache_many``, which collections override, and the advance runs in a copied
+#: context at more than one hop (``bypassing_write``'s and ``_write_heard``'s shields, ``_to_completion``); a parameter
+#: threaded through each would leave the next hop open, where the holder closes it for all of them
+_STATEMENT_STAMPS: ContextVar[tuple[tuple[str, BlockNamed[int]], ...]] = ContextVar(
+    "threetears_statement_stamps", default=()
+)
 
 
 def note_statement_stamp(table: str, s_min: int) -> None:
-    """note that a stamped write of ``table`` made in this context carried ``s_min``: the table's next advance in this
-    context names the lowest noted since its last one as its record's ``s_min`` (:func:`taken_statement_stamp`).
+    """note that a stamped write of ``table`` made in this context carried ``s_min``: the table's next advance names
+    the lowest noted since its last one as its record's ``s_min`` (:func:`taken_statement_stamp`), in whatever context
+    that advance runs.
 
     :param table: the table written
     :ptype table: str
@@ -476,25 +771,34 @@ def note_statement_stamp(table: str, s_min: int) -> None:
     if not 0 < s_min < 1 << 63:
         raise ValueError(f"a stamped write's s_min is a row epoch, a positive BIGINT: got {s_min}")
     held = _STATEMENT_STAMPS.get()
-    lowest = min([s_min, *(stamp for name, stamp in held if name == table)])
-    _STATEMENT_STAMPS.set((*(pair for pair in held if pair[0] != table), (table, lowest)))
+    lowest = s_min
+    for name, named in held:
+        if name == table and named.open:
+            # folded into the new holder, so no context still holding this one names it after the table's advance
+            lowest = min(lowest, named.value)
+            named.open = False
+    _STATEMENT_STAMPS.set((*(pair for pair in held if pair[0] != table), (table, BlockNamed(lowest))))
 
 
 def taken_statement_stamp(table: str) -> int | None:
-    """the lowest stamp the stamped writes of ``table`` made in this context carried since its last advance
-    (:func:`note_statement_stamp`), taken: the advance writing the table's record names it, and the next starts afresh.
+    """the lowest stamp the stamped writes of ``table`` carried since its last advance (:func:`note_statement_stamp`),
+    taken: the advance writing the table's record names it, and closes it for every context holding it, so the next
+    starts afresh even when this advance runs in a copy of the writer's context (``asyncio.shield``).
 
     :param table: the table being advanced
     :ptype table: str
-    :return: the stamp; None when no stamped write of the table was noted
+    :return: the stamp; None when no stamped write of the table was noted, or its advance already took it
     :rtype: int | None
     """
     held = _STATEMENT_STAMPS.get()
-    found = [stamp for name, stamp in held if name == table]
-    if not found:
-        return None
-    _STATEMENT_STAMPS.set(tuple(pair for pair in held if pair[0] != table))
-    return found[0]
+    found: int | None = None
+    for name, named in held:
+        if name == table and named.open:
+            found = named.value
+            named.open = False
+    if any(name == table for name, _ in held):
+        _STATEMENT_STAMPS.set(tuple(pair for pair in held if pair[0] != table))
+    return found
 
 
 #: the request field marking a delete as quiet-time cleanup's (:mod:`~threetears.core.collections.quiet_cleanup`):
@@ -1031,9 +1335,10 @@ def _take_committed_generation(table_name: str) -> str | None:
         the table's class switched on yet)
     :rtype: str | None
     :raises GenerationNotCommittedError: when the task's last commit landed nothing
-    :raises GenerationUnavailableError: when the broker reported it could not advance the table, or
-        named generations and none for it, or nothing this task committed wrote anything; or when
-        the commit's token was already handed to an advance
+    :raises CommittedEpochHeldError: when the broker reported the write committed and it could not advance the
+        table: the hub's ledger holds that advance
+    :raises GenerationUnavailableError: when the broker named generations and none for it, or nothing this task
+        committed wrote anything; or when the commit's token was already handed to an advance
     """
     held = _COMMITTED.get()
     if held is not None:
@@ -1049,7 +1354,16 @@ def _take_committed_generation(table_name: str) -> str | None:
             return token
         failure = held.failed.get(table_name)
         if failure is not None:
-            raise GenerationUnavailableError(failure)
+            # the reply was a success naming the table failed, which the hub stamps only on a commit that landed
+            # (proxy _GenerationReplyFields.stamp), and the hub's own advance_recording handed that failed advance to
+            # the HUB's ledger, whose backstop lands it. Said by the type, so a caller does not read a write that
+            # landed as one that failed and send it again (a load's delete failed every minute on exactly this, its
+            # rows long in L3). The pod holds nothing: it cannot write the epoch bucket, so no entry of its own
+            raise CommittedEpochHeldError(
+                f"{failure} (the write committed; the hub holds its epoch advance of {table_name!r} for retry)",
+                table=table_name,
+                entry=None,
+            )
         if held.not_committed is not None:
             raise GenerationNotCommittedError(
                 f"no write generation for {table_name!r}: {held.not_committed}, so nothing it wrote landed"
@@ -1189,7 +1503,8 @@ class BrokerGenerationSource:
             carried no generations field at all, because the broker advanced nothing
         :rtype: str | None
         :raises GenerationNotCommittedError: when the task's last commit landed nothing
-        :raises GenerationUnavailableError: when the broker reported it could not advance the
-            table, or named generations and none for it
+        :raises CommittedEpochHeldError: when the broker reported the write committed and it could not advance the
+            table: the hub's ledger holds that advance
+        :raises GenerationUnavailableError: when the broker named generations and none for it
         """
         return _take_committed_generation(table_name)

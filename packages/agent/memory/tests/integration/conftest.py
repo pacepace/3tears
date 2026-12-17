@@ -26,6 +26,7 @@ import pytest
 from threetears.agent.memory.migrations import register as register_memory
 from threetears.conversations.migrations import register as register_conversations
 from threetears.core.data.migrations import MigrationRunner
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 from threetears.core.testing.schemas import drop_schema
 
 from tests.pg_template import migrated_copy
@@ -49,7 +50,7 @@ def db_image() -> str:
     :return: docker image reference
     :rtype: str
     """
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 @pytest.fixture(scope="module")

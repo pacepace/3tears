@@ -625,3 +625,56 @@ jobs:
         run: |
           docker buildx bake --file docker-bake.hcl nodriver-sidecar --push
           echo "pushed ghcr.io/${{ github.repository_owner }}/nodriver-sidecar:${VERSION}"
+
+  # The number service's container image (services/numbers), published the way the sidecar's is: after
+  # `pypi-publish` (whose `pypi` environment is the release's one human approval), to GHCR with this workflow's own
+  # token, tagged with the release version and `latest`, for linux/amd64 and linux/arm64 (docker-bake.hcl,
+  # `threetears-numbers`). Not a workspace member and not on PyPI: a Go program with its own go.mod.
+  #
+  # What it publishes was checked before it reached main: .github/workflows/numbers.yml runs
+  # scripts/numbers/check.sh (tests, the rig, the licence scan, govulncheck, this image's build) on every change
+  # to services/numbers. Nothing runs the service yet; the deployment is a later step.
+  numbers-image:
+    needs: pypi-publish
+    if: ${{ !cancelled() && needs.pypi-publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # as `sidecar-image` resolves it: the tag on a release, the dispatched version on a republish
+      - name: Resolve the version to tag the image with
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          VERSION="${REQUESTED_VERSION}"
+          case "$VERSION" in
+            v*) ;;
+            *) VERSION="v${VERSION}" ;;
+          esac
+          echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tagging the number service image ${VERSION}"
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the number service image
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          # only this job's invocation, as in `sidecar-image`
+          REGISTRY: ghcr.io/${{ github.repository_owner }}
+        run: |
+          docker buildx bake --file docker-bake.hcl threetears-numbers --push
+          echo "pushed ghcr.io/${{ github.repository_owner }}/threetears-numbers:${VERSION}"

@@ -77,7 +77,9 @@ class _ProbeAnsweringClient:
     def __init__(self) -> None:
         self.replies: list[object] = []
 
-    async def subscribe(self, *, subject: object, cb: object, queue: str | None = None) -> object:
+    async def subscribe(
+        self, *, subject: object, cb: object, queue: str | None = None, one_of_several_answerers: bool = False
+    ) -> object:
         """accept the subscription.
 
         :param subject: the subject
@@ -86,10 +88,12 @@ class _ProbeAnsweringClient:
         :ptype cb: object
         :param queue: the queue group
         :ptype queue: str | None
+        :param one_of_several_answerers: whether the subscription sends no failure answer
+        :ptype one_of_several_answerers: bool
         :return: a subscription token
         :rtype: object
         """
-        del subject, cb, queue
+        del subject, cb, queue, one_of_several_answerers
         return object()
 
     async def unsubscribe(self, sub: object) -> None:
