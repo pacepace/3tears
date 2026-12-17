@@ -121,11 +121,12 @@ Limits stated in the sources: a kick lost for good, or a partition from the serv
 Source for the whole section: `docs/releasing.md` and `CLAUDE.md`.
 
 1. `./scripts/bump-version.sh minor` for new public API, `patch` otherwise. It moves every lockstep location, moves `## Unreleased` in `CHANGELOG.md`, relocks, and refuses an untagged base, an existing tag or empty notes (`scripts/bump-version.sh`).
-2. In the same PR: rename the `unreleased` section of `packages/evals/MIGRATIONS.toml`, and roll `packages/evals/tests/test_judge_identity_pins.py` forward.
+2. In the same PR: rename the `unreleased` section of `packages/evals/MIGRATIONS.toml`, and roll `packages/evals/tests/test_judge_identity_pins.py` forward, and run `packages/evals/scripts/certify_stats.py` on the release's code and commit the certificate it writes.
 3. PR into `develop`, then PR `develop` into `main` with no bump. Merges use a real merge commit, never squash or rebase, never force-push (`CLAUDE.md`).
 4. Push a tag from `main`: `git tag -a vX.Y.Z <commit>` then `git push origin vX.Y.Z`. The tag push is the only trigger that creates the GitHub Release.
-5. `release.yml` runs `tag-on-main` (the commit must be an ancestor of `main`), the unit shards, `check`, and `live-claude-cli` (needs secret `CLAUDE_CODE_OAUTH_TOKEN`; a missing token fails the job). Then `build` (lockstep verify, `scripts/verify-dist-complete.sh`), `pypi-publish` (the `pypi` environment gate, `skip-existing`), `npm-publish` (only when variable `NPM_PUBLISH` is `true`), `github-release` (tag pushes only) and `sidecar-image`.
+5. `release.yml` runs `tag-on-main` (the commit must be an ancestor of `main`), the unit shards, `check` (which refuses a stale statistics certificate), and `live-claude-cli` (needs secret `CLAUDE_CODE_OAUTH_TOKEN`; a missing token fails the job). Then `build` (lockstep verify, `scripts/verify-dist-complete.sh`), `pypi-publish` (the `pypi` environment gate, `skip-existing`), `npm-publish` (only when variable `NPM_PUBLISH` is `true`), `github-release` (tag pushes only) and `sidecar-image`.
 6. Confirm with `git ls-remote --tags origin` and that `github-release` did not skip. A green run alone proves nothing.
+7. At once, PR `main` back into `develop`, so the release's records (MIGRATIONS.toml, CHANGELOG) reach every branch before its checks go red on them.
 
 New package in a release: register its PyPI pending trusted publisher first. New web package: the first publish uses a short-lived `NPM_TOKEN`, then add the npm trusted publisher and delete the token.
 
@@ -144,12 +145,16 @@ The tag does not move and the version is not bumped (`docs/releasing.md`; v0.18.
 
 | Gate | What runs | Source |
 |---|---|---|
-| `check` (required status) | Attribution check, lint (`ruff`), typecheck (`./scripts/typecheck.sh`), OTel floor, MCP 1.x suite, plus the unit verdict | `.github/workflows/ci.yml` |
+| `check` (required status) | The unit verdict, the `static` job's result, and the attribution check on a pull request | `.github/workflows/ci.yml` |
+| `static` | Lint, typecheck, the CHANGELOG check, the OTel and MCP floors, beside the unit route | `.github/workflows/ci.yml` |
 | Unit route | Testament pool when the key, event and a probe allow it; otherwise eleven GitHub shards (`evals-1`..`evals-8`, `core`, `tests`, `rest`). A pool lost mid-run falls back to the shards | `.github/workflows/ci.yml`, `docs/testing.md` |
-| `loop_timing` tests | Serial on the job's own runner, never on the pool | `.github/workflows/ci.yml`, `.testament.toml` |
+| `loop-timing` job | The `loop_timing` suite on the pool's quiet runner, beside `unit-pool`; serial on a GitHub runner as the fallback | `.github/workflows/ci.yml`, `.testament.toml` |
+| `yugabyte` job and nightly | The integration suites on YugabyteDB, on the pool: pull requests into develop or main, and `yugabyte-nightly.yml` over develop and evals/main. Not part of `check` | `.github/workflows/ci.yml`, `.github/workflows/yugabyte-nightly.yml` |
 | `integration` job | core, nats, epoch, scheduled-jobs, agent/acl against Postgres (pgvector pg16) and NATS 2.11 with JetStream | `.github/workflows/ci.yml` |
 | Doc-only changes | Skip lint, typecheck and the suites | `scripts/ci-scope.sh` |
 | Concurrency | A newer run of the same ref cancels the older | `.github/workflows/ci.yml` |
+
+The jobs, and what each needs, in full: `docs/testing.md`, "CI on the testament pool".
 
 Local scripts (`CLAUDE.md`): `./scripts/test.sh`, `./scripts/test-integration.sh`, `./scripts/lint.sh`, `./scripts/typecheck.sh`, `./scripts/check-all.sh`. Never raw `pytest`, `ruff` or `mypy`.
 

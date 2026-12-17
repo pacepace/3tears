@@ -13,12 +13,12 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, Final, Literal
 
 from threetears.evals.kernel import default_job_timeout
 from threetears.evals.actions import Caller, ConformanceSample
-from threetears.evals.kernel.host import CompletionClients
+from threetears.evals.kernel.host import CompletionClients, WebSearchFactory
 from threetears.evals.ops import AnalysisGeneration, OpsHost, ReportBudget
 from threetears.evals import Judge
 from threetears.evals.quick.one_call import JUDGED_CALLABLE_KIND, callable_host, callable_kind
@@ -39,6 +39,8 @@ from threetears.evals.schema import (
     JudgedArtifact,
     RubricDim,
     SubjectSnapshot,
+    WebPage,
+    WebSearchResult,
 )
 from threetears.evals.testing import CompletionGuard, JobsConformanceHost
 from threetears.evals.schema.turns import TurnText
@@ -122,12 +124,36 @@ class ScriptedClients:
         return client
 
 
+# parity-with: threetears.evals.schema.web_search.WebSearch
+@dataclass
+class _ScriptedSearch:
+    """The host's web search port: one page naming the query, at a cent a search."""
+
+    identity: str = "scripted-search"
+
+    async def search(self, query: str) -> WebSearchResult:
+        """One page whose text is the query."""
+        return WebSearchResult(pages=(WebPage(url="https://example.org/conformance", title="", text=query),))
+
+    def price_ceiling(self) -> float | None:
+        """The most one search costs."""
+        return 0.01
+
+
 async def _candidate(case: Mapping[str, Any]) -> str:
     return f"the answer to {case['n']}"
 
 
+#: What :func:`conformance_host` wires as the host's search port when its caller names none.
+_SCRIPTED: Final = "scripted"
+
+
 def conformance_host(
-    guard: CompletionGuard, clients: CompletionClients | None = None, *, store: DocumentStore | None = None
+    guard: CompletionGuard,
+    clients: CompletionClients | None = None,
+    *,
+    store: DocumentStore | None = None,
+    web_search: WebSearchFactory | None | Literal["scripted"] = _SCRIPTED,
 ) -> JobsConformanceHost:
     """A fresh judged host for one conformance case, its client factory wrapped by ``guard``.
 
@@ -137,11 +163,16 @@ def conformance_host(
     :ptype clients: CompletionClients | None
     :param store: The document store under the host; ``None`` for a fresh in-memory one.
     :ptype store: DocumentStore | None
+    :param web_search: What builds the host's search port: a scripted one at a cent a search by default; ``None``
+        for a host that offers none.
     :return: The host, the caller and the sample launch every engine happy path builds on.
     :rtype: JobsConformanceHost
     """
     factory = guard.wrap(clients if clients is not None else ScriptedClients())
-    eval_host = callable_host(clients=factory, store=store)
+    eval_host = replace(
+        callable_host(clients=factory, store=store),
+        web_search=_ScriptedSearch if web_search == _SCRIPTED else web_search,
+    )
     judge = Judge(_ScriptedClient("judge", _JUDGE), _RUBRIC)
     template = EvalTemplate(
         id=_TEMPLATE,

@@ -30,13 +30,13 @@ from threetears.evals.schema.external_spend import ExternalSpend
 from threetears.evals.run import (
     CellExecutor,
     CellWork,
-    InProcessCellExecutor,
     LaunchHost,
     MeteredCallLedger,
     RunnerOptions,
     execute_run,
     start_run,
 )
+from threetears.evals.run.executor import InProcessCellExecutor
 from threetears.evals.run.budget import BudgetStoppedError, EvalRunCostCap
 from threetears.evals.run.executor import DEFAULT_MAX_CONCURRENT_CELLS
 from threetears.evals.storage import InMemoryDocumentStore
@@ -131,6 +131,7 @@ def _modes(storage: EvalStorage, run: EvalRun) -> set[Any]:
 # =============================================================================
 
 
+@pytest.mark.loop_timing
 async def test_a_run_not_measuring_latency_runs_its_cells_concurrently_and_measurably_faster() -> None:
     concurrent_client, serial_client = _SleepingClient(_TIMED_SLEEP_S), _SleepingClient(_TIMED_SLEEP_S)
     concurrent_host, concurrent_store = off_loop(_launching, concurrent_client)

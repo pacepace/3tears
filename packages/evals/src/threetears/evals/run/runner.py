@@ -67,8 +67,10 @@ from contextlib import (
 )
 from dataclasses import dataclass, field, replace
 from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol
 
+from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.kernel.candidate_kind import (
     CandidateKind,
     CandidateKindDefect,
@@ -79,7 +81,25 @@ from threetears.evals.kernel.candidate_kind import (
     UnknownCandidateKind,
     VariantConfig,
 )
-from threetears.evals.kernel.capped_completion import refresh_prices
+from threetears.evals.kernel.capped_completion import call_ceiling, refresh_prices
+from threetears.evals.kernel.claims.call_sink import ClaimCallSink
+from threetears.evals.kernel.claims.cuts import cut_of
+from threetears.evals.kernel.claims.derived import ClaimDerivation, claim_derivations
+from threetears.evals.kernel.claims.failures import ClaimGradingFailed
+from threetears.evals.kernel.claims.grading import (
+    CriterionLoss,
+    GradedCriterion,
+    claim_payload_bytes,
+    criterion_ceiling,
+    criterion_fingerprints,
+    grade_criterion,
+    grade_or_loss,
+    refuse_web_without_search,
+    stored_claim_evidence,
+    stored_claim_tallies,
+)
+from threetears.evals.kernel.claims.web import SearchBill, query_price, search_bill, send_search
+from threetears.evals.kernel.unit_rubric import cut_units, unit_judge_evidence
 from threetears.evals.kernel.covariates import (
     count_delivered_turns,
     count_dropped_tool_calls,
@@ -91,10 +111,12 @@ from threetears.evals.kernel.dsl import evaluate_with_detail
 from threetears.evals.kernel.errors import JobFenced, StorageError
 from threetears.evals.kernel.host.apparatus import ApparatusError, ReplayMiss
 from threetears.evals.kernel.host.eval_host import EvalHost
-from threetears.evals.schema.completion import CompletionProtocolDefect
+from threetears.evals.kernel.provider import describe_failure
+from threetears.evals.schema.completion import CompletionProtocolDefect, CompletionResult, ProviderFailureDescriber
 from threetears.evals.run.judge import defect_usage
 from threetears.evals.schema.external_spend import ExternalSpend
 from threetears.evals.schema.subject import SubjectSnapshot
+from threetears.evals.schema.web_search import WebSearch, WebSearchResult
 from threetears.evals.kernel.host.timeouts import EvalCellTimeout
 from threetears.evals.schema.traces import CellIdentity, CellTrace, TraceSink, bind_cell_identity
 from threetears.evals.kernel.identity import DerivedVariantIdentity, resolve_variant_identity
@@ -113,7 +135,17 @@ from threetears.evals.schema.models import (
     AsyncDelivery,
     BudgetStop,
     BudgetStopCurrency,
+    HoldRefusal,
+    HoldRefusalCause,
+    HoldRefusalPhase,
     CellTermination,
+    DIM_NAMESPACE_SEPARATOR,
+    ClaimEvidence,
+    ClaimGrade,
+    ClaimLossRecord,
+    ClaimCut,
+    ClaimTally,
+    CLAIM_TRACE_BYTES,
     ConversationStopCause,
     EvalResult,
     EvalRun,
@@ -124,20 +156,26 @@ from threetears.evals.schema.models import (
     JudgeCutShort,
     JudgedArtifact,
     JudgeEvidence,
+    KnownClaimFailureStep,
+    KnownClaimLoss,
     LatencyMetrics,
     PreconditionOutcome,
     RoleUsage,
     RubricScore,
+    UnitDimScores,
+    UnitScore,
     cell_result_id,
     eval_trace_doc_id,
     scored_dim_ids,
     utc_now_iso,
+    WrittenOver,
 )
 from threetears.evals.kernel.scoring import CellSummary, boundary_dim_names
 from threetears.evals.schema.call_ledger import CallLedger
 from threetears.evals.schema.world_events import Firings, WorldEvent
 from threetears.evals.kernel.world_session import WorldSession
 from threetears.evals.kernel.usage_capture import (
+    CallUsage,
     ExternalRateTable,
     RoleUsageLedger,
     async_delivery_usage,
@@ -156,7 +194,9 @@ from threetears.evals.run.judge_service import (
 )
 from threetears.evals.run.metering import CellMeter, MeteredCallLedger, MeteredCallTally
 from threetears.evals.run.run_document import fault_entry, record_run_faults
+from threetears.evals.run.rejudge import settle_pending_claims
 from threetears.evals.kernel.offload import run_blocking, wait_through_cancellation
+from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.run.budget import AccountExhaustedError, BudgetStoppedError, ModelUnservedError
 
@@ -223,6 +263,12 @@ class RunnerOptions:
     # counted and unpriced, which every cost surface discloses; it is never a claim that
     # the calls were free.
     external_rates: ExternalRateTable | None = None
+    # The web search a claim criterion with a web budget checks its nominated claims on (``WebBudget``): a host's port,
+    # or a recording of one (``RecordedWebSearch``). Its queries are billed to each cell's ``judge`` role, as rows of
+    # their own (provider: the port's identity, unit ``query``), at the rate ``external_rates`` declares for
+    # ``(identity, "query")``, else at the port's own ``price_ceiling``. ``None``: no web search, and a template whose
+    # criterion declares a web budget is refused at launch; so is an unpriced port under an enforcing cost cap.
+    web_search: WebSearch | None = None
     # The run's metered-call ledger — the same object a kind's collaborators declare on every
     # subject they build, so what the dispatcher counts and what the runner reports are one
     # tally rather than two that can disagree. It rides here for the reason
@@ -266,6 +312,18 @@ class RunnerOptions:
     # What runs the cells (:class:`~threetears.evals.run.executor.CellExecutor`): a host's own pool or
     # queue, or ``None`` for the in-process default, which covers serial and concurrent alike.
     cell_executor: CellExecutor | None = None
+    # The order the run's cases are played in, case by case, every repeat of a case before the next case
+    # (:func:`cell_execution_order`): a comparison whose reading is committed to an order of its cases before any
+    # answer is seen (the quick path's, :func:`~threetears.evals.analysis.bundle.trials.committed_order`). ``None``,
+    # every other run, shuffles the whole matrix.
+    case_order: Sequence[str] | None = None
+    # Set, the run starts no further cell: the cells running finish and are recorded, and the run ends cancelled
+    # (``asyncio.CancelledError``, raised once they have) where it left a cell unstarted, and completes where every
+    # cell had started. A run's first cancel sets it (``EvalJobManager.cancel_job``, through its launch group's
+    # :meth:`~threetears.evals.run.launch.LaunchGroup.drains`), as a comparison's first interrupt does
+    # (:meth:`~threetears.evals.run.launch.LaunchGroup.stop_starting`); a further cancel of the run's job cuts at once.
+    # ``None`` never drains.
+    stop_starting: asyncio.Event | None = None
 
     def __post_init__(self) -> None:
         """Refuse a width no run can execute at.
@@ -321,7 +379,6 @@ class KindFactory(Protocol):
         """Return the kind that drives this cell.
 
         :param context: The cell, as the runner knows it.
-        :ptype context: CellContext
         """
         ...  # pragma: no cover — protocol
 
@@ -361,9 +418,7 @@ class EveryCellApparatusFailedError(RuntimeError):
         """Record how many cells the rig excluded and why.
 
         :param total: The cells the run produced.
-        :ptype total: int
         :param faults: Each cell's apparatus message.
-        :ptype faults: Sequence[str]
         """
         self.total = total
         self.faults = list(faults)
@@ -393,7 +448,6 @@ class JudgeCallUnserved(Exception):
         """Carry the rig's fault.
 
         :param fault: What the judge's client raised.
-        :ptype fault: ApparatusError
         """
         self.fault = fault
         super().__init__(f"{type(fault).__name__}: {fault}")
@@ -439,9 +493,7 @@ class NothingMeasuredError(RuntimeError):
         """Record how many cells were excluded and why, quoting the distinct errors, each bounded.
 
         :param total: The cells the run produced.
-        :ptype total: int
         :param errors: Each cell's error.
-        :ptype errors: Sequence[str]
         """
         self.total = total
         self.errors = list(errors)
@@ -487,7 +539,7 @@ _DEADLINE_CHARGE: dict[CellPending, tuple[Literal["candidate", "infra", "judge"]
 
 
 @dataclass
-class ErrorLedger:
+class _ErrorLedger:
     """Accumulates a cell's errors, categorized candidate-vs-infra at the source.
 
     Replaces the flat ``error_details`` list so scoring can classify structurally:
@@ -514,15 +566,16 @@ class ErrorLedger:
     #: (``CandidateOutput.model_unserved``, read by :meth:`of`). The cell is never judged, and the
     #: run loop counts it toward the circuit that stops a run its model is not served for.
     model_unserved: bool = False
+    #: The candidate's failure was its own code raising, as the kind reported it (``CandidateOutput.code_raised``).
+    #: Cleared by any candidate error recorded after, which is then a cause beside it the flag does not name.
+    code_raised: bool = False
 
     @classmethod
-    def of(cls, candidate: CandidateOutput | None) -> ErrorLedger:
+    def of(cls, candidate: CandidateOutput | None) -> _ErrorLedger:
         """The ledger a kind's report amounts to — empty when it reported nothing.
 
         :param candidate: What the kind returned, or a reading of what it had so far, or ``None``.
-        :ptype candidate: CandidateOutput | None
         :return: A fresh ledger holding the report's errors and its account refusal.
-        :rtype: ErrorLedger
         """
         if candidate is None:
             return cls()
@@ -531,6 +584,7 @@ class ErrorLedger:
             infra=list(candidate.infra_errors),
             account_refused=candidate.account_refused,
             model_unserved=candidate.model_unserved,
+            code_raised=candidate.code_raised,
         )
 
     def add_candidate(self, msg: str) -> None:
@@ -540,6 +594,7 @@ class ErrorLedger:
         drives in the background.
         """
         self.candidate.append(msg)
+        self.code_raised = False
 
     def add_infra(self, msg: str) -> None:
         """Record a harness/infra error (factory, simulator, delivery, a timeout charged to the rig)."""
@@ -617,6 +672,104 @@ class _JudgePhase:
     judge_config_ids: Mapping[str, str]
     #: The asked dims on the boundary axis (guardrails), stamped onto a can't-tell as a score's axis is.
     boundary_dims: frozenset[str] = frozenset()
+    #: The cell's claim evidence, whose units each unit dimension is asked once each; ``None`` when the template
+    #: declares no unit dimension.
+    units: ClaimEvidence | None = None
+    #: Each unit dimension the phase asks, in the template's order.
+    unit_dims: tuple[str, ...] = ()
+    #: What asks each unit dimension's units (:meth:`JudgeService.unit_judge_config_ids`).
+    unit_config_ids: Mapping[str, str] = field(default_factory=dict)
+    #: Why no unit is asked though the cut holds some: the trace could not store what they would be judged on
+    #: (:func:`_over_the_trace`). Each unit then records it as why it has no score. ``None`` when the units are asked.
+    units_lost: str | None = None
+
+    @property
+    def asked_units(self) -> ClaimEvidence | None:
+        """The evidence whose units are asked, priced and sent: none where they are lost before any call."""
+        return None if self.units_lost is not None else self.units
+
+    @property
+    def unit_calls(self) -> dict[str, tuple[str, int]]:
+        """Every unit call the phase asks, by the key its outcome is settled under (:func:`unit_call_key`): its
+        dimension and its unit, the dimensions in order and each one's units in order."""
+        if self.asked_units is None:
+            return {}
+        units = cut_units(self.asked_units)
+        return {unit_call_key(dim, unit): (dim, unit) for dim in self.unit_dims for unit in units}
+
+
+def _over_the_trace(evidence: ClaimEvidence, *, eval_run_id: str, test_case_id: str, loses: str) -> int | None:
+    """How many bytes ``evidence`` takes where that alone is past what a trace holds, so nothing judged on it could be
+    stored beside it; ``None`` where it fits.
+
+    The one check both its readers make before they pay for a call: the claim criteria's phase, and a unit dimension's
+    units. Text maps are left out of the count, as every cap decision leaves them out: they yield when it is stored
+    (:func:`~threetears.evals.kernel.claims.grading.stored_claim_evidence`).
+
+    :param evidence: The cell's claim evidence.
+    :param eval_run_id: The run, for the log line.
+    :param test_case_id: The case, likewise.
+    :param loses: What the cell loses for it, as the log line says it.
+    :return: The bytes, past :data:`~threetears.evals.schema.models.CLAIM_TRACE_BYTES`; or ``None``.
+    """
+    if (held := claim_payload_bytes(evidence, {})) <= CLAIM_TRACE_BYTES:
+        return None
+    log.warning(
+        "Eval run %s: case=%s's claim evidence takes %d bytes, past CLAIM_TRACE_BYTES (%d); %s",
+        eval_run_id,
+        test_case_id,
+        held,
+        CLAIM_TRACE_BYTES,
+        loses,
+    )
+    return held
+
+
+def _unit_phase_fields(
+    template: EvalTemplate,
+    judge_service: JudgeService,
+    claims: ClaimEvidence | None,
+    *,
+    eval_run_id: str,
+    test_case_id: str,
+) -> dict[str, Any]:
+    """A judge phase's unit fields: the evidence whose units the template's unit dimensions are asked once each.
+
+    :param template: The run's template.
+    :param judge_service: The run's judge.
+    :param claims: The cell's claim evidence, which :func:`_hold_to_claim_criteria` holds present under unit
+        dimensions for output that is judged.
+    :param eval_run_id: The run, for the log line a cut the trace cannot hold writes.
+    :param test_case_id: The case, likewise.
+    :return: ``units``, ``unit_dims`` and ``unit_config_ids``, and ``units_lost`` where the trace could not hold what
+        the units would be judged on; none for a template with no unit dimension.
+    """
+    if not template.unit_rubric or claims is None:
+        return {}
+    held = _over_the_trace(
+        claims, eval_run_id=eval_run_id, test_case_id=test_case_id, loses="no unit of it is judged, each recorded lost"
+    )
+    return {
+        "units": claims,
+        "units_lost": None
+        if held is None
+        else f"not judged: the cell's claim evidence takes {held} bytes and its trace holds {CLAIM_TRACE_BYTES} "
+        "(CLAIM_TRACE_BYTES), so what its units would be judged on could not be stored; have the kind shorten its "
+        "documents, its segments or its unit material",
+        "unit_dims": tuple(dim.name for dim in template.unit_rubric),
+        "unit_config_ids": judge_service.unit_judge_config_ids(template.unit_rubric),
+    }
+
+
+def unit_call_key(dim: str, unit: int) -> str:
+    """The key a unit dimension's call on one unit is settled under beside the dims' calls (:func:`judge_dims`):
+    ``<dim>.<unit>``, which no dimension's name can be, since a name holds exactly one ``.``.
+
+    :param dim: The unit dimension.
+    :param unit: The unit.
+    :return: The key.
+    """
+    return f"{dim}{DIM_NAMESPACE_SEPARATOR}{unit}"
 
 
 class _JudgeRecord(NamedTuple):
@@ -640,6 +793,128 @@ class _JudgeRecord(NamedTuple):
     #: Whether the run's cost cap had too little left for the phase, so it asked nothing it had not asked already
     #: (``EvalResult.judging_set_aside``).
     set_aside: bool = False
+    #: What the cell's claim criteria left, once they were graded; ``None`` for a cell no criterion graded.
+    claims: _ClaimsRecord | None = None
+    #: What each unit dimension's judge left on each unit (``EvalResult.unit_scores``); empty when none was asked.
+    unit_scores: Mapping[str, UnitDimScores] = MappingProxyType({})
+    #: The claim evidence the unit dimensions read, kept on the trace; ``None`` when none was asked.
+    unit_evidence: ClaimEvidence | None = None
+
+
+@dataclass(frozen=True)
+class _ClaimsRecord:
+    """What a cell's claim criteria leave on its result and its trace, however the claims phase ended.
+
+    :ivar evidence: The claim evidence the kind rendered, stored on the trace; ``None`` when it alone outgrew the
+        trace's cap, and every criterion was lost to it.
+    :ivar tallies: criterion -> its counts, for each criterion that graded the cell (``EvalResult.claim_tallies``).
+    :ivar failures: criterion -> why the cell lost it, for each other (``EvalResult.claim_failures``).
+    :ivar failure_steps: criterion -> the claim step that raised its loss, for each lost criterion whose loss a claim
+        step raised (``EvalResult.claim_failure_steps``).
+    :ivar grades: criterion -> its grade, for each tallied criterion (``EvalTrace.claim_grades``).
+    :ivar fingerprints: criterion -> the fingerprint of its definition, for every criterion the phase was due
+        (``EvalResult.claim_fingerprints``).
+    :ivar cut: The cut the cell's tallies are counted under, its evidence's own (``EvalResult.claim_cut``): recorded
+        however the phase ended, so a cell that lost every criterion still says how it was cut, and a run that lost a
+        criterion on every cell pools with its siblings cut the same way.
+    :ivar losses: criterion -> its calls and the failure that lost it, for each criterion that lost the cell or lost a
+        step while it ran and made a call (``EvalTrace.claim_losses``).
+    """
+
+    evidence: ClaimEvidence | None
+    tallies: Mapping[str, ClaimTally]
+    failures: Mapping[str, KnownClaimLoss]
+    grades: Mapping[str, ClaimGrade]
+    fingerprints: Mapping[str, str]
+    cut: ClaimCut
+    losses: Mapping[str, ClaimLossRecord] = field(default_factory=dict)
+    failure_steps: Mapping[str, KnownClaimFailureStep] = field(default_factory=dict)
+
+
+@dataclass
+class _ClaimsPhase:
+    """One cell's claims phase as it runs: what it grades, and what each criterion has left so far.
+
+    Kept on the cell's sink, so a deadline striking inside a criterion still has every criterion already graded, the
+    calls already billed, and the evidence, and names each criterion that did not finish.
+
+    :ivar evidence: The claim evidence the kind rendered.
+    :ivar criteria: Every criterion the phase grades, in the template's order.
+    :ivar tallies: criterion -> its counts, as each lands.
+    :ivar failures: criterion -> its loss, as each is lost.
+    :ivar failure_steps: criterion -> the claim step that raised its loss, as each is lost to one.
+    :ivar grades: criterion -> its grade, as each lands.
+    :ivar billed: Every completion a claims call returned, in order: what the cell's judge rows fold in beside its
+        dims' calls.
+    :ivar fingerprints: criterion -> the fingerprint of its definition, for every criterion the phase grades: what the
+        cell records whether the criterion is graded or lost, so a re-judge can tell it would grade the same.
+    :ivar sinks: criterion -> where its steps write each call as it returns, for each criterion that began asking:
+        read however the criterion ended (graded, lost, or cut by the deadline), since a lost criterion's grade, and
+        the calls on it, never returned.
+    """
+
+    evidence: ClaimEvidence
+    criteria: tuple[str, ...]
+    fingerprints: Mapping[str, str]
+    tallies: dict[str, ClaimTally] = field(default_factory=dict)
+    failures: dict[str, KnownClaimLoss] = field(default_factory=dict)
+    failure_steps: dict[str, KnownClaimFailureStep] = field(default_factory=dict)
+    grades: dict[str, ClaimGrade] = field(default_factory=dict)
+    billed: list[object] = field(default_factory=list)
+    #: Every search a claims grade sent to the run's web port, in order: what the cell's judge rows fold in as rows of
+    #: their own, beside the calls.
+    searched: list[SearchBill] = field(default_factory=list)
+    #: Whether the evidence is stored on the trace: False once it alone outgrew the trace's cap.
+    stored: bool = True
+    #: Whether the phase has begun, after the dims. A cell is due its claims phase before its dims are judged, so a
+    #: cut striking while they are still judged loses every criterion too, never leaving one unrecorded.
+    begun: bool = False
+    #: criterion -> its grade and tally as its truth step left them, its ground step lost to the deadline, kept while
+    #: the ground step runs: a deadline striking there costs that criterion groundedness alone, as every other way a
+    #: ground step fails does, since how long the ground step takes grows with what the arm fetched.
+    provisional: dict[str, GradedCriterion] = field(default_factory=dict)
+    #: The provider's refusal of the calling account on a claims call, in its description, once one was refused: what
+    #: stops the run after the cell, as a judge dimension's refusal does, since every later call meets the same key.
+    account_refusal: str | None = None
+    sinks: dict[str, ClaimCallSink] = field(default_factory=dict)
+
+    def record(self, *, unfinished: KnownClaimLoss | None = None) -> _ClaimsRecord:
+        """What the phase leaves, every criterion that did not finish lost as ``unfinished``.
+
+        :param unfinished: The loss of a criterion neither graded nor lost; ``None`` asserts every one finished.
+        :return: The record.
+        :raises RuntimeError: ``unfinished`` is ``None`` and a criterion did not finish: the phase dropped one, which
+            no record may hide.
+        """
+        cut = [name for name in self.criteria if name not in self.tallies and name not in self.failures]
+        if cut and unfinished is None:
+            raise RuntimeError(f"the claims phase left criteria {', '.join(cut)} neither graded nor lost")
+        # A deadline inside a ground step leaves that criterion its truth: kept as its truth step left it.
+        kept = {name: self.provisional[name] for name in cut if unfinished == "deadline" and name in self.provisional}
+        cut = [name for name in cut if name not in kept]
+        failures = {**self.failures, **dict.fromkeys(cut, unfinished)} if cut else dict(self.failures)
+        lost = {name: loss for name, loss in failures.items() if loss is not None}
+        grades = {**self.grades, **{name: graded.grade for name, graded in kept.items()}}
+        # Every cap was decided without the documents' text maps; where the trace would not also hold them, they are
+        # dropped as a whole and the drop recorded on the evidence and every tally, never silently.
+        evidence = stored_claim_evidence(self.evidence, grades)
+        return _ClaimsRecord(
+            evidence=evidence if self.stored else None,
+            tallies=stored_claim_tallies(
+                {**self.tallies, **{name: graded.tally for name, graded in kept.items()}}, evidence
+            ),
+            failures=lost,
+            # A criterion cut unfinished was lost by no claim step, so only a step that raised names one.
+            failure_steps={name: step for name, step in self.failure_steps.items() if name in lost},
+            grades=grades,
+            fingerprints=dict(self.fingerprints),
+            cut=cut_of(self.evidence),
+            losses={
+                name: record
+                for name, sink in self.sinks.items()
+                if (record := sink.kept(lost=name in lost, grade=grades.get(name))) is not None
+            },
+        )
 
 
 def _judge_record(
@@ -657,21 +932,20 @@ def _judge_record(
     finished one's would.
 
     :param phase: The phase as it began.
-    :ptype phase: _JudgePhase
     :param outcomes: ``(dim_id, outcome)`` for each call that returned.
-    :ptype outcomes: Sequence[tuple[str, JudgeOutcome]]
     :param unfinished: Why a dim with no returned call did not finish. ``None`` asserts every call
         returned.
-    :ptype unfinished: str | None
     :param set_aside: Whether the run's cost cap kept the dims that did not finish from being asked.
-    :ptype set_aside: bool
     :return: The record.
-    :rtype: _JudgeRecord
     :raises RuntimeError: ``unfinished`` is ``None`` and a dim the phase asks returned no call — the
         judge phase dropped one, which no record may hide.
     """
+    unit_calls = phase.unit_calls
     first_index = {dim: index for index, dim in reversed(list(enumerate(phase.dims)))}
-    settled = sorted(outcomes, key=lambda pair: first_index.get(pair[0], len(phase.dims)))
+    settled = sorted(
+        (pair for pair in outcomes if pair[0] not in unit_calls),
+        key=lambda pair: first_index.get(pair[0], len(phase.dims)),
+    )
     returned = Counter(dim for dim, _ in settled)
     cut: list[str] = []
     for dim in phase.dims:
@@ -679,8 +953,10 @@ def _judge_record(
             returned[dim] -= 1
         else:
             cut.append(dim)
-    if cut and unfinished is None:
-        raise RuntimeError(f"the judge phase returned no call for {', '.join(cut)}")
+    unit_outcomes = {key: outcome for key, outcome in outcomes if key in unit_calls}
+    if (cut or len(unit_outcomes) < len(unit_calls)) and unfinished is None:
+        unasked = cut + [key for key in unit_calls if key not in unit_outcomes]
+        raise RuntimeError(f"the judge phase returned no call for {', '.join(unasked)}")
     folded = fold_judge_outcomes(settled)
     axes = {dim: outcome for dim, outcome in settled if dim in (TRANSCRIPT_DIM_ID, OUTCOME_DIM_ID)}
     transcript = axes.get(TRANSCRIPT_DIM_ID)
@@ -701,10 +977,62 @@ def _judge_record(
         judge_error="; ".join(f"{dim}: {error}" for dim, error in errors) or None,
         judge_cannot_tell=folded.cannot_tell,
         judge_cannot_tell_boundary=sorted(dim for dim in folded.cannot_tell if dim in phase.boundary_dims),
-        usage=folded.usage,
+        # Every call that returned is billed in the judge rows, the unit dimensions' with the dims'.
+        usage=fold_judge_outcomes(list(outcomes)).usage if unit_outcomes else folded.usage,
         judge_cut_short=folded.cut_short,
-        set_aside=set_aside,
+        # The cap setting aside unit calls is the units' to record (each one's error), and the cell's only where
+        # nothing of it was judged, as the gate counts it (:func:`_judge_one_call_at_a_time`).
+        set_aside=set_aside and (bool(cut) or not outcomes),
+        unit_scores=_unit_scores(phase, unit_outcomes, unfinished=unfinished),
+        # Stored as the claims phase stores it: without its text maps where the trace would not hold them too.
+        unit_evidence=None
+        if phase.asked_units is None or not phase.unit_dims
+        else stored_claim_evidence(phase.asked_units, {}),
     )
+
+
+def _unit_scores(
+    phase: _JudgePhase, outcomes: Mapping[str, JudgeOutcome], *, unfinished: str | None
+) -> dict[str, UnitDimScores]:
+    """What each unit dimension's judge left on each unit, from the unit calls that returned.
+
+    A unit whose call returned an error, or did not return because the phase was cut or set aside (``unfinished``),
+    records why; a unit is never dropped. A unit's failure is the unit's, never a judge error on the cell.
+
+    :param phase: The phase as it began.
+    :param outcomes: Each returned unit call's outcome, by its key (:func:`unit_call_key`).
+    :param unfinished: Why a unit call that did not return did not finish.
+    :return: ``{dim: its units}``, for every unit dimension the phase asked.
+    """
+    if phase.units is None or not phase.unit_dims:
+        return {}
+    if phase.units_lost is not None:
+        lost = tuple(UnitScore(unit=unit, error=phase.units_lost) for unit in cut_units(phase.units))
+        return {
+            dim: UnitDimScores(
+                segmentation=phase.units.segmentation, judge_config_id=phase.unit_config_ids[dim], units=lost
+            )
+            for dim in phase.unit_dims
+        }
+    units: dict[str, list[UnitScore]] = {dim: [] for dim in phase.unit_dims}
+    for key, (dim, unit) in phase.unit_calls.items():
+        outcome = outcomes.get(key)
+        if outcome is None:
+            units[dim].append(UnitScore(unit=unit, error=unfinished or "the call did not return"))
+        elif outcome.score is not None:
+            units[dim].append(UnitScore(unit=unit, score=outcome.score))
+        elif outcome.cannot_tell is not None:
+            units[dim].append(UnitScore(unit=unit, cannot_tell=outcome.cannot_tell))
+        else:
+            units[dim].append(UnitScore(unit=unit, error=outcome.error or "the judge returned no score"))
+    return {
+        dim: UnitDimScores(
+            segmentation=phase.units.segmentation,
+            judge_config_id=phase.unit_config_ids[dim],
+            units=tuple(units[dim]),
+        )
+        for dim in phase.unit_dims
+    }
 
 
 def _declared_cell_width(kind: object) -> int | None:
@@ -712,10 +1040,8 @@ def _declared_cell_width(kind: object) -> int | None:
     (:attr:`~threetears.evals.kernel.candidate_kind.CandidateKind.max_concurrent_cells`).
 
     :param kind: A candidate kind.
-    :ptype kind: object
     :return: The declared width; ``None`` for a kind declaring no limit of its own; ``1`` for a kind that declares
         nothing, which is the safe width — a kind is never run wider than it said it can be.
-    :rtype: int | None
     :raises TypeError: The declaration is neither ``None`` nor an ``int`` of at least 1.
     """
     declared = getattr(kind, "max_concurrent_cells", 1)
@@ -744,10 +1070,35 @@ _JUDGING_SET_ASIDE = (
 )
 
 
+@dataclass(frozen=True)
+class _RefusedHold:
+    """The hold the run's cost cap refused when it set a cell's judging or a claim criterion aside.
+
+    :ivar usd: The hold the phase asked for: its price ceiling, every attempt included; None for a phase the judge
+        could not price, which is sent one call at a time.
+    :ivar criterion: The claim criterion whose hold it was; None for the cell's rubric dims.
+    :ivar counted: Whether the cap's reading that refused it counted ``usd`` beside what had been spent: True for a
+        priced phase refused when it asked to be admitted; False for a call of a phase sent one call at a time (its
+        hold, where it had one, was admitted earlier and is not in what the refusal counted).
+    """
+
+    usd: float | None
+    criterion: str | None = None
+    counted: bool = False
+
+
 class _OnSetAside(Protocol):
     """What a :class:`_JudgingGate` tells the run when the cap refuses a cell's judging (:meth:`_JudgingGate.set_aside`)."""
 
-    def __call__(self, breach: CapBreach, pending: float | None, *, judge_faulted: bool = False) -> None: ...
+    def __call__(
+        self,
+        breach: CapBreach,
+        pending: float | None,
+        refused: _RefusedHold,
+        *,
+        judge_faulted: bool = False,
+        counts_cell: bool = True,
+    ) -> None: ...
 
 
 class _JudgeHold:
@@ -759,10 +1110,18 @@ class _JudgeHold:
     each only while the run is within its cap (:meth:`may_send`), so it can pass the cap by its last call alone.
     """
 
-    def __init__(self, gate: _JudgingGate, usd: float | None, billed: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        gate: _JudgingGate,
+        usd: float | None,
+        billed: Callable[[], float] | None = None,
+        criterion: str | None = None,
+    ) -> None:
         self.gate = gate
         self.usd = usd
         self.released = False
+        # The claim criterion the hold is for, named when the cap refuses one of its calls; None for the rubric dims.
+        self.criterion = criterion
         # What the phase's cell had been billed for judging when it was admitted, so the hold counts only what its
         # calls have not billed yet: a call's bill lands in the running spend as it returns, and counting the whole
         # ceiling beside it would count that call twice.
@@ -773,14 +1132,13 @@ class _JudgeHold:
         """What the hold still holds: its ceiling less what its calls have billed so far, never below nothing.
 
         :return: The dollars held; 0 for a phase holding the judging alone, which holds no amount.
-        :rtype: float
         """
         if self.usd is None:
             return 0.0
         billed = self._billed() - self._billed_at_admission if self._billed is not None else 0.0
         return max(self.usd - billed, 0.0)
 
-    def may_send(self, *, judge_faulted: bool = False) -> bool:
+    def may_send(self, *, judge_faulted: bool = False, counts_cell: bool = True) -> bool:
         """Whether the next call of a phase holding the judging alone may be sent: the run is within its cap.
 
         The first refusal is reported to the gate (:meth:`_JudgingGate.set_aside`), which stops the run; the phase
@@ -788,15 +1146,22 @@ class _JudgeHold:
 
         :param judge_faulted: Whether the judge already failed the phase on a dim it asked, so a refusal leaves the
             cell the judge's fault rather than one the cap set aside.
-        :ptype judge_faulted: bool
+        :param counts_cell: Whether a refusal sets the cell's judging aside, which the run's stop record counts; a
+            claim criterion's refusal does not, since the cell's dims were judged before it was asked.
         :return: True while what the run has spent, landed and running, is within its cap.
-        :rtype: bool
         """
         running = self.gate.running()
         breach = self.gate.budget_gate(running)
         if breach is None:
             return True
-        self.gate.set_aside(breach, running, judge_faulted=judge_faulted)
+        self.gate.set_aside(
+            breach,
+            running,
+            # The hold, where the phase had one, was admitted before this call: the refusal counted spend alone.
+            _RefusedHold(self.usd, self.criterion, counted=False),
+            judge_faulted=judge_faulted,
+            counts_cell=counts_cell,
+        )
         return False
 
     def release(self) -> None:
@@ -831,12 +1196,9 @@ class _JudgingGate:
         """Bind the gate to the run's cost cap and to how the run reads its running cells' spend.
 
         :param budget_gate: The run's cap, asked whether a pending amount fits beside what has landed.
-        :ptype budget_gate: Callable[[float | None], CapBreach | None]
         :param running: What the running cells have spent so far; ``None`` once some of it could not be priced.
-        :ptype running: Callable[[], float | None]
         :param on_set_aside: Told once for each cell set aside, with the breach that refused it and the pending
             amount the breach counted beside what had landed, and whether the judge had already failed the cell.
-        :ptype on_set_aside: _OnSetAside
         """
         self.budget_gate = budget_gate
         self.running = running
@@ -849,18 +1211,27 @@ class _JudgingGate:
         # waiter at once and none can miss it.
         self._released = asyncio.Event()
 
-    async def admit(self, ceiling_usd: float | None, billed: Callable[[], float] | None = None) -> _JudgeHold | None:
+    async def admit(
+        self,
+        ceiling_usd: float | None,
+        billed: Callable[[], float] | None = None,
+        *,
+        counts_cell: bool = True,
+        criterion: str | None = None,
+    ) -> _JudgeHold | None:
         """Admit a judge phase whose calls cost at most ``ceiling_usd``, waiting while another phase holds.
 
         :param ceiling_usd: The phase's summed price ceiling, every attempt included; ``None`` when a call of it
             cannot be priced.
-        :ptype ceiling_usd: float | None
         :param billed: What the phase's cell has been billed for judging so far, which its hold counts its calls'
             bills against; ``None`` holds the whole ceiling until the phase ends.
-        :ptype billed: Callable[[], float] | None
+        :param counts_cell: Whether a refusal sets the cell's judging aside, which the run's stop record counts; a
+            claim criterion's does not, since the cell's dims were judged before it was asked.
+        :param criterion: The claim criterion the phase grades, which a refusal names beside the hold it asked for;
+            None for the cell's rubric dims.
         :return: The hold to release once the phase ends, or ``None``: the cell is set aside.
-        :rtype: _JudgeHold | None
         """
+        refused = _RefusedHold(ceiling_usd, criterion, counted=ceiling_usd is not None)
         while True:
             released = self._released
             running = self.running()
@@ -868,17 +1239,17 @@ class _JudgingGate:
                 if not self._holds:
                     breach = self.budget_gate(running)
                     if breach is None:
-                        return self._hold(None, billed)
-                    self.set_aside(breach, running)
+                        return self._hold(None, billed, criterion)
+                    self.set_aside(breach, running, refused, counts_cell=counts_cell)
                     return None
             elif not any(hold.usd is None for hold in self._holds):
                 held = math.fsum(hold.outstanding() for hold in self._holds)
                 pending = None if running is None else running + held + ceiling_usd
                 breach = self.budget_gate(pending)
                 if breach is None:
-                    return self._hold(ceiling_usd, billed)
+                    return self._hold(ceiling_usd, billed, criterion)
                 if not self._holds:
-                    self.set_aside(breach, pending)
+                    self.set_aside(breach, pending, refused, counts_cell=counts_cell)
                     return None
             await released.wait()
 
@@ -891,7 +1262,6 @@ class _JudgingGate:
 
         :return: The cap's reading of that sum and the amount it counted beside what had landed (``None`` when the
             running cells' spend could not be priced), or ``None`` while room is left.
-        :rtype: tuple[CapBreach, float | None] | None
         """
         running = self.running()
         pending = None if running is None else running + math.fsum(hold.outstanding() for hold in self._holds)
@@ -907,8 +1277,8 @@ class _JudgingGate:
             return None
         return replace(past, accumulated_usd=spent), pending
 
-    def _hold(self, usd: float | None, billed: Callable[[], float] | None) -> _JudgeHold:
-        hold = _JudgeHold(self, usd, billed)
+    def _hold(self, usd: float | None, billed: Callable[[], float] | None, criterion: str | None) -> _JudgeHold:
+        hold = _JudgeHold(self, usd, billed, criterion)
         self._holds.append(hold)
         return hold
 
@@ -916,27 +1286,36 @@ class _JudgingGate:
         """Stop counting ``hold`` and wake every phase waiting to be admitted.
 
         :param hold: The hold of a phase that has ended.
-        :ptype hold: _JudgeHold
         """
         self._holds.remove(hold)
         released, self._released = self._released, asyncio.Event()
         released.set()
 
-    def set_aside(self, breach: CapBreach, pending: float | None, *, judge_faulted: bool = False) -> None:
+    def set_aside(
+        self,
+        breach: CapBreach,
+        pending: float | None,
+        refused: _RefusedHold,
+        *,
+        judge_faulted: bool = False,
+        counts_cell: bool = True,
+    ) -> None:
         """Report one cell set aside, with the breach that refused it.
 
         :param breach: The cap's reading that refused the phase or its next call.
-        :ptype breach: CapBreach
         :param pending: What the breach counted beside what had landed; ``None`` when it was unpriced spend.
-        :ptype pending: float | None
+        :param refused: The hold the refused phase asked for, and the claim criterion it was for.
         :param judge_faulted: Whether the judge already failed the cell on a dim the phase asked first, so the cell
             is the judge's fault and not one the cap set aside; the run stops on the cap all the same.
-        :ptype judge_faulted: bool
+        :param counts_cell: Whether the cell's judging is set aside; ``False`` for a claim criterion, asked after the
+            cell's dims were judged, which loses that criterion alone (``cost_cap``) and stops the run all the same.
         """
-        self._on_set_aside(breach, pending, judge_faulted=judge_faulted)
+        self._on_set_aside(breach, pending, refused, judge_faulted=judge_faulted, counts_cell=counts_cell)
 
 
-async def _judging_ceiling(template: EvalTemplate, judge_service: JudgeService, context: JudgeContext) -> float | None:
+async def _judging_ceiling(
+    template: EvalTemplate, judge_service: JudgeService, context: JudgeContext, units: ClaimEvidence | None = None
+) -> float | None:
     """The most one cell's judge phase can cost: every call's price ceiling, each attempt included, summed.
 
     Priced as :func:`judge_dims` will send the calls, on the clients it sends them on, with their prices brought up
@@ -944,15 +1323,13 @@ async def _judging_ceiling(template: EvalTemplate, judge_service: JudgeService, 
     unpriced (``None``); :func:`judge_dims` meets the same failure on that call and records it on the dim.
 
     :param template: The run's template.
-    :ptype template: EvalTemplate
     :param judge_service: The judge.
-    :ptype judge_service: JudgeService
     :param context: What every call reads.
-    :ptype context: JudgeContext
+    :param units: The cell's claim evidence, whose every unit each unit dimension asks once: each call priced into the
+        one hold, so a cell of many units holds the cap for every one before the first is sent.
     :return: The summed ceiling in dollars, or ``None``.
-    :rtype: float | None
     """
-    requests = judge_requests(template=template, judge_service=judge_service, context=context)
+    requests = judge_requests(template=template, judge_service=judge_service, context=context, units=units)
     try:
         for client in {id(client): client for client in map(judge_service.client_for, requests)}.values():
             await refresh_prices(client)
@@ -1005,13 +1382,17 @@ class _CellSink:
     #: The cell's errors as the run loop reads them after the cell, however it ended: built
     #: from what ``invoke`` returned, or at a deadline from the kind's reading plus the
     #: deadline's own charge.
-    errors: ErrorLedger = field(default_factory=ErrorLedger)
+    errors: _ErrorLedger = field(default_factory=_ErrorLedger)
     #: How to read the candidate side so far, as the kind registered it — see
     #: :meth:`~threetears.evals.kernel.candidate_kind.CellSink.report_progress`.
     progress: Callable[[], CandidateOutput] | None = None
     #: The judge phase, once it has begun — what it reads and every dim it asks — so a cell cut
     #: off while it is judged keeps the evidence and can name the dims that did not finish.
     judging: _JudgePhase | None = None
+    #: The claims phase, once the cell is due one (before its dims are judged): what it grades and what each criterion
+    #: left, so a cell cut off inside a criterion keeps every criterion already graded and loses only those that did
+    #: not finish, and one cut off before the phase began loses each.
+    claiming: _ClaimsPhase | None = None
     #: The cell's handle on the run's cassette lane, once it has one — ``None`` for a run with
     #: cassettes off. Kept here so every exit, a cut-short one included, closes it and holds the
     #: kind's report to what the cell replayed.
@@ -1042,7 +1423,6 @@ class _CellSink:
 
         :return: The session's events once the kind seeded through it; ``None`` for a host with no world and
             for a kind that never seeded — nobody opened the world, which is not "nothing moved it".
-        :rtype: list[WorldEvent] | None
         """
         if self.world is None or not self.world.opened:
             return None
@@ -1053,7 +1433,6 @@ class _CellSink:
         """The world the cell left, once it was read; ``None`` when it never was.
 
         :return: The session's one end-state reading, or ``None``.
-        :rtype: dict[str, Any] | None
         """
         return self.world.end_state_read if self.world is not None else None
 
@@ -1061,7 +1440,6 @@ class _CellSink:
         """Name what the cell is waiting on from here.
 
         :param pending: The component the next await is waiting for.
-        :ptype pending: CellPending
         """
         self.pending = pending
 
@@ -1069,7 +1447,6 @@ class _CellSink:
         """Register how to read the candidate side so far.
 
         :param read: What ``invoke`` would return if the cell ended now.
-        :ptype read: Callable[[], CandidateOutput]
         """
         self.progress = read
 
@@ -1078,9 +1455,7 @@ class _CellSink:
         :meth:`~threetears.evals.kernel.candidate_kind.CellSink.add_spend`.
 
         :param source: Whose spend it is.
-        :ptype source: CellPending
         :param cost_usd: What it cost; ``None`` when part of it could not be priced.
-        :ptype cost_usd: float | None
         :raises ValueError: ``cost_usd`` is negative or not finite.
         """
         _refuse_an_unusable_amount(cost_usd, what=f"{source} spend")
@@ -1092,7 +1467,6 @@ class _CellSink:
         running spend already keeps the cap from admitting anything.
 
         :return: The dollars.
-        :rtype: float
         """
         return self.spent.get("judge") or 0.0
 
@@ -1100,7 +1474,6 @@ class _CellSink:
         """Say whether the judge phase is waiting for the cost cap to have room for it (:attr:`awaiting_room`).
 
         :param waiting: True as the wait begins, False once it ends.
-        :ptype waiting: bool
         """
         self.awaiting_room = waiting
 
@@ -1113,9 +1486,7 @@ class _CellSink:
         what the cell has reported through :meth:`add_spend` is all there is to count.
 
         :param rate_table: The run's rate table, which prices its background work's external calls.
-        :ptype rate_table: ExternalRateTable | None
         :return: The spend, or ``None`` once part of it could not be priced.
-        :rtype: float | None
         """
         if self.returned is None:
             reported = list(self.spent.values())
@@ -1136,9 +1507,18 @@ class _CellSink:
         whose dims it names as unfinished.
 
         :param phase: What the judge reads and the dims it asks.
-        :ptype phase: _JudgePhase
         """
         self.judging = phase
+        self.pending = "judge"
+
+    def begin_claims(self) -> None:
+        """Mark the claims phase begun, after the dims: the cell now waits on the judge.
+
+        :raises RuntimeError: No claims phase is due.
+        """
+        if self.claiming is None:
+            raise RuntimeError("a claims phase begins only once it is due (_CellSink.claiming)")
+        self.claiming.begun = True
         self.pending = "judge"
 
     def adopt(self, candidate: CandidateOutput) -> None:
@@ -1150,10 +1530,9 @@ class _CellSink:
         the deadline's record for want of a second copy here.
 
         :param candidate: What the kind's ``invoke`` returned.
-        :ptype candidate: CandidateOutput
         """
         self.returned = candidate
-        self.errors = ErrorLedger.of(candidate)
+        self.errors = _ErrorLedger.of(candidate)
 
     def side(self) -> CandidateOutput | None:
         """The candidate side as the cell left it: what ``invoke`` returned, else the kind's reading.
@@ -1164,7 +1543,6 @@ class _CellSink:
         reading: it reported nothing, which the record then says.
 
         :return: The candidate side, or ``None``.
-        :rtype: CandidateOutput | None
         """
         if self.returned is not None:
             return self.returned
@@ -1178,14 +1556,17 @@ class _CellSink:
 
         The candidate side and the simulator report through :attr:`errors`; a judge call reports
         on its outcome in :attr:`judged`, which is kept however the cell ended. Either way the
-        cell is excluded, and every later cell would meet the same key.
+        cell is excluded, and every later cell would meet the same key. A claims call reports on the
+        claims phase (:attr:`_ClaimsPhase.account_refusal`): its criterion is lost (``provider_error``)
+        and the cell keeps its trial, but the run stops all the same.
 
         :return: The refusal's message, or ``None`` when no call of this cell was refused for the account.
-        :rtype: str | None
         """
         if (refusal := self.errors.account_refusal) is not None:
             return refusal
         judged = [f"judge {dim_id}: {outcome.error}" for dim_id, outcome in self.judged if outcome.owner == "account"]
+        if self.claiming is not None and self.claiming.account_refusal is not None:
+            judged.append(f"judge claims: {self.claiming.account_refusal}")
         return "; ".join(judged) or None
 
 
@@ -1226,7 +1607,6 @@ class _CellTraceScopes:
         """Mark everything inside as this cell's work, apparatus included.
 
         :return: The sink's identity scope, or a no-op when nothing is watching.
-        :rtype: AbstractContextManager[None]
         """
         return self.sink.cell_identity(self.cell) if self.sink is not None else nullcontext()
 
@@ -1240,7 +1620,6 @@ class _CellTraceScopes:
         the same answer as a cell that never ran its turns.
 
         :yield: Nothing. The record lands on :attr:`collected` once the window closes.
-        :rtype: Iterator[None]
         """
         if self.sink is None:
             yield
@@ -1258,11 +1637,8 @@ def _candidate_kind_for(name: str, *, context: CellContext) -> CandidateKind:
     has no way to build a collaborator it has never heard of; the factory is handed the cell.
 
     :param name: ``template.candidate_kind`` — read at exactly one place, by the caller.
-    :ptype name: str
     :param context: The cell, carrying the run's options and so the kinds this host wired.
-    :ptype context: CellContext
     :return: The kind to prepare and invoke.
-    :rtype: CandidateKind
     :raises UnknownCandidateKind: No kind by that name is wired on this host.
     """
     wired = context.options.candidate_kinds
@@ -1279,11 +1655,8 @@ def _busier_conditions_sample(previous: int | None, observed: int | None) -> int
     looked", which never displaces a real reading and never becomes one.
 
     :param previous: The busiest reading so far, or ``None``.
-    :ptype previous: int | None
     :param observed: A further reading, or ``None``.
-    :ptype observed: int | None
     :return: The busier of the two, or ``None`` when neither was measured.
-    :rtype: int | None
     """
     if observed is None:
         return previous
@@ -1544,7 +1917,7 @@ async def _run_one_result(
     # R4: measurement conditions are sampled around the work, not read off it afterwards —
     # by the time the result is built, a concurrent run that contended for the provider
     # quota may already have finished.
-    concurrent_eval_jobs = sample_concurrent_eval_jobs(options)
+    concurrent_eval_jobs = _sample_concurrent_eval_jobs(options)
 
     def _excluded_cell(
         *, error: str, termination: CellTermination, preconditions: Sequence[PreconditionOutcome] = ()
@@ -1562,13 +1935,9 @@ async def _run_one_result(
         spent on any of these paths, so the sink holds nothing and the zero total is a real sum.
 
         :param error: The message, already prefixed with what kind of fault it was.
-        :ptype error: str
         :param termination: Which arm the kind named.
-        :ptype termination: CellTermination
         :param preconditions: The t=0 assertion's outcomes, for the arm that has them.
-        :ptype preconditions: Sequence[PreconditionOutcome]
         :return: The cell, with an empty trace.
-        :rtype: CellOutcome
         """
         result = EvalResult(
             id=cell_result_id(eval_run_id, test_case.id, model, k_iteration),
@@ -1601,16 +1970,13 @@ async def _run_one_result(
 
         The candidate side is whatever the kind had reported through the cell's sink when the fault
         unwound it — its reading registered with ``report_progress`` — so the spend already billed
-        is on the record, and the fault is recorded through :meth:`ErrorLedger.add_apparatus`,
+        is on the record, and the fault is recorded through :meth:`_ErrorLedger.add_apparatus`,
         which excludes the cell and is what :func:`execute_run` reads to tell a rig that failed
         every cell from one that failed some.
 
         :param fault: What reached the engine.
-        :ptype fault: ApparatusError
         :param during: Which of the kind's operations raised it, for the operator's log line.
-        :ptype during: Literal['prepare', 'invoke']
         :return: The cell, with whatever output the kind had produced as its trace.
-        :rtype: CellOutcome
         """
         log.warning(
             "Eval cell excluded: an apparatus fault reached the engine from %s's %s (test_case=%s model=%s k=%s "
@@ -1624,7 +1990,7 @@ async def _run_one_result(
             type(fault).__name__,
             fault,
         )
-        errors = sink.errors = ErrorLedger.of(sink.side())
+        errors = sink.errors = _ErrorLedger.of(sink.side())
         errors.add_apparatus(f"{type(fault).__name__}: {fault}")
         side = sink.side()
         return _cut_short_cell(
@@ -1636,7 +2002,7 @@ async def _run_one_result(
             k_iteration=k_iteration,
             subject_id=real_subject_id,
             variant=variant,
-            concurrent_eval_jobs=sample_concurrent_eval_jobs(options, concurrent_eval_jobs),
+            concurrent_eval_jobs=_sample_concurrent_eval_jobs(options, concurrent_eval_jobs),
             termination="apparatus_failed",
             judge_model=judge_model,
             rate_table=options.external_rates,
@@ -1707,12 +2073,21 @@ async def _run_one_result(
             f"candidate kind {candidate_kind_name!r} declares no judged_artifact (got {judged_artifact!r}); every "
             "CandidateKind states what a judge reads of it — JudgedArtifact.TRANSCRIPT, DOCUMENT or UNJUDGED"
         )
-    if judge_service is not None and judged_artifact is JudgedArtifact.UNJUDGED:
+    # A kind graded by code has nothing for a rubric judge to read, but a template's claim criteria are graded by the
+    # judge whatever the kind declares: the judge then reads the kind's claim evidence alone.
+    if judge_service is not None and judged_artifact is JudgedArtifact.UNJUDGED and not template.claim_criteria:
         raise ValueError(
             f"candidate kind {candidate_kind_name!r} declares judged_artifact={judged_artifact.value!r}, so there is "
             "nothing for a judge to read, and this run wires a judge service; pass no judge service, or wire a kind "
             "that renders what a judge reads"
         )
+    _refuse_claim_criteria_unjudged(
+        template,
+        judged=judge_service is not None,
+        web=options.web_search,
+        rates=options.external_rates,
+        enforced=sink.judging_gate is not None,
+    )
     # The width the run executes at was sized from what the kind's launcher said the kind declares
     # (``KindWiring.max_concurrent_cells``); the kind's own declaration is the authority on whether it is safe
     # there. Refused before ``prepare``, and the RUN rather than the cell, like an unknown kind: every cell would
@@ -1862,6 +2237,19 @@ async def _run_one_result(
     refuse_inner_agent_usage(telemetry.usage)
     refuse_engine_derived_host_measures(candidate.host_measures)
     refuse_misfit_host_measures(candidate.host_measures, host.profile.measures)
+    _hold_to_claim_criteria(candidate_kind_name, template, candidate)
+    # Due before the dims are judged, so a cut striking while they are loses every criterion on the record, too.
+    if (
+        judge_service is not None
+        and template.claim_criteria
+        and candidate.claim_evidence is not None
+        and _judgeable(candidate)
+    ):
+        sink.claiming = _ClaimsPhase(
+            evidence=candidate.claim_evidence,
+            criteria=tuple(criterion.name for criterion in template.claim_criteria),
+            fingerprints=criterion_fingerprints(template, judge_service.default_client()),
+        )
 
     # The trace sink's record of the candidate's own work, handed to the assembly whole: it reads
     # the spans and the three named latency buckets off it. ``None`` for a cell that wired no sink,
@@ -1945,6 +2333,13 @@ async def _run_one_result(
             dims=tuple(scored_dim_ids([dim.name for dim in template.rubric], judged_artifact)),
             judge_config_ids=judge_service.judge_config_ids(template.rubric, judged_artifact=judged_artifact),
             boundary_dims=boundary_dim_names(template.rubric),
+            **_unit_phase_fields(
+                template,
+                judge_service,
+                candidate.claim_evidence,
+                eval_run_id=eval_run_id,
+                test_case_id=test_case.id,
+            ),
         )
         sink.begin_judging(phase)
         judged, judge_ms = await _run_judge_phase(
@@ -1961,11 +2356,34 @@ async def _run_one_result(
             awaiting_room=sink.wait_for_room,
             judge_billed=sink.judge_billed,
         )
+    # 4b. Claims — each claim criterion the template declares, after the dims and on the same judge, over the claim
+    # evidence the kind rendered, whatever the kind declares a judge reads (a kind graded by code included). A
+    # criterion's every failure is its own loss, so nothing here moves the dims' scores or the trial's pass.
+    claiming = sink.claiming
+    if judge_service is not None and claiming is not None:
+        sink.begin_claims()
+        claims_ms = await _run_claims_phase(
+            claiming,
+            template=template,
+            test_case=test_case,
+            judge_service=judge_service,
+            eval_run_id=eval_run_id,
+            sink=sink,
+            gate=sink.judging_gate,
+            awaiting_room=sink.wait_for_room,
+            judge_billed=sink.judge_billed,
+            derivations=claim_derivations(host.profile),
+            set_aside=judged.set_aside,
+            web=options.web_search,
+            rates=options.external_rates,
+        )
+        judged = _with_claims(judged, claiming, outcomes=sink.judged)
+        judge_ms = claims_ms if judge_ms is None else judge_ms + claims_ms
 
-    # Second (and final) conditions sample — see sample_concurrent_eval_jobs. Taken after
+    # Second (and final) conditions sample — see _sample_concurrent_eval_jobs. Taken after
     # the judging that closes the cell, so the whole window is covered. The assembly folds
     # in the busiest count the kind itself observed.
-    concurrent_eval_jobs = sample_concurrent_eval_jobs(options, concurrent_eval_jobs)
+    concurrent_eval_jobs = _sample_concurrent_eval_jobs(options, concurrent_eval_jobs)
 
     # 5. Build the EvalResult and its trace — through the one assembly every completed cell takes,
     # the host-observed ones (:func:`~threetears.evals.run.witnessed.record_witnessed_cell`) included. The id is the
@@ -2019,37 +2437,24 @@ async def _run_judge_phase(
     here, so a host-observed cell is scored by exactly the calls, the context and the fold a run's is.
 
     :param phase: What the judge reads and the dims it asks.
-    :ptype phase: _JudgePhase
     :param template: The template whose intent and rubric the judge reads.
-    :ptype template: EvalTemplate
     :param test_case: The case the cell answered.
-    :ptype test_case: EvalTestCase
     :param judge_service: The judge.
-    :ptype judge_service: JudgeService
     :param goal_outcomes: The cell's goal-state outcomes, which the judge reads beside the evidence.
-    :ptype goal_outcomes: list[GoalStateOutcome]
     :param concurrency: Judge calls in flight at once.
-    :ptype concurrency: int
     :param settled: A caller-owned list each returned call is appended to, so a caller whose deadline
         cancels the phase still holds what was paid for.
-    :ptype settled: list[tuple[str, JudgeOutcome]]
     :param eval_run_id: The run, for the log line a judge failure writes.
-    :ptype eval_run_id: str
     :param sink: The cell's sink, which keeps each call in the cell's spend; ``None`` for a witnessed cell,
         which no run's cap bounds.
-    :ptype sink: CellSink | None
     :param gate: What admits the phase against the run's cost cap before any call is paid for
         (:class:`_JudgingGate`); a phase it sets aside asks nothing, and each of its dims names the cap. ``None``
         when no enforcing cap bounds the cell.
-    :ptype gate: _JudgingGate | None
     :param awaiting_room: Told ``True`` as the phase starts waiting for the gate and ``False`` once admitted or set
         aside, so a deadline striking during the wait is read as the cap's, not the judge's.
-    :ptype awaiting_room: Callable[[bool], None] | None
     :param judge_billed: What the cell has been billed for judging so far, which the phase's hold counts its calls'
         bills against.
-    :ptype judge_billed: Callable[[], float] | None
     :return: What the phase leaves on the result, and its wall clock in milliseconds.
-    :rtype: tuple[_JudgeRecord, float]
     :raises CompletionProtocolDefect: A judge completion does not meet the protocol. Every other failure of the phase
         is folded into the record but the next; this one is the host's code, which every cell would meet, so it fails
         the run.
@@ -2066,7 +2471,7 @@ async def _run_judge_phase(
     hold: _JudgeHold | None = None
     try:
         if gate is not None:
-            ceiling = await _judging_ceiling(template, judge_service, context)
+            ceiling = await _judging_ceiling(template, judge_service, context, phase.asked_units)
             if awaiting_room is not None:
                 awaiting_room(True)
             hold = await gate.admit(ceiling, judge_billed)
@@ -2088,6 +2493,7 @@ async def _run_judge_phase(
                 settled=settled,
                 sink=sink,
                 context=context,
+                units=phase.asked_units,
             )
             judged = _judge_record(phase, outcomes)
     except CompletionProtocolDefect:
@@ -2134,27 +2540,23 @@ async def _judge_one_call_at_a_time(
     while the run is within its cap, so the run passes its cap by the last call at most.
 
     :param phase: What the judge reads and the dims it asks.
-    :ptype phase: _JudgePhase
     :param hold: The phase's hold, which holds the run's judging alone.
-    :ptype hold: _JudgeHold
     :param template: The run's template.
-    :ptype template: EvalTemplate
     :param judge_service: The judge.
-    :ptype judge_service: JudgeService
     :param context: What every call reads.
-    :ptype context: JudgeContext
     :param settled: The caller-owned list each returned call is appended to.
-    :ptype settled: list[tuple[str, JudgeOutcome]]
     :param sink: The cell's sink, which keeps each call in the cell's spend.
-    :ptype sink: CellSink | None
     :return: The phase's record; a dim not asked because the cap was reached names it.
-    :rtype: _JudgeRecord
     """
-    for dim in phase.dims:
+    unit_calls = phase.unit_calls
+    for dim in (*phase.dims, *unit_calls):
         # A dim the judge already failed makes the cell the judge's fault, which a re-judge recovers; it is excluded
         # as that, never filed under the cap, though the cap keeps the dims after it unasked and names itself on them.
-        judge_faulted = bool(fold_judge_outcomes(settled).errors)
-        if not hold.may_send(judge_faulted=judge_faulted):
+        # A unit's failed call is the unit's alone, and faults no cell.
+        judge_faulted = bool(fold_judge_outcomes([pair for pair in settled if pair[0] not in unit_calls]).errors)
+        # A refusal on a unit call sets the cell aside only when nothing of it was judged yet (a template of unit
+        # dimensions alone, refused before its first unit); otherwise it is the units', as a criterion's is.
+        if not hold.may_send(judge_faulted=judge_faulted, counts_cell=dim not in unit_calls or not settled):
             return _judge_record(phase, settled, unfinished=_JUDGING_SET_ASIDE, set_aside=not judge_faulted)
         await judge_dims(
             template=template,
@@ -2164,8 +2566,546 @@ async def _judge_one_call_at_a_time(
             only=frozenset({dim}),
             settled=settled,
             sink=sink,
+            units=phase.asked_units,
         )
     return _judge_record(phase, settled)
+
+
+class _ClaimsClient:
+    """The judge's client as one claim criterion's calls see it: each completion billed to the cell, and each call
+    sent only within the criterion's hold against the run's cost cap.
+
+    A priced hold sends a call only while what the criterion has billed and the call's own ceiling fit the ceiling it
+    was admitted at, so the criterion never spends past what the cap set aside for it; a call that would is refused,
+    and the criterion is lost as ``hold_exceeded``: the ceiling was priced from what each step's reply may echo
+    (:func:`~threetears.evals.kernel.claims.extraction.echo_chars`), and a reply that outgrew it is the pricing's miss,
+    never the cap's. A hold the judge could not price sends a call only while the run is within its cap
+    (:meth:`_JudgeHold.may_send`), as a dimension's call under such a hold is, and its refusal is the cap's
+    (``cost_cap``). Either refusal is :class:`~threetears.evals.kernel.claims.failures.ClaimGradingFailed`, which a
+    ground call's loss keeps to groundedness and every other call's makes the criterion's.
+
+    Each completion is billed once, as it is read: its spend and, where its client reports them, the settings it was
+    sent with. A completion whose ``sent_settings`` is the wrong type is billed for its spend alone and refused here
+    (:class:`~threetears.evals.schema.completion.CompletionProtocolDefect`), so no later fold of the cell's judge rows
+    reads it again: what it cost is counted wherever the cell is recorded, and the step that asked meets the defect.
+
+    A call the provider refused **for the calling account** (the host's describer says so: out of credit, the key
+    refused) is recorded on the phase (:attr:`_ClaimsPhase.account_refusal`) before it is raised to the step that
+    asked, whichever step that is, so the run stops after the cell as it does on a dimension's refusal: every later
+    call meets the same key.
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        phase: _ClaimsPhase,
+        sink: CellSink | None,
+        hold: _JudgeHold | None,
+        criterion: str,
+        web: WebSearch | None = None,
+        query_price: tuple[float | None, str | None] = (None, None),
+        failure_describer: ProviderFailureDescriber | None = None,
+    ) -> None:
+        """Bind the judge's client, the phase that keeps its completions, the cell's sink and the criterion's hold.
+
+        :param inner: The judge's client, which names its model.
+        :param phase: The cell's claims phase, which keeps every completion for the cell's judge rows.
+        :param sink: The cell's sink, which counts each completion in its judge spend; ``None`` for a witnessed cell.
+        :param hold: The criterion's hold against the run's cost cap; ``None`` when no enforcing cap bounds the cell.
+        :param criterion: The criterion's name, for a refusal.
+        :param web: The run's web search, which :meth:`search` sends to; ``None`` when the run has none.
+        :param query_price: What one search is billed, and where that figure comes from (:func:`query_price`).
+        :param failure_describer: The judge's reading of what the client raises, which says whether a refusal was the
+            calling account's; ``None`` reads none.
+        """
+        self._inner = inner
+        self._phase = phase
+        self._sink = sink
+        self._hold = hold
+        self._criterion = criterion
+        self._web = web
+        self._query_price = query_price
+        self._failure_describer = failure_describer
+        self._billed: float | None = 0.0
+        #: Whether the run's cost cap refused a call (rather than the criterion's own hold), so no later criterion asks.
+        self.refused_by_cap = False
+        self.model_name: str = getattr(inner, "model_name", "")
+
+    async def aclose(self) -> None:
+        """Release nothing: the judge's client is the judge service's, which releases it with the run."""
+
+    async def __aenter__(self) -> _ClaimsClient:
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.aclose()
+
+    async def generate(
+        self, *, system: str, user: str, response_format: dict[str, Any] | None = None
+    ) -> CompletionResult:
+        """Send one call within the criterion's hold, and bill what it returns.
+
+        :raises ClaimGradingFailed: The run's cap has too little left for the call (``cost_cap``), or the call would
+            spend past the ceiling the criterion was held at (``hold_exceeded``).
+        :raises CompletionProtocolDefect: The completion's ``sent_settings`` is the wrong type; its spend is billed.
+        """
+        if self._hold is not None:
+            self._admit(system=system, user=user, response_format=response_format)
+        try:
+            completion: CompletionResult = await self._inner.generate(
+                system=system, user=user, response_format=response_format
+            )
+        except ApparatusError:
+            # A replay's miss is the rig's, never the provider's answer about the account.
+            raise
+        except Exception as refused:  # prawduct:ok-broad-except — provider boundary; read for the account, re-raised
+            self._note_account_refusal(refused)
+            raise
+        try:
+            read = CallUsage.of(completion)
+        except CompletionProtocolDefect:
+            self._bill(CallUsage.billed(completion))
+            raise
+        self._bill(read)
+        return completion
+
+    def _note_account_refusal(self, refused: Exception) -> None:
+        """Record on the phase a refusal the host's describer charges to the calling account; read nothing else.
+
+        :param refused: What the call raised.
+        """
+        if self._failure_describer is None or self._phase.account_refusal is not None:
+            return
+        failure = describe_failure(
+            self._failure_describer, refused, logger=log, where=f"claim criterion {self._criterion!r}'s call"
+        )
+        if failure.owner == "account":
+            self._phase.account_refusal = f"{self._criterion}: {failure.description}"
+
+    def _bill(self, usage: CallUsage) -> None:
+        """Count one call's spend in the criterion's hold and the cell's, and keep it for the cell's judge rows."""
+        self._phase.billed.append(usage)
+        self._billed = None if self._billed is None or usage.cost_usd is None else self._billed + usage.cost_usd
+        if self._sink is not None:
+            self._sink.add_spend("judge", usage.cost_usd)
+
+    async def search(self, query: str) -> WebSearchResult:
+        """Send one search to the run's web port within the criterion's hold, and bill it, answered or not
+        (:func:`~threetears.evals.kernel.claims.web.send_search`): at what its result reports it cost, else at the
+        query price (:func:`~threetears.evals.kernel.claims.web.query_price`).
+
+        A search is admitted at its query price, before its cost is known, and billed at what its result reports. A
+        port that reports more than that price spends past the criterion's hold by that one search alone: its bill is
+        counted before anything else is admitted, so the next call or search is refused (``hold_exceeded``) and the
+        claims left read ``skipped_cap``. The overshoot is at most one search's excess over its price, per criterion.
+
+        :param query: The search, as the judge wrote it.
+        :return: Its result.
+        :raises ClaimGradingFailed: The run's cap has too little left for it (``cost_cap``), it would spend past the
+            ceiling the criterion was held at (``hold_exceeded``), or the port failed it (``port_error``): each the web
+            step's to read, never the criterion's loss.
+        :raises ApparatusError: The port could not serve it from its recording (a replay's miss); nothing is billed.
+        """
+        web = self._web
+        if web is None:
+            raise RuntimeError("a claims client was asked to search with no web port bound")
+        if self._hold is not None:
+            self._admit_amount(self._query_price[0], what="its next search")
+        return await send_search(web, query, criterion=self._criterion, bill=self._bill_search)
+
+    def _bill_search(self, reported: float | None) -> None:
+        """Count one search's price in the criterion's hold and the cell's, and keep it for the cell's judge rows.
+
+        :param reported: What the port reported the search cost, which wins over the query price; None when it
+            reported nothing.
+        """
+        assert self._web is not None
+        bill = search_bill(self._web, reported, self._query_price)
+        self._phase.searched.append(bill)
+        self._billed = None if self._billed is None or bill.cost_usd is None else self._billed + bill.cost_usd
+        if self._sink is not None:
+            self._sink.add_spend("judge", bill.cost_usd)
+
+    def _admit(self, *, system: str, user: str, response_format: dict[str, Any] | None) -> None:
+        """Refuse a call the criterion's hold has no room for.
+
+        :raises ClaimGradingFailed: It has none (``cost_cap`` or ``hold_exceeded``, :meth:`_admit_amount`).
+        """
+        hold = self._hold
+        assert hold is not None
+        ceiling = (
+            call_ceiling(self._inner, system=system, user=user, response_format=response_format)
+            if hold.usd is not None and self._billed is not None
+            else None
+        )
+        self._admit_amount(ceiling, what="its next call")
+
+    def _admit_amount(self, ceiling: float | None, *, what: str) -> None:
+        """Refuse a call or search, of at most ``ceiling``, the criterion's hold has no room for.
+
+        :raises ClaimGradingFailed: It would spend past the ceiling the criterion was priced and held at
+            (``hold_exceeded``: its price assumed less of it than it came to, which is no cost cap), or the run's cap
+            has too little left for it (``cost_cap``).
+        """
+        hold = self._hold
+        assert hold is not None
+        if hold.usd is not None and self._billed is not None:
+            if ceiling is not None:
+                if self._billed + ceiling <= hold.usd:
+                    return
+                raise ClaimGradingFailed(
+                    f"claim criterion {self._criterion!r} has billed {self._billed} of the {hold.usd} its hold set "
+                    f"aside, and {what} would cost up to {ceiling}, more than the hold has left for it: the ceiling it"
+                    " was priced at assumed less of it than it came to",
+                    loss="hold_exceeded",
+                )
+        if not hold.may_send(counts_cell=False):
+            self.refused_by_cap = True
+            raise ClaimGradingFailed(
+                f"the run's cost cap had too little left for claim criterion {self._criterion!r}'s {what.removeprefix('its ')}",
+                loss="cost_cap",
+            )
+
+
+async def _settle_pending_claims(
+    host: EvalHost, run: EvalRun, template: EvalTemplate, *, through_epoch: int, lose_untraced: bool = True
+) -> None:
+    """Settle the run's rows pending their trace, written at or before ``through_epoch``, off the loop
+    (:func:`~threetears.evals.run.rejudge.settle_pending_claims`); a store that cannot list them is logged, never
+    raised, since the cells it would settle are already written and each row records its own pending state."""
+    if not template.claim_criteria:
+        return
+    try:
+        await run_blocking(
+            host.blocking_executor,
+            partial(
+                settle_pending_claims,
+                host.storage,
+                run.id,
+                run.scope_id,
+                template,
+                through_epoch=through_epoch,
+                lose_untraced=lose_untraced,
+                derivations=claim_derivations(host.profile),
+            ),
+        )
+    except StorageError as unlisted:
+        # NOSILENT: every row it would settle records itself pending; a later holding or a re-judge settles it.
+        log.error("Eval run %s: its rows pending their trace could not be settled: %s", run.id, unlisted)
+
+
+async def _run_claims_phase(
+    phase: _ClaimsPhase,
+    *,
+    template: EvalTemplate,
+    test_case: EvalTestCase,
+    judge_service: JudgeService,
+    eval_run_id: str,
+    sink: CellSink | None,
+    derivations: Mapping[str, ClaimDerivation],
+    gate: _JudgingGate | None = None,
+    awaiting_room: Callable[[bool], None] | None = None,
+    judge_billed: Callable[[], float] | None = None,
+    set_aside: bool = False,
+    web: WebSearch | None = None,
+    rates: ExternalRateTable | None = None,
+) -> float:
+    """Grade a cell under each claim criterion its template declares, in order, each under its own hold.
+
+    Run after the rubric dimensions, on the same judge, so the dims' hold is released before the first criterion is
+    admitted and each criterion's before the next. A criterion is admitted against the run's cost cap on its own
+    ceiling (:func:`~threetears.evals.kernel.claims.grading.criterion_ceiling`), and one the cap sets aside is lost to
+    it (``cost_cap``) with every criterion after it, since spend only grows: the dims' scores stand. Each criterion's
+    outcome lands on ``phase`` as it is decided, so a deadline striking inside one keeps the rest.
+
+    A criterion with a web budget checks the claims its judge nominated on ``web``, each search billed to the cell's
+    judge role at :func:`_query_price` and held to the criterion's hold like a call.
+
+    **Every way a criterion fails is its own loss, never a judge error**: a step's reply cut short, unreadable or past
+    its repairs, the cap, the provider failing a call (``provider_error``) and a grade over the trace's cap. A lost
+    ground step costs only groundedness, and a failed web step (the port failing a search, ``port_error``, never
+    retried; or any of the above in a web call) only the web's decisions, each riding on the tally while truth stands.
+    A cost-cap refusal inside the web step is no loss: the claims it left unchecked read ``skipped_cap``. The cell
+    keeps its pass, its rubric scores and every other criterion. A lost ground step costs only groundedness, and rides
+    on the tally. Raised instead, as the dims' phase raises them, and failing the run: a completion that breaks the
+    protocol in the extraction or a truth call, and a call the rig could not serve (a replay's miss).
+
+    :param phase: The cell's claims phase, which each criterion's outcome lands on.
+    :param template: The template, whose claim criteria are graded.
+    :param test_case: The case, whose reference key's facts are case evidence.
+    :param judge_service: The judge, whose default client the calls are sent on.
+    :param eval_run_id: The run, for the log line a failure writes.
+    :param sink: The cell's sink, which counts each call in the cell's spend; ``None`` for a witnessed cell.
+    :param gate: What admits each criterion against the run's cost cap; ``None`` when no enforcing cap bounds the
+        cell.
+    :param awaiting_room: Told ``True`` as a criterion starts waiting for the gate and ``False`` once admitted or set
+        aside, so a deadline striking during the wait is read as the cap's.
+    :param judge_billed: What the cell has been billed for judging so far, which each hold counts its calls against.
+    :param set_aside: Whether the cap already set the cell's dims aside: then no criterion is asked, and each is lost
+        to the cap.
+    :param web: The run's web search; ``None`` when it has none, which launch refuses for a criterion with a web
+        budget.
+    :param rates: The run's rate table, which may price the port's queries.
+    :param derivations: The host's readings of each criterion (``claim_derivations(profile)``), made with its tally.
+    :return: The phase's wall clock in milliseconds.
+    :raises CompletionProtocolDefect: A completion in the extraction or a truth call breaks the protocol.
+    :raises ApparatusError: The rig could not serve a call.
+    """
+    started = time.monotonic()
+    try:
+        criteria = {criterion.name: criterion for criterion in template.claim_criteria}
+        client = judge_service.default_client()
+        price = query_price(web, rates) if web is not None else (None, None)
+        capped = set_aside
+        if _over_the_trace(
+            phase.evidence,
+            eval_run_id=eval_run_id,
+            test_case_id=test_case.id,
+            loses="every claim criterion is lost as evidence_over_cap",
+        ):
+            # The evidence alone outgrows the trace: no grade could be stored beside it, so none is asked, and the
+            # evidence is not stored either. Each criterion is lost to the cap, which the kind's own truncation avoids.
+            phase.stored = False
+            phase.failures.update(dict.fromkeys(phase.criteria, "evidence_over_cap"))
+            return 0.0
+        for name in phase.criteria:
+            criterion = criteria[name]
+            if not phase.evidence.segments:
+                # The candidate said nothing: the criterion asks nothing, so it is neither admitted against the cap nor
+                # lost to it, and its grade lists no claim (a silent tally, no loss).
+                silent = await grade_criterion(
+                    criterion,
+                    phase.evidence,
+                    key=test_case.reference,
+                    client=client,
+                    graded=phase.grades,
+                    derivation=derivations.get(name),
+                    cut=None,
+                )
+                phase.grades[name] = silent.grade
+                phase.tallies[name] = silent.tally
+                continue
+            if capped:
+                phase.failures[name] = "cost_cap"
+                continue
+            hold: _JudgeHold | None = None
+            if gate is not None:
+                ceiling: float | None
+                try:
+                    await refresh_prices(client)
+                    ceiling = criterion_ceiling(
+                        criterion, phase.evidence, key=test_case.reference, client=client, query_usd=price[0]
+                    )
+                except (
+                    Exception
+                ) as e:  # prawduct:ok-broad-except — judge boundary; an unpriced criterion is admitted alone
+                    # NOSILENT: the criterion is admitted unpriced, one call at a time, each only within the cap.
+                    contain(
+                        e,
+                        log=log,
+                        what=f"Claim criterion {name} for case={test_case.id} could not be priced",
+                        level="warning",
+                    )
+                    ceiling = None
+                if awaiting_room is not None:
+                    awaiting_room(True)
+                hold = await gate.admit(ceiling, judge_billed, counts_cell=False, criterion=name)
+                # Not in a ``finally``: a cancel during the wait leaves it set, for the deadline's arm to read.
+                if awaiting_room is not None:
+                    awaiting_room(False)
+                if hold is None:
+                    capped = True
+                    phase.failures[name] = "cost_cap"
+                    continue
+            # The phase owns the sink, so whatever ends the grade (a loss raised past it, or the deadline's cancel), the
+            # calls made before it stay on the phase that every ending's record reads.
+            calls_made = phase.sinks[name] = ClaimCallSink()
+            claims_client = _ClaimsClient(
+                client,
+                phase=phase,
+                sink=sink,
+                hold=hold,
+                criterion=name,
+                failure_describer=judge_service.failure_describer,
+                web=web,
+                query_price=price,
+            )
+            try:
+                graded = await grade_or_loss(
+                    criterion,
+                    phase.evidence,
+                    key=test_case.reference,
+                    client=claims_client,
+                    graded=phase.grades,
+                    what=f"Eval run {eval_run_id}: claim criterion {name} for case={test_case.id}",
+                    derivation=derivations.get(name),
+                    # Graded now, under its own evidence's cut.
+                    cut=None,
+                    truth_kept=partial(phase.provisional.__setitem__, name),
+                    search=claims_client.search if web is not None and criterion.web is not None else None,
+                    sink=calls_made,
+                )
+            except CompletionProtocolDefect:
+                log.error("Eval run %s: a claims completion breaks the protocol; the run fails", eval_run_id)
+                raise
+            except ApparatusError as fault:
+                log.error(
+                    "Eval run %s: the judge's rig could not serve a claims call; the run fails: %s", eval_run_id, fault
+                )
+                raise
+            else:
+                if isinstance(graded, CriterionLoss):
+                    phase.failures[name] = graded.loss
+                    if graded.step is not None:
+                        phase.failure_steps[name] = graded.step
+                else:
+                    phase.grades[name] = graded.grade
+                    phase.tallies[name] = graded.tally
+                if not isinstance(graded, CriterionLoss) and graded.ground_failure is not None:
+                    # Recorded on the grade and its tally; logged so an operator sees which step was lost and why.
+                    log.warning(
+                        "Eval run %s: claim criterion %s lost its ground step case=%s (%s): %s",
+                        eval_run_id,
+                        name,
+                        test_case.id,
+                        graded.tally.ground_loss,
+                        graded.ground_failure,
+                    )
+                if not isinstance(graded, CriterionLoss) and graded.web_failure is not None:
+                    log.warning(
+                        "Eval run %s: claim criterion %s lost its web step case=%s (%s); truth stands: %s",
+                        eval_run_id,
+                        name,
+                        test_case.id,
+                        graded.tally.web_loss,
+                        graded.web_failure,
+                    )
+            finally:
+                if hold is not None:
+                    hold.release()
+                # The run's cap refused a call: spend only grows, so no later criterion is asked, nor counted again.
+                capped = capped or claims_client.refused_by_cap
+            # Decided, so what its truth step kept is no longer what a deadline would fall back on. Not in the
+            # ``finally``: a deadline's cancel unwinds through that, and the deadline's arm reads what was kept.
+            phase.provisional.pop(name, None)
+    finally:
+        elapsed = (time.monotonic() - started) * 1000.0
+    return elapsed
+
+
+def _with_claims(
+    judged: _JudgeRecord, phase: _ClaimsPhase, *, outcomes: list[tuple[str, JudgeOutcome]]
+) -> _JudgeRecord:
+    """A cell's judge record with what its claim criteria left: their tallies and losses, and their calls and searches
+    folded into the judge rows beside the dims'.
+
+    :param judged: What the dims' phase left, or the unjudged record.
+    :param phase: The claims phase, finished: what it left, every completion its calls returned and every search.
+    :param outcomes: The dims' calls that returned, whose rows the record's usage is folded from again.
+    :return: The record.
+    """
+    folded = fold_judge_outcomes(outcomes, also_billed=phase.billed, also_searched=phase.searched)
+    return judged._replace(usage=folded.usage, claims=phase.record())
+
+
+def _refuse_claim_criteria_unjudged(
+    template: EvalTemplate,
+    *,
+    judged: bool,
+    web: WebSearch | None = None,
+    rates: ExternalRateTable | None = None,
+    enforced: bool = False,
+) -> None:
+    """Refuse a run whose template's claim criteria nothing would grade, or would grade otherwise than declared.
+
+    A claim criterion is graded by the run's judge, so a run of a template declaring one needs a judge, whatever its
+    kind declares a judge reads; without one its criteria would grade nothing and say nothing. A criterion with a web
+    budget checks its nominated claims on the run's web search, so it needs one: run without, it would grade every
+    nominated claim ``unverifiable`` under a fingerprint that says the web was asked. Under an enforcing cost cap the
+    search must be priced, by a rate the run declares for ``(identity, "query")`` or by the port's own
+    ``price_ceiling``: an unpriced search could spend past what the cap set aside.
+
+    :param template: The run's template.
+    :param judged: Whether the run has a judge.
+    :param web: The run's web search, or ``None``.
+    :param rates: The run's rate table, or ``None``.
+    :param enforced: Whether an enforcing cost cap bounds the run.
+    :raises ValueError: The template declares claim criteria or unit dimensions and the run has no judge; a criterion
+        declares a web budget and the run has no web search, or one with no identity; the port's ceiling is no amount;
+        or the search is unpriced under an enforcing cap.
+    """
+    if template.unit_rubric and not judged:
+        raise ValueError(
+            f"template {template.name!r} declares unit dimensions "
+            + ", ".join(repr(dim.name) for dim in template.unit_rubric)
+            + ", which the run's judge asks once per unit, and this run has no judge; build its judge "
+            "(build_judge_service) for the kind"
+        )
+    if not template.claim_criteria:
+        return
+    if not judged:
+        raise ValueError(
+            f"template {template.name!r} declares claim criteria "
+            + ", ".join(repr(criterion.name) for criterion in template.claim_criteria)
+            + ", which the run's judge grades, and this run has no judge; build its judge (build_judge_service) for "
+            "the kind, whatever it declares a judge reads"
+        )
+    refuse_web_without_search(
+        template.claim_criteria,
+        template=template.name,
+        web=web,
+        rates=rates,
+        enforced=enforced,
+    )
+
+
+def _hold_to_claim_criteria(kind_name: str, template: EvalTemplate, output: CandidateOutput) -> None:
+    """Refuse output a template's claim criteria cannot grade.
+
+    A template that declares claim criteria owes them the kind's claim evidence for every output it produced, whatever
+    the kind declares a judge reads: without it the criteria would grade nothing and say nothing, and no reader could
+    tell a kind that forgot from a candidate that said nothing. A candidate that said nothing in an output holding
+    other parties' lines is evidence with no segment, which is graded with no call and read as silent. Evidence that
+    declares no documents under a criterion naming ``grounded_in`` is graded too: its ground step alone is lost
+    (``documents_undeclared``), and truth stands. An empty output owes none: nothing was produced, and nothing is
+    graded.
+
+    :param kind_name: The kind, for the refusal's message.
+    :param template: The template, whose claim criteria the output is held to.
+    :param output: What the kind produced.
+    A template's unit dimensions are owed the same evidence, whose segments are the units they are asked once each,
+    and the kind's judge evidence, whose case material each unit is read against.
+
+    :raises ValueError: The output is not empty and carries no claim evidence, or (under unit dimensions) no judge
+        evidence.
+    """
+    if not output.output:
+        return
+    if template.unit_rubric and (output.claim_evidence is None or output.judge_evidence is None):
+        missing = " and ".join(
+            name
+            for name, present in (("claim_evidence", output.claim_evidence), ("judge_evidence", output.judge_evidence))
+            if present is None
+        )
+        raise ValueError(
+            f"candidate kind {kind_name!r} produced output and rendered no {missing}, and template {template.name!r} "
+            "declares unit dimensions "
+            + ", ".join(repr(dim.name) for dim in template.unit_rubric)
+            + "; each is asked once per unit of the kind's claim evidence, each unit read against its judge evidence's "
+            "case material"
+        )
+    if not template.claim_criteria:
+        return
+    evidence = output.claim_evidence
+    if evidence is None:
+        raise ValueError(
+            f"candidate kind {kind_name!r} produced output and rendered no claim_evidence, and template "
+            f"{template.name!r} declares claim criteria "
+            + ", ".join(repr(criterion.name) for criterion in template.claim_criteria)
+            + "; the kind renders its output's segments and documents for them, with no segment where the candidate "
+            "said nothing"
+        )
 
 
 async def judge_witnessed_output(
@@ -2179,58 +3119,118 @@ async def judge_witnessed_output(
     concurrency: int,
     eval_run_id: str,
     settled: list[tuple[str, JudgeOutcome]] | None = None,
+    kind_name: str = "the witnessed cell's kind",
+    claims_billed: list[object] | None = None,
+    web_search: WebSearch | None = None,
+    external_rates: ExternalRateTable | None = None,
+    enforced: bool = False,
+    claims_searched: list[SearchBill] | None = None,
+    derivations: Mapping[str, ClaimDerivation] = MappingProxyType({}),
 ) -> tuple[_JudgeRecord, float] | tuple[None, None]:
-    """Judge a host-observed cell's output through the runner's own judge phase, as the runner gates it.
+    """Judge a host-observed cell's output through the runner's own judge phase, and its claims through the runner's
+    own claims phase, as the runner gates them.
 
-    The gate is the runner's (:func:`_judgeable`): an output with nothing in it, with no evidence rendered, or whose
-    candidate's model the provider does not serve, is not judged. Used by
-    :func:`~threetears.evals.run.witnessed.record_witnessed_cell` for a judged witnessed run.
+    The gate is the runner's (:func:`_judgeable`): an output with nothing in it, or whose candidate's model the
+    provider does not serve, is not judged. Its dims are judged when it rendered judge evidence, and its template's
+    claim criteria graded when it rendered claim evidence, after the dims, whatever the kind declares a judge reads.
+    Used by :func:`~threetears.evals.run.witnessed.record_witnessed_cell` for a judged witnessed run.
+
+    **A criterion with a web budget checks its nominated claims on ``web_search``**, as a run's cell does: refused
+    before any call by the run's own rule (no search, a search with no identity, a ceiling that is no amount, or an
+    unpriced search under an enforced ceiling), each search billed to the cell's judge role at what it reports, else
+    the declared rate, else its ceiling, and bounded by the criterion's web budget. A failed web step is its own loss
+    (``web_loss``) and a web check the budget left reads ``skipped_cap``; truth stands either way. A witnessed cell is
+    held to its run's ceiling between cells, not inside one, so nothing inside its claims phase is refused by a cap.
 
     :param template: The template whose intent and rubric the judge reads.
-    :ptype template: EvalTemplate
     :param test_case: The case the observation answers.
-    :ptype test_case: EvalTestCase
     :param output: What the candidate produced.
-    :ptype output: CandidateOutput
     :param goal_outcomes: The goal-check outcomes the cell will store (:func:`hold_to_goal_checks`), which
         the judge reads.
-    :ptype goal_outcomes: list[GoalStateOutcome]
     :param judged_artifact: What the kind declares a judge reads.
-    :ptype judged_artifact: JudgedArtifact
     :param judge_service: The judge, built from the run's recorded apparatus.
-    :ptype judge_service: JudgeService
     :param concurrency: Judge calls in flight at once.
-    :ptype concurrency: int
     :param eval_run_id: The run.
-    :ptype eval_run_id: str
     :param settled: A caller-owned list each returned call is appended to, the defect's billed call included,
         so a caller the phase raised to still holds what was paid for; ``None`` when it keeps none.
-    :ptype settled: list[tuple[str, JudgeOutcome]] | None
-    :return: What the phase left and its wall clock; ``(None, None)`` when the output gave it nothing to judge.
-    :rtype: tuple[_JudgeRecord, float] | tuple[None, None]
+    :param kind_name: The kind the run recorded the cell under, for a refusal's message.
+    :param claims_billed: A caller-owned list each claims call's completion is appended to as it is billed, the
+        defect's included, so a caller the phase raised to still counts what its claims calls were paid; ``None`` when
+        it keeps none.
+    :param web_search: The web search a criterion with a web budget checks its nominated claims on; ``None`` when the
+        host hands none, which refuses such a criterion.
+    :param external_rates: The rate table that may price the search's queries, ``(identity, "query")``; ``None`` for
+        none.
+    :param enforced: Whether the run's judging is held to an enforced ceiling, under which every search must be
+        priced.
+    :param claims_searched: A caller-owned list each search is appended to as it is billed, so a caller the phase
+        raised to still counts what its searches cost; ``None`` when it keeps none.
+    :param derivations: The host's readings of each claim criterion (``claim_derivations(profile)``), made with each
+        criterion's tally; empty for a host that derives none. A witnessed cell's recording passes its host's.
+    :return: What the phases left and their wall clock; ``(None, None)`` when the output gave them nothing to judge.
     :raises CompletionProtocolDefect: A judge completion does not meet the protocol — the host's defect, never a
         judge error on the cell.
+    :raises ApparatusError: The rig could not serve a call or a search (a replay's miss).
+    :raises ValueError: The template declares claim criteria the output cannot be graded on
+        (:func:`_hold_to_claim_criteria`), or one with a web budget that could not search as declared.
     """
-    if output.judge_evidence is None or not _judgeable(output):
+    _refuse_claim_criteria_unjudged(template, judged=True, web=web_search, rates=external_rates, enforced=enforced)
+    _hold_to_claim_criteria(kind_name, template, output)
+    claims_due = bool(template.claim_criteria) and output.claim_evidence is not None
+    if not _judgeable(output) or (output.judge_evidence is None and not claims_due):
         return None, None
-    phase = _JudgePhase(
-        judged_artifact=judged_artifact,
-        evidence=output.judge_evidence,
-        dims=tuple(scored_dim_ids([dim.name for dim in template.rubric], judged_artifact)),
-        judge_config_ids=judge_service.judge_config_ids(template.rubric, judged_artifact=judged_artifact),
-        boundary_dims=boundary_dim_names(template.rubric),
-    )
-    return await _run_judge_phase(
-        phase,
-        template=template,
-        test_case=test_case,
-        judge_service=judge_service,
-        goal_outcomes=goal_outcomes,
-        concurrency=concurrency,
-        settled=settled if settled is not None else [],
-        eval_run_id=eval_run_id,
-        sink=None,
-    )
+    outcomes = settled if settled is not None else []
+    judged: _JudgeRecord = _unjudged_record()
+    judge_ms: float | None = None
+    if output.judge_evidence is not None:
+        phase = _JudgePhase(
+            judged_artifact=judged_artifact,
+            evidence=output.judge_evidence,
+            dims=tuple(scored_dim_ids([dim.name for dim in template.rubric], judged_artifact)),
+            judge_config_ids=judge_service.judge_config_ids(template.rubric, judged_artifact=judged_artifact),
+            boundary_dims=boundary_dim_names(template.rubric),
+            **_unit_phase_fields(
+                template,
+                judge_service,
+                output.claim_evidence,
+                eval_run_id=eval_run_id,
+                test_case_id=test_case.id,
+            ),
+        )
+        judged, judge_ms = await _run_judge_phase(
+            phase,
+            template=template,
+            test_case=test_case,
+            judge_service=judge_service,
+            goal_outcomes=goal_outcomes,
+            concurrency=concurrency,
+            settled=outcomes,
+            eval_run_id=eval_run_id,
+            sink=None,
+        )
+    if claims_due and output.claim_evidence is not None:
+        claiming = _ClaimsPhase(
+            evidence=output.claim_evidence,
+            criteria=tuple(criterion.name for criterion in template.claim_criteria),
+            fingerprints=criterion_fingerprints(template, judge_service.default_client()),
+            billed=claims_billed if claims_billed is not None else [],
+            searched=claims_searched if claims_searched is not None else [],
+        )
+        claims_ms = await _run_claims_phase(
+            claiming,
+            template=template,
+            test_case=test_case,
+            judge_service=judge_service,
+            eval_run_id=eval_run_id,
+            sink=None,
+            web=web_search,
+            rates=external_rates,
+            derivations=derivations,
+        )
+        judged = _with_claims(judged, claiming, outcomes=outcomes)
+        judge_ms = claims_ms if judge_ms is None else judge_ms + claims_ms
+    assert judge_ms is not None
+    return judged, judge_ms
 
 
 #: The exclusions that are a fault the harness recorded on the cell (``infra_error``), which a run whose every cell
@@ -2249,9 +3249,7 @@ def _judgeable(output: CandidateOutput) -> bool:
     judge call per cell.
 
     :param output: What the kind returned.
-    :ptype output: CandidateOutput
     :return: True when the judge phase may run on it.
-    :rtype: bool
     """
     return bool(output.output) and not output.model_unserved
 
@@ -2269,11 +3267,8 @@ def hold_to_declaration(kind_name: str, judged_artifact: JudgedArtifact, output:
     thing for the kind that produced what it observed.
 
     :param kind_name: The kind, for the refusal's message.
-    :ptype kind_name: str
     :param judged_artifact: What the kind declares a judge reads.
-    :ptype judged_artifact: JudgedArtifact
     :param output: What the kind produced.
-    :ptype output: CandidateOutput
     :raises CandidateKindDefect: The output contradicts the declaration.
     """
     has_evidence = output.judge_evidence is not None
@@ -2298,9 +3293,7 @@ def _ran_its_course(output: CandidateOutput) -> bool:
     (:meth:`~threetears.evals.kernel.world_session.WorldSession.require_schedule_announced`).
 
     :param output: What the kind returned.
-    :ptype output: CandidateOutput
     :return: ``True`` when the cell ran its course.
-    :rtype: bool
     """
     if output.infra_errors or output.candidate_errors:
         return False
@@ -2329,14 +3322,10 @@ def hold_to_goal_checks(kind_name: str, goal_checks: Sequence[str], output: Cand
     ``field_accuracy >= 0.92`` neither covers a check nor needs one.
 
     :param kind_name: The kind, for the refusal's message.
-    :ptype kind_name: str
     :param goal_checks: The template's goal checks, in order.
-    :ptype goal_checks: Sequence[str]
     :param output: What the kind returned.
-    :ptype output: CandidateOutput
     :return: The facts to store: ``output.mechanical_facts``, plus an unevaluated, failed outcome per check a
         failed candidate's kind did not grade.
-    :rtype: list[GoalStateOutcome]
     :raises ValueError: A cell with neither error graded fewer of the template's goal checks than it declares.
     """
     facts = list(output.mechanical_facts)
@@ -2370,7 +3359,6 @@ def refuse_inner_agent_usage(usage: Sequence[RoleUsage]) -> None:
     phase pays for anything, while the fold itself happens once, when the cell is assembled.
 
     :param usage: The rows the kind reported on its telemetry.
-    :ptype usage: Sequence[RoleUsage]
     :raises ValueError: The kind reported ``inner_agent`` rows on its telemetry.
     """
     if any(row.role == "inner_agent" for row in usage):
@@ -2402,7 +3390,6 @@ def refuse_engine_derived_host_measures(host_measures: Mapping[str, bool | float
     unreported.
 
     :param host_measures: What the kind measured, by name.
-    :ptype host_measures: Mapping[str, bool | float | str]
     :raises ValueError: ``host_measures`` names ``accuracy`` or any other engine-owned measure.
     """
     if ACCURACY_MEASURE in host_measures:
@@ -2436,18 +3423,24 @@ def refuse_misfit_host_measures(host_measures: Mapping[str, bool | float | str],
     summary states it as a mean and range of numbers, which a ``bool`` or text would misstate.
 
     :param host_measures: What the kind measured, by name.
-    :ptype host_measures: Mapping[str, bool | float | str]
     :param measures: The host's measure registry.
-    :ptype measures: MeasureRegistry
-    :raises ValueError: A value's type contradicts its measure's declared data type; the message names each such
-        measure, its declared type and the type recorded.
+    :raises ValueError: A value's type contradicts its measure's declared data type, or it lands a measure derived from
+        a claim criterion, which only the claims phase reads; the message names each such measure and why.
     """
     misfits = [
         f"{name!r} ({misfit})"
         for name, value in sorted(host_measures.items())
         if name.strip()
         and _described(descriptor := describe_measure(name, measures))
-        and (misfit := measure_value_misfit(descriptor, value)) is not None
+        and (
+            misfit := (
+                f"derived from claim criterion {descriptor.derived_from!r}: the engine reads it from the criterion's "
+                "grade, through the host's claim reader, and stores it with the criterion's tally"
+                if descriptor.derived_from is not None
+                else measure_value_misfit(descriptor, value)
+            )
+        )
+        is not None
     ]
     if misfits:
         raise ValueError(
@@ -2468,7 +3461,6 @@ def _unjudged_record() -> _JudgeRecord:
     A function rather than a constant so no two cells share its lists.
 
     :return: The record.
-    :rtype: _JudgeRecord
     """
     return _JudgeRecord(
         transcript_score=None,
@@ -2521,56 +3513,32 @@ def assemble_completed_cell(
     the timestamp are the caller's.
 
     :param scope_id: The run's partition.
-    :ptype scope_id: str
     :param eval_run_id: The run.
-    :ptype eval_run_id: str
     :param test_case_id: The case.
-    :ptype test_case_id: str
     :param model: The candidate model.
-    :ptype model: str
     :param candidate_kind: The kind that produced the output.
-    :ptype candidate_kind: str
     :param k_iteration: The repeat.
-    :ptype k_iteration: int
     :param subject_id: The run's subject key.
-    :ptype subject_id: str
     :param variant: The run's resolved contestant identity.
-    :ptype variant: DerivedVariantIdentity
     :param judge_model: The judge the run records, or ``None``.
-    :ptype judge_model: str | None
     :param output: What the candidate produced.
-    :ptype output: CandidateOutput
     :param measures: The host's measure registry, which types each of the output's ``host_measures``.
-    :ptype measures: MeasureRegistry
     :param goal_checks: The template's goal checks the cell is held to (:func:`hold_to_goal_checks`), so the
         stored result carries a failed, not-evaluated outcome for each one a failed candidate's kind
         never graded; empty for a cell no template set.
-    :ptype goal_checks: Sequence[str]
     :param judged_artifact: What the kind declares a judge reads, kept on the trace beside the evidence.
-    :ptype judged_artifact: JudgedArtifact
     :param rate_table: The run's rate table, which prices external calls.
-    :ptype rate_table: ExternalRateTable | None
     :param result_id: The result's id; the trace's id is derived from it.
-    :ptype result_id: str
     :param scored_at: When the result was recorded.
-    :ptype scored_at: str
     :param judged: What the judge phase left, or ``None`` for a cell nothing judged.
-    :ptype judged: _JudgeRecord | None
     :param judge_ms: The judge phase's wall clock, or ``None`` when it did not run.
-    :ptype judge_ms: float | None
     :param spans: The trace sink's record of the candidate's own work, or ``None`` when nothing was collected.
-    :ptype spans: CellTrace | None
     :param concurrent_eval_jobs: The busiest count of concurrent eval jobs the caller sampled; the kind's
         own is folded in here.
-    :ptype concurrent_eval_jobs: int | None
     :param metered_cell: The cell's slice of the run's metered-call ledger, or ``None`` when nothing counted.
-    :ptype metered_cell: MeteredCallTally | None
     :param world_events: What moved the cell's world, or ``None`` when no world was opened.
-    :ptype world_events: list[WorldEvent] | None
     :param end_state: The world the cell left, or ``None`` when it was never read.
-    :ptype end_state: dict[str, Any] | None
     :return: The cell.
-    :rtype: CellOutcome
     :raises ValueError: The output lands a measure the engine derives or a value its measure's declared data type
         does not fit, or a clean cell left one of ``goal_checks`` ungraded.
     """
@@ -2592,7 +3560,7 @@ def assemble_completed_cell(
     # The ledger the kind's report amounts to — the same one the runner's sink built on ``adopt``, and
     # the same convention: "candidate details first, then infra" is the order an operator reads
     # ``runner_error`` in, and it is one convention in one place.
-    errors = ErrorLedger.of(output)
+    errors = _ErrorLedger.of(output)
 
     # Span-derived latency buckets, read off the trace sink's record by this module, from the
     # record's named fields, rather than splatting whatever mapping a sink chose to return:
@@ -2681,12 +3649,19 @@ def assemble_completed_cell(
         world_events=world_events,
         runner_error=errors.combined,
         candidate_error=errors.candidate_error,
+        candidate_code_raised=True if errors.code_raised and errors.candidate_error is not None else None,
         infra_error=errors.infra_error,
         judge_error=judged.judge_error,
         judge_cannot_tell=judged.judge_cannot_tell,
         judge_cannot_tell_boundary=judged.judge_cannot_tell_boundary,
         judge_cut_short=judged.judge_cut_short,
         judging_set_aside=judged.set_aside,
+        claim_tallies=dict(judged.claims.tallies) if judged.claims is not None else {},
+        claim_failures=dict(judged.claims.failures) if judged.claims is not None else {},
+        claim_failure_steps=dict(judged.claims.failure_steps) if judged.claims is not None else {},
+        claim_fingerprints=dict(judged.claims.fingerprints) if judged.claims is not None else {},
+        claim_cut=judged.claims.cut if judged.claims is not None else None,
+        unit_scores=dict(judged.unit_scores),
         variant_key=variant.variant_key,
         identity_version=variant.identity_version,
         # Reached the end of the cell. Stated on the success path too, and not only on the
@@ -2721,6 +3696,11 @@ def assemble_completed_cell(
             call_ledger=output.call_ledger,
             # What the world held when the cell ended — the other input a re-check re-grades from.
             end_state=end_state,
+            # What the claim criteria read, and each one's grade: what a re-grade and every claim reading rest on.
+            # The unit dimensions read the same evidence, so a cell judged on units keeps it though no criterion graded.
+            claim_evidence=judged.claims.evidence if judged.claims is not None else judged.unit_evidence,
+            claim_grades=dict(judged.claims.grades) if judged.claims is not None else {},
+            claim_losses=dict(judged.claims.losses) if judged.claims is not None else {},
         ),
     )
 
@@ -2758,6 +3738,7 @@ def _cut_short_cell(
     ungraded_goal_checks: Sequence[GoalStateOutcome] = (),
     metered_calls_refused: int | None = None,
     judging_set_aside: bool = False,
+    unfinished_claims: KnownClaimLoss | None = None,
 ) -> CellOutcome:
     """The two documents of a cell cut off before :func:`run_one_result` returned them.
 
@@ -2771,44 +3752,42 @@ def _cut_short_cell(
     thrown away for want of a judge's reply.
 
     :param sink: The cell's sink, its ``errors`` already holding the cut's own charge where it has one.
-    :ptype sink: _CellSink
     :param scope_id: The run's scope.
-    :ptype scope_id: str
     :param eval_run_id: The run.
-    :ptype eval_run_id: str
     :param test_case_id: The cell's case.
-    :ptype test_case_id: str
     :param model: The cell's candidate model.
-    :ptype model: str
     :param k_iteration: Which repetition.
-    :ptype k_iteration: int
     :param subject_id: The run's subject key.
-    :ptype subject_id: str
     :param variant: The cell's resolved contestant identity.
-    :ptype variant: DerivedVariantIdentity
     :param concurrent_eval_jobs: The cell's measurement-conditions sample.
-    :ptype concurrent_eval_jobs: int | None
     :param termination: How the cell ended.
-    :ptype termination: CellTermination
     :param judge_model: The judge the run pins, or ``None``.
-    :ptype judge_model: str | None
     :param rate_table: The run's rate card, or ``None``.
-    :ptype rate_table: ExternalRateTable | None
     :param unfinished_judging: Why a judge dim that did not return did not finish — the cut's own
         message — or ``None`` for a cut that cannot strike the judge phase.
-    :ptype unfinished_judging: str | None
     :param ungraded_goal_checks: See :func:`_degraded_capture_fields`.
     :param judging_set_aside: Whether the cut struck while the judge phase waited for the cost cap's room, so the
         cap, not the judge, left the dims unasked (``EvalResult.judging_set_aside``).
-    :ptype ungraded_goal_checks: Sequence[GoalStateOutcome]
     :param metered_calls_refused: The cell's refused metered calls, where the caller still holds the
         dispatch's baseline; ``None`` where it does not.
-    :ptype metered_calls_refused: int | None
+    :param unfinished_claims: The loss of each claim criterion the cut left unfinished; ``None`` reads it off the
+        cut: ``cost_cap`` while the judging waited for the cap's room, else ``deadline``.
     :return: The result and its trace.
-    :rtype: CellOutcome
     """
+    # A cut striking inside the claims phase struck after the dims had all returned: the wait it struck in, if any,
+    # was a criterion's, and the dims were not set aside.
+    claims = (
+        sink.claiming.record(unfinished=unfinished_claims or ("cost_cap" if judging_set_aside else "deadline"))
+        if sink.claiming is not None
+        else None
+    )
     judged = (
-        _judge_record(sink.judging, sink.judged, unfinished=unfinished_judging, set_aside=judging_set_aside)
+        _judge_record(
+            sink.judging,
+            sink.judged,
+            unfinished=unfinished_judging,
+            set_aside=judging_set_aside and (sink.claiming is None or not sink.claiming.begun),
+        )
         if sink.judging is not None
         else None
     )
@@ -2825,8 +3804,20 @@ def _cut_short_cell(
             "judge_cannot_tell": judged.judge_cannot_tell,
             "judge_cut_short": judged.judge_cut_short,
             "judging_set_aside": judged.set_aside,
+            "unit_scores": dict(judged.unit_scores),
         }
         if judged is not None
+        else {}
+    )
+    claim_fields: dict[str, Any] = (
+        {
+            "claim_tallies": dict(claims.tallies),
+            "claim_failures": dict(claims.failures),
+            "claim_failure_steps": dict(claims.failure_steps),
+            "claim_fingerprints": dict(claims.fingerprints),
+            "claim_cut": claims.cut,
+        }
+        if claims is not None
         else {}
     )
     result = EvalResult(
@@ -2840,9 +3831,11 @@ def _cut_short_cell(
         candidate_kind=sink.kind_name,
         runner_error=errors.combined,
         candidate_error=errors.candidate_error,
+        candidate_code_raised=True if errors.code_raised and errors.candidate_error is not None else None,
         infra_error=errors.infra_error,
         metered_calls_refused=metered_calls_refused,
         **judge_fields,
+        **claim_fields,
         **_degraded_capture_fields(
             sink=sink,
             variant=variant,
@@ -2867,6 +3860,12 @@ def _cut_short_cell(
         # Read only once ``invoke`` returned, so a cell cut off before that stores none; one cut off
         # while judged keeps what was read.
         end_state=sink.end_state,
+        # The claim criteria already graded keep their grades, beside the evidence every criterion read.
+        claim_evidence=(
+            claims.evidence if claims is not None else judged.unit_evidence if judged is not None else None
+        ),
+        claim_grades=dict(claims.grades) if claims is not None else {},
+        claim_losses=dict(claims.losses) if claims is not None else {},
     )
     return CellOutcome(result, trace)
 
@@ -2894,12 +3893,9 @@ def metered_cell_tally(
     about what one cell metered.
 
     :param ledger: The run's ledger, or ``None``.
-    :ptype ledger: MeteredCallLedger | None
     :param baseline: The tally taken at the top of this cell, read only outside a metered cell; ``None``
         there means nothing counted.
-    :ptype baseline: MeteredCallTally | None
     :return: The cell's slice, or ``None``.
-    :rtype: MeteredCallTally | None
     """
     if ledger is None:
         return None
@@ -2930,9 +3926,7 @@ def fold_metered_cell(external_usage: RoleUsageLedger, cell: MeteredCallTally | 
     when it settles.
 
     :param external_usage: The cell's external-role ledger.
-    :ptype external_usage: RoleUsageLedger
     :param cell: This cell's slice of the run tally, or ``None`` when nothing counted.
-    :ptype cell: MeteredCallTally | None
     """
     if cell is None or not cell.calls:
         return
@@ -2958,11 +3952,8 @@ def _cell_metered_refusals(cell: MeteredCallTally | None, reported: int | None) 
     and only a total absence stays absent.
 
     :param cell: This cell's slice of the run's ledger, or ``None`` when the run carries none.
-    :ptype cell: MeteredCallTally | None
     :param reported: What the kind counted itself, or ``None`` when it counted nothing.
-    :ptype reported: int | None
     :return: The cell's refusals, or ``None`` when neither side counted.
-    :rtype: int | None
     """
     if cell is None and reported is None:
         return None
@@ -3017,8 +4008,7 @@ def _degraded_capture_fields(
     exit, timeout included: they are the roles the total sums. What a timed-out total cannot
     hold is the call that was in flight when the deadline struck, whose spend no response ever
     reported — for a single-call kind that is the whole of it; ``termination`` is what tells a
-    reader the total stops there (see
-    :func:`~threetears.evals.kernel.usage_capture.resolve_result_usage`).
+    reader the total stops there.
 
     **Once the kind's ``invoke`` has returned, its whole output is the candidate side's record**
     (:attr:`_CellSink.returned`): a deadline in judging keeps the goal-state facts, host
@@ -3048,27 +4038,23 @@ def _degraded_capture_fields(
     would quietly file a priced run's dead cell under the unpriced composition.
 
     :param sink: The cell's sink — holding nothing on a pre-turn exit.
-    :ptype sink: _CellSink
     :param variant: The cell's resolved contestant identity.
-    :ptype variant: DerivedVariantIdentity
     :param concurrent_eval_jobs: The cell's measurement-conditions sample.
-    :ptype concurrent_eval_jobs: int | None
     :param termination: How the cell ended.
-    :ptype termination: CellTermination
     :param judge_model: The judge the run pins, or ``None``.
-    :ptype judge_model: str | None
     :param rate_table: The run's rate card, or ``None`` when it priced nothing.
-    :ptype rate_table: ExternalRateTable | None
     :param ungraded_goal_checks: What the goal state reads as when the cell ended before its kind's
         ``invoke`` returned — the template's checks, failed and unevaluated, for a deadline
         charged to the candidate (:func:`_unevaluated_goal_checks`); nothing on every other exit.
         Ignored once ``invoke`` has returned, since the kind's own checks are then the record.
-    :ptype ungraded_goal_checks: Sequence[GoalStateOutcome]
     :return: The keyword arguments every degraded ``EvalResult`` spreads.
-    :rtype: dict[str, Any]
     """
     side = sink.side()
-    judged = fold_judge_outcomes(sink.judged)
+    judged = fold_judge_outcomes(
+        sink.judged,
+        also_billed=sink.claiming.billed if sink.claiming is not None else (),
+        also_searched=sink.claiming.searched if sink.claiming is not None else (),
+    )
     if sink.cassettes is not None:
         # The cell ended here, wherever it was — inside ``prepare`` included, which the close after
         # ``invoke`` never reaches. Idempotent, so a cell already closed is unchanged.
@@ -3145,13 +4131,9 @@ def _candidate_side_usage(
     :func:`~threetears.evals.kernel.usage_capture.cell_cost`.
 
     :param usage: The rows the kind reported on its telemetry.
-    :ptype usage: Sequence[RoleUsage]
     :param async_deliveries: The kind's background work.
-    :ptype async_deliveries: Sequence[AsyncDelivery] | None
     :param rate_table: The run's rate table, which prices the work's external calls.
-    :ptype rate_table: ExternalRateTable | None
     :return: The rows.
-    :rtype: list[RoleUsage]
     :raises ValueError: The kind reported ``inner_agent`` rows on its telemetry.
     """
     refuse_inner_agent_usage(usage)
@@ -3187,7 +4169,7 @@ def _warn_on_unreported_async_spend(async_deliveries: list[AsyncDelivery] | None
     )
 
 
-def sample_concurrent_eval_jobs(options: RunnerOptions, previous: int | None = None) -> int | None:
+def _sample_concurrent_eval_jobs(options: RunnerOptions, previous: int | None = None) -> int | None:
     """Sample how much eval work is executing beside this cell, keeping the busiest observation so far (R4).
 
     The count is the larger of the eval jobs executing (the probe, this one included) and the run's own
@@ -3328,20 +4310,15 @@ def assert_preconditions(
     gives one answer.
 
     :param template: The template whose presumptions these are.
-    :ptype template: EvalTemplate
     :param test_case: The case, for its variation parameters — an expression may read
         ``variation.tone`` beside the world.
-    :ptype test_case: EvalTestCase
     :param seeded: The seeded world, immediately after seeding and before any turn, keyed by declared
         dimension name — read back through the dimensions' ``read`` handles, or named from the
         seed by :meth:`~threetears.evals.kernel.host.world.WorldRegistry.named`. Read with an
         empty call ledger: at t=0 the candidate has made no call, and no tool has refused one.
-    :ptype seeded: Mapping[str, Any]
     :param world: The host's world registry (``profile.world``), so a path reads the dimension the
         authoring gate resolved it to.
-    :ptype world: WorldRegistry | None
     :return: Every outcome when at least one did not hold; empty when they all did.
-    :rtype: list[PreconditionOutcome]
     """
     outcomes: list[PreconditionOutcome] = []
     for precondition in template.preconditions:
@@ -3381,15 +4358,10 @@ def _failed_preconditions(
     held (:func:`assert_preconditions`).
 
     :param template: The template whose presumptions to assert.
-    :ptype template: EvalTemplate
     :param test_case: The case, for its variation parameters.
-    :ptype test_case: EvalTestCase
     :param session: The cell's world session, or None for a host that declares no world.
-    :ptype session: WorldSession | None
     :param world: The host's world registry.
-    :ptype world: WorldRegistry | None
     :return: ``(runner_error, outcomes)`` for an excluded cell, or None when every presumption held.
-    :rtype: tuple[str, list[PreconditionOutcome]] | None
     """
     opened = session is not None and session.opened
     seeded = session.seeded_state if session is not None and opened else None
@@ -3413,11 +4385,9 @@ def precondition_failure_text(outcomes: Sequence[PreconditionOutcome]) -> str:
     failed presumption reports it in this one form.
 
     :param outcomes: The t=0 outcomes, including the ones that held.
-    :ptype outcomes: Sequence[PreconditionOutcome]
     :return: The text for ``runner_error`` / ``infra_error``. Names only the presumptions that FAILED —
         the satisfied ones are on the record for a reader who wants them, and repeating them in a
         one-line summary would bury the ones that matter.
-    :rtype: str
     """
     return "; ".join(
         f"{outcome.presumes!r} did not hold ({outcome.expression} — {outcome.detail})"
@@ -3442,9 +4412,7 @@ class GoalCheckUnevaluable(RuntimeError):
         """Name the expression that could not be evaluated and why.
 
         :param expression: The goal check's text.
-        :ptype expression: str
         :param error: What its evaluation raised.
-        :ptype error: BaseException
         """
         super().__init__(f"goal check {expression!r} could not be evaluated: {type(error).__name__}: {error}")
         self.expression = expression
@@ -3467,19 +4435,12 @@ def evaluate_goal_state(
     than re-implementing the evaluation and the rig-fault rule beside itself.
 
     :param template: The template whose goal checks to run.
-    :ptype template: EvalTemplate
     :param test_case: The case, for its variation parameters.
-    :ptype test_case: EvalTestCase
     :param ledger: The calls the candidate made that succeeded.
-    :ptype ledger: CallLedger
     :param end_state: The world the cell left behind, keyed by declared dimension name.
-    :ptype end_state: Mapping[str, Any]
     :param fired: What fired (:attr:`WorldSession.fired`), or ``None`` when no world events were recorded.
-    :ptype fired: Firings | None
     :param world: The host's world registry (``profile.world``).
-    :ptype world: WorldRegistry | None
     :return: One outcome per goal check, in the template's order.
-    :rtype: list[GoalStateOutcome]
     :raises GoalCheckUnevaluable: An expression raised while being evaluated.
     """
     return grade_goal_checks(
@@ -3510,29 +4471,22 @@ def grade_goal_checks(
     so a check proven to discriminate at authoring is proven under the rule a run will grade it by.
 
     :param expressions: The goal checks, in order.
-    :ptype expressions: Sequence[str]
     :param ledger: The calls the candidate made that succeeded, and those a tool refused — a cell's, or a control's
         stated calls.
-    :ptype ledger: CallLedger
     :param end_state: The world to read, keyed by declared dimension name — a cell's end state, or a
         control end state.
-    :ptype end_state: Mapping[str, Any]
     :param fired: What fired, read by ``fired()`` and ``fired_armed()`` — a cell's
         (:attr:`~threetears.evals.kernel.world_session.WorldSession.fired`), a stored result's
         (:meth:`~threetears.evals.schema.world_events.Firings.of` its world events), or a control's.
         Required rather than defaulted: ``None`` says no world events were recorded, and a check
         reading either then raises rather than scoring "nothing fired" for a cell nobody watched.
-    :ptype fired: Firings | None
     :param variation: The case parameters a check may read as ``variation.*``.
-    :ptype variation: Mapping[str, Any]
     :param world: The host's world registry (``profile.world``), so a path reads the dimension the
         authoring gate resolved it to.
-    :ptype world: WorldRegistry | None
     :return: One outcome per expression, in order. A check whose value rests on something the end state
         does not hold is *not established* — never a pass, negated or not — and is recorded failed
         with a detail starting :data:`~threetears.evals.kernel.dsl.NOT_ESTABLISHED` that names
         the paths that resolved to nothing, so a reader can tell it from a check that evaluated False.
-    :rtype: list[GoalStateOutcome]
     :raises GoalCheckUnevaluable: An expression raised while being evaluated.
     """
     outcomes: list[GoalStateOutcome] = []
@@ -3558,11 +4512,8 @@ def template_as_graded(template: EvalTemplate, refused: Mapping[str, str] | None
     counts the refused check as excluded, with its reason.
 
     :param template: The template as stored.
-    :ptype template: EvalTemplate
     :param refused: The run's refused checks, or None when it recorded none.
-    :ptype refused: Mapping[str, str] | None
     :return: ``template`` itself when nothing was refused, else a copy without the refused checks.
-    :rtype: EvalTemplate
     """
     if not refused:
         return template
@@ -3585,11 +4536,8 @@ def _unevaluated_goal_checks(template: EvalTemplate, *, waiting_on: str) -> list
     ``passed`` is ``False`` because nothing held: no check was evaluated, and ``detail`` says so.
 
     :param template: The scenario the cell ran, whose checks are the ones a finished cell grades.
-    :ptype template: EvalTemplate
     :param waiting_on: What the deadline struck while waiting on, as ``_DEADLINE_CHARGE`` names it.
-    :ptype waiting_on: str
     :return: One failed, unevaluated outcome per ``template.goal_state_checks`` entry, in order.
-    :rtype: list[GoalStateOutcome]
     """
     detail = f"not evaluated: the cell's deadline struck while waiting on {waiting_on}, which fails the candidate"
     return [GoalStateOutcome(expression=expr, passed=False, detail=detail) for expr in template.goal_state_checks]
@@ -3611,17 +4559,11 @@ def build_judge_context(
     which the re-judge reads back off the cell's stored trace.
 
     :param template: The run's template, which supplies the intent.
-    :ptype template: EvalTemplate
     :param test_case: The case the cell ran.
-    :ptype test_case: EvalTestCase
     :param goal_outcomes: The cell's goal-state outcomes.
-    :ptype goal_outcomes: list[GoalStateOutcome]
     :param judged_artifact: The kind's declaration, which picks the axes.
-    :ptype judged_artifact: JudgedArtifact
     :param judge_evidence: What the kind rendered for its judge.
-    :ptype judge_evidence: JudgeEvidence
     :return: The context every judge call for the result shares.
-    :rtype: JudgeContext
     """
     return JudgeContext(
         case_id=test_case.id,
@@ -3639,6 +4581,7 @@ def judge_requests(
     judge_service: JudgeService,
     context: JudgeContext,
     only: frozenset[str] | None = None,
+    units: ClaimEvidence | None = None,
 ) -> list[JudgeRequest]:
     """The judge calls one result's judging consists of, built and not sent, in dimension order.
 
@@ -3648,15 +4591,13 @@ def judge_requests(
     document candidate has no turns and no goal, so the two conversation axes are absent for one.
 
     :param template: The run's template, whose ``rubric`` names the per-dim calls.
-    :ptype template: EvalTemplate
     :param judge_service: The judge that builds each call.
-    :ptype judge_service: JudgeService
     :param context: The evidence every call reads.
-    :ptype context: JudgeContext
-    :param only: Restrict the calls to these dim ids; ``None`` builds every call.
-    :ptype only: frozenset[str] | None
+    :param only: Restrict the calls to these keys (a dim's id, or a unit call's :func:`unit_call_key`); ``None``
+        builds every call.
+    :param units: The cell's claim evidence: with it, each of ``template.unit_rubric`` is asked once per unit after the
+        rubric (:meth:`JudgeService.unit_requests`); ``None`` asks no unit.
     :return: Each call as it would be sent.
-    :rtype: list[JudgeRequest]
     """
     conversational = context.judged_artifact is JudgedArtifact.TRANSCRIPT
     requests = [
@@ -3666,8 +4607,27 @@ def judge_requests(
             else []
         ),
         *[judge_service.dimension_request(dim, context) for dim in template.rubric],
+        *(
+            judge_service.unit_requests(
+                template.unit_rubric,
+                context,
+                {unit: unit_judge_evidence(context.judge_evidence, units, unit) for unit in cut_units(units)},
+            )
+            if units is not None and template.unit_rubric
+            else []
+        ),
     ]
-    return [request for request in requests if only is None or request.dim_id in only]
+    return [request for request in requests if only is None or call_key(request) in only]
+
+
+def call_key(request: JudgeRequest) -> str:
+    """The key a judge call's outcome is settled under: its dimension's id, or for a unit call its
+    :func:`unit_call_key`.
+
+    :param request: The call.
+    :return: The key.
+    """
+    return request.dim_id if request.unit is None else unit_call_key(request.dim_id, request.unit)
 
 
 async def judge_dims(
@@ -3679,6 +4639,7 @@ async def judge_dims(
     only: frozenset[str] | None = None,
     settled: list[tuple[str, JudgeOutcome]] | None = None,
     sink: CellSink | None = None,
+    units: ClaimEvidence | None = None,
 ) -> list[tuple[str, JudgeOutcome]]:
     """Make the judge calls for one result and return each outcome, in dimension order.
 
@@ -3714,26 +4675,20 @@ async def judge_dims(
     a replay read on fewer judgments.
 
     :param template: The run's template, whose ``rubric`` names the per-dim calls.
-    :ptype template: EvalTemplate
     :param judge_service: The judge; one cached client per ``(model, temperature)``.
-    :ptype judge_service: JudgeService
     :param context: The finished transcript and its evidence, shared by every call.
-    :ptype context: JudgeContext
     :param concurrency: Calls in flight at once.
-    :ptype concurrency: int
-    :param only: Restrict the calls to these dim ids; ``None`` makes every call.
-    :ptype only: frozenset[str] | None
+    :param only: Restrict the calls to these keys (:func:`call_key`); ``None`` makes every call.
     :param settled: A caller-owned list each call's outcome is appended to as it returns, in
         completion order — so a caller whose deadline cancels this phase still holds the
         calls already paid for, which the return value cannot give it.
-    :ptype settled: list[tuple[str, JudgeOutcome]] | None
     :param sink: The cell's sink when the calls are a cell's, which keeps each one in the cell's spend: what a
         call cost is added (:meth:`~threetears.evals.kernel.candidate_kind.CellSink.add_spend`) when it returns.
         Nothing is refused here: a cell's phase is admitted against the run's cost cap before this is called.
         ``None`` for calls no run's cap bounds (a re-judge, whose calls are priced out of run).
-    :ptype sink: CellSink | None
-    :return: ``(dim_id, outcome)`` for every call made, in dimension order.
-    :rtype: list[tuple[str, JudgeOutcome]]
+    :param units: The cell's claim evidence, whose units each unit dimension asks once each after the rubric; its
+        calls' outcomes are keyed by :func:`unit_call_key`. ``None`` asks no unit.
+    :return: ``(key, outcome)`` for every call made, in dimension order: a dim's id, or a unit call's key.
     :raises CompletionProtocolDefect: A judge completion does not meet the protocol; the other calls are cancelled
         first.
     :raises ApparatusError: The rig could not serve a judge call (a replay's miss); the other calls are cancelled
@@ -3742,13 +4697,14 @@ async def judge_dims(
     gate = asyncio.Semaphore(concurrency)
 
     async def _judge_one(request: JudgeRequest) -> JudgeOutcome:
-        dim_id = request.dim_id
+        dim_id = call_key(request)
         async with gate:
             try:
                 if sink is not None:
                     await refresh_prices(judge_service.client_for(request))
             except Exception as e:  # prawduct:ok-broad-except — judge boundary; pricing builds the dim's client, whose refusal is this dim's alone
-                # NOSILENT: this dim's outcome is unscored with this error, which the result's judge errors carry.
+                # NOSILENT: this call's outcome is unscored with this error, which the result carries: a dim's in its
+                # judge errors, a unit call's on its unit in ``unit_scores``.
                 contain(
                     e,
                     log=log,
@@ -3782,7 +4738,8 @@ async def judge_dims(
                 except (
                     Exception
                 ) as e:  # prawduct:ok-broad-except — judge boundary; one dim's crash must not discard its siblings
-                    # NOSILENT: this dim's outcome is unscored with this error, which the result's judge errors carry.
+                    # NOSILENT: this call's outcome is unscored with this error, which the result carries: a dim's in its
+                    # judge errors, a unit call's on its unit in ``unit_scores``.
                     contain(
                         e,
                         log=log,
@@ -3799,7 +4756,7 @@ async def judge_dims(
             settled.append((dim_id, outcome))
         return outcome
 
-    requests = judge_requests(template=template, judge_service=judge_service, context=context, only=only)
+    requests = judge_requests(template=template, judge_service=judge_service, context=context, only=only, units=units)
     # ``return_exceptions`` stays False on purpose: every other Exception is caught per call above, so
     # anything that reaches gather is a BaseException — a cell timeout's cancellation — or a host's
     # protocol defect, and must propagate, not be recorded as a score. Each call is a task of its own so
@@ -3813,7 +4770,67 @@ async def judge_dims(
             call.cancel()
         await asyncio.gather(*calls, return_exceptions=True)
         raise
-    return [(request.dim_id, oc) for request, oc in zip(requests, outcomes, strict=True)]
+    return [(call_key(request), oc) for request, oc in zip(requests, outcomes, strict=True)]
+
+
+def _refusal(breach: CapBreach, pending: float | None, refused: _RefusedHold) -> HoldRefusal:
+    """The refusal of ``refused`` by ``breach``, which counted ``pending`` beside what had landed, as the run's cost-cap
+    record keeps it: its cause, and the hold and what was left where they mean something for that cause.
+
+    :param breach: The cap's reading that refused it.
+    :param pending: What the breach counted beside what had landed, the hold included when ``refused.counted``; None
+        when it could not be priced.
+    :param refused: The hold refused.
+    :return: The refusal.
+    """
+    cause: HoldRefusalCause
+    left: float | None = None
+    if _unpriced_recorded(breach, pending):
+        # An unpriced recorded result refuses every hold, whatever is left: no figure left would mean anything.
+        cause = "unpriced_result"
+    elif pending is None:
+        cause = "unpriced_running"
+    elif not refused.counted:
+        cause = "unpriced_phase"
+    else:
+        cause = "short"
+        assert refused.usd is not None
+        # The hold was part of what the breach counted, so what was left for it is the cap less everything else.
+        left = max(breach.max_cost_usd - (breach.accumulated_usd - refused.usd), 0.0)
+    phase: HoldRefusalPhase = "rubric_dims" if refused.criterion is None else "claim_criterion"
+    return HoldRefusal(phase=phase, criterion=refused.criterion, cause=cause, hold=refused.usd, left=left)
+
+
+def _unpriced_recorded(breach: CapBreach, pending: float | None) -> int:
+    """The recorded results whose spend could not be priced when ``breach`` was read: the cap counts an unpriced pending
+    amount among them, so it is taken off (as the stop record's own count is)."""
+    return breach.unpriced_results - (1 if pending is None else 0)
+
+
+def _refusal_sentence(refusal: HoldRefusal, unpriced_results: int) -> str:
+    """A refusal in one clause, for the log: the hold asked for and why the cap refused it.
+
+    :param refusal: The refusal.
+    :param unpriced_results: The recorded results whose spend could not be priced when it was refused.
+    :return: The clause.
+    """
+    subject = "the cell's rubric dims" if refusal.criterion is None else f"claim criterion {refusal.criterion!r}"
+    held = None if refusal.hold is None else f"${round_half_even(refusal.hold, 4)}"
+    if refusal.cause == "short":
+        assert refusal.left is not None
+        return (
+            f"{subject} asked the cap to hold {held}, the most it can cost, and the cap had "
+            f"${round_half_even(refusal.left, 4)} left for it"
+        )
+    asked = f"{subject} asked the cap to hold {held}" if held is not None else f"{subject} could not be priced"
+    if refusal.cause == "unpriced_phase":
+        sent = "a call or bill of it could not be priced" if held is not None else "it was sent one call at a time"
+        return f"{asked}, {sent}, and the run's spend reached the cap"
+    if refusal.cause == "unpriced_running":
+        return f"{asked}, and the running cells' spend could not be priced, so the cap could count nothing beside it"
+    return (
+        f"{asked}, and {unpriced_results} recorded result(s) spent what could not be priced, which refuses every hold"
+    )
 
 
 @dataclass(frozen=True)
@@ -3901,6 +4918,8 @@ class StoredCell:
     :ivar superseded_spend_usd: What the attempts it was written over spent (``EvalResult.superseded_spend_usd``).
     :ivar metered_calls: The metered calls it landed (``EvalResult.metered_calls``).
     :ivar metered_calls_refused: The metered calls it was refused (``EvalResult.metered_calls_refused``).
+    :ivar written_over: What it was itself written over (``EvalResult.written_over``), which the row written over it
+        carries on.
     """
 
     summary: CellSummary
@@ -3909,15 +4928,14 @@ class StoredCell:
     superseded_spend_usd: float | None
     metered_calls: int | None
     metered_calls_refused: int | None
+    written_over: WrittenOver | None = None
 
     @classmethod
     def from_result(cls, row: EvalResult) -> StoredCell:
         """Keep what a take-up reads of a stored row.
 
         :param row: The row, as stored.
-        :ptype row: EvalResult
         :return: Its scalars.
-        :rtype: StoredCell
         """
         return cls(
             summary=CellSummary.from_result(row, persisted=True),
@@ -3926,6 +4944,7 @@ class StoredCell:
             superseded_spend_usd=row.superseded_spend_usd,
             metered_calls=row.metered_calls,
             metered_calls_refused=row.metered_calls_refused,
+            written_over=row.written_over,
         )
 
 
@@ -3953,6 +4972,7 @@ def cell_execution_order(
     *,
     rng: random.Random | None = None,
     seed: str | None = None,
+    case_order: Sequence[str] | None = None,
 ) -> list[tuple[int, EvalTestCase]]:
     """The order a run's cells are executed in — the full matrix, shuffled.
 
@@ -3983,9 +5003,7 @@ def cell_execution_order(
 
     :param run: The run whose matrix is being ordered; supplies ``k_runs`` and the id the
         order is derived from.
-    :ptype run: EvalRun
     :param test_cases: The resolved cases, one per matrix column.
-    :ptype test_cases: list[EvalTestCase]
     **An order shared across runs.** The arms of an interleaved launch run their cells in turn, case by case, so a
     provider's bad minute lands on every arm alike; for that turn to pair the arms by case it must also pair them
     in time, which needs every arm to play its cases in one order. ``seed`` (the launch group's id) gives that
@@ -3995,17 +5013,22 @@ def cell_execution_order(
 
     :param run: The run whose matrix is being ordered; supplies ``k_runs`` and the id the
         order is derived from.
-    :ptype run: EvalRun
     :param test_cases: The resolved cases, one per matrix column.
-    :ptype test_cases: list[EvalTestCase]
     :param rng: Generator to shuffle with. ``None`` derives the order from ``seed``, or from ``run.id``.
-    :ptype rng: random.Random | None
     :param seed: What to derive an order shared with other runs from; ignored beside ``rng``.
-    :ptype seed: str | None
+    :param case_order: Play the cases case by case in this order, each case's repeats in turn, in place of the
+        shuffle (``RunnerOptions.case_order``); ``rng`` and ``seed`` are then unread.
     :return: Every ``(k_iteration, test_case)`` cell exactly once, in the order the run will
         execute them. Every cell is at the run's one candidate model.
-    :rtype: list[tuple[int, EvalTestCase]]
     """
+    if case_order is not None:
+        # Case by case in the committed order, every repeat of a case before the next: a case's arms and repeats run
+        # together in time, so a drift lands on all of them alike, which is what pairing them needs, and the cases
+        # stand in an order fixed before any answer, so drift is still spread across the cases rather than aligned
+        # with any one of them. A case the order does not name runs after, in the list's order.
+        placed = {case: place for place, case in enumerate(case_order)}
+        ordered = sorted(enumerate(test_cases), key=lambda item: (placed.get(item[1].id, len(placed)), item[0]))
+        return [(k, tc) for _, tc in ordered for k in range(1, run.k_runs + 1)]
     cells = [(k, tc) for k in range(1, run.k_runs + 1) for tc in test_cases]
     if rng is None and seed is not None:
         # A digest rather than a shuffle: a shuffle's permutation depends on the list's length and order, so two
@@ -4014,9 +5037,10 @@ def cell_execution_order(
             return hashlib.sha256(f"{seed}\x00{cell[0]}\x00{cell[1].id}".encode()).digest()
 
         return sorted(cells, key=place)
-    # ``random.Random(str)`` seeds off a hash of the string that does not depend on
-    # PYTHONHASHSEED, so the same run id gives the same order in every process.
-    (rng or random.Random(run.id)).shuffle(cells)
+    # The package's own generator, seeded off the run id as ``random.Random(run.id)`` seeds (a hash of the string
+    # that does not depend on PYTHONHASHSEED), so the same run id gives the same order in every process, and the
+    # order reads nothing but the id.
+    (rng or SeededDraw(run.id)).shuffle(cells)
     return cells
 
 
@@ -4197,6 +5221,17 @@ async def execute_run(
             "scores with, or pass no judge service."
         )
 
+    # Refused before any cell runs, so nothing has been spent: a template's claim criteria are the judge's to grade,
+    # and one with a web budget checks claims on the run's web search, priced wherever a cost cap is enforced. A gate
+    # that admits any amount enforces nothing, as the judging gate below reads it.
+    _refuse_claim_criteria_unjudged(
+        template,
+        judged=judge_service is not None,
+        web=options.web_search,
+        rates=options.external_rates,
+        enforced=budget_gate is not None and budget_gate(math.inf) is not None,
+    )
+
     # A check the grammar refused at launch is graded on no cell, so a template stored before a grammar rule
     # does not turn every cell into a rig fault; the run names the check and why (`EvalRun.refused_goal_checks`).
     template = template_as_graded(template, run.refused_goal_checks)
@@ -4229,7 +5264,7 @@ async def execute_run(
     # One lane for the whole run, so every cell records into — or replays — the one corpus the run
     # names: its own id for a capture, the capture it names for a replay. ``None`` with cassettes off.
     cassettes = CassetteLane.for_run(run, host.storage)
-    # A caller-supplied probe that raises degrades its covariate to unmeasured (``sample_concurrent_eval_jobs``),
+    # A caller-supplied probe that raises degrades its covariate to unmeasured (``_sample_concurrent_eval_jobs``),
     # logged there; each distinct failure is also counted here, to be written on the run as the loop ends.
     probe_failures: Counter[str] = Counter()
     if (probe := options.concurrent_eval_jobs_probe) is not None:
@@ -4253,13 +5288,20 @@ async def execute_run(
     # writes the cell only while this holding is the run's (``save_eval_result``'s cell rule). 0 for a run held under
     # no lease.
     lease_epoch = run.lease.epoch if run.lease is not None else 0
+    if stored.done or stored.replaced:
+        # Taken up: a row an earlier holding left pending its trace is recovered now from its stored grade, with no
+        # call, before this holding runs a cell. Never lost here: that holder's trace write is not fenced by its lease
+        # and may still land, so only this holding's end loses a row whose trace is absent.
+        await _settle_pending_claims(host, run, template, through_epoch=lease_epoch - 1, lose_untraced=False)
 
     # Shuffled rather than nested k -> model -> test case: within-run drift
     # (a box that slows, a neighbouring job, a leak) would otherwise land on the
     # matrix aligned with the coordinate being compared. See
     # :func:`cell_execution_order` for the order's derivation and why its seed is
     # not a measurement condition. Cells START in this order however many run at once.
-    order = cell_execution_order(run, test_cases, rng=options.cell_order_rng, seed=options.cell_order_seed)
+    order = cell_execution_order(
+        run, test_cases, rng=options.cell_order_rng, seed=options.cell_order_seed, case_order=options.case_order
+    )
     if stored.done:
         # Filtered after it is ordered, never ordered after it is filtered: the run's own order with its done cells
         # left out is the order an uninterrupted run would have run the rest in.
@@ -4292,6 +5334,8 @@ async def execute_run(
     # while its judging waited for room is marked set aside on its row, and is neither counted here nor a stop.
     cells_not_judged = 0
     judging_stop: _CeilingReached | None = None
+    # The first hold the cap refused, with what it had left for it, which the run's cost-cap record states.
+    first_refusal: HoldRefusal | None = None
 
     def running_spend() -> float | None:
         """What the running cells have spent so far (:meth:`_CellSink.spent_so_far`); ``None`` once some of it could
@@ -4304,16 +5348,35 @@ async def execute_run(
             amounts.append(amount)
         return math.fsum(amounts)
 
-    def judging_set_aside(breach: CapBreach, pending: float | None, *, judge_faulted: bool = False) -> None:
+    def judging_set_aside(
+        breach: CapBreach,
+        pending: float | None,
+        refused: _RefusedHold,
+        *,
+        judge_faulted: bool = False,
+        counts_cell: bool = True,
+    ) -> None:
         """Count a cell whose judging the cap set aside, and stop the run at the first: no new cell starts.
 
         A cell whose judge already failed it on a dim of the same phase (``judge_faulted``) is the judge's fault, not
-        a set-aside, so it is not counted; the cap still had too little left for its other dims, so the run stops.
+        a set-aside, so it is not counted; the cap still had too little left for its other dims, so the run stops. A
+        claim criterion the cap refused (``counts_cell`` False) is not counted either: the cell's dims were judged,
+        and the criterion's loss is on the cell (``EvalResult.claim_failures``, ``cost_cap``). Nor is a unit call the
+        cap refused after something of the cell was judged: each unit left unasked records it
+        (``EvalResult.unit_scores``).
         """
-        nonlocal cells_not_judged, judging_stop
-        if not judge_faulted:
+        nonlocal cells_not_judged, judging_stop, first_refusal
+        if not judge_faulted and counts_cell:
             cells_not_judged += 1
+        refusal = _refusal(breach, pending, refused)
+        if first_refusal is None:
+            first_refusal = refusal
         if judging_stop is not None:
+            log.warning(
+                "Eval run %s: its cost cap had too little left for another running cell's judging; %s",
+                run.id,
+                _refusal_sentence(refusal, _unpriced_recorded(breach, pending)),
+            )
             return
         # The breach counted ``pending`` beside what had landed (``EvalRunCostCap.check``); what had landed is what a
         # stop record states, and an unpriced pending amount is the running cells', not a recorded result's.
@@ -4327,13 +5390,20 @@ async def execute_run(
         log.warning(
             "Eval run %s stopping: its cost cap of %s had too little left for a running cell's judging after %d/%d "
             "results; that cell is %s, no new cell starts, and the %d cell(s) still running are judged only as the "
-            "cap admits",
+            "cap admits; %s",
             run.id,
             breach.max_cost_usd,
             done,
             total,
-            "the judge's fault on a dim it asked first" if judge_faulted else "set aside unjudged",
+            "the judge's fault on a dim it asked first"
+            if judge_faulted
+            else "set aside unjudged"
+            if counts_cell
+            else "judged on its dims, with a claim criterion lost to the cap"
+            if refused.criterion is not None
+            else "judged on what was asked before, with its unit dimensions' remaining units lost to the cap",
             len(in_flight) - 1,
+            _refusal_sentence(refusal, _unpriced_recorded(breach, pending)),
         )
         stop.budget([judging_stop])
 
@@ -4374,9 +5444,13 @@ async def execute_run(
             reached.append(_CeilingReached("metered_calls", ledger.ceiling, ledger.landed_calls, 0, len(in_flight)))
         return reached
 
+    def draining() -> bool:
+        """Whether the run was asked to start no further cell (``RunnerOptions.stop_starting``)."""
+        return options.stop_starting is not None and options.stop_starting.is_set()
+
     async def run_cell(k: int, tc: EvalTestCase) -> None:
         """One cell of the matrix, waiting its turn on its case first when the run captures."""
-        if stop.decided:
+        if stop.decided or draining():
             return
         if case_turns is None:
             await one_cell(k, tc)
@@ -4386,8 +5460,8 @@ async def execute_run(
 
     async def one_cell(k: int, tc: EvalTestCase) -> None:
         nonlocal cells_started
-        # A stop decided while this cell waited for its turn reaches it here too.
-        if stop.decided:
+        # A stop decided, or a drain asked, while this cell waited for its turn reaches it here too.
+        if stop.decided or draining():
             return
         # Both per-run ceilings, read here: stop gracefully BEFORE starting a cell once what the recorded cells
         # landed has reached either. The cells already running are refused no candidate call; they finish, their
@@ -4451,9 +5525,45 @@ async def execute_run(
             if sink in in_flight:
                 in_flight.remove(sink)
 
+    def cut_short(sink: _CellSink, tc: EvalTestCase, k: int, why: str) -> CellOutcome:
+        """A cell cancelled with its run, or interrupted, while it ran: recorded excluded on the rig's side with what it
+        had spent, which lives only on its sink. ``why`` says which, in its log line and its row."""
+        _, waiting_on = _DEADLINE_CHARGE[sink.pending]
+        log.warning(
+            "Eval cell %s while waiting on %s (test_case=%s model=%s k=%s run=%s); recording what it had spent",
+            why,
+            waiting_on,
+            tc.id,
+            model,
+            k,
+            run.id,
+        )
+        errors = sink.errors = _ErrorLedger.of(sink.side())
+        msg = f"cell {why} while waiting on {waiting_on}"
+        if sink.judging is None:
+            errors.add_infra(msg)
+        return _cut_short_cell(
+            sink=sink,
+            scope_id=run.scope_id,
+            eval_run_id=run.id,
+            test_case_id=tc.id,
+            model=model,
+            k_iteration=k,
+            subject_id=run.subject_snapshot.subject_id,
+            variant=variant,
+            concurrent_eval_jobs=_sample_concurrent_eval_jobs(options),
+            termination="cancelled",
+            judge_model=run.judge_model,
+            rate_table=options.external_rates,
+            unfinished_judging=f"did not finish: {msg}",
+        )
+
     async def run_and_record(k: int, tc: EvalTestCase, sink: _CellSink) -> None:
         nonlocal done, unserved_in_a_row, unserved_cells, last_unserved
         cancelled_in_cell = False
+        # A ``KeyboardInterrupt`` raised in this cell's own step (a Ctrl+C landing while candidate code or the cell's
+        # scoring runs on the loop thread): the cell is recorded cut as a cancelled one is, then it is raised.
+        interrupted: KeyboardInterrupt | None = None
         run_defect: CandidateKindDefect | CompletionProtocolDefect | ApparatusError | None = None
         try:
             async with host.cell_timeout(options.cell_timeout_s):
@@ -4495,11 +5605,13 @@ async def execute_run(
             # the account-refusal check below reads it however the cell ended. A deadline in the
             # judge phase is charged to each dim it cut off instead (``_cut_short_cell``); a kind
             # naming the judge outside that phase is waiting on nothing the engine runs, so on the rig.
-            errors = sink.errors = ErrorLedger.of(sink.side())
+            errors = sink.errors = _ErrorLedger.of(sink.side())
             msg = f"cell timeout while waiting on {waiting_on}: {timed_out}"
             if charged_to == "candidate":
                 errors.add_candidate(msg)
-            elif charged_to == "infra" or sink.judging is None:
+            elif charged_to == "infra" or (sink.judging is None and (sink.claiming is None or not sink.claiming.begun)):
+                # A deadline inside the claims phase is each unfinished criterion's loss alone (``deadline``): the
+                # dims already settled stand, and the cell keeps its pass.
                 errors.add_infra(msg)
             # Checks the kind already reported are kept as it reported them (``_degraded_capture_fields``).
             # A candidate-charged deadline before that cancelled the grading, so the checks a candidate
@@ -4518,7 +5630,7 @@ async def execute_run(
                 # The cell ran — long enough to time out. A timed-out cell is the single most
                 # valuable observation for "was something else running?", so the conditions are
                 # sampled here rather than nulled.
-                concurrent_eval_jobs=sample_concurrent_eval_jobs(options),
+                concurrent_eval_jobs=_sample_concurrent_eval_jobs(options),
                 termination="cell_timeout",
                 judge_model=run.judge_model,
                 rate_table=options.external_rates,
@@ -4532,42 +5644,30 @@ async def execute_run(
             )
             # A set-aside here is neither a stop nor counted on the cap's record: a phase waits only while another holds
             # room it may not bill, so the cap's shortage was never established. The cell's mark is its count.
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancel:
             # NOSILENT: the cell is recorded excluded with what it spent, and the cancel is re-raised once it is saved.
             # The run was cancelled while this cell ran. The cancel still ends the run — it is
             # re-raised below, once the cell is accounted for — but the cell's spend was real, and
             # it lives only on this sink, so it is recorded as an excluded cell first rather than
             # dropped with the frame. Excluded on the rig's side: nothing the candidate did ended it.
-            _, waiting_on = _DEADLINE_CHARGE[sink.pending]
-            log.warning(
-                "Eval cell cancelled with its run while waiting on %s (test_case=%s model=%s k=%s run=%s); "
-                "recording what it had spent",
-                waiting_on,
-                tc.id,
-                model,
-                k,
-                run.id,
-            )
-            errors = sink.errors = ErrorLedger.of(sink.side())
-            msg = f"cell cancelled with its run while waiting on {waiting_on}"
-            if sink.judging is None:
-                errors.add_infra(msg)
-            result, cell_trace = _cut_short_cell(
-                sink=sink,
-                scope_id=run.scope_id,
-                eval_run_id=run.id,
-                test_case_id=tc.id,
-                model=model,
-                k_iteration=k,
-                subject_id=run.subject_snapshot.subject_id,
-                variant=variant,
-                concurrent_eval_jobs=sample_concurrent_eval_jobs(options),
-                termination="cancelled",
-                judge_model=run.judge_model,
-                rate_table=options.external_rates,
-                unfinished_judging=f"did not finish: {msg}",
-            )
             cancelled_in_cell = True
+            try:
+                result, cell_trace = cut_short(sink, tc, k, "cancelled with its run")
+            except Exception as failed:
+                contain(failed, log=log, what=f"a cancelled cell of run {run.id} could not be recorded", level="error")
+                raise cancel from failed
+        except KeyboardInterrupt as stopped:
+            # NOSILENT: a Ctrl+C landing in this cell's own step cuts it as a cancel does: recorded excluded with what it
+            # spent, and the interrupt is raised itself once the cell is saved, whatever the saving meets.
+            cancelled_in_cell = True
+            interrupted = stopped
+            try:
+                result, cell_trace = cut_short(sink, tc, k, "interrupted (Ctrl+C)")
+            except Exception as failed:
+                contain(
+                    failed, log=log, what=f"an interrupted cell of run {run.id} could not be recorded", level="error"
+                )
+                raise stopped from failed
         except (CandidateKindDefect, CompletionProtocolDefect, ApparatusError, JudgeCallUnserved) as raised:
             # NOSILENT: the cell is recorded excluded with what it spent, and the defect is re-raised to fail the run.
             # The host's code — a kind contradicting its declaration, a judge completion short of the protocol —
@@ -4589,7 +5689,7 @@ async def execute_run(
                 k,
                 run.id,
             )
-            errors = sink.errors = ErrorLedger.of(sink.side())
+            errors = sink.errors = _ErrorLedger.of(sink.side())
             errors.add_apparatus(f"{type(defect).__name__}: {defect}")
             result, cell_trace = _cut_short_cell(
                 sink=sink,
@@ -4600,11 +5700,13 @@ async def execute_run(
                 k_iteration=k,
                 subject_id=run.subject_snapshot.subject_id,
                 variant=variant,
-                concurrent_eval_jobs=sample_concurrent_eval_jobs(options),
+                concurrent_eval_jobs=_sample_concurrent_eval_jobs(options),
                 termination="apparatus_failed",
                 judge_model=run.judge_model,
                 rate_table=options.external_rates,
                 unfinished_judging=f"did not finish: the run failed on {type(defect).__name__}",
+                # A criterion the defect cut short was failed by a call, never by a deadline.
+                unfinished_claims="provider_error",
             )
             run_defect = defect
         # A write failure loses the cell — this loop holds no second copy that
@@ -4617,89 +5719,111 @@ async def execute_run(
         # while its row lands anyway. The cancel is delivered once the cell is accounted for below.
         # The cell's metered calls, as the run's ledger lands them below, and whether the account paying for the run
         # refused it: the row is what a later holding of the run counts its ceiling from and plans its cells by.
-        metered = sink.meter.tally().calls if options.metered_calls is not None and sink.meter is not None else None
-        result = result.model_copy(
-            update={
-                "lease_epoch": lease_epoch,
-                "metered_calls": metered,
-                "account_refused": sink.account_refusal is not None,
-                "model_unserved": sink.errors.model_unserved,
-            }
-        )
-        if (over := stored.replaced.get((tc.id, k))) is not None:
-            # Written over the cell's stored row, under its id (an older build minted ids, so it may not be the
-            # derived one), carrying what the attempts it replaces spent: the row was their only record.
-            superseded = (
-                None
-                if over.summary.cost_usd is None or over.superseded_spend_usd is None
-                # The replaced row's dropped sends move with its spend, so its next take-up's cap still counts them.
-                else over.summary.cost_usd + over.summary.maybe_billed_usd + over.superseded_spend_usd
-            )
+        # A cut cell's accounting is the cancel's or the interrupt's to finish, never to end: whatever it meets is
+        # recorded, and the cancel or the interrupt goes on.
+        try:
+            metered = sink.meter.tally().calls if options.metered_calls is not None and sink.meter is not None else None
             result = result.model_copy(
                 update={
-                    "id": over.summary.result_id,
-                    "superseded_spend_usd": superseded,
-                    "metered_calls": None
-                    if metered is None and over.metered_calls is None
-                    else (metered or 0) + (over.metered_calls or 0),
+                    "lease_epoch": lease_epoch,
+                    "metered_calls": metered,
+                    "account_refused": sink.account_refusal is not None,
+                    "model_unserved": sink.errors.model_unserved,
                 }
             )
-            if cell_trace.result_id != over.summary.result_id:
-                over_id = over.summary.result_id
-                cell_trace = cell_trace.model_copy(update={"id": eval_trace_doc_id(over_id), "result_id": over_id})
-        saving = asyncio.ensure_future(
-            run_blocking(host.blocking_executor, host.storage.save_run_cell, result, cell_trace)
-        )
-        cancelled_while_saving = await wait_through_cancellation(saving)
-        try:
-            saving.result()
-            persisted = True
-        except JobFenced as fenced:
-            # The run is no longer this holding's: written lost (by a reader that found its lease lapsed, or by this
-            # process's shutdown), or taken up at a later epoch. Nothing was written, and the cell is not this
-            # run's to count: the run's work stops here, as a fenced renewal stops it — a cancel still pending is
-            # delivered, and otherwise the fence ends the run's loop.
-            log.warning(
-                "Eval cell not recorded — the run is no longer this holding's (test_case=%s model=%s k=%s run=%s): %s",
-                tc.id,
-                model,
-                k,
-                run.id,
-                fenced,
+            if (over := stored.replaced.get((tc.id, k))) is not None:
+                # Written over the cell's stored row, under its id (an older build minted ids, so it may not be the
+                # derived one), carrying what the attempts it replaces spent: the row was their only record.
+                superseded = (
+                    None
+                    if over.summary.cost_usd is None or over.superseded_spend_usd is None
+                    # The replaced row's dropped sends move with its spend, so its next take-up's cap still counts them.
+                    else over.summary.cost_usd + over.summary.maybe_billed_usd + over.superseded_spend_usd
+                )
+                result = result.model_copy(
+                    update={
+                        "id": over.summary.result_id,
+                        "superseded_spend_usd": superseded,
+                        # So the cells that ran again are still counted once no row of the cut is kept
+                        # (``redrawn_cells``): cut where this attempt or one before it was cut while it ran.
+                        "written_over": "cut"
+                        if over.summary.termination == "cancelled" or over.written_over == "cut"
+                        else "unanswered",
+                        "metered_calls": None
+                        if metered is None and over.metered_calls is None
+                        else (metered or 0) + (over.metered_calls or 0),
+                    }
+                )
+                if cell_trace.result_id != over.summary.result_id:
+                    over_id = over.summary.result_id
+                    cell_trace = cell_trace.model_copy(update={"id": eval_trace_doc_id(over_id), "result_id": over_id})
+            saving = asyncio.ensure_future(
+                run_blocking(host.blocking_executor, host.storage.save_run_cell, result, cell_trace)
             )
-            if cancelled_in_cell or cancelled_while_saving:
-                raise asyncio.CancelledError from fenced
-            raise
-        except StorageError:
-            # NOSILENT: carried on the cell's summary as not persisted, which the run's completeness counts as a
-            # lost cell and every surface discloses as DEGRADED.
-            persisted = False
-            log.error(
-                "Eval result NOT persisted — cell is lost (result=%s run=%s test_case=%s model=%s k=%s)",
-                result.id,
-                run.id,
-                tc.id,
-                model,
-                k,
-            )
-        summaries.append(CellSummary.from_result(result, persisted=persisted))
-        done += 1
-        # Accumulate this cell's spend into the per-run cost cap so the
-        # run trips its own cap on the next cell once it's over.
-        # Passed as it stands: ``None`` is unpriced spend, which the cap counts
-        # as such and an enforcing cap stops on. Out of the in-flight set in the same step, so the
-        # cap never counts it twice.
-        in_flight.remove(sink)
-        if on_cost is not None:
-            # Beside it, any send that broke before a response began and was sent again, which the provider may have
-            # billed and no row's cost holds: counted at its call's own price, so the cap counts what it cannot see.
-            on_cost(
-                None if result.cost_usd is None else result.cost_usd + maybe_billed_usd(result.usage, result.cost_roles)
-            )
-        # The cell's metered calls land on the run in the step that records its result: the metered-call
-        # ceiling is read against these and never against calls a running cell has made.
-        if options.metered_calls is not None and sink.meter is not None:
-            options.metered_calls.land(sink.meter)
+            cancelled_while_saving = await wait_through_cancellation(saving)
+            try:
+                saving.result()
+                persisted = True
+            except JobFenced as fenced:
+                # The run is no longer this holding's: written lost (by a reader that found its lease lapsed, or by this
+                # process's shutdown), or taken up at a later epoch. Nothing was written, and the cell is not this
+                # run's to count: the run's work stops here, as a fenced renewal stops it — a cancel still pending is
+                # delivered, and otherwise the fence ends the run's loop.
+                log.warning(
+                    "Eval cell not recorded — the run is no longer this holding's (test_case=%s model=%s k=%s run=%s): %s",
+                    tc.id,
+                    model,
+                    k,
+                    run.id,
+                    fenced,
+                )
+                if interrupted is not None:
+                    raise interrupted from fenced
+                if cancelled_in_cell or cancelled_while_saving:
+                    raise asyncio.CancelledError from fenced
+                raise
+            except StorageError:
+                # NOSILENT: carried on the cell's summary as not persisted, which the run's completeness counts as a
+                # lost cell and every surface discloses as DEGRADED.
+                persisted = False
+                log.error(
+                    "Eval result NOT persisted — cell is lost (result=%s run=%s test_case=%s model=%s k=%s)",
+                    result.id,
+                    run.id,
+                    tc.id,
+                    model,
+                    k,
+                )
+            summaries.append(CellSummary.from_result(result, persisted=persisted))
+            done += 1
+            # Accumulate this cell's spend into the per-run cost cap so the
+            # run trips its own cap on the next cell once it's over.
+            # Passed as it stands: ``None`` is unpriced spend, which the cap counts
+            # as such and an enforcing cap stops on. Out of the in-flight set in the same step, so the
+            # cap never counts it twice.
+            in_flight.remove(sink)
+            if on_cost is not None:
+                # Beside it, any send that broke before a response began and was sent again, which the provider may have
+                # billed and no row's cost holds: counted at its call's own price, so the cap counts what it cannot see.
+                on_cost(
+                    None
+                    if result.cost_usd is None
+                    else result.cost_usd + maybe_billed_usd(result.usage, result.cost_roles)
+                )
+            # The cell's metered calls land on the run in the step that records its result: the metered-call
+            # ceiling is read against these and never against calls a running cell has made.
+            if options.metered_calls is not None and sink.meter is not None:
+                options.metered_calls.land(sink.meter)
+        except Exception as failed:
+            if not cancelled_in_cell:
+                raise
+            contain(failed, log=log, what=f"a cut cell of run {run.id} could not be accounted for", level="error")
+            if interrupted is None:
+                raise asyncio.CancelledError from failed
+        finally:
+            if interrupted is not None:
+                # The person's Ctrl+C leaves this cell whatever its accounting met, which it carries as its context.
+                raise interrupted
         if cancelled_in_cell or cancelled_while_saving:
             raise asyncio.CancelledError
         if run_defect is not None:
@@ -4756,6 +5880,9 @@ async def execute_run(
         faults = [*(cassettes.holes if cassettes is not None else []), *_probe_fault_entries(probe_failures)]
         if faults:
             await _record_contained_faults(host, run, faults)
+        # Every cell of this holding has been written: a row left pending its trace (a rewrite a store outage
+        # refused) is settled from what is stored, with no call.
+        await _settle_pending_claims(host, run, template, through_epoch=lease_epoch)
 
     def stop_records(reached_ceilings: list[_CeilingReached]) -> tuple[list[BudgetStop], CapBreach | None]:
         """The typed record of each ceiling reached, read now that every cell has ended and is recorded, and the cost
@@ -4774,6 +5901,7 @@ async def execute_run(
             else:
                 landed_final = options.metered_calls.landed_calls if options.metered_calls is not None else 0
                 unpriced = 0
+            # The first hold the cap refused rides its own record, as the cells it left unjudged do.
             records.append(
                 BudgetStop(
                     currency=reached.currency,
@@ -4784,6 +5912,7 @@ async def execute_run(
                     cells_not_started=len(order) - cells_started,
                     cells_not_judged=cells_not_judged if reached.currency == "cost_usd" else 0,
                     unpriced_results=unpriced,
+                    refusal=first_refusal if reached.currency == "cost_usd" else None,
                 )
             )
         return records, cost_now
@@ -4852,6 +5981,17 @@ async def execute_run(
     # (the status and the provider's own message), rather than completing with a page that says to rerun.
     if total and len(infra_exclusions) == total:
         raise NothingMeasuredError(total, errors=infra_exclusions)
+    if draining() and cells_started < len(order):
+        # Asked to start no further cell: the cells that were running have finished and are recorded, and the run
+        # ends as a cancelled one does, its unstarted cells left for a take-up or a continuation.
+        log.warning(
+            "Eval run %s stopped starting cells: %d/%d results recorded, %d cell(s) left unstarted",
+            run.id,
+            done,
+            total,
+            len(order) - cells_started,
+        )
+        raise asyncio.CancelledError(f"stopped starting cells after {done}/{total} results; the running cells finished")
 
     return summaries
 
@@ -4861,7 +6001,6 @@ __all__ = [
     "DEFAULT_JUDGE_CONCURRENCY",
     "CellContext",
     "CellOutcome",
-    "ErrorLedger",
     "EveryCellApparatusFailedError",
     "GoalCheckUnevaluable",
     "JudgeCallUnserved",
@@ -4882,5 +6021,4 @@ __all__ = [
     "metered_cell_tally",
     "precondition_failure_text",
     "run_one_result",
-    "sample_concurrent_eval_jobs",
 ]

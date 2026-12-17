@@ -11,7 +11,8 @@ the document: every figure key is already written out, every block already drawn
 text. The parts it shares with the analyst's blocks (the masthead, a drawn chart, the arms key, a decision entry)
 are :mod:`~threetears.evals.analysis.report.parts.model`'s models.
 
-**Above the appendix, then the appendix.** The masthead, a draft's line or a finished page's open-findings line, the
+**Above the appendix, then the appendix.** The masthead, code's line where the campaign's evidence has moved since the
+document was written (on the page the campaign is served alone), a draft's line or a finished page's open-findings line, the
 first screen (headline, lede, flag, confidence, decision, options), the claims with their evidence, explore and next steps are what a reader reads first;
 the appendix is the record under them: the arms key, every table the input holds, what was left out and why, Method,
 the editor's findings left open, and the made line.
@@ -171,6 +172,29 @@ class DocPage(EvalDocumentModel):
         description="Whether the page is a draft: its editor's review did not clear it, so its first line under the "
         "masthead says so (draft_line) and its open findings are listed in the appendix. False for a finished page.",
     )
+    # Left out of the document while empty, so the page of a campaign whose runs all finished is the page it was.
+    stopped: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description=(
+            "Code's line where a run the document was written over did not finish: what stopped it, and that there is "
+            "no verdict. The page's first line under its masthead, before anything the document says; empty where "
+            "every run completed."
+        ),
+    )
+    # Left out of the document while empty, so the page of a report over the campaign's current evidence is the page
+    # it was.
+    moved: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description=(
+            "Code's line where the campaign's evidence has moved since the document was written (other runs, or a run "
+            "it read unfinished has finished since), saying what moved and to regenerate "
+            "(threetears.evals.analysis.evidence_moved): first under the masthead after what stopped a run, before a "
+            "draft's line. Set only on the page the campaign is served; empty on a page built or checked for "
+            "storing, and where nothing moved."
+        ),
+    )
     degraded: str = Field(
         default="", description="Code's one note where part of a stored document no longer reads; empty where all does."
     )
@@ -207,9 +231,7 @@ def caveats_line(labels: Sequence[str]) -> str:
     HTML writers each wrap this one line, so the three never word it apart.
 
     :param labels: The landed caveats' labels (:attr:`DocClaim.caveats`, :attr:`DocTerm.caveats`).
-    :ptype labels: Sequence[str]
     :return: The line, each label on one line; empty for no label.
-    :rtype: str
     """
     if not labels:
         return ""
@@ -220,9 +242,7 @@ def draft_line(page: DocPage) -> str:
     """A draft page's first line under its masthead, as every writer prints it: how many findings its editor left open.
 
     :param page: The page.
-    :ptype page: DocPage
     :return: The line; empty for a finished page.
-    :rtype: str
     """
     if not page.draft:
         return ""
@@ -240,9 +260,7 @@ def open_findings_line(page: DocPage) -> str:
     :data:`~threetears.evals.analysis.report.doc_page.words.FINDINGS_TITLE`.
 
     :param page: The page.
-    :ptype page: DocPage
     :return: The line; empty for a draft or a page with no finding open.
-    :rtype: str
     """
     if page.draft or not page.findings:
         return ""
@@ -256,9 +274,7 @@ def masthead_parts(masthead: PageMasthead) -> list[str]:
     stays as the editor and the judge read it (``doc_page_text``), so a recorded review keeps its key.
 
     :param masthead: The page's masthead.
-    :ptype masthead: PageMasthead
     :return: The parts, each non-empty, in order.
-    :rtype: list[str]
     """
     counts = " · ".join(part for part in masthead.counts.split(" · ") if part and part != masthead.system)
     return [

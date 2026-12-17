@@ -20,9 +20,12 @@ from threetears.evals.kernel.errors import StorageError
 from threetears.evals.kernel.storage import EvalStorage
 from threetears.evals.ops import result_get
 from threetears.evals.run.reads import get_result_trace
+from threetears.evals.schema import Segment
 from threetears.evals.schema.models import (
+    ClaimEvidence,
     EvalResult,
     EvalTrace,
+    EvidenceDocument,
     JudgedArtifact,
     JudgeEvidence,
     eval_trace_doc_id,
@@ -209,6 +212,7 @@ class _GetManyRecorder(InMemoryDocumentStore):
         super().__init__()
         self.batches: list[tuple[str, list[str], tuple[str, ...]]] = []
         self.points: list[str] = []
+        self.shipped: list[dict[str, Any]] = []
 
     def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:
         self.points.append(doc_id)
@@ -224,7 +228,9 @@ class _GetManyRecorder(InMemoryDocumentStore):
         keep: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         self.batches.append((doc_type, list(doc_ids), tuple(keep)))
-        return super().get_many(doc_type, doc_ids, scope_id, exclude=exclude, keep=keep)
+        found = super().get_many(doc_type, doc_ids, scope_id, exclude=exclude, keep=keep)
+        self.shipped.extend(found)
+        return found
 
 
 class TestTheJudgeEvidenceIsReadInOneBatch:
@@ -270,6 +276,41 @@ class TestTheJudgeEvidenceIsReadInOneBatch:
         assert {"trace", "otel_trace", "call_ledger", "end_state"}.isdisjoint(keep), "the payload was shipped"
         assert {"judge_evidence", "judged_artifact"} <= set(keep)
         assert store.points == [], "a batch read fell back to a point read per result"
+
+    def test_unit_evidence_is_one_call_that_leaves_the_claims_documents_and_session_in_the_store(self) -> None:
+        """Only the units and what their judge is told reach the reader: a claim evidence's documents run to megabytes
+        over a page of the label queue, and no unit's judge is shown one."""
+        store = _GetManyRecorder()
+        storage = EvalStorage(store)
+        claims = ClaimEvidence(
+            segmentation="answers",
+            segments=(Segment(text="It leaves at 06:40.", unit=0),),
+            documents=(EvidenceDocument(id="doc-1", provenance="run", title="a timetable", text="x" * 1000),),
+            session={"order": ["a", "b"]},
+            unit_material="Research.",
+        )
+        shown = JudgeEvidence(case_material="case", artifact="reply")
+        storage.save_eval_result(
+            make_eval_result(id="res-units"),
+            make_eval_trace(
+                result_id="res-units",
+                trace=[{"turn": 1, "content": "x" * 1000}],
+                judge_evidence=shown,
+                judged_artifact=JudgedArtifact.TRANSCRIPT,
+                claim_evidence=claims,
+            ),
+        )
+        store.points.clear()
+
+        read = storage.load_unit_evidence(["res-units", "res-absent"], "uni-1")
+
+        assert read == {"res-units": (shown, claims.model_copy(update={"documents": None, "session": None}))}
+        (document,) = store.shipped
+        assert {"trace", "otel_trace", "call_ledger", "end_state", "claims"}.isdisjoint(document)
+        assert {"documents", "session"}.isdisjoint(document["claim_evidence"]), "the documents were shipped"
+        assert store.points == []
+        whole = storage.load_eval_trace("res-units", "uni-1")
+        assert whole is not None and whole.claim_evidence == claims, "the stored trace holds them still"
 
     def test_no_results_asks_the_store_nothing(self) -> None:
         storage, store = self._stored()

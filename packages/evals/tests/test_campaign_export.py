@@ -31,19 +31,14 @@ from typing import Any
 import pytest
 import threetears.evals.ops.campaign_closure as campaign_closure_module
 from threetears.evals.actions import eval_catalogue, standard_tools
-from threetears.evals.analysis import host_declarations_digest
-from threetears.evals.harness import ReasonedOn, WriterCaseFile
+from threetears.evals.analysis.bundle.schema import host_declarations_digest
+from threetears.evals.harness import ReasonedOn
+from threetears.evals.harness.writer_cases import WriterCaseFile
 from threetears.evals.kernel import EvalInsight, NotFoundError, UnreadableRecordError, ValidationFailedError
 from threetears.evals.ops import CampaignExport, OpsHost, UnresolvedLink, campaign_export
-from threetears.evals.schema import (
-    BUILTIN_JUDGE_CONFIG_PREFIX,
-    DOC_TYPE_FACTS,
-    CatalogRubricDim,
-    JudgeConfig,
-    JudgeConfigTombstone,
-    RubricDim,
-    judge_config_of,
-)
+from threetears.evals.schema import DOC_TYPE_FACTS, CatalogRubricDim, JudgeConfig, JudgeConfigTombstone, RubricDim
+from threetears.evals.schema import ClaimEvidence, EvalTrace, EvidenceDocument, Segment, TextMap, TextMapPiece
+from threetears.evals.schema.models import eval_trace_doc_id, judge_config_of
 from threetears.evals.storage import InMemoryDocumentStore
 
 from packages.evals.tests.fixtures.writer_cases.export_held_out_cases import held_out_path
@@ -120,7 +115,7 @@ def test_every_document_reachable_from_the_campaign_appears_exactly_once() -> No
     assert manifest.doc_type_counts == {
         doc_type: Counter(doc_type for doc_type, _ in observed).get(doc_type, 0) for doc_type in DOC_TYPE_FACTS
     }
-    assert manifest.not_reachable == ["eval_action_job", "rubric_dim_tombstone"]
+    assert manifest.not_reachable == ["eval_action_job", "eval_regrade_guard", "rubric_dim_tombstone"]
     assert all(
         any(rule.startswith(f"{doc_type}: ") for rule in manifest.closure_rules) for doc_type in manifest.not_reachable
     )
@@ -294,8 +289,8 @@ def test_a_campaign_not_in_the_scope_is_refused_naming_it() -> None:
 #: asked, and the refusals: a bare config id, an empty string and three malformed ``@`` shapes.
 JUDGE_IDENTITIES: tuple[tuple[str | None, str], ...] = (
     ("01a15a15-f896-70a5-946f-b987ea7c2276@7f5d3e70b47a", "config"),
-    (f"{BUILTIN_JUDGE_CONFIG_PREFIX}576896bef534", "builtin"),
-    (f"{BUILTIN_JUDGE_CONFIG_PREFIX}not-twelve-hex", "builtin"),
+    ("builtin:576896bef534", "builtin"),
+    ("builtin:not-twelve-hex", "builtin"),
     (None, "none"),
     ("bare-config-id", "refused"),
     ("", "refused"),
@@ -348,7 +343,7 @@ def test_a_recorded_judge_identity_is_read_as_the_packages_reader_reads_it(recor
 #: names the prompt sent rather than the config committed to, and an empty string, which names no config.
 RUN_JUDGE_IDENTITIES: tuple[tuple[str | None, str], ...] = (
     ("01a15a15-f896-70a5-946f-b987ea7c2276", "config"),
-    (f"{BUILTIN_JUDGE_CONFIG_PREFIX}576896bef534", "builtin"),
+    ("builtin:576896bef534", "builtin"),
     (None, "none"),
     ("01a15a15-f896-70a5-946f-b987ea7c2276@7f5d3e70b47a", "refused"),
     ("", "refused"),
@@ -424,7 +419,7 @@ def test_judged_results_reach_their_judge_configs_and_dims_and_name_the_builtin_
     storage.save_rubric_dim(stray)
     storage.save_judge_config_tombstone(tombstone)
     result = _first_result(toy)
-    builtin = f"{BUILTIN_JUDGE_CONFIG_PREFIX}576896bef534"
+    builtin = "builtin:576896bef534"
     judged = {"toy.dim": f"{config.id}@{'0' * 12}", "toy.gone": f"cfg-gone@{'1' * 12}", "toy.builtin": builtin}
     assert toy.store.merge_fields(result["id"], SCOPE, {"judge_config_ids": judged})
 
@@ -443,6 +438,67 @@ def test_judged_results_reach_their_judge_configs_and_dims_and_name_the_builtin_
 
 #: The name the module's closure is bound to wherever it reads the store; the scan below reads its calls.
 _CLOSURE = "closure"
+
+
+def test_a_traces_claim_evidence_is_exported_with_its_hosts_text_map_byte_for_byte() -> None:
+    toy = Toy()
+    result = _first_result(toy)
+    text = "Harrow Tales appeared in 1931. … It sold well."
+    page = EvidenceDocument(
+        id="page",
+        provenance="run",
+        title="A page",
+        text=text,
+        source=TextMap(
+            document="doc_" + "a" * 64,
+            pieces=(
+                TextMapPiece(at=(0, 30), from_=(40, 70), decoder="identity@1"),
+                TextMapPiece(at=(30, 33), rule="excerpt@1", text=" … "),
+                TextMapPiece(at=(33, 46), from_=(90, 103), decoder="identity@1"),
+            ),
+        ),
+    )
+    trace = EvalTrace(
+        id=eval_trace_doc_id(result["id"]),
+        scope_id=SCOPE,
+        result_id=result["id"],
+        eval_run_id=result["eval_run_id"],
+        claim_evidence=ClaimEvidence(
+            segmentation="answer-v1",
+            segments=(Segment(text="Harrow Tales appeared in 1931.", unit=0),),
+            documents=(page,),
+        ),
+    )
+    toy.store.upsert(trace.to_dict())
+
+    (exported,) = [document for document in toy.export().documents if document["id"] == trace.id]
+
+    assert exported == trace.to_dict()
+    assert exported["claim_evidence"]["documents"][0]["source"] == page.model_dump(mode="json")["source"]
+    assert EvalTrace.from_dict(exported) == trace
+
+
+def test_a_scheduled_run_reaches_the_schedule_and_the_fire_its_stamp_names_and_no_other() -> None:
+    toy = Toy()
+    ticked, by_hand = toy.documents("eval_run")
+    toy.store.upsert({**ticked, "schedule": {"schedule_id": "sched-nightly", "version": 2, "fire_id": "fire-1"}})
+    toy.store.upsert({**by_hand, "schedule": {"schedule_id": "sched-weekly", "version": 1}})
+    for doc_type, doc_id in [
+        ("eval_schedule", "sched-nightly"),
+        ("eval_schedule", "sched-weekly"),
+        ("eval_schedule", "sched-unrelated"),
+        ("eval_schedule_fire", "fire-1"),
+        ("eval_schedule_fire", "fire-unrelated"),
+    ]:
+        toy.store.upsert({"doc_type": doc_type, "id": doc_id, "scope_id": SCOPE})
+
+    observed = set(_keys(toy.export().documents))
+    scheduled = {key for key in observed if key[0] in {"eval_schedule", "eval_schedule_fire"}}
+    assert scheduled == {
+        ("eval_schedule", "sched-nightly"),
+        ("eval_schedule", "sched-weekly"),
+        ("eval_schedule_fire", "fire-1"),
+    }, "a hand launch of a schedule names no fire; a schedule or fire no run's stamp names is not the campaign's"
 
 
 def _types_the_closure_reads() -> set[str]:
@@ -935,3 +991,74 @@ async def test_the_action_on_a_reading_host_holds_the_ceiling_it_was_given() -> 
     reading = OpsHost.reading(toy.host.eval_host, campaign_export_max_bytes=1_000_000)
     (refused,) = await _action_pages(reading, toy.campaign_id)
     assert refused.is_error and "export ceiling of 1,000,000 bytes" in refused.text
+
+
+def test_a_persons_label_of_a_unit_travels_with_the_campaign_whose_result_it_rates() -> None:
+    from packages.evals.tests.factories import make_unit_rating
+    from threetears.evals.kernel.storage import EvalStorage
+
+    toy = Toy()
+    run_id = toy.campaign()["aspects"][0]["run_ids"][0]
+    result = toy.documents("eval_result", eval_run_id=run_id)[0]
+    rating = make_unit_rating(scope_id=SCOPE, run_id=run_id, result_id=result["id"], unit=1)
+    stray = make_unit_rating(scope_id=SCOPE, run_id="another-run", result_id="another-result")
+    for each in (rating, stray):
+        EvalStorage(toy.store).save_unit_rating(each)
+
+    exported = toy.export()
+
+    (carried,) = [document for document in exported.documents if document["doc_type"] == "unit_rating"]
+    assert carried == rating.to_dict() and exported.manifest.doc_type_counts["unit_rating"] == 1
+
+
+def test_a_claim_read_over_the_campaign_travels_with_its_export_and_reads_the_same_figures() -> None:
+    """A claim read drawn over the campaign is its claim criteria's calibration evidence, as a blind read is its rubric
+    dims': the export carries it with people's answers, and a store the export is put into reads the same figures off
+    it, its items still naming the exported results they were drawn from."""
+    from packages.evals.tests.claim_read_support import CRITERION, FINGERPRINT, graded_cell
+    from threetears.evals.analysis.claim_read import draw_claim_read, read_claim_calibration
+    from threetears.evals.kernel.storage import EvalStorage
+    from threetears.evals.schema.claim_read import ClaimAnswer, ClaimReadArm, ClaimVerdict
+
+    toy = Toy()
+    run_ids = [run_id for aspect in toy.campaign()["aspects"] for run_id in aspect["run_ids"]]
+    cells = [
+        graded_cell(run_id, result["id"], ["contradicted", "supported", "unverifiable"])
+        for run_id in run_ids
+        for result in toy.documents("eval_result", eval_run_id=run_id)
+    ]
+    drawn = draw_claim_read(
+        cells,
+        [ClaimReadArm(key=f"arm-{at}", run_ids=[run_id]) for at, run_id in enumerate(run_ids)],
+        criterion=CRITERION,
+        criterion_fingerprint=FINGERPRINT,
+        questions=["true"],
+        scope_id=SCOPE,
+        created_by="agent:test",
+        campaign_id=toy.campaign_id,
+        created_at="2026-11-22T00:00:00+00:00",
+    )
+    answers = [
+        ClaimAnswer(
+            item=item.item,
+            rater="ana@example.com",
+            collected_by="agent:test",
+            verdicts=[ClaimVerdict(question="true", score=int(item.stratum != "contradicted"))],
+        )
+        for item in drawn.items
+    ]
+    read = drawn.model_copy(update={"answers": answers})
+    EvalStorage(toy.store).save_claim_read(read, create_only=True)
+
+    exported = toy.export()
+
+    (carried,) = [document for document in exported.documents if document["doc_type"] == "claim_read"]
+    assert carried["answers"] and exported.manifest.doc_type_counts["claim_read"] == 1
+    imported = InMemoryDocumentStore()
+    for document in exported.documents:
+        imported.upsert(document)
+    loaded, _ = EvalStorage(imported).load_claim_read_with_etag(read.id, SCOPE)
+    assert loaded == read
+    exported_results = {document["id"] for document in exported.documents if document["doc_type"] == "eval_result"}
+    assert {item.result_id for item in loaded.items} <= exported_results
+    assert read_claim_calibration(loaded) == read_claim_calibration(read)

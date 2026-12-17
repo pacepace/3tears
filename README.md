@@ -151,14 +151,14 @@ The engine builds the analyst and editor loop and records the gaps it hits as is
 ```bash
 git clone https://github.com/pacepace/3tears.git && cd 3tears
 uv sync
-./scripts/install-hooks.sh    # once per clone: a commit-msg hook that refuses agent attribution
+./scripts/install-hooks.sh    # once per clone: this repository's git hooks
 ```
 
 Use the scripts; never run `pytest`, `ruff` or `mypy` directly. Extra arguments pass through to the tool.
 
 | Script | What it runs |
 |---|---|
-| `./scripts/check-all.sh` | Lint, typecheck, the unit and integration suites, the MCP-floor and OpenTelemetry-floor suites CI's `check` job runs, and the sidecar tests |
+| `./scripts/check-all.sh` | Lint, typecheck, the unit and integration suites, the MCP-floor and OpenTelemetry-floor suites CI's `static` job runs, and the sidecar tests; `--boundary` adds the integration suite on YugabyteDB whatever changed |
 | `./scripts/test.sh [package]` | The unit tests, for every package or one: `./scripts/test.sh core` |
 | `./scripts/test-integration.sh` | The integration tests, against real Postgres, NATS and S3, on the testament pool; `--here` runs the ones that need Docker or a credential on this machine |
 | `./scripts/test-sidecar.sh` | The scrape package's nodriver sidecar tests |

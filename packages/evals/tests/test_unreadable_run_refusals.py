@@ -133,6 +133,8 @@ def _calls(fixture: OpsFixture, unreadable: str, readable: str) -> dict[str, dic
             "aspects": [{"label": "extraction", "run_ids": [readable, unreadable]}],
         },
         "judge_second_estimate": {"run_id": unreadable, "second_judge_model": "judge/b", "sample_fraction": 0.5},
+        "judge_repeat_estimate": {"run_id": unreadable},
+        "judge_repeat_agreement": {"run_id": unreadable},
         "launch_estimate": {
             "template_id": toyhost_template().id,
             "subject_id": TOYHOST_SUBJECT.subject_id,
@@ -159,6 +161,8 @@ _REFUSING = [
     "bars_propose",
     "campaign_create",
     "judge_second_estimate",
+    "judge_repeat_estimate",
+    "judge_repeat_agreement",
     "launch_estimate",
 ]
 

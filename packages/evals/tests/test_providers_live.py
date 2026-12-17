@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 from threetears.evals.kernel import strict_response_format
 from threetears.evals.providers import Catalogue, Model
-from threetears.evals.schema import sent_settings_of
+from threetears.evals.schema.completion import sent_settings_of
 from threetears.evals.testing import check_completion_conformance
 
 #: Where the recordings live.

@@ -7,7 +7,7 @@ runs every action and watches the completion clients.
 
 **The watch.** A host builds its :class:`~threetears.evals.ops.OpsHost` for the kit with its completion-client
 factory wrapped by the kit's :class:`CompletionGuard` (``EvalHost(..., clients=guard.wrap(my_clients))``). A
-request made through a wrapped client where :func:`~threetears.evals.kernel.running_job` is ``None`` — in a call,
+request made through a wrapped client where :func:`~threetears.evals.kernel.job_context.running_job` is ``None`` — in a call,
 not in a job's work — is counted and refused (:class:`CompletionOutsideJob`); one made in a job is counted and sent.
 Clients a host builds outside that factory are not watched, so a host routes every client its actions use through it.
 
@@ -19,13 +19,17 @@ Clients a host builds outside that factory are not watched, so a host routes eve
   arranges what its work needs and names the parameters; its call must make no request, must return
   ``JobsStarted``, and each job, polled through ``job_poll`` to its end, must have made at least one request. The
   last is the positive control: a happy path that never reaches the work passes the first two vacuously, and is
-  refused here as vacuous.
+  refused here as vacuous. A happy path whose work needs an optional capability the host does not offer (a claims
+  re-check's search port, ``EvalHost.web_search``) raises
+  :class:`~threetears.evals.actions.HappyPathNotApplicable`: the case is not applicable to that host, and its check
+  returns the reason instead of running, so a host that has not wired the capability is not failed for it. A host
+  that has is held to the case in full.
 
 **A call returns before its job's model work goes on.** A handler that starts its job and then awaits it makes no
 request in its call — the request is the job's — and returns ``JobsStarted``, yet the transport call still waits
 on the model. So while a call runs, every request a job makes waits in the guarded client until the call has
 returned; a call that waits on its own job never returns, and the request gives up after
-``call_return_timeout_s`` (:data:`DEFAULT_CALL_RETURN_TIMEOUT_S`), refused (:class:`JobAwaitedByItsCall`) and
+``call_return_timeout_s`` (10 seconds by default), refused (:class:`JobAwaitedByItsCall`) and
 recorded, and the case fails naming it.
 
 A spend action without a happy path is refused when it is declared (:class:`~threetears.evals.actions.Action`), so a
@@ -35,7 +39,8 @@ host's action cannot be forgotten. Under pytest::
 
     @pytest.mark.parametrize("case", jobs_conformance_cases(my_catalogue()), ids=lambda case: case.name)
     async def test_my_actions_keep_the_job_rule(case) -> None:
-        await case.check(build_my_conformance_host)
+        if (not_applicable := await case.check(build_my_conformance_host)) is not None:
+            pytest.skip(not_applicable)
 
 Plain Python: it imports no test runner.
 """
@@ -50,8 +55,16 @@ from typing import Any
 from threetears.evals.kernel.numbers import spell_declared
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.schema.logs import contain, get_logger
-from threetears.evals.actions import Action, ActionCatalogue, Caller, ConformanceSample, ConformanceStage
-from threetears.evals.kernel import EvalServiceError, running_job
+from threetears.evals.actions import (
+    Action,
+    ActionCatalogue,
+    Caller,
+    ConformanceSample,
+    ConformanceStage,
+    HappyPathNotApplicable,
+)
+from threetears.evals.kernel import EvalServiceError
+from threetears.evals.kernel.job_context import running_job
 from threetears.evals.kernel.host import CompletionClients
 from threetears.evals.ops import JobsStarted, OpsHost, job_poll
 
@@ -59,8 +72,6 @@ log = get_logger(__name__)
 
 
 __all__ = [
-    "DEFAULT_CALL_RETURN_TIMEOUT_S",
-    "DEFAULT_JOB_CONFORMANCE_TIMEOUT_S",
     "BuildConformanceHost",
     "CompletionGuard",
     "CompletionOutsideJob",
@@ -72,11 +83,11 @@ __all__ = [
 ]
 
 #: How long a happy path's jobs are polled for before the case gives up on them, in seconds.
-DEFAULT_JOB_CONFORMANCE_TIMEOUT_S = 60.0
+_DEFAULT_JOB_CONFORMANCE_TIMEOUT_S = 60.0
 
 #: How long a job's request waits, while the call that started its job runs, for that call to return, in seconds.
 #: A conforming call returns at once; one still running when this passes is waiting on its own job.
-DEFAULT_CALL_RETURN_TIMEOUT_S = 10.0
+_DEFAULT_CALL_RETURN_TIMEOUT_S = 10.0
 
 
 class JobsConformanceFailure(AssertionError):
@@ -114,6 +125,16 @@ class _GuardedClient:
             return _GuardedTurns(found(session, snapshot=snapshot), self._guard, f"{self._role} {session}", model)
 
         return turn_session
+
+    def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
+        """What the host's client prices the call at, or ``None`` where it prices none.
+
+        Declared, not forwarded through ``__getattr__``: a runtime protocol check reads a class's attributes
+        statically, so a forwarded one would read as no price at all, and an action admitted on its price would be
+        refused here when the host's client prices its calls.
+        """
+        price = getattr(self._inner, "price_ceiling", None)
+        return None if price is None else price(system=system, user=user, response_format=response_format)
 
     async def generate(self, **request: Any) -> Any:
         """Count the request; refuse it outside a job; inside one, send it once no call is running."""
@@ -173,7 +194,7 @@ class CompletionGuard:
     outside: list[str] = field(default_factory=list)
     inside: int = 0
     awaited_by_call: list[str] = field(default_factory=list)
-    call_return_timeout_s: float = DEFAULT_CALL_RETURN_TIMEOUT_S
+    call_return_timeout_s: float = _DEFAULT_CALL_RETURN_TIMEOUT_S
     _no_call_running: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -192,7 +213,6 @@ class CompletionGuard:
         """Wait, for a job's request, until no call is running — or refuse it when the call does not return.
 
         :param where: The request, described.
-        :ptype where: str
         :raises JobAwaitedByItsCall: The running call did not return within ``call_return_timeout_s``.
         """
         try:
@@ -208,7 +228,6 @@ class CompletionGuard:
         """Count one request (a completion or a turn): refuse it outside a job; inside one, once no call is running.
 
         :param where: The request, described.
-        :ptype where: str
         :raises CompletionOutsideJob: It was made outside any job's work.
         :raises JobAwaitedByItsCall: The running call did not return in time (:meth:`after_the_call`).
         """
@@ -222,9 +241,7 @@ class CompletionGuard:
         """The host's client factory, every client it builds watched.
 
         :param clients: The host's own factory.
-        :ptype clients: CompletionClients
         :return: A factory the host builds its :class:`~threetears.evals.kernel.host.EvalHost` with for the kit.
-        :rtype: CompletionClients
         """
 
         def guarded(role: Any, model: str | None, *, temperature: float | None = None) -> Any:
@@ -266,11 +283,13 @@ class JobsConformanceCase:
     :ivar name: ``<action>.<rule>``, for a test id.
     :ivar rule: The rule, in a sentence.
     :ivar check: Runs the case against a host the builder makes; raises :class:`JobsConformanceFailure` when broken.
+        Returns None when the case held, or why it does not apply to that host (a happy path's
+        :class:`~threetears.evals.actions.HappyPathNotApplicable`), which a test reports as a skip.
     """
 
     name: str
     rule: str
-    check: Callable[[BuildConformanceHost], Awaitable[None]]
+    check: Callable[[BuildConformanceHost], Awaitable[str | None]]
 
 
 def _fail(action: Action, rule: str, observed: str) -> JobsConformanceFailure:
@@ -330,14 +349,19 @@ def _call_case(action: Action, call_return_timeout_s: float) -> JobsConformanceC
 def _happy_path_case(action: Action, timeout_s: float, call_return_timeout_s: float) -> JobsConformanceCase:
     rule = "its happy path makes no request in its call, returns JobsStarted, and its job makes one"
 
-    async def check(build: BuildConformanceHost) -> None:
+    async def check(build: BuildConformanceHost) -> str | None:
         assert action.happy_path is not None  # a spend action declares one, or is refused when declared
         guard = CompletionGuard(call_return_timeout_s=call_return_timeout_s)
         # A host's build seeds its store, and a store is never called on the loop.
         built = await run_blocking(None, build, guard)
         host, caller = built.host, built.caller
         try:
-            arranged = await action.happy_path(ConformanceStage(host=host, caller=caller, sample=built.sample))
+            try:
+                arranged = await action.happy_path(ConformanceStage(host=host, caller=caller, sample=built.sample))
+            except HappyPathNotApplicable as absent:
+                # Not a pass: the case never ran. The reason goes back to the caller, which reports it as a skip.
+                log.info("eval.jobs_conformance case=%s.happy_path not_applicable=%s", action.name, absent)
+                return f"{action.name}.happy_path is not applicable: {absent}"
             try:
                 params = action.params.model_validate(dict(arranged))
             except ValueError as invalid:  # a pydantic ValidationError is one
@@ -374,6 +398,7 @@ def _happy_path_case(action: Action, timeout_s: float, call_return_timeout_s: fl
                     "its job ran to its end and made no completion request, so its happy path never reached the work "
                     "— the case is vacuous; make the happy path arrange what the work needs",
                 )
+            return None
         finally:
             await host.launch.job_manager.shutdown()
 
@@ -383,20 +408,16 @@ def _happy_path_case(action: Action, timeout_s: float, call_return_timeout_s: fl
 def jobs_conformance_cases(
     catalogue: ActionCatalogue,
     *,
-    job_timeout_s: float = DEFAULT_JOB_CONFORMANCE_TIMEOUT_S,
-    call_return_timeout_s: float = DEFAULT_CALL_RETURN_TIMEOUT_S,
+    job_timeout_s: float = _DEFAULT_JOB_CONFORMANCE_TIMEOUT_S,
+    call_return_timeout_s: float = _DEFAULT_CALL_RETURN_TIMEOUT_S,
 ) -> tuple[JobsConformanceCase, ...]:
     """Every case the catalogue's actions are held to: each action's call, and each spend action's happy path.
 
     :param catalogue: The actions — the engine's and the host's (:func:`~threetears.evals.actions.eval_catalogue`).
-    :ptype catalogue: ActionCatalogue
     :param job_timeout_s: How long a happy path's jobs may run before the case fails.
-    :ptype job_timeout_s: float
     :param call_return_timeout_s: How long a job's request waits for the running call to return before the case
         fails it as a call that waits on its own job.
-    :ptype call_return_timeout_s: float
     :return: The cases, in catalogue order: an action's call case, then, for a spend action, its happy-path case.
-    :rtype: tuple[JobsConformanceCase, ...]
     """
     cases: list[JobsConformanceCase] = []
     for action in catalogue.actions:

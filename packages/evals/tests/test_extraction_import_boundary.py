@@ -63,6 +63,10 @@ FIRST_HOST = "discodon"
 IMPORT_ROOTS_BY_DEPENDENCY: dict[str, tuple[str, ...]] = {
     "httpx": ("httpx",),
     "pydantic": ("pydantic",),
+    # Unicode's own classes no stdlib module reads: the default word boundaries (UAX #29) an extractor's excerpt match
+    # starts and ends on, and the Sentence_Terminal and Quotation_Mark properties the claims kernel splits and folds
+    # text on (owner ruling 2026-12-11)
+    "regex": ("regex",),
     # the family's dependency-free vocabulary and pure builders, the one 3tears package the engine may name: the
     # SQLite store's statements are its keyed builders'. It depends on nothing, so a host gains no closure by it
     "3tears-interfaces": ("threetears.interfaces",),
@@ -274,8 +278,9 @@ def test_the_root_extras_walk_finds_a_module_named_past_the_base_install() -> No
 
 
 #: A probe's preamble: makes every import root named in ``sys.argv[1]`` (a JSON list) unimportable, as an install
-#: without the extras that provide them is, and defines ``importable(root)``: whether a public root imports, and, when
-#: it does not, the root it could not import, which must be one of the blocked ones.
+#: without the extras that provide them is, and defines ``importable(root)``: whether a public root imports and serves
+#: every name in its ``__all__`` (a lazy root fails on the first name read, not at import, so import alone proves
+#: nothing), and, when it does not, the root it could not import, which must be one of the blocked ones.
 _WITHOUT_ROOTS = """
 import importlib, json, sys
 
@@ -299,7 +304,9 @@ sys.meta_path.insert(0, _Absent())
 
 def importable(root):
     try:
-        importlib.import_module(root)
+        module = importlib.import_module(root)
+        for name in getattr(module, "__all__", ()):
+            getattr(module, name)
     except ModuleNotFoundError as missing:
         assert missing.name is not None and _blocked(missing.name), f"{root} failed on {missing.name}, not a blocked root"
         return False
@@ -407,10 +414,11 @@ def test_each_module_root_extras_lists_is_one_its_root_cannot_import_without(roo
 
 
 def test_the_probe_reports_a_root_that_fails_without_a_blocked_root() -> None:
-    """Non-vacuity: blocking pydantic, the base install's one dependency, fails every public root."""
+    """Non-vacuity: blocking pydantic fails every public root but ``storage``, whose stores hold plain mappings and
+    read only the schema modules that define no model."""
     from threetears.evals import PUBLIC_ROOTS
 
-    assert _failing_roots(["pydantic"]) == set(PUBLIC_ROOTS)
+    assert _failing_roots(["pydantic"]) == set(PUBLIC_ROOTS) - {"threetears.evals.storage"}
 
 
 def test_no_engine_module_names_the_first_host() -> None:

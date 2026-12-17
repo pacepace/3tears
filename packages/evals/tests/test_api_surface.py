@@ -53,6 +53,7 @@ B = "threetears.evals.beta"
 # --- the real package --------------------------------------------------------------------------------------------
 
 
+@pytest.mark.release_tags
 def test_the_installed_surface_is_the_snapshot_and_its_record() -> None:
     findings = surface.all_findings(
         surface.installed_surface(), surface.load_snapshot(), surface.load_migrations(), surface.load_reexports()
@@ -153,15 +154,25 @@ def test_a_removal_recorded_only_in_an_older_section_does_not_count() -> None:
     assert [f.regenerating_fixes for f in findings] == [False]
 
 
-def test_the_generator_refuses_to_write_while_a_removal_is_unrecorded(tmp_path: Path) -> None:
+def test_the_generator_refuses_to_write_while_a_removal_is_unrecorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path, tiers = tmp_path / "surface.json", tmp_path / "surface_tiers.json"
     blocked = [surface.Finding("x left the public surface", False), surface.Finding("y is new", True)]
     assert generator.write_snapshot({}, blocked, path, tiers) is False
     assert not path.exists() and not tiers.exists()
     installed = {f"{A}.y": Entry("function", "y()", "stable")}
+    # A declared function no rule places has no kind, and nothing is written until it is given one.
+    assert generator.write_snapshot(installed, [surface.Finding("y is new", True)], path, tiers) is False
+    assert not path.exists() and not tiers.exists()
+    monkeypatch.setattr(load_script("surface_kinds.py"), "KIND_ENTRIES", {f"{A}.y": "invoked"})
     assert generator.write_snapshot(installed, [surface.Finding("y is new", True)], path, tiers) is True
     assert surface.load_snapshot(path) == installed
-    assert json.loads(tiers.read_text(encoding="utf-8")) == {"format": 1, "tiers": {f"{A}.y": "stable"}}
+    assert json.loads(tiers.read_text(encoding="utf-8")) == {
+        "format": 1,
+        "tiers": {f"{A}.y": "stable"},
+        "kinds": {f"{A}.y": "invoked"},
+    }
 
 
 def test_a_snapshot_of_another_format_is_refused(tmp_path: Path) -> None:
@@ -422,6 +433,7 @@ def test_names_that_never_shipped_need_no_record_and_may_not_have_one() -> None:
     assert snapshot.regenerating_fixes
 
 
+@pytest.mark.release_tags
 def test_a_release_before_the_package_existed_has_an_empty_surface() -> None:
     """v0.65.0, the release before 3tears-evals' first, shipped none of it: nothing can have left since it."""
     assert surface.package_at("v0.65.0") is False
@@ -429,6 +441,7 @@ def test_a_release_before_the_package_existed_has_an_empty_surface() -> None:
     assert surface.released_names(_since(_release(), "v0.65.0")) == set()
 
 
+@pytest.mark.release_tags
 def test_a_checkout_without_the_earlier_tag_cannot_pass_the_check() -> None:
     release = _since(_release(_change(A, "removed", "gone")), "v0.0.999")
     [finding] = surface.history_findings(release)
@@ -438,6 +451,7 @@ def test_a_checkout_without_the_earlier_tag_cannot_pass_the_check() -> None:
         surface.package_at("v0.0.999")
 
 
+@pytest.mark.release_tags
 def test_each_section_is_checked_against_its_own_tags() -> None:
     """Every section with a `since` is held to what left between that tag and its own (the working tree only for
     the unreleased one), so relabelling a section moves which surfaces it is read against."""
@@ -447,6 +461,7 @@ def test_each_section_is_checked_against_its_own_tags() -> None:
         assert surface.history_findings(release) == [], release.version
 
 
+@pytest.mark.release_tags
 def test_only_the_first_section_is_measured_against_the_working_tree(monkeypatch: pytest.MonkeyPatch) -> None:
     """An older section whose tag does not exist yet (a release cut on another branch, not yet tagged) is not this
     tree's surface: it yields nothing until its tag exists, and the first section is measured against the tree."""
@@ -478,6 +493,7 @@ def _labelled(*sections: tuple[str, str | None]) -> Any:
     )
 
 
+@pytest.mark.release_tags
 def test_the_newest_release_the_tree_follows_has_its_own_section() -> None:
     """Tagging a release whose section still reads "unreleased" leaves the next release's work in it."""
     tag = surface.newest_tag()
@@ -551,6 +567,7 @@ def test_a_pre_release_tag_is_not_followed() -> None:
     assert surface.labelling_findings(migrations, surface.newest_release_tag(every, "0.66.0"), shipped=False) == []
 
 
+@pytest.mark.release_tags
 def test_the_real_checkout_follows_a_final_release() -> None:
     """Whatever pre-release tags the checkout carries, the release the tree follows is a final one."""
     tag = surface.newest_tag()
@@ -558,7 +575,8 @@ def test_the_real_checkout_follows_a_final_release() -> None:
 
 
 def test_the_main_tag_flow_follows_a_release_tagged_where_develop_cannot_reach_it() -> None:
-    """A release is tagged on main and develop never merges main back: develop follows it all the same.
+    """A release is tagged on main, where develop cannot reach it until main is merged back: develop follows it all
+    the same.
 
     Read by reachability, develop's newest tag stayed the release before, so the section it had renamed for the
     release and the unreleased section since it read as wrong the moment the release was tagged.

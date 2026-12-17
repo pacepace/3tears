@@ -7,7 +7,7 @@ import which:
 from          schema  kernel  run    analysis  gen  storage  testing  quick  third-party
 ============  ======  ======  =====  ========  ===  =======  =======  =====  ===========
 schema        yes     --      --     --        --   --       --       --     pydantic
-kernel        yes     yes     --     --        --   --       --       --     pydantic
+kernel        yes     yes     --     --        --   --       --       --     pydantic, regex
 run           yes     yes     yes    --        --   --       --       --     pydantic
 analysis      yes     yes     --     yes       --   --       --       --     pydantic
 gen           yes     yes     --     --        yes  --       --       --     pydantic
@@ -20,6 +20,10 @@ harness       yes     yes     yes    yes       --   yes      yes      yes    pyd
 ``schema`` is the stored shapes and the ports a host implements; ``kernel`` is the behaviour every
 other package runs on, with the host contract under ``kernel.host``. The schema reaches nothing of the
 engine, so a stored shape never depends on behaviour.
+
+The kernel's ``regex`` is Unicode's own classes, which no stdlib module reads: the default word boundaries
+(UAX #29) an extractor's excerpt match starts and ends on, and the Sentence_Terminal and Quotation_Mark properties the
+claims kernel splits and folds text on (owner ruling 2026-12-11).
 
 The package carries no charting library: a report draws its two charts as inline SVG of its own
 (``analysis.report.svg``), so no package's third-party column names one.
@@ -161,7 +165,8 @@ ALLOWED_PACKAGES: dict[str, frozenset[str]] = {
 #: leading segments, since the namespace itself is shared by the whole family).
 ALLOWED_THIRD_PARTY: dict[str, frozenset[str]] = {
     "schema": frozenset({"pydantic"}),
-    "kernel": frozenset({"pydantic"}),
+    # Unicode's word boundaries (the excerpt match) and sentence and quotation classes, which the claims kernel reads.
+    "kernel": frozenset({"pydantic", "regex"}),
     "run": frozenset({"pydantic"}),
     "analysis": frozenset({"pydantic"}),
     "gen": frozenset({"pydantic"}),
@@ -583,8 +588,11 @@ def test_every_public_root_declares_what_it_binds() -> None:
 
 
 #: Each public root, imported first in a fresh interpreter, must load. Eager roots turn a submodule import into a
-#: whole-package import, so an import cycle surfaces only when a root is the FIRST thing a process imports.
-_ROOT_PROBE = "import importlib\nimportlib.import_module({module!r})\n"
+#: whole-package import, so an import cycle surfaces only when a root is the FIRST thing a process imports. A lazy
+#: root imports nothing until a name is read, so each name of ``__all__`` is read too.
+_ROOT_PROBE = (
+    "import importlib\nroot = importlib.import_module({module!r})\nfor name in root.__all__:\n    getattr(root, name)\n"
+)
 
 
 @pytest.mark.parametrize("relative", PUBLIC_ROOTS)

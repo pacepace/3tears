@@ -56,8 +56,8 @@ from threetears.evals.analysis.report.call import (
     unsettled_arms,
 )
 from threetears.evals.analysis.report.figure_keys import reader_names, resolve
-from threetears.evals.analysis.report.input_build import report_input
 from threetears.evals.analysis.report_input import Aspect, BarRead, Criterion, FloorRead, ReportInput, Stat
+from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.report_margins import CriterionFigure, criterion_figures
 from threetears.evals.kernel import EvalReportSnapshot
 from threetears.evals.kernel.errors import RefusedInput

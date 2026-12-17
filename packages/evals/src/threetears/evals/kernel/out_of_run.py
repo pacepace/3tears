@@ -47,6 +47,7 @@ from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.schema.models import ClientRequestSettings, EvalTemplate, EvalTestCase, VariationAxis
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.authored import strict_response_format
+from threetears.evals.kernel.claims.web import QUERY_UNIT
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.completion import CompletionProtocolDefect, sent_settings_of
 from threetears.evals.schema.logs import contain, get_logger
@@ -114,11 +115,8 @@ def existing_axis_values(axis: VariationAxis, existing: Sequence[EvalTestCase]) 
     """The values a template's stored cases already give ``axis`` — what its generation call asks the model to avoid.
 
     :param axis: The variation axis.
-    :ptype axis: VariationAxis
     :param existing: The template's stored cases in the scope being generated into.
-    :ptype existing: Sequence[EvalTestCase]
     :return: The non-empty values those cases carry for the axis.
-    :rtype: set[str]
     """
     return {tc.variation_params.get(axis.name, "") for tc in existing if tc.variation_params.get(axis.name)}
 
@@ -134,13 +132,9 @@ def plan_variation_calls(
     model avoids them.
 
     :param template: The template whose ``llm`` axes are written.
-    :ptype template: EvalTemplate
     :param n_variations: How many values each axis is asked for.
-    :ptype n_variations: int
     :param existing: The template's stored cases in the scope being generated into.
-    :ptype existing: Sequence[EvalTestCase]
     :return: One planned call per ``llm`` axis, keyed by axis name in declaration order; empty when no axis is ``llm``.
-    :rtype: dict[str, PlannedCall]
     """
     return {
         axis.name: _llm_axis_call(axis, n_variations, existing_axis_values(axis, existing))
@@ -273,13 +267,9 @@ class OutOfRunBudget:
         What a pre-flight asks — a battery checking every template's generation before it launches any.
 
         :param client: The client the calls would be made on.
-        :ptype client: PricedCompletion
         :param purpose: What the calls are for.
-        :ptype purpose: KnownOutOfRunPurpose
         :param calls: The calls, at least one.
-        :ptype calls: Sequence[PlannedCall]
         :return: Each call's ceiling, in order; ``None`` where the client could not say and no cap is enforced.
-        :rtype: list[float | None]
         :raises ValueError: ``calls`` is empty.
         :raises ValidationFailedError: Under an enforced cap, a call the client cannot price, or ceilings that
             together with what is already committed pass the cap.
@@ -326,13 +316,9 @@ class OutOfRunBudget:
         """Price ``calls`` on ``client`` and admit them together, or refuse them together before any is made.
 
         :param client: The client the calls will be made on.
-        :ptype client: PricedCompletion
         :param purpose: What the calls are for.
-        :ptype purpose: KnownOutOfRunPurpose
         :param calls: The calls, at least one.
-        :ptype calls: Sequence[PlannedCall]
         :return: One :class:`AdmittedCall` per call, in order, each to be made through :meth:`generate`.
-        :rtype: list[AdmittedCall]
         :raises ValueError: ``calls`` is empty.
         :raises ValidationFailedError: See :meth:`quote`.
         """
@@ -351,11 +337,8 @@ class OutOfRunBudget:
         """Make one admitted call and write its ledger row, whether it returns or raises.
 
         :param client: The client the call was admitted on — that object.
-        :ptype client: PricedCompletion
         :param admitted: The object :meth:`admit` returned for the call. Each is made once.
-        :ptype admitted: AdmittedCall
         :return: The completion and its ledger row.
-        :rtype: RecordedCompletion
         :raises ValueError: ``admitted`` is not an object this budget admitted and has not made — another budget's,
             one already made, or a copy (its call altered after pricing or not) — or ``client`` is not the
             client it was priced on.
@@ -408,6 +391,78 @@ class OutOfRunBudget:
         spend = await self._record(admitted, outcome="completed", **storable)
         return RecordedCompletion(result, spend)
 
+    def admit_search(self, provider: str, purpose: KnownOutOfRunPurpose, price_usd: float | None) -> None:
+        """Admit one search on a provider's port at its price against what is left of the cap, or refuse it before it
+        is sent.
+
+        A search is no completion: it has no prompt to price, so it is admitted at the price its port declares (or a
+        rate names) for one ``query``, and ledgered by :meth:`ledger_search` once it is sent.
+
+        :param provider: The port's identity.
+        :param purpose: What the search is for.
+        :param price_usd: What one search costs, at most; None when nothing can say.
+        :raises ValueError: ``price_usd`` is negative or not finite.
+        :raises ValidationFailedError: Under an enforced cap, a search nothing prices, or one the cap has no room for.
+        """
+        if price_usd is not None and not (math.isfinite(price_usd) and price_usd >= 0):
+            raise ValueError(f"search {provider!r} priced at {price_usd!r}; a price is a finite amount, 0 or more")
+        if self.cap_usd is not None:
+            cap = round_half_even(self.cap_usd, 2)
+            if price_usd is None:
+                raise ValidationFailedError(
+                    f"a {purpose} search on {provider!r} cannot be priced before it is sent, and the out-of-run cap "
+                    f"${cap} is enforced, so it is refused rather than sent — unknown is not $0",
+                    remedy="give the search port a price ceiling",
+                )
+            if self._committed_usd + price_usd > self.cap_usd:
+                raise ValidationFailedError(
+                    f"a {purpose} search on {provider!r} priced at ${round_half_even(price_usd, 4)} on top of "
+                    f"${round_half_even(self._committed_usd, 4)} already admitted is above the out-of-run cap ${cap}",
+                    remedy="a larger cap, or fewer searches",
+                )
+        self._committed_usd += price_usd or 0.0
+
+    async def ledger_search(
+        self,
+        provider: str,
+        purpose: KnownOutOfRunPurpose,
+        price_usd: float | None,
+        *,
+        cost_usd: float | None = None,
+        price_source: str | None = None,
+        failure: str | None = None,
+    ) -> OutOfRunSpend:
+        """Write the ledger row of one search :meth:`admit_search` admitted and the port was sent: a row of the
+        provider's ``query`` unit, which carries no tokens.
+
+        :param provider: The port's identity, the row's ``model``.
+        :param purpose: What the search was for.
+        :param price_usd: What it was admitted at.
+        :param cost_usd: What it cost; None when nothing priced it, and for a failed search.
+        :param price_source: Where ``cost_usd`` came from; None with it.
+        :param failure: The class of what the port raised, for a failed search; None for an answered one.
+        :return: The row.
+        :raises StorageError: The row could not be written; it is kept on :attr:`unrecorded`.
+        """
+        row: dict[str, Any] = {
+            "scope_id": self.scope_id,
+            "purpose": purpose,
+            "model": provider,
+            "provider_unit": QUERY_UNIT,
+            "priced_ceiling_usd": price_usd,
+            "cap_usd": self.cap_usd,
+            "template_id": self.template_id,
+            "subject_id": self.subject_id,
+            "launch_group_id": self.launch_group_id,
+            "campaign_id": self.campaign_id,
+            "run_id": self.run_id,
+        }
+        if failure is not None:
+            spend = OutOfRunSpend(**row, outcome="raised", failure=failure)
+        else:
+            spend = OutOfRunSpend(**row, outcome="completed", cost_usd=cost_usd, price_source=price_source)
+        return await self._keep(spend)
+
     def _row(self, admitted: AdmittedCall) -> dict[str, Any]:
         """What every row of ``admitted`` records whatever the call reported: what it was, and what it was held to."""
         return {
@@ -424,7 +479,9 @@ class OutOfRunBudget:
         }
 
     async def _record(self, admitted: AdmittedCall, **reported: Any) -> OutOfRunSpend:
-        spend = OutOfRunSpend(**self._row(admitted), **reported)
+        return await self._keep(OutOfRunSpend(**self._row(admitted), **reported))
+
+    async def _keep(self, spend: OutOfRunSpend) -> OutOfRunSpend:
         # The append rides the write onto the worker, so ``recorded`` lists every row the store holds even
         # when the coroutine awaiting the write is cancelled before it reads the outcome.
         try:
@@ -484,11 +541,8 @@ def _storable(admitted: AdmittedCall, reported: dict[str, Any]) -> dict[str, Any
     itself and the row of a paid call is always written.
 
     :param admitted: The call, for the log line.
-    :ptype admitted: AdmittedCall
     :param reported: The completion's attributes, by ledger field.
-    :ptype reported: dict[str, Any]
     :return: The attributes to store, plus ``unreadable`` naming any recorded None for that reason.
-    :rtype: dict[str, Any]
     """
     storable: dict[str, Any] = {}
     unreadable: list[str] = []
@@ -520,13 +574,9 @@ def _sent_settings(admitted: AdmittedCall, result: Any, unreadable: list[str]) -
     other attribute the ledger cannot hold is.
 
     :param admitted: The call, for the log line.
-    :ptype admitted: AdmittedCall
     :param result: The call's completion.
-    :ptype result: Any
     :param unreadable: The row's unreadable attributes so far; ``sent_settings`` is appended when it is one.
-    :ptype unreadable: list[str]
     :return: The settings to store, or ``None``.
-    :rtype: ClientRequestSettings | None
     """
     try:
         return sent_settings_of(result)

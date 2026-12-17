@@ -35,7 +35,8 @@ from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.job_leases import LeasedJobKind, settle_job_record
 from threetears.evals.kernel.scoring import CellSummary
 from threetears.evals.kernel.storage import EvalStorage
-from threetears.evals.ops import job_poll, sweep_job_id
+from threetears.evals.ops import job_poll
+from threetears.evals.ops.jobs import sweep_job_id
 from threetears.evals.run import LAUNCH_JOB, EvalLaunch
 from threetears.evals.run.jobs import EvalJobManager
 from threetears.evals.run.lifecycle import record_completeness

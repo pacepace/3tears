@@ -19,7 +19,10 @@ case, under one width, which costs nothing and absorbs a provider's bad minute a
 are one experiment all the same while nothing that decides their result changed. ``sequential`` launches the arms one
 after another, each its own launch, so no arm shares another's provider load; ``concurrent`` launches them all at
 once, each side by side at its own width. Latency under test (``measure_latency``, passed to every arm's launch as
-``run_launch`` takes it) runs them sequential, the only schedule it takes. Each arm's run joins the campaign as it
+``run_launch`` takes it) runs them sequential, the only schedule it takes. What the sweep spends for (``spend_mode``,
+``apparatus`` by default, or ``decision`` for a powered comparison a decision rests on) is stamped on every arm's run as
+``run_launch`` stamps it on its runs, and ``monitoring`` is refused with the same refusal, since only a schedule's tick
+launches in it. Each arm's run joins the campaign as it
 is created, so a sweep stopped part-way leaves its finished runs already members. The job is polled and cancelled
 through the ordinary job contract (``sweep:<sweep id>``). Its progress counts the arms launched and finished, and
 one cancel stops the arms in flight and launches none after.
@@ -84,15 +87,29 @@ from threetears.evals.kernel.errors import (
 from threetears.evals.kernel.refusals import job_refusal
 from threetears.evals.schema.refusal import JobRefusal
 from threetears.evals.kernel.job_timeout import EvalJobTimeout, timed_out_detail
-from threetears.evals.schema.models import DEFAULT_LAUNCH_K_RUNS, ArmSchedule, CaseSetRef, EvalRun, utc_now_iso
-from threetears.evals.kernel.offload import run_blocking
+from threetears.evals.schema.models import (
+    DEFAULT_LAUNCH_K_RUNS,
+    ArmSchedule,
+    CaseSetRef,
+    EvalRun,
+    SpendMode,
+    utc_now_iso,
+)
+from threetears.evals.kernel.offload import drain_then_cut, run_blocking
 from threetears.evals.ops.analysis import CampaignDefinition, campaign_create
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobHandle, JobsStarted, sweep_job_id, sweep_key
 from threetears.evals.ops.runs import LaunchArguments
 from threetears.evals.run.arm_schedule import resolve_arm_schedule
 from threetears.evals.run.jobs import JOB_TIMEOUT_CAP_S
-from threetears.evals.run.launch import LaunchGroup, LaunchHost, launch_as_group, quote_launch, start_run
+from threetears.evals.run.launch import (
+    LaunchGroup,
+    LaunchHost,
+    launch_as_group,
+    quote_launch,
+    refuse_monitoring_without_a_schedule,
+    start_run,
+)
 from threetears.evals.kernel.job_leases import (
     SWEEP_JOB,
     reopened_job_fields,
@@ -132,6 +149,14 @@ class SweepArm(EvalBaseModel):
     simulator_model: str | None = Field(
         default=None, min_length=1, description="This arm's own simulated user's model, if it differs."
     )
+    replicate: int = Field(
+        default=1,
+        ge=1,
+        strict=True,
+        description="Which set-up of its arm this is: 1, or 2 for the arm run twice, set up again beside its first "
+        "set-up so the two are read against each other as an A/A check of the test setup. The two are one arm in "
+        "two cells, and never pooled.",
+    )
 
 
 class SweepSettings(EvalBaseModel):
@@ -156,6 +181,7 @@ class SweepSettings(EvalBaseModel):
     case_set_name: Annotated[str | None, LaunchArguments.model_fields["case_set_name"]] = None
     case_set_version: Annotated[int | None, LaunchArguments.model_fields["case_set_version"]] = None
     measure_latency: Annotated[bool, LaunchArguments.model_fields["measure_latency"]] = False
+    spend_mode: Annotated[SpendMode, LaunchArguments.model_fields["spend_mode"]] = "apparatus"
 
     @property
     def case_set(self) -> CaseSetRef | None:
@@ -210,7 +236,10 @@ class SweepArguments(SweepSettings):
             raise ValueError(f"each arm has its own label; {', '.join(map(repr, repeated))} repeat")
         conditions = [json.dumps(arm.model_dump(exclude={"label"}), sort_keys=True, default=str) for arm in self.arms]
         if len(set(conditions)) != len(conditions):
-            raise ValueError("two arms set every setting alike, so they are one arm measured twice; raise k_runs")
+            raise ValueError(
+                "two arms set every setting alike, so they are one arm measured twice; raise k_runs for more of it, "
+                "or set replicate=2 on the second to run the arm twice as an A/A check"
+            )
         return self
 
 
@@ -238,6 +267,7 @@ def _what_it_launches(arguments: SweepArguments) -> tuple[SweepLaunchArguments, 
         cell_timeout_s=arguments.cell_timeout_s,
         case_set=arguments.case_set,
         measure_latency=arguments.measure_latency,
+        spend_mode=arguments.spend_mode,
     )
     arms = [
         SweepArmRecord(
@@ -248,6 +278,7 @@ def _what_it_launches(arguments: SweepArguments) -> tuple[SweepLaunchArguments, 
                 apparatus_settings=arm.apparatus_settings,
                 judge_model=arm.judge_model,
                 simulator_model=arm.simulator_model,
+                replicate=arm.replicate,
             ),
         )
         for arm in arguments.arms
@@ -265,22 +296,18 @@ async def _refuse_what_any_arm_would_refuse(
     """Quote every arm by the launch's own rule before anything is created, and refuse the sweep on any refusal.
 
     :param host: The launching host.
-    :ptype host: OpsHost
     :param arguments: The sweep.
-    :ptype arguments: SweepArguments
     :param shared: What its arms share, as the sweep records it.
-    :ptype shared: SweepLaunchArguments
     :param arms: Its arms, as the sweep records them.
-    :ptype arms: list[SweepArmRecord]
     :param scope_id: The scope it runs in.
-    :ptype scope_id: str
     :return: What quoting the arms told the caller beside refusing nothing: each served-model check that could not
         be made, once, in arm order.
-    :rtype: list[str]
     :raises ValidationFailedError: An arm's launch would be refused, named with its arm; the schedule is one latency
         cannot be read under; or it runs more arms at once than the host admits, or than one launch may start.
     :raises NotFoundError: The template, or the case set, is not in the scope.
     """
+    # No arm is a schedule's tick, so a sweep stating monitoring is refused as a hand launch of it is, before any arm.
+    refuse_monitoring_without_a_schedule(shared.spend_mode, None)
     settings = host.launch.settings()
     schedule = arguments.schedule
     at_once = _arms_at_once(arguments)
@@ -368,18 +395,14 @@ async def sweep_launch(host: OpsHost, arguments: SweepArguments, scope_id: str, 
     an arm that never launched exactly as it would have.
 
     :param host: The launching host.
-    :ptype host: OpsHost
     :param arguments: The sweep.
-    :ptype arguments: SweepArguments
     :param scope_id: The scope the template is read in and the runs and campaign live in.
-    :ptype scope_id: str
     :param created_by: Who is starting it, recorded on the campaign.
-    :ptype created_by: str
     :return: The sweep's one job (``sweep:<sweep id>``), whose target is the campaign its runs join; polling it reports
         the arms launched and finished. Its ``notices`` say each served-model check an arm's quote could not make.
-    :rtype: JobsStarted
-    :raises ValidationFailedError: An arm's launch would be refused, a schedule latency cannot be read under, arms at
-        once above the host's admission ceiling or its launch ceiling, or the campaign definition is refused.
+    :raises ValidationFailedError: An arm's launch would be refused, the sweep states spend mode ``monitoring``, a
+        schedule latency cannot be read under, arms at once above the host's admission ceiling or its launch ceiling,
+        or the campaign definition is refused.
     :raises NotFoundError: The template or the case set is not in the scope.
     """
     shared, arms = _what_it_launches(arguments)
@@ -483,11 +506,8 @@ class _TakingUp:
         """A sweep starting fresh: every arm is launched.
 
         :param host: The launching host.
-        :ptype host: LaunchHost
         :param sweep: The sweep.
-        :ptype sweep: EvalSweep
         :return: Every arm launched.
-        :rtype: _TakingUp
         """
         return cls(arms={arm.label: _ArmLaunched() for arm in sweep.arms}, take_up=TakeUp(host, {}))
 
@@ -495,9 +515,7 @@ class _TakingUp:
         """What the job does with one arm.
 
         :param label: The arm's label.
-        :ptype label: str
         :return: Its take-up.
-        :rtype: _ArmTakeUp
         :raises KeyError: The arm has none: every arm's is set before the job starts, so this is a defect.
         """
         return self.arms[label]
@@ -538,17 +556,12 @@ async def sweep_resume(
     every arm as it supervises a launched one, and the sweep ends completed or failed as it would have.
 
     :param host: The host, whose launcher wires the arms and whose job manager holds them.
-    :ptype host: OpsHost
     :param sweep_id: The sweep.
-    :ptype sweep_id: str
     :param scope_id: Its scope.
-    :ptype scope_id: str
     :param max_cost_usd: The cost cap every arm is taken up or launched under; ``None`` keeps each arm's own. Not
         part of the measurement: the sweep records it, and each holding records the cap it ran under.
-    :ptype max_cost_usd: float | None
     :return: The sweep's one job (``sweep:<sweep id>``), whose target is its campaign. Its ``notices`` say each
         served-model check an arm's take-up or quote could not make.
-    :rtype: JobsStarted
     :raises NotFoundError: There is no such sweep, or an arm's template is gone.
     :raises ValidationFailedError: The sweep cannot be taken up, it has no arm left to take up or launch, or an arm
         cannot be (every arm's refusal named).
@@ -687,19 +700,12 @@ def _reopened(
     """A sweep as a take-up reopens it: ``running`` again, its ending moved to the holding that ended, a new one open.
 
     :param sweep: The sweep as stored.
-    :ptype sweep: EvalSweep
     :param epoch: The lease epoch it is taken up under.
-    :ptype epoch: int
     :param holder: The process taking it up.
-    :ptype holder: str
     :param shared: What its arms share, a raised cap carried; ``None`` for a sweep stored before it recorded that.
-    :ptype shared: SweepLaunchArguments | None
     :param group_id: Its interleaved arms' launch group.
-    :ptype group_id: str | None
     :param cap: The cap the take-up named, or ``None``.
-    :ptype cap: float | None
     :return: The reopened record, its lease still the stored one (the take-up's write grants the next).
-    :rtype: EvalSweep
     """
     recorded_cap = sweep.arguments.max_cost_usd if sweep.arguments is not None else None
     first = SweepLifetime(
@@ -754,14 +760,10 @@ async def _run_sweep(host: OpsHost, sweep: EvalSweep, *, budget_s: float, taking
     and the sweep ends ``timed_out``, its detail naming the budget — never ``cancelled``, which is someone deciding.
 
     :param host: The launching host.
-    :ptype host: OpsHost
     :param sweep: Its record, as started or as reopened.
-    :ptype sweep: EvalSweep
     :param budget_s: The sweep's wall-clock budget.
-    :ptype budget_s: float
     :param taking_up: For a sweep taken up again, what it does with each arm; ``None`` for a sweep starting fresh, every
         arm of which is launched.
-    :ptype taking_up: _TakingUp | None
     """
     manager = host.launch.job_manager
     scope_id = sweep.scope_id
@@ -777,18 +779,24 @@ async def _run_sweep(host: OpsHost, sweep: EvalSweep, *, budget_s: float, taking
             else:
                 await run.launch_in_order()
             await asyncio.gather(*run.in_flight.values())
-    except asyncio.CancelledError:
-        await run.stop_arms(SWEEP_CANCEL_REASON)
-        run.end("cancelled", "cancelled before every arm ran")
+    except asyncio.CancelledError as first:
+        second = await run.stop_arms(SWEEP_CANCEL_REASON, drain=True)
         try:
-            await run.save()
-        except JobFenced as why:
-            # NOSILENT: the sweep's record, written lost elsewhere, is its ending; this process writes nothing over it.
-            fenced(why)
+            run.end("cancelled", "cancelled before every arm ran")
+            try:
+                await run.save()
+            except JobFenced as why:
+                # NOSILENT: the sweep's record, written lost elsewhere, is its ending; this process writes nothing over
+                # it.
+                fenced(why)
+        finally:
+            # The second Ctrl+C is the interrupt the person gave: raised whatever the save met, which rides on it.
+            if second is not None:
+                raise second from first
         raise
     except EvalJobTimeout as timed_out:
         log.warning("eval.sweep sweep=%s scope=%s timed out: %s", sweep.id, scope_id, timed_out)
-        await run.stop_arms(SWEEP_TIMEOUT_REASON)
+        await run.stop_arms(SWEEP_TIMEOUT_REASON, drain=False)
         run.end("timed_out", timed_out_detail(timed_out))
         try:
             await run.save()
@@ -873,13 +881,30 @@ class _SweepRun:
             self.sweep.scope_id,
         )
 
-    async def stop_arms(self, reason: str) -> None:
+    async def stop_arms(self, reason: str, *, drain: bool) -> KeyboardInterrupt | None:
+        """Stop every arm's run in flight, and wait for each to settle.
+
+        ``drain``: the sweep was cancelled, so the interrupt rule holds (``drain_then_cut``): its runs' cells in flight
+        finish and record, and a further cancel of the sweep, or a second Ctrl+C, cuts them; the ``KeyboardInterrupt``
+        that cut is returned for the caller to raise. Otherwise (its budget ran out) each run is cut at once.
+        """
         manager = self.host.launch.job_manager
-        for run_id, waiter in self.in_flight.items():
-            manager.cancel_job(run_id, reason=reason)
+        run_ids = list(self.in_flight)
+        for waiter in self.in_flight.values():
             waiter.cancel()
-        await manager.wait_for(list(self.in_flight))
+        second = None
+        if drain:
+            second = await drain_then_cut(
+                lambda: [manager.cancel_job(run_id, reason=reason) for run_id in run_ids],
+                lambda: [manager.cut_job(run_id, reason=reason) for run_id in run_ids],
+                [(lambda: manager.wait_for(run_ids), f"sweep {self.sweep.id}'s wait for its cancelled arms failed")],
+            )
+        else:
+            for run_id in run_ids:
+                manager.cut_job(run_id, reason=reason)
+            await manager.wait_for(run_ids)
         await asyncio.gather(*self.in_flight.values(), return_exceptions=True)
+        return second
 
     async def settle(self, label: str, run_id: str, *, done: asyncio.Semaphore | None = None) -> None:
         """Wait for one arm's run, recording it failed if it ended so, and free its place when it holds one."""
@@ -1012,7 +1037,8 @@ class _SweepRun:
         group = LaunchGroup(
             candidate_models=list(dict.fromkeys(arm.model for arm in sweep.arms)),
             arm_schedule="interleaved",
-            group_id=sweep.launch_group_id,
+            spend_mode=sweep.arguments.spend_mode if sweep.arguments is not None else "apparatus",
+            group_id=sweep.launch_group_id if sweep.launch_group_id is not None else str(self.host.launch.ids()),
         )
         sweep.launch_group_id = group.id
         going = [record for record in sweep.arms if not isinstance(taking_up.of(record.label), _ArmEnded)]
@@ -1103,7 +1129,9 @@ class _SweepRun:
             "cell_timeout_s": shared.cell_timeout_s,
             "case_set": shared.case_set,
             "measure_latency": shared.measure_latency,
+            "spend_mode": shared.spend_mode,
             "scope_id": self.sweep.scope_id,
+            "replicate": own.replicate,
         }
 
 

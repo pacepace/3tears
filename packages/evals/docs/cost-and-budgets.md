@@ -93,6 +93,26 @@ new cell starts, the cells already running finish, and the run ends `budget_stop
 the ceiling was spent the contaminated one, so at width above 1 two identical runs contaminated different cells; a
 candidate is measured whole or never begun.
 
+**What a cap leaves out is not left out at random, in two ways.** Read both before comparing arms a cap stopped.
+
+- **The dearer arm loses more cases.** The cap is per run and each arm is its own run, so on one `max_cost_usd` the
+  arm that costs more per cell reaches it after fewer cells. Each run starts its cells in its own shuffled order, so
+  which cases it never started is chance, but how many is not, and two stopped arms lack different cases. A paired
+  contrast reads only the cases both arms ran, so it rests on fewer cases than either arm's count, and on the
+  unpaired test below two shared. A cell never started has no result: it is in no lost-trial count, so
+  `differential_exclusions` does not flag it and no floor or campaign reading bounds it. The run's stop line
+  (`cells_not_started`) is the only place it is counted.
+- **Setting judging aside lowers the pass rate of what is left.** A trial whose judging the cap set aside is lost
+  to the pass rate and pass^k (cause `cost_cap`) unless a check had already failed it: that trial stays failed, since
+  no judge could rescue it. The trials set aside therefore leave behind every failure a check decided and none of
+  the passes a judge would have confirmed, and the arm's pass rate over its usable trials reads below what all of
+  them would have given. A floor and a campaign reading give the lost trials their best and worst outcomes, so
+  they stay honest and read `undecided` more often; a bar, the frontier's pass^k and an aspect page's contrasts do
+  not. A re-judge (`result_regrade` with `apply`) removes the bias, since it scores the set-aside trials.
+
+Give every arm a cap its whole matrix fits (the launch estimate prices each arm), so that a cap is a guard that
+does not bind, never the thing that ends a comparison.
+
 - **Judging is admitted against the cost cap, before any of a cell's judge calls is paid for.** Judging is the
   engine's own spend, and a cell running when the cap was crossed would otherwise judge on past it. A cell's judge
   phase is priced whole, every call at its client's `price_ceiling`
@@ -115,7 +135,8 @@ candidate is measured whole or never begun.
   mark is its count: the summary's `n_not_judged`). So a hung judge call holding its room can see several cells pay
   for their candidates and be set aside this way, within the cap.
 - **A cell whose judging was set aside is never scored low.** It asks the judge nothing; it is marked
-  (`EvalResult.judging_set_aside`) and left out of the judged readings (its dimensions, pass^k and the composite)
+  (`EvalResult.judging_set_aside`) and left out of the judged readings (its dimensions, pass^k and the composite;
+  a trial a check had already failed stays failed, which biases what is left, as above)
   under its own exclusion cause, `cost_cap` ("cost cap" in a report's loss table), while its measures, checks and cost
   count as measured, a report it finished among them. Each of its dimensions carries a judge error that names the
   cap, and a re-judge
@@ -134,8 +155,8 @@ candidate is measured whole or never begun.
   be priced, because the cap cannot be read against what it cannot count.
 - **A kind reports its spend as it lands** (`CellSink.add_spend`, or by wrapping its client in `CappedCompletion`),
   and returns it on its output, which is what the cap counts once the cell's result is recorded.
-- **The in-cell cap's names are gone.** `CellSink.reserve`, `CellSink.cost_cap_reached` and `CostCapReached` are
-  removed: count a call's cost with `add_spend` once it returns.
+- **The in-cell cap's names are gone** (`CellSink.reserve`, `CellSink.cost_cap_reached` and `CostCapReached`, all
+  removed): count a call's cost with `add_spend` once it returns.
   The shipped adapter's resend of a request a provider refused for a setting it carried is not another attempt:
   the refused request generated nothing and is taken to be unbilled (an assumption no provider documents), so its
   `price_ceiling` prices one attempt per request. **It is not free in time.** A refused send can take up to
@@ -161,7 +182,34 @@ candidate is measured whole or never begun.
 judging aside before the cap was reached. When both ceilings are reached at the same boundary, both are recorded. The
 run's summary prints one line written from the records, never from prose, for example `stopped by its metered-call
 ceiling: 40 of 40 at the stop, 47 once 3 running cells finished (+7); 12 cells not started`, which ends `; 2 cells
-not judged, as the cap had too little left for their judging` when the cost cap set any aside; money reads as `$`. A run the wall-clock budget stopped has no
+not judged, as the cap had too little left for their judging` when the cost cap set any aside (`as the cap refused
+their judging` where the refusal it records, below, was for something it could not price); money reads as `$`.
+**The hold the cap refused is stated, so the cap can be sized from it.** When the cost cap stopped the run by
+refusing a running cell's judging or a claim criterion, its record also stores the first hold it refused,
+`refusal` (a `HoldRefusal`; absent when no hold was refused): its `phase` (`rubric_dims` or `claim_criterion`, with
+the `criterion`), its `cause`, the `hold` the phase asked for (its price ceiling, in dollars) wherever the phase was
+priced, and, for a cap that was short of it, what it had `left` for it (the cap less what had landed, what the
+running cells had spent and what the admitted phases held). The causes:
+
+| cause | what refused the hold | figures |
+|---|---|---|
+| `short` | the cap had too little left for a priced hold | `hold` and `left` |
+| `unpriced_phase` | the phase, or a call or bill of it, could not be priced, so it was sent a call at a time and refused once the run's spend reached the cap | `hold` where the phase had one |
+| `unpriced_running` | the running cells' spend could not be priced, so the cap could count nothing beside the hold | `hold` where priced |
+| `unpriced_result` | a recorded result's spend could not be priced, which refuses every hold | `hold` where priced |
+
+The stop line ends with the refusal in the cause's words, for example `; the cap first refused claim criterion
+research.claims, which asked it to hold $4.85, the most it could cost, with $4.82 of the cap left for it`, and the
+run's log line at the refusal states the same, each later refusal in the run on a line of its own. For `short`, a cap
+that leaves `hold` beside a cell's other spend admits that phase; for the unpriced causes, the cap cannot admit any
+hold until what could not be priced is priced. A record stored before the field has none.
+**A claim criterion's hold is the most its grading can cost**: every call of each step at every attempt and every
+repair item its budget allows, each at the call's output cap and its prompt's bound (one token a byte, at the
+highest rate its row lists). A verify call's evidence is bounded by the documents' own characters: the bytes of the
+widest characters the page budget lets the step read of each document, as written or after NFKC normalisation,
+whichever is more, and a line under its id for each sentence the selected tiles can show, never every sentence of
+every document. A web check's windows are bounded at four bytes a character and a line every two characters, since
+its pages are not fetched when it is priced; a re-grade over stored searches prices the windows it stored. A run the wall-clock budget stopped has no
 record, and its `budget_stop_reason` says so. A run the account's refusal or the unserved-model circuit stopped first
 ends `exhausted`, but when the cost cap then set a running cell's judging aside it keeps the cap's record in
 `budget_stops` all the same, so the count of the cells left unjudged is not lost. That record is a count beside the
@@ -333,7 +381,7 @@ declaration, so it stays, and no between-cells stop is read from it.
 
 **The served-model check.** A model a provider has retired answers every call with an error, and a run of it
 would judge each empty reply as the model doing badly. So admission asks the host's client factory, through its
-optional `model_listing(model, *, role)`, what the provider's own list of the models it serves says of each model
+optional `model_listing(model, *, role)` (the `ModelListingReader` port, found by `isinstance`), what the provider's own list of the models it serves says of each model
 an arm names: the candidate, every judge model and the simulator model. The candidate is asked in the role its kind
 calls it through (`LaunchableKind.candidate_role`: the judge kind's is `judge`). A candidate the host calls through
 its own route is asked with no role, and only the host's factory can say where it goes: the shipped `Clients` does
@@ -375,7 +423,12 @@ Holm's correction asks of the family. Its variance comes from earlier runs of th
 noise, and how far two arms disagree about one case (measured where two earlier runs launched differently
 shared cases; otherwise one arm's case-to-case spread, counted twice). With no earlier run, or no repeated
 cases, a reading says it cannot estimate and why; no default variance is ever used. The block states its
-assumptions, among them near-normal per-case differences and that only the one comparison differs. The block
+assumptions, among them near-normal per-case differences and that only the one comparison differs. **For a rate (a pass rate, a goal check, a pass or fail judgment) Δ is the least the launch could detect, not what it will.** The
+figure plans the paired t-test, and a rate is separated only where its bounded interval excludes zero too
+([why](measuring-soundly.md#a-floor-is-held-only-on-the-bounded-interval)); that interval needs more cases. At the
+stated Δ, 20 to 80 planned cases separated a pass rate 37–62% of the time in simulation, against the 80% stated, and
+the bounded interval reached 80% at one and a half to two times the cases. Each rate's line says so
+(`DetectableEffect.rate`); plan a rate with that margin until the estimate plans the bounded test itself. The block
 reads every earlier run's results, a page at a time, keeping of each result only its per-case values, so its memory
 holds a page of results and those values (a few of them per reading), never the results themselves. Its read time still grows with the history, so for a template whose earlier runs
 (archived ones left out) hold more than `PLANNING_READ_BUDGET` results by their matrices, or by their stored keys, it

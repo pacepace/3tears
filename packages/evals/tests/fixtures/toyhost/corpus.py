@@ -46,8 +46,8 @@ from threetears.evals.schema import (
     omit_paths,
 )
 from threetears.evals.kernel import EvalAnalysis, EvalInsight, EvalJudgeProfile, ResultKey, resolve_variant_identity
-from threetears.evals.kernel.host import HostProfile
-from threetears.evals.schema import SubjectSnapshot, SweepableValue
+from threetears.evals.kernel.host import HostProfile, MeasureRegistry
+from threetears.evals.schema import ClaimRead, SubjectSnapshot, SweepableValue, UnitRating
 from threetears.evals.schema import WorldPlacement
 from packages.evals.tests.fixtures.toyhost.kind import FIELD_ACCURACY, TOY_EXTRACTOR_KIND
 from packages.evals.tests.fixtures.toyhost.world import toyhost_world
@@ -198,7 +198,16 @@ def toyhost_observation(**toyhost_values: Any) -> EvalRun:
         # every arm record a grader, and an arm that means to move it must be able to.
         host_payload={"toyhost": {"grader_version": TOYHOST_GRADER_VERSION, **toyhost_values}},
         world_placements=dict(TOYHOST_OBSERVATIONAL_PLACEMENTS),
+        # What a host assembling its own runs records, as the launch does: each of its measures' definitions.
+        measure_definitions=_toyhost_measure_definitions(),
     )
+
+
+def _toyhost_measure_definitions() -> dict[str, str]:
+    """The toy host's measure definitions, by measure key. Imported here: the profile module reads this one."""
+    from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_EXTRACTION_FAMILY, TOYHOST_MEASURES
+
+    return MeasureRegistry(TOYHOST_MEASURES, families=(TOYHOST_EXTRACTION_FAMILY,)).definition_digests()
 
 
 #: Two observations differing in exactly one lever. The confound scan must report nothing: this
@@ -294,6 +303,7 @@ class ToyhostStorage:
         insights: Sequence[EvalInsight] = (),
         analyses: Sequence[EvalAnalysis] = (),
         templates: Sequence[EvalTemplate] = (),
+        claim_reads: Sequence[ClaimRead] = (),
     ) -> None:
         """Hold one campaign's observations.
 
@@ -310,12 +320,17 @@ class ToyhostStorage:
         :param templates: The templates the batches were judged against. Empty by default — the toy
             batches name none — so no judged criterion is known and no judge profile is read.
         :ptype templates: Sequence[EvalTemplate]
+        :param claim_reads: The claim reads drawn over the campaign's claim grades. Empty by default — the toy batches
+            grade no claims — and supplied by a test that needs a claim criterion's judge checked against people.
+        :ptype claim_reads: Sequence[ClaimRead]
         """
+        self._claim_reads = list(claim_reads)
         self._runs = list(runs)
         self._results_by_run = dict(results_by_run)
         self._insights = list(insights)
         self.analyses = {analysis.id: analysis for analysis in analyses}
         self._ratings: dict[str, CalibrationRating] = {}
+        self._unit_ratings: dict[str, UnitRating] = {}
         self.templates = {template.id: template for template in templates}
         self._judge_profiles: dict[str, EvalJudgeProfile] = {}
 
@@ -438,6 +453,21 @@ class ToyhostStorage:
             key=lambda rating: rating.rated_at,
         )
 
+    def save_unit_rating(self, rating: UnitRating) -> None:
+        """Hold a unit's rating, replacing the rater's earlier one of the same unit, as the real store does."""
+        self._unit_ratings[rating.id] = rating
+
+    def query_unit_ratings(self, scope_id: str, *, result_id: str | None = None) -> list[UnitRating]:
+        """The unit ratings in one scope, narrowed by result, oldest first."""
+        return sorted(
+            (
+                rating
+                for rating in self._unit_ratings.values()
+                if rating.scope_id == scope_id and (result_id is None or rating.result_id == result_id)
+            ),
+            key=lambda rating: rating.rated_at,
+        )
+
     def query_insights(
         self, scope_id: str, *, subject_id: str | None = None, source_campaign_id: str | None = None
     ) -> list[EvalInsight]:
@@ -484,6 +514,17 @@ class ToyhostStorage:
     def save_judge_profile(self, profile: EvalJudgeProfile) -> None:
         """Hold a judge profile, replacing the one of the same judge and criterion, as the real store does."""
         self._judge_profiles[profile.id] = profile
+
+    def query_claim_reads(self, scope_id: str, *, campaign_id: str | None = None) -> list[ClaimRead]:
+        """The claim reads in one scope, drawn over ``campaign_id`` where it is given, oldest first."""
+        return sorted(
+            (
+                read
+                for read in self._claim_reads
+                if read.scope_id == scope_id and (campaign_id is None or read.campaign_id == campaign_id)
+            ),
+            key=lambda read: read.created_at,
+        )
 
     def query_judge_profiles(self, scope_id: str) -> list[EvalJudgeProfile]:
         """The judge profiles in one scope, oldest recording first."""
@@ -536,9 +577,13 @@ _ACCURACY_BAR = 0.92
 _ACCURACY_CHECK = f"{FIELD_ACCURACY} >= {_ACCURACY_BAR}"
 
 
-def _observed_accuracy(field_accuracy: float, document: str, repeat: int) -> float:
-    """One observation's field accuracy: the batch's setting, the document's offset and the repeat's spread."""
-    return round(field_accuracy + _DOCUMENT_PROFILE[document][0] + 0.01 * (repeat - 2), 6)
+def _observed_accuracy(
+    field_accuracy: float, document: str, repeat: int, accuracy_by_document: Mapping[str, float] | None = None
+) -> float:
+    """One observation's field accuracy: the batch's setting, the document's offset, the batch's own offset on the
+    document where it states one, and the repeat's spread."""
+    own = (accuracy_by_document or {}).get(document, 0.0)
+    return round(field_accuracy + _DOCUMENT_PROFILE[document][0] + own + 0.01 * (repeat - 2), 6)
 
 
 def _document_cost(cost_usd: float, document: str) -> float:
@@ -555,6 +600,7 @@ def toyhost_measurements(
     field_accuracy: float,
     layout_fidelity: int | None = None,
     covariates: Mapping[str, float] | None = None,
+    accuracy_by_document: Mapping[str, float] | None = None,
 ) -> list[EvalResult]:
     """The observations one toy-host batch produced — three repeats over each document.
 
@@ -591,6 +637,11 @@ def toyhost_measurements(
         by the engine's covariate names (``context_tokens_in``, ``reasoning_ratio``). ``None``
         records none, which says nothing was measured rather than that anything was zero.
     :ptype covariates: Mapping[str, float] | None
+    :param accuracy_by_document: This batch's own field-accuracy offset on each document it names. Every batch shares
+        the documents' offsets, so two batches differ by one amount on every document, which the engine reads by the
+        bounded test alone (never a t-test on a rounding residue); a batch that improves some documents more than
+        others states it here. None for none.
+    :ptype accuracy_by_document: Mapping[str, float] | None
     :return: Thirty-six observations — three repeats × twelve documents.
     :rtype: list[EvalResult]
     """
@@ -634,7 +685,7 @@ def toyhost_measurements(
             goal_state_outcomes=[
                 GoalStateOutcome(
                     expression=_ACCURACY_CHECK,
-                    passed=_observed_accuracy(field_accuracy, document, repeat) >= _ACCURACY_BAR,
+                    passed=_observed_accuracy(field_accuracy, document, repeat, accuracy_by_document) >= _ACCURACY_BAR,
                 )
             ],
             # Per DOCUMENT as well as per repeat. A longer, less legible document costs more and
@@ -647,7 +698,7 @@ def toyhost_measurements(
             # the coverage floor exists to stop exactly that being compared. `repeat` is
             # 1..3, so the offsets are -0.01, 0, +0.01 and the mean is unchanged. The document
             # offset is the second axis, and the one that makes the arms' spread real.
-            host_measures={FIELD_ACCURACY: _observed_accuracy(field_accuracy, document, repeat)},
+            host_measures={FIELD_ACCURACY: _observed_accuracy(field_accuracy, document, repeat, accuracy_by_document)},
             candidate_kind=TOY_EXTRACTOR_KIND,
             # What a completed cell's capture states: it ran to the end, its spend is the
             # candidate's alone (no judge, no simulator, no background work) — one priced
