@@ -305,14 +305,11 @@ stand-in's text, and its test checks the recording still covers its prompts ([th
 
 ### Freezing the clock in your suite
 
-**Resolve the names you use before you freeze, or import them from their modules first.** `threetears.evals`
-serves its ladder (`Eval`, `Model`, `World`, ...) lazily, so `import threetears.evals` loads none of it.
-freezegun's `start()` swaps in its fake `date` and `datetime`, then reads every attribute of every loaded module,
-and that read imports each lazy name's module under the fakes. A pydantic model there with a `date` field cannot
-build on freezegun's `FakeDate`, so `start()` raises after it has frozen the clock and before your `with` block
-entered, and nothing stops it: every later test in the process reads a frozen clock, and each import of that model
-fails the same way. Read `threetears.evals.Model` (and any other name you freeze around) once, on the real clock,
-in a session fixture or at the top of the test module, and a freeze afterwards imports nothing.
+**Import the names a test uses before it freezes the clock.** `threetears.evals` and its `schema`, `kernel` and
+`kernel.host` roots load the module behind a name when the name is first read. Starting a freeze reads none of them, but
+a name your test reads first inside the freeze has its module imported under freezegun's fake `date` and `datetime`,
+and a pydantic model there with a `date` or `datetime` field cannot build on them. An import at the top of the test
+module (`from threetears.evals.schema import EvalRun`), or one read in a session fixture, settles it.
 
 ## Bringing a provider
 

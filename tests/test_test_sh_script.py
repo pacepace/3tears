@@ -442,6 +442,49 @@ class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
             ("testament", "run", "--suite", "release", "--", marked, "-q"),
         )
 
+    @pytest.mark.parametrize("option", [["--junit-xml=out.xml"], ["--junitxml", "out.xml"]], ids=["joined", "apart"])
+    def test_each_suite_writes_a_junit_report_of_its_own(self, repo: Path, marked: str, option: list[str]) -> None:
+        """Flips if a later suite writes its report over the unit suite's, which then reads as the whole run's.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the package's marked file
+        :ptype marked: str
+        :param option: the report path, as the caller spelled it
+        :ptype option: list[str]
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", *option])
+        assert run.returncode == 0, run.stderr
+        assert [call[-1].removeprefix("--junit-xml=") for call in run.calls] == [
+            "out.xml",
+            "out.loop_timing.xml",
+            "out.release.xml",
+        ]
+
+    def test_a_python3_too_old_to_read_the_marks_is_refused_before_any_suite_runs(
+        self, repo: Path, marked: str
+    ) -> None:
+        """Flips if an old ``python3`` first stops the run after the unit suite passed, which reads as a red.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the package's marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        old = repo.parent / "old"
+        old.mkdir()
+        (old / "python3").write_text("#!/bin/sh\nexit 1\n")
+        (old / "python3").chmod(0o755)
+        run = _run(repo, ["core"], env={"PATH": f"{old}:{repo.parent / 'bin'}:/usr/bin:/bin"})
+        assert run.returncode == 2 and run.calls == (), run.stderr
+        assert "no python3 of 3.11 or later" in run.stderr
+        whole = _run(repo, [], env={"PATH": f"{old}:{repo.parent / 'bin'}:/usr/bin:/bin"})
+        assert whole.returncode == 0 and len(whole.calls) == 2, "a whole run reads no marks, so it needs no python3"
+
     def test_a_package_with_no_marked_file_runs_no_release_suite(self, repo: Path, marked: str) -> None:
         """evals holds no marked file in the miniature repo, so its run makes no release-suite call.
 

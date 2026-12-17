@@ -126,6 +126,7 @@ Source for the whole section: `docs/releasing.md` and `CLAUDE.md`.
 4. Push a tag from `main`: `git tag -a vX.Y.Z <commit>` then `git push origin vX.Y.Z`. The tag push is the only trigger that creates the GitHub Release.
 5. `release.yml` runs `tag-on-main` (the commit must be an ancestor of `main`), the unit shards, `check`, and `live-claude-cli` (needs secret `CLAUDE_CODE_OAUTH_TOKEN`; a missing token fails the job). Then `build` (lockstep verify, `scripts/verify-dist-complete.sh`), `pypi-publish` (the `pypi` environment gate, `skip-existing`), `npm-publish` (only when variable `NPM_PUBLISH` is `true`), `github-release` (tag pushes only) and `sidecar-image`.
 6. Confirm with `git ls-remote --tags origin` and that `github-release` did not skip. A green run alone proves nothing.
+7. At once, PR `main` back into `develop`, so the release's records (MIGRATIONS.toml, CHANGELOG) reach every branch before its checks go red on them.
 
 New package in a release: register its PyPI pending trusted publisher first. New web package: the first publish uses a short-lived `NPM_TOKEN`, then add the npm trusted publisher and delete the token.
 

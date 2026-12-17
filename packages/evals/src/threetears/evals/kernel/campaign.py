@@ -27,7 +27,7 @@ from typing import Any, Literal, Self
 
 from pydantic import ConfigDict, Field, computed_field, field_validator, model_validator
 
-from threetears.evals.kernel.authored import Confidence
+from threetears.evals.kernel.authored import Confidence, Reading
 from threetears.evals.kernel.declaration import (
     ArmDisposition,
     Aspect,
@@ -94,7 +94,7 @@ _CONFIDENCE_TIER_DESCRIPTION = "How firmly the evidence settles the claim: very_
 #: judged dimension (``CellFacts.judged``). Explicit rather than inferred from the name, because
 #: the two namespaces are independent and a name in both would otherwise resolve to whichever one
 #: the resolver happened to check first.
-ReadingKind = Literal["measure", "judged"]
+ReadingKind = Reading
 
 _READING_DESCRIPTION = (
     "Whether `measure_id` names a measure (`cell_measures[].measures`) or a judged dimension "

@@ -511,7 +511,8 @@ def _passed_flaky() -> tuple[int, dict[str, object]]:
 
 def test_a_test_that_passed_on_its_retry_is_a_pass_with_no_error_annotation(stage: _Stage) -> None:
     """a flaky pass is a pass: its first failure is counted as ``flaky``, not ``failed``, and its row's outcome is
-    ``passed``, so neither ``classify`` nor ``report`` reads it as a failure.
+    ``passed``, so neither ``classify`` nor ``report`` reads it as a failure. It is named all the same, as a warning
+    and on the run's page, with what its first attempt said.
 
     :param stage: the staged script
     :ptype stage: _Stage
@@ -527,6 +528,8 @@ def test_a_test_that_passed_on_its_retry_is_a_pass_with_no_error_annotation(stag
     assert "::error" not in run.stdout
     assert "Passed on the pool" in run.summary
     assert "'flaky': 1" in run.summary
+    assert "::warning title=tests/test_x.py%3A%3Atest_y::failed, then passed on its retry: assert 1 == 2" in run.stdout
+    assert "`tests/test_x.py::test_y` failed on r1, then passed on its retry: assert 1 == 2" in run.summary
 
 
 class TestTheReleaseRun:
@@ -793,8 +796,8 @@ class TestTheYugabyteRuns:
         assert len(run.testament) == runs, run.testament
 
     @pytest.mark.parametrize("suite", _YUGABYTE_SUITES)
-    def test_the_run_is_the_suite_fresh_whole_and_cached(self, stage: _Stage, suite: str) -> None:
-        """the suite by name, a cold container, no local fallback, no selection of its own, and the cache on.
+    def test_the_run_is_the_suite_fresh_uncached_and_whole(self, stage: _Stage, suite: str) -> None:
+        """the suite by name, a cold container, no local fallback, no selection of its own, and no cached result.
 
         :param stage: the staged script
         :ptype stage: _Stage
@@ -807,8 +810,7 @@ class TestTheYugabyteRuns:
         run = stage.go("run", suite)
         args = run.testament[0].split()
         assert args[0] == "run"
-        assert {"--fresh", "--no-fallback", "--json=summary"} <= set(args)
-        assert "--no-cache" not in args, "a nightly over a ref that has not moved is served its tree's result"
+        assert {"--fresh", "--no-cache", "--no-fallback", "--json=summary"} <= set(args)
         assert args[args.index("--suite") + 1] == suite, args
         assert "--" not in args, args
         assert "--changed-since" not in args, "the boundary runs every area, never only those a change reaches"

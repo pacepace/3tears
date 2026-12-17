@@ -20,7 +20,6 @@ from __future__ import annotations
 import ast
 import fnmatch
 import sys
-import tomllib
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
@@ -193,6 +192,8 @@ def in_areas(args: Sequence[str], manifest: Path) -> Iterator[str]:
         if not value:
             raise SystemExit(f"integration_marks.py --in-areas: {flag} needs an area name")
         (chosen if flag == "--area" else excluded).add(value)
+    import tomllib  # here, so an interpreter older than 3.11 reaches main's refusal rather than an ImportError
+
     areas = tomllib.loads(manifest.read_text(encoding="utf-8"))["suites"]["default"].get("areas", {})
     for path in paths:
         area = area_of(path, areas)

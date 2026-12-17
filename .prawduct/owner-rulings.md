@@ -919,3 +919,8 @@ brooks-nuc's `exclusive` label on that host. Not granted: merging anything into 
 **2026-11-15** (recorded 2026-12-17). A `3tears-evals` host-contract name moves in a single cut-over: no shim is exported
 beside the new name, and its record in `packages/evals/MIGRATIONS.toml` names what replaces it. Landed in that file's
 header and in `api-contract.md`, "Deprecation & Compatibility".
+
+**2026-12-16 (testament's caching advice folds into the test-speed PR).** The owner: "there should be a new gh issue from
+testament with advice on test caching that we can fold in to the existing test PR". The issue is #1567 (lazy package
+roots for `threetears.evals.schema` and `threetears.evals.kernel.host`); the PR is #1558. The wider test-caching sweep
+still follows #1558's landing (owner, the same day).

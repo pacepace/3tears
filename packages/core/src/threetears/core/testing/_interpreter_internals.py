@@ -74,6 +74,9 @@ def timed_first_imports(record: Callable[[float], None]) -> Iterator[None]:
             record(time.thread_time() - began)
         return module
 
+    # named as one of importlib's own frames, which is what Python skips by: a warning a module raises on its import for
+    # its importer (``stacklevel=2``) is put down to that importer, as it is without this wrapper between them
+    timed.__code__ = timed.__code__.replace(co_filename=original.__code__.co_filename)
     bootstrap._find_and_load_unlocked = timed
     try:
         yield

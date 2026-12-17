@@ -57,8 +57,16 @@ _DATABASE_PREFIXES = (
     "packages/core/src/threetears/core/testing/",
 )
 
-#: single files that reach the database
-_DATABASE_FILES = frozenset({".testament.toml", "tests/pg_template.py", "tests/require_services.py"})
+#: single files that reach the database: the harness, and what the pool's image holds (its YugabyteDB) and is checked by
+_DATABASE_FILES = frozenset(
+    {
+        ".testament.toml",
+        "docker/testament.Dockerfile",
+        "scripts/check-test-services.sh",
+        "tests/pg_template.py",
+        "tests/require_services.py",
+    }
+)
 
 #: the distributions whose locked version moving reaches the database, by the name ``uv.lock`` gives them: the driver
 #: the backends speak to it through (``asyncpg``), the SQL layer the collections compile their DDL and statements with
