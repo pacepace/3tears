@@ -25,7 +25,12 @@ import re
 from datetime import datetime
 from uuid import UUID
 
-__all__ = ["build_object_key"]
+__all__ = ["PENDING_UPLOADS_CATEGORY", "build_object_key"]
+
+#: the ``category`` segment reserved for a file a client uploaded through a signed URL and no tool has accepted yet.
+#: such an object is temporary and in no catalog, so nothing else may be written under it: a producing tool asking
+#: for this category is refused (``threetears.agent.tools.produce``).
+PENDING_UPLOADS_CATEGORY = "pending-uploads"
 
 #: anything outside the safe key-segment alphabet collapses to a hyphen.
 _UNSAFE = re.compile(r"[^a-z0-9-]+")

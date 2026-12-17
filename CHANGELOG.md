@@ -6,27 +6,31 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-### interfaces, object-store, agent-tools: a signed URL a client uploads one file to
+### interfaces, object-store, agent-tools: a signed URL a client uploads a file to
 
 **Added:** `threetears.interfaces.media.PresignedUploadStore`, a runtime-checkable Protocol for a store that can sign an
 upload: `presigned_put_url(key, *, content_type, size_bytes, expires_in=300, tagging=None)`. It is separate from
 `ObjectStore`, so no existing implementer or fake changes. `S3ObjectStore` implements it, signing `ContentType`,
 `ContentLength` and (when given) `Tagging`, so S3 refuses an upload of another size or type, or one that leaves the tag
-out; it signs on the same worker thread and kept client as `presigned_get_url`, and refuses `size_bytes` or
-`expires_in` below 1 with `ValueError`. `EncryptedObjectStore` and `FilesystemObjectStore` do not implement it (an
+out. It signs on the same worker thread and kept client as `presigned_get_url`, and raises `ValueError` outside S3's own
+limits (1 byte to 5 GiB, 1 second to 7 days). `EncryptedObjectStore` and `FilesystemObjectStore` do not implement it (an
 upload straight to the backend would skip the encryption; a filesystem has nothing to sign).
 
 `threetears.agent.tools.upload`: `presign_upload(filename=, content_type=, size_bytes=, expires_in=, tagging=)` reads
-the store and the verified customer off the call scope, builds the key under the `uploads` category and
-returns a frozen `UploadTicket` (`object_key`, `url`, the exact `headers` the client sends, an aware-UTC
-`expires_at`). `require_own_upload(key)` holds that a key is one of that customer's uploads: the customer prefix and
-`uploads` in its place in the key layout, so an export's key, another customer's key and a crafted path fail. Both fail
-closed with `UploadError` (no call scope, no store, a store that cannot sign uploads, no verified customer), which
-never carries the URL. `threetears.agent.tools.call_scope` gains `owning_scope_label(context)`, the scope label
-`produce` already used, now shared.
+the store and the verified customer off the call scope, builds the key under the new
+`threetears.interfaces.media.PENDING_UPLOADS_CATEGORY` (`pending-uploads`) and returns a frozen `UploadTicket`
+(`object_key`, `url`, the exact `headers` the client sends, an aware-UTC `expires_at`). `require_own_upload(key)` refuses
+any key that is not one of that customer's pending uploads, and logs why without the key. Both fail closed with
+`UploadError`, which never carries the URL. `threetears.agent.tools.call_scope` gains `owning_scope_label(context)`, the
+scope label `produce` already used, now shared.
 
-**Consumers:** nothing to change. A host that signs uploads wires an `S3ObjectStore` (not an `EncryptedObjectStore`)
-into the tool pod.
+**Changed:** `stream_result_to_object_store` raises `ProduceObjectError` for the category `pending-uploads`, so a
+produced object can't pass as a client's upload. Nothing in the Hub, the SDK or the survey product uses that name.
+
+**Consumers:** nothing to change. To take uploads, wire an `S3ObjectStore` (not an `EncryptedObjectStore`) into the tool
+pod. An upload is temporary: it is in no catalog, and its URL can replace it until it expires. The tool that accepts one
+copies it through `stream_result_to_object_store`, returns that handle and deletes the upload. Uploads nobody accepts are
+the host's to remove, by its orphan sweep or a bucket lifecycle rule on the signed tag.
 
 ### models: a reply that writes the same tool call thousands of times runs it once
 

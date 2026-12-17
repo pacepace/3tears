@@ -27,6 +27,7 @@ from uuid import uuid7
 
 from threetears.interfaces.media import (
     OBJECT_HANDLE_METADATA_KEY,
+    PENDING_UPLOADS_CATEGORY,
     ObjectHandle,
     build_object_key,
 )
@@ -119,7 +120,8 @@ async def stream_result_to_object_store(
         actual number of bytes streamed, not the advisory hint
     :rtype: ObjectHandle
     :raises ProduceObjectError: when called outside a call scope, when the pod
-        has no object store wired, or when the context has no verified customer
+        has no object store wired, when the context has no verified customer, or when ``category`` is the one
+        reserved for client uploads
     """
     scope = current_scope()
     if scope is None:
@@ -144,6 +146,9 @@ async def stream_result_to_object_store(
         created=created if created is not None else datetime.now(UTC),
         filename=filename,
     )
+    # judged on the built key, so a spelling the key builder folds into the reserved one is refused too.
+    if key.split("/")[2] == PENDING_UPLOADS_CATEGORY:
+        raise ProduceObjectError(f"category {PENDING_UPLOADS_CATEGORY!r} is reserved for files a client uploaded")
     # count the bytes actually streamed so the handle records the TRUE size,
     # not the caller's advisory hint (which may be wrong or absent).
     streamed = 0

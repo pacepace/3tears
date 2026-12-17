@@ -639,24 +639,28 @@ class PresignedUploadStore(Protocol):
         expires_in: int = 300,
         tagging: str | None = None,
     ) -> str:
-        """Presigned PUT URL that accepts exactly one upload: this size, this type, (when given) this tag.
+        """Presigned PUT URL that accepts only this size, this type and (when given) this tag.
 
         The size, type and tag are part of the signature, so the backend refuses an upload that sends any other.
         The client must send them as headers (``Content-Type``, ``Content-Length``, and ``x-amz-tagging`` when
         ``tagging`` is given).
 
+        The URL works until it expires, not once: whoever holds it can send another body of the same size and type and
+        replace the object, so nothing checked about the object holds until the URL has expired or the object is copied.
+
         :param key: object key to write
         :ptype key: str
         :param content_type: the one MIME type the upload may carry
         :ptype content_type: str
-        :param size_bytes: the exact byte length the upload must have; at least 1
+        :param size_bytes: the exact byte length the upload must have; at least 1, and no more than the backend takes
+            in one PUT
         :ptype size_bytes: int
-        :param expires_in: URL validity in seconds; at least 1
+        :param expires_in: URL validity in seconds; at least 1, and no more than the backend signs for
         :ptype expires_in: int
         :param tagging: URL-encoded object tags the upload must send (``a=b&c=d``), or ``None`` for none
         :ptype tagging: str | None
         :return: presigned URL
         :rtype: str
-        :raises ValueError: when ``size_bytes`` or ``expires_in`` is below 1
+        :raises ValueError: when ``size_bytes`` or ``expires_in`` is outside what the backend accepts
         """
         ...

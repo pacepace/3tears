@@ -30,7 +30,6 @@ _CONVERSATION = UUID("019f1900-0000-7000-8000-000000000001")
 _AGENT = UUID("019f1900-0000-7000-8000-000000000002")
 _ENGAGEMENT = UUID("019f1900-0000-7000-8000-000000000003")
 _OBJECT = UUID("019f1924-1a31-72d3-81b4-855415bd34ba")
-_CREATED = datetime(2026, 6, 30, 14, 5, 0, tzinfo=UTC)
 _URL = "https://signed.example/secret-signature"
 
 
@@ -108,13 +107,15 @@ async def test_signs_under_the_verified_customer_and_returns_a_ticket() -> None:
             size_bytes=4096,
             expires_in=120,
             tagging="kind=upload",
-            created=_CREATED,
         )
     after = datetime.now(UTC)
 
     assert isinstance(ticket, UploadTicket)
     assert ticket.url == _URL
-    assert ticket.object_key.startswith(f"{_CUSTOMER}/conversation-{_CONVERSATION}/uploads/2026/06/30/")
+    assert any(
+        ticket.object_key.startswith(f"{_CUSTOMER}/conversation-{_CONVERSATION}/pending-uploads/{day:%Y/%m/%d}/")
+        for day in (before, after)
+    )
     assert ticket.object_key.endswith("/interview-1.mp4")
     assert store.signed == [
         {
@@ -155,7 +156,7 @@ async def test_the_scope_label_follows_the_engagement_then_conversation_then_age
     for label, context in cases.items():
         async with enter_call_scope(_scope(store, context)):
             ticket = await presign_upload(filename="a.csv", content_type="text/csv", size_bytes=1)
-        assert ticket.object_key.startswith(f"{_CUSTOMER}/{label}/uploads/")
+        assert ticket.object_key.startswith(f"{_CUSTOMER}/{label}/pending-uploads/")
 
 
 async def test_the_url_is_not_in_the_ticket_repr_or_the_log(caplog: pytest.LogCaptureFixture) -> None:
@@ -201,22 +202,15 @@ async def test_fail_closed_when_no_owning_context() -> None:
     assert store.signed == []
 
 
-async def test_the_error_carries_no_url() -> None:
-    async with enter_call_scope(_scope(_FakeStore(), _context())):
-        with pytest.raises(UploadError) as raised:
-            await presign_upload(filename="a.csv", content_type="text/csv", size_bytes=1)
-    assert _URL not in str(raised.value)
-
-
 _SCOPE = f"conversation-{_CONVERSATION}"
-_OWN = f"{_CUSTOMER}/{_SCOPE}/uploads/2026/06/30/{_OBJECT}/a.csv"
+_OWN = f"{_CUSTOMER}/{_SCOPE}/pending-uploads/2026/06/30/{_OBJECT}/a.csv"
 
 
 @pytest.mark.parametrize(
     "key",
     [
         _OWN,
-        f"{_CUSTOMER}/engagement-{_ENGAGEMENT}/uploads/2026/06/30/{_OBJECT}/video.mp4",
+        f"{_CUSTOMER}/engagement-{_ENGAGEMENT}/pending-uploads/2026/06/30/{_OBJECT}/video.mp4",
     ],
 )
 async def test_own_upload_keys_pass(key: str) -> None:
@@ -228,22 +222,26 @@ async def test_own_upload_keys_pass(key: str) -> None:
     "key",
     [
         f"{_CUSTOMER}/{_SCOPE}/exports/2026/06/30/{_OBJECT}/a.csv",  # an export of the same customer
-        f"{_OTHER_CUSTOMER}/{_SCOPE}/uploads/2026/06/30/{_OBJECT}/a.csv",  # another customer's upload
-        f"{_CUSTOMER}/uploads/exports/2026/06/30/{_OBJECT}/a.csv",  # `uploads` in the scope position
-        f"{_CUSTOMER}/{_SCOPE}/exports/uploads/06/30/{_OBJECT}/a.csv",  # `uploads` later in the path
-        f"{_CUSTOMER}/{_SCOPE}/exports/2026/06/30/{_OBJECT}/uploads",  # `uploads` as the filename
-        f"{_CUSTOMER}/{_SCOPE}/exports/2026/06/30/uploads/a.csv",  # `uploads` where the object id goes
-        f"x/{_CUSTOMER}/{_SCOPE}/uploads/2026/06/30/{_OBJECT}/a.csv",  # shifted by a leading segment
-        f"{_CUSTOMER}/{_SCOPE}/uploads/2026/06/30/{_OBJECT}/sub/a.csv",  # too deep
-        f"{_CUSTOMER}/{_SCOPE}/uploads/2026/06/30/{_OBJECT}",  # no filename
-        f"{_CUSTOMER}/{_SCOPE}/uploads/2026/06/30/{_OBJECT}/..",  # traversal as the filename
-        f"{_CUSTOMER}/{_SCOPE}/uploads/../../30/{_OBJECT}/a.csv",  # traversal in the date
-        f"{_CUSTOMER}/{_SCOPE}/uploads/2026/06/30/not-a-uuid/a.csv",
-        f"{_CUSTOMER}/{_SCOPE}/uploads/26/6/3/{_OBJECT}/a.csv",
-        f"{_CUSTOMER}//uploads/2026/06/30/{_OBJECT}/a.csv",  # empty scope
-        f"{_CUSTOMER}x/{_SCOPE}/uploads/2026/06/30/{_OBJECT}/a.csv",  # customer prefix that merely starts the same
+        f"{_OTHER_CUSTOMER}/{_SCOPE}/pending-uploads/2026/06/30/{_OBJECT}/a.csv",  # another customer's upload
+        f"{_CUSTOMER}/pending-uploads/exports/2026/06/30/{_OBJECT}/a.csv",  # the category in the scope position
+        f"{_CUSTOMER}/{_SCOPE}/exports/pending-uploads/06/30/{_OBJECT}/a.csv",  # the category later in the path
+        f"{_CUSTOMER}/{_SCOPE}/exports/2026/06/30/{_OBJECT}/pending-uploads",  # the category as the filename
+        f"{_CUSTOMER}/{_SCOPE}/exports/2026/06/30/pending-uploads/a.csv",  # the category where the object id goes
+        f"x/{_CUSTOMER}/{_SCOPE}/pending-uploads/2026/06/30/{_OBJECT}/a.csv",  # shifted by a leading segment
+        f"{_CUSTOMER}/{_SCOPE}/pending-uploads/2026/06/30/{_OBJECT}/sub/a.csv",  # too deep
+        f"{_CUSTOMER}/{_SCOPE}/pending-uploads/2026/06/30/{_OBJECT}",  # no filename
+        f"{_CUSTOMER}/{_SCOPE}/pending-uploads/2026/06/30/{_OBJECT}/..",  # traversal as the filename
+        f"{_CUSTOMER}/{_SCOPE}/pending-uploads/../../30/{_OBJECT}/a.csv",  # traversal in the date
+        f"{_CUSTOMER}/{_SCOPE}/pending-uploads/2026/06/30/not-a-uuid/a.csv",
+        f"{_CUSTOMER}/{_SCOPE}/pending-uploads/26/6/3/{_OBJECT}/a.csv",
+        f"{_CUSTOMER}//pending-uploads/2026/06/30/{_OBJECT}/a.csv",  # empty scope
+        f"{_CUSTOMER}/../pending-uploads/2026/06/30/{_OBJECT}/a.csv",  # traversal as the scope
+        f"{_CUSTOMER}/{_SCOPE}/pending-uploads/2026/06/30/{_OBJECT}/a%2e%2e.csv",  # a character the builder never emits
+        f"{_CUSTOMER}/{_SCOPE}/pending-uploads/2026/06/30/{_OBJECT.hex}/a.csv",  # a UUID not in its canonical spelling
+        f"{_CUSTOMER}/{_SCOPE}/uploads/2026/06/30/{_OBJECT}/a.csv",  # the hub's own cataloged uploads
+        f"{_CUSTOMER}x/{_SCOPE}/pending-uploads/2026/06/30/{_OBJECT}/a.csv",  # customer prefix that merely starts the same
         "",
-        "uploads",
+        "pending-uploads",
     ],
 )
 async def test_other_keys_fail(key: str) -> None:
@@ -258,3 +256,27 @@ async def test_require_own_upload_fails_closed_without_scope_or_customer() -> No
     async with enter_call_scope(_scope(None, CallContext(conversation_id=_CONVERSATION))):
         with pytest.raises(UploadError, match="no verified customer_id"):
             require_own_upload(_OWN)
+
+
+@pytest.mark.parametrize(
+    ("key", "details"),
+    [
+        (f"{_OTHER_CUSTOMER}/{_SCOPE}/pending-uploads/2026/06/30/{_OBJECT}/a.csv", {"reason": "other_customer"}),
+        (f"{_CUSTOMER}/{_SCOPE}/exports/2026/06/30/{_OBJECT}/a.csv", {"reason": "not_an_upload"}),
+        (f"{_CUSTOMER}/a.csv", {"reason": "malformed"}),
+        ("x" * 5000, {"reason": "other_customer", "claimed_prefix": "x" * 64}),
+    ],
+    ids=["another-customer", "an-export", "too-short", "oversized-claim-is-cut"],
+)
+async def test_a_refused_key_logs_why_and_never_the_key(
+    key: str, details: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING"):
+        async with enter_call_scope(_scope(None, _context())):
+            with pytest.raises(UploadError):
+                require_own_upload(key)
+    (record,) = caplog.records
+    logged = record.__dict__["extra_data"]
+    assert logged["verified_customer_id"] == str(_CUSTOMER)
+    assert details.items() <= logged.items()
+    assert key not in str(logged)

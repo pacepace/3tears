@@ -116,14 +116,14 @@ async def test_put_url_differs_by_size_and_type() -> None:
     assert len(urls) == 3
 
 
-@pytest.mark.parametrize("size_bytes", [0, -1])
-async def test_put_url_refuses_a_size_below_one(size_bytes: int) -> None:
+@pytest.mark.parametrize("size_bytes", [0, -1, 5 * 1024**3 + 1])
+async def test_put_url_refuses_a_size_s3_would_not_take(size_bytes: int) -> None:
     with pytest.raises(ValueError, match="size_bytes"):
         await _store().presigned_put_url("k", content_type="text/csv", size_bytes=size_bytes)
 
 
-@pytest.mark.parametrize("expires_in", [0, -1])
-async def test_put_url_refuses_an_expiry_below_one(expires_in: int) -> None:
+@pytest.mark.parametrize("expires_in", [0, -1, 604801])
+async def test_put_url_refuses_an_expiry_s3_would_not_sign(expires_in: int) -> None:
     with pytest.raises(ValueError, match="expires_in"):
         await _store().presigned_put_url("k", content_type="text/csv", size_bytes=5, expires_in=expires_in)
 

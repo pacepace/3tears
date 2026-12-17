@@ -95,6 +95,12 @@ _DEFAULT_READ_TIMEOUT_SECONDS = 900.0
 #: files at once, several files a state (botocore's default is 10, which would queue them)
 _MAX_POOL_CONNECTIONS = 64
 
+#: the largest object S3 takes in one PUT (a signed upload is one PUT, never multipart)
+_MAX_PUT_BYTES = 5 * 1024**3
+
+#: the longest S3 lets a SigV4 URL live: 7 days
+_MAX_PRESIGN_SECONDS = 7 * 24 * 60 * 60
+
 
 class S3ObjectStore:
     """Streaming ObjectStore over an S3-compatible backend.
@@ -590,30 +596,32 @@ class S3ObjectStore:
         expires_in: int = 300,
         tagging: str | None = None,
     ) -> str:
-        """Presigned PUT URL that accepts exactly one upload: this size, this type, (when given) this tag.
+        """Presigned PUT URL that accepts only this size, this type and (when given) this tag.
 
         ``ContentType``, ``ContentLength`` and ``Tagging`` are signed, so they become signed headers
         (``content-length``, ``content-type``, ``x-amz-tagging``) and S3 refuses an upload that sends another size or
         type, or leaves the tag out. The client must send those headers. Signed the way :meth:`presigned_get_url` is.
+        The URL works until it expires, not once: whoever holds it can send another body of the same size and type and
+        replace the object. Signed with temporary credentials (an IAM role), it also stops working when they do.
 
         :param key: object key to write
         :ptype key: str
         :param content_type: the one MIME type the upload may carry
         :ptype content_type: str
-        :param size_bytes: the exact byte length the upload must have; at least 1
+        :param size_bytes: the exact byte length the upload must have; 1 to 5 GiB, S3's limit for one PUT
         :ptype size_bytes: int
-        :param expires_in: URL validity in seconds; at least 1
+        :param expires_in: URL validity in seconds; 1 to 604800 (7 days), S3's limit for a signed URL
         :ptype expires_in: int
         :param tagging: URL-encoded object tags the upload must send (``a=b&c=d``), or ``None`` for none
         :ptype tagging: str | None
         :return: presigned URL
         :rtype: str
-        :raises ValueError: when ``size_bytes`` or ``expires_in`` is below 1
+        :raises ValueError: when ``size_bytes`` or ``expires_in`` is outside those ranges
         """
-        if size_bytes < 1:
-            raise ValueError(f"size_bytes must be at least 1, got {size_bytes}")
-        if expires_in < 1:
-            raise ValueError(f"expires_in must be at least 1, got {expires_in}")
+        if not 1 <= size_bytes <= _MAX_PUT_BYTES:
+            raise ValueError(f"size_bytes must be from 1 to {_MAX_PUT_BYTES}, got {size_bytes}")
+        if not 1 <= expires_in <= _MAX_PRESIGN_SECONDS:
+            raise ValueError(f"expires_in must be from 1 to {_MAX_PRESIGN_SECONDS}, got {expires_in}")
         params: dict[str, Any] = {"Key": key, "ContentType": content_type, "ContentLength": size_bytes}
         if tagging is not None:
             params["Tagging"] = tagging
