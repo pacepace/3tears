@@ -75,6 +75,16 @@ _DEPENDENCY_FLOORS = (
         ),
     ),
     DependencyFloor(
+        package="packages/numbers",
+        allowed=("3tears-interfaces", "3tears-observe", "httpx"),
+        rationale=(
+            "the number service's client, taken by a loader that needs nothing else of the platform: httpx is the "
+            "wire (the service speaks HTTP/1.1 and JSON), observe gives the logger and retry_bounded for the repeats, "
+            "and interfaces gives PicklesWhole so its errors cross a process boundary as themselves. core is left out "
+            "on purpose: it would bring a NATS client, a Postgres driver and pydantic for one env:// resolver"
+        ),
+    ),
+    DependencyFloor(
         package="packages/mcp",
         allowed=("3tears-observe", "mcp", "httpx", "starlette", "uvicorn", "jsonschema"),
         rationale=(
@@ -354,7 +364,7 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "pyyaml",
             "pydantic-core",
             # pyarrow is NOT here (Pace 2026-11-15): it is the arrow / snapshot extras' only. A lost change log's
-            # restore folds as Arrow (core.change_note_fold), so the keeper lives in core.collections.log_keeper,
+            # keeper imports Arrow (through core.collections.quiet_cleanup), so it lives in core.collections.log_keeper,
             # apart from the readers every epoch follower imports; test_core_imports_without_arrow.py holds it
         ),
     ),
@@ -477,6 +487,10 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "camoufox",
             "playwright",
             "soupsieve",
+            # owner's ruling 2026-12-04, the argued exception the 2026-10-17 ruling asks for: link discovery's
+            # answer crosses back from its worker process as Arrow (scrape.link_discovery); DIPP and identity,
+            # the only direct installers of this package, already lock pyarrow
+            "pyarrow",
         ),
     ),
 )

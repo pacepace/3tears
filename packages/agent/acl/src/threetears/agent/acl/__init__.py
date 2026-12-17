@@ -12,8 +12,8 @@ public surface — evaluation:
 - :func:`evaluate_with_trail` — verbose introspection / audit path
   returning the full :class:`EvaluationResult` with every
   contributing ``(group, assignment, role)`` chain.
-- :class:`AclCache` — three-layer in-process cache (membership,
-  per-namespace assignments, per-type+customer assignments), evicted
+- :class:`AclCache` — layered in-process cache (membership, a group's
+  grants, per-namespace assignments, per-type+customer assignments), evicted
   row by row from the access tables' write generations
   (:func:`~threetears.agent.acl.generation_follow.follow_access_tables`).
 - value types :class:`Group`, :class:`GroupMembership`,

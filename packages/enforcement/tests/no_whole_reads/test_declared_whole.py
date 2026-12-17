@@ -1089,3 +1089,67 @@ def test_a_block_declaration_is_checked_at_run_time_and_does_nothing() -> None:
     with whole_read_block(kind="cold_start", reason="r", ruling="Pace 2026-11-12", proof="a::b"):
         marked.add("items")
     assert marked == {"items"}
+
+
+#: a probe (Pace 2026-12-02): one row asked of a predicate the walk cannot tie, proven by a live plan test
+_PROBE = """
+    from threetears.core.collections.schema_backed import TableSchema
+    from threetears.core.declared import whole_read
+
+    ITEMS = TableSchema(name="items", primary_key="id", columns=[])
+
+    def probe(condition):
+        return whole_read(
+            f"SELECT 1 FROM items AS r WHERE {condition} LIMIT 1",
+            kind="probe",
+            reason="the empty-table probe asks one row and steps past gone rows to the first live one",
+            ruling="Pace 2026-12-02: the empty-table probe is declared a probe",
+            proof="tests/integration/test_probe_live.py::test_probe_plan",
+        )
+"""
+
+_PROBE_PROOF = "def test_probe_plan():\n    assert probe\n"
+
+
+def _probe_findings(tmp_path: Path, module: str, proof_at: str = "tests/integration/test_probe_live.py") -> list[str]:
+    config = _config(tmp_path, {"store.py": module})
+    proof = tmp_path / proof_at
+    proof.parent.mkdir(parents=True, exist_ok=True)
+    proof.write_text(_PROBE_PROOF, encoding="utf-8")
+    return no_whole_reads_findings(config)
+
+
+def test_a_probe_lets_through_its_one_row_statement_alone(tmp_path: Path) -> None:
+    """Flips if a sound probe (``LIMIT 1``, a live plan test its proof) is still reported, or if its declaration
+    covers nothing (the statement is not the unknown predicate it was ruled for)."""
+    assert _probe_findings(tmp_path, _PROBE) == []
+
+
+@pytest.mark.parametrize(
+    ("module", "proof_at", "message"),
+    [
+        # a statement asking more than one row is no probe
+        (_PROBE.replace(" LIMIT 1", ""), "tests/integration/test_probe_live.py", "in probe: unknown-predicate"),
+        # a whole select is never a probe's to let through
+        (
+            _PROBE.replace("def probe(condition)", "async def probe(conn)").replace(
+                'f"SELECT 1 FROM items AS r WHERE {condition} LIMIT 1"', 'await conn.fetch("SELECT id FROM items")'
+            ),
+            "tests/integration/test_probe_live.py",
+            "in probe: whole-select items",
+        ),
+        # a probe's proof is a live plan test, under tests/integration/
+        (
+            _PROBE.replace("tests/integration/test_probe_live.py", "tests/test_probe_live.py"),
+            "tests/test_probe_live.py",
+            "a probe's proof is a live plan test under tests/integration",
+        ),
+    ],
+)
+def test_a_probe_is_held_to_one_row_and_a_live_plan_test(
+    tmp_path: Path, module: str, proof_at: str, message: str
+) -> None:
+    """Flips if a probe lets through a statement not ending ``LIMIT 1``, a whole select, or a declaration whose
+    proof is not a live plan test under ``tests/integration/``."""
+    findings = _probe_findings(tmp_path, module, proof_at)
+    assert any(message in finding for finding in findings), findings

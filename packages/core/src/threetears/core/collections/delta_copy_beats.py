@@ -5,8 +5,8 @@ deleted each file the moment a new full covered it, with no input about copies: 
 their writer by a median 7.7 s found 536 files gone, each a lost file, and 91 whole-table reloads followed. So each copy
 says how far it has applied each table, and the fold deletes a covered file only once every live copy is past it.
 
-**The first rule: when in doubt, keep** (Pace, 2026-11-24: "really try to make sure we don't delete the deltas until all
-the pods don't need it"). Every doubt keeps every file that round, never a guess:
+**The first rule: when in doubt, keep** (Pace, 2026-11-24: never delete a delta until no pod
+needs it any more). Every doubt keeps every file that round, never a guess:
 
 - a copy registers a ``starting`` beat before it does anything else (:meth:`CopyBeats.register`): its position is
   unknown, so the fold deletes nothing while any copy is starting;
@@ -25,6 +25,25 @@ and whether it is still starting. A copy puts it at every beat interval (so a li
 whenever its marks change between beats; it deletes its key on a clean stop. A copy that lags only keeps files longer:
 a beat behind the copy's true position never lets a file go early.
 
+**A copy's pins on fulls** (0.96.4). A copy that reads a full's parts off the volume (a start's look, a reload of a
+table waiting for its full) names the manifest it took in its beat (:attr:`CopyBeat.fulls`, :meth:`CopyBeats.pin_full`)
+until it is done with it (:meth:`CopyBeats.unpin_full`), and the writer's fold keeps every file such a manifest names
+(``volume_fulls.deletable_full_files(pinned=)``). Why: the fold keeps only the current manifest and the one before it,
+and during a back fill a manifest lived 5-10 s while a copy's reload of one table took ~25 s (stage 11.5 s, then an apply
+of ~15 s queued ahead of it): cobalt prod 2026-12-02 10:50-10:52 UTC, three reloads of lsf_feed_why failed on
+``FileNotFoundError`` of a part swept under them (79 manifests in 7 minutes), the fourth won by 0.4 s. The pin rides
+this same beat, so it is no new key and no new liveness: a copy that dies stops beating, and the recovery that removes
+its stale beat (:meth:`CopyBeats.recover_pass`, the writers' stale time) drops its pins with it; never a timer of its
+own. A beat with no ``fulls`` (a copy older than 0.96.4) pins nothing, and a writer older than 0.96.4 ignores it.
+
+A copy whose fold keeps its delta files (``retention="keep"``) beats for its pins (``CopyBeats(marks=False)``): it puts
+its beat each interval and at each pin, never after a change, so a pin costs no L2 put a change. Each of those puts says
+the marks the copy held at its last interval (Pace's ruling, 2026-12-03): a fold that keeps its files still deletes a
+failed load's file whose record says nothing of it landed, once every copy is past that record (decision 51's
+exception), and judges it by these marks. They cost no put: they ride the puts already made. A mark said up to an
+interval late only keeps a file longer, never lets one go early. A copy older than 0.96.6 says none, which keeps every
+such file while it runs (``missing_table``).
+
 **No new grant.** The beats live in the pod's own key scope of the ``leases`` bucket, which every replica already
 reads and writes through its lease factory (``KVLease.stored_key``), the same scope its write lease is held in: the
 fold (the writer replica) reads its own pod's copies, never another pod's.
@@ -32,6 +51,7 @@ fold (the writer replica) reads its own pod's copies, never another pod's.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Callable, Mapping
@@ -42,7 +62,7 @@ from typing import Final, Literal
 
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.l2_degrade import degrade_l2
-from threetears.core.coordination.lease import KVLease, LeaseUnavailable
+from threetears.core.coordination.lease import RELEASED_MARKER_TTL, KVLease, LeaseUnavailable
 from threetears.nats.errors import KvError
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter, gauge
@@ -93,12 +113,15 @@ class CopyBeat:
         absent, which keeps every file of it
     :ivar starting: the copy has registered and not yet loaded and followed: its position is unknown
     :ivar beat_at: when it beat, by its clock
+    :ivar fulls: the full manifests the copy is reading parts of now (a start's look, a reload), each once, sorted: the
+        fold keeps every file each names (module docstring); empty from a copy older than 0.96.4
     """
 
     copy: str
     epochs: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     starting: bool = False
     beat_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    fulls: tuple[str, ...] = ()
 
     def encode(self) -> bytes:
         """the beat as its KV value.
@@ -112,6 +135,7 @@ class CopyBeat:
                 "epochs": dict(sorted(self.epochs.items())),
                 "starting": self.starting,
                 "beat_at": self.beat_at.isoformat(),
+                "fulls": sorted(set(self.fulls)),
             }
         ).encode()
 
@@ -129,11 +153,14 @@ class CopyBeat:
             body = json.loads(raw)
             epochs = {str(table): str(epoch) for table, epoch in dict(body["epochs"]).items()}
             beat_at = datetime.fromisoformat(str(body["beat_at"]))
+            # a beat older than 0.96.4 names no fulls: it pins none
+            fulls = tuple(sorted({str(name) for name in body.get("fulls", ())}))
             return cls(
                 copy=str(body["copy"]),
                 epochs=MappingProxyType(epochs),
                 starting=bool(body["starting"]),
                 beat_at=beat_at,
+                fulls=fulls,
             )
         except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:
             raise ValueError(f"not a copy beat: {raw[:200]!r}") from exc
@@ -180,6 +207,18 @@ class CopyPositions:
             behind = behind or at[1] < wanted[1]
         return "behind" if behind else "delete"
 
+    def pinned_fulls(self) -> tuple[str, ...] | None:
+        """the full manifests some live copy is reading now, each once, sorted: the fold deletes no file one names. None
+        when the read cannot be trusted (``refused``): then the fold deletes no file of the fulls that round ("when in
+        doubt, keep"), and the next round reads again.
+
+        :return: the manifests' names, or None
+        :rtype: tuple[str, ...] | None
+        """
+        if self.refused is not None:
+            return None
+        return tuple(sorted({name for beat in self.beats for name in beat.fulls}))
+
     def said(self, table: str) -> list[dict[str, object]]:
         """the beats as a log line names them, for ``table``.
 
@@ -222,8 +261,14 @@ class CopyBeats(CopyPositionsReader):
     :ptype copy_id: str | None
     :param stale_seconds: how long a beat goes unrenewed before the recovery removes it
     :ptype stale_seconds: float
+    :param beat_seconds: how often the copy renews its beat (:attr:`beat_seconds`); the writers' interval by default
+    :ptype beat_seconds: float
     :param clock: wall-clock seconds since the epoch
     :ptype clock: Callable[[], float]
+    :param marks: whether the beat is put after each change of the copy's marks (a fold that deletes its delta files);
+        False (a fold that keeps its files) puts it each interval and at each pin only, never after a change, saying the
+        marks of its last interval (module docstring)
+    :ptype marks: bool
     :raises ValueError: when the copy id is not one token, or the stale time is not past a beat interval
     """
 
@@ -233,18 +278,29 @@ class CopyBeats(CopyPositionsReader):
         *,
         copy_id: str | None = None,
         stale_seconds: float = _STALE_SECONDS,
+        beat_seconds: float = _BEAT_SECONDS,
         clock: Callable[[], float] = time.time,
+        marks: bool = True,
     ) -> None:
         if copy_id is not None and not copy_id.replace("-", "").replace("_", "").isalnum():
             raise ValueError(f"a copy id is one NATS token: {copy_id!r}")
-        if stale_seconds <= _BEAT_SECONDS:
+        if stale_seconds <= beat_seconds:
             raise ValueError("a copy is stale only after more than one beat was missed")
+        self._beat_seconds = beat_seconds
         self._lease = lease
         self._copy = copy_id
         self._stale_seconds = stale_seconds
         self._clock = clock
+        self._marks = marks
         #: the marks the last beat put, replaced whole: a beat between intervals is put only when they changed
         self._last: Mapping[str, str] | None = None
+        #: whether the copy has not yet beaten its marks since it registered: its beat says ``starting``
+        self._starting = False
+        #: the manifests this copy reads parts of now, one entry a reader (two reloads may take the same one), replaced
+        #: whole; every put says them, so a beat at its interval carries a pin taken or dropped meanwhile
+        self._fulls: tuple[str, ...] = ()
+        #: one put at a time, its value built inside: a pin's put is never overtaken by an older value's
+        self._putting = asyncio.Lock()
 
     @property
     def beat_seconds(self) -> float:
@@ -253,7 +309,7 @@ class CopyBeats(CopyPositionsReader):
         :return: seconds
         :rtype: float
         """
-        return _BEAT_SECONDS
+        return self._beat_seconds
 
     def _key(self, copy: str) -> str:
         return self._lease.stored_key(f"{_COPY_BEAT_SCOPE}.{copy}")
@@ -273,10 +329,11 @@ class CopyBeats(CopyPositionsReader):
         :return: nothing
         :rtype: None
         """
-        copy = self._own()
-        bucket = await self._lease.bucket()
-        await bucket.put(key=self._key(copy), value=CopyBeat(copy=copy, starting=True, beat_at=self._now()).encode())
-        self._last = None
+        self._own()
+        async with self._putting:
+            self._starting = True
+            self._last = None
+            await self._put_locked()
 
     async def beat(self, epochs: Mapping[str, str | None], *, renew: bool = True) -> bool:
         """put this copy's beat: the newest epoch it has applied per table (a table with no mark is left out, which
@@ -290,14 +347,70 @@ class CopyBeats(CopyPositionsReader):
         :return: whether it was put
         :rtype: bool
         """
-        copy = self._own()
+        self._own()
         held = MappingProxyType({table: epoch for table, epoch in sorted(epochs.items()) if epoch is not None})
-        if not renew and self._last is not None and dict(self._last) == dict(held):
+        # a pins-only beat (marks=False) says its marks too, but is never put for a change: only at its interval (or
+        # its first after the start) and with each pin, so it adds no L2 put (Pace's ruling, 2026-12-03, module
+        # docstring); a mark said late keeps a file longer, never lets one go early
+        if (
+            not renew
+            and not self._starting
+            and self._last is not None
+            and (not self._marks or dict(self._last) == dict(held))
+        ):
             return False
-        bucket = await self._lease.bucket()
-        await bucket.put(key=self._key(copy), value=CopyBeat(copy=copy, epochs=held, beat_at=self._now()).encode())
-        self._last = held
+        async with self._putting:
+            self._starting = False
+            self._last = held
+            await self._put_locked()
         return True
+
+    async def pin_full(self, manifest: str) -> None:
+        """say in this copy's beat, now, that it reads parts of ``manifest``: the fold keeps every file it names until
+        :meth:`unpin_full` (module docstring). Put before it returns, so a fold round that reads the beats after this
+        keeps the files; the caller judges whether a round before it may have swept them
+        (``CopyFollower._taken_full``).
+
+        :param manifest: the manifest's name (``full-<term>-<seq>.json``)
+        :ptype manifest: str
+        :return: nothing
+        :rtype: None
+        :raises KvError: when the put failed: the pin is kept here and said by the next beat
+        """
+        self._own()
+        async with self._putting:
+            self._fulls = (*self._fulls, manifest)
+            await self._put_locked()
+
+    async def unpin_full(self, manifest: str) -> None:
+        """drop one pin of ``manifest`` (:meth:`pin_full`) and say it now, so the fold's next round may delete what only
+        it named.
+
+        :param manifest: the manifest's name
+        :ptype manifest: str
+        :return: nothing
+        :rtype: None
+        :raises KvError: when the put failed: the pin is dropped here and the next beat says so
+        """
+        self._own()
+        async with self._putting:
+            if manifest in self._fulls:
+                at = self._fulls.index(manifest)
+                self._fulls = (*self._fulls[:at], *self._fulls[at + 1 :])
+            await self._put_locked()
+
+    async def _put_locked(self) -> None:
+        """put this copy's beat as it stands (its marks or ``starting``, and its pins), under :attr:`_putting`."""
+        copy = self._own()
+        beat = CopyBeat(
+            copy=copy,
+            epochs=MappingProxyType({}) if self._starting or self._last is None else self._last,
+            starting=self._starting,
+            beat_at=self._now(),
+            fulls=tuple(sorted(set(self._fulls))),
+        )
+        bucket = await self._lease.bucket()
+        await bucket.put(key=self._key(copy), value=beat.encode())
 
     async def stop(self) -> None:
         """delete this copy's beat on a clean stop: it needs no file any more.
@@ -307,7 +420,9 @@ class CopyBeats(CopyPositionsReader):
         """
         try:
             bucket = await self._lease.bucket()
-            await bucket.delete(key=self._key(self._own()))
+            # a lapsing marker: the key names this copy, which is never written again once it stops, so a plain
+            # delete's marker was kept (and listed by every recovery pass) until the hub's next start swept it
+            await bucket.delete(key=self._key(self._own()), marker_ttl=RELEASED_MARKER_TTL)
         except KvError as exc:
             # a beat left behind goes stale and the recovery removes it as a gone copy's (recover_pass)
             degrade_l2(
@@ -390,7 +505,8 @@ class CopyBeats(CopyPositionsReader):
                 if (now - beat.beat_at).total_seconds() <= self._stale_seconds:
                     live += 1
                     continue
-                await bucket.delete(key=key, revision=revision)
+                # a lapsing marker, as the copy's own clean stop leaves (stop)
+                await bucket.delete(key=key, revision=revision, marker_ttl=RELEASED_MARKER_TTL)
                 removed.append(beat.copy)
                 _GONE.inc()
                 log.warning(

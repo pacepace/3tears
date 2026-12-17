@@ -26,6 +26,7 @@ from threetears.enforcement.dict_state_detection.mutation import (
 from threetears.enforcement.dict_state_detection.runner import (
     run_dict_state_enforcement,
 )
+from threetears.enforcement.dict_state_detection.walked import WalkedTrees
 from threetears.enforcement.dict_state_detection.walkers import (
     filter_against_allowlist,
     find_dict_state_violations,
@@ -36,6 +37,7 @@ __all__ = [
     "AllowlistRationaleError",
     "DictStateAllowlistEntry",
     "DictStateConfig",
+    "WalkedTrees",
     "filter_against_allowlist",
     "find_dict_state_violations",
     "find_mutated_state_violations",

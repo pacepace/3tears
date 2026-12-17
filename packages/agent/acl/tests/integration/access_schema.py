@@ -146,11 +146,9 @@ async def owner_id_key(conn: Any) -> None:
     )
 
 
-#: each foreign key from a membership or a grant onto the row it names, and the check that a member is a user or an
-#: agent (acl v001; the hub's platform schema takes a group too)
+#: each foreign key from a membership or a grant onto the row it names
 _PARENT_CONSTRAINTS = (
     ("group_members", "group_members_group_fk"),
-    ("group_members", "group_members_member_type_check"),
     ("role_assignments", "role_assignments_group_fk"),
     ("role_assignments", "role_assignments_role_fk"),
     ("role_assignments", "role_assignments_scope_namespace_fk"),
@@ -158,9 +156,9 @@ _PARENT_CONSTRAINTS = (
 
 
 async def loosen_parents(conn: Any) -> None:
-    """the foreign keys from memberships and grants onto their groups, roles and namespaces dropped, and a member
-    allowed to be a group: for the tests that write memberships and grants of rows they never create (a cache's
-    eviction, a generation's advance), which the constraints are not what they prove.
+    """the foreign keys from memberships and grants onto their groups, roles and namespaces dropped: for the tests
+    that write memberships and grants of rows they never create (a cache's eviction, a generation's advance), which
+    the constraints are not what they prove.
 
     :param conn: a connection or pool on the schema
     :ptype conn: Any

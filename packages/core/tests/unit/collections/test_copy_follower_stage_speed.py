@@ -40,7 +40,6 @@ import asyncio
 import functools
 import gc
 import logging
-import resource
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -115,18 +114,6 @@ def _close_what_the_test_opened() -> Iterator[None]:
     yield
     while _OPENED:
         _OPENED.pop()()
-
-
-@pytest.fixture(autouse=True)
-def _files_open() -> Iterator[None]:
-    """this process (and the workers it starts) may open as many files as the host allows, as a pod may: the night's
-    2,000 scopes are a part file each, which a query worker maps at once (past the pool's default soft limit of
-    1,024, "Too many open files")."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    want = hard if hard != resource.RLIM_INFINITY else max(soft, 65_536)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
-    yield
-    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 @pytest.fixture(autouse=True)

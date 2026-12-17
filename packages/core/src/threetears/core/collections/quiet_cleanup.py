@@ -16,7 +16,10 @@ F is removed after every row of its run older than it; until then the marker sta
 A table's reset marker (``TABLE_RESET_SCOPE``: written before a ``TRUNCATE``, or alone in a transaction by
 ``SchemaBackedCollection.reset_table``) hides every version of the table older than itself; below F, those versions are
 removed (a scope's walk then starts at the oldest version, each version below the marker removing every version of its
-key below it), and the marker after them, by its key: no restore reads it once its rows are gone.
+key below it), and every OLDER marker of the table after them. The table's newest marker stays, one row per table ever
+reset: a reader whose change log aged out (reports' ``table_resets``, prod 2026-12-02) asks it whether the table was
+emptied since it last looked, and a deleted marker would answer "never". Kept, it hides nothing more: every version
+older than it is gone, and every read already cuts at it (``reset_cut``, the newest marker).
 
 WHY the window holds for superseded versions too: a restore folds each version it reads into the key and its declared
 invalidation columns, and an older version's columns (a row that moved scope, a group it left) are what a follower
@@ -50,6 +53,10 @@ its delete marks its row gone in place. Its gone rows below F go by
 stamped table a write moves between tenants has its moves below F deleted with them
 (:func:`~threetears.core.collections.tenant_moves.clear_moves`, one range of the moves table's key a bucket).
 
+**Never a withheld scope** (owner, 2026-12-13): a scope a dead write left withheld holds that write's versions as
+its keys' newest, which no reader counts; cleaning it would delete the committed versions under them. It is skipped
+until a write commits it (:meth:`_EpochsFeed.quiet`).
+
 **Only while nothing loads, and never in a writer's way.** :class:`LoadGate` is one gate with two feeds. Over the
 scope epochs table (reports) it listens to ``ScopeEpochs.on_change`` (this process's own writes and every peer's
 broadcast, no L3 read a change): a change heard stops cleanup before its next batch, so it pauses within one batch of a
@@ -67,7 +74,23 @@ holds up a ``begin``.
 ``threetears_quiet_cleanup_referenced_total`` by table (a stamped table's gone rows left a round because another row
 still references them, :mod:`~threetears.core.collections.stamped_cleanup`),
 ``threetears_quiet_cleanup_backlog_scopes`` by table (scopes not yet cleared to the floor), and
-``threetears_quiet_cleanup_paused`` (1 while a load holds it) with ``threetears_quiet_cleanup_pauses_total``.
+``threetears_quiet_cleanup_paused`` (1 while a load holds it) with ``threetears_quiet_cleanup_pauses_total``;
+``threetears_quiet_cleanup_owed_hold`` and ``threetears_quiet_cleanup_owed_hold_lag_ms`` by table (an owed file holds
+it below F, and how far).
+
+**Held by owed files** (:mod:`~threetears.core.collections.owed_holds`, Pace 2026-12-03). A table whose owner still
+owes a bracket's ``keys`` file (lost-write recovery's) is cleaned to ``min(F, cleanup_floor(s_min))`` of its oldest
+hold, never past it: the owner reads that bracket through the restore index when it writes the file. One keyed read a
+table a pass (the holds table's key ``(table_name, s_min, file)``, its first row), made only when some scope of the
+table is behind F; a table holding none is cleaned to F as before, and a stuck hold stops only its own table.
+
+**The owner reminded** (``owed_reminder``). The same read answers the oldest hold's file beside its ``s_min``; a pass
+that finds a table held hands that hold (:class:`~threetears.core.collections.owed_holds.OwedHold`) to the owner's
+reminder, at most once a table a pass and with no statement more. Why: an owner that wrote the file and restarted
+before the hub answered its report has nothing else that names the file again, and the hold would stop that table's
+cleanup until the table is dropped. The reminder checks the file on its volume
+(:func:`~threetears.core.collections.delta_recreate.owed_file_confirmed`) and reports it again; a hold whose report
+still fails is offered again next pass, for as long as the row is there.
 
 Needs the ``arrow`` extra (pyarrow at module top): the planner is Arrow's.
 """
@@ -84,14 +107,14 @@ from typing import Any, Final, Protocol, runtime_checkable
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-
 from threetears.core.arrow_keys import key_codes
 from threetears.core.backends.arrow_reply import l3_fetch_arrow
 from threetears.core.backends.broker_generation import cleanup_deleting
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.schema_sql import key_array_type
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
-from threetears.core.collections.epoch_change import EpochChange
+from threetears.core.collections.epoch_change import LOG_ANCHOR_TABLE, EpochChange
+from threetears.core.collections.owed_holds import OWED_FILES_TABLE, OwedHold, oldest_owed_hold
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     DATETIMETZ_TYPE,
@@ -104,7 +127,13 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.collections.scope_epochs import WHOLE, EpochSnapshot, ScopeEpochs
 from threetears.core.collections.stamped_cleanup import StampedSweep, clear_stamped_gone
 from threetears.core.collections.tenant_moves import clear_moves
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, cleanup_floor
+from threetears.core.ddl.row_epoch import (
+    EPOCH_COLUMN,
+    GONE_COLUMN,
+    cleanup_floor,
+    epoch_wall_ms,
+    primary_key_index_name,
+)
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
 from threetears.core.keyed import Fragment, KeyBatch, Sort, delete_before, delete_keyed, keyset_rows, read_keyed_arrow
 from threetears.core.sql_fragments import quote_identifier
@@ -159,6 +188,18 @@ _PAUSES = counter(
     "threetears_quiet_cleanup_pauses_total",
     description="times quiet-time cleanup stopped before a batch because a load started",
 )
+_OWED_HOLD = gauge(
+    "threetears_quiet_cleanup_owed_hold",
+    description="1 while a table's cleanup is held below the restore window's floor by an owed file its owner has not "
+    "confirmed written (threetears_owed_files), else 0; a hold whose owner is gone stays 1 until the table is dropped",
+    label_names=("table",),
+)
+_OWED_HOLD_LAG = gauge(
+    "threetears_quiet_cleanup_owed_hold_lag_ms",
+    description="how far below the restore window's floor an owed file holds a table's cleanup, in the epochs' wall "
+    "milliseconds; 0 when it holds none below it",
+    label_names=("table",),
+)
 
 
 @runtime_checkable
@@ -179,13 +220,18 @@ class ChangeLogWindow(Protocol):
     async def log_state(self) -> Any:
         """the log's state (``first_seq``, ``last_seq``), or None when absent."""
 
-    async def epoch_at(self, seq: int) -> Any:
-        """the record at ``seq`` (its ``s_min``), or None."""
+    async def oldest_held(self, seq: int) -> Any:
+        """the first record held at or after ``seq`` (its ``s_min``), or None when none is."""
 
 
 async def held_window_floor(log_reader: ChangeLogWindow, state: Any) -> int | None:
     """F of the window ``state`` names: :func:`~threetears.core.ddl.row_epoch.cleanup_floor` of the lowest stamp of the
-    oldest record it holds, read by sequence. None for no log, an empty one, or an oldest record that names no stamp.
+    oldest record the log holds from the state's ``first_seq`` on, read by sequence. None for no log, an empty one, one
+    that holds no record from there on, or an oldest record that names no stamp.
+
+    Where the state's first record aged out before the read, the next one held answers (the owner's ruling 2026-12-15):
+    a newer front was appended later and its commit stamped no lower, so its F is the same or higher and still below
+    every restore from a mark the log holds.
 
     :param log_reader: the change log, read by sequence
     :ptype log_reader: ChangeLogWindow
@@ -197,7 +243,7 @@ async def held_window_floor(log_reader: ChangeLogWindow, state: Any) -> int | No
     # a stream never written reports first_seq=0, last_seq=0, and NATS refuses a read of sequence 0 (400): sequences
     # start at 1, so a window holds a record only from first_seq 1 up
     held = state is not None and state.first_seq >= 1 and state.last_seq >= state.first_seq
-    oldest = await log_reader.epoch_at(state.first_seq) if held else None
+    oldest = await log_reader.oldest_held(state.first_seq) if held else None
     s_min = None if oldest is None else oldest.s_min
     return None if s_min is None else cleanup_floor(int(s_min))
 
@@ -257,14 +303,20 @@ class _EpochsFeed:
     async def quiet(self) -> frozenset[str] | None:
         """read the epochs once (``ScopeEpochs.snapshot``, the rows that changed): their scopes when nothing is
         loading, None while a write is in progress or a scope it touched is pending (one a commit withheld is not a
-        load: it waits for its writer's next write).
+        load: it waits for its writer's next write). A withheld scope is left out: never cleaned while withheld.
+
+        WHY left out (the owner's ruling of 2026-12-13, design A of ``design-dead-write-rows-stay-out``: "a row counts
+        for a state only once that state has committed at the row's own write"): a withheld scope's newest versions are
+        a dead write's, which no reader counts. Cleanup takes a key's newest version as live and removes every version
+        under it below the floor, so once the dead write aged below the floor it would delete the committed version
+        each reader reads instead, leaving the key nothing. Its versions wait, kept, until a write commits the scope.
 
         :return: the scopes, or None while loading
         :rtype: frozenset[str] | None
         """
         snapshot: EpochSnapshot = await self._epochs.snapshot()
         loading = snapshot.writing is not None or bool(snapshot.pending - snapshot.withheld)
-        return None if loading else frozenset(snapshot.epochs)
+        return None if loading else frozenset(snapshot.epochs) - snapshot.withheld
 
 
 class _ChangeLogFeed:
@@ -274,7 +326,9 @@ class _ChangeLogFeed:
     from L3 to learn whether a load is on: the records are the load.
 
     Cleanup's own deletes are no load: their records say so (``EpochChange.cleanup_floor``, from the delete's
-    ``CLEANUP_FLOOR_FIELD``) and are skipped, so cleanup does not pause itself after every batch it sends.
+    ``CLEANUP_FLOOR_FIELD``) and are skipped, so cleanup does not pause itself after every batch it sends. Nor is the
+    log keeper's anchor (``EpochChange.table`` :data:`~threetears.core.collections.epoch_change.LOG_ANCHOR_TABLE`), a
+    record of no table anyone writes, appended every quiet-pass interval and at each keeper lease claim.
 
     :param on_record: subscribes a listener to the records this process hears (called on the loop with the record,
         an ``EpochChange``, which the gate reads only for whether it is cleanup's own), answering a call that removes it
@@ -315,14 +369,18 @@ class _ChangeLogFeed:
 
     def _heard(self, *record: Any) -> None:
         """a record heard: stir the gate at once (cleanup stops before its next batch) and re-arm the quiet timer;
-        nothing for a record of cleanup's own delete.
+        nothing for a record of cleanup's own delete or the log keeper's anchor.
 
         :param record: the record
         :ptype record: Any
         :return: nothing
         :rtype: None
         """
-        if record and all(isinstance(each, EpochChange) and each.cleanup_floor is not None for each in record):
+        # WHY the anchor too: heard as a load it would pause cleanup for quiet_after at every anchor, for no write at
+        # all
+        if record and all(
+            isinstance(each, EpochChange) and (each.cleanup or each.table == LOG_ANCHOR_TABLE) for each in record
+        ):
             return
         self._stir()
         if self._timer is not None:
@@ -484,7 +542,7 @@ def _removable(candidates: pa.Table, versions: pa.Table, key: Sequence[str], res
     :ptype key: Sequence[str]
     :param reset: the newest reset marker's epoch below the floor; None when the table holds none
     :ptype reset: int | None
-    :return: the stored keys to delete: the key columns and ``epoch``
+    :return: the stored keys to delete: the key columns and ``epoch``, each key's versions together, oldest first
     :rtype: pyarrow.Table
     """
     names = list(key)
@@ -503,8 +561,14 @@ def _removable(candidates: pa.Table, versions: pa.Table, key: Sequence[str], res
     np.maximum.at(highest, group, bound)
     at = np.minimum(np.searchsorted(distinct, held), len(distinct) - 1)
     epochs = np.asarray(versions.column(EPOCH_COLUMN).to_numpy(), dtype=np.int64)
-    removed = (distinct[at] == held) & (epochs < highest[at])
-    return stored.take(pa.array(np.flatnonzero(removed), pa.int64()))
+    removed = np.flatnonzero((distinct[at] == held) & (epochs < highest[at]))
+    # WHY ordered by key, then epoch oldest first (owner ruling 2026-12-05): the delete goes a statement per batch of
+    # stored keys in this order, and the read answers versions in no promised order. Were a key's gone marker in an
+    # earlier statement than an older version of it, a by-key read of L3 between the two would answer that older
+    # version as live. Oldest first within a key puts every older version in the marker's statement or an earlier one.
+    # The key's hash code groups its versions (which key comes first does not matter); a NumPy sort, no Python a row
+    ordered = removed[np.lexsort((epochs[removed], held[removed]))]
+    return stored.take(pa.array(ordered, pa.int64()))
 
 
 def _decoded(kind: str, text: str) -> Any:
@@ -555,8 +619,19 @@ class QuietCleanup:
     :ptype progress: str
     :param run_markers: the run-marker table in the tables' schema; None when they delete no whole runs
     :ptype run_markers: str | None
+    :param owed_files: the owed-file holds table (:data:`~threetears.core.collections.owed_holds.OWED_FILES_SCHEMA`)
+        in the tables' schema, on the pool's search path: :data:`~threetears.core.collections.owed_holds.
+        OWED_FILES_TABLE`, the only name it takes; None only for a schema no owed file ever names (no owner of its
+        tables writes owed files)
+    :ptype owed_files: str | None
+    :param owed_reminder: the tables' owner, handed the oldest hold of each table a pass finds held (module docstring,
+        "The owner reminded"); None reminds no one. Called on the event loop, inside the pass, so it must never wait
+        and never raise: it schedules its own check and report and owns their errors. One that raises anyway is a bug
+        in it, and the raise is not caught here: it ends the pass and :meth:`run` with it, loudly, rather than being
+        swallowed (no broad catch in a cleanup pass)
+    :ptype owed_reminder: Callable[[OwedHold], None] | None
     :raises ValueError: for a table that declares no row epoch, a versioned table with a gate that names no scopes,
-        or a batch under one
+        a batch under one, or an ``owed_files`` other than the holds table's own name or None
     """
 
     def __init__(
@@ -570,6 +645,8 @@ class QuietCleanup:
         batch: int = _DEFAULT_BATCH,
         progress: str = CLEANUP_PROGRESS_TABLE,
         run_markers: str | None = RUN_MARKERS_TABLE,
+        owed_files: str | None = OWED_FILES_TABLE,
+        owed_reminder: Callable[[OwedHold], None] | None = None,
     ) -> None:
         refused = [schema.name for schema in tables if schema.row_epoch is None]
         if refused:
@@ -585,6 +662,13 @@ class QuietCleanup:
             )
         if batch < 1:
             raise ValueError(f"a cleanup batch visits at least one version; got {batch}")
+        if owed_files not in (None, OWED_FILES_TABLE):
+            # the hold read names its table itself (owed_holds.oldest_owed_hold), so the statement's key is what its
+            # text says: the owner's own holds table on its search path, or none
+            raise ValueError(
+                f"quiet-time cleanup reads the owed-file holds of the tables' own schema ({OWED_FILES_TABLE!r} on the "
+                f"pool's search path), or none (None); not {owed_files!r}"
+            )
         self._pool = pool
         self._tables = tuple(schema for schema in tables if schema.versioned)
         self._stamped = tuple(schema for schema in tables if not schema.versioned)
@@ -594,6 +678,8 @@ class QuietCleanup:
         self._batch = batch
         self._progress = progress
         self._run_markers = run_markers
+        self._owed_files = owed_files
+        self._owed_reminder = owed_reminder
         #: where a paused scope resumes; replaced whole
         self._place: _Place | None = None
 
@@ -645,25 +731,28 @@ class QuietCleanup:
         stopped = False
         for schema in self._tables:
             cleaned = await self._cleaned_to(schema.name)
-            # the reset markers below F not yet cleared: the newest hides every version older than itself, which each
-            # scope's walk then removes from its oldest version on, before the markers go
-            resets = await self._resets_below(schema.name, cleaned.get(TABLE_RESET_SCOPE, 0), floor)
+            # the table's own floor: F, or lower while an owed file holds it (owed_holds). Read only when some scope
+            # is behind F: a table cleared to F has nothing a hold could keep
+            held = await self._held_floor(schema.name, floor, cleaned, scopes)
+            # the reset markers below the floor not yet cleared: the newest hides every version older than itself,
+            # which each scope's walk then removes from its oldest version on, before the markers go
+            resets = await self._resets_below(schema.name, cleaned.get(TABLE_RESET_SCOPE, 0), held)
             reset = max((epoch for _, epoch in resets), default=None)
-            behind = [value for value in scopes if cleaned.get(value, 0) < floor]
+            behind = [value for value in scopes if cleaned.get(value, 0) < held]
             _BACKLOG.labels(table=schema.name).set(len(behind))
             for left, value in enumerate(behind):
                 since = 0 if reset is not None else cleaned.get(value, 0)
-                finished, count = await self._clean_scope(schema, value, since, floor, reset)
+                finished, count = await self._clean_scope(schema, value, since, held, reset)
                 removed += count
                 stopped = not finished
                 if stopped:
                     break
-                await self._record(schema.name, value, floor)
+                await self._record(schema.name, value, held)
                 _BACKLOG.labels(table=schema.name).set(len(behind) - left - 1)
             if stopped:
                 break
-            # every scope's versions below the newest marker are gone: the markers go after them
-            removed += await self._clear_resets(schema.name, resets, floor)
+            # every scope's versions below the newest marker are gone: the older markers go after them, the newest stays
+            removed += await self._clear_resets(schema.name, resets, held)
         unfinished = False
         if not stopped:
             stopped, unfinished, count = await self._clean_stamped(floor)
@@ -691,29 +780,73 @@ class QuietCleanup:
         unfinished = False
         for schema in self._stamped:
             cleaned = await self._cleaned_to(schema.name)
-            resets = await self._resets_below(schema.name, cleaned.get(TABLE_RESET_SCOPE, 0), floor)
-            removed += await self._clear_resets(schema.name, resets, floor)
+            # the table's own floor: F, or lower while an owed file holds it (owed_holds), read only when it is behind F
+            held = await self._held_floor(schema.name, floor, cleaned, (STAMPED_SCOPE,))
+            resets = await self._resets_below(schema.name, cleaned.get(TABLE_RESET_SCOPE, 0), held)
+            removed += await self._clear_resets(schema.name, resets, held)
             since = cleaned.get(STAMPED_SCOPE, 0)
-            _BACKLOG.labels(table=schema.name).set(int(since < floor))
-            if since >= floor:
+            _BACKLOG.labels(table=schema.name).set(int(since < held))
+            if since >= held:
                 continue
             sweep: StampedSweep = await clear_stamped_gone(
-                self._pool, schema, since=since, floor=floor, batch=self._batch, stirred=lambda: self._gate.stirred
+                self._pool, schema, since=since, floor=held, batch=self._batch, stirred=lambda: self._gate.stirred
             )
             removed += sweep.removed
             _REMOVED.labels(table=schema.name, kind="stamped_gone").inc(sweep.removed)
             if sweep.finished:
-                # the table's moves below F too (tenant_moves): no restore reads them
-                moves = await clear_moves(self._pool, schema, floor)
+                # the table's moves below its floor too (tenant_moves): no restore reads them
+                moves = await clear_moves(self._pool, schema, held)
                 removed += moves
                 _REMOVED.labels(table=schema.name, kind="tenant_moves").inc(moves)
-                await self._record(schema.name, STAMPED_SCOPE, floor)
+                await self._record(schema.name, STAMPED_SCOPE, held)
                 _BACKLOG.labels(table=schema.name).set(0)
             elif self._gate.stirred:
                 return True, unfinished, removed
             else:
                 unfinished = True
         return False, unfinished, removed
+
+    async def _held_floor(self, table: str, floor: int, cleaned: dict[str, int], scopes: Sequence[str]) -> int:
+        """``table``'s floor this pass: F, or ``cleanup_floor(s_min)`` of its oldest owed-file hold when that is lower
+        (:mod:`~threetears.core.collections.owed_holds`): the owner reads that hold's bracket through the restore index
+        when it writes the file, so no version at or above it may go until the owner confirms it.
+
+        Read only when one of ``scopes`` is behind F (a table cleared to F has nothing a hold could keep, so a round
+        whose floor has not moved reads no hold). The read is by the holds table's key prefix ``table_name``, in key
+        order, its first row: one statement of at most two rows (the page and its look past it), however many holds
+        the table or the schema has and however large the table is. The hold it finds goes to the owner's reminder
+        (module docstring, "The owner reminded"); this is called once a table a pass, so the reminder is too.
+
+        :param table: the table cleaned
+        :ptype table: str
+        :param floor: F
+        :ptype floor: int
+        :param cleaned: the table's progress, scope -> the epoch below which it was cleared (function-local, read-only)
+        :ptype cleaned: dict[str, int]
+        :param scopes: the progress scopes this pass would clear (its reset markers' too, where it clears them)
+        :ptype scopes: Sequence[str]
+        :return: the floor to clear the table to
+        :rtype: int
+        """
+        watched = (*scopes, TABLE_RESET_SCOPE) if self._run_markers is not None else tuple(scopes)
+        held = floor
+        if self._owed_files is not None and any(cleaned.get(scope, 0) < floor for scope in watched):
+            # the pool's own holds table, the one OWED_FILES_TABLE names (__init__ refuses any other)
+            hold = await oldest_owed_hold(self._pool, table)
+            s_min = None if hold is None else hold.s_min
+            held = floor if s_min is None else min(floor, cleanup_floor(s_min))
+            _OWED_HOLD.labels(table=table).set(int(held < floor))
+            _OWED_HOLD_LAG.labels(table=table).set(epoch_wall_ms(floor) - epoch_wall_ms(held))
+            if held < floor:
+                log.info(
+                    "an owed file holds a table's cleanup below the restore window",
+                    extra={"extra_data": {"table": table, "floor": floor, "held_at": held, "s_min": s_min}},
+                )
+            if hold is not None and self._owed_reminder is not None:
+                # every hold found, below F or not: the row is there because the hub has not heard the file written,
+                # and its owner may have written it and restarted before the hub answered (owed_holds)
+                self._owed_reminder(hold)
+        return held
 
     async def _resets_below(self, table: str, cleaned_to: int, floor: int) -> tuple[tuple[str, int], ...]:
         """``table``'s reset markers (:data:`~threetears.core.ddl.run_markers.TABLE_RESET_SCOPE`, an empty prefix)
@@ -744,11 +877,21 @@ class QuietCleanup:
         return tuple((str(marker["prefix"]), int(marker[EPOCH_COLUMN])) for marker in markers)
 
     async def _clear_resets(self, table: str, resets: Sequence[tuple[str, int]], floor: int) -> int:
-        """remove ``table``'s reset markers below ``floor`` (:meth:`_resets_below`), each deleted by its whole key, then
-        record the progress scope :data:`~threetears.core.ddl.run_markers.TABLE_RESET_SCOPE` at ``floor``, so a round
-        whose floor has not moved reads none. Only once every version they hide is gone: a versioned table's scopes
-        were each walked from their oldest version this round (:meth:`_clean_to`), and a ``TRUNCATE`` emptied the
-        rest. A reset marker below F is read by no restore (each reads from its own floor, at or above F).
+        """remove ``table``'s reset markers OLDER than the newest of ``resets`` (:meth:`_resets_below`): the ones
+        among them and any kept by an earlier round, in ONE delete by the key ``(table_name, scope)`` bounded below
+        that newest epoch; then record the progress scope :data:`~threetears.core.ddl.run_markers.TABLE_RESET_SCOPE`
+        at ``floor``, so a round whose floor has not moved reads none. Only once every version they hide is gone: a
+        versioned table's scopes were each walked from their oldest version this round (:meth:`_clean_to`), and a
+        ``TRUNCATE`` emptied the rest.
+
+        WHY the newest stays: a reader whose change log aged out (24 h retention; a freeze or an idle day) asks the
+        markers whether the table was emptied since it last looked (reports' ``CollectionTableStore.table_resets``).
+        Prod 2026-12-02: three AP race tables, seen :15492/:15507/:15524 and the log at :0, were taken for emptied
+        and reloaded cold because nothing could say otherwise; deleting the newest marker would make a real emptying
+        answer "never". One row per table ever reset, read by no restore (each reads from its own floor, at or above
+        F) and hiding nothing (every version older than it is gone; reads already cut at the newest, ``reset_cut``).
+        The progress still moves to ``floor``: the kept marker is below it, so no later round reads it again, and a
+        newer marker found later removes it by the bound, unread.
 
         :param table: the table cleaned
         :ptype table: str
@@ -762,13 +905,15 @@ class QuietCleanup:
         if self._run_markers is None:
             return 0
         removed = 0
-        for prefix, epoch in resets:
+        newest = max((epoch for _, epoch in resets), default=None)
+        if newest is not None:
             gone = await delete_keyed(
                 self._pool,
                 self._run_markers,
-                by={"table_name": table, "scope": TABLE_RESET_SCOPE, "prefix": prefix, EPOCH_COLUMN: epoch},
+                by={"table_name": table, "scope": TABLE_RESET_SCOPE},
+                where=[Fragment(f'"{EPOCH_COLUMN}" < $1', (newest,))],
             )
-            removed += gone.count
+            removed = gone.count
         _REMOVED.labels(table=table, kind="reset_marker").inc(removed)
         await self._record(table, TABLE_RESET_SCOPE, floor)
         return removed
@@ -971,6 +1116,15 @@ class QuietCleanup:
             where=[Fragment(f't."{EPOCH_COLUMN}" < $1', (floor,))],
             # the versions themselves, as stored: a shared read would answer each key's newest live version alone
             with_gone=True,
+            # WHY named (run 19, 2026-12-08): the key columns and the epoch are every column this read asks for, and
+            # the (scope, epoch, key...) index holds them all, so YugabyteDB 2026.1 read the page's keys through it,
+            # an index-only scan, over the primary key. The keys are no prefix of it (the scope hashed first), so it
+            # read it whole: latest_results_candidates_by_id, 340,977 rows, a page of 500 keys of scope AL, took 27 s
+            # idle (Storage Index Rows Scanned 340,977), past the 5 s statement limit, and every pass after failed at
+            # the same statement. By its primary key the same read took 17 ms (500 rows). PostgreSQL's primary key
+            # holds the key and the epoch too, and its planner reads by it unhinted; the hint is a comment there
+            # (test_quiet_cleanup_plans_live: the version read by the primary key at real size, both engines)
+            index=primary_key_index_name(schema.name),
         )
         versions = pa.concat_tables(held) if held else pa.schema(list(types.items())).empty_table()
         doomed = await asyncio.to_thread(_removable, candidates, versions, key, reset)

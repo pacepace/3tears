@@ -109,6 +109,7 @@ from threetears.enforcement.no_whole_reads.schema import (
 )
 from threetears.enforcement.no_whole_reads.use_the_helper import statement_counts, statement_findings
 from threetears.enforcement.no_whole_reads.walker import (
+    BOUND_KINDS,
     DECLARED_KINDS,
     DECLARED_L1_DELETE_KINDS,
     DECLARED_L1_KINDS,
@@ -118,6 +119,7 @@ from threetears.enforcement.no_whole_reads.walker import (
     DEFAULT_PAGER_CALLS,
     DeclaredWhole,
     OperatorMark,
+    PROBE_KINDS,
     WholeReadHit,
     WholeReadScan,
     WrittenStatement,
@@ -224,8 +226,14 @@ class NoWholeReadsConfig:
         parameter holds one of them, any other a collection a loop over it binds each of; a name a loop of the
         function binds (``apply_states.table`` for ``for table, pieces in small.items()``) each of them. Every read naming one is
         judged once per value, through names the function binds from it once and its module's lookup functions
-        (``_state_column(table)``), so its key must key every member. Keep the values a module constant the repo's
-        own test holds equal to what runs; a declaration naming no parameter of the walk is a finding
+        (``_state_column(table)``), so its key must key every member. A ``delete_matching`` ``on=`` a module function
+        builds from a pick of a module-constant mapping by the declared name (``on=_alike(SETTLE_KEYS.get(name,
+        _PANEL_KEY))``, ``SETTLE_KEYS[name]``) is judged per value by that value's own entry, or the ``.get`` default
+        when the mapping names no such key, so each member's entry must key that member alone. Only a mapping the
+        module binds once to a dict literal of string keys and never writes (no entry set or deleted, no ``update``,
+        no rebinding, no parameter or local of its name) counts; any other pick may be any entry, judged by each.
+        Keep the values a module constant the repo's own test holds equal to what runs; a declaration naming no
+        parameter of the walk is a finding
     :ivar dependency_schema: whether 3tears' own declarations (its change log, notes and collections, which a
         consumer reads) key reads too; its indexes are never the repo's to give a purpose
     :ivar threetears_tables_only: whether only the tables 3tears declares are data tables (a ``TableSchema``, a
@@ -251,6 +259,16 @@ class NoWholeReadsConfig:
         that cut, with no condition of its own. Checked, never trusted: the producer binds the key in every relation
         it returns, every other source of the relations is a snapshot's own or a declared one, and a reader of every
         state is the one place the producer is skipped (:mod:`~threetears.enforcement.no_whole_reads.bounded`)
+    :ivar bound_relations: the repo's relations of keys a statement binds as its own parameters (reports'
+        ``KeyRelation``: ``(SELECT unnest($1) AS key) AS __keys_<digest>``), as ``Class.member`` onto its kind:
+        ``"relation"`` for an attribute naming the relation (``KeyRelation.relation``), read as ``unnest($1)``, a
+        bound function relation as ``JOIN unnest($1) k`` is; ``"membership"`` for a method of one argument answering
+        that column's membership of it (``KeyRelation.holds``), read as ``<column> IN (SELECT unnest($1))``, a key
+        predicate on the column. Only on a receiver the walk knows is the class (a parameter's or annotated
+        assignment's annotation, ``self`` in the class), never a member of that name on anything else; a statement
+        over a data table with no key predicate is still a whole read with the key relation beside it. An entry
+        naming no class, of another kind, or that no read of the walk goes through is a finding (owner ruling
+        2026-12-11)
     :ivar clause_builders: the repo's clause builders the use-the-helper rewrite turns into a helper's ``where=``
         (``module:name`` of the builder -> ``module:name`` of its proof subjects): a builder answers `` AND (...)`` or
         ``""``, called ``build(<subject>, "<text>", ..., <args>)``, binding its values onto the end of ``args``; a
@@ -294,6 +312,7 @@ class NoWholeReadsConfig:
     frozen_migrations: tuple[str, ...] = ()
     bounded_producers: Mapping[str, BoundBy] = field(default_factory=dict)
     local_relations_checked: bool = True
+    bound_relations: Mapping[str, str] = field(default_factory=dict)
     clause_builders: Mapping[str, str] = field(default_factory=dict)
     clause_parents: Mapping[str, str] = field(default_factory=dict)
 
@@ -495,6 +514,7 @@ def _hits(config: NoWholeReadsConfig, *, discovering: bool = False) -> tuple[lis
         public_forwarders=config.public_forwarders,
         declared_parameters=config.declared_parameters,
         bounded_producers=config.bounded_producers,
+        bound_relations=config.bound_relations,
     )
     return scan.hits, scan
 
@@ -736,6 +756,10 @@ def declaration_defects(repo_root: Path, declared: DeclaredWhole) -> list[str]:
     if proof is not None:
         defects.append(f"the proof {proof}")
     defects.extend(_until_defects(repo_root, declared))
+    if declared.kind in PROBE_KINDS and _LIVE_PLAN_TESTS not in f"/{declared.proof.partition('::')[0]}":
+        defects.append(
+            f"a probe's proof is a live plan test under {_LIVE_PLAN_TESTS.strip('/')}, not {declared.proof!r}"
+        )
     if declared.kind in DECLARED_SPEED_KINDS and not (declared.kind in _BARE_OPERATIONS and not declared.speed):
         # a backup_verification or schema_change with no speed test is judged once its statements are known
         speed = _proving_test_defect(repo_root, line, test=declared.speed, calls="budget_problem")
@@ -933,8 +957,16 @@ class _Declared:
             return _BARE_DELETE.match(hit.statement) is not None and _declared_relation_outside(hit, schema)
         if declared.kind in DECLARED_OUTSIDE_KINDS and hit.kind != "calls-whole-read":
             return _declared_relation_outside(hit, schema)
+        if declared.kind in PROBE_KINDS and hit.kind != "calls-whole-read":
+            return _ONE_ROW.search(hit.statement) is not None
         return True
 
+
+#: a statement asking at most one row: it ends ``LIMIT 1``, the one shape a ``probe`` may declare (Pace 2026-12-02)
+_ONE_ROW: Final = re.compile(r"\bLIMIT\s+1\s*;?\s*$", re.IGNORECASE)
+
+#: where a ``probe``'s proof lives: a live plan test, run against the real engines (Pace 2026-12-02)
+_LIVE_PLAN_TESTS: Final = "/tests/integration/"
 
 #: a ``DELETE FROM`` one relation and nothing after it (no ``WHERE``, no ``RETURNING``): the one statement an
 #: ``l1_table_drop`` may hold
@@ -1045,6 +1077,14 @@ def _unused_declarations(config: NoWholeReadsConfig, scan: WholeReadScan) -> lis
         for entry in sorted(declared)
         if (field, entry) not in used
     ]
+    for entry, kind in sorted(config.bound_relations.items()):
+        if "." not in entry or kind not in BOUND_KINDS:
+            findings.append(
+                f"bound_relations {entry} -> {kind!r}: declare a class's member as Class.member onto one of "
+                f"{sorted(BOUND_KINDS)}"
+            )
+        elif ("bound_relations", entry) not in used:
+            findings.append(f"bound_relations {entry} matches nothing the walk read; delete it")
     if config.bounded_producers and ("bounded_producers", "*") not in used:
         findings.extend(
             f"bounded_producers {entry} matches nothing the walk read; delete it"

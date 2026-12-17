@@ -10,7 +10,9 @@ decision 32, check A):
 - one changed, extra, missing or duplicated row moves it, and so does a NULL where a value was (and the reverse);
 - a fingerprint of another format (the per-row BLAKE2b one) is not comparable, so a copy reads it as
   ``no_fingerprint``, never as drift;
-- each row's hash (:func:`row_digests`) is computed in the rows' order and is the same under both type shapes.
+- each row's hash (:func:`row_digests`) is computed in the rows' order and is the same under both type shapes;
+- the fingerprints of slices of the rows, however cut and in any order, add (:func:`fingerprint_sum`) to the whole's;
+  fingerprints of other columns or of another format are refused, never added.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     FINGERPRINT_FORMAT,
     fingerprint_comparable,
     fingerprint_kinds,
+    fingerprint_sum,
     row_digests,
     rows_fingerprint,
 )
@@ -159,3 +162,64 @@ def test_a_fingerprint_of_another_format_is_not_comparable() -> None:
     assert not fingerprint_comparable("b2942aa7-337000-136b4254e1a789f18e6ae91cdc46e3dc")
     assert not fingerprint_comparable(None)
     assert fingerprint_comparable(rows_fingerprint(_part(_ROWS), _KINDS))
+
+
+#: a larger set of rows to cut into slices: the five above, each again with another name and count, so slices of
+#: several sizes hold distinct rows and a row held twice
+_MANY: list[tuple[Any, ...]] = [
+    *_ROWS,
+    *((f"n{at}", *row[1:3], at, *row[4:]) for at, row in enumerate(_ROWS)),
+    _ROWS[0],
+]
+
+
+@pytest.mark.parametrize("ways", [1, 2, 3, 5, len(_MANY)])
+def test_the_sum_of_the_slices_fingerprints_is_the_wholes(ways: int) -> None:
+    """Flips if adding the fingerprints of the rows cut ``ways`` ways (with an empty slice among them, and the slices
+    added in reverse order) differs from the fingerprint of all the rows at once: a full held as pieces would show a
+    state fingerprint no copy holding its rows matches, every copy read as drifted."""
+    whole = _part(_MANY)
+    cuts = [round(at * len(_MANY) / ways) for at in range(ways + 1)]
+    slices = [whole.slice(start, stop - start) for start, stop in zip(cuts, cuts[1:], strict=False)]
+    slices.append(whole.slice(0, 0))
+    fingerprints = [rows_fingerprint(piece, _KINDS) for piece in slices]
+    assert sum(piece.num_rows for piece in slices) == len(_MANY)
+    assert fingerprint_sum(fingerprints) == rows_fingerprint(whole, _KINDS)
+    assert fingerprint_sum(list(reversed(fingerprints))) == rows_fingerprint(whole, _KINDS)
+
+
+def test_the_sum_of_one_slice_with_nothing_beside_it_is_its_own() -> None:
+    """Flips if one fingerprint alone, or beside an empty slice's, sums to anything but itself."""
+    whole = rows_fingerprint(_part(_ROWS), _KINDS)
+    assert fingerprint_sum([whole]) == whole
+    assert fingerprint_sum([rows_fingerprint(_part([]), _KINDS), whole]) == whole
+
+
+def test_fingerprints_of_other_columns_are_refused() -> None:
+    """Flips if fingerprints of other columns (a copy holding fewer) add as if their rows were comparable."""
+    some = rows_fingerprint(_part(_ROWS), _KINDS)
+    fewer = rows_fingerprint(_part(_ROWS).select(["name", "votes"]))
+    assert some.split("-")[0] != fewer.split("-")[0]
+    with pytest.raises(ValueError, match="other columns"):
+        fingerprint_sum([some, fewer])
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param("b2942aa7-337000-136b4254e1a789f18e6ae91cdc46e3dc", id="the per-row BLAKE2b format"),
+        pytest.param("f3:b2942aa7-5-136b4254e1a789f18e6ae91cdc46e3dc", id="a later format"),
+        pytest.param("f2:b2942aa7-5-136b", id="cut short"),
+    ],
+)
+def test_a_fingerprint_of_another_format_is_refused_by_the_sum(other: str) -> None:
+    """Flips if a fingerprint not of the current format adds into a sum: the state's fingerprint would be a value no
+    copy's own could ever match."""
+    with pytest.raises(ValueError, match="current format"):
+        fingerprint_sum([rows_fingerprint(_part(_ROWS), _KINDS), other])
+
+
+def test_no_fingerprints_are_refused() -> None:
+    """Flips if a sum of nothing answers a fingerprint: it would name no columns."""
+    with pytest.raises(ValueError, match="at least one"):
+        fingerprint_sum([])

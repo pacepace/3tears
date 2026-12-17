@@ -17,6 +17,7 @@ import gc
 import logging
 import socket
 import threading
+import weakref
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -35,6 +36,7 @@ from threetears.datasources.drivers.sync_bridge import AsyncSyncBridge
 from threetears.datasources.entities import DataSourceType
 
 from .helpers.driver_shims import RedshiftConnectionWithSocket
+from .helpers.executor_shims import keep_executor_work
 
 
 def _is_set_stmt_timeout(sql: str) -> bool:
@@ -381,6 +383,59 @@ class TestConstruction:
         gc.collect()
         await _wait_for(closed)
         conn.close.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_finalize_runs_while_executors_keep_their_work(
+        self,
+        redshift_config: RedshiftConnectionConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """an executor still holding its finished work does not keep the driver alive: one collection closes it."""
+        kept = keep_executor_work(monkeypatch)
+        conn = _build_mock_connection(fetchall_rows=[], description=[])
+        with patch(
+            "threetears.datasources.drivers.redshift_driver.redshift_connector.connect",
+            return_value=conn,
+        ):
+            driver = RedshiftDriver(redshift_config)
+            await driver.fetch("SELECT 1")
+        assert kept, "the fetch ran no work on an executor"
+        conn.close.assert_not_called()
+        del driver
+        gc.collect()
+        conn.close.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_failed_statement_kept_by_its_executor_does_not_keep_the_driver(
+        self,
+        redshift_config: RedshiftConnectionConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """a failed statement's error, still held by its executor, does not keep the driver alive."""
+        kept = keep_executor_work(monkeypatch)
+        conn = _build_mock_connection(fetchall_rows=[], description=[])
+
+        def _execute(sql: str, *args: Any) -> None:
+            if sql == "SELECT 1":
+                raise ProgrammingError("boom")
+
+        conn.recorded_cursor.execute.side_effect = _execute
+        with patch(
+            "threetears.datasources.drivers.redshift_driver.redshift_connector.connect",
+            return_value=conn,
+        ):
+            driver = RedshiftDriver(redshift_config)
+            failed = False
+            try:
+                await driver.fetch("SELECT 1")
+            except ProgrammingError:
+                failed = True
+        assert failed
+        assert kept, "the fetch ran no work on an executor"
+        gone = weakref.ref(driver)
+        del driver
+        gc.collect()
+        assert gone() is None
 
     @pytest.mark.asyncio
     async def test_finalize_drains_cache_added_after_init(
@@ -2226,3 +2281,40 @@ class TestRollbackOnError:
             # is the read-path fix, not an accident.
             assert conn.rollback.call_count == 2
             await driver.close()
+
+
+# ---------------------------------------------------------------------------
+# a statement's columns, from the result's description
+# ---------------------------------------------------------------------------
+
+
+class TestStatementColumns:
+    """:meth:`RedshiftDriver.statement_columns` answers the description of a result and takes no row."""
+
+    @pytest.mark.asyncio
+    async def test_a_statements_columns_come_from_its_description_and_no_row_is_taken(
+        self, redshift_config: RedshiftConnectionConfig
+    ) -> None:
+        """the statement runs as given, its columns are named and typed from the cursor's description and its row
+        description's modifiers, and neither ``fetchall`` nor ``fetchmany`` is called."""
+        conn = _build_mock_connection(description=[("state", 1043), ("share", 1700), ("at", 1114)])
+        cursor = conn.recorded_cursor
+        cursor.ps = {
+            "row_desc": [{"type_modifier": 2 + 4}, {"type_modifier": ((18 << 16) | 4) + 4}, {"type_modifier": -1}]
+        }
+        with patch(
+            "threetears.datasources.drivers.redshift_driver.redshift_connector.connect",
+            return_value=conn,
+        ):
+            driver = RedshiftDriver(redshift_config)
+            columns = await driver.statement_columns("SELECT * FROM s.t WHERE 1 = 0")
+            await driver.close()
+        assert [(c.name, c.type_name, c.precision, c.scale, c.length) for c in columns] == [
+            ("state", "character varying", None, None, 2),
+            ("share", "numeric", 18, 4, None),
+            ("at", "timestamp without time zone", None, None, None),
+        ]
+        sent = [c.args[0] for c in cursor.execute.call_args_list if c.args and not _is_open_setup_stmt(c.args[0])]
+        assert sent == ["SELECT * FROM s.t WHERE 1 = 0"]
+        cursor.fetchall.assert_not_called()
+        cursor.fetchmany.assert_not_called()

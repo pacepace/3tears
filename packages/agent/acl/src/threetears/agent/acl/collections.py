@@ -824,9 +824,9 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
         }
     )
     # v0.8.0 hygiene enrichment: ``date_added`` server default matches
-    # the platform DDL (test fixture line 171). Platform-managed --
-    # 3tears has no migration for this table; the FK to ``groups`` and
-    # the ``member_type`` CHECK constraint live in the platform DDL.
+    # the table DDL. The FK to ``groups`` and the ``member_type`` CHECK
+    # live in the DDL too: this package's migrations (v001, v012), or the
+    # host's own where the host creates the table.
     schema = TableSchema(
         name="group_members",
         write_generation=WRITE_GENERATION,
@@ -1503,10 +1503,10 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         }
     )
     # v0.8.0 hygiene enrichment: ``date_granted`` server default
-    # matches the platform DDL (test fixture line 200). Platform-
-    # managed table -- 3tears has no migration; FKs to ``roles`` /
-    # ``groups`` / ``namespaces`` and the ``scope_type`` CHECK live
-    # in the platform DDL.
+    # matches the table DDL. FKs to ``roles`` / ``groups`` /
+    # ``namespaces`` and the ``scope_type`` CHECK live in the DDL too:
+    # this package's migrations (v001, v012), or the host's own where
+    # the host creates the table.
     # v0.8.0 shard 04.6: bare-``id`` PK renamed to ``assignment_id``
     # to standardize on ``<entity>_id`` across all entity tables. The
     # rename happens at the platform DDL side (outside 3tears); the
@@ -1976,12 +1976,12 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         **Concurrency.** The lookup and the insert are two statements, and
         the race between them is not theoretical: every hub replica runs
         this at the same moment for the same tool manifest, and on the aibots
-        hub that left grants held twice (cobalt-dev, 2026-09-30). This
-        package declares no table, so it cannot put a unique index under the
-        natural key itself; the deploying application declares one (the
-        aibots hub's v121: ``(group_id, role_id, scope_namespace_id,
-        managed_by)`` for namespace scope, ``(group_id, role_id,
-        managed_by)`` for ``all``). Given that index, this method is
+        hub that left grants held twice (cobalt-dev, 2026-09-30). A unique
+        index under the natural key closes it: ``(group_id, role_id,
+        scope_namespace_id, managed_by)`` for namespace scope, ``(group_id,
+        role_id, managed_by)`` for ``all``. This package's v001 declares
+        both; a host that creates the table itself declares its own (the
+        aibots hub's v121). Given that index, this method is
         race-safe: the INSERT is ``ON CONFLICT DO NOTHING``, so the loser's
         insert is absorbed, and the loser reads the row that won -- by the
         natural key in EITHER partition, oldest first -- and answers
@@ -2005,8 +2005,10 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
 
         - ``"namespace"`` — ``scope_id`` is the namespace UUID
         - ``"all"`` — ``scope_id`` must be ``None``
-        - ``"type_customer"`` — not supported via this method (raises
-          ``ValueError``)
+        - ``"type_customer"`` and ``"subtree"`` — not supported via this
+          method (raises ``ValueError``); no unique index holds their
+          natural key, so they are written with ``create`` and
+          ``save_entity``
 
         the ``managed_by`` argument stamps provenance onto freshly-
         inserted rows. when the row already exists the existing
@@ -2037,7 +2039,7 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         """
         if scope_type not in ("namespace", "all"):
             raise ValueError(
-                f"unsupported scope_type for idempotent ensure: {scope_type}; use save_entity for type_customer scope",
+                f"unsupported scope_type for idempotent ensure: {scope_type}; use save_entity for type_customer and subtree scope",
             )
         if scope_type == "namespace" and scope_id is None:
             raise ValueError(
@@ -2512,7 +2514,8 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
     CRUD comes from the declarative :class:`TableSchema`; canonical
     lookup helpers (``find_by_id`` / ``get_by_name`` /
     ``find_by_type_and_customer`` / ``get_by_owner_and_customer`` /
-    ``list_ids_by_customer_and_type`` / ``page_ids``) stay here
+    ``list_ids_by_customer_and_type`` / ``list_ids_by_agent_and_type`` /
+    ``page_ids``) stay here
     because every rbac-consuming app needs to resolve namespace rows
     by these shapes during evaluator hydration / audit-snapshot
     composition. discovery JOINs that span app-specific tables live on
@@ -3383,6 +3386,45 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
                 self.l3_pool,
                 "namespaces",
                 by={"row_scope": "customer", "customer_id": customer_id, "namespace_type": namespace_type},
+                columns=("namespace_id",),
+                records=True,
+            )
+            result = [row["namespace_id"] for row in rows if row["namespace_id"] is not None]
+        return result
+
+    async def list_ids_by_agent_and_type(
+        self,
+        agent_id: UUID,
+        namespace_type: str,
+    ) -> list[UUID]:
+        """return the id of every namespace of ``namespace_type`` that ``agent_id`` owns (``owner_agent_id``).
+
+        read by the owner through ``idx_namespaces_owner_agent_id`` (owner_agent_id), so its cost is the agent's own
+        rows, never the type's: the hub's ``workspace-allow`` materializer asks which workspaces one agent owns, and
+        ``list_by_type`` + a filter on ``owner_agent_id`` read every workspace on the platform to answer it.
+
+        both partitions, each by key: a workspace an agent's token names is filed ``customer``, one from an
+        event of the old shape that names no customer is filed ``platform`` (``row_scope`` follows ``customer_id``),
+        and :meth:`rescope` moves a row between them. ids only, as :meth:`list_ids_by_customer_and_type`: the
+        caller compares them with the ids its grants are bound on, and no row is promoted into L1/L2.
+
+        :param agent_id: the owning agent
+        :ptype agent_id: UUID
+        :param namespace_type: namespace type discriminator (``workspace`` ...)
+        :ptype namespace_type: str
+        :return: the owned namespaces' ids, in no promised order; empty without an L3 pool
+        :rtype: list[UUID]
+        """
+        result: list[UUID] = []
+        if self.l3_pool is not None:
+            rows = await read_by(
+                self.l3_pool,
+                "namespaces",
+                by={
+                    "row_scope": AnyOf(_PAGED_SCOPES, cast=None),
+                    "owner_agent_id": agent_id,
+                    "namespace_type": namespace_type,
+                },
                 columns=("namespace_id",),
                 records=True,
             )

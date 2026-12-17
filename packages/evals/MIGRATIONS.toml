@@ -58,11 +58,58 @@
 # callers.
 
 [[release]]
+version = "0.97.1"
+since = "v0.97.0"
+summary = """
+A core fix only: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages. No public
+name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
 version = "0.97.0"
-since = "v0.96.3"
+since = "v0.96.7"
 summary = """
 The conversation request system, the turn line, written tool calls and the 0.97.0 contract step only. No public name
 of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.96.7"
+since = "v0.96.6"
+summary = """
+A nats hotfix only: reply routes leave for requests this process will never answer, and an unanswered request's route
+leaves once its time is up. No public name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.96.6"
+since = "v0.96.5"
+summary = """
+Core, epoch, nats, registry, mcp and agent-acl changes only (bounded pool waits, a failed request gets an answer, parked
+writes, keyed reads), plus scrape's link finding in a worker. In 3tears-evals, ``JobLeases`` takes its clock and its
+sleep from outside as keyword arguments whose defaults are what it used before. No public name of 3tears-evals moved
+or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.96.5"
+since = "v0.96.4"
+summary = """
+A core copy-start fix only (a part's inode and device are carried unsigned). No public name of 3tears-evals moved or
+was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.96.4"
+since = "v0.96.3"
+summary = """
+Core copy-follower, full-sweep and keyed-read fixes only. No public name of 3tears-evals moved or was removed, and no
+judge wording changed.
 """
 notes = []
 

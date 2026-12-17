@@ -37,7 +37,7 @@ named for the test process that started it. A batch killed at its timeout leaves
 in the person's long-lived pool container, so every start first sweeps the directories of owners
 that are gone: it kills the servers each recorded (only while the pid still names the same process)
 and removes the directory. The test process also raises its own soft limit on open files, which the
-servers inherit: one pool host's is 1,024.
+servers inherit: one pool host's is 1,024 (:mod:`threetears.core.testing.open_files`).
 
 **Missing services.** :func:`require_services` is the one gate: a test that cannot get its service
 skips, unless ``THREETEARS_REQUIRE_SERVICES=1`` (the pool's integration suite), where it fails,
@@ -54,7 +54,6 @@ import importlib.util
 import json
 import os
 import re
-import resource
 import secrets
 import shutil
 import signal
@@ -75,6 +74,7 @@ import asyncpg
 import pytest
 
 from threetears.core.testing.containers import check_docker_available, stagger_container_start
+from threetears.core.testing.open_files import raise_open_files
 from threetears.observe import contain, get_logger
 
 if TYPE_CHECKING:
@@ -171,8 +171,6 @@ def _own_store(config: str, store: Path) -> tuple[str, bool]:
 
 _NATS_TAG = re.compile(r"(?:docker\.io/)?(?:library/)?nats:(\d+\.\d+\.\d+)(?:-alpine)?")
 
-#: the soft open-files limit a process-mode service start raises this process to (and its servers inherit)
-_OPEN_FILES = 65536
 #: attempts at a free port before a Postgres start gives up, when another process keeps taking the one picked
 _PORT_ATTEMPTS = 5
 _START_TIMEOUT_S = 60.0
@@ -273,18 +271,6 @@ def _start_time(pid: int) -> str | None:
     if fields[0] in ("Z", "X"):
         return None
     return fields[19]
-
-
-def _raise_open_files() -> None:
-    """raise this process's soft open-files limit, which the servers it starts inherit.
-
-    :return: None
-    :rtype: None
-    """
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    want = _OPEN_FILES if hard == resource.RLIM_INFINITY else min(hard, _OPEN_FILES)
-    if soft != resource.RLIM_INFINITY and soft < want:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
 
 
 def _remove_tree(path: Path) -> None:
@@ -432,7 +418,8 @@ def _service_dir(kind: str) -> Path:
     :return: the new directory
     :rtype: Path
     """
-    _raise_open_files()
+    # the servers it starts inherit this process's limit (threetears.core.testing.open_files)
+    raise_open_files()
     with _STATE.lock:
         _own_service_root()
         if _STATE.owner is None or _STATE.owner_pid != os.getpid():
@@ -599,14 +586,17 @@ def _free_port() -> int:
 
 
 def _postgres_major(image: str) -> int:
-    """the Postgres major an image tag names: ``pgvector/pgvector:pg16`` and ``postgres:16-alpine`` are 16.
+    """the Postgres major an image tag names: ``pgvector/pgvector:pg16``, ``pgvector/pgvector:1.0.0-pg16@sha256:...``
+    and ``postgres:16-alpine`` are 16.
 
     :param image: the image the test asked for
     :ptype image: str
     :return: the major
     :rtype: int
     """
-    found = re.fullmatch(r"(?:[\w.-]+/)*(?:postgres|pgvector):(?:pg)?(\d+)(?:[.-][\w.-]*)?", image)
+    found = re.fullmatch(
+        r"(?:[\w.-]+/)*(?:postgres|pgvector):(?:[\d.]+-)?(?:pg)?(\d+)(?:[.-][\w.-]*)?(?:@sha256:[0-9a-f]{64})?", image
+    )
     if found is None:
         pytest.fail(
             f"process-mode Postgres stands in for postgres:<major> and pgvector/pgvector:pg<major> images; "
