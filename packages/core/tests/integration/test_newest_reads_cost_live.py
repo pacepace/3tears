@@ -337,3 +337,119 @@ async def test_a_listing_s_pages_and_a_prefix_batch_read_their_range_alone(
         batched += read
     _log.warning("prefix batch of %d versions: %d rows read in %d statements", scope, batched, len(sent))
     assert batched <= scope * 1.02 + len(sent) * past + 50, batched
+
+
+class _Answered(_Recorder):
+    """a :class:`_Recorder` that also keeps, for each statement, the rows it answered and the keys among them."""
+
+    def __init__(self, conn: Any) -> None:
+        super().__init__(conn)
+        self.answered: list[tuple[int, int]] = []
+
+    async def fetch(self, query: str, *params: Any) -> list[Any]:
+        rows = await super().fetch(query, *params)
+        if "DISTINCT ON" in query:
+            self.answered.append((len(rows), len({(row["state"], row["id"]) for row in rows})))
+        return rows
+
+
+@pytest.mark.parametrize("markers", [2, 3])
+async def test_a_scope_under_markers_reads_its_versions_once_a_row_a_key(
+    measured: tuple[Any, ModuleType, bool], markers: int
+) -> None:
+    """Flips if a listing's pages or a prefix read (a fold recovery's read) of a scope whose every key two or three
+    newer run markers hide answers a row a marker in place of a row a key (621 keys answered as 1,242, over the rail's
+    1,000-row cap: the local replay's start-up recovery, 2026-12), if their rows read grow with the markers (a re-read
+    of the markers a row, a SubPlan), or if a key written again after the markers is not read live.
+
+    Night size: a national table's one scope of 3,333 keys (the replay's held 3,115), five keys changed after the
+    markers. Rows read are the scope's versions about once, plus the table's markers once a statement on YugabyteDB
+    (PostgreSQL's count names the versioned table's scans alone)."""
+    conn, script, yugabyte = measured
+    vars(script).update(KEYS_A_SCOPE=3_200)
+    await script.load(conn, 1, _ROWS, yugabyte)
+    name = f"{script.SCHEMA}.{script.table_name(1)}"
+    register_versioned_table(script.declaration(1))
+    scope_keys = int(await conn.fetchval(f"SELECT count(*) FROM {name} WHERE state = 's000'"))
+    assert scope_keys > 3_115
+    for epoch in range(1, markers + 1):
+        await conn.execute(f"INSERT INTO {script.SCHEMA}.{script.MARKERS} VALUES ($1, 's000', 's000', $2)", name, epoch)
+    changed = [3, 1_100, 2_200, 3_000, 3_100]
+    await conn.execute(
+        f"INSERT INTO {name} (state, id, epoch, v, gone, payload) "
+        f"SELECT 's000', i, {markers + 1}, 1, false, 'x' FROM unnest($1::bigint[]) AS i",
+        changed,
+    )
+    table_markers = int(
+        await conn.fetchval(f"SELECT count(*) FROM {script.SCHEMA}.{script.MARKERS} WHERE table_name = $1", name)
+    )
+    scope = scope_keys + len(changed)
+    listing = _Answered(conn)
+    listed: list[int] = []
+    cursor = None
+    while True:
+        page = await keyset_page(
+            listing,
+            name,
+            columns=["state", "id", "v"],
+            by={"state": "s000"},
+            order=[Sort("id", cast="bigint")],
+            limit=1_000,
+            cursor=cursor,
+        )
+        listed += [int(row["id"]) for row in page.rows]
+        if page.next_cursor is None:
+            break
+        cursor = page.next_cursor
+    prefix = _Answered(conn)
+    rows = await read_keyed(
+        prefix, name, keys=KeyBatch(("state",), [["s000"]], ("text",)), columns=["state", "id", "v"]
+    )
+    assert listed == changed
+    assert sorted(int(row["id"]) for row in rows) == changed
+    for reader in (listing, prefix):
+        # one row a key, so a page of 1,000 keys answers 1,000 rows: never one a marker
+        assert all(answered == keys for answered, keys in reader.answered), reader.answered
+        assert all(answered <= 1_001 for answered, _ in reader.answered), reader.answered
+    statements = [(sql, params) for sql, params in listing.sent if "DISTINCT ON" in sql]
+    assert len(statements) > 1, listing.sent
+    hidden, plans = await _listing_read(conn, script, statements, yugabyte)
+    # the same statements with the scope's markers gone: what the markers alone add to the rows read
+    await conn.execute(f"DELETE FROM {script.SCHEMA}.{script.MARKERS} WHERE table_name = $1 AND scope = 's000'", name)
+    bare, _ = await _listing_read(conn, script, statements, yugabyte)
+    _log.warning(
+        "listing of %d versions in %d statements: %d rows read under %d markers (%d of the table), %d with none",
+        scope,
+        len(statements),
+        hidden,
+        markers,
+        table_markers,
+        bare,
+    )
+    # the markers are read once a statement (YugabyteDB's count names them; PostgreSQL's names the versioned table's
+    # scans alone): never once a row, a key or a width of prefix
+    marks = table_markers if yugabyte else 0
+    assert hidden <= bare + len(statements) * marks, (hidden, bare, plans[0])
+    # each version about once: give or take the key past each statement, YugabyteDB's one storage request past a
+    # LIMIT, and one page's worth (at one version a key PostgreSQL may plan a statement near the scope's end as a sort
+    # of the rest of the scope: 1,335 rows read for 999 keys, measured 2026-12-10, the inner relation's own plan)
+    past = 1_024 if yugabyte else 1
+    if hidden > scope * 1.02 + len(statements) * (past + marks) + 1_001 + 50:
+        raise AssertionError(f"{hidden} rows read for {scope} in {len(statements)} statements; page 1:\n{plans[0]}")
+
+
+async def _listing_read(
+    conn: Any, script: ModuleType, statements: list[tuple[str, tuple[Any, ...]]], yugabyte: bool
+) -> tuple[int, list[str]]:
+    """the rows ``statements`` read (each explained under a fill page's bounds), and each one's plan; refused when a
+    plan judges anything a row at a time (a SubPlan)."""
+    read = 0
+    plans: list[str] = []
+    for sql, params in statements:
+        plan = await _explained(conn, script, sql, params, yugabyte, text=True, batch=False)
+        assert "SubPlan" not in plan, plan
+        plans.append(plan)
+        read += script.rows_read(
+            await _explained(conn, script, sql, params, yugabyte, text=False, batch=False), yugabyte
+        )
+    return read, plans

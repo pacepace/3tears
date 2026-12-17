@@ -28,6 +28,7 @@ from threetears.core.backends.broker_generation import (
     stamp_fields,
 )
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
+from threetears.core.collections.owed_holds import OWED_FILES_TABLE
 from threetears.core.collections.epoch_change import (
     ChangedRow,
     EpochChange,
@@ -175,6 +176,10 @@ async def test_quiet_cleanup_clears_a_stamped_tables_gone_rows_and_records_its_p
         f"CREATE TABLE {CLEANUP_PROGRESS_TABLE} (table_name VARCHAR, scope VARCHAR, cleaned_to BIGINT, "
         "PRIMARY KEY (table_name, scope))"
     )
+    db.execute(
+        f"CREATE TABLE {OWED_FILES_TABLE} (table_name VARCHAR, s_min BIGINT, file VARCHAR, s_max BIGINT, "
+        "PRIMARY KEY (table_name, s_min, file))"
+    )
     pool = _Marked(db)
     done = await _quiet(pool, 100).clean()
     assert done.finished and done.removed == 3
@@ -198,6 +203,10 @@ async def test_quiet_cleanup_keeps_a_stamped_tables_newest_reset_marker(db: duck
     db.execute(
         f"CREATE TABLE {CLEANUP_PROGRESS_TABLE} (table_name VARCHAR, scope VARCHAR, cleaned_to BIGINT, "
         "PRIMARY KEY (table_name, scope))"
+    )
+    db.execute(
+        f"CREATE TABLE {OWED_FILES_TABLE} (table_name VARCHAR, s_min BIGINT, file VARCHAR, s_max BIGINT, "
+        "PRIMARY KEY (table_name, s_min, file))"
     )
     db.execute(f"CREATE TABLE {RUN_MARKERS_TABLE} (table_name TEXT, scope TEXT, prefix TEXT, epoch BIGINT)")
     for epoch in (10, 20):
@@ -307,6 +316,10 @@ async def test_a_change_log_gate_pauses_on_a_heard_record_and_resumes_when_quiet
     db.execute(
         f"CREATE TABLE {CLEANUP_PROGRESS_TABLE} (table_name VARCHAR, scope VARCHAR, cleaned_to BIGINT, "
         "PRIMARY KEY (table_name, scope))"
+    )
+    db.execute(
+        f"CREATE TABLE {OWED_FILES_TABLE} (table_name VARCHAR, s_min BIGINT, file VARCHAR, s_max BIGINT, "
+        "PRIMARY KEY (table_name, s_min, file))"
     )
     loop = asyncio.get_running_loop()
     timers = _Timers(loop.call_later)
@@ -425,6 +438,10 @@ def _change_log_cleanup(
     db.execute(
         f"CREATE TABLE {CLEANUP_PROGRESS_TABLE} (table_name VARCHAR, scope VARCHAR, cleaned_to BIGINT, "
         "PRIMARY KEY (table_name, scope))"
+    )
+    db.execute(
+        f"CREATE TABLE {OWED_FILES_TABLE} (table_name VARCHAR, s_min BIGINT, file VARCHAR, s_max BIGINT, "
+        "PRIMARY KEY (table_name, s_min, file))"
     )
     heard = _HeardLog()
     pool = _Advancing(db, _RecordingLog(heard), heard, load_beside=load_beside)

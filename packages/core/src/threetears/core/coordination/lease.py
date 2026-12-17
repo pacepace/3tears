@@ -64,10 +64,13 @@ from uuid import uuid7
 
 from threetears.core.serialization import deserialize_from_json, json_datetime, serialize_to_json
 from threetears.core.sync import run as run_sync
-from threetears.nats.errors import LockLossReason
+from threetears.nats.errors import KvError, LockLossReason
+from threetears.nats.subject_permissions import POD_STATE_BUCKET
 from threetears.observe import contain, get_logger
 
+from threetears.core.collections.l2_degrade import degrade_l2
 from threetears.core.coordination._owner_scope import owner_scoped_key, validated_key_scope
+from threetears.core.coordination.pod_state import PodStateBucket
 
 if TYPE_CHECKING:
     # From the submodule, not the package: these three are Protocols that
@@ -84,6 +87,7 @@ __all__ = [
     "LeaseLost",
     "LeaseTimeout",
     "LeaseUnavailable",
+    "RELEASED_MARKER_TTL",
     "SyncHeldLease",
 ]
 
@@ -103,7 +107,17 @@ RENEWAL_ANSWER_WAIT_SECONDS: Final[float] = 10.0
 #: landed when it starts, and an acquire that lands on the key before it lapses replaces it. Long
 #: enough for an acquire racing the release (a create that finds the marker and swaps against its
 #: revision) to finish against it; short enough that a bucket holds a few seconds of releases at most.
-_RELEASED_MARKER_TTL: Final[timedelta] = timedelta(seconds=5)
+#: The same lifetime serves every key a holder removes from that bucket when the thing it names ends (a writer's
+#: or a copy's beat on a clean stop, or removed by the recovery once stale): those keys carry a process id, so each
+#: removal's marker was a key no one writes again, kept until the hub's next start swept it.
+RELEASED_MARKER_TTL: Final[timedelta] = timedelta(seconds=5)
+
+#: the name this module's own release reads it by
+_RELEASED_MARKER_TTL: Final[timedelta] = RELEASED_MARKER_TTL
+
+#: the ``table`` label a pod-state bucket that cannot be opened is counted under (``threetears_l2_degraded_total``),
+#: the one :mod:`~threetears.core.coordination.pod_state` counts its own failed carries and removals under
+_POD_STATE_SCOPE: Final = "pod_state"
 
 #: why a held lease was lost (:attr:`HeldLease.lost_reason`): the one vocabulary
 #: :func:`~threetears.core.coordination.nats_distributed_lock` reports too, so it is that enum, under the name
@@ -164,6 +178,21 @@ class LeaseHolding:
 
     holder: str
     acquired_at: datetime
+
+    @classmethod
+    def of(cls, value: bytes) -> LeaseHolding | None:
+        """who holds a lease, read from its stored entry's value -- what a watcher of the key is pushed. A renewal
+        keeps both fields, so a watcher tells a renewal (the same holding) from a new holder by comparing them. The
+        entry's expiry is not judged: a watcher learns a holding ended by the key's removal (a release, or the server
+        expiring it under ``expire_entries``).
+
+        :param value: the stored value
+        :ptype value: bytes
+        :return: the holding, or ``None`` when the value is not an entry a lease wrote
+        :rtype: LeaseHolding | None
+        """
+        envelope = _decoded_envelope(value)
+        return None if envelope is None else cls(holder=envelope.holder, acquired_at=envelope.date_acquired)
 
 
 @dataclass
@@ -476,6 +505,8 @@ class HeldLease:
         """
         loop = asyncio.get_running_loop()
         self._handle = handle
+        # the revision the entry got when this holding began, kept as renewals move the handle's on (holding)
+        self._holding = handle.revision
         self._retake = retake
         self._name = name
         self._renew_failure_level = renew_failure_level
@@ -499,6 +530,19 @@ class HeldLease:
         if holds is not None:
             holds.started()
             self._renewal.add_done_callback(lambda _task: holds.finished())
+
+    @property
+    def holding(self) -> int:
+        """this holding's number: the KV revision the lease's entry got when it was taken. Renewals keep it. Every
+        later holding's number is above it, by this pod or another, since a KV revision is the bucket's stream
+        sequence, raised by every write to the bucket: a fencing number that needs no clock (decision 61 of the pod
+        delta files' design: a writer's rounds of an older holding are refused their publish). If the bucket is ever
+        recreated, its sequence starts again.
+
+        :return: the number
+        :rtype: int
+        """
+        return self._holding
 
     @property
     def held(self) -> bool:
@@ -971,6 +1015,9 @@ class KVLease:
         self._create_if_missing = create_if_missing
         self._bucket: "KvBucketLike | None" = bucket
         self._bucket_lock = asyncio.Lock()
+        # the bucket the state kept beside the leases lives in (``state_bucket``), decided once
+        self._state: "KvBucketLike | None" = None
+        self._state_lock = asyncio.Lock()
         self._expire_entries = expire_entries
         self._released_marker_ttl = released_marker_ttl
         self._holds = _Holds()
@@ -994,6 +1041,18 @@ class KVLease:
         :rtype: str
         """
         return self._pod_id
+
+    @property
+    def expires_entries(self) -> bool:
+        """whether every entry is written with a NATS per-key TTL equal to the lease's (``expire_entries``), so a
+        holder that stops renewing loses the KEY at the server, and a watcher of the key hears it go (with the
+        bucket's limit markers on). A primitive whose readers watch its keys refuses a lease without it
+        (:class:`threetears.core.collections.cut_claims.CutClaims`).
+
+        :return: True when entries expire at the server
+        :rtype: bool
+        """
+        return self._expire_entries
 
     @staticmethod
     def _default_bucket_name() -> str:
@@ -1036,6 +1095,63 @@ class KVLease:
         :rtype: KvBucketLike
         """
         return await self._ensure_bucket()
+
+    async def state_bucket(self) -> "KvBucketLike":
+        """the bucket the file sets' lasting state kept beside these leases lives in (landed notes, set positions,
+        failed cuts' records: :mod:`~threetears.core.coordination.pod_state`), its keys led by :meth:`stored_key` as
+        the leases' are. Decided once, at the first call, and said in one log line; a consumer calls it as it starts,
+        so the one bind it may wait on is never on a pass.
+
+        - A lease on the platform's shared ``leases`` bucket, opened through its client: the platform's
+          ``pod-state`` bucket (:data:`~threetears.nats.subject_permissions.POD_STATE_BUCKET`), read through to
+          ``leases`` while pods move over (:class:`~threetears.core.coordination.pod_state.PodStateBucket`), opened as
+          the lease opens its own (bind only when the lease binds only).
+        - The same, where ``pod-state`` cannot be bound (absent: a hub that does not declare it yet; or refused: one
+          that does not grant it): the lease's own bucket, for this lease's life, as before the bucket existed.
+        - A lease on any other bucket, or handed its bucket: the lease's own bucket; nothing else is opened.
+
+        :return: the bucket the state is kept in
+        :rtype: KvBucketLike
+        """
+        if self._state is None:
+            async with self._state_lock:
+                if self._state is None:
+                    self._state = await self._opened_state()
+        return self._state
+
+    async def _opened_state(self) -> "KvBucketLike":
+        """open the bucket :meth:`state_bucket` answers (its docstring says which), once.
+
+        :return: the bucket
+        :rtype: KvBucketLike
+        """
+        leases = await self._ensure_bucket()
+        state: "KvBucketLike" = leases
+        if self._client is not None and self._bucket_name == self._default_bucket_name():
+            try:
+                opened = await self._client.kv_bucket(
+                    name=POD_STATE_BUCKET, history=1, create_if_missing=self._create_if_missing
+                )
+            except KvError as exc:
+                # the hub does not declare (or grant) the bucket yet: the state stays where it was, for this lease's
+                # life, counted and said here (degrade_l2: threetears_l2_degraded_total{table="pod_state",op="open"});
+                # the next start looks again
+                degrade_l2(
+                    exc,
+                    table=_POD_STATE_SCOPE,
+                    op="open",
+                    what=f"pod state: no {POD_STATE_BUCKET} bucket for this process; its file-set state stays in "
+                    f"{self._bucket_name} for its life, as before; a restart after the hub declares it moves it over",
+                )
+            else:
+                state = PodStateBucket(opened, leases, marker_ttl=self._released_marker_ttl)
+                log.info(
+                    "pod state: file-set state is written to %s and read there first, then from %s",
+                    POD_STATE_BUCKET,
+                    self._bucket_name,
+                    extra={"extra_data": {"bucket": POD_STATE_BUCKET, "read_through": self._bucket_name}},
+                )
+        return state
 
     async def holder(self, key: str) -> str | None:
         """who holds the lease named ``key`` now, without contending for it.
@@ -1583,7 +1699,10 @@ class KVLease:
         if revision <= 0:
             # no revision proves the entry is this handle's own (one of its holder's other handles may
             # have taken the key since): an unfenced removal could take a successor's lease, so the
-            # entry is left to lapse by its TTL
+            # entry is left to lapse by its TTL. With ``expire_entries`` it lapses AT THE SERVER (its
+            # per-key TTL), and a watcher of the key hears it go by the bucket's MaxAge marker: a cut's
+            # claim released this way is heard ended by every replica that skipped it (cut_claims,
+            # landed_cuts). Without it the key stays until another holder reclaims it
             log.info(
                 "KVLease: the release of %s holds no revision to fence its delete on; it is left to lapse by its TTL",
                 handle.key,
@@ -1600,7 +1719,8 @@ class KVLease:
         deleted = await bucket.delete(key=handle.key, revision=revision, marker_ttl=self._released_marker_ttl)
         if not deleted:
             # a write landed after the read: another holder's, or a renewal of this one's that is not
-            # recognisably its own -- either way not provably this holder's to delete
+            # recognisably its own -- either way not provably this holder's to delete. Left to lapse,
+            # and with ``expire_entries`` it lapses at the server and is heard, as the release above
             log.info(
                 "KVLease: the entry %s moved on before its release could delete it; it is left to lapse by its TTL",
                 handle.key,

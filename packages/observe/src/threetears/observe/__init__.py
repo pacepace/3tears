@@ -25,6 +25,7 @@ from threetears.observe.containment import ContainedLevel, contain, contained, f
 from threetears.observe.erasure import ANONYMIZED_MARKER
 from threetears.observe.frozen_weak import FrozenWeakKeys, FrozenWeakSet, FrozenWeakValues
 from threetears.observe.periodic import NextDelay, PeriodicTask, TickResult
+from threetears.observe.progress_watch import ProgressWatch
 from threetears.observe.health import HealthCheck, HealthServer, HealthTier
 from threetears.observe.call_metrics import CallMetrics
 from threetears.observe.inflight import InflightRequestsGauge
@@ -60,6 +61,7 @@ __all__ = [
     "InflightRequestsGauge",
     "NextDelay",
     "PeriodicTask",
+    "ProgressWatch",
     "ThreeTearsLogger",
     "TickResult",
     "WeakBuildOnce",

@@ -1774,8 +1774,13 @@ async def _flush_cell_cassettes(host: EvalHost, cell: CassetteCell) -> None:
     """
     cell.close()
     flushing = asyncio.ensure_future(run_blocking(host.blocking_executor, cell.flush))
-    cancelled = await wait_through_cancellation(flushing)
-    flushing.result()
+    try:
+        cancelled = await wait_through_cancellation(flushing)
+        flushing.result()
+    finally:
+        # it holds the flush's error, which raises through this frame: let go, or error -> traceback -> this frame ->
+        # future -> error is a cycle only a full collection frees, with every local of every frame in it
+        del flushing
     if cancelled:
         raise asyncio.CancelledError
 

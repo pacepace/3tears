@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Final
 from threetears.core.collections.delta_files import _DELTA_FILES_DIR_ENV, _fsync_directory
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     from threetears.core.collections.schema_backed import TableSchema
@@ -58,7 +59,7 @@ _START_CHECKS = counter(
 _RULE: Final = "=" * 100
 
 
-class DeltaFilesDirectoryError(RuntimeError):
+class DeltaFilesDirectoryError(PicklesWhole, RuntimeError):
     """the delta files' directory a process needs is not usable: it must not start.
 
     :ivar tables: the tables that opt in to delta files and need it

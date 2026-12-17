@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
+import math
 import pickle
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures.process import BrokenProcessPool
@@ -30,7 +32,7 @@ duckdb = pytest.importorskip("duckdb")
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
 import threetears.core.collections.copy_rail as copy_rail  # noqa: E402
-from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS, as_the_pool  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
@@ -46,6 +48,7 @@ from threetears.core.collections.copy_key_work import (  # noqa: E402
 )
 from threetears.core.collections.copy_lane import ApplyLane  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
+from threetears.core.collections.copy_reads import lookup_casts  # noqa: E402
 from threetears.core.collections.copy_queries import CopyQueries  # noqa: E402
 from threetears.core.collections.copy_stages import SharedCopyStages  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
@@ -503,9 +506,10 @@ def _answer_bytes(volume: Path, store: SharedArrowStore, count: int) -> int:
     name = write_delta_file(volume, delta, f"size-{count}")
     keys = pa.table({"state": pa.array(["VA"] * count, pa.string()), "geo_id": pa.array([str(g) for g in geos])})
     pairs = pa.table({"__epoch": pa.array(["inc:2"] * count, pa.string()), "__at": pa.array(geos, pa.int64())})
-    plan = epoch_plan_job(ipc_bytes(pairs), count)
+    plan = as_the_pool(epoch_plan_job, ipc_bytes(pairs), count)
     slot = merged_slot_plain(store.reserve_pieces(MERGED_PIECE_BYTES))
-    answer = merged_job(
+    answer = as_the_pool(
+        merged_job,
         _KEYED,
         key,
         frozenset(),
@@ -515,6 +519,9 @@ def _answer_bytes(volume: Path, store: SharedArrowStore, count: int) -> int:
         (("inc:2", name),),
         (),
         str(volume),
+        b"",
+        None,
+        b"",
         b"",
         (slot, _PAGE, None, b"", None),
     )
@@ -590,6 +597,84 @@ async def test_the_held_rows_are_read_in_the_copys_worker(_volume: Path, monkeyp
     assert typed == [], "the serving process typed a pass's held rows"
 
 
+async def _staged_notes(shared: SharedCopy, volume: Path, label: str, geos: Sequence[int], emptied: bool) -> list[Any]:
+    """each merged row's note, in key order, of a staged merge (the worker reading the copy's rows of ``geos`` off the
+    leased version) of a file that sets VA's ``geos``' votes alone, the table emptied for a reset or not."""
+    key = _KEYS[_KEYED]
+    table = next(each for each in _TABLES if each.name == _KEYED)
+    delta = TableDelta(name=_KEYED, types=_TYPES[_KEYED], key=key)
+    delta.arrow(_rows(_KEYED, "VA", geos, 500, None), [*key, "votes"])
+    name = await asyncio.to_thread(write_delta_file, volume, delta, label)
+    count = len(geos)
+    keys = pa.table({"state": pa.array(["VA"] * count, pa.string()), "geo_id": pa.array([str(g) for g in geos])})
+    pairs = pa.table(
+        {"__epoch": pa.array(["inc:9"] * count, pa.string()), "__at": pa.array(list(range(count)), pa.int64())}
+    )
+    plan = as_the_pool(epoch_plan_job, ipc_bytes(pairs), count)
+    lease = await asyncio.to_thread(shared.copy.merged_rows_version)
+    slot = await asyncio.to_thread(shared.copy.merged_rows_slot)
+    try:
+        wait, *_ = await COPY_WORKERS.run(
+            merged_job,
+            _KEYED,
+            key,
+            frozenset(),
+            ipc_bytes(keys),
+            ipc_bytes(_SCHEMAS[_KEYED].empty_table()),
+            plan,
+            (("inc:9", name),),
+            (),
+            str(volume),
+            b"",
+            None,
+            b"",
+            b"",
+            (slot, _PAGE, None, b"", None),
+            (slot[0], lease.version.name, lookup_casts(table, key), (), emptied),
+        )
+    except BaseException:
+        await asyncio.to_thread(shared.copy.discard_merged_rows, slot)
+        raise
+    finally:
+        await asyncio.to_thread(lease.release)
+    assert wait is None, wait
+    segment = shared.store.claim(merged_slot_of(slot))
+    assert segment is not None
+    try:
+        rows = pa.concat_tables(merged_rows_files(segment.tables)).sort_by([("geo_id", "ascending")])
+        assert rows.column("geo_id").to_pylist() == list(geos)
+        notes: list[Any] = rows.column("note").to_pylist()
+        return notes
+    finally:
+        segment.close()
+
+
+async def test_a_table_emptied_for_a_reset_merges_onto_none_of_its_old_rows(_volume: Path) -> None:
+    """Flips if the worker's read of the copy's rows on the staged route (``merged_job``'s ``held_at``) merges a table
+    the change empties for a reset onto the rows the leased version still holds: a reset's keys merge onto nothing,
+    as ``CopyFollower._held_arrow`` rules for the other route (``copy_key_work.holds_no_row``). The file sets votes
+    alone, so a key merged onto its old row keeps the old note; onto nothing, its note is null."""
+    shared = await asyncio.to_thread(SharedCopy, list(_TABLES), rules=dict(_RULES))
+    follower, _, log, scopes = await asyncio.to_thread(_built, shared, COPY_WORKERS)
+    night = _Night(_volume, log, "emptied")
+    geos = list(range(10))
+    try:
+        follower.register()
+        await shared.started()
+        await follower.warm()
+        assert await follower.catch_up()
+        await asyncio.to_thread(night.upserts, "VA", range(10), 10, "old", ("state", "votes", "note"))
+        scopes.commit("state:VA")
+        assert await follower.catch_up()
+        # the same merge, the table not emptied: each key keeps its old row's note (the read does reach them)
+        assert await _staged_notes(shared, _volume, "kept", geos, emptied=False) == ["old"] * len(geos)
+        # emptied for a reset: none of the old rows is merged onto
+        assert await _staged_notes(shared, _volume, "reset", geos, emptied=True) == [None] * len(geos)
+    finally:
+        follower.stop()
+        await shared.close()
+
+
 class _Measured(ProcessWorkers):
     """the copy's worker (the shared one), each merge's hand-off measured as it is pickled to the worker."""
 
@@ -640,6 +725,46 @@ async def test_the_merges_hand_off_holds_no_held_row(_volume: Path) -> None:
     few = await _handed_bytes(_volume, "held-a", 1_000)
     many = await _handed_bytes(_volume, "held-b", _PASS)
     assert abs(many - few) < 4_096, (few, many)
+
+
+async def test_the_pass_line_says_what_the_workers_read_of_the_held_rows_probed(
+    _volume: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the pass's line (``stage_sources.held_read``) does not say the parts the merge worker searched for a
+    pass's held rows and the rows it probed, or if those rows grow with the copy's kept rows (both states' 1,500 a
+    table) past the change's binary searches. Why (dev replay 8, 2026-12-11): the stage grew with the rows the copy
+    keeps, its held read hashing the whole table, and the line could not say so."""
+    shared = await asyncio.to_thread(SharedCopy, list(_TABLES), rules=dict(_RULES))
+    follower, _, log, scopes = await asyncio.to_thread(_built, shared, COPY_WORKERS)
+    night = _Night(_volume, log, "held-read")
+    changed = 10
+    try:
+        follower.register()
+        await shared.started()
+        await follower.warm()
+        assert await follower.catch_up()
+        for state in ("VA", "IL"):
+            await asyncio.to_thread(night.upserts, state, range(_GEOS), 10, "first", ("state", "votes", "note"))
+            scopes.commit(f"state:{state}")
+        assert await follower.catch_up()
+        await asyncio.to_thread(night.upserts, "VA", range(changed), 20, "again", ("state", "votes"))
+        scopes.commit("state:VA")
+        with caplog.at_level(logging.INFO, logger=copy_follower.__name__):
+            assert await follower.catch_up()
+        lines = [record for record in caplog.records if record.getMessage() == "copy follower pass applied"]
+        assert lines, "no pass line"
+        read = lines[-1].extra_data["stage_sources"]["held_read"]  # type: ignore[attr-defined]
+        # three reads, each of VA's part alone: the keyed table's held rows, the rowed table's held rows and its key
+        # and scope columns. Each key a binary search of a 1,500-row part, plus the rowed table's locator values
+        # searched over its two locator parts; never the 3,000 rows a table keeps
+        searched = changed * (math.ceil(math.log2(_GEOS + 1)) + 1)
+        bound = 3 * searched + 2 * changed * 2 * (math.ceil(math.log2(2)) + 1)
+        assert read["parts"] == 3, read
+        assert read["unordered_parts"] == 0, read
+        assert 0 < read["rows_probed"] <= bound, (read, bound)
+    finally:
+        follower.stop()
+        await shared.close()
 
 
 class _Ends(ProcessWorkers):

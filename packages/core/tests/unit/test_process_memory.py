@@ -1,6 +1,6 @@
 """A process's own memory report (:mod:`threetears.core.process_memory`): its buckets read from a fake ``/proc``, the
-high-water between reports, the job named, the buckets it cannot read absent, its thread stopped on close, never on
-an event loop; and a real pool's worker reporting under its pool's role."""
+high-water between reports, the job named, the buckets it cannot read absent, its thread stopped on close (and on an
+awaited ``aclose``, off the loop), never on an event loop; and a real pool's worker reporting under its pool's role."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import asyncio
 import functools
 import itertools
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -189,6 +190,90 @@ def test_a_report_never_runs_on_an_event_loop() -> None:
 
     with pytest.raises(RuntimeError, match="event loop"):
         asyncio.run(on_loop())
+
+
+# parity-exempt: stands in for one function (the reporter's ``read``), held mid-read until the test lets it go
+class _HeldProc(_FakeProc):
+    """a fake ``/proc`` whose reads, once ``hold`` is set, wait until ``release`` is set (at most 5 s): a sample in
+    flight when the reporter is closed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hold = threading.Event()
+        self.reading = threading.Event()
+        self.release = threading.Event()
+        self.released = False
+
+    def read(self, path: str) -> str:
+        """
+        :param path: the file
+        :ptype path: str
+        :return: its text, once let go while held
+        :rtype: str
+        """
+        if self.hold.is_set():
+            self.reading.set()
+            self.released = self.release.wait(timeout=5) or self.released
+        return super().read(path)
+
+
+def _held_reporter(proc: _HeldProc) -> tuple[MemoryReporter, threading.Thread]:
+    """a started reporter reading ``proc``, and its thread (the one ``memory-report`` thread its start added).
+
+    :param proc: the held fake ``/proc``
+    :ptype proc: _HeldProc
+    :return: the reporter and its thread
+    :rtype: tuple[MemoryReporter, threading.Thread]
+    """
+    before = set(threading.enumerate())
+    reporter = MemoryReporter("serving", report_seconds=60.0, sample_seconds=0.01, read=proc.read, heap=_heap).start()
+    (thread,) = (made for made in threading.enumerate() if made not in before and made.name == "memory-report")
+    return reporter, thread
+
+
+async def test_aclose_stops_the_thread_off_the_loop_which_runs_meanwhile_and_twice_is_harmless() -> None:
+    """Flips if ``aclose`` waits for the reporter's thread on the event loop's own thread (the sample in flight waits
+    for a callback the loop runs, so a close held on the loop never sees it run), or returns before the thread ends."""
+    proc = _HeldProc()
+    reporter, thread = _held_reporter(proc)
+    proc.hold.set()
+    assert await asyncio.to_thread(proc.reading.wait, 5)
+    asyncio.get_running_loop().call_soon(proc.release.set)
+    await reporter.aclose()
+    assert proc.released, "the loop did not run while the reporter's thread was waited for"
+    assert not thread.is_alive()
+    assert not reporter.running
+    await reporter.aclose()
+    assert not reporter.running
+
+
+async def test_aclose_raises_a_close_that_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if a failed close is swallowed: the caller awaiting it hears it."""
+    reporter = _reporter(_FakeProc())
+
+    def failing(self: MemoryReporter) -> None:
+        raise OSError("the reporter's thread could not be stopped")
+
+    monkeypatch.setattr(MemoryReporter, "close", failing)
+    with pytest.raises(OSError, match="could not be stopped"):
+        await reporter.aclose()
+
+
+async def test_a_cancelled_aclose_still_stops_the_thread() -> None:
+    """Flips if cancelling the awaiting caller stops the close half way: the close finishes on its thread."""
+    proc = _HeldProc()
+    reporter, thread = _held_reporter(proc)
+    proc.hold.set()
+    assert await asyncio.to_thread(proc.reading.wait, 5)
+    closing = asyncio.ensure_future(reporter.aclose())
+    await asyncio.sleep(0)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    proc.release.set()
+    await asyncio.to_thread(thread.join, 5)
+    assert not thread.is_alive(), "a cancelled aclose left the reporter's thread running"
+    assert not reporter.running
 
 
 def test_a_registered_duckdb_is_read_on_the_reporters_own_cursor() -> None:

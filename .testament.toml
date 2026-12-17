@@ -208,6 +208,7 @@ platform = [
     "packages/mcp/**",
     "packages/models/**",
     "packages/nats/**",
+    "packages/numbers/**",
     "packages/object-store/**",
     "packages/observe/**",
     "packages/registry/**",
@@ -260,6 +261,7 @@ platform = [
     "packages/mcp/**",
     "packages/models/**",
     "packages/nats/**",
+    "packages/numbers/**",
     "packages/object-store/**",
     "packages/observe/**",
     "packages/registry/**",
@@ -380,6 +382,9 @@ default_selection = [
     "packages/nats/tests/integration/test_agent_bucket_grant_live.py",
     "packages/nats/tests/integration/test_agent_table_grant_live.py",
     "packages/nats/tests/integration/test_an_existing_durable_follows_its_code_live.py",
+    "packages/nats/tests/integration/test_change_log_chain_live.py",
+    "packages/nats/tests/integration/test_change_log_read_bounded_live.py",
+    "packages/nats/tests/integration/test_change_log_reads_share_one_connection_live.py",
     "packages/nats/tests/integration/test_change_log_rollup_live.py",
     "packages/nats/tests/integration/test_connection_kick_live.py",
     "packages/nats/tests/integration/test_credential_refusal_live.py",
@@ -397,6 +402,7 @@ default_selection = [
     "packages/nats/tests/integration/test_kv_bucket_not_found_live.py",
     "packages/nats/tests/integration/test_kv_bucket_reconcile_live.py",
     "packages/nats/tests/integration/test_kv_cas_delete_round_trip.py",
+    "packages/nats/tests/integration/test_kv_expiry_marker_heard_live.py",
     "packages/nats/tests/integration/test_kv_get_latest_round_trip.py",
     "packages/nats/tests/integration/test_kv_removal_markers_live.py",
     "packages/nats/tests/integration/test_kv_self_heal_round_trip.py",
@@ -806,7 +812,10 @@ inputs = [
 ]
 
 [suites.integration.selection]
-ignore = ["packages/enforcement/**", "packages/evals/**", "docs/**", "*.md", ".prawduct/**", ".claude/**"]
+ignore = [
+    "packages/enforcement/**", "packages/evals/**", "packages/numbers/**", "docs/**", "*.md", ".prawduct/**",
+    ".claude/**",
+]
 
 [suites.integration_timing.areas."agent.acl"]
 tests = ["packages/agent/acl/**"]
@@ -1096,7 +1105,10 @@ inputs = [
 ]
 
 [suites.integration_timing.selection]
-ignore = ["packages/enforcement/**", "packages/evals/**", "docs/**", "*.md", ".prawduct/**", ".claude/**"]
+ignore = [
+    "packages/enforcement/**", "packages/evals/**", "packages/numbers/**", "docs/**", "*.md", ".prawduct/**",
+    ".claude/**",
+]
 
 [suites.integration_yugabyte.areas."agent.acl"]
 tests = ["packages/agent/acl/**"]
@@ -1386,7 +1398,10 @@ inputs = [
 ]
 
 [suites.integration_yugabyte.selection]
-ignore = ["packages/enforcement/**", "packages/evals/**", "docs/**", "*.md", ".prawduct/**", ".claude/**"]
+ignore = [
+    "packages/enforcement/**", "packages/evals/**", "packages/numbers/**", "docs/**", "*.md", ".prawduct/**",
+    ".claude/**",
+]
 
 [suites.integration_yugabyte_timing.areas."agent.acl"]
 tests = ["packages/agent/acl/**"]
@@ -1676,5 +1691,8 @@ inputs = [
 ]
 
 [suites.integration_yugabyte_timing.selection]
-ignore = ["packages/enforcement/**", "packages/evals/**", "docs/**", "*.md", ".prawduct/**", ".claude/**"]
+ignore = [
+    "packages/enforcement/**", "packages/evals/**", "packages/numbers/**", "docs/**", "*.md", ".prawduct/**",
+    ".claude/**",
+]
 # END integration areas

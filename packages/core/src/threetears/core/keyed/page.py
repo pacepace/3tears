@@ -55,6 +55,7 @@ from threetears.core.keyed._filters import (
 from threetears.core.keyed.counts import SQL_DIALECT_ATTRIBUTE, Dialect
 from threetears.core.keyed.inline import InlineDuckDB
 from threetears.core.keyed.threaded import InlineSQLite, ThreadedDuckDB, ThreadedSQLite
+from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 from threetears.interfaces.keyed.keys import (
     NEWEST_KEPT,
     NEWEST_LIVE,
@@ -87,6 +88,15 @@ __all__ = [
     "keyset_rows",
     "yugabyte_index_hint",
 ]
+
+#: the runs of one ``COPY`` read before a YugabyteDB restart is raised, and the wait before the second (doubled each
+#: time). YugabyteDB answers a read whose tablet moved under it (a leader change, a node shutting down: a roll) with
+#: "Restart read required" (SQLSTATE 40001); its query layer re-runs an ordinary read itself while no row has been sent,
+#: but never a ``COPY``, which streams its rows as it reads them, so the error reached the hub's connection fence five
+#: times in one minute of a roll (dev, 2026-12-09). One more run almost always lands on the new leader; the waits
+#: (5 ms .. 40 ms) only space them. PostgreSQL never raises it on a read: one run
+_COPY_ATTEMPTS: Final[int] = 5
+_COPY_FIRST_WAIT: Final[float] = 0.005
 
 
 async def keyset_page(
@@ -463,11 +473,43 @@ async def copy_keyed(
     read_from, read = (table, tuple(where)) if with_gone else live_read(conn, table, where, by=by)
     sql, params = page_statement(read_from, columns, by, order, 1, None, False, (), read, None)
     sql = sql.removesuffix(" LIMIT 1")
-    chunks: list[bytes] = []
-
-    async def sink(chunk: bytes) -> None:
-        chunks.append(chunk)
-
     options: dict[str, Any] = {"force_quote": list(force_quote)} if force_quote else {}
-    await conn.copy_from_query(sql, *params, output=sink, format="csv", **options)
-    return b"".join(chunks)
+    return await copy_text(conn, sql, params, options)
+
+
+async def copy_text(conn: Any, sql: str, params: Sequence[Any], options: Mapping[str, Any]) -> bytes:
+    """one read's ``COPY ... TO STDOUT`` CSV text, run again whole on a YugabyteDB restart (``40001``) or deadlock
+    (``40P01``) through :func:`~threetears.core.utils.retry_serialization_conflicts`: :func:`copy_keyed`'s read and
+    each of :func:`~threetears.core.keyed.copy_keyed_batch`'s.
+
+    WHY a whole re-run is safe: the read writes nothing, and each run streams into its own buffer, joined and handed
+    on only when the run finished, so a run that failed midway hands on none of the rows it had streamed. On a
+    connection already in a transaction (the caller's) the error aborted that transaction, so a re-run there could
+    only fail: it runs once and the error is the caller's. A pool's read, or a connection's outside a transaction,
+    re-runs.
+
+    :param conn: an asyncpg connection or pool
+    :ptype conn: Any
+    :param sql: the read, a ``SELECT``
+    :ptype sql: str
+    :param params: its bound values
+    :ptype params: Sequence[Any]
+    :param options: ``copy_from_query``'s CSV options beside the format (``force_quote``)
+    :ptype options: Mapping[str, Any]
+    :return: the text, a line per row
+    :rtype: bytes
+    """
+
+    async def attempt() -> bytes:
+        chunks: list[bytes] = []
+
+        async def sink(chunk: bytes) -> None:
+            chunks.append(chunk)
+
+        await conn.copy_from_query(sql, *params, output=sink, format="csv", **options)
+        return b"".join(chunks)
+
+    # a pool has no transaction of its own: each read acquires a connection outside any
+    in_transaction = getattr(conn, "is_in_transaction", None)
+    attempts = 1 if in_transaction is not None and in_transaction() else _COPY_ATTEMPTS
+    return await retry_serialization_conflicts(attempt, attempts=attempts, first_wait=_COPY_FIRST_WAIT)

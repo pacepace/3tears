@@ -81,6 +81,7 @@ Browser/frontend packages live in [`web/`](web/): JavaScript, published to npm a
 | [`3tears-backup`](packages/backup/) | `threetears.backup` | Encrypted, grandfather-father-son rotated database backups to any `ObjectStore`, with restore verification |
 | [`3tears-geo`](packages/geo/) | `threetears.geo` | Slippy-map tile geometry: WKB decoding, zoom bands and MVT encoding, with no PostGIS |
 | [`3tears-nats`](packages/nats/) | `threetears.nats` | Typed NATS client, subject builders, and JetStream KV helpers |
+| [`3tears-numbers`](packages/numbers/) | `threetears.numbers` | Async client for the number service (`services/numbers`): a log's writer pass, append with the read-back rule for unknown answers, and read |
 | [`3tears-observe`](packages/observe/) | `threetears.observe` | Structured logging, OpenTelemetry tracing, the `@traced` decorator, and ASGI correlation middleware |
 | [`3tears-epoch`](packages/epoch/) | `threetears.epoch` | Generation-stamped config epochs broadcast over NATS, so every pod reloads its caches coherently |
 | [`3tears-iam`](packages/iam/) | `threetears.iam` | Passwords, OAuth2/OIDC, SAML, GitHub sign-in, session tokens, DPoP, TOTP, WebAuthn, and the anti-automation controls that guard them |
@@ -137,6 +138,8 @@ The engine builds the analyst and editor loop and records the gaps it hits as is
 - [Evals README](packages/evals/README.md): a first eval in one TOML file, then one idea per rung.
 - [Observability](docs/observability.md): what 3tears logs and traces, and what the host configures.
 - [Exceptions](docs/exceptions.md): how failures reach a caller or an operator.
+- [Copies, delta files and file sets](docs/copies-and-file-sets.md): publishing files from a table, reading a copy by
+  key, following delta files from any position, and recovery, with one runnable sample.
 - [Model key pool](docs/model-key-pool.md): running a chat model on several API keys, each inside a budget.
 - [Adding a migration](docs/how-to-add-a-migration.md): the one path for a schema change.
 - [CHANGELOG](CHANGELOG.md): what changed in each release.
@@ -169,7 +172,8 @@ Cross-pod behaviour is tested only in the integration tests. `check-all.sh` runs
 1. Cut a feature branch from `develop`, in a fork if you can't push here.
 2. Write tests for new behaviour. Tests are contracts: fix the code, never weaken a test.
 3. Run `./scripts/check-all.sh` (and `./scripts/test-integration.sh --here -rs` when your change touches scrape, search or a credentialed package), and account for every skip.
-4. Open a pull request into `develop`. It merges with a merge commit, never a squash.
+4. Open a pull request into `develop`. It merges with a merge commit, never a squash. A draft PR runs no CI
+   (its `check` is red until then); mark it ready for review to run CI once.
 
 [CLAUDE.md](CLAUDE.md) has the rest of the repo's rules, for people and coding agents alike.
 

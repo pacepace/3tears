@@ -100,12 +100,14 @@ from threetears.observe.metrics import counter, histogram
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind, fetch_arrow_sized
 from threetears.core.collections.delta_files import (
     CHECKED_FILE_TYPE,
+    FULL_TABLE_METADATA,
     ORDERED_METADATA,
     CheckedFile,
     DeltaFileUnreadableError,
     delta_file_version,
     in_key_order,
     one_batch,
+    part_epochs_unknown,
     read_volume_file,
     unverified_volume_body,
     write_volume_file,
@@ -113,6 +115,7 @@ from threetears.core.collections.delta_files import (
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.schema_backed import rail_arrow_types
 from threetears.core.collections.volume_lookup import directory_on_volume, file_on_volume, on_volume
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.keyed import InlineDuckDB, read_state_arrow, run_inline
 
 if TYPE_CHECKING:
@@ -125,7 +128,7 @@ try:
     import pyarrow.compute as pc
     import pyarrow.ipc as pa_ipc
 
-    from threetears.core.arrow_keys import instant_seconds
+    from threetears.core.arrow_keys import instant_seconds, utc_micros
     from threetears.core.collections.copy_parts import (
         TIER_BYTES,
         TIER_TARGET,
@@ -170,12 +173,17 @@ __all__ = [
     "StaleTermError",
     "StatesNotSplitError",
     "VolumeFulls",
+    "acurrent_full_manifest",
+    "claim_holding",
+    "claimed_holding",
     "current_full_manifest",
     "deletable_full_files",
     "fingerprint_columns",
     "fingerprint_comparable",
     "fingerprint_kinds",
     "fingerprint_sum",
+    "every_full_data_mark",
+    "full_data_marks",
     "full_table_floor",
     "other_columns_parts",
     "piece_bytes",
@@ -249,6 +257,9 @@ _FORMAT: Final = 1
 #: full plus what was added", section E): a pieces-2 part has no whole file, so a reader of format 1 alone (0.96.5,
 #: 0.96.6) would misread it; it refuses this number instead. Every other number is refused
 _FORMAT_PIECES: Final = 2
+#: the newest writer holding's claim (decision 61), one small file under :data:`_FULLS`, read by name: no listing of
+#: the manifests or parts lists it, so no clean-up deletes it
+_HOLDING: Final = "holding.json"
 #: a part's suffix: the delta files' own, so a delta named as a part reads the same way
 _SUFFIX: Final = ".arrow"
 #: the suffix of a file being written, before its rename; never a name a manifest holds
@@ -277,7 +288,7 @@ PIECES_LAYOUT: Final = "pieces-1"
 #: are the sums over its pieces (:func:`fingerprint_sum`). Written only in a manifest of :data:`_FORMAT_PIECES`
 PIECES_2_LAYOUT: Final = "pieces-2"
 #: a part's schema metadata: its table, its state and the version it is current to
-_TABLE_METADATA: Final = b"threetears.full.table"
+_TABLE_METADATA: Final = FULL_TABLE_METADATA
 _SCOPE_METADATA: Final = b"threetears.full.scope"
 _VERSION_METADATA: Final = b"threetears.full.version"
 
@@ -298,13 +309,16 @@ _HALF_MODULUS: Final = 1 << 64
 _STORED_INSTANT_FORMAT: Final = "%Y-%m-%dT%H:%M:%S+00:00"
 #: the rows a batch DuckDB scans a fingerprint's rows in: a batch a scan thread
 _SCAN_BATCH_ROWS: Final = 32_768
-#: ISO text that names its offset; text that names none is the rail's UTC kept without its zone
-_ZONED_TEXT: Final = r"(Z|[+-]\d\d(:?\d\d)?)$"
 
 
 class StaleTermError(RuntimeError):
     """a writer would publish a full under a term older than the current manifest's: another writer took the lease
-    since, so this one's full is refused before it is written (readers would ignore it anyway)."""
+    since, so this one's full is refused before it is written (readers would ignore it anyway).
+
+    Raised too for a full from a holding of the write lease older than the one claimed on the volume
+    (:func:`claim_holding`, decision 61): a later holding began since, maybe at the same term. Every round's stale path
+    takes both alike (its files are kept for the next round, the parts it wrote left for the newest holding's
+    clean-up), so the message alone tells them apart: no caller catches the holding's case by its own type."""
 
 
 def fingerprint_kinds(types: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
@@ -349,18 +363,10 @@ def _canonical_column(values: Any, kind: str) -> Any:
     :rtype: pyarrow.ChunkedArray
     """
     held = values.type
-    textual = pa.types.is_string(held) or pa.types.is_large_string(held)
     if kind == "instant":
-        if textual:
-            zoned = pc.match_substring_regex(values, _ZONED_TEXT)
-            values = pc.cast(
-                pc.if_else(zoned, values, pc.binary_join_element_wise(values, "+00:00", "")),
-                pa.timestamp("us", tz="UTC"),
-            )
-        elif pa.types.is_timestamp(held):
-            # a naive timestamp's storage is its wall clock, which is the rail's UTC: the same integer
-            values = pc.cast(values, pa.timestamp("us", tz=held.tz), safe=False)
-        return pc.cast(pc.cast(values, pa.int64()), pa.string())
+        # the one reading of an instant every comparer takes (the files check's matches too), so a fingerprint, the
+        # drift sample and a match never read one spelling apart
+        return pc.cast(utc_micros(values), pa.string())
     if kind == "text" and pa.types.is_timestamp(held):
         utc = pc.cast(pc.cast(values, pa.timestamp("us", tz=held.tz), safe=False), pa.timestamp("us", tz="UTC"))
         return pc.strftime(utc, format=_STORED_INSTANT_FORMAT)
@@ -932,13 +938,73 @@ class FullTable:
         write's version (:func:`~threetears.core.collections.delta_files.delta_file_version`). None for a manifest an
         older writer published, which claims nothing: every file is then read as before
     :ivar open: the delta files below :attr:`folded_below` not folded into this full (told and not yet due, or waiting
-        for the writer to confirm them), sorted
+        for the writer to confirm them, or a share of a write that has not committed its state), sorted
+    :ivar commit_gated: whether every part was built under the rule "a row counts for a state only once that state
+        committed at the row's own write" (owner, 2026-12-13; ``DeltaFolds``' "A share folds only once its write
+        committed the state"): no part holds a row of a write that did not commit the part's state. False for a
+        manifest an older or ungated writer published, and for a table rebuilt or recovered from L3 (those reads do not
+        apply the rule yet). Written only when true, so an ungated full encodes byte for byte as before; an older reader
+        ignores the key (``FullTable.decode`` reads its fields by name, as prod's 3tears of 2026-12-13 does; pinned by
+        ``test_volume_full_commit_gated.py``). A copy refuses to start a table from a full without it while a scope of
+        the table is withheld (``CopyFollower``'s ``UngatedFullRefusedError``)
+    :ivar data_mark: ``(floor, data)``: the table's newest record that is not quiet-time cleanup's at or before the
+        full's floor (:func:`full_table_floor`), as the writer knew it when it set that floor (the quiet pass's newest
+        data read, a fold's own record), with the floor it is of; None when the writer said none (an older writer, a
+        rebuild, a recovery). Read through :meth:`data_at`, which answers it only for that very floor, so a publish that
+        moves the floor without saying the data drops it rather than lies. A copy loading the full starts with it as
+        where its data stands (``GenerationMarks.adopt_full``). Written only when known, so an entry with none encodes
+        byte for byte as before, and an older reader ignores the key (:meth:`decode` reads its fields by name).
+        Why (cobalt dev 2026-12-16): a quiet move takes a full's floor to the log's head by the manifest alone; a copy
+        cold-started from it handed the head (:1050283) out as its data mark until its first catch-up read the data
+        (:945032), a file-set pass between recorded the head as the set's position, and 306 cuts were refused
     """
 
     version: str
     parts: tuple[FullPart, ...] = ()
     folded_below: int | None = None
     open: tuple[str, ...] = ()
+    commit_gated: bool = False
+    data_mark: tuple[str, str] | None = None
+
+    def data_at(self, floor: str) -> str | None:
+        """the table's newest data record at or before ``floor``, when this entry carries it for that very floor
+        (:attr:`data_mark`): a mark of the floor's incarnation, naming a record, at or below it. None otherwise.
+
+        :param floor: the floor a copy loads the table at (:func:`full_table_floor`)
+        :ptype floor: str
+        :return: the data's token, or None
+        :rtype: str | None
+        """
+        if self.data_mark is None or self.data_mark[0] != floor:
+            return None
+        data, at = split_generation_token(self.data_mark[1]), split_generation_token(floor)
+        if data is None or at is None or data[0] != at[0] or not 0 < data[1] <= at[1]:
+            return None
+        return self.data_mark[1]
+
+    def kept_data_mark(self, table: str, records: Collection[str]) -> tuple[str, str] | None:
+        """the data mark this entry is published with by a fold or recovery that may have moved its floor: the one it
+        carries when it is of the floor the entry stands at now; else the floor itself when that is one of ``records``
+        (a commit of the table the publish carried, so the table's newest data record at or before it is itself); else
+        none, and a copy loading the full withholds the table's data mark until it reads it
+        (``GenerationMarks.adopt_full``). Never a guess: a floor moved past the mark's onto no record known drops it.
+
+        :param table: the table, for the floor's error
+        :ptype table: str
+        :param records: the tokens of the table's commits the publish carried, folded or not
+        :ptype records: Collection[str]
+        :return: ``(floor, data)``, or None
+        :rtype: tuple[str, str] | None
+        """
+        try:
+            floor = full_table_floor(table, self)
+        except ValueError:
+            # NOSILENT: versions that are no tokens, or of two incarnations, have no floor a copy loads at: no mark is
+            # said, which only withholds a copy's mark until it reads the table's newest
+            return None
+        if self.data_at(floor) is not None:
+            return self.data_mark
+        return (floor, floor) if floor in records else None
 
     def covers(self, file: str) -> bool:
         """whether this full holds the change of ``file``, a delta file of the table, exactly by its name: its write's
@@ -955,6 +1021,32 @@ class FullTable:
         version = delta_file_version(file)
         return version is not None and version < self.folded_below and file not in self.open
 
+    def floor(self) -> tuple[str, int] | None:
+        """the position this table holds every record of its table through: its incarnation, and the oldest position
+        of its parts of that incarnation (its version with no such part). What a restarted writer walks the log from
+        (``DeltaFolds._relearn``), what a reset naming no file is judged history against
+        (``DeltaFolds._fileless_past_full``), and what an operator's read-only check of a retained log judges such a
+        record by (reports' ``scripts/check-fileless-resets.sh``).
+
+        :return: (incarnation, position), or None when its version is no token
+        :rtype: tuple[str, int] | None
+        """
+        held = split_generation_token(self.version)
+        floor = None
+        if held is not None:
+            floor = (
+                held[0],
+                min(
+                    (
+                        parsed[1]
+                        for parsed in (split_generation_token(part.version) for part in self.parts)
+                        if parsed is not None and parsed[0] == held[0]
+                    ),
+                    default=held[1],
+                ),
+            )
+        return floor
+
     def encode(self) -> dict[str, Any]:
         """the table as the manifest's JSON holds it.
 
@@ -966,6 +1058,12 @@ class FullTable:
             # left out when unknown: a manifest an older reader takes holds only the fields it knows
             body["folded_below"] = self.folded_below
             body["open"] = list(self.open)
+        if self.commit_gated:
+            # written only when true: an ungated table encodes as before, and an older reader ignores the key
+            body["commit_gated"] = True
+        if self.data_mark is not None:
+            # written only when known: an entry with none encodes as before, and an older reader ignores the key
+            body["data_mark"] = {"floor": self.data_mark[0], "data": self.data_mark[1]}
         return body
 
     @classmethod
@@ -979,11 +1077,20 @@ class FullTable:
         :rtype: FullTable
         """
         below = body.get("folded_below")
+        said = body.get("data_mark")
+        # an entry an older writer published says none: its copies withhold the table's data mark until they read it
+        data_mark = (
+            (said["floor"], said["data"])
+            if isinstance(said, Mapping) and isinstance(said.get("floor"), str) and isinstance(said.get("data"), str)
+            else None
+        )
         return cls(
             version=str(body["version"]),
             parts=tuple(FullPart.decode(part) for part in body["parts"]),
             folded_below=None if below is None else int(below),
             open=tuple(sorted(_relative_file(str(file)) for file in body.get("open", ()))),
+            commit_gated=body.get("commit_gated") is True,
+            data_mark=data_mark,
         )
 
     def covered_as(self, *, folded_below: int | None, open_files: Iterable[str]) -> FullTable:
@@ -1020,12 +1127,15 @@ class FullManifest:
     :ivar previous: the name of the manifest that was current when this one was published (kept beside it, since a
         reader may still be loading it); None for the first
     :ivar tables: each table's entry
+    :ivar holding: the writer's holding of the write lease that published it (decision 61); None for a manifest a
+        writer that passed no holding published, which reads as every manifest did before
     """
 
     term: int
     seq: int
     previous: str | None
     tables: Mapping[str, FullTable]
+    holding: int | None = None
 
     @property
     def name(self) -> str:
@@ -1058,6 +1168,10 @@ class FullManifest:
             "previous": self.previous,
             "tables": {name: entry.encode() for name, entry in sorted(self.tables.items())},
         }
+        if self.holding is not None:
+            # written only when known, so a manifest with none encodes byte for byte as before; an older reader
+            # ignores the key (decode reads its fields by name)
+            body["holding"] = self.holding
         return json.dumps(body, sort_keys=True).encode()
 
     @classmethod
@@ -1071,11 +1185,13 @@ class FullManifest:
         if body.get("format") not in (_FORMAT, _FORMAT_PIECES):
             raise ValueError(f"a full manifest of format {body.get('format')!r}, not {_FORMAT} or {_FORMAT_PIECES}")
         previous = body.get("previous")
+        holding = body.get("holding")
         manifest = cls(
             term=int(body["term"]),
             seq=int(body["seq"]),
             previous=None if previous is None else str(previous),
             tables={str(name): FullTable.decode(entry) for name, entry in body["tables"].items()},
+            holding=None if holding is None else int(holding),
         )
         pieced = any(part.layout == PIECES_2_LAYOUT for entry in manifest.tables.values() for part in entry.parts)
         if pieced and body["format"] != _FORMAT_PIECES:
@@ -1824,7 +1940,164 @@ def current_full_manifest(root: Path) -> FullManifest | None:
     return manifest
 
 
-def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTable]) -> FullManifest:
+async def acurrent_full_manifest(root: Path) -> FullManifest | None:
+    """:func:`current_full_manifest` awaited from the event loop: its directory listing and file read run on a thread
+    here, the one place that does so, so no caller (in 3tears or a consumer) starts a thread of its own for it.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :return: the manifest
+    :rtype: FullManifest | None
+    :raises ValueError: when the current manifest does not read back
+    """
+    return await asyncio.to_thread(current_full_manifest, root)
+
+
+def full_data_marks(root: str, tables: tuple[str, ...]) -> tuple[tuple[str | None, str | None], ...]:
+    """each of ``tables``' floor in the current full (:func:`full_table_floor`) and the writer's data mark for that
+    very floor (:meth:`FullTable.data_at`); ``(None, None)`` for a table the full does not hold or whose versions name
+    no floor, and for every table when no full is published or the current manifest does not read back: an answer that
+    vouches nothing. A worker's job (blocking): the manifest's JSON is decoded there and only these pairs come back.
+
+    What a full's quiet check (``cut_updates.check_full``) asks where the epoch log has aged past the pin and the durable
+    list cannot cover the span: the mark says the table's newest data record at or before the floor, so no data record
+    lies after it up to the floor.
+
+    Reads, by name: the manifests directory (a current manifest and the one it replaced, :func:`deletable_full_files`
+    deleting the rest) and the current manifest.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param tables: the tables
+    :ptype tables: tuple[str, ...]
+    :return: per table, in order, its floor and data mark
+    :rtype: tuple[tuple[str | None, str | None], ...]
+    """
+    manifest = _readable_full_manifest(root)
+    return tuple(_data_mark_of(manifest, table) for table in tables)
+
+
+def every_full_data_mark(root: str) -> tuple[tuple[str, str | None, str | None], ...]:
+    """every table's floor and data mark in the current full (:func:`full_data_marks`, each table the manifest holds):
+    ``(table, floor, data mark)``; nothing when no full is published or the current manifest does not read back. A
+    worker's job (blocking): the manifest's JSON is decoded there and only these triples come back, one a table of the
+    full (tens, never rows).
+
+    What a move's checks read once (``delta_list.QuietSpans.full_data_marks``): every refused cut of a move asks the
+    same manifest, so one decode answers them all, whatever tables each asks.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :return: per table of the full, its floor and data mark
+    :rtype: tuple[tuple[str, str | None, str | None], ...]
+    """
+    manifest = _readable_full_manifest(root)
+    if manifest is None:
+        return ()
+    return tuple((table, *_data_mark_of(manifest, table)) for table in sorted(manifest.tables))
+
+
+def _readable_full_manifest(root: str) -> FullManifest | None:
+    """the current full manifest, None when none is published or it does not read back. Blocking."""
+    try:
+        return current_full_manifest(Path(root))
+    except OSError, ValueError, KeyError:
+        # NOSILENT: a manifest that cannot be read vouches nothing, and the check that asked refuses loudly (its
+        # WARNING and refused-fulls count)
+        return None
+
+
+def _data_mark_of(manifest: FullManifest | None, table: str) -> tuple[str | None, str | None]:
+    """``table``'s floor in ``manifest`` and its data mark for that floor; ``(None, None)`` where it vouches nothing."""
+    entry = None if manifest is None else manifest.tables.get(table)
+    floor: str | None = None
+    if entry is not None:
+        try:
+            floor = full_table_floor(table, entry)
+        except ValueError:
+            # NOSILENT: versions that are no tokens, or of two incarnations, name no floor: nothing vouched
+            floor = None
+    return floor, None if entry is None or floor is None else entry.data_at(floor)
+
+
+def claimed_holding(root: Path) -> tuple[int, int] | None:
+    """the newest writer holding's claim on the volume (decision 61, :func:`claim_holding`), as ``(term, holding)``:
+    one small file read by name. Blocking: run it on a thread.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :return: the claim; None when no writer that passes a holding has claimed the volume
+    :rtype: tuple[int, int] | None
+    :raises OSError: when the volume fails the read with anything but "not there"
+    :raises ValueError: when the file is not a claim
+    """
+    try:
+        raw: bytes | None = (root / _FULLS / _HOLDING).read_bytes()
+    except FileNotFoundError:  # NOSILENT: no writer passing a holding has claimed the volume: nothing is fenced by one
+        raw = None
+    body = json.loads(raw) if raw is not None else None
+    return None if body is None else (int(body["term"]), int(body["holding"]))
+
+
+def _holding_claim(term: int, holding: int) -> bytes:
+    """a holding's claim as the file holds it, the text :func:`claimed_holding` parses: two numbers, written once per
+    holding of the write lease. No row passes here, so it is no slow path: the JSON is the claim file's own form.
+
+    :param term: the writer's term
+    :ptype term: int
+    :param holding: the holding's number
+    :ptype holding: int
+    :return: the claim file's bytes
+    :rtype: bytes
+    """
+    return json.dumps({"term": term, "holding": holding}, sort_keys=True).encode()
+
+
+def claim_holding(root: Path, *, term: int, holding: int) -> tuple[int, int]:
+    """claim the volume for a holding of the write lease (decision 61): from now on a publish or a clean-up of an
+    older ``(term, holding)`` is refused (:func:`publish_full_manifest`, :func:`deletable_full_files`). Written only
+    when above the claim on the volume, under a temporary name, flushed and renamed over it. Call it at the holding's
+    start, before its first round. Blocking: run it on a thread.
+
+    Why a file and not the lease alone: a round runs in a worker process and may go on after its pod let go of the
+    lease (the quiet fold before letting go); the volume is what both pods' rounds share. Only a holder of the lease
+    calls this, and holdings follow one another, so no two claims race.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param term: the writer's term at its start (the write's version)
+    :ptype term: int
+    :param holding: the holding's number: the write lease's KV revision when the holding began (``HeldLease.holding``)
+    :ptype holding: int
+    :return: the claim on the volume after this call: this one, or a later one already there
+    :rtype: tuple[int, int]
+    :raises OSError: when the volume fails the read or the write
+    """
+    mine = (term, holding)
+    claimed = claimed_holding(root)
+    if claimed is None or mine > claimed:
+        final = root / _FULLS / _HOLDING
+        final.parent.mkdir(parents=True, exist_ok=True)
+        partial = final.parent / f".{_HOLDING}.{uuid.uuid7().hex}{_PARTIAL_SUFFIX}"
+        raw = _holding_claim(term, holding)
+        replaced = False
+        try:
+            with partial.open("wb") as sink:
+                sink.write(raw)
+                sink.flush()
+                os.fsync(sink.fileno())
+            os.replace(partial, final)
+            replaced = True
+        finally:
+            if not replaced:
+                partial.unlink(missing_ok=True)
+        _fsync_directory(final.parent)
+    return mine if claimed is None or mine > claimed else claimed
+
+
+def publish_full_manifest(
+    root: Path, *, term: int, tables: Mapping[str, FullTable], holding: int | None = None
+) -> FullManifest:
     """publish a full: a manifest of ``tables`` at ``term``, the next sequence in it, naming the current manifest as
     its previous; written under a temporary name, flushed, renamed into place. Blocking: run it on a thread.
 
@@ -1837,9 +2110,14 @@ def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTab
     :ptype term: int
     :param tables: every table the full holds, each with every part (those it keeps of the previous full, and new ones)
     :ptype tables: Mapping[str, FullTable]
+    :param holding: the writer's holding of the write lease (decision 61, :func:`claim_holding`), recorded in the
+        manifest; None publishes unfenced by holding, as every writer did before (the expand step)
+    :ptype holding: int | None
     :return: the manifest published
     :rtype: FullManifest
     :raises StaleTermError: when the current manifest's term is higher: another writer took the lease since
+    :raises StaleTermError: also when a later holding claimed the volume (:func:`claimed_holding` above ``(term,
+        holding)``): it may hold this very term, and its parts not yet published are named by no manifest
     :raises FileExistsError: when the name is taken (two writers of one term: the lease was not held)
     """
     if term < 0:
@@ -1852,8 +2130,22 @@ def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTab
         raise StaleTermError(
             f"the current full is of term {listed[-1][0]}, above this writer's {term}: another writer took the lease"
         )
+    if holding is not None:
+        # Why (decision 61): the term is the write's version, so two holdings with no write between share it. In a
+        # cobalt dev replay both reports pods folded at term 5557 after letting go, each publishing in turn over the
+        # other's full: the later one named parts the earlier one's clean-up had deleted. One read by name, right
+        # before the write: a holding that claims between this read and the rename below is not seen, a window of one
+        # rename against the replay's 40 s between the two publishes
+        claimed = claimed_holding(root)
+        if claimed is not None and claimed > (term, holding):
+            raise StaleTermError(
+                f"the volume is claimed by holding {claimed[1]} at term {claimed[0]}, past this writer's holding "
+                f"{holding} at term {term}: a later holding of the write lease began"
+            )
     seq = max((s for t, s, _ in listed if t == term), default=0) + 1
-    manifest = FullManifest(term=term, seq=seq, previous=listed[-1][2] if listed else None, tables=dict(tables))
+    manifest = FullManifest(
+        term=term, seq=seq, previous=listed[-1][2] if listed else None, tables=dict(tables), holding=holding
+    )
     for file in manifest.files():
         _relative_file(file)
     raw = manifest.encode()
@@ -1873,7 +2165,12 @@ def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTab
 
 
 def deletable_full_files(
-    root: Path, *, covered_deltas: Collection[str] = (), pinned: Collection[str] | None = ()
+    root: Path,
+    *,
+    covered_deltas: Collection[str] = (),
+    pinned: Collection[str] | None = (),
+    term: int | None = None,
+    holding: int | None = None,
 ) -> list[str]:
     """the files of the fulls the writer may delete: every manifest but the current one, its previous and each one a
     live copy is reading (``pinned``), every part none of them names, every temporary file left by a write that died,
@@ -1901,21 +2198,48 @@ def deletable_full_files(
     :param pinned: the manifests live copies read now, kept with every file each names; None when they could not be
         read, which lists nothing
     :ptype pinned: Collection[str] | None
+    :param term: the caller's term, with ``holding``
+    :ptype term: int | None
+    :param holding: the caller's holding of the write lease (decision 61): when a later ``(term, holding)`` claimed the
+        volume (:func:`claimed_holding`), nothing is listed, since a part no manifest names yet may be that holding's,
+        written and not yet published. None (or no ``term``) lists as before (the expand step)
+    :ptype holding: int | None
     :return: the files, relative to ``root``; none when the volume fails a lookup (when in doubt, keep)
     :rtype: list[str]
     """
-    if pinned is None:
-        return []
-    try:
-        return _deletable_full_files(root, covered_deltas, pinned)
-    except OSError as error:
-        # NOSILENT: logged; nothing is listed this round (when in doubt, keep), and the next round lists again. Why
-        # not raised: every caller lists after its own publish, and a round failed past its publish is tried whole
-        log.warning(
-            "the fulls' files to delete could not be listed: the volume failed a lookup, so none is deleted this round",
-            extra={"extra_data": {"root": str(root), "error": repr(error)}},
-        )
-        return []
+    listed: list[str] = []
+    if pinned is not None:
+        try:
+            # Why (decision 61): in a cobalt dev replay one pod's clean-up after its publish (496 files deleted) took
+            # the parts the other pod's round, at the same term, had written and not yet published; that pod then
+            # published them, so every later full named a part no longer on the volume
+            outheld = _outheld(root, term, holding)
+            listed = [] if outheld else _deletable_full_files(root, covered_deltas, pinned)
+            if outheld:
+                log.info(
+                    "an older writer holding's clean-up deletes nothing: a later holding claimed the volume",
+                    extra={"extra_data": {"root": str(root), "term": term, "holding": holding}},
+                )
+        except OSError as error:
+            # NOSILENT: logged; nothing is listed this round (when in doubt, keep), and the next round lists again.
+            # Why not raised: every caller lists after its own publish, and a round failed past its publish is tried
+            # whole
+            log.warning(
+                "the fulls' files to delete could not be listed: the volume failed a lookup, so none is deleted this "
+                "round",
+                extra={"extra_data": {"root": str(root), "error": repr(error)}},
+            )
+    return listed
+
+
+def _outheld(root: Path, term: int | None, holding: int | None) -> bool:
+    """whether a later writer holding than ``(term, holding)`` claimed the volume (decision 61); False when either is
+    None (a caller that passes no holding is fenced by term alone, as before).
+
+    :raises OSError: when the volume fails the claim's read
+    """
+    claimed = claimed_holding(root) if term is not None and holding is not None else None
+    return claimed is not None and term is not None and holding is not None and claimed > (term, holding)
 
 
 def _deletable_full_files(root: Path, covered_deltas: Collection[str], pinned: Collection[str]) -> list[str]:
@@ -2103,12 +2427,14 @@ class _StagesPartFiles(Protocol):
         lengths: Any = None,
         checked: CheckedFile | None = None,
         part: str | None = None,
+        side: str | None = None,
     ) -> int:
         """stage the part at ``path`` (``rows`` rows, ``nbytes`` bytes on the volume) under ``stage``, or only its
         ranges (``starts``, ``lengths``: each range's first row and rows, ascending); ``checked``, the file as the
         start's plan verified it (its apply worker skips the hash while the file is still that one); ``part``, the
         copy's part the file is written as (:data:`STORE_LAYOUT`), which the apply worker takes as is when its rule
-        holds the table so; the rows staged."""
+        holds the table so; ``side``, with ``part``, the piece's side file, whose footer carries its run list (passed
+        only for a piece that has one); the rows staged."""
         ...
 
 
@@ -2162,6 +2488,9 @@ START_PLAN_SCHEMA: Final[Any] = (
             pa.field("checked", CHECKED_FILE_TYPE),
             # the copy's part the range's file is as a whole (a piece, FullPiece): staged whole, never cut by a step
             pa.field("part", pa.string()),
+            # with ``part``, the piece's side file, absolute (FullPiece.side; null for a piece written before it): its
+            # footer carries the piece's run list, which the copy adopts the piece by (shared_copy._side_run_list)
+            pa.field("side", pa.string()),
         ]
     )
     if _PYARROW
@@ -2256,6 +2585,7 @@ class VolumeFulls:
         part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[Any]] | None = None,
         segment_rows: int = 0,
         on_loaded: Callable[[str, Any], None] | None = None,
+        by_prefix: bool = False,
     ) -> StagedFull | FullAbsent:
         """stage each table's parts of the current full beside the copy, a part at a time; :class:`FullAbsent` when no
         full is published, or the current one does not hold every table.
@@ -2311,6 +2641,12 @@ class VolumeFulls:
             its older runs left to load (:data:`START_PLAN_SCHEMA`, newest first; None for a table loaded whole): what
             the caller keeps across looks (``loaded``) and back fills
         :ptype on_loaded: Callable[[str, pyarrow.Table | None], None] | None
+        :param by_prefix: staged by state, a table whose key leads with its state column has the copy's rows of the
+            states leave by that leading column (the keys stage holds each state's value alone, the change keyed by
+            it), none of the copy's keys read. Why (a reload landed state by state, ``CopyFollower._stage_by_state``):
+            one read of the copy's keys a state was a query worker's round trip a state, which put a 50-state reload
+            past its budget; the delete by the state removes every row of it the copy holds, as the keys did
+        :ptype by_prefix: bool
         :return: what was staged, or why nothing was
         :rtype: StagedFull | FullAbsent
         :raises FileNotFoundError: when a part the manifest names is not on the volume
@@ -2319,7 +2655,7 @@ class VolumeFulls:
         """
         loaded = MappingProxyType({}) if loaded is None else loaded
         if manifest is None:
-            manifest = await asyncio.to_thread(current_full_manifest, self.root)
+            manifest = await acurrent_full_manifest(self.root)
         if manifest is None:
             return FullAbsent("no full on the volume yet; the writer publishes one", lacking=tuple(sorted(self.tables)))
         missing = sorted(set(self.tables) - set(manifest.tables) - set(loaded))
@@ -2345,7 +2681,9 @@ class VolumeFulls:
         if states is not None:
             if reads is None:
                 raise ValueError("a full staged by state reads the copy's keys of each state: give the copy's reads")
-            return await self._stage_states(backend, reads, manifest, stage_name, frozenset(states))
+            return await self._stage_states(
+                backend, reads, manifest, stage_name, frozenset(states), by_prefix=by_prefix
+            )
         versions: dict[str, dict[str | None, str]] = {}
         marks: dict[str, str] = {}
         entries: dict[str, FullTable] = {}
@@ -2549,6 +2887,7 @@ class VolumeFulls:
                 *(runs.column(column) for column in ("run", "at", "start", "length", "newest")),
                 pa.repeat(pa.scalar(None if checked is None else checked.as_row(), CHECKED_FILE_TYPE), count),
                 pa.nulls(count, pa.string()),
+                pa.nulls(count, pa.string()),
             ],
             schema=START_PLAN_SCHEMA,
         )
@@ -2578,6 +2917,9 @@ class VolumeFulls:
                 pa.array([piece.newest for piece in pieces], pa.bool_()),
                 pa.nulls(count, CHECKED_FILE_TYPE),
                 pa.array([piece.part for piece in pieces], pa.string()),
+                pa.array(
+                    [None if piece.side is None else str(self.root / piece.side) for piece in pieces], pa.string()
+                ),
             ],
             schema=START_PLAN_SCHEMA,
         )
@@ -2633,6 +2975,7 @@ class VolumeFulls:
                         part=as_part,
                     )
                     said = group.column("checked")[0].as_py()
+                    side = group.column("side")[0].as_py()
                     starts, lengths = group.column("start").to_numpy(), group.column("length").to_numpy()
                     if as_part is not None and len(starts) == 1 and starts[0] == 0 and lengths[0] == part.rows:
                         starts = lengths = None  # a piece, whole: the apply worker takes it as its part
@@ -2645,6 +2988,7 @@ class VolumeFulls:
                         starts,
                         lengths,
                         None if said is None else CheckedFile(**said),
+                        side,
                     )
                     begin = int(end)
         except BaseException:
@@ -2661,9 +3005,12 @@ class VolumeFulls:
         manifest: FullManifest,
         stage_name: Callable[[str], str] | None,
         states: frozenset[str],
+        *,
+        by_prefix: bool = False,
     ) -> StagedFull:
         """:meth:`stage` of only some states: each table's change is not whole; the keys the copy holds of the states
-        leave and their parts' rows go in, so a row the copy holds that the full no longer does goes too.
+        leave and their parts' rows go in, so a row the copy holds that the full no longer does goes too. ``by_prefix``
+        (:meth:`stage`'s): a table whose key leads with its state column has them leave by that column instead.
 
         :raises StatesNotSplitError: when a table's rows are not split by state
         :raises ValueError: when a state is not one of a table's scopes
@@ -2694,21 +3041,35 @@ class VolumeFulls:
             stage = f"{STAGE_PREFIX}{name}__rows" if stage_name is None else stage_name(name)
             # named through stage_name too, so a reload's keys stage is a reload's (is_reload_stage) and no pass sweeps it
             keys_stage = f"{STAGE_PREFIX}{name}__keys" if stage_name is None else stage_name(f"{name}__keys")
-            await asyncio.to_thread(backend.drop_stage, stage, keys_stage)
+            # the columns the copy's rows leave by: the key's leading state column alone (by_prefix), or the key
+            column = table.scope[0]
+            leaving = (column,) if by_prefix and tuple(table.key[:1]) == (column,) else tuple(table.key)
             try:
-                await asyncio.to_thread(backend.stage_rows, stage, name, pa.table({}), table.key)
-                await asyncio.to_thread(backend.stage_keys, keys_stage, name, table.key, pa.table({}))
-                for state in sorted(states):
-                    # the copy's keys of the state, an Arrow table straight into the keys stage, never rows in Python
-                    held_keys = await reads.run_job(state_rows, (table, state[len(table.scope[1]) :], tuple(table.key)))
-                    await asyncio.to_thread(backend.stage_keys, keys_stage, name, table.key, held_keys)
-                for part in parts:
-                    rows += await asyncio.to_thread(self._stage_part, backend, stage, table, part)
+                if len(leaving) == 1:
+                    # the states' values alone: every row of them the copy holds leaves, none of them read; every
+                    # step one turn of a worker thread (_stage_by_value's why)
+                    values = pa.table({column: pa.array([state[len(table.scope[1]) :] for state in sorted(states)])})
+                    rows += await asyncio.to_thread(
+                        self._stage_by_value, backend, stage, keys_stage, table, leaving, values, parts
+                    )
+                else:
+                    await asyncio.to_thread(backend.drop_stage, stage, keys_stage)
+                    await asyncio.to_thread(backend.stage_rows, stage, name, pa.table({}), table.key)
+                    await asyncio.to_thread(backend.stage_keys, keys_stage, name, leaving, pa.table({}))
+                    for state in sorted(states):
+                        # the copy's keys of the state, an Arrow table straight into the keys stage, never rows in
+                        # Python
+                        held_keys = await reads.run_job(
+                            state_rows, (table, state[len(table.scope[1]) :], tuple(table.key))
+                        )
+                        await asyncio.to_thread(backend.stage_keys, keys_stage, name, leaving, held_keys)
+                    for part in parts:
+                        rows += await asyncio.to_thread(self._stage_part, backend, stage, table, part)
             except BaseException:
                 staged = [stage_ for change in changes for stage_ in (change.keys, change.rows) if stage_]
                 await asyncio.to_thread(backend.drop_stage, *staged, stage, keys_stage)
                 raise
-            changes.append(StagedChange(table=name, key=table.key, keys=keys_stage, rows=stage))
+            changes.append(StagedChange(table=name, key=leaving, keys=keys_stage, rows=stage))
         log.info(
             "states staged from the volume's full",
             extra={
@@ -2724,6 +3085,46 @@ class VolumeFulls:
             entries=MappingProxyType({name: manifest.tables[name] for name in versions if name in manifest.tables}),
         )
 
+    def _stage_by_value(
+        self,
+        backend: FollowerStages,
+        stage: str,
+        keys_stage: str,
+        table: FollowedTable,
+        leaving: Sequence[str],
+        values: Any,
+        parts: Sequence[FullPart],
+    ) -> int:
+        """:meth:`_stage_states`' stages of states left by the key's leading state column (``by_prefix``), made in one
+        call on the caller's worker thread: both stages dropped and made again, the states' values staged as the keys
+        that leave, and each part's rows staged. Blocking (IO and the backend's statements).
+
+        **Why one call** (2026-12-14): a reload landed state by state stages each state alone (``CopyFollower.
+        _stage_by_state``), and each step a thread turn of its own was five turns a state, 260 for a 50-state reload,
+        each a wait for the loop on a busy machine; the steps are the backend's and the volume's, never the loop's.
+
+        :param backend: the copy's stages
+        :ptype backend: FollowerStages
+        :param stage: the rows stage
+        :ptype stage: str
+        :param keys_stage: the keys stage
+        :ptype keys_stage: str
+        :param table: the table
+        :ptype table: FollowedTable
+        :param leaving: the key's leading state column, the one the copy's rows leave by
+        :ptype leaving: Sequence[str]
+        :param values: the states' values, that column alone
+        :ptype values: pyarrow.Table
+        :param parts: the states' parts
+        :ptype parts: Sequence[FullPart]
+        :return: the rows staged
+        :rtype: int
+        """
+        backend.drop_stage(stage, keys_stage)
+        backend.stage_rows(stage, table.name, pa.table({}), table.key)
+        backend.stage_keys(keys_stage, table.name, leaving, values)
+        return sum(self._stage_part(backend, stage, table, part) for part in parts)
+
     def _stage_part(
         self,
         backend: FollowerStages,
@@ -2733,12 +3134,14 @@ class VolumeFulls:
         starts: Any = None,
         lengths: Any = None,
         checked: CheckedFile | None = None,
+        side: str | None = None,
     ) -> int:
         """one part read off the volume and staged, on the caller's worker thread, or only its ranges (``starts``,
         ``lengths``: each range's first row and rows, ascending); staged by its file alone for a backend that loads it
         in its apply worker (:class:`_StagesPartFiles`), which checks it there (its checksum, then the rows its
         manifest says, raising as this does), its hash skipped while the file is still the one the start's plan
-        verified (``checked``).
+        verified (``checked``). A piece named as the copy's part is staged with its side file (``side``, absolute):
+        its footer carries the run list the copy adopts the piece by.
 
         A :data:`PIECES_2_LAYOUT` part has no whole file: its rows are staged from its pieces' side files, one at a
         time, each as an old part's whole file (the fold's columns, converted the same way; never adopted as a store
@@ -2776,7 +3179,12 @@ class VolumeFulls:
             _PART_CHECKS.labels(outcome="handed").inc()
             # a whole file written as the copy's store holds a part: named, so the apply worker can take it as is (and
             # only then: a backend that knows no layout is asked as before)
-            named = {"part": part.part} if part.layout == STORE_LAYOUT and part.part and starts is None else {}
+            named: dict[str, str] = (
+                {"part": part.part} if part.layout == STORE_LAYOUT and part.part and starts is None else {}
+            )
+            if named and side is not None:
+                # the piece's run list is in its side file's footer (order C11): the copy adopts it by that list
+                named["side"] = side
             return int(
                 backend.stage_part_file(
                     stage,
@@ -2794,7 +3202,9 @@ class VolumeFulls:
         began = time.monotonic()
         outcome = "ok"
         try:
-            rows = read_full_part(self.root, part).select([column.name for column in table.columns])
+            # a copy holding the row epoch loads a full's as unknown (delta_files.part_epochs_unknown, 2026-12-05)
+            held = rail_arrow_types(table.columns)
+            rows = part_epochs_unknown(read_full_part(self.root, part), held.get(EPOCH_COLUMN)).select(list(held))
             if rows.num_rows != part.rows:
                 outcome = "rows_differ"
                 raise ValueError(f"part {part.file} holds {rows.num_rows} rows, its manifest says {part.rows}")

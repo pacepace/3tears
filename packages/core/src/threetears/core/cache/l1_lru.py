@@ -31,7 +31,10 @@ bytes decide, as before.
 
 **Bytes, estimated then measured.** A row's bytes are estimated on write from its serialized values; a thread
 measures each table's real pages (``dbstat``) every :data:`_MEASURE_SECONDS` and scales the estimate by what it
-found, so the hot path never touches the file system and the budget is held in real bytes.
+found, so the hot path never touches the file system and the budget is held in real bytes. The scale is measured
+over the tables the ledger holds rows of only, and only when those rows are enough to measure against; the pages of
+emptied tables, and the files' bytes beyond the tables (counted once: a page in the WAL is in its table's pages too),
+are a fixed part of the allowance (0.97.1, :meth:`L1Ledger.measure`).
 
 **The budget**: ``THREETEARS_L1_BUDGET_BYTES`` (the deploy config sets it from SIZING.md), else half the L1
 directory's file system (a memory-backed ``emptyDir`` is mounted at its ``sizeLimit``), said once in the log.
@@ -100,6 +103,10 @@ _EVICT_TO: Final = 0.9
 #: an estimate's fixed cost per row (SQLite's record header, cell pointer and the key's index entry, roughly) until
 #: the first measure scales it
 _ROW_OVERHEAD: Final = 48
+#: a measure rescales only when the rows the ledger holds estimate at least this many bytes per table measured:
+#: each table's b-trees hold a page however few rows (its own and each index's root, a last page partly filled), so
+#: under about 16 pages of rows a table that fixed floor, not the rows, is most of what dbstat measures
+_SCALE_FLOOR_PER_TABLE: Final = 64 * 1024
 _TIER: Final = Tier.L1.value
 #: rows of a write checked against the budget at a time, so a big batch evicts as it crosses it, as one row would
 _SLICE_ROWS: Final = 256
@@ -224,8 +231,8 @@ class _Store(Protocol):
         """each table's declared policy."""
         ...
 
-    def side_bytes(self) -> int:
-        """the bytes the store holds beside its tables (the WAL)."""
+    def file_bytes(self) -> int:
+        """the bytes of the store's files (the database, its WAL and the WAL's index)."""
         ...
 
 
@@ -859,24 +866,50 @@ class L1Ledger:
         :rtype: dict[str, int]
         """
         self._settle()
+        self._fold_all()
         kept = evictable = overhead = 0
+        # the scale is measured over the tables the ledger holds rows of only (their pages against their estimate);
+        # an EVICTABLE table it holds none of (emptied by deletes, or not yet written through it) keeps a page per
+        # b-tree however empty, which no eviction frees: those bytes are a fixed part of the allowance, like overhead.
+        # 0.97.0 scaled every EVICTABLE table's pages by the rows held: 2,500 emptied tables (~10 MB) against an
+        # estimate of 259 bytes made a scale of 39,537, held 30 s, so a 125 KB write evicted down to 90% of a 3.9 GiB
+        # budget, across every table of the process
+        scaled = unheld = 0
+        held_estimate = held_tables = 0
         for store in list(self._stores.values()):
             policies = store.table_policies()
             measured = store.table_bytes()
+            declared_bytes = 0
             for table, size in measured.items():
                 declared = policies.get(table)
                 if declared is None:
-                    overhead += size  # SQLite's own schema pages, a raw table's shadow tables
-                    continue
+                    continue  # SQLite's own schema pages, a raw table's shadow tables: in the files' overhead below
+                declared_bytes += size
                 if declared.policy is Policy.KEEP:
                     kept += size
+                    continue
+                evictable += size
+                recency = self._tables.get((id(store), table))
+                if recency is None or recency.estimated <= 0:
+                    unheld += size
                 else:
-                    evictable += size
-            overhead += store.side_bytes()
-        self._fold_all()
-        self._kept, self._overhead = kept, overhead
-        if self._estimated > 0 and evictable > 0:
-            self._scale = evictable / self._estimated
+                    scaled += size
+                    held_estimate += recency.estimated
+                    held_tables += 1
+            # the files' bytes once: dbstat counts a page still in the WAL in its table, so the WAL's size beside
+            # the tables counted it twice (the repro: 131.8 MB of WAL counted as overhead beside 10.2 MB of tables,
+            # in 1 MB of database files). What the files hold beyond the declared tables (the WAL's older frames,
+            # its index, free pages, SQLite's schema, undeclared tables) is the overhead
+            overhead += max(0, store.file_bytes() - declared_bytes)
+        self._kept = kept
+        if held_tables and held_estimate >= _SCALE_FLOOR_PER_TABLE * held_tables:
+            self._scale = scaled / held_estimate
+            self._overhead = overhead + unheld
+        else:
+            # too few bytes to measure a scale against (each table's last pages and its indexes' roots are most of
+            # it): the scale stays, and what the pages measure past the scaled estimate is held fixed, so the budget
+            # still holds real bytes without one row's share of a page passing to every later row
+            self._overhead = overhead + unheld + max(0, round(scaled - held_estimate * self._scale))
         failed = self._budget is not None and kept > self._budget
         victims = self._over_budget()
         if failed and not self._sizing_failed:

@@ -113,3 +113,71 @@ def test_a_wait_part_reloaded_in_groups_keeps_the_groups_swapped_in_only_when_wh
         assert joined.reloaded == {"state:VA"} and joined.reloaded_floor == "inc:5"
     else:
         assert joined.reloaded == frozenset() and joined.reloaded_floor is None
+
+
+@pytest.mark.parametrize("why", sorted(why for why, keeps in _JOINED.items() if keeps))
+def test_a_standing_bar_under_the_new_log_stays_when_a_lost_logs_bar_joins_it(why: ReloadWhy) -> None:
+    """Flips if a wait for the writer's recovery of a lost log, its bar a token of the new log, takes the bar of a wait
+    heard after it under the lost log: any full of the new log meets that token, so the bar would drop to one a full
+    from before the standing bar meets (2026-12-05). The standing bar stays, with the incarnation, the states of both
+    and every reason."""
+    standing = FullWait(
+        why="lost epoch log", token="new:7", inclusive=True, incarnation="new", scopes=frozenset({"state:IL"})
+    )
+    heard = FullWait(why=why, token="old:9", inclusive=False, scopes=frozenset({"state:VA"}))
+    joined = merged_wait(standing, heard, keep=True)
+    assert (joined.token, joined.inclusive) == ("new:7", True), "the bar is never lowered to the lost log's"
+    assert joined.incarnation == "new"
+    assert joined.why == why
+    assert joined.reasons == {"lost epoch log", why}
+    assert joined.scopes == frozenset({"state:IL", "state:VA"})
+
+
+@pytest.mark.parametrize(
+    ("standing", "heard", "token"),
+    [
+        # one incarnation: the higher bar, never lowered
+        (
+            FullWait(why="file_lost", token="inc:9", inclusive=True),
+            FullWait(why="file_lost", token="inc:5", inclusive=True),
+            "inc:9",
+        ),
+        (
+            FullWait(why="file_lost", token="inc:5", inclusive=True),
+            FullWait(why="file_lost", token="inc:9", inclusive=True),
+            "inc:9",
+        ),
+        # a lost log's bar of the lost log, a file of the new log heard: the heard bar, under the incarnation
+        (
+            FullWait(why="lost epoch log", token="old:9", inclusive=False, incarnation="new"),
+            FullWait(why="file_lost", token="new:3", inclusive=True),
+            "new:3",
+        ),
+        # two bars, no incarnation to compare them through: the heard bar, as before
+        (
+            FullWait(why="file_lost", token="a:9", inclusive=True),
+            FullWait(why="file_lost", token="b:3", inclusive=True),
+            "b:3",
+        ),
+        # the standing wait with no bar: the heard bar
+        (
+            FullWait(why="file_lost", token=None, inclusive=False),
+            FullWait(why="file_lost", token="inc:3", inclusive=True),
+            "inc:3",
+        ),
+    ],
+    ids=[
+        "same_incarnation_higher_standing",
+        "same_incarnation_higher_heard",
+        "lost_log_bar_then_new_log",
+        "no_incarnation",
+        "no_standing_bar",
+    ],
+)
+def test_a_kept_wait_still_joins_bars_as_before_the_new_logs_bar_rule(
+    standing: FullWait, heard: FullWait, token: str
+) -> None:
+    """Flips if the rule keeping a standing bar of the new log (above) changes a join it does not name: two bars of one
+    incarnation give the higher, a lost log's own bar or two bars with no incarnation to compare them through give the
+    heard one, and a standing wait with no bar gives the heard one."""
+    assert merged_wait(standing, heard, keep=True).token == token

@@ -1,0 +1,16 @@
+# go run ./rig -seed 9 -rounds 1, with rig/faults/no-peer-comparison.patch applied to gate.go (2026-12-13)
+rig: seed=9 rounds=1 rate=20/s per log writers=4 logs=2
+rig: replay with: go run ./rig -seed 9 -rounds 1 -rate 20 -writers 4 -logs 2
+    0.0s  building the service binary from .
+    6.5s  three copies ready in <dir>/rig
+   12.2s  round 1/1 stale-writer        w4 paused 4.2s, pass taken by thief1, 4 stale calls refused | heads [114 29] acked 143 unknown-answers 0 (5.7s)
+   21.8s  FAIL: the damaged copy c2 committed an append
+rig: 1 rounds in 22s; events kill-9-copy=0 kill-writer=0 stale-writer=1 restart-all=0 restart-one-by-one=0
+rig: appends acknowledged 198, refused 2, unknown answers 45, settled by repeating 21
+rig: writers killed mid-append 2 (just after the reply 0): committed 0, not committed 0
+rig: stale passes refused 4; entries checked after the full restart 0 (x3 copies); checker reads skipped on a down copy 62
+rig: full restarts probed 0 copies: no append accepted before a copy's peer comparison (0 refused while it waited)
+rig: failure: the damaged copy c2 committed an append
+rig: FAIL seed=9. Data and copy logs kept in <dir>/rig
+rig: replay with: go run ./rig -seed 9 -rounds 1 -rate 20 -writers 4 -logs 2
+exit status 1

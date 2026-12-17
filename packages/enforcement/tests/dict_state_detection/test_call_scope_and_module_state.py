@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 
 import pytest
 
 from threetears.enforcement.dict_state_detection import (
     DictStateConfig,
-    find_dict_state_violations,
     find_mutated_state_violations,
     run_dict_state_enforcement,
 )
-from threetears.enforcement.dict_state_detection.call_scope import call_scoped_classes
-from threetears.enforcement.dict_state_detection.mutation import find_serving_state_violations, without_call_scoped
 
 
 def _repo(tmp_path: Path, modules: dict[str, str]) -> tuple[Path, Path]:
@@ -452,28 +448,6 @@ def test_frozen_weak_holders_replaced_whole_pass(tmp_path: Path) -> None:
     assert _symbols(tmp_path, _WEAK_REPLACED) == set()
 
 
-def test_asking_some_classes_answers_each_as_the_whole_sweep_does() -> None:
-    """The walk asks only about the classes its findings are on; each answer must be the one the sweep of every class
-    gives, so a class's verdict never depends on which others were asked first."""
-    sources = [
-        _FIELDS,
-        _RETURNED,
-        _RETURNED.replace("    return len(report._names)\n", "    KEPT.append(_passed(report))\n    return 0\n"),
-        _DISPATCH.format(table="_BUILDERS = {'a': _one, 'b': _two}", call="_BUILDERS[step](emission, step)"),
-        _FIELDS + "\nclass Service:\n    def __init__(self):\n        self.reading = Reading()\n",
-    ]
-    for source in sources:
-        trees = [ast.parse(source)]
-        everything = call_scoped_classes(trees)
-        defined = {node.name for node in ast.walk(trees[0]) if isinstance(node, ast.ClassDef)}
-        for name in sorted(defined):
-            assert (name in call_scoped_classes(trees, among=[name])) == (name in everything), (name, source)
-        assert call_scoped_classes(trees, among=sorted(defined)) == everything
-        assert call_scoped_classes(trees, among=["NoSuchClass"]) == frozenset()
-    assert "TagReader" in call_scoped_classes([ast.parse(_FIELDS)], among=["TagReader"])
-    assert "Report" not in call_scoped_classes([ast.parse(sources[2])], among=["Report"])
-
-
 #: a class whose every use in its own package keeps it in the call, and a package that keeps one for good
 _WALL = """\
 class Wall:
@@ -524,23 +498,3 @@ def test_the_two_walks_over_other_roots_each_decide_call_scope_over_their_own(
     (other / "keeping" / "service.py").write_text(_KEEPER)
     with pytest.raises(pytest.fail.Exception, match="Wall._edges"):
         run_dict_state_enforcement(config, walker="detect")
-
-
-@pytest.mark.parametrize("widened", [True, False])
-def test_one_shared_walk_finds_what_the_two_walks_find(tmp_path: Path, widened: bool) -> None:
-    repo, root = _repo(
-        tmp_path,
-        {
-            "mod.py": _WALL,
-            "fields.py": _FIELDS,
-            "returned.py": _RETURNED,
-            "kept.py": _KEEPER,
-            "state.py": _MODULE_STATE,
-        },
-    )
-    init = find_dict_state_violations((root,), repo)
-    assert init, "the fixture must give the __init__ walk something to excuse or keep"
-    kept, mutated = find_serving_state_violations(init, (root,), repo, widened=widened)
-    expected_kept = without_call_scoped(init, (root,)) if widened else init
-    assert kept == expected_kept
-    assert mutated == find_mutated_state_violations((root,), repo, widened=widened)

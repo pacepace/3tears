@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from threetears.core.backends.protocol import TransactionTooLargeError
 from threetears.core.exceptions import ConcurrentModificationError
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "ChangeConflictError",
@@ -77,7 +78,7 @@ class ChangeConflictError(ConcurrentModificationError):
         return str(self.args[0])
 
 
-class HandEditPendingError(GitStoreError):
+class HandEditPendingError(PicklesWhole, GitStoreError):
     """a change would write over a file someone edited by hand and has not committed.
 
     Commit the edit first (``GitRepo.commit_paths``), or put the file back, then retry.
@@ -100,7 +101,7 @@ class HandEditPendingError(GitStoreError):
         )
 
 
-class FileConflictError(GitStoreError):
+class FileConflictError(PicklesWhole, GitStoreError):
     """files sent to be committed changed in the repository since the commit they were based on.
 
     Nothing was written. Read them again (pull, or fetch them from the writer) and send the change again.
@@ -122,7 +123,7 @@ class FileConflictError(GitStoreError):
         )
 
 
-class DivergedError(GitStoreError):
+class DivergedError(PicklesWhole, GitStoreError):
     """the branch and origin have both moved on; this store never merges or forces, so a person reconciles them.
 
     Nothing changed. Raised by an explicit :meth:`~threetears.core.backends.git.repo.GitRepo.pull`; on its own the
@@ -152,7 +153,7 @@ class DivergedError(GitStoreError):
         )
 
 
-class ForwardTooLargeError(GitStoreError, TransactionTooLargeError):
+class ForwardTooLargeError(PicklesWhole, GitStoreError, TransactionTooLargeError):
     """a change this process would forward to the writer is larger than the broker carries in one request.
 
     Refused before it is sent, so nothing was committed. A change set this large is split by its caller: a
@@ -179,7 +180,7 @@ class ForwardTooLargeError(GitStoreError, TransactionTooLargeError):
         )
 
 
-class NewerLayoutFormatError(GitStoreError):
+class NewerLayoutFormatError(PicklesWhole, GitStoreError):
     """the repository records a newer layout format than this process's layout reads.
 
     A newer release migrated it. This process neither reads nor writes it under its older layout: opening refuses,

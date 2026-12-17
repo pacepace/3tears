@@ -180,8 +180,13 @@ class JobRecorder[R: EvalDocumentModel]:
         # before a write the store went on to keep, and the cancelled ending, built from that, wrote over it and
         # dropped what the work had recorded (an answer it had paid for).
         writing = asyncio.ensure_future(run_blocking(self._executor, write))
-        cancelled = await wait_through_cancellation(writing)
-        written = writing.result()
+        try:
+            cancelled = await wait_through_cancellation(writing)
+            written = writing.result()
+        finally:
+            # it holds the write's error, which raises through this frame: let go, or error -> traceback -> this
+            # frame -> future -> error is a cycle only a full collection frees, with every local of every frame in it
+            del writing
         self._record = written
         if cancelled:
             raise asyncio.CancelledError

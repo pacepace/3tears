@@ -15,6 +15,7 @@ import asyncio
 import gc
 import multiprocessing.connection
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -32,9 +33,13 @@ from packages.core.tests.unit.shared_arrow import jobs
 from threetears.core.shared_arrow import (
     MappedSegment,
     Parts,
+    PiecedSlot,
+    ResultFileTooBigError,
+    SegmentSlot,
     SharedArrowFullError,
     SharedArrowPool,
     SharedArrowStore,
+    in_pieces,
     read_version,
 )
 from threetears.core.testing.loop_lateness import turn_holds
@@ -170,7 +175,7 @@ class TestABigResult:
     def test_a_part_bigger_than_one_piece_fails_naming_it(self, tmp_path: Path) -> None:
         store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
         slot = store.reserve_pieces(1 << 20, minimum=1 << 20)
-        with pytest.raises(SharedArrowFullError, match=r"part 'huge'.* bytes"):
+        with pytest.raises(ResultFileTooBigError, match=r"part 'huge'.* bytes") as refused:
             with slot.writing() as write:
                 write(
                     {
@@ -180,6 +185,8 @@ class TestABigResult:
                         )
                     }
                 )
+        assert refused.value.bound == 1 << 20
+        assert refused.value.needs > refused.value.bound
         store.discard(slot)
         assert store.segments() == ()
         assert store.status()["slots_open"] == 0
@@ -206,9 +213,11 @@ class TestAPieceThatGrows:
     def test_a_part_past_grow_to_fails_naming_it(self, tmp_path: Path) -> None:
         store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
         slot = store.reserve_pieces(1 << 20, minimum=1 << 20, grow_to=2 << 20)
-        with pytest.raises(SharedArrowFullError, match=r"part 'huge'.* bytes"):
+        with pytest.raises(ResultFileTooBigError, match=r"part 'huge'.* bytes") as refused:
             with slot.writing() as write:
                 write({TABLE: Parts(schema=_part(0).schema, parts={"huge": _part(1, rows=4 * PART_ROWS)})})
+        assert refused.value.bound == 2 << 20
+        assert refused.value.needs > refused.value.bound
         store.discard(slot)
         assert store.segments() == ()
         assert store.status()["pieces_grown"] == 0
@@ -219,13 +228,79 @@ class TestAPieceThatGrows:
         refused = store.refused
         # ~5.6 MB held of 12 MiB: a part of ~9 MB passes the room there is, however far the piece may grow
         slot = store.reserve_pieces(1 << 20, minimum=1 << 20, grow_to=64 << 20)
-        with pytest.raises(SharedArrowFullError, match="no room to grow"):
+        with pytest.raises(SharedArrowFullError, match="no room to grow") as full:
             with slot.writing() as write:
                 write({TABLE: Parts(schema=_part(0).schema, parts={"huge": _part(1, rows=12 * PART_ROWS)})})
+        assert not isinstance(full.value, ResultFileTooBigError)
         store.discard(slot)
         assert store.refused == refused + 1
         assert store.segments() == ()
         assert store.status()["slots_open"] == 0
+
+    def test_no_room_for_the_next_piece_names_the_bytes_needed_and_what_the_result_wrote_before(
+        self, tmp_path: Path
+    ) -> None:
+        """Flips if a result refused its next piece says only the store's answer: the refusal names the file's bytes
+        and the bytes the result's files held before it (reports, 2026-12-14: a refused cut must say what it needed,
+        never only the store's size)."""
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=12 << 20)
+        store.publish("v1", {TABLE: Parts(schema=_part(0).schema, parts={"p0": _part(0, rows=400_000)})})
+        refused = store.refused
+        # ~5.6 MB held of 12 MiB, and twelve parts of ~0.75 MB in pieces of 2 MiB: a piece finds no room part way
+        slot = store.reserve_pieces(2 << 20, minimum=2 << 20)
+        parts = {f"p{at}": _part(at) for at in range(12)}
+        with pytest.raises(SharedArrowFullError, match=r"needs \d+ bytes past the \d+ the result wrote") as full:
+            with slot.writing() as write:
+                write({TABLE: Parts(schema=_part(0).schema, parts=parts)})
+        store.discard(slot)
+        said = re.search(r"needs (\d+) bytes past the (\d+) ", str(full.value))
+        assert said is not None
+        needs, before = int(said.group(1)), int(said.group(2))
+        one_part = parts["p0"].nbytes // 2
+        assert needs > one_part
+        assert before > 2 * one_part
+        assert store.refused == refused + 1
+        assert store.status()["slots_open"] == 0
+
+    def test_workers_asking_at_once_while_the_server_answers_one_are_queued_never_refused(self, tmp_path: Path) -> None:
+        """Flips if workers asking the piece server at the same moment, while it answers another, are refused a
+        connection (reports, 2026-12-14: two process workers writing pieced results at once found the socket's queue
+        of one full, and macOS refused the connect: ``ConnectionRefusedError``, the cut's file failed). Every ask is
+        queued and answered once the server is free."""
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
+        slot = store.reserve_pieces(1 << 20, minimum=1 << 20)
+        asking = 16
+        begun = threading.Barrier(asking + 1)
+        answers: list[dict[str, Any]] = []
+        failed: list[BaseException] = []
+
+        def ask() -> None:
+            begun.wait()
+            try:
+                with multiprocessing.connection.Client(slot.address, family="AF_UNIX", authkey=slot.authkey) as asked:
+                    # a growth of a slot nobody holds: answered "refused" by the store, once it is free
+                    asked.send({"slot": "s-none", "piece": 0, "grow": 1})
+                    answers.append(asked.recv())
+            except OSError as error:
+                failed.append(error)
+
+        threads = [threading.Thread(target=ask) for _ in range(asking)]
+        # one asker connects and says nothing yet: the server takes that connection and waits on it, as it does
+        # through a long answer, and the rest connect meanwhile
+        with multiprocessing.connection.Client(slot.address, family="AF_UNIX", authkey=slot.authkey) as slow:
+            for thread in threads:
+                thread.start()
+            begun.wait()
+            # let every connect land while the server is busy (a refused one fails at once; a queued one waits)
+            threading.Event().wait(0.5)
+            slow.send({"slot": "s-none", "piece": 0, "grow": 1})
+            assert "refused" in slow.recv()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert failed == []
+        assert len(answers) == asking
+        assert all("refused" in answer for answer in answers)
+        store.discard(slot)
 
     def test_grow_to_under_the_piece_is_refused(self, tmp_path: Path) -> None:
         store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
@@ -472,3 +547,25 @@ class TestAForkedChild:
 def _piece_servers() -> list[threading.Thread]:
     """the piece servers' threads running in this process."""
     return [thread for thread in threading.enumerate() if thread.name == "shared-arrow-pieces"]
+
+
+def test_a_table_past_a_piece_is_given_in_parts_each_within_it_and_the_same_rows_in_order() -> None:
+    """Flips if a result table past its slot's piece is given whole (it then fails the job: dev replay 17's
+    17,314,809-byte cut against a 16 MiB piece), if a part passes the piece once its framing's share is left (an even
+    cut by bytes whose wide rows bunch together is cut again), if the parts are not the table's rows in its order, or
+    if a table that fits, or a slot that is one segment, is cut at all. Pure: no store, no worker."""
+    narrow = pa.table({"k": pa.array(["n"] * 3_000), "v": pa.array(range(3_000), pa.int64())})
+    wide = pa.table({"k": pa.array(["w" * 400] * 1_000), "v": pa.array(range(3_000, 4_000), pa.int64())})
+    # the wide rows bunched at the end: an even cut by the table's bytes leaves its last slice past the budget
+    rows = pa.concat_tables([narrow, wide]).combine_chunks()
+    piece = 64 << 10
+    slot = PiecedSlot(root="", slot_id="s", piece_bytes=piece, first_bytes=piece, address="", authkey=b"")
+    given = in_pieces(rows, slot)
+    assert isinstance(given, Parts) and given.schema.equals(rows.schema)
+    names = list(given.parts)
+    assert names == sorted(names) and len(names) > rows.nbytes // piece, "file-name order is row order, every part"
+    assert all(part.nbytes <= piece - piece // 8 for part in given.parts.values()), "each part within its share"
+    assert pa.concat_tables(given.parts.values()).equals(rows), "the parts are the table's rows, in order"
+    small = rows.slice(0, 100)
+    assert in_pieces(small, slot) is small, "a table that fits is given whole"
+    assert in_pieces(rows, SegmentSlot(root="", slot_id="s", max_bytes=piece)) is rows, "a segment is bound whole"

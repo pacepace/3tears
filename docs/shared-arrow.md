@@ -266,7 +266,13 @@ async def main() -> None:
 - Each worker exits within a second or so of the serving process dying (a SIGKILL, an OOM kill), and the server after
   its last worker.
 - At most `workers` jobs run at once; the rest wait their turn. `run(..., reader=True)` marks a job a client waits
-  on: it takes the next free worker ahead of every background job waiting, first come first served within each.
+  on: it takes the next free worker ahead of every background job waiting. A whole rewrite (a reset's rewrite of every
+  file cut) submits its jobs under `with job_kind(JobKind.REWRITE):`, so they wait while any ordinary background job
+  (a live load's) waits; with none waiting, every worker serves them. First come first served within each; a running
+  job is never stopped. The kind is a context variable read as `run` is awaited, so it reaches jobs submitted by code
+  called inside the block (3tears' moved-keys and moved-rows jobs) and by tasks started inside it; a thread entered
+  through `loop.run_in_executor` does not carry it. `pool.waiting` and the gauge
+  `threetears_shared_arrow_jobs_waiting` (`pool`, `kind`: `reader`, `background`, `rewrite`) count the jobs waiting.
 - `run` leases the version current when a worker is free for the job (or `read="v1"` for a named one, `read=False`
   for none) and holds it until the worker is done with it, even if the caller stops waiting. A newer version
   published meanwhile does not disturb the job.
@@ -307,6 +313,10 @@ async def caller(pool) -> None:
 - `result_bytes` reserves a slot counted at that size against `max_bytes` until it is claimed or discarded; a store
   without room raises `SharedArrowFullError` before the job runs.
 - A worker writing more than its slot holds gets `SharedArrowFullError` in the worker, raised by `run`; nothing is kept.
+- A result written in pieces (`result_pieces=`, growing to `result_grow_to=`) with one file past that bound gets
+  `ResultFileTooBigError`, a `SharedArrowFullError` carrying `needs` (the file's bytes) and `bound`: no room in the
+  store would fit it, so tell it from a store without room by its type (`except ResultFileTooBigError`), never by the
+  message.
 - The serving process owns the slot from reservation to release. A job that raises, a caller that stops waiting (at
   any point: while the job is submitted, run, or its result claimed) and a worker that dies mid-write all end with
   the slot discarded, or the claimed result closed, once the worker is done; a dead writer's staging directory is
