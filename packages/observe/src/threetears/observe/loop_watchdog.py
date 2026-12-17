@@ -656,28 +656,38 @@ class LoopWatchdog:
         without the loop's stack showing why; its frame here does.
         """
         frames = current_frames()
-        names = {thread.ident: thread.name for thread in threading.enumerate()}
-        own = threading.get_ident()
-        order = sorted((ident for ident in frames if ident != own), key=lambda ident: ident != self._loop_thread)
-        parts: list[str] = []
-        used = 0
-        for shown, ident in enumerate(order):
-            mark = " (event loop)" if ident == self._loop_thread else ""
-            header = f"--- thread {names.get(ident, '?')!r} [{ident}]{mark}\n"
-            body = "".join(traceback.format_stack(frames[ident])[-self._frames :])
-            room = self._stack_chars - used - len(header)
-            if len(body) > room:
-                # the innermost frames say the most: a thread past the bound keeps its last ones
-                if room > 0:
-                    parts.append(header + "...\n" + body[-room:])
-                    shown += 1
-                left = len(order) - shown
-                if left:
-                    parts.append(f"--- {left} more threads not shown (bounded at {self._stack_chars} chars)\n")
-                break
-            parts.append(header + body)
-            used += len(header) + len(body)
-        return "".join(parts)
+        try:
+            names = {thread.ident: thread.name for thread in threading.enumerate()}
+            own = threading.get_ident()
+            order = sorted((ident for ident in frames if ident != own), key=lambda ident: ident != self._loop_thread)
+            parts: list[str] = []
+            used = 0
+            for shown, ident in enumerate(order):
+                mark = " (event loop)" if ident == self._loop_thread else ""
+                header = f"--- thread {names.get(ident, '?')!r} [{ident}]{mark}\n"
+                body = "".join(traceback.format_stack(frames[ident])[-self._frames :])
+                room = self._stack_chars - used - len(header)
+                if len(body) > room:
+                    # the innermost frames say the most: a thread past the bound keeps its last ones
+                    if room > 0:
+                        parts.append(header + "...\n" + body[-room:])
+                        shown += 1
+                    left = len(order) - shown
+                    if left:
+                        parts.append(f"--- {left} more threads not shown (bounded at {self._stack_chars} chars)\n")
+                    break
+                parts.append(header + body)
+                used += len(header) + len(body)
+            return "".join(parts)
+        finally:
+            # The dict holds this thread's own frame too (``current_frames``'), which holds this one (``f_back``) once
+            # it returns, and this frame holds the dict: a cycle only a full collection frees, keeping every thread's
+            # frame read here with the locals it had when it returned. A pool's feeder thread caught mid-send kept its
+            # pickled call's view over a ``BytesIO`` (``Connection._send``'s ``buf``), and the collector, finalizing
+            # that ``BytesIO`` with the view still there, printed "BufferError: Existing exports of data: object
+            # cannot be re-sized" (reports' dev pods, 2026-12-16 04:35:01Z, during a 219 s move of 317 worker jobs).
+            # Let go here, the frames go as soon as the line is made
+            del frames
 
     def format_held_stacks(self, dump: str) -> str:
         """a held-loop dump as a log line carries it: the loop thread's innermost frames, marked, bounded.

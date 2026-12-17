@@ -98,7 +98,7 @@ def requires_async_result(timeout_seconds: float | None) -> bool:
     return timeout_seconds is None or timeout_seconds > SYNC_REPLY_BUDGET_SECONDS
 
 
-def result_stream_name() -> str:
+def result_stream_name(ns: str | None = None) -> str:
     """the full JetStream stream name holding both durable answer families.
 
     One stream over both families (``tools.result.>`` and ``tools.reply.*.*``) rather than two: a
@@ -106,14 +106,18 @@ def result_stream_name() -> str:
     story, and every principal that touches either declares the same single name in its JetStream
     grant list.
 
-    Reads the same process-wide namespace the subject factory does, so the stream a publisher names
-    and the subjects it publishes can never end up in different namespaces.
+    Unless given one, reads the same process-wide namespace the subject factory does, so the stream a
+    publisher names and the subjects it publishes can never end up in different namespaces. A grant
+    derivation for a named namespace passes it, with the subjects it builds.
 
+    :param ns: the subject namespace prefix; the process default when omitted
+    :ptype ns: str | None
     :return: the namespace-prefixed stream name
     :rtype: str
-    :raises NamespaceNotConfiguredError: when no namespace has been configured for this process
+    :raises NamespaceNotConfiguredError: when ``ns`` is omitted and no namespace has been configured for this
+        process
     """
-    return f"{get_default_namespace()}-{RESULT_STREAM_SUFFIX}"
+    return f"{ns if ns is not None else get_default_namespace()}-{RESULT_STREAM_SUFFIX}"
 
 
 def result_subject_prefix_for_pod(pod_id: str | UUID, *, namespace: str | None = None) -> str:

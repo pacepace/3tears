@@ -25,12 +25,14 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Literal
 
+import pyarrow as pa  # type: ignore[import-untyped]
 import pytest
 from sqlalchemy import MetaData
 
 import threetears.core
 
-from threetears.core.backends.protocol import DurableStore, FileLoad, LoadFile, LoadResult
+from threetears.core.backends.broker_generation import note_load_answer
+from threetears.core.backends.protocol import DurableStore, FileLoad, LoadAnswer, LoadFile, LoadOutcome, LoadResult
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
 from threetears.core.collections.generation import GenerationVerdict
@@ -98,6 +100,9 @@ class _TableStore(DurableStore):
         self.failure: BaseException | None = None
         #: the index of a load call that fails before writing anything, the calls before it landed
         self.failing_call: int | None = None
+        #: the broker's answer a failing call notes before it raises (a pod's broker answering the failure); none
+        #: when None (a direct pool, or a cancel)
+        self.failure_answer: LoadAnswer | None = None
 
     async def fetch_one(self, table: str, pk: Any, *, conn: Any = None) -> dict[str, Any] | None:
         self.fetches += 1
@@ -137,6 +142,10 @@ class _TableStore(DurableStore):
             }
         )
         if len(self.loads) - 1 == self.failing_call:
+            if self.failure_answer is not None:
+                note_load_answer(
+                    self.failure_answer.rows, files=self.failure_answer.files, outcome=self.failure_answer.outcome
+                )
             raise DataLayerUnavailableError(f"load {self.failing_call} failed; the loads before it stay committed")
         loaded = []
         for index, file in enumerate(files):
@@ -464,6 +473,80 @@ async def test_a_load_cancelled_part_way_drops_and_advances_then_is_cancelled_st
     assert source.counts["lsf_results"] == 2  # the save's advance, then the cancelled load's
 
 
+#: a stopped request's outcome as the hub answers it: no file begun, so nothing committed and no COMMIT in doubt
+_NOTHING_LANDED = LoadOutcome(
+    rows_committed=0, whole_files=0, stopped_file=None, stopped_file_rows=0, rows_in_doubt=0, not_started_from=0
+)
+
+
+async def test_a_load_whose_broker_answered_that_nothing_landed_drops_nothing_and_advances_nothing(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource
+) -> None:
+    """Flips if a load of a table with no delta file that stopped with its broker answering that no row of it landed
+    (0 committed, no COMMIT in doubt) still drops its prefixes and advances: every replica's copy then read the load's
+    prefixes back from L3 for nothing (cobalt prod 2026-12-03, a load stopped with 0 rows committed)."""
+    pod = _Pod(bus, store, source=source)
+    await _save(pod, "a", 1)
+    store.failing_call = 0
+    store.failure_answer = LoadAnswer(rows=0, files=(0, 0), outcome=_NOTHING_LANDED)
+    with pytest.raises(DataLayerUnavailableError, match="load 0 failed"):
+        await _load(pod)
+    assert source.counts["lsf_results"] == 1, "the save's advance alone: the load changed nothing"
+    assert pod.results.exists_in_cache_sync("a"), "nothing dropped: the row this process holds is L3's"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        LoadAnswer(rows=0, files=(0, 0)),
+        LoadAnswer(
+            rows=0,
+            files=(0, 0),
+            outcome=LoadOutcome(
+                rows_committed=0,
+                whole_files=0,
+                stopped_file=0,
+                stopped_file_rows=0,
+                rows_in_doubt=2,
+                not_started_from=1,
+            ),
+        ),
+    ],
+    ids=["no_answer", "no_outcome", "commit_in_doubt"],
+)
+async def test_a_load_whose_rows_may_have_landed_still_drops_and_advances(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource, answer: LoadAnswer | None
+) -> None:
+    """Flips if a failed load whose rows may have landed (no answer, an answer naming no outcome, or a COMMIT in doubt)
+    advances nothing: a row that landed would then be missed by every replica."""
+    pod = _Pod(bus, store, source=source)
+    await _save(pod, "a", 1)
+    store.failing_call = 0
+    store.failure_answer = answer
+    with pytest.raises(DataLayerUnavailableError, match="load 0 failed"):
+        await _load(pod)
+    assert source.counts["lsf_results"] == 2  # the save's advance, then the failed load's
+    assert not pod.results.exists_in_cache_sync("a")
+
+
+async def test_a_later_request_answered_nothing_landed_still_advances_for_the_requests_before_it(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource
+) -> None:
+    """Flips if a load whose later request landed nothing skips the advance its earlier, committed requests owe."""
+    pod = _Pod(bus, store, source=source)
+    await _save(pod, "a", 1)
+    store.failing_call = 1
+    store.failure_answer = LoadAnswer(rows=0, files=(0, 0), outcome=_NOTHING_LANDED)
+    with pytest.raises(DataLayerUnavailableError, match="load 1 failed"):
+        await pod.results.load_files(
+            _files(2, 1, 2, 1), columns=["id"], rows_per_transaction=1, timeout_ms=1_000_000, prefixes=_PREFIXES
+        )
+    assert len(store.loads) == 2
+    assert not pod.results.exists_in_cache_sync("a")
+    assert source.counts["lsf_results"] == 2  # the save's advance, then the load's for its first request
+
+
 def _files(*rows: int) -> list[LoadFile]:
     return [LoadFile(url=f"https://bucket/part/{index:04d}.parquet", rows=count) for index, count in enumerate(rows)]
 
@@ -648,6 +731,97 @@ async def test_a_failed_loads_epoch_still_names_its_prefixes_never_the_whole_tab
         await _load(pod)
     record = source.changes[("lsf_results", "inc:1")]
     assert record.prefixes == _PREFIXES
+
+
+# ----------------------------------------------------------------------
+# the key prefixes as one column and an Arrow array of its values (owner ruling, 2026-12-04): the same load as the
+# mappings naming them, so the request, the epoch and the wire are unchanged
+# ----------------------------------------------------------------------
+
+
+async def _loaded_both_ways(
+    bus: FakeNatsClient, mappings: Sequence[Mapping[str, Any]], values: pa.Array | pa.ChunkedArray
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """one load naming its prefixes as mappings, one as the column ``id`` and ``values``, each on its own pod and
+    store: what each store was handed and each epoch named."""
+    seen = []
+    for named in ({"prefixes": mappings}, {"prefix_column": "id", "prefix_values": values}):
+        store, source = _TableStore(), _CountingSource()
+        pod = _Pod(bus, store, source=source)
+        written = await pod.results.load_files(_FILES, columns=["id", "votes"], constants={"votes": 1}, **named)
+        record = source.changes[("lsf_results", "inc:1")]
+        seen.append((written, store.loads, store.key_prefixes, record.prefixes, record.partition))
+    return seen[0], seen[1]
+
+
+async def test_prefixes_as_a_column_and_its_arrow_values_load_exactly_as_the_mappings_naming_them(
+    bus: FakeNatsClient,
+) -> None:
+    by_mappings, by_arrow = await _loaded_both_ways(
+        bus, [{"id": "a"}, {"id": "b"}, {"id": "a"}], pa.array(["a", "b", "a"], pa.string())
+    )
+    assert by_arrow == by_mappings
+    assert by_arrow[2] == [[{"id": "a"}, {"id": "b"}]]
+
+
+async def test_a_chunked_array_of_prefix_values_loads_as_its_values_in_order(bus: FakeNatsClient) -> None:
+    by_mappings, by_arrow = await _loaded_both_ways(
+        bus, [{"id": "c"}, {"id": "a"}, {"id": "b"}], pa.chunked_array([["c"], [], ["a", "b"]], pa.string())
+    )
+    assert by_arrow == by_mappings
+    assert by_arrow[2] == [[{"id": "c"}, {"id": "a"}, {"id": "b"}]]
+
+
+async def test_an_empty_array_of_prefix_values_is_refused_as_an_empty_list_of_prefixes_is(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource
+) -> None:
+    pod = _Pod(bus, store, source=source)
+    with pytest.raises(ValueError, match="prefixes= names none"):
+        await pod.results.load_files(_FILES, columns=["id", "votes"], prefixes=[])
+    with pytest.raises(ValueError, match="prefixes= names none"):
+        await pod.results.load_files(
+            _FILES, columns=["id", "votes"], prefix_column="id", prefix_values=pa.array([], pa.string())
+        )
+    with pytest.raises(ValueError, match="prefixes= names none"):
+        await pod.results.load_files(
+            _FILES, columns=["id", "votes"], prefix_column="id", prefix_values=pa.chunked_array([], pa.string())
+        )
+    assert store.loads == []
+    assert source.counts == {}
+
+
+@pytest.mark.parametrize(
+    ("named", "match"),
+    [
+        (
+            {"prefixes": [{"id": "a"}], "prefix_column": "id", "prefix_values": pa.array(["a"])},
+            "either as mappings .* never both",
+        ),
+        ({"prefix_column": "id"}, "prefix_values= is missing"),
+        ({"prefix_values": pa.array(["a"])}, "prefix_column= is missing"),
+        ({"prefix_column": "id", "prefix_values": pa.array(["a", None, "b"])}, "1 null values of 'id'"),
+        ({"prefix_column": "id", "prefix_values": pa.chunked_array([["a"], [None]])}, "1 null values of 'id'"),
+    ],
+)
+async def test_prefixes_as_a_column_are_refused_before_anything_is_sent_unless_given_whole_alone_and_non_null(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource, named: dict[str, Any], match: str
+) -> None:
+    pod = _Pod(bus, store, source=source)
+    with pytest.raises(ValueError, match=match):
+        await pod.results.load_files(_FILES, columns=["id", "votes"], **named)
+    assert store.loads == []
+    assert source.counts == {}
+
+
+async def test_a_prefix_column_that_does_not_lead_the_key_is_refused_as_the_mapping_is(
+    bus: FakeNatsClient, store: _TableStore
+) -> None:
+    pod = _Pod(bus, store)
+    with pytest.raises(ValueError, match="not a key prefix"):
+        await pod.results.load_files(
+            _FILES, columns=["id", "votes"], prefix_column="votes", prefix_values=pa.array([1], pa.int64())
+        )
+    assert store.loads == []
 
 
 # ----------------------------------------------------------------------

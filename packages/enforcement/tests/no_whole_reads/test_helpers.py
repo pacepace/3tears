@@ -105,6 +105,8 @@ def _judged(code: str, schema: SchemaCatalog, name: str = "src/app.py::reader") 
         # a keyed batch by a leading part of the key, or by the key's rest after a pinned prefix
         'read_keyed(c, "results", keys=KeyBatch(("state", "geo"), ks), columns=cols)',
         'read_keyed_arrow(c, "results", keys=KeyBatch(("id",), ks), by={"state": s, "geo": g}, types=t)',
+        # read_keyed's statements, each sent as a COPY: judged as read_keyed is
+        'copy_keyed_batch(c, "results", keys=KeyBatch(("state", "geo"), ks), columns=cols, force_quote=q)',
         # a fragment holding text the walk cannot see, bare inside it: the helper ANDs each fragment inside its own
         # parentheses, so nothing in it unbinds the pins (Pace 2026-11-21, interpolations only in their own
         # parentheses: the helper writes every fragment so)
@@ -241,6 +243,7 @@ def test_a_count_whose_literal_pins_bind_no_key_is_still_found(code: str, schema
     [
         # a batch of a later key column alone: every row is read to find them
         ('read_keyed(c, "results", keys=KeyBatch(("geo",), ks), columns=cols)', "whole-select"),
+        ('copy_keyed_batch(c, "results", keys=KeyBatch(("geo",), ks), columns=cols)', "whole-select"),
         ('holds_any(c, "results", by={"kind": k}, order=["state", "geo", "id"])', "non-key-where"),
         ('count_at_most(c, "results", by={"kind": k}, at_most=3, order=["state", "geo", "id"])', "non-key-where"),
         # a page past a collated expression no index holds in that collation (only lower(name) COLLATE "C" is)
@@ -609,6 +612,40 @@ def test_a_pinned_expression_is_judged_against_the_expression_index_holding_it(s
     assert _judged('read_by(c, "nodes", by={Pin.expr("t.\\"metadata\\"->>\'pod\'"): pod, "kind": k})', schema) == [[]]
     assert _judged(pinned, schema, "src/app.py::elsewhere") == [[("non-key-where", "nodes")]]
     assert _judged('read_by(c, "nodes", by={Pin.expr("lower(kind)"): v})', schema) == [[("non-key-where", "nodes")]]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # a batch of pods, by the index on the expression alone
+        'read_keyed(c, "nodes", keys=KeyBatch((Pin.expr("metadata->>\'pod\'"),), ks), columns=cols)',
+        # ... its leading column pinned ahead of it, or batched beside it; its row written t."metadata"
+        'read_keyed_arrow(c, "nodes", keys=KeyBatch((Pin.expr("metadata->>\'pod\'"),), ks), by={"kind": k}, types=t)',
+        'copy_keyed_batch(c, "nodes", keys=KeyBatch(("kind", Pin.expr("metadata->>\'pod\'")), ks), columns=cols)',
+        'read_keyed(c, "nodes", keys=KeyBatch((Pin.expr("t.\\"metadata\\"->>\'pod\'"),), ks), columns=cols)',
+    ],
+)
+def test_a_batch_keyed_by_an_expression_is_judged_against_the_expression_index(
+    code: str, schema: SchemaCatalog
+) -> None:
+    """Flips if a keyed batch by an expression (KeyBatch(Pin.expr(...))) is not keyed by the purposed index holding
+    that expression, or is unseen."""
+    assert _judged(code, schema) == [[]]
+
+
+def test_a_batch_keyed_by_an_expression_no_index_holds_or_outside_its_purpose_is_named(schema: SchemaCatalog) -> None:
+    """Flips if a keyed batch by an expression passes outside the read its index's purpose names, or by an expression
+    no index holds."""
+    by_pod = 'read_keyed(c, "nodes", keys=KeyBatch((Pin.expr("metadata->>\'pod\'"),), ks), columns=cols)'
+    assert _judged(by_pod, schema, "src/app.py::elsewhere") == [[("non-key-where", "nodes")]]
+    by_lower = 'read_keyed(c, "nodes", keys=KeyBatch((Pin.expr("lower(kind)"),), ks), columns=cols)'
+    assert _judged(by_lower, schema) == [[("non-key-where", "nodes")]]
+
+
+def test_a_write_keyed_by_an_expression_is_unseen() -> None:
+    """Flips if a keyed write by an expression (refused where it runs) is judged on a guess, not named unseen."""
+    statements = list(helper_statements(_call('delete_keyed(c, "nodes", keys=KeyBatch((Pin.expr("a->>\'b\'"),), ks))')))
+    assert [(statement.sql, statement.unseen) for statement in statements] == [(UNSEEN, "keys")]
 
 
 @pytest.mark.parametrize(

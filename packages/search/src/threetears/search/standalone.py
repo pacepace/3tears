@@ -132,6 +132,7 @@ import base64
 import hashlib
 import ipaddress
 import socket
+import ssl
 import threading
 import time
 import warnings
@@ -162,6 +163,7 @@ from threetears.search.contracts import (
     TransportResponse,
     media_type_accepted,
 )
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "CONTENT_TYPE_SCOPE",
@@ -710,6 +712,25 @@ class _CoreResponseStream(httpx.AsyncByteStream):
             await self._response.aclose()
 
 
+def _tls_context(verify: bool) -> ssl.SSLContext:
+    """The TLS context a client's routes verify with, the trust store read in.
+
+    Called on a worker thread (:meth:`StandaloneTransport._new_client`): it
+    reads and parses the CA bundle, file IO and OpenSSL work that lets the
+    interpreter lock go. On the event loop it held one turn 0.39-0.47 s on a
+    busy CI runner (measured 2026-12-15), and every call made outside a
+    connection scope builds a client, so every such call paid it on the loop.
+    trust_env is left on, as httpx's own transport leaves it: SSL_CERT_FILE
+    and SSL_CERT_DIR still choose the trust store.
+
+    :param verify: whether to verify TLS certificates
+    :ptype verify: bool
+    :return: the context
+    :rtype: ssl.SSLContext
+    """
+    return httpx.create_ssl_context(verify=verify)
+
+
 class _GuardedRoutes(httpx.AsyncBaseTransport):
     """The client's only transport: each request goes down the route its guard chose.
 
@@ -727,18 +748,17 @@ class _GuardedRoutes(httpx.AsyncBaseTransport):
     only ever reused for the name its certificate was checked against.
     """
 
-    def __init__(self, *, verify: bool, limits: httpx.Limits) -> None:
+    def __init__(self, *, ssl_context: ssl.SSLContext, limits: httpx.Limits) -> None:
         """Build the direct pool; proxy transports are built when first routed to.
 
-        :param verify: whether to verify TLS certificates
-        :ptype verify: bool
+        :param ssl_context: the TLS context every route verifies with
+            (:func:`_tls_context`, built off the event loop)
+        :ptype ssl_context: ssl.SSLContext
         :param limits: connection limits, applied to the direct pool and to
             each proxy transport
         :ptype limits: httpx.Limits
         """
-        # trust_env left on, as httpx's own transport leaves it: SSL_CERT_FILE
-        # and SSL_CERT_DIR still choose the trust store.
-        self._ssl_context = httpx.create_ssl_context(verify=verify)
+        self._ssl_context = ssl_context
         self._limits = limits
         self._direct = httpcore.AsyncConnectionPool(
             ssl_context=self._ssl_context,
@@ -1549,7 +1569,7 @@ def _upstream(url: str) -> str:
     return f"{host}:{parsed.port}" if parsed.port is not None else host
 
 
-class _Exhausted(Exception):
+class _Exhausted(PicklesWhole, Exception):
     """Carries an exhausted call's failure from the attempt loop to the breaker that judges it."""
 
     def __init__(self, failure: SearchFailure, *, attempts: int, upstream_fault: bool) -> None:
@@ -1743,7 +1763,7 @@ class StandaloneTransport:
         :return: an async context manager whose block shares one client
         :rtype: AsyncIterator[None]
         """
-        client = self._new_client(keepalive=self._max_connections)
+        client = await self._new_client(keepalive=self._max_connections)
         token = _SCOPED_CLIENTS.set({**_SCOPED_CLIENTS.get(), id(self): client})
         try:
             yield
@@ -1751,7 +1771,7 @@ class StandaloneTransport:
             _SCOPED_CLIENTS.reset(token)
             await client.aclose()
 
-    def _new_client(self, *, keepalive: int) -> httpx.AsyncClient:
+    async def _new_client(self, *, keepalive: int) -> httpx.AsyncClient:
         """Build a client carrying this transport's deployment configuration.
 
         No timeout is set here: a timeout belongs to a call, not to a client
@@ -1771,9 +1791,10 @@ class StandaloneTransport:
         :rtype: httpx.AsyncClient
         """
         limits = httpx.Limits(max_connections=self._max_connections, max_keepalive_connections=keepalive)
+        ssl_context = await asyncio.to_thread(_tls_context, self._verify_tls)
         return httpx.AsyncClient(
             follow_redirects=False,
-            transport=_GuardedRoutes(verify=self._verify_tls, limits=limits),
+            transport=_GuardedRoutes(ssl_context=ssl_context, limits=limits),
             trust_env=False,
         )
 
@@ -1793,7 +1814,7 @@ class StandaloneTransport:
             # call that closed it would break every later call in the block.
             yield shared
             return
-        async with self._new_client(keepalive=0) as client:
+        async with await self._new_client(keepalive=0) as client:
             yield client
 
     @traced(name="threetears.search.transport.request")

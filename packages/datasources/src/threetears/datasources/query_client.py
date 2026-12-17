@@ -122,6 +122,7 @@ __all__ = [
     "DatasourceQueryResponse",
     "DatasourceQueryResult",
     "CHANGED_READ_ATTEMPTS",
+    "before_reading_again",
     "IncompleteReadError",
     "RelationFingerprintRequest",
     "RelationFingerprintResult",
@@ -995,6 +996,18 @@ class DatasourceQueryClient:
         # the one way to the bus (_ask) takes its turn here, so no operation can go round the limit
         self._turns = None if max_concurrent_asks is None else asyncio.Semaphore(max_concurrent_asks)
 
+    @property
+    def bus_max_payload(self) -> int | None:
+        """the largest message the bus carries, in bytes, as its server announced it; None while unknown.
+
+        What a reply cannot exceed whatever the hub's own cap: a pager that met ``RESULT_TOO_LARGE`` sizes its pages
+        from it (:func:`_pages`).
+
+        :return: the bytes, or None
+        :rtype: int | None
+        """
+        return self._nats_client.max_payload
+
     def forwarded_identity_token(self) -> str:
         """the CURRENT hub-minted identity token to forward on a query.
 
@@ -1845,11 +1858,28 @@ BUSY_BACKOFF_SECONDS: Final = 0.5
 
 _DEFAULT_PAGE_SIZE: Final[int] = 500
 
-#: the most times a bulk read is made when its relation changed while it was read (:func:`read_all`; a batch of
-#: parts in ``partitioned_read.read_partitions``): the first read and two re-reads. A source rewrites a relation in
+#: the most times a bulk read is made when its relation changed while it was read (:func:`read_all`; a part of a
+#: relation in ``partitioned_read.read_partitions``): the first read and two re-reads. A source rewrites a relation in
 #: one upload, so the re-read after an upload lands on a settled relation; one still moving on the third read is being
 #: written continuously, and the read fails as it always has
 CHANGED_READ_ATTEMPTS: Final = 3
+
+#: the wait before the first re-read of a relation (or part) that changed while it was read; each later wait doubles
+#: (1 s, then 2 s). WHY: the re-read used to follow at once, so a read crossing an upload still in flight met the same
+#: upload again and spent its attempts inside it; a short, growing wait lets the upload land first
+_CHANGED_READ_BACKOFF_SECONDS: Final = 1.0
+
+
+async def before_reading_again(attempt: int) -> None:
+    """wait before re-reading what changed while read ``attempt`` (from 1) ran: :data:`_CHANGED_READ_BACKOFF_SECONDS`,
+    doubled for each read after the first.
+
+    :param attempt: the read that found the change, from 1
+    :ptype attempt: int
+    :return: nothing
+    :rtype: None
+    """
+    await asyncio.sleep(_CHANGED_READ_BACKOFF_SECONDS * 2 ** (attempt - 1))
 
 
 def _datasource_json_rows(reply: bytes, types: Mapping[str, Any]) -> Any:
@@ -2179,6 +2209,9 @@ async def _read_all(
                     }
                 },
             )
+            # the part this proof names is the whole of what the fingerprint covers, so it is what is read again; after
+            # a wait, so an upload in flight lands first
+            await before_reading_again(attempt)
     raise AssertionError("unreachable: the last attempt returns or raises")  # pragma: no cover
 
 
@@ -2703,10 +2736,27 @@ async def _pages(
     # a byte-capped hub read here before: the first page asks what one of its replies carried then
     read = (datasource_name, relation, selected)
     remembered = _remembered_reply_rows(client, read)
-    if remembered is not None and remembered > page_size:
+    if remembered is not None and remembered != page_size:
+        # above the asked size: what one reply of a byte-capping hub carried. Below it: the size an earlier read of it
+        # came down to after a refusal, so this read starts there and never meets that refusal again
         size = ceiling = remembered
     # the first whole page under a byte cap is measured, and the pages after it ask what one reply carries
     measured = False
+    # whether a page has been measured against the reply budget since the last refusal (RESULT_TOO_LARGE). WHY:
+    # after halving, the pager grew back to its asked size and, over rows that are all wide, was refused again,
+    # the warehouse work of every refused page discarded. Now the first whole page after a refusal sizes the rest from
+    # its bytes per row and the reply budget, and the next read of the relation starts there
+    fitted = True
+
+    def fit(page: DatasourceQueryResult | DatasourceArrowResult) -> int:
+        """the pages' ceiling after a refusal: at most the rows like ``page``'s one reply of the budget carries (the
+        hub's announced cap or the bus's, the smaller); unchanged when no budget is known."""
+        # a stand-in client may not know its bus: then the hub's cap alone, or nothing to size from
+        budgets = [b for b in (page.max_reply_bytes, getattr(client, "bus_max_payload", None)) if b is not None]
+        if not budgets or not len(page.rows):
+            return ceiling
+        return max(1, min(ceiling, _rows_a_reply_carries(page, min(budgets)) - 1))
+
     for _ in range(max_pages):
         predicate, params = _filtered(filters, key, cursor)
         # LIMIT size + 1: the extra row is a SENTINEL, not data. Getting it
@@ -2730,6 +2780,7 @@ async def _pages(
             if exc.error_code != RESULT_TOO_LARGE or size == 1:
                 raise
             size = max(1, size // 2)
+            fitted = False
             log.info(
                 "read_all page too large for one reply; halving it",
                 extra={"extra_data": {"datasource": datasource_name, "relation": relation, "page_size": size}},
@@ -2860,13 +2911,19 @@ async def _pages(
         rows.append(_head(page.rows, kept))
         cursor = advanced
         previous_had_more = had_more
-        if page.max_reply_bytes is not None and not measured:
+        if not fitted:
+            # the first whole page since a refusal: the rest are sized from its bytes, and so is the next read of it
+            fitted = True
+            ceiling = fit(page)
+            if ceiling < page_size:
+                _remember_reply_rows(client, read, ceiling)
+        elif page.max_reply_bytes is not None and not measured:
             # the hub cuts by bytes, and a whole page fitted: the next pages ask about what one reply carries
             measured = True
             ceiling = max(page_size, _rows_a_reply_carries(page, page.max_reply_bytes) - 1)
             _remember_reply_rows(client, read, ceiling)
         # back toward the ceiling (one oversized stretch should not slow the rest); a byte-capped hub's ceiling at once
-        size = ceiling if ceiling > page_size else min(page_size, size * 2)
+        size = ceiling if ceiling > page_size else min(ceiling, size * 2)
 
     raise IncompleteReadError(
         f"{datasource_name}: still reading after {max_pages} pages ({_count(rows)} rows). raising rather than "
