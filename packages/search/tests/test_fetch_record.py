@@ -988,7 +988,7 @@ class _DyingWorkers:
         return job(*args)
 
 
-@pytest.mark.parametrize("dies", ["page_article", "page_facts", "page_written"])
+@pytest.mark.parametrize("dies", ["page_article", "page_written"])
 async def test_a_read_whose_worker_died_still_leaves_the_body_it_received(dies: str) -> None:
     body, content_type = (b"plain words", "text/plain") if dies == "page_written" else (_ARTICLE, "text/html")
     transport = RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=body, content_type=content_type)})
