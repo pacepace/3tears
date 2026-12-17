@@ -600,6 +600,10 @@ def _add_columns(
             # another store changed the table since it was read: read it again, it may hold the columns now
             if attempt == _TABLE_UPDATE_TRIES - 1:
                 raise
+            log.info(
+                "BigQuery L3 store: a table another store changed first is read again to add its columns",
+                extra={"extra_data": {"table": table, "attempt": attempt + 1}},
+            )
             held = client.get_table(reference)
     return held
 
@@ -628,6 +632,10 @@ def _relabel(client: bigquery.Client, reference: bigquery.TableReference, label:
         except google_exceptions.PreconditionFailed:
             if attempt == _TABLE_UPDATE_TRIES - 1:
                 raise
+            log.info(
+                "BigQuery L3 store: a table another store changed first is read again to set its label",
+                extra={"extra_data": {"table": reference.table_id, "label": label, "attempt": attempt + 1}},
+            )
         else:
             return
 

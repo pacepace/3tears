@@ -756,10 +756,12 @@ class BigQueryL3Backend:
         :raises BigQueryStoreFormatError: when the schema declares what this store cannot hold
         """
         refuse_unstorable(table, schema)
-        if self._schemas.get(table) != schema:
-            with self._ensure_lock:
+        # one swap under the lock: a check of the older schema that ends now finds either the older schema with the
+        # table still to be unmarked, or the newer one, and never marks the table checked for a schema it did not see
+        with self._ensure_lock:
+            if self._schemas.get(table) != schema:
                 self._ensured = self._ensured - {table}
-        self._schemas = MappingProxyType({**self._schemas, table: schema})
+            self._schemas = MappingProxyType({**self._schemas, table: schema})
 
     def _schema(self, table: str) -> TableSchema:
         schema = self._schemas.get(table)

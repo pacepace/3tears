@@ -537,12 +537,18 @@ class TestEnsure:
         ensure_table(dataset, _REFERENCE, "things", wider)  # type: ignore[arg-type]
         assert len(dataset.statements("SELECT")) == 2
 
-    def test_a_change_another_store_overtook_is_made_on_the_table_as_it_is_now(self) -> None:
+    def test_a_change_another_store_overtook_is_made_on_the_table_as_it_is_now(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         schema = _schema(Column("note", STRING_TYPE, nullable=True))
         dataset = _held(schema, without=("note",))
         dataset.overtaken = 2
-        ensure_table(dataset, _REFERENCE, "things", schema)  # type: ignore[arg-type]
+        with caplog.at_level("INFO"):
+            ensure_table(dataset, _REFERENCE, "things", schema)  # type: ignore[arg-type]
         assert [field.name for field in dataset.tables["things"].schema] == ["id", "label", "note"]
+        # each time it was overtaken is on record: a setup that waited leaves a trace
+        again = [record for record in caplog.records if "read again to add its columns" in record.getMessage()]
+        assert len(again) == 2
 
     def test_a_table_other_stores_keep_changing_is_given_up_on(self) -> None:
         schema = _schema(Column("note", STRING_TYPE, nullable=True))

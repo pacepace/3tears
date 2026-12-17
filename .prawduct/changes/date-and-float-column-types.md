@@ -34,4 +34,4 @@ parameter it receives as ISO text; a host that reads date columns over the rail 
 it.
 - After the boundary review: a float that is no finite number is refused on write (the SQLite store read a NaN back
   as NULL); the BigQuery store holds a lock a table while
-  it creates or checks one, and the shared lock only for a swap; its two retry loops log each retry.
+  it creates or checks one, and the shared lock only for a swap; its four retry loops log each retry, and a registration publishes the schema in the same swap that unmarks the table.
