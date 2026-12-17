@@ -9,6 +9,7 @@ for byte what the in-process path stores for the same answer.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gzip
 import json
@@ -24,6 +25,7 @@ from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.versioned_answers import (
     AnswerOutcome,
+    EncodedAnswer,
     VersionedAnswers,
     answer_json,
     encode_answer,
@@ -93,13 +95,41 @@ class _Spies:
         monkeypatch.setattr(base64, "b64decode", counted_decode)
 
 
+# The answers' JSON and their encodings are made in sync fixtures, outside the event loop: the large answer's
+# answer_json and encode_answer took 27 ms and 99 ms of CPU (markpace-mbp, 2026-12-16), one turn of ~130 ms when a
+# test made them in its own body, past the loop-stall guard's limit on a loaded pool runner (the 0.97.0 release run).
+
+
+@pytest.fixture
+def text(answer: Any) -> bytearray:
+    """the answer's JSON text, as a compute gives it."""
+    return answer_json(answer)
+
+
+@pytest.fixture
+def encoded(text: bytearray) -> EncodedAnswer:
+    """the answer of version v1, encoded as a worker process would."""
+    return encode_answer("v1", "page", text)
+
+
+@pytest.fixture
+def encoded_v2(text: bytearray) -> EncodedAnswer:
+    """the answer of version v2, encoded as a worker process would."""
+    return encode_answer("v2", "page", text)
+
+
+@pytest.fixture
+def dumped(answer: Any) -> Any:
+    """the answer as ``json.dumps`` writes it and ``json.loads`` reads it back."""
+    return json.loads(json.dumps(answer))
+
+
 @pytest.mark.parametrize("answer", [_SMALL, _LARGE], ids=["small", "large"])
 class TestAnAnswerEncodedElsewhere:
     async def test_it_is_stored_and_answered_with_no_gzip_or_base64_here(
-        self, answer: Any, monkeypatch: pytest.MonkeyPatch
+        self, encoded: EncodedAnswer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # encoded first, as a worker process would, before the spies watch this side
-        encoded = encode_answer("v1", "page", answer_json(answer))
+        # encoded first (the fixture), as a worker process would, before the spies watch this side
         spies = _Spies(monkeypatch)
         nats = FakeNatsClient()
         given = await _answers(nats).answer_with_outcome("v1", "page", _giving(encoded), order=1)
@@ -109,19 +139,20 @@ class TestAnAnswerEncodedElsewhere:
         # L2 frames the row (its shape first); the row is the worker's bytes as they came
         assert (await _stored(nats, "v1")).endswith(encoded.stored)
 
-    async def test_its_bytes_are_the_in_process_paths(self, answer: Any) -> None:
+    async def test_its_bytes_are_the_in_process_paths(
+        self, text: bytearray, encoded: EncodedAnswer, dumped: Any
+    ) -> None:
         here = FakeNatsClient()
-        in_process = await _answers(here).answer_with_outcome("v1", "page", _giving(answer_json(answer)), order=1)
+        in_process = await _answers(here).answer_with_outcome("v1", "page", _giving(text), order=1)
         elsewhere = FakeNatsClient()
-        encoded = encode_answer("v1", "page", answer_json(answer))
         given = await _answers(elsewhere).answer_with_outcome("v1", "page", _giving(encoded), order=1)
         assert given.body == in_process.body
         assert await _stored(elsewhere, "v1") == await _stored(here, "v1")
-        assert json.loads(gzip.decompress(given.body)) == json.loads(json.dumps(answer))
+        # read back on a thread: the large answer's decompress and parse are tens of milliseconds of CPU
+        assert await asyncio.to_thread(_read_back, given.body) == dumped
 
-    async def test_a_replica_reads_it_back_as_the_in_process_paths(self, answer: Any) -> None:
+    async def test_a_replica_reads_it_back_as_the_in_process_paths(self, encoded: EncodedAnswer) -> None:
         nats = FakeNatsClient()
-        encoded = encode_answer("v1", "page", answer_json(answer))
         await _answers(nats).answer("v1", "page", _giving(encoded), order=1)
 
         async def never() -> str:
@@ -132,16 +163,15 @@ class TestAnAnswerEncodedElsewhere:
         assert read.body == encoded.gzipped
 
     async def test_one_given_uncached_is_answered_with_no_gzip_here(
-        self, answer: Any, monkeypatch: pytest.MonkeyPatch
+        self, encoded_v2: EncodedAnswer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         answers = _answers(FakeNatsClient())
         await answers.retire_older_than(5)
-        encoded = encode_answer("v2", "page", answer_json(answer))
         spies = _Spies(monkeypatch)
-        given = await answers.answer_with_outcome("v2", "page", _giving(encoded), order=2)
+        given = await answers.answer_with_outcome("v2", "page", _giving(encoded_v2), order=2)
         assert given.outcome is AnswerOutcome.RETIRED
         assert (spies.gzips, spies.encodes) == (0, 0)
-        assert given.body == encoded.gzipped
+        assert given.body == encoded_v2.gzipped
 
 
 class TestEncodeAnswer:
@@ -178,6 +208,11 @@ class TestAnAnswerEncodedForAnotherKey:
             await answers.answer("v2", "page", _giving(encode_answer("v3", "page", "{}")), order=2)
 
 
+def _read_back(gzipped: bytes) -> Any:
+    """an answer's gzipped JSON, decompressed and parsed."""
+    return json.loads(gzip.decompress(gzipped))
+
+
 def _wire(gzipped: bytes) -> str:
     """the tool result's gzip content as ``threetears.agent.tools.content_encoding.gzipped_content`` writes it."""
     return base64.b64encode(gzipped).decode("ascii")
@@ -189,9 +224,8 @@ class TestTheAnswerIsGivenAsItsStoredBase64:
     again: every read and compute decoded the row's body here, and the reports pod encoded it again (2026-12-06)."""
 
     async def test_a_worker_encoded_compute_is_given_with_no_base64_here(
-        self, answer: Any, monkeypatch: pytest.MonkeyPatch
+        self, encoded: EncodedAnswer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        encoded = encode_answer("v1", "page", answer_json(answer))
         wire = _wire(encoded.gzipped)
         spies = _Spies(monkeypatch)
         given = await _answers(FakeNatsClient()).answer_with_outcome("v1", "page", _giving(encoded), order=1)
@@ -201,10 +235,9 @@ class TestTheAnswerIsGivenAsItsStoredBase64:
 
     @pytest.mark.parametrize("l1", [False, True], ids=["l2", "l1"])
     async def test_a_cached_read_is_given_with_no_base64_here(
-        self, answer: Any, l1: bool, monkeypatch: pytest.MonkeyPatch
+        self, encoded: EncodedAnswer, l1: bool, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         nats = FakeNatsClient()
-        encoded = encode_answer("v1", "page", answer_json(answer))
         reader = _answers(nats, l1=l1)
         await _answers(nats).answer("v1", "page", _giving(encoded), order=1)
         if l1:
@@ -217,18 +250,16 @@ class TestTheAnswerIsGivenAsItsStoredBase64:
         assert given.outcome is AnswerOutcome.READ
         assert given.base64_body == wire
 
-    async def test_an_answer_computed_here_is_given_as_the_wire_text_of_its_gzip(self, answer: Any) -> None:
-        given = await _answers(FakeNatsClient()).answer_with_outcome(
-            "v1", "page", _giving(answer_json(answer)), order=1
-        )
+    async def test_an_answer_computed_here_is_given_as_the_wire_text_of_its_gzip(
+        self, text: bytearray, encoded: EncodedAnswer
+    ) -> None:
+        given = await _answers(FakeNatsClient()).answer_with_outcome("v1", "page", _giving(text), order=1)
         assert given.base64_body == _wire(given.body)
-        assert given.base64_body == _wire(encode_answer("v1", "page", answer_json(answer)).gzipped)
+        assert given.base64_body == _wire(encoded.gzipped)
 
-    async def test_one_given_uncached_is_given_as_the_wire_text_of_its_gzip(self, answer: Any) -> None:
+    async def test_one_given_uncached_is_given_as_the_wire_text_of_its_gzip(self, encoded_v2: EncodedAnswer) -> None:
         answers = _answers(FakeNatsClient())
         await answers.retire_older_than(5)
-        given = await answers.answer_with_outcome(
-            "v2", "page", _giving(encode_answer("v2", "page", answer_json(answer))), order=2
-        )
+        given = await answers.answer_with_outcome("v2", "page", _giving(encoded_v2), order=2)
         assert given.outcome is AnswerOutcome.RETIRED
         assert given.base64_body == _wire(given.body)
