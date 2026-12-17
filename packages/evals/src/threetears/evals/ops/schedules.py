@@ -499,7 +499,7 @@ async def _changed(
 async def schedule_update(
     host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, version: int
 ) -> EvalSchedule:
-    """Edit a schedule: its declaration replaced, at the next version. A cadence of another kind is active from now.
+    """Edit a schedule: its declaration replaced, at the next version. A new cadence is active from now.
 
     :param host: The host.
     :param declaration: The schedule's declaration in full; its name names the schedule edited.
@@ -520,8 +520,8 @@ async def schedule_update(
                 remedy="read the schedule again and edit the version it is at",
             )
         edited: dict[str, Any] = {"version": stored.version + 1, "declaration": declaration}
-        if stored.declaration.cadence.kind != declaration.cadence.kind:
-            # A daily schedule was due on no day before it was daily, so none of those is missed.
+        if stored.declaration.cadence != declaration.cadence:
+            # It was due at no time of the new cadence before this edit, so none of those is missed, or launched late.
             edited["active_since"] = now
         return stored.model_copy(update=edited)
 

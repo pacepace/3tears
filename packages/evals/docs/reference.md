@@ -875,7 +875,7 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
   <br>`schedule_resume(host: OpsHost, name: str, scope_id: str) -> EvalSchedule`
 - **`schedule_run_now`** · *host contract* · async function · Run a schedule's stored launch now, by hand, as an `apparatus` launch.
   <br>`schedule_run_now(host: OpsHost, name: str, scope_id: str) -> JobsStarted`
-- **`schedule_update`** · *host contract* · async function · Edit a schedule: its declaration replaced, at the next version. A cadence of another kind is active from now.
+- **`schedule_update`** · *host contract* · async function · Edit a schedule: its declaration replaced, at the next version. A new cadence is active from now.
   <br>`schedule_update(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, version: int) -> EvalSchedule`
 - **`schedules_list`** · *host contract* · async function · Every schedule in a scope, oldest first.
   <br>`schedules_list(host: OpsHost, scope_id: str) -> list[EvalSchedule]`

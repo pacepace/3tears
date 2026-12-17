@@ -17,6 +17,7 @@ import math
 from collections.abc import Callable, Collection, Mapping
 from typing import Any, Final
 
+from threetears.evals.kernel.host.apparatus import ApparatusError
 from threetears.evals.kernel.authored import strict_response_format
 from threetears.evals.kernel.out_of_run import AdmittedCall, OutOfRunBudget, PlannedCall
 from threetears.evals.kernel.text_block import under
@@ -47,7 +48,7 @@ def answer_score(label: str, scale: RubricScale) -> int | None:
     """
     if scale == "pass_fail":
         return _PASS_FAIL.get(label)
-    return int(label) if label.isdigit() and 1 <= int(label) <= 5 else None
+    return int(label) if label in ("1", "2", "3", "4", "5") else None
 
 
 _REVIEW_SYSTEM: Final = (
@@ -196,7 +197,9 @@ async def answer_sheet(
     **A reply that cannot be used** (not the JSON asked for, a verdict missing or off its scale) leaves its item not
     answered, as a skip, with the reason on the reading; the rest are asked. A completion that breaks the protocol, or
     a call that fails (the provider down, the account refused), stops the reading, said the same way: the items not
-    reached stay unanswered, for a later reading to ask. Either way what was answered, and paid for, is returned.
+    reached stay unanswered, for a later reading to ask. Either way what was answered, and paid for, is returned. A
+    fault of the rig (:class:`~threetears.evals.kernel.host.apparatus.ApparatusError`, a recording with no such call
+    among them) is raised instead: no later call would go better.
 
     :param sheet: The blinded view of a read.
     :param client: The reviewer's client, which names its model and prices its calls where it can.
@@ -232,6 +235,9 @@ async def answer_sheet(
             calls += 1
             unpriced += 1
             break
+        except ApparatusError:
+            # The rig at fault, not the provider: a recording that cannot serve the call fails the run wherever it is met.
+            raise
         # prawduct:ok-broad-except — a host's client raises its provider's own errors; what was answered is paid for
         except Exception as failed:
             # Its row was written as raised, with no price, so the call counts as one nobody priced.

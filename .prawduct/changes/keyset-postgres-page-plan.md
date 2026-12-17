@@ -13,3 +13,6 @@ conditions misled its estimate: the cursor named three ways at once, and the res
 cannot see. The merge of develop replaced this line's fix with develop's own, shipped in v0.97.0: the reset floor is read once,
 before the read's first page, and named in every page as a number. What it does and what a host must know are in the
 CHANGELOG's v0.97.0 entry. This line keeps the plan test (`test_keyset_newest_pages_plan_live.py`).
+
+## Consumer note
+none: what a host sees is develop's fix, described in the CHANGELOG's v0.97.0 entry.

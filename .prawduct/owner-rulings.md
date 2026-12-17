@@ -924,3 +924,9 @@ header and in `api-contract.md`, "Deprecation & Compatibility".
 testament with advice on test caching that we can fold in to the existing test PR". The issue is #1567 (lazy package
 roots for `threetears.evals.schema` and `threetears.evals.kernel.host`); the PR is #1558. The wider test-caching sweep
 still follows #1558's landing (owner, the same day).
+
+**2026-12-17 (#1447's last review runs past the version check).** Asked whether #1447's verify-resolutions review may run
+with `--force` while `test_api_growth_requires_a_minor_bump` is red, and the branch then be pushed, the owner: "yes to 1".
+It covers that one failure, the only one in the recorded run of the fixes (74,704 passed); any other red still stops the
+push, and a blocking finding is fixed first. The 0.98.0 bump stays the maintainer's (2026-10-19), and the owner tells them
+that #1447's required check waits on it.

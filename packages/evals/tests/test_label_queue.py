@@ -304,6 +304,7 @@ async def test_an_item_a_person_labelled_leaves_the_queue_and_an_agent_s_rating_
         "handle": top,
         "labelled_by": "person",
         "recorded": "rating",
+        "rater": PERSON,
         "replaced": False,
     }
 
@@ -489,6 +490,7 @@ async def test_a_blind_read_s_pair_item_round_trips_through_the_queue() -> None:
         "handle": pair["handle"],
         "labelled_by": "person",
         "recorded": "blind_read_answer",
+        "rater": PERSON,
         "replaced": None,
     }
     read, _ = off_loop(host.eval_host.storage.load_blind_read_with_etag, read_id, TOYHOST_SCOPE)
@@ -533,6 +535,30 @@ async def test_two_people_label_one_read_each_down_the_whole_drawn_order() -> No
     assert [item["handle"] for item in shared["items"]] == drawn[2:], "with no rater, what anyone answered is left out"
     judged = await _call(host, "label_queue_list", campaign_id=fixture.campaign.id, rater=PERSON)
     assert judged.is_error and judged.refusal.status == 422, judged.text
+
+
+async def test_a_label_says_the_name_its_person_s_queue_is_asked_by() -> None:
+    """Flips if a caller who spells a person their own way cannot learn the host's name for them: their queue, asked
+    by the caller's spelling, served the item they had just answered, for good."""
+    host, fixture = _world()
+    read_id = await _pair_read(host, fixture)
+    (item,) = (await _queue(host, read_id=read_id, limit=1))["items"]
+    verdicts = {f"{output['slot']}/{DIM.name}": "3" for output in item["outputs"]}
+    answer = {"verdicts": verdicts, **({"prefer": "tie"} if item["kind"] == "pair" else {})}
+    rated = await _call(
+        host,
+        "label_queue_rate",
+        read_id=read_id,
+        handle=item["handle"],
+        person=PERSON.upper(),
+        **cast("dict[str, Any]", answer),
+    )
+    assert not rated.is_error, rated.text
+
+    mine = await _queue(host, read_id=read_id, rater=rated.structured["rater"], limit=1)
+
+    assert rated.structured["rater"] == PERSON
+    assert mine["items"][0]["handle"] != item["handle"]
 
 
 async def test_a_blind_read_s_answer_is_refused_unattested_and_a_closed_read_is_no_queue() -> None:

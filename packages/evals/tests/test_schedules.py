@@ -1489,3 +1489,23 @@ async def test_a_deploy_schedule_made_daily_misses_no_day_from_before_it_was_dai
     assert daily.active_since == _START.isoformat()
     assert [fire.slot for fire in _fires(host)] == ["daily:2026-11-29"]
     assert outcomes.kinds() == [], "no day before the change is missed, and no record was reset"
+
+
+async def test_a_daily_schedule_moved_to_a_later_time_launches_nothing_for_a_day_before_the_move() -> None:
+    """Flips if a new time is read back over the days before the edit: a schedule created after 09:00 for 09:00, and
+    moved to 23:00 the next morning, launched a paid run at once, for the night before."""
+    created_at = _START.replace(hour=10, minute=0)
+    clock = _Clock(created_at)
+    host = _host(clock)
+    at_nine = _declaration(cadence=ScheduleCadence(kind="daily", at="09:00", time_zone="UTC"))
+    created = await schedule_create(host, at_nine, TOYHOST_SCOPE, created_by="ops")
+    clock.at = created_at + timedelta(hours=22)
+    late = _declaration(cadence=ScheduleCadence(kind="daily", at="23:00", time_zone="UTC"))
+    await schedule_update(host, late, TOYHOST_SCOPE, version=created.version)
+
+    ticker = _ticker(host)
+    await _tick(ticker, clock, clock.at + timedelta(minutes=1))
+    assert _fires(host) == [], "nothing was due at 23:00 before the edit"
+    due = clock.at.replace(hour=23, minute=1)
+    await _tick(ticker, clock, due)
+    assert [fire.slot for fire in _fires(host)] == [f"daily:{due.date().isoformat()}"]

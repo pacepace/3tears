@@ -43,7 +43,7 @@ from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
 from threetears.evals.kernel.unit_rubric import unit_score
-from threetears.evals.ops.blind_reads import FIND_BLIND_READ, blind_read_answer
+from threetears.evals.ops.blind_reads import FIND_BLIND_READ, record_blind_answer
 from threetears.evals.ops.runs import attested_person
 from threetears.evals.run.blind_review import answer_score
 from threetears.evals.run.ratings import rate_result, rate_unit
@@ -158,6 +158,10 @@ class LabelRecorded(EvalBaseModel):
     recorded: Literal["rating", "blind_read_answer"] = Field(
         description="rating: written now as a rating of the output. blind_read_answer: kept on the blind read, and "
         "written as ratings when the read closes."
+    )
+    rater: str = Field(
+        description="Whose label it is, by the host's own name for them: what a blind read's answers hold, and what "
+        "label_queue_list takes as rater for this person's queue."
     )
     replaced: bool | None = Field(
         description="rating: whether it replaced the same person's earlier label of the same output, of the same "
@@ -310,7 +314,7 @@ def label_queue_list(
     :param campaign_id: A campaign, whose runs' judged outputs are queued; or None.
     :param run_ids: Runs, whose judged outputs are queued; or None.
     :param read_id: A blind read, whose items are queued in its drawn order; or None.
-    :param rater: Of a blind read, whose queue to serve, as their answers name them: only the items they answered have
+    :param rater: Of a blind read, whose queue to serve, as their answers name them (``LabelRecorded.rater``): only the items they answered have
         left it, so each person works down the whole drawn order and their answers are a random sample of it. None
         leaves out what anyone answered: with one person labelling it is their own queue, and with several it shares the
         items out, so only the first person's answers are a random sample.
@@ -528,7 +532,7 @@ def label_queue_rate(
                 "a blind read's answers are a person's or its declared model's, so it takes no confirmed draft",
                 remedy="give the person's own answer, or label the output on a judged queue (campaign_id, run_ids)",
             )
-        blind_read_answer(
+        canonical, _ = record_blind_answer(
             host,
             read_id,
             scope_id,
@@ -542,7 +546,9 @@ def label_queue_rate(
             operation=LABEL_QUEUE_RATE_ACTION,
         )
         log.info("eval.label_queue_rate read=%s item=%s collected_by=%s", read_id, handle, collected_by)
-        return LabelRecorded(handle=handle, labelled_by="person", recorded="blind_read_answer", replaced=None)
+        return LabelRecorded(
+            handle=handle, labelled_by="person", recorded="blind_read_answer", rater=canonical, replaced=None
+        )
     canonical = attested_person(
         host,
         scope_id=scope_id,
@@ -590,7 +596,9 @@ def label_queue_rate(
             for held in host.storage.query_unit_ratings(scope_id, result_id=result.id)
         )
         rating = rate_unit(host.storage, unit=unit, **label)
-    return LabelRecorded(handle=handle, labelled_by=rating.labelled_by, recorded="rating", replaced=prior)
+    return LabelRecorded(
+        handle=handle, labelled_by=rating.labelled_by, recorded="rating", rater=canonical, replaced=prior
+    )
 
 
 __all__ = [

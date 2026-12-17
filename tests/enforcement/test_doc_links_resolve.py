@@ -21,13 +21,14 @@ _HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$", re.M)
 _EXPLICIT = re.compile(r"<[^>]*\b(?:id|name)=\"([^\"]+)\"")
 
 
+#: an on-ramp trial's output, which git ignores: what an agent wrote there is no page of ours
+_TRIAL_OUTPUT = Path("packages/evals/onramp/runs")
+
+
 def _pages(root: Path) -> list[Path]:
     """every page held, in a repository at ``root``."""
-    return [
-        root / "README.md",
-        *sorted((root / "docs").rglob("*.md")),
-        *sorted((root / "packages/evals").rglob("*.md")),
-    ]
+    found = [*sorted((root / "docs").rglob("*.md")), *sorted((root / "packages/evals").rglob("*.md"))]
+    return [root / "README.md", *(page for page in found if not page.is_relative_to(root / _TRIAL_OUTPUT))]
 
 
 @cache
@@ -69,7 +70,8 @@ def test_every_relative_link_names_a_file_and_a_heading() -> None:
 
 def test_a_missing_file_and_a_renamed_heading_are_each_named(tmp_path: Path) -> None:
     (tmp_path / "docs").mkdir()
-    (tmp_path / "packages/evals").mkdir(parents=True)
+    (tmp_path / "packages/evals/onramp/runs/trial").mkdir(parents=True)
+    (tmp_path / "packages/evals/onramp/runs/trial/NOTES.md").write_text("[left by a trial](gone.md)\n")
     (tmp_path / "README.md").write_text(
         "[a](docs/a.md#b-the-new-name) [b](docs/a.md#b-the-old-name) [c](gone.md) `[d](gone.md)` [e](https://x.test/#y)\n"
     )

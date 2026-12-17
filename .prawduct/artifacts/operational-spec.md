@@ -121,10 +121,10 @@ Limits stated in the sources: a kick lost for good, or a partition from the serv
 Source for the whole section: `docs/releasing.md` and `CLAUDE.md`.
 
 1. `./scripts/bump-version.sh minor` for new public API, `patch` otherwise. It moves every lockstep location, moves `## Unreleased` in `CHANGELOG.md`, relocks, and refuses an untagged base, an existing tag or empty notes (`scripts/bump-version.sh`).
-2. In the same PR: rename the `unreleased` section of `packages/evals/MIGRATIONS.toml`, and roll `packages/evals/tests/test_judge_identity_pins.py` forward.
+2. In the same PR: rename the `unreleased` section of `packages/evals/MIGRATIONS.toml`, and roll `packages/evals/tests/test_judge_identity_pins.py` forward, and run `packages/evals/scripts/certify_stats.py` on the release's code and commit the certificate it writes.
 3. PR into `develop`, then PR `develop` into `main` with no bump. Merges use a real merge commit, never squash or rebase, never force-push (`CLAUDE.md`).
 4. Push a tag from `main`: `git tag -a vX.Y.Z <commit>` then `git push origin vX.Y.Z`. The tag push is the only trigger that creates the GitHub Release.
-5. `release.yml` runs `tag-on-main` (the commit must be an ancestor of `main`), the unit shards, `check`, and `live-claude-cli` (needs secret `CLAUDE_CODE_OAUTH_TOKEN`; a missing token fails the job). Then `build` (lockstep verify, `scripts/verify-dist-complete.sh`), `pypi-publish` (the `pypi` environment gate, `skip-existing`), `npm-publish` (only when variable `NPM_PUBLISH` is `true`), `github-release` (tag pushes only) and `sidecar-image`.
+5. `release.yml` runs `tag-on-main` (the commit must be an ancestor of `main`), the unit shards, `check` (which refuses a stale statistics certificate), and `live-claude-cli` (needs secret `CLAUDE_CODE_OAUTH_TOKEN`; a missing token fails the job). Then `build` (lockstep verify, `scripts/verify-dist-complete.sh`), `pypi-publish` (the `pypi` environment gate, `skip-existing`), `npm-publish` (only when variable `NPM_PUBLISH` is `true`), `github-release` (tag pushes only) and `sidecar-image`.
 6. Confirm with `git ls-remote --tags origin` and that `github-release` did not skip. A green run alone proves nothing.
 7. At once, PR `main` back into `develop`, so the release's records (MIGRATIONS.toml, CHANGELOG) reach every branch before its checks go red on them.
 

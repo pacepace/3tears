@@ -561,9 +561,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: dimension is asked and listed. Diffed against the text served before: nothing else moved.
 #: The evals tool moved again when label_queue_list came to serve one person's queue of a blind read: its ``rater``
 #: parameter and its detail, and that parameter's one wording on the sheets that already took it (blind_read_sheet,
-#: blind_read_sitting, claim_read_sheet) and in the input schema. Diffed against the text served before: nothing else
-#: moved.
-_EVALS_BYTES = "e4565773c389f86df9823adebe5d80afd162f07e28696d8b509da1d36188b60f"
+#: blind_read_sitting, claim_read_sheet) and in the input schema; and label_queue_rate's help page lists the ``rater``
+#: it returns. Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "50b3a64927ad668726d450b5923d6c758b8099597e1d8fa190419c17f30332a6"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

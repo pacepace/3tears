@@ -58,7 +58,8 @@ from threetears.evals.quick.blind import (
     read_labels,
     write_blind_read,
 )
-from threetears.evals.run.blind_review import plan_review
+from threetears.evals.kernel.host import ReplayMiss
+from threetears.evals.run.blind_review import answer_score, plan_review
 from threetears.evals.schema import (
     EvalResult,
     JudgeEvidence,
@@ -1451,6 +1452,25 @@ async def test_a_failed_call_stops_the_reading_and_keeps_every_answer_paid_for()
     assert [row.outcome for row in ledger.rows] == ["completed"] * 3 + ["raised"]
     assert (review.calls, review.unpriced_calls) == (4, 1)
     assert review.stopped == "the reviewer's call failed (ConnectionError: the provider is overloaded)"
+
+
+async def test_a_recording_that_holds_no_such_call_fails_the_reading() -> None:
+    """Flips if a rig's fault reads as a provider's: an offline replay over a stale recording then ended green."""
+
+    class _Stale(FakeReviewer):
+        async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> _Reply:
+            raise ReplayMiss("the recording holds no such call")
+
+    results, evidence = _campaign(6)
+    with pytest.raises(ReplayMiss):
+        await _reviewed(_draw(results, evidence), _Stale(), FakeLedger())
+
+
+@pytest.mark.parametrize("label", ["²", "٣", "0", "6", "10", ""])
+def test_an_answer_off_the_ordinal_scale_is_none_whatever_digits_it_is_written_in(label: str) -> None:
+    """Flips if a character Python calls a digit and cannot read as a number raises, losing the answers before it."""
+    assert answer_score(label, "ordinal") is None
+    assert answer_score("4", "ordinal") == 4
 
 
 async def test_only_the_cases_asked_for_are_asked() -> None:

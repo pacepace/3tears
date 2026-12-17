@@ -28,20 +28,24 @@ for a caller to change.
 
 - Saving an analysis or a report whose text holds a run of some 131,000 quotes or backslashes no longer loops until
   memory runs out: every stored part holds at least half its budget.
-- A model's blind read that meets a provider failure keeps the answers it already paid for and says what stopped it
+- A model's blind read that meets a provider failure (not a recording that cannot serve the call, which still fails the
+  run) keeps the answers it already paid for and says what stopped it
   (`BlindReview.stopped`); the next review asks only the rest.
 - A claim read's repeat that was lost (the provider down, the cap reached) is asked again by the next
   `claim_read_repeat` on that judge. An item is read by its latest repeat, so one recovered is not counted lost.
 - The first cancel of a run still waiting for its slot ends it at once, rather than when the runs ahead of it finish.
 - A deploy whose schedule tick failed is ticked again by the ticker's next `tick()`, which needs no `deploy=`.
-- A schedule changed between `deploy` and `daily` is active from the change, so no earlier day reads as missed.
+- A schedule whose cadence is edited (its kind, time or zone) is active from the edit, so no earlier day reads as
+  missed or launches at once.
+- A label of `²` on a 1-5 criterion is refused as off the scale rather than raising `ValueError`.
 - `./scripts/test.sh evals`, run locally, leaves out the statistics certification's shards.
 
 ### evals: each person labels a whole blind read from the label queue
 
 **Added:** `label_queue_list(rater=)`, and `rater` on its action: of a blind read, only what that person answered leaves
 their queue. Without it, an item anyone answered is left out, as before, so with several people on one read only the
-first one's answers were a random sample of it.
+first one's answers were a random sample of it. `LabelRecorded.rater` (what `label_queue_rate` returns) is the host's
+own name for the person, which is what `rater` takes.
 
 **Consumers:** a host that serves one blind read to several people passes each as `rater`, named as its
 `attests_person` records them.

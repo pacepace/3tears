@@ -7528,7 +7528,7 @@
     },
     "threetears.evals.ops.LabelRecorded": {
       "kind": "model",
-      "signature": "LabelRecorded(handle: str, labelled_by: LabelledBy, recorded: Literal['rating', 'blind_read_answer'], replaced: bool | None)",
+      "signature": "LabelRecorded(handle: str, labelled_by: LabelledBy, recorded: Literal['rating', 'blind_read_answer'], rater: str, replaced: bool | None)",
       "tier": "host-contract"
     },
     "threetears.evals.ops.launch_estimate": {

@@ -929,6 +929,41 @@ def blind_read_answer(
     :raises ConflictError: The read is closed; or other answers kept landing as this one was written.
     :raises ValidationFailedError: The answer is not one the item asks.
     """
+    _, answered = record_blind_answer(
+        host,
+        read_id,
+        scope_id,
+        collected_by=collected_by,
+        person=person,
+        item=item,
+        verdicts=verdicts,
+        prefer=prefer,
+        skipped=skipped,
+        reason=reason,
+        operation=operation,
+    )
+    return _line_of(host, answered)
+
+
+def record_blind_answer(
+    host: EvalHost,
+    read_id: str,
+    scope_id: str,
+    *,
+    collected_by: str,
+    person: str,
+    item: str,
+    verdicts: Mapping[str, str] | None,
+    prefer: BlindPreferenceAnswer | None,
+    skipped: bool,
+    reason: str,
+    operation: PersonOperation,
+) -> tuple[str, BlindRead]:
+    """Record a person's answer as :func:`blind_read_answer` does, for a door that needs the name it was recorded under.
+
+    :return: The host's own name for the person, which the answer holds, and the read as stored.
+    :raises EvalServiceError: As :func:`blind_read_answer`, with the rest of what it raises.
+    """
     canonical = attested_person(
         host,
         scope_id=scope_id,
@@ -951,7 +986,7 @@ def blind_read_answer(
         skipped=skipped,
         reason=reason,
     )
-    return _line_of(host, answered)
+    return canonical, answered
 
 
 def _record_answer(
