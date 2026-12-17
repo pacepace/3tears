@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
+
+**Fixed** (in since 0.96.7; a hub test saw rows evicted from one L1 table while another kept all of theirs). Nothing
+for a caller to change.
+
+- `L1Ledger.measure` set the scale of its per-row estimate to every `EVICTABLE` table's measured pages over the rows
+  the ledger held. An emptied table keeps a page per b-tree, so a process with many emptied tables and a few live
+  rows got a huge scale (2,500 emptied tables, ~10 MB, against an estimate of 259 bytes: 39,537), held until the next
+  measure 30 s later, and any small write then evicted the oldest rows of every L1 table down to 90% of the
+  allowance. The scale is now measured over the tables the ledger holds rows of, and only when those rows estimate at
+  least 64 KiB a table; otherwise the scale stays and the bytes measured past it are held as fixed overhead. Emptied
+  tables' pages are fixed overhead too.
+- The overhead counted the WAL's whole size beside the tables' pages, and dbstat counts a page still in the WAL in
+  its table: those pages were counted twice (the same repro: 131.8 MB of overhead beside 10.2 MB of tables in 1 MB of
+  database files). The overhead is now the store's files' bytes less its declared tables' pages.
+
 ## v0.97.0 -- 2026-12-16
 
 ### epoch, core: a change-log read of thousands of records and a copy's take of held files keep their per-record work off the loop

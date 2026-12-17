@@ -63,6 +63,7 @@ from threetears.core.collections.change_notes import NotedKeysCursor, NotedKeysP
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
+from packages.core.tests.collector_support import collected_where_built  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS, as_the_pool  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS, heard_scopes_job  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
@@ -4854,8 +4855,7 @@ async def _backlog_then_a_load(world: _World) -> str:
     await world.started()
     for n, state in enumerate(_LOAD_STATES):
         # the writer's side, off the loop: a commit of 100,000 rows built and recorded is the test's, not the copy's
-        rows = [(state, geo, n) for geo in range(100_000)]
-        await asyncio.to_thread(world.write, _RESET, rows)
+        await asyncio.to_thread(_backlog_written, world, [(state, geo, n) for geo in range(100_000)])
     world.writes += 1
     delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
     delta.clears([{"state": state} for state in _LOAD_STATES])
@@ -4869,6 +4869,16 @@ async def _backlog_then_a_load(world: _World) -> str:
     return file
 
 
+def _backlog_written(world: _World, rows: list[tuple[str, int, int]]) -> None:
+    """a commit of night-sized rows (:meth:`_World.write`) on the caller's thread (a test's own: never the loop's), the
+    collector's walk of the records it leaves paid there too (:func:`collected_where_built`): the log keeps each
+    record a ``ChangedRow`` a key, 3.6 million tracked objects at this test's 1,100,000 keys, and a full walk of them
+    that ran on the loop held a pass's turn 0.310 s (``text_key_batch``, PR 1583's CI) and 0.290 s (``_take_files_of``,
+    an earlier run) of loop-thread CPU, the pass's own longest turn 20 ms."""
+    with collected_where_built():
+        world.write(_RESET, rows)
+
+
 async def _released(held: list[_World]) -> None:
     """the million-key world (its follower's state, its copy, its L3) let go on a thread, never as the test's frame
     ends on the loop. Why: dropped there it was freed in one turn of the test's own task, no frame of ours on the
@@ -4879,7 +4889,7 @@ async def _released(held: list[_World]) -> None:
 async def _heard_while_waiting(world: _World, keys: int) -> None:
     for start in range(0, keys, 100_000):
         rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
-        await asyncio.to_thread(world.write, _RESET, rows)
+        await asyncio.to_thread(_backlog_written, world, rows)
         await world.follower.catch_up()
 
 
