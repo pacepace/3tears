@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### tooling: `scripts/typecheck.sh` keeps mypy's cache on the machine's own disk, one per checkout
+
+**Changed** (#1472). Nothing for a caller to change.
+
+- mypy's cache moves out of the checkout (a host bind mount, where its sqlite cache was slow and each worktree's
+  230 MB landed on the host's disk) to `${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<8 hex of the
+  sha1 of its resolved path>`. An explicit `--cache-dir` or `MYPY_CACHE_DIR` wins.
+- A new checkout's cache is seeded once by copy: a linked worktree from the main worktree's, anything else from its
+  own old `.mypy_cache`. Caches whose checkout is gone are removed when a new one is seeded. A failed seed runs cold
+  with a warning; a base that cannot be created or written keeps mypy's default. CI has nothing to seed and runs as
+  before. Old in-checkout `.mypy_cache` directories stay; `docs/dev-workflow.md` gives the command to delete them.
+
 ## v0.97.1 -- 2026-12-17
 
 ### core: the L1 ledger's fold and evictions take turns with the event loop
