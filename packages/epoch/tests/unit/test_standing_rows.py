@@ -7,6 +7,7 @@ written between the two is read by key, not missed until a restart.
 from __future__ import annotations
 
 import asyncio
+import gc
 import random
 import tracemalloc
 from collections.abc import Mapping
@@ -1221,7 +1222,14 @@ async def test_the_cold_build_with_a_found_by_lookup_costs_little_more_than_with
     expression, 1.8-2.1x (17.9-18.3 ms against 8.6-8.8 ms; one run 36.6 against 20.1). CPU on an Apple M4 at load 7,
     11 interleaved runs each: 3.65x best and 3.06x median before (67.6 ms against 18.5 ms best), 1.96x and 2.09x after
     (41.6 ms against 21.2 ms). What is left of the lookup is its entries (about 6 ms on the M4) and its own sorted
-    build (about 10 ms), each as large as the held map's own, so the factor sits between the two."""
+    build (about 10 ms), each as large as the held map's own, so the factor sits between the two.
+
+    The sets already timed are collected before each pair, on a thread. A dropped set waits for the garbage collector
+    (it and its follower refer to each other), and the 14 built here left up to five waiting: the full collection that
+    freed them (264,250 objects) ran inside a later build, on the loop, for 59 ms on an M-series laptop and 205-237 ms
+    on the pool's slowest timing host, where the stall guard's limit is 250 ms. A process keeps its set, so it never
+    meets that pass: one set built alone met none longer than 0.9 ms at these rows and 0.1 ms at 1,000 (2026-12-17,
+    Python 3.14)."""
     pick = random.Random(_SPEED_ROWS)
     cold_rows = [
         {"customer_id": UUID(int=pick.getrandbits(128)), "id": UUID(int=pick.getrandbits(128)), "is_deleted": False}
@@ -1240,7 +1248,12 @@ async def test_the_cold_build_with_a_found_by_lookup_costs_little_more_than_with
     async def build(standing: Standing) -> None:
         assert await _held_from(standing, cold_rows).count() == _SPEED_ROWS
 
-    baseline, took = await best_seconds_interleaved(lambda: build(_standing()), lambda: build(found), runs=7)
+    async def free_the_sets_already_timed() -> None:
+        await asyncio.to_thread(gc.collect)
+
+    baseline, took = await best_seconds_interleaved(
+        lambda: build(_standing()), lambda: build(found), runs=7, between=free_the_sets_already_timed
+    )
     print(f"cold build of {_SPEED_ROWS} rows: {took * 1000:.1f} ms found by id, {baseline * 1000:.1f} ms without")
     problem = budget_problem("the cold build with a found-by lookup", took, baseline, factor=2.4)
     assert problem is None, problem
