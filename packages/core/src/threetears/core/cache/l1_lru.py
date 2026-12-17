@@ -77,7 +77,7 @@ from threetears.core.eviction import (
     policy_declare,
     policies_declared,
 )
-from threetears.core.loop_turns import LoopTurns, stepped
+from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, stepped
 from threetears.core.packed_keys import NO_KEYS, key_text, packed, parts_of, texts
 from threetears.observe import BuildOnce, FrozenWeakValues, contain, get_logger
 
@@ -422,10 +422,16 @@ def _folded(table: _Table) -> _Table:
                 sizes.append(use[0])
                 ticks.append(use[1])
                 seqs.append(seq)
+    # each a C call over every row kept, which no turn can cut
+    turns.take()
+    estimated = sum(sizes)
+    turns.take()
+    folded = packed(kept)
+    turns.take()
     return replace(
         table,
-        held=_Rows(packed(kept), sizes, ticks, seqs),
-        estimated=sum(sizes),
+        held=_Rows(folded, sizes, ticks, seqs),
+        estimated=estimated,
         pending=(),
         pending_rows=0,
         unsettled=0,
@@ -781,6 +787,10 @@ class L1Ledger:
         """pick the least recent rows past the allowance across the (folded) tables, in order of use, taking them out
         of the recency.
 
+        The pick takes turns with the event loop, as the fold does (:func:`_folded`): an eviction goes down to
+        :data:`_EVICT_TO` of the allowance, so one pass can pick a tenth of every row held, 100,000 of 1,000,000,
+        which is 41 ms of Python on an M-series laptop.
+
         :return: each table's victims: the table, their key texts, their estimated bytes, the last one's last use
         :rtype: list[tuple[_Table, list[str], int, float]]
         """
@@ -795,7 +805,11 @@ class L1Ledger:
         fronts = [0] * len(keys)
         estimated = self._estimated
         last = (-1, 0.0)
+        turns, picked = LoopTurns(), 0
         while estimated > target:
+            picked += 1
+            if picked % STEP_ITEMS == 0:
+                turns.take()
             oldest = -1
             for at, held in enumerate(rows):
                 if fronts[at] < len(held) and (oldest < 0 or held.seqs[fronts[at]] < rows[oldest].seqs[fronts[oldest]]):
@@ -812,11 +826,18 @@ class L1Ledger:
             if not taken:
                 continue
             table, held = tables[key], rows[at]
+            # each a C call over the table's rows, which no turn can cut: one after another they were one stretch
+            turns.take()
             names = texts(held.texts)
+            turns.take()
             freed = sum(held.sizes[:taken])
+            left = names[taken:]
+            turns.take()
+            remaining = packed(left)
+            turns.take()
             tables[key] = replace(
                 table,
-                held=_Rows(packed(names[taken:]), held.sizes[taken:], held.ticks[taken:], held.seqs[taken:]),
+                held=_Rows(remaining, held.sizes[taken:], held.ticks[taken:], held.seqs[taken:]),
                 estimated=table.estimated - freed,
             )
             victims.append((table, names[:taken], freed, last[1] if last[0] == at else held.ticks[taken - 1]))
@@ -828,19 +849,21 @@ class L1Ledger:
         return victims
 
     def _evict(self, victims: list[tuple[_Table, list[str], int, float]]) -> None:
-        """delete the victims' rows, a table at a time, on the ledger's thread; count them.
+        """delete the victims' rows, a table at a time, on the ledger's thread; count them. Their keys are made from
+        their texts in turns with the event loop (:meth:`_over_budget`'s why; 22 ms for 100,000 on the same laptop).
 
         :param victims: from :meth:`_over_budget`
         :ptype victims: list[tuple[_Table, list[str], int, float]]
         :return: nothing
         :rtype: None
         """
+        turns = LoopTurns()
         for table, names, size, _tick in victims:
             store = table.store()
             if store is None:
                 continue
             try:
-                store.evict_keys(table.name, [_key_of(text) for text in names])
+                store.evict_keys(table.name, [_key_of(text) for text in stepped(names, turns)])
             except Exception as exc:  # noqa: BLE001  # NOSILENT: a failed eviction leaves rows cached, a miss later at worst; said
                 contain(exc, log=log, what=f"L1 eviction of {table.name} failed; its rows stay cached")
                 continue

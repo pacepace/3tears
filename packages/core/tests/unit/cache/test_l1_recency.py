@@ -425,3 +425,59 @@ class TestTheLoopRunsWhileTheLedgerFolds:
             f"the loop was held {worst * 1000:.0f} ms while 100k deleted keys folded (the fold takes "
             f"{one_fold * 1000:.0f} ms)"
         )
+
+
+#: the rows held when the eviction below starts: one pass takes a tenth of them
+_EVICTION_ROWS = 300_000
+
+
+def _before_an_eviction(rows: list[tuple[tuple[str], int]]) -> tuple[L1Ledger, _Store]:
+    """a step-by-step ledger holding ``rows`` exactly at its budget, with one more slice written and not yet taken (and
+    its store, which the ledger holds weakly)."""
+    ledger, store = L1Ledger(budget=1 << 40, thread=False), _Store()
+    ledger.written(store, "rows", rows)
+    ledger.drain(fold=True)
+    ledger.set_budget(sum(size for _key, size in rows))
+    ledger.written(store, "rows", [((f"n{index:07d}",), 300) for index in range(_SLICE_ROWS)])
+    return ledger, store
+
+
+def _one_eviction(rows: list[tuple[tuple[str], int]]) -> float:
+    """how long the pass that evicts takes here, on the calling thread."""
+    ledger, _store = _before_an_eviction(rows)
+    started = time.perf_counter()
+    ledger.drain()
+    return time.perf_counter() - started
+
+
+@pytest.mark.loop_timing
+class TestTheLoopRunsWhileTheLedgerEvicts:
+    async def test_a_ticker_is_never_held_while_a_full_ledger_evicts_a_tenth(self) -> None:
+        """Flips if an eviction's pass over the rows it picks keeps the interpreter lock. The switch interval is set
+        past the whole pass, as the fold's test above sets it, so the loop runs only when the pass lets it.
+
+        A sixth of the pass: with no turns the loop was held 19 ms of a 56 ms pass (and 72 of 189 ms at 1,000,000
+        rows), with them 2-4 ms of 66 (11 of 216 at 1,000,000), on an M-series laptop."""
+        rows = [((f"k{index:07d}",), 300) for index in range(_EVICTION_ROWS)]
+        one_pass = await asyncio.to_thread(_one_eviction, rows)
+        bound = one_pass / 6
+
+        async def evicting() -> tuple[list[Tick], list[Tick]]:
+            ledger, store = await asyncio.to_thread(_before_an_eviction, rows)
+            interval = sys.getswitchinterval()
+            with HostTicker() as host:
+                sys.setswitchinterval(5.0)
+                try:
+                    ticks = await ticks_while(lambda: asyncio.to_thread(ledger.drain), every=0.002)
+                finally:
+                    sys.setswitchinterval(interval)
+            evicted = sum(len(keys) for _table, keys in store.evicted)
+            assert evicted >= _EVICTION_ROWS // 10, f"only {evicted} rows were evicted"
+            return ticks, host.ticks
+
+        ticks, host = await trusted(evicting, lambda measured: measured, host_may_be_late=bound)
+        worst = added_lateness(ticks, host, every=0.002)
+        assert worst < bound, (
+            f"the loop was held {worst * 1000:.1f} ms while a tenth of {_EVICTION_ROWS} rows left (the pass takes "
+            f"{one_pass * 1000:.1f} ms)"
+        )
