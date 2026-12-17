@@ -24,14 +24,27 @@ _ITEMS = STEP_ITEMS * 5 + 3
 
 @pytest.fixture
 def looks(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """the number of looks at the turn, counted by each call of :meth:`LoopTurns.take`."""
+    """the number of looks at the turn, counted by each call of :meth:`LoopTurns.take` on a :class:`LoopTurns` made
+    during the test.
+
+    WHY only those made here (2026-12-17): counting every ``take`` in the process counted a turn of a thread another
+    test in the same pool batch left running, 7 looks for 6 (monad-1, 3tears CI run 49995560346); the turns under test
+    are always made by the call under test, after this fixture."""
     counted: list[int] = []
+    made_here: list[LoopTurns] = []
+    made = LoopTurns.__init__
     taken = LoopTurns.take
 
+    def making(self: LoopTurns, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        made(self, loop)
+        made_here.append(self)
+
     def counting(self: LoopTurns) -> None:
-        counted.append(1)
+        if any(self is each for each in made_here):
+            counted.append(1)
         taken(self)
 
+    monkeypatch.setattr(loop_turns.LoopTurns, "__init__", making)
     monkeypatch.setattr(loop_turns.LoopTurns, "take", counting)
     return counted
 
