@@ -36,7 +36,7 @@ import boto3
 import nats
 import pytest
 
-from threetears.core.testing.fixtures import NATS_TEST_IMAGE
+from threetears.core.testing.fixtures import NATS_TEST_IMAGE, PGVECTOR_IMAGE
 from threetears.core.testing.services import (
     RunningNats,
     running_nats,
@@ -46,7 +46,7 @@ from threetears.core.testing.services import (
 
 pytestmark = [pytest.mark.integration, pytest.mark.process_only]
 
-_PG_IMAGE = "pgvector/pgvector:pg16"
+_PG_IMAGE = PGVECTOR_IMAGE
 #: the other nats-server release the tests pin (the lame-duck pair and the forger harness run it)
 _OLDER_NATS_IMAGE = "nats:2.12.6-alpine"
 _JETSTREAM = "jetstream {}\n"

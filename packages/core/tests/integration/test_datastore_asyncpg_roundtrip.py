@@ -39,6 +39,7 @@ from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.schema import ColumnDef, TableDef
 from threetears.core.data.store import DataStore
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 
 pytestmark = pytest.mark.integration
 
@@ -46,7 +47,7 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(scope="session")
 def db_image() -> str:
     """pin pgvector/pg16; the vector scenario needs the extension."""
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 @pytest.fixture

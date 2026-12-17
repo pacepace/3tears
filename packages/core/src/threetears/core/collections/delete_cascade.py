@@ -49,6 +49,7 @@ from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.keyed import AnyOf, Fragment, Sort, counts_by, delete_keyed, keyset_rows, update_keyed
 from threetears.interfaces.keyed.rows import KeyBatch, KeyColumns
 from threetears.observe import get_logger
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "CascadedRows",
@@ -98,7 +99,7 @@ class DeleteRestrict:
     parent_column: str = "id"
 
 
-class RestrictedDeleteError(RuntimeError):
+class RestrictedDeleteError(PicklesWhole, RuntimeError):
     """a stamped parent's delete refused: a ``RESTRICT`` / ``NO ACTION`` foreign key's child rows still name it.
 
     :ivar table_name: the parent table

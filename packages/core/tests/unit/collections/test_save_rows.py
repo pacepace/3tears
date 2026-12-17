@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -12,10 +13,14 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import asyncpg
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
 import pytest
+from prometheus_client import REGISTRY
 from sqlalchemy import MetaData
 from threetears.nats import Subject
 
+from threetears.core.backends.arrow_copy import copy_rows_arrow
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 
 from threetears.core.backends.schema_sql import (
@@ -44,6 +49,7 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
+from packages.core.tests.arrow_door_support import RecordingHub, collection_of
 from packages.core.tests.durable_support import ConnOnlyPool
 
 SCHEMA = TableSchema(
@@ -425,7 +431,10 @@ def _params_on_the_wire(request: bytes) -> int:
 
 
 async def test_a_page_of_bytes_heavy_rows_fits_the_bus_statement_by_statement() -> None:
-    proxy, sent = _recording_proxy()
+    # the statements alone: on the rail a write handed no transaction is sent in one of the store's own, its begin and
+    # commit beside them (this bus announces no Arrow write door, so the INSERT is what goes)
+    sent: list[bytes] = []
+    proxy, _requests = _recording_proxy(statements=sent)
     store = SqlL3Backend(proxy)
     store.register_schema("shapes", SHAPES)
     # 4 MiB of shape: the page must split, and a split by any size smaller than the wire's
@@ -439,12 +448,15 @@ async def test_a_page_of_bytes_heavy_rows_fits_the_bus_statement_by_statement() 
     )
     assert written == 256
     assert len(sent) > 1
-    assert max(_params_on_the_wire(request) for request in sent) <= SchemaBackedCollection.BULK_MAX_BYTES
+    # measured on a thread: re-encoding 4 MiB of hex held the loop 0.273 s in one turn (the stall guard's limit is
+    # 0.250 s; pool run of 2026-12-04)
+    on_the_wire = await asyncio.to_thread(lambda: [_params_on_the_wire(request) for request in sent])
+    assert max(on_the_wire) <= SchemaBackedCollection.BULK_MAX_BYTES
     assert max(len(request) for request in sent) < NATS_DEFAULT_MAX_PAYLOAD
     # sized by the wire and not by something larger: every statement but the last is full to
     # within one row of the bound
     one_row = transport_params_bytes(["0000", rows[0]["shape"]])
-    assert min(_params_on_the_wire(request) for request in sent[:-1]) > SchemaBackedCollection.BULK_MAX_BYTES - one_row
+    assert min(on_the_wire[:-1]) > SchemaBackedCollection.BULK_MAX_BYTES - one_row
 
 
 #: a table of many jsonb columns: each costs a statement ``$N::jsonb`` in its text, per row, beside
@@ -832,3 +844,71 @@ async def test_delete_rows_evicts_every_key_from_l1_in_one_write(
     assert statements.count("BEGIN IMMEDIATE") == 1
     assert statements.count("COMMIT") == 1
     assert [collection.exists_in_cache_sync(key) for key in keys] == [False] * 40
+
+
+# -- the write's stamps on the L3 rail: one constant column each, never a value converted a row ------------------------
+
+
+def _slow_paths() -> dict[str, float]:
+    """every slow-path site's count in this process (``threetears_slow_path_total``)."""
+    return {
+        sample.labels["site"]: sample.value
+        for metric in REGISTRY.collect()
+        for sample in metric.samples
+        if sample.name == "threetears_slow_path_total"
+    }
+
+
+async def _saved_on_rail(rows: list[dict[str, Any]]) -> pa.Table:
+    """``rows`` saved by ``save_rows`` through a hub's Arrow write door: the one request's rows."""
+    hub = RecordingHub(write_arrow=True)
+    collection = collection_of(SCHEMA)
+    proxy = hub.proxy()
+    collection.l3_pool = proxy
+    async with proxy.acquire() as conn, CallerTransaction(conn):
+        await collection.save_rows(rows, conn=conn)
+    [(_envelope, sent, _size)] = hub.arrow_requests()
+    return sent
+
+
+async def test_plain_rows_saved_into_a_stamped_table_take_no_slow_path() -> None:
+    """Cobalt dev: the writer holding's one 4-row ``save_rows`` into ``state_fingerprints`` converted its two stamp
+    columns value by value (``arrow_copy.converted_column``), the slow path once per load."""
+    before = _slow_paths()
+    sent = await _saved_on_rail(_rows(4))
+    assert sent.num_rows == 4
+    assert _slow_paths() == before
+
+
+async def test_the_stamps_sent_are_the_values_each_row_converted_alone_gives() -> None:
+    """the stamp columns are the ones the old path sent (each row's datetime converted to its text, the hub casting
+    it): one time in every row, ``date_created`` and ``date_updated`` alike, and the request's rows equal to the copy
+    of the same rows each carrying its own datetime object."""
+    sent = await _saved_on_rail(_rows(4))
+    [created] = set(sent.column("date_created").to_pylist())
+    assert sent.column("date_updated").to_pylist() == [created] * 4
+    at = datetime.fromisoformat(created)
+    assert at.tzinfo is not None and at.utcoffset() == timedelta(0)
+    assert abs(datetime.now(UTC) - at) < timedelta(minutes=1)
+    own = [
+        tuple(datetime.fromisoformat(value) if name.startswith("date_") else value for name, value in row.items())
+        for row in sent.to_pylist()
+    ]
+    assert own[0][-1] is not own[1][-1]
+    old = copy_rows_arrow(sent.column_names, own)
+    assert old.json_columns == []
+    assert pa_ipc.open_stream(old.ipc).read_all().equals(sent)
+
+
+async def test_a_callers_own_stamps_are_replaced_by_the_writes_time() -> None:
+    """the rule of a table keeping no versions: the write stamps ``date_created`` and ``date_updated`` itself,
+    whatever a row carries (an upsert's conflict clause keeps a held row's ``date_created``). A versioned table's
+    append keeps a carried ``date_created`` (``test_save_arrow``)."""
+    carried = datetime(2026, 11, 3, 12, 0, tzinfo=UTC)
+    rows = [{**row, "date_created": carried, "date_updated": carried} for row in _rows(3)]
+    before = _slow_paths()
+    sent = await _saved_on_rail(rows)
+    [created] = set(sent.column("date_created").to_pylist())
+    assert created != carried.isoformat()
+    assert sent.column("date_updated").to_pylist() == [created] * 3
+    assert _slow_paths() == before

@@ -27,7 +27,7 @@ from datetime import time as time_of_day
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, get_args
+from typing import Annotated, Any, Final, Literal, Protocol, get_args
 
 from sqlalchemy import Boolean, Date, DateTime, Float, Integer, LargeBinary, String, Text, Time
 from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP, TSVECTOR, UUID
@@ -60,7 +60,10 @@ __all__ = [
     "StagedChange",
     "arrow_rows",
     "fetch_arrow",
+    "fetch_arrow_sized",
     "query_arrow",
+    "read_arrow",
+    "ArrowRead",
 ]
 
 try:
@@ -252,6 +255,47 @@ def _fetch_arrow_pieces(result: Any) -> Any:
     return pa.Table.from_batches(list(reader), schema=reader.schema)
 
 
+def fetch_arrow_sized(result: Any) -> Any:
+    """a DuckDB result, or relation, as one Arrow table whose buffers are sized by its rows: the one reader every
+    DuckDB answer of unknown size made one Arrow table goes through (:func:`fetch_arrow` where the rows are known).
+
+    DuckDB sizes every column's buffers of an Arrow batch for the rows the batch is asked for and fills only the rows
+    the answer has. One batch of a million rows (its default) held 21.6 MB of glibc heap for a 50-row answer whose
+    Arrow ``nbytes`` said 1,325 (22.7 MB a kept answer, whatever its rows, for every unsized form), invisible to
+    anything bounding Arrow bytes; a report's page memo and an LSF load worker keeping such answers held 5-16 GiB of
+    it (Linux aarch64, DuckDB 1.5.5, memray, 2026-12-06). Keeping any piece of such a batch (``cast``, ``select``,
+    ``slice``, a column) keeps all of it.
+
+    So the result is fetched exactly as before, :data:`_ARROW_BATCH_ROWS` a batch: a large result costs what it
+    always did (2,000,000 rows, nothing copied: 0.144-0.148 s and 226 MiB peak against 0.132-0.162 s and 226-231 MiB;
+    50 rows: 285-303 us a call against 271-292 us; macOS, fresh processes), and its chunks keep their row boundaries. Only a batch at most half
+    full is copied, once, into buffers sized by its rows from Arrow's own pool (``concat_arrays`` a column: a copy
+    sharing no buffer with the batch, where ``combine_chunks`` of one chunk hands back the batch's own buffers), and
+    the batch is let go at once. A fuller batch's spare room is under its own size, and copying it would cost the
+    time and the peak the large reads cannot spare: read a vector a piece and joined into million-row chunks, a
+    2,000,000-row read took 0.157 s against 0.135 s and peaked 63 MiB higher (macOS, 2026-12-06).
+
+    :param result: an executed DuckDB statement (a connection or cursor after ``execute``), or a relation
+    :ptype result: duckdb.DuckDBPyConnection | duckdb.DuckDBPyRelation
+    :return: the rows
+    :rtype: pyarrow.Table
+    """
+    fetched = fetch_arrow(result, _ARROW_BATCH_ROWS)
+    batches = fetched.to_batches()
+    if not any(batch.num_rows * 2 <= _ARROW_BATCH_ROWS for batch in batches):
+        return fetched
+    schema = fetched.schema
+    del fetched
+    for at, batch in enumerate(batches):
+        if batch.num_rows * 2 <= _ARROW_BATCH_ROWS:
+            # the copy replaces the batch in the list, so the oversized batch is let go as soon as its copy is made
+            batches[at] = pa.RecordBatch.from_arrays(
+                [pa.concat_arrays([column]) for column in batch.columns], schema=schema
+            )
+        del batch
+    return pa.Table.from_batches(batches, schema=schema)
+
+
 #: the field metadata key :meth:`DuckDBBackend.execute_arrow` names each column's DuckDB type under
 _DUCKDB_TYPE_KEY: Final = b"duckdb_type"
 
@@ -346,9 +390,47 @@ def query_arrow(connection: Any, sql: str, params: Sequence[Any] = ()) -> Any:
     return run_bound(connection, sql, params, _typed_arrow)
 
 
+class ArrowRead(Protocol):
+    """a read that answers a statement as one Arrow table: :class:`DuckDBBackend`, and any read over one (a memo, a
+    read answering each statement once) that answers as it does."""
+
+    def execute_arrow(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        """the statement's rows as one Arrow table (:meth:`DuckDBBackend.execute_arrow`).
+
+        :param sql: the query
+        :ptype sql: str
+        :param params: its parameters
+        :ptype params: tuple[Any, ...]
+        :return: the rows
+        :rtype: pyarrow.Table
+        """
+        ...
+
+
+def read_arrow(read: ArrowRead, sql: str, params: tuple[Any, ...] = ()) -> Any:
+    """a statement's answer as Arrow from any read that answers so (:class:`ArrowRead`): its own ``execute_arrow``,
+    DuckDB writing the rows without the interpreter lock, no row ever a Python object.
+
+    No fallback to ``execute_query``: a read with no Arrow of its own is refused (``AttributeError``), never answered
+    with its rows made Python dicts and back into Arrow. Typed ``Any`` as :func:`query_arrow` is: ``pyarrow`` is
+    optional in this module.
+
+    :param read: the read
+    :ptype read: ArrowRead
+    :param sql: the query
+    :ptype sql: str
+    :param params: its parameters
+    :ptype params: tuple[Any, ...]
+    :return: the rows, as the read's ``execute_arrow`` answers them
+    :rtype: pyarrow.Table
+    """
+    return read.execute_arrow(sql, params)
+
+
 def _typed_arrow(result: Any) -> Any:
     described = [(str(column[0]), str(column[1])) for column in result.description]
-    return _typed_answer(fetch_arrow(result, _ARROW_BATCH_ROWS), described)
+    # buffers sized by the answer's rows, never a million-row batch's (fetch_arrow_sized)
+    return _typed_answer(fetch_arrow_sized(result), described)
 
 
 def _described_rows(result: Any) -> tuple[list[str], list[tuple[Any, ...]]]:
@@ -1769,7 +1851,10 @@ class DuckDBBackend:
             self._db.execute(f"CREATE TABLE IF NOT EXISTS {quoted} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
             if keys.num_rows == 0:
                 return 0
-            self._db.execute(f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
+            # the chunk is made only for the rows stage's delete: without one it was three statements a call (made,
+            # filled, dropped) that nothing read, 52 a reload landed state by state (2026-12-14)
+            if rows_quoted is not None:
+                self._db.execute(f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
             # an instant's key named in any ISO spelling is staged in the one its row is stored in
             codes = self._schema_info[table]
             staged = pa.table(
@@ -1782,7 +1867,8 @@ class DuckDBBackend:
             )
             self._db.register("_staged_keys", staged)
             try:
-                self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
+                if rows_quoted is not None:
+                    self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
                 # the keys given, typed by the stage's own columns as they were by the chunk's
                 self._db.execute(f"INSERT INTO {quoted} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
             finally:
@@ -1793,7 +1879,7 @@ class DuckDBBackend:
                     f"{rows_quoted}.{quote_identifier(c)} = {chunk}.{quote_identifier(c)}" for c in key
                 )
                 self._db.execute(f"DELETE FROM {rows_quoted} USING {chunk} WHERE {pk_join}")  # noqa: S608
-            self._db.execute(f"DROP TABLE {chunk}")
+                self._db.execute(f"DROP TABLE {chunk}")
         return int(keys.num_rows)
 
     def _key_chunk(self, chunk: str, table: str, key: Sequence[str], keys: Any) -> None:
@@ -1937,6 +2023,72 @@ class DuckDBBackend:
             finally:
                 self._db.execute(f"DROP TABLE {chunk}")
         return int(keys.num_rows)
+
+    def stage_rows_of_keys(
+        self,
+        stage: str,
+        table: str,
+        columns: Annotated[Sequence[str], DeclaredKey],
+        keys: Any,
+        out: Sequence[str],
+    ) -> Any:
+        """the rows staging table ``stage`` holds of some keys, or key prefixes: the rows whose ``columns`` (a leading
+        part of ``table``'s key, in key order) equal a row of ``keys``, of the columns ``out`` alone. Only those rows
+        reach Arrow. A follower folds the changes a table heard after its full onto that full, staged and not yet
+        applied, by reading the full's rows of the changed keys here (``CopyFollower._held_from_full``).
+
+        **Why a hash join of the stage's key columns, not an index** (owner's decision of 2026-12-14, measured alone
+        that day: 2,000,000 staged rows in random order, 5 keys asked). The stage has no key index, so DuckDB answers
+        by one hash join that scans the stage's key columns, the join every in-process apply already runs on its stages
+        (``DELETE ... USING`` in :meth:`apply_staged`): about 2.2 ms a read, the stage staged in 0.07 s. With a
+        primary key on the stage the read took about 2.5 ms (DuckDB still scans) and the staging 0.95 s, about 14
+        times as long; rows in key order read in 0.7-0.9 ms either way. The read is made once per landing of a reload
+        that reads the full once anyway, never once per change, so the scan of key columns is accepted here and
+        nowhere else; its cost test bounds the rows that reach Arrow to the keys asked
+        (``test_copy_fold_onto_staged_full.py``).
+
+        :param stage: the staging table, named with :data:`STAGE_PREFIX`
+        :ptype stage: str
+        :param table: the table the stage is of
+        :ptype table: str
+        :param columns: the key columns asked by, a leading part of the key in key order
+        :ptype columns: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys or prefixes, one column per asked column (as text, or typed)
+        :ptype keys: pyarrow.Table
+        :param out: the columns answered, in order
+        :ptype out: Sequence[str]
+        :return: the rows, each once
+        :rtype: pyarrow.Table
+        :raises ValueError: when ``table`` is unknown or ``stage`` is not a staging table's name
+        :raises LookupError: when the stage is not held (never read around: the caller reads its change again)
+        """
+        self._stage_name(stage)
+        if table not in self._schema_info:
+            raise ValueError(f"unknown table {table!r}")
+        chunk = self._stage_name(f"{stage}__asked_keys")
+        picked = ", ".join(f"held.{quote_identifier(column)}" for column in out)
+        # each relation spelled as the stage it is (its text names a stage, never a table: _stage_rest)
+        rest, given = self._stage_rest(stage), self._stage_rest(f"{stage}__asked_keys")
+        with self._db_lock:
+            found = self._db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = ?", [stage]).fetchone()
+            if found is None or not int(found[0]):
+                raise LookupError(f"stage {stage!r} of {table!r} is not held")
+            if not keys.num_rows:
+                # the stage's columns alone: no row is read
+                empty = self._db.execute(f'SELECT {picked} FROM "{STAGE_PREFIX}{rest}" AS held LIMIT 0')  # noqa: S608
+                return fetch_arrow(empty, 1)
+            self._key_chunk(chunk, table, columns, keys)
+            try:
+                # a semi join: a row is answered once however many asked rows name it
+                on = " AND ".join(f"held.{quote_identifier(c)} = given.{quote_identifier(c)}" for c in columns)
+                result = self._db.execute(
+                    f'SELECT {picked} FROM "{STAGE_PREFIX}{rest}" AS held WHERE EXISTS '  # noqa: S608
+                    f'(SELECT 1 FROM "{STAGE_PREFIX}{given}" AS given WHERE {on})'
+                )
+                # buffers sized by the rows answered, never DuckDB's million-row batch (fetch_arrow_sized's why)
+                return fetch_arrow_sized(result)
+            finally:
+                self._db.execute(f"DROP TABLE {chunk}")
 
     def move_stage(self, source: str, into: str) -> None:
         """make staging table ``source`` the staging table ``into`` (replacing what ``into`` held), by its name alone:

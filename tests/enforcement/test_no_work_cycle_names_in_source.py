@@ -9,6 +9,10 @@ A dated measurement is fine and stays.
 A commit sha in a comment or docstring is the same kind of pointer: it sends the reader to history for the reason
 instead of stating it, and it names nothing once a branch is rewritten or the history is read elsewhere. The comment
 keeps its why inline; the version or date it shipped in may stay.
+
+A fallback sweep's row id (``sweep row R12``, ``sweep C4``, ``sweep rows H2 and F1``) is the same again: the sweep's
+table lives in another repo's working notes, so no reader of 3tears can resolve it. The comment says the reason in
+words; a dated measurement stays.
 """
 
 from __future__ import annotations
@@ -28,6 +32,11 @@ _LANE: Final = re.compile(r"\b(?:SG|TF|TL|TT|FR|WS|IT|RP|LM|LG|NS|PL|HB|SDKR|OPS
 #: a run of 7 to 40 lowercase hex digits holding a letter and a digit, standing alone: a commit's sha as git prints it
 _SHA: Final = re.compile(r"(?<![\w-])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}(?![\w-])")
 
+#: a fallback sweep's row id, its word ``sweep`` first (``sweep R12``, ``sweep row C4``, ``sweep rows H2``; a line break
+#: allowed between, a comment's ``#`` or ``#:`` with it) or after (``F15, sweep``): its letter, then one or two digits
+_GAP: Final = r"\s+(?:#:?\s+)?"
+_SWEEP_ROW: Final = re.compile(rf"\bsweep{_GAP}(?:rows?{_GAP})?[A-Z]\d{{1,2}}\b|\b[A-Z]\d{{1,2}},{_GAP}sweep\b")
+
 #: hex runs in shipped prose that name no commit, each with what it is
 _NOT_A_COMMIT: Final[dict[str, str]] = {
     "ed25519": "the signature scheme NATS keys use",
@@ -46,6 +55,17 @@ def lane_names(text: str) -> list[str]:
     :rtype: list[str]
     """
     return [found.group() for found in _LANE.finditer(text)]
+
+
+def sweep_rows(text: str) -> list[str]:
+    """the fallback sweep row ids ``text`` holds, each as written, its line breaks read as spaces.
+
+    :param text: a module's source
+    :ptype text: str
+    :return: each one, in order
+    :rtype: list[str]
+    """
+    return [" ".join(found.group().split()) for found in _SWEEP_ROW.finditer(text)]
 
 
 def prose(source: str) -> list[str]:
@@ -120,4 +140,27 @@ def test_no_package_source_names_a_commit() -> None:
     assert not found, (
         f"shipped comments name commits: {found}. State the reason inline (the version or date it shipped in may "
         "stay) and drop the sha"
+    )
+
+
+def test_the_rule_sees_a_sweep_row_id_and_not_a_sweep_in_words() -> None:
+    assert sweep_rows("# the copy reloads only those states (sweep row R12, 2026-12-03)") == ["sweep row R12"]
+    assert sweep_rows('"""re-cut under the rule now (sweep F18)."""') == ["sweep F18"]
+    assert sweep_rows("# applied as no change (sweep rows H2 and F1)") == ["sweep rows H2"]
+    assert sweep_rows("# Why (sweep\n    # C7, 2026-12-03): it reloaded the table") == ["sweep # C7"]
+    assert sweep_rows('"""Why (sweep\n    C7, 2026-12-03): it reloaded the table."""') == ["sweep C7"]
+    assert sweep_rows("# one part loads whole. Why (F15, sweep of 2026-12-03): it loaded the table") == ["F15, sweep"]
+    assert sweep_rows("# an orphan for the sweep; the idle sweep runs every 30 s; sweeps R and S; sweep 2 of 3") == []
+
+
+def test_no_package_source_names_a_sweep_row() -> None:
+    found = {
+        str(path.relative_to(_REPO_ROOT)): rows
+        for root in ("packages/*/src", "packages/agent/*/src")
+        for path in sorted(_REPO_ROOT.glob(f"{root}/**/*.py"))
+        if (rows := sweep_rows(path.read_text(encoding="utf-8")))
+    }
+    assert not found, (
+        f"shipped source names a fallback sweep's row ids: {found}. The sweep's table is not in this repo: say the "
+        "reason in words (a dated measurement may stay) and drop the id"
     )

@@ -433,6 +433,15 @@ class TestRegistrationHandlerLifecycle:
         assert subject_arg.path == "myns.tools.register"
 
     @pytest.mark.asyncio
+    async def test_the_registration_subscription_sends_no_failure_answer(self) -> None:
+        """every replica answers every registration and the first answer wins, so a replica whose handler failed must
+        not send a failure answer that could beat another replica's real one."""
+        handler = RegistrationHandler(ToolCatalog(), namespace="myns")
+        nc = _make_registry_nc()
+        await handler.start(nc)
+        assert nc.subscribe.call_args.kwargs["one_of_several_answerers"] is True
+
+    @pytest.mark.asyncio
     async def test_stop_unsubscribes(self) -> None:
         """stop unsubscribes from registration subject through the wrapper."""
         catalog = ToolCatalog()

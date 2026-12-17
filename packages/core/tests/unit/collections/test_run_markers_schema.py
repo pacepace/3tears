@@ -12,6 +12,7 @@ from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
 from threetears.core.collections.table_restore import StampedTable, moves_relation
 from threetears.core.collections.tenant_moves import TENANT_MOVES_SCHEMA
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
+from threetears.interfaces.keyed.keys import RUN_MARKER_VERSION
 from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
 from threetears.core.tenancy import Tenancy
 
@@ -20,7 +21,14 @@ def test_the_run_marker_declaration_names_the_table_and_key_its_statements_write
     """Flips if the run-marker table's declaration and its statements' constants name another table or key."""
     assert RUN_MARKERS_SCHEMA.name == RUN_MARKERS_TABLE
     assert tuple(RUN_MARKERS_SCHEMA.pk_columns) == ("table_name", "scope", "prefix", "epoch")
-    assert tuple(column.name for column in RUN_MARKERS_SCHEMA.columns) == ("table_name", "scope", "prefix", "epoch")
+    # the write's version a stamped marker's statement writes (run_marker_insert_sql(stamped=True)), past the key
+    assert tuple(column.name for column in RUN_MARKERS_SCHEMA.columns) == (
+        "table_name",
+        "scope",
+        "prefix",
+        "epoch",
+        RUN_MARKER_VERSION,
+    )
 
 
 def test_the_moves_declaration_names_the_table_and_key_its_statements_write() -> None:

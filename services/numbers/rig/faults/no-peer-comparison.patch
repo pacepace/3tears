@@ -1,0 +1,11 @@
+--- a/services/numbers/gate.go
++++ b/services/numbers/gate.go
+@@ -52,6 +52,8 @@
+ 	case <-s.etcd.Server.StopNotify():
+ 		return
+ 	}
++	s.open.Store(true) // FAULT: no peer comparison of the service's own, as before chunk 3
++	return
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	go func() { <-s.etcd.Server.StopNotify(); cancel() }()
+ 	alarmed := false

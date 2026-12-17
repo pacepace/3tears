@@ -24,7 +24,7 @@ record's true field values have to be resolved by MERGING listing-row data
 and detail-page data, not sourced from one exclusively -- which needs each
 detail link resolved WITHIN its own row's scope (pairing a row's listing
 fields with that SAME row's detail fields), not the flat, page-wide link
-list ``MultiDocumentDriver``'s own ``_discover_links_html`` returns. This
+list ``multi_document.discover_links`` returns. This
 driver's own row-scoped resolution is genuinely different from that
 helper's shape, not a copy of it.
 
@@ -74,6 +74,7 @@ from threetears.observe import get_logger
 from .._private_hosts import PrivateHostRefusedError, refuse_private_hosts
 from ..driver import NavStep, RenderedPage, ScrapeDriver, egress_name
 from .api import _records_to_synthetic_table
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = ["ListingDetailDriver", "ListingDetailDriverError"]
 
@@ -104,7 +105,7 @@ _RATE_LIMITED_EXTRA_DELAY_SECONDS = 2.0
 _DEFAULT_MAX_ROWS = 20
 
 
-class ListingDetailDriverError(Exception):
+class ListingDetailDriverError(PicklesWhole, Exception):
     """Raised when the listing fetch fails outright (not a single row's own detail-fetch failure).
 
     Mirrors ``MultiDocumentDriverError``/``ApiDriverError``'s ``code``/``message`` shape.

@@ -234,6 +234,16 @@ class CoalescedOperation(Generic[UnitT]):
         return self._name
 
     @property
+    def holding(self) -> int | None:
+        """the holding of the lease the unit running here runs under (``CoalescedRun.holding``): a number every later
+        holding's is above, for a writer that fences what it publishes by holding (``DeltaFolds.start(holding=)``).
+
+        :return: the number; None while no unit runs here
+        :rtype: int | None
+        """
+        return self._run.holding
+
+    @property
     def operation(self) -> BackgroundOperation[Drained[UnitT]]:
         """the background operation the request and status tools answer for.
 

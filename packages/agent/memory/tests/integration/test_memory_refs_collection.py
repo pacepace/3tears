@@ -180,6 +180,7 @@ class _InMemoryNatsBus(TypedSubscriber):
         queue: Any = None,  # noqa: ARG002
         max_in_flight: Any = None,  # noqa: ARG002
         deadletter_on_failure: bool = True,  # noqa: ARG002
+        one_of_several_answerers: bool = False,  # noqa: ARG002
     ) -> FakeSubscription:
         entry: tuple[Any, Any] = (cb, message_type)
         self._subs.setdefault(str(subject), []).append(entry)

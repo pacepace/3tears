@@ -473,6 +473,29 @@ async def test_a_refill_that_raises_stays_owed_until_one_returns() -> None:
 
 
 @pytest.mark.asyncio
+async def test_keys_are_listed_in_stream_order_as_the_real_bucket_lists_them() -> None:
+    """Flips if the fake lists its keys in any order but the real bucket's: by the revision of each key's latest
+    message (``NatsKvBucket.list_keys``: the stream's subjects, each read by its latest message, sorted by sequence),
+    so a key written again moves to the end, one deleted is gone, and one put back after its deletion is last. The
+    fake's maps have no order of their own (a hash trie, 0.96.6)."""
+    bucket = FakeKvBucket("orders")
+    for key in ("c", "a", "b", "d", "e"):
+        await bucket.put(key=key, value=b"1")
+    await bucket.put(key="c", value=b"2")
+    await bucket.delete(key="b")
+    await bucket.put(key="d", value=b"2")
+    await bucket.delete(key="e")
+    await bucket.put(key="e", value=b"2")
+
+    assert bucket.keys() == ("a", "c", "d", "e")
+    assert await bucket.list_keys() == ["a", "c", "d", "e"]
+    many = [f"k{each:05d}" for each in range(500)]
+    for key in reversed(many):
+        await bucket.put(key=key, value=b"1")
+    assert await bucket.list_keys(prefix="k") == list(reversed(many))
+
+
+@pytest.mark.asyncio
 async def test_a_redeclaration_without_a_refill_gives_it_up() -> None:
     client = FakeNatsClient()
     ran: list[str] = []
