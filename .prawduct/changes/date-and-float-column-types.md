@@ -32,3 +32,6 @@ or sent the column down a default written for text. Build plan, with every site 
 Nothing changes for a host that declares neither type. Not verified here: how the L3 rail's broker binds a date
 parameter it receives as ISO text; a host that reads date columns over the rail should check it before relying on
 it.
+- After the boundary review: a float that is no finite number is refused on write (the SQLite store read a NaN back
+  as NULL); the BigQuery store holds a lock a table while
+  it creates or checks one, and the shared lock only for a swap; its two retry loops log each retry.

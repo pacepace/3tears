@@ -10,8 +10,6 @@ from typing import Any
 import pytest
 from google.api_core import exceptions as google_exceptions
 from google.cloud import bigquery
-
-from packages.core.tests.unit.backends.bigquery_refusals import google_refusal
 from threetears.core.backends.bigquery.ddl import (
     BigQueryStoreFormatError,
     declared_unique,
@@ -22,6 +20,7 @@ from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     BOOL_TYPE,
     BYTES_TYPE,
+    DATE_TYPE,
     DATETIMETZ_TYPE,
     INT_TYPE,
     JSONB_TYPE,
@@ -36,6 +35,8 @@ from threetears.core.collections.schema_backed import (
     UniqueConstraint,
 )
 from threetears.core.ddl.row_epoch import ROW_STAMPED, row_versions
+
+from packages.core.tests.unit.backends.bigquery_refusals import google_refusal
 
 
 def _schema(*extra: Column, name: str = "things", **options: Any) -> TableSchema:
@@ -305,6 +306,14 @@ class TestClustering:
             columns=[Column("tenant", STRING_TYPE), Column("id", UUID_TYPE), Column("label", STRING_TYPE)],
         )
         assert _made(schema).clustering_fields == ["tenant", "id"]
+
+    def test_a_table_keyed_by_a_date_is_clustered_by_it(self) -> None:
+        schema = TableSchema(
+            name="things",
+            primary_key=("date_due", "id"),
+            columns=[Column("date_due", DATE_TYPE), Column("id", STRING_TYPE), Column("label", STRING_TYPE)],
+        )
+        assert _made(schema).clustering_fields == ["date_due", "id"]
 
     def test_no_more_than_four_columns_and_none_bigquery_cannot_cluster_by(self) -> None:
         names = ["a", "b", "c", "d", "e"]

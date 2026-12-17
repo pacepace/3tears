@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -299,6 +300,7 @@ def _float_for_write(column_name: str, value: Any) -> float | None:
     :return: the float, or ``None``
     :rtype: float | None
     :raises TypeError: when the value is a ``bool`` or of no numeric type
+    :raises ValueError: when the value is not a finite number (``nan``, ``inf``, ``-inf``)
     """
     if value is None:
         result: float | None = None
@@ -306,6 +308,9 @@ def _float_for_write(column_name: str, value: Any) -> float | None:
         raise TypeError(f"column {column_name!r} holds a float; got {type(value).__name__}")
     else:
         result = float(value)
+        if not math.isfinite(result):
+            # the stores disagree on these: the SQLite store reads a NaN it was sent back as NULL
+            raise ValueError(f"column {column_name!r} holds a finite float; got {result!r}")
     return result
 
 

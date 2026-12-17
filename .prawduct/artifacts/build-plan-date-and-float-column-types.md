@@ -117,11 +117,22 @@ Already right, verified by a test and not changed: `schema_sql.json_default`, `c
 
 ## Chunks
 
-1. Tags, write and read normalizers, L2 decode, casts, the SQLAlchemy and Python type maps, with unit tests.
-2. The three stores: Postgres spelling, SQLite declared types and adapters, BigQuery types; `l3_contract.py` and
+### Chunk 01: Tags and value handling
+
+Tags, write and read normalizers, L2 decode, casts, the SQLAlchemy and Python type maps, with unit tests.
+
+### Chunk 02: The three stores
+
+The three stores: Postgres spelling, SQLite declared types and adapters, BigQuery types; `l3_contract.py` and
    `filtered_contract.py` cases; unit tables per store.
-3. The remaining sites (5, 3, 4, 9, the rail and delta-file defaults), each with its test.
-4. Tier parity samples and data types; docs (`docs/adoption/core-sqlite.md`, `core-bigquery.md`, the docstring
+
+### Chunk 03: The remaining sites
+
+The remaining sites (5, 3, 4, 9, the rail and delta-file defaults), each with its test.
+
+### Chunk 04: Tier parity, docs and records
+
+Tier parity samples and data types; docs (`docs/adoption/core-sqlite.md`, `core-bigquery.md`, the docstring
    tables), changelog, change record.
 
 ## Done when

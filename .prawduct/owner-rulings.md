@@ -37,6 +37,12 @@ branch stacked on the BigQuery one is refused for the same three tests, failing 
 whether the same override holds for it, the owner said: "yes to the override." So that branch's review runs with
 `--force` for those three alone; any other failing test still blocks.
 
+**2026-12-17 (the v0.96.7 ledger tests, the date-and-float-column-types branch).** Shown that the review of the
+branch stacked on the filtered-store-contracts one blocks on the same three tests, run again that day and failing
+for the same cause on develop, and offered two ways out (1: an override for this branch, which changes no code;
+2: the maintainer adds the two missing 0.96.7 sections on develop), the owner said: "1." So that branch's review
+runs with `--force` for those three alone; any other failing test still blocks.
+
 **2026-12-13.** On BigQuery as a durable store, shown a store kept outside this repo that held the four basic
 operations and about fifteen methods no contract here names: "we have sqlite l3, postgres l3, git l3, this needs to
 add in like those, no half way done. SO do this all the way this time." Asked before that whether an application

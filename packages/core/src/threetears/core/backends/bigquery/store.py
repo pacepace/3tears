@@ -256,7 +256,9 @@ class BigQueryL3Backend:
         self._schemas: Mapping[str, TableSchema] = MappingProxyType({})
         # tables created or checked; kept by threads, so a store outlives any one event loop
         self._ensured: frozenset[str] = frozenset()
+        # guards _ensured and _table_locks for the length of a swap, never across a BigQuery job
         self._ensure_lock = threading.Lock()
+        self._table_locks: Mapping[str, threading.Lock] = MappingProxyType({})
         # the tasks that hold a transaction, so a write outside it is refused rather than left to wait on it
         self._holding: frozenset[asyncio.Task[Any]] = frozenset()
         self._holding_lock = threading.Lock()
@@ -458,8 +460,19 @@ class BigQueryL3Backend:
             try:
                 return await send()
             except asyncpg.SerializationError as lost:
-                if time.monotonic() - started + pause > self._write_wait:
+                waited = time.monotonic() - started
+                if waited + pause > self._write_wait:
                     raise
+                log.info(
+                    "BigQuery L3 store: a write another writer's transaction ended is sent again",
+                    extra={
+                        "extra_data": {
+                            "dataset": self.dataset,
+                            "waited_seconds": round(waited, 3),
+                            "pause_seconds": round(pause, 3),
+                        }
+                    },
+                )
                 await self._end_abandoned(str(lost))
             # two writers that collided must not come back together
             await asyncio.sleep(pause * random.uniform(0.5, 1.0))  # noqa: S311 - a retry's spacing, not a secret
@@ -767,8 +780,18 @@ class BigQueryL3Backend:
         with self._ensure_lock:
             if table in self._ensured:
                 return
+            setting_up = self._table_locks.get(table) or threading.Lock()
+            if table not in self._table_locks:
+                self._table_locks = MappingProxyType({**self._table_locks, table: setting_up})
+        # one table's jobs take seconds: another table's setup, and register_schema on the event loop, do not wait
+        with setting_up:
+            if table in self._ensured:
+                return
             ensure_table(self._client, self._dataset, table, schema)
-            self._ensured = self._ensured | {table}
+            with self._ensure_lock:
+                # a schema registered while this one was checked is checked on the table's next use
+                if self._schemas.get(table) == schema:
+                    self._ensured = self._ensured | {table}
 
     async def _ready(self, table: str, schema: TableSchema, conn: Any = None) -> None:
         """see that ``table`` is stored as declared before a statement names it.

@@ -494,6 +494,15 @@ class SqlStoreContract(DurableStoreContract):
         assert read["ratio"] == 3.0
         assert type(read["ratio"]) is float
 
+    @pytest.mark.parametrize("value", [float("nan"), float("inf")])
+    async def test_a_float_that_is_no_finite_number_is_refused_and_nothing_is_stored(
+        self, store: Any, value: float
+    ) -> None:
+        row = _item(ratio=value)
+        with pytest.raises(ValueError, match="ratio"):
+            await store.upsert("l3c_items", row)
+        assert await store.fetch_one("l3c_items", {"id": row["id"]}) is None
+
     async def test_a_scan_matches_a_date(self, store: Any) -> None:
         rows = [_item(date_due=date(2026, 11, 3)), _item(date_due=date(2026, 11, 4)), _item(date_due=None)]
         for row in rows:

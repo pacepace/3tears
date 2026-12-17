@@ -43,7 +43,8 @@ shape: the Postgres store's nearest read, after the check that refuses an unpinn
 `datetime.date`: Postgres `date`, BigQuery `DATE`, ISO text in the SQLite store. It is written from a `date` or its
 ISO text; an instant is refused, because the day it falls on depends on a zone the column does not hold. It may be
 a key and a filter operand. A `float` column holds a `float`: Postgres `double precision`, BigQuery `FLOAT64`,
-SQLite `REAL`. It is written from a `float`, an `int` or a `Decimal` and reads back a `float`. A float is a value
+SQLite `REAL`. It is written from a `float`, an `int` or a `Decimal` and reads back a `float`; a value that is no finite
+number (`nan`, `inf`) is refused with `ValueError`, since the stores disagree on them. A float is a value
 column only: a filter, an array of keys and a restore bucket each refuse it, since a float compares inexactly and
 differently on each store. A stamped table keyed by a date is refused as before. The shared store contract and the
 filter contract write, read and filter both on Postgres, YugabyteDB, SQLite and BigQuery

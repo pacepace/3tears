@@ -674,8 +674,20 @@ def _fill_default(
                 speed="packages/core/tests/live/test_bigquery_l3_store_live.py::test_ensure_table_speed_at_real_size",
             )
         except google_exceptions.GoogleAPICallError as lost:
-            if not is_concurrent_abort(lost) or time.monotonic() - started + pause > _FILL_WAIT_SECONDS:
+            waited = time.monotonic() - started
+            if not is_concurrent_abort(lost) or waited + pause > _FILL_WAIT_SECONDS:
                 raise
+            log.info(
+                "BigQuery L3 store: a default's fill other writers ended is sent again",
+                extra={
+                    "extra_data": {
+                        "table": table,
+                        "column": column,
+                        "waited_seconds": round(waited, 3),
+                        "pause_seconds": round(pause, 3),
+                    }
+                },
+            )
         else:
             return
         # runs on a worker thread (ensure_table blocks), so this holds no event loop

@@ -131,6 +131,12 @@ class TestWritingAFloat:
         with pytest.raises(TypeError, match="ratio"):
             schema_sql.normalize_write_value(_RATIO, "0.25")
 
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), Decimal("NaN")])
+    def test_a_float_that_is_no_finite_number_is_refused(self, value: float | Decimal) -> None:
+        """Flips if a NaN or an infinity is written: the SQLite store reads a NaN back as NULL, the others keep it."""
+        with pytest.raises(ValueError, match="ratio"):
+            schema_sql.normalize_write_value(_RATIO, value)
+
     def test_none_is_kept(self) -> None:
         assert schema_sql.normalize_write_value(_RATIO, None) is None
 

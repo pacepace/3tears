@@ -5,6 +5,7 @@ session, and what a refusal does to a transaction. What BigQuery itself does wit
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -176,6 +177,63 @@ class TestTables:
         store.register_schema("things", wider)
         await store.fetch_one("things", {"id": "a"})
         assert ensured == ["things", "things"]
+
+    async def test_one_tables_slow_setup_holds_neither_another_tables_nor_a_registration(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if one lock is held across a table's setup jobs: a registration, which a collection makes on the
+        event loop, and every other table's first use would wait out jobs that take seconds."""
+        entered, release = threading.Event(), threading.Event()
+        asked: list[str] = []
+
+        def ensure(client: Any, dataset: Any, table: str, schema: TableSchema) -> None:
+            asked.append(table)
+            if table == "things":
+                entered.set()
+                assert release.wait(30)
+
+        monkeypatch.setattr(store_module, "ensure_table", ensure)
+        store = _store(_Client())
+        slow = asyncio.create_task(store.fetch_one("things", {"id": "a"}))
+        try:
+            assert await asyncio.to_thread(entered.wait, 30)
+            await asyncio.wait_for(asyncio.to_thread(store.register_schema, "others", _schema("others")), 10)
+            await asyncio.wait_for(store.fetch_one("others", {"id": "a"}), 10)
+            assert asked == ["things", "others"]
+            assert not slow.done()
+        finally:
+            release.set()
+        await slow
+
+    async def test_a_schema_registered_while_its_table_is_checked_is_checked_on_the_next_use(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if a check that began under the older schema marks the table checked for the newer one."""
+        entered, release = threading.Event(), threading.Event()
+        asked: list[TableSchema] = []
+
+        def ensure(client: Any, dataset: Any, table: str, schema: TableSchema) -> None:
+            asked.append(schema)
+            if len(asked) == 1:
+                entered.set()
+                assert release.wait(30)
+
+        monkeypatch.setattr(store_module, "ensure_table", ensure)
+        store = _store(_Client())
+        wider = TableSchema(
+            name="things",
+            primary_key="id",
+            columns=[*_schema().columns, Column("more", STRING_TYPE, nullable=True)],
+        )
+        first = asyncio.create_task(store.fetch_one("things", {"id": "a"}))
+        try:
+            assert await asyncio.to_thread(entered.wait, 30)
+            store.register_schema("things", wider)
+        finally:
+            release.set()
+        await first
+        await store.fetch_one("things", {"id": "a"})
+        assert asked == [_schema(), wider]
 
     async def test_a_table_with_no_schema_is_refused(self, ensured: list[str]) -> None:
         store = _store(_Client())
