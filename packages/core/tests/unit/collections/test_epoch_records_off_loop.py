@@ -17,6 +17,7 @@ import pytest
 
 pytest.importorskip("pyarrow")
 
+from packages.core.tests.collector_support import collected_where_built  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
 
@@ -33,6 +34,14 @@ class _Log:
         self.records: dict[str, EpochChange] = {}
 
     def commit(self, keys: int) -> None:
+        """the commit's records, built on the caller's thread (a test's own: never the loop's), the collector's walk
+        of them paid there too (:func:`collected_where_built`): 600,000 keys are 2.4 million tracked objects, and a
+        full walk of them that ran on the loop held a task's step 0.341 s of loop-thread CPU (``call_soon``, PR 1583's
+        CI), the walk's own longest turn 40 ms."""
+        with collected_where_built():
+            self._built(keys)
+
+    def _built(self, keys: int) -> None:
         for start in range(0, keys, _RECORD_KEYS):
             self.count += 1
             token = f"inc:{self.count}"
