@@ -8,6 +8,14 @@ packages (bumped in lock-step).
 
 ## v0.97.1 -- 2026-12-17
 
+### nats: a change log read cut before its consumer answers says it ended early
+
+**Fixed** (CI, 2026-12-17). Nothing for a caller to change.
+
+- `NatsChangeLog.records_after` documents one error for a read it cannot finish, "ended early", naming how far it read
+  and why. A read whose connection the server cut before the create's answer arrived raised "could not be read"
+  instead. It raised either way; it now says the same thing.
+
 ### core: the L1 ledger's fold and evictions take turns with the event loop
 
 **Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
