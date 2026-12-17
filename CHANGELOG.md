@@ -24,6 +24,14 @@ packages (bumped in lock-step).
   turn of whichever test's event loop came first, which held it 0.37 s on an overloaded runner. The root conftest now
   imports them before the first test, with the other costs paid once a process.
 
+### tests: two async tests make their large test data in a thread, not on their event loop
+
+**Fixed** (the 0.97.1 release run, 2026-12-17). Nothing for a caller to change.
+
+- The standing-rows cold-build test made and shuffled 30,000 rows, and the copy-queries Arrow test made a 400,000-row
+  table, in one turn of their own event loop; on a pool runner at load 21-22 of 18 CPUs that held it 0.57-0.61 s, past
+  the loop-stall limit. Both now make their data with `asyncio.to_thread`, as do the copy-queries tests' smaller tables.
+
 ### core: the L1 ledger's fold and evictions take turns with the event loop
 
 **Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
