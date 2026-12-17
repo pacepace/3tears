@@ -2802,6 +2802,11 @@ async def test_a_reload_from_the_volume_is_reached_only_while_a_table_waits_for_
     world.follower.stop()
 
 
+# WHY apart (2026-12-16): a 2x ratio against a calibrated baseline is measured against the host's load, not the
+# code, beside other batches: it failed 9 of 313 pool runs (2.1-2.2x on brooks-14th-mbp, markpace-mbp, monad-1), all
+# on loaded hosts, and holds 1.13-1.33x on a quiet one. It times with a plain clock, so tests/timing_suite.py's
+# structural check could not catch it; the marker runs it in the loop_timing suite, serially and apart.
+@pytest.mark.loop_timing
 async def test_a_reload_from_the_volume_keeps_its_budget(_volume: Path) -> None:
     """the reload from the volume (CopyFollower._reload_when_published's looked) at size: a reset table's reload
     of 100,000 rows from the writer's full on the volume (_reload_from_volume: its parts read and staged, the swap
