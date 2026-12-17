@@ -16,6 +16,14 @@ packages (bumped in lock-step).
   and why. A read whose connection the server cut before the create's answer arrived raised "could not be read"
   instead. It raised either way; it now says the same thing.
 
+### tests: the HTTP libraries' first-use imports are paid at the session's start
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- The first `httpx2.AsyncClient` of a process, and uvicorn's first start, each import ~40 modules; they did so in one
+  turn of whichever test's event loop came first, which held it 0.37 s on an overloaded runner. The root conftest now
+  imports them before the first test, with the other costs paid once a process.
+
 ### core: the L1 ledger's fold and evictions take turns with the event loop
 
 **Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
