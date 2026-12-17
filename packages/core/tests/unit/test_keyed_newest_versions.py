@@ -30,6 +30,7 @@ import pyarrow as pa
 import pytest
 
 from threetears.core.backends import schema_sql
+from threetears.core.backends.protocol import L3_RAIL_ROW_CAP, L3AnswerCutError
 from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import AppendOnlyWriteError, row_versions
 from threetears.core.ddl.run_markers import run_marker_insert_sql
@@ -70,7 +71,13 @@ from threetears.core.keyed import (
 from threetears.core.keyed import rows as keyed_rows
 from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, keyset_scope_values, read_keyset_pages
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
-from threetears.interfaces.keyed.keys import next_newest_keys, versioned_table
+from threetears.interfaces.keyed.keys import (
+    NEWEST_KEPT,
+    NEWEST_VERSIONS,
+    newest_page_statement,
+    next_newest_keys,
+    versioned_table,
+)
 
 _TABLE = "nv_results"
 _GONE_ONLY = "nv_gone_only"
@@ -87,6 +94,23 @@ _GONE_ONLY_SCHEMA = TableSchema(
     name=_GONE_ONLY,
     primary_key=("state", "id"),
     columns=[Column("state", STRING_TYPE), Column("id", INT_TYPE), Column("v", INT_TYPE)],
+    row_epoch=row_versions("state"),
+    l1_eviction=TEST_L1_TABLE,
+)
+
+#: a race-keyed versioned table, its state outside the key and so declared fixed (the shape of reports'
+#: latest_results_geos): no run marker names it
+_RACE_KEYED = "nv_race_geos"
+
+_RACE_KEYED_SCHEMA = TableSchema(
+    name=_RACE_KEYED,
+    primary_key=("office_key", "geo_id"),
+    columns=[
+        Column("office_key", STRING_TYPE),
+        Column("geo_id", INT_TYPE),
+        Column("state", STRING_TYPE),
+        Column("v", INT_TYPE),
+    ],
     row_epoch=row_versions("state"),
     l1_eviction=TEST_L1_TABLE,
 )
@@ -135,9 +159,11 @@ class _L3:
     def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
         self._inner = ThreadedDuckDB(conn)
         self.statements: list[str] = []
+        self.params: list[tuple[Any, ...]] = []
 
     async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
         self.statements.append(query)
+        self.params.append(params)
         return await self._inner.fetch(query, *params)
 
     async def execute(self, query: str, *params: Any) -> str:
@@ -262,6 +288,31 @@ class TestPages:
         states = await keyset_scope_values(_L3(db), _TABLE, scope_column="state", scope_type=pa.string(), page_size=2)
         assert sorted(states) == ["CA", "NV"]
 
+    async def test_keyset_scope_values_of_a_table_whose_state_is_outside_its_key(
+        self, db: duckdb.DuckDBPyConnection
+    ) -> None:
+        """Flips if a race-keyed table (its state declared fixed, outside the key, no run markers) answers a state
+        whose every key's newest version is gone, or leaves out a state with a live key: the state pinned inside the
+        DISTINCT ON is exact because every version of a key holds the key's state (decision 27)."""
+        declared = versioned_table(_RACE_KEYED, l3=True)
+        assert declared is not None and declared.fixed == ("state",) and declared.markers is None
+        db.execute(
+            f"CREATE TABLE {_RACE_KEYED} (office_key VARCHAR, geo_id INTEGER, state VARCHAR, v INTEGER, epoch BIGINT, "
+            "gone BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (office_key, geo_id, epoch))"
+        )
+        db.execute(
+            f"INSERT INTO {_RACE_KEYED} (office_key, geo_id, state, v, epoch, gone) VALUES "
+            "('r1', 1, 'CA', 1, 10, false), ('r1', 1, 'CA', 2, 20, false), "
+            "('r1', 2, 'CA', 3, 10, false), ('r1', 2, 'CA', NULL, 20, true), "
+            "('r2', 1, 'NV', 4, 10, false), "
+            "('r3', 1, 'TX', 5, 10, false), ('r3', 1, 'TX', NULL, 20, true), "
+            "('r3', 2, 'TX', NULL, 15, true)"
+        )
+        states = await keyset_scope_values(
+            _L3(db), _RACE_KEYED, scope_column="state", scope_type=pa.string(), page_size=2
+        )
+        assert sorted(states) == ["CA", "NV"]
+
     @pytest.mark.parametrize(("after", "expected"), [("NV", ["NV"]), (None, ["CA", "NV"])])
     async def test_keyset_scope_values_sends_every_probe_as_one_select(
         self, db: duckdb.DuckDBPyConnection, after: str | None, expected: list[str]
@@ -277,6 +328,35 @@ class TestPages:
         probes = [sql for sql in reader.statements if "UNION ALL" in sql or " LIMIT 1)" in sql]
         assert probes, reader.statements
         assert all(sql.lstrip().upper().startswith("SELECT ") for sql in probes), probes
+
+    async def test_keyset_scope_values_probes_seek_the_run_markers_one_bound_state_a_probe(
+        self, db: duckdb.DuckDBPyConnection
+    ) -> None:
+        """Flips if a state's live probe judges the run markers by the join (``gone_run.table_name IS NULL``) in place
+        of one seek of their key a kept row (``LEFT JOIN LATERAL ... LIMIT 1``, ``gone_hit.hit IS NULL``), or the page
+        of probes is not one SELECT binding one parameter a state, each pinned inside its ``DISTINCT ON`` (where the
+        no-whole-reads rule sees the key and the planner seeks the state). WHY: on YugabyteDB, with bound parameters, the join
+        planned as a batched nested loop anti join filtering 1,024 keys against every marker of the state before it
+        answered one; the 50-state statement took 6.5-9.3 s against the hub's 5,000 ms limit (real-size local L3,
+        2026-12-05), so a writer starting on a full L3 never rebuilt its fulls."""
+        reader = _L3(db)
+        states = await keyset_scope_values(reader, _TABLE, scope_column="state", scope_type=pa.string(), page_size=10)
+        assert sorted(states) == ["CA", "NV"]
+        probes = [
+            (sql, params) for sql, params in zip(reader.statements, reader.params, strict=True) if "UNION ALL" in sql
+        ]
+        assert len(probes) == 1, reader.statements
+        ((sql, params),) = probes
+        walked = ["CA", "NV", "OR", "TX"]
+        assert sorted(params) == walked, params
+        assert sql.lstrip().startswith('SELECT u."state" FROM ('), sql
+        assert sql.count('(SELECT n."state" FROM (SELECT DISTINCT ON (t."state", t."id") t.* FROM') == len(walked), sql
+        for index in range(1, len(walked) + 1):
+            assert sql.count(f't."state" = ${index} AND (') == 1, sql
+        assert f"${len(walked) + 1}" not in sql, sql
+        assert sql.count("LEFT JOIN LATERAL (SELECT 1 AS hit FROM") == len(walked), sql
+        assert sql.count("gone_hit.hit IS NULL") == len(walked), sql
+        assert "gone_run.table_name IS NULL" not in sql, sql
 
     async def test_keyset_scope_pages_reads_the_states_newest_versions(self, db: duckdb.DuckDBPyConnection) -> None:
         """Flips if a state's pages answer an older version, a gone key or a key under a newer run marker."""
@@ -515,3 +595,191 @@ class TestNewlyCoveredReaders:
         with pytest.raises(AppendOnlyWriteError):
             await delete_matching(reader, _TABLE, "other", on=[Match("id")])
         assert reader.statements == []
+
+
+# -- one row a key under many run markers ------------------------------------------------------------------------------
+#
+# A flagged newest read (``newest_page_statement``, a keyset fill page) answers every key it reads with whether it is
+# live. It judged that by a plain ``LEFT JOIN`` to the run markers, so a key under two newer markers came back twice:
+# with two clears and no reload between, a 621-key national table answered 1,242 rows and a 1,000-key page 2,000, over
+# the rail's 1,000-row cap, and a start-up fold recovery was cut at the cap until quiet cleanup removed the hidden rows
+# (local replay, 2026-12). The rows read on PostgreSQL and YugabyteDB are ``test_newest_reads_cost_live``'s.
+
+_NATIONAL = "nm_national"
+
+_NATIONAL_SCHEMA = TableSchema(
+    name=_NATIONAL,
+    primary_key=("state", "id"),
+    columns=[Column("state", STRING_TYPE), Column("id", INT_TYPE), Column("v", INT_TYPE)],
+    row_epoch=row_versions("state"),
+    l1_eviction=TEST_L1_TABLE,
+)
+
+
+#: the national tables' one state: every key of the table is under it, so a marker of it hides the whole table
+_US = "US"
+
+#: the epochs of the whole-state markers, each newer than every hidden key's version (10)
+_MARKER_EPOCHS = (20, 30, 40)
+
+#: the epoch of the keys written again after every marker: live
+_REWRITTEN = 50
+
+
+@pytest.fixture
+def national() -> Iterator[duckdb.DuckDBPyConnection]:
+    """a national table's one state (:data:`_US`), empty, beside an empty run-marker table."""
+    conn = duckdb.connect()
+    conn.execute(f"CREATE TABLE {_NATIONAL} {_DDL}")
+    conn.execute(
+        "CREATE TABLE threetears_run_markers (table_name VARCHAR, scope VARCHAR, prefix VARCHAR, epoch BIGINT)"
+    )
+    yield conn
+    conn.close()
+
+
+def _national_state_marker(conn: duckdb.DuckDBPyConnection, epoch: int) -> None:
+    conn.execute(run_marker_insert_sql(["text"], 0), [_NATIONAL, epoch, _US])
+
+
+def _national_key_marker(conn: duckdb.DuckDBPyConnection, epoch: int, key: int) -> None:
+    conn.execute(run_marker_insert_sql(["text", "integer"], 0), [_NATIONAL, epoch, _US, key])
+
+
+def _national_seed(conn: duckdb.DuckDBPyConnection, keys: int, markers: int, rewritten: int) -> None:
+    """``keys`` keys of the state at epoch 10, ``markers`` whole-state markers newer than them, and the first
+    ``rewritten`` keys written again after every marker (live)."""
+    conn.execute(f"INSERT INTO {_NATIONAL} (state, id, v, epoch) SELECT '{_US}', i, i, 10 FROM range({keys}) AS r(i)")
+    conn.execute(
+        f"INSERT INTO {_NATIONAL} (state, id, v, epoch) SELECT '{_US}', i, i + 1, {_REWRITTEN} FROM range({rewritten}) AS r(i)"
+    )
+    for epoch in _MARKER_EPOCHS[:markers]:
+        _national_state_marker(conn, epoch)
+
+
+def _national_page(conn: duckdb.DuckDBPyConnection, keys: int) -> pa.Table:
+    """the state's first listing page of ``keys`` keys, as ``newest_page_statement`` writes it."""
+    declared = versioned_table(_NATIONAL, l3=True)
+    assert declared is not None
+    built = newest_page_statement(
+        declared,
+        _NATIONAL,
+        columns=["state", "id", "v"],
+        by={"state": _US},
+        order=[Sort("id")],
+        keys=keys,
+        past=None,
+        by_row=False,
+    )
+    assert built is not None
+    sql, params = built
+    return conn.execute(sql, params).fetch_arrow_table()
+
+
+class _Rail:
+    """an L3 reader answering from DuckDB that cuts as the rail does: a statement answering more than
+    :data:`L3_RAIL_ROW_CAP` rows raises :class:`L3AnswerCutError`; it keeps each statement's row count."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+        self._inner = ThreadedDuckDB(conn)
+        self.answered: list[int] = []
+
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        rows = await self._inner.fetch(query, *params)
+        self.answered.append(len(rows))
+        if len(rows) > L3_RAIL_ROW_CAP:
+            raise L3AnswerCutError(f"{len(rows)} rows over the rail's cap", rows=L3_RAIL_ROW_CAP)
+        return rows
+
+    async def execute(self, query: str, *params: Any) -> str:
+        return await self._inner.execute(query, *params)
+
+
+class _YugabyteRail(_Rail):
+    """the rail to YugabyteDB, whose keyed read of one key prefix is read a range of keys at a time by
+    ``newest_page_statement`` (``rows._prefix_scope_arrow``, a fold recovery's read): DuckDB answers its statements.
+    It names no dialect, so the helpers take it for L3, and says it answers from YugabyteDB as a reader in front of
+    another does (``backends.dialect``)."""
+
+    async def answers_from_yugabyte(self) -> bool:
+        return True
+
+
+class TestOneRowAKey:
+    @pytest.mark.parametrize("widths", ["two_state_markers", "a_state_and_a_key_marker"])
+    def test_a_key_under_two_newer_markers_answers_one_row_with_its_live_flag(
+        self, national: duckdb.DuckDBPyConnection, widths: str
+    ) -> None:
+        """Flips if a key under two newer run markers (two of the state, or one of the state and one of the key
+        itself) is answered more than once, or a key's live flag is not: hidden under the markers, live when written
+        again after them, hidden when its newest version is a gone marker."""
+        national.execute(
+            f"INSERT INTO {_NATIONAL} (state, id, v, epoch, gone) VALUES "
+            f"('{_US}', 1, 1, 10, false), ('{_US}', 2, 2, 10, false), ('{_US}', 2, 3, {_REWRITTEN}, false), "
+            f"('{_US}', 3, 4, 10, false), ('{_US}', 3, NULL, {_REWRITTEN}, true)"
+        )
+        _national_state_marker(national, 20)
+        if widths == "two_state_markers":
+            _national_state_marker(national, 30)
+        else:
+            _national_key_marker(national, 25, 1)
+        rows = _national_page(national, 10).to_pylist()
+        assert [(row["id"], row[NEWEST_KEPT], row[NEWEST_VERSIONS]) for row in rows] == [
+            (1, False, 1),
+            (2, True, 2),
+            (3, False, 2),
+        ], rows
+        assert rows[1]["v"] == 3
+
+    @pytest.mark.parametrize("markers", [2, 3])
+    def test_a_1000_key_page_under_markers_answers_1000_rows(
+        self, national: duckdb.DuckDBPyConnection, markers: int
+    ) -> None:
+        """Flips if a page of 1,000 keys hidden by two or three markers answers a row a marker (2,000 or 3,000 rows,
+        over the rail's cap), or loses the keys written again after them."""
+        _national_seed(national, 1_200, markers, rewritten=5)
+        page = _national_page(national, 1_000)
+        assert page.num_rows == 1_000 <= L3_RAIL_ROW_CAP
+        assert len(set(page.column("id").to_pylist())) == 1_000
+        kept = page.filter(page.column(NEWEST_KEPT)).column("id").to_pylist()
+        assert kept == [0, 1, 2, 3, 4]
+
+    @pytest.mark.parametrize("markers", [2, 3])
+    async def test_a_recovery_s_prefix_read_under_markers_is_not_cut_at_the_rail(
+        self, national: duckdb.DuckDBPyConnection, markers: int
+    ) -> None:
+        """Flips if a prefix read of a state whose keys two or three markers hide (a fold recovery's read of a
+        national table) answers a statement over the rail's cap, so the rail cuts it; or misses a live key."""
+        _national_seed(national, 3_115, markers, rewritten=5)
+        rail = _YugabyteRail(national)
+        types = {"state": pa.string(), "id": pa.int32(), "v": pa.int32()}
+        read = await read_keyed_arrow(
+            rail, _NATIONAL, keys=KeyBatch(("state",), [[_US]], ("text",)), columns=["state", "id", "v"], types=types
+        )
+        assert sorted(pa.concat_tables(read).column("id").to_pylist()) == [0, 1, 2, 3, 4]
+        # the state's keys read a page of keys a statement (never in one batch), each page under the cap
+        assert len(rail.answered) > 1, rail.answered
+        assert rail.answered and max(rail.answered) <= L3_RAIL_ROW_CAP, rail.answered
+
+    @pytest.mark.parametrize("markers", [2, 3])
+    async def test_a_keyset_fill_page_under_markers_answers_a_row_a_key(
+        self, national: duckdb.DuckDBPyConnection, markers: int
+    ) -> None:
+        """Flips if a keyset fill page (``keyset_arrow_pages`` of a versioned table) over keys two or three markers
+        hide answers a row a marker, past its own ``LIMIT`` of keys and the rail's cap; or misses a live key."""
+        _national_seed(national, 3_115, markers, rewritten=5)
+        rail = _Rail(national)
+        types = {"state": pa.string(), "id": pa.int32(), "v": pa.int32()}
+        kept: list[int] = []
+        async for page in keyset_arrow_pages(
+            rail,
+            f"SELECT state, id, v FROM {_NATIONAL}",
+            ["state", "id"],
+            types=types,
+            where={"state": _US},
+            page_size=999,
+            table=_NATIONAL,
+        ):
+            kept += page.column("id").to_pylist()
+        assert kept == [0, 1, 2, 3, 4]
+        assert rail.answered and max(rail.answered) <= L3_RAIL_ROW_CAP, rail.answered

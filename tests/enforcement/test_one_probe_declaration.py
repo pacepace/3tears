@@ -1,7 +1,7 @@
 """enforcement: the codebase holds exactly one ``probe`` declaration, the empty-table probe's, so a second needs a
 deliberate change here.
 
-WHY (Pace 2026-12-02, "declare it"): the empty-table probe (``keyed.empty_tables`` through
+WHY (Pace's ruling, 2026-12-02): the empty-table probe (``keyed.empty_tables`` through
 ``threetears.core.keyed.counts._newest_exists``) steps past gone or superseded versions to the first key whose newest
 is live, so no key it pins bounds it and the no-whole-reads gate cannot judge its predicate. Pace declared that one
 probe, its proof the live plan test on PostgreSQL and YugabyteDB. The kind (``probe`` in

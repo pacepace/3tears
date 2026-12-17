@@ -28,31 +28,38 @@ from __future__ import annotations
 
 import inspect
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from threetears.core.backends.broker_generation import (
+    named_commit_s_max,
     named_commit_s_min,
     named_commit_scopes,
     named_delta_files,
+    named_listed_tables,
     named_unconfirmed_delta_files,
     note_advanced_generation,
     taken_statement_stamp,
 )
-from threetears.core.collections.epoch_change import RESET_REASON, advance_recording, records_changes
+from threetears.core.collections.epoch_change import (
+    RESET_REASON,
+    advance_recording,
+    records_changes,
+    split_generation_token,
+)
 from threetears.core.collections.undeclared_tables import report_undeclared_table
-from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
+from threetears.core.frozen_state import frozen, hashed_map, with_entry, without_entry
 from threetears.observe import FrozenWeakSet
-from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, rows_with_tenants, schema_tenant
+from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, owner_reads, record_tenant, rows_with_tenants
 from threetears.core.exceptions import GenerationUnavailableError, SchemaTenantUnknownError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Iterable, Sequence
 
-    from threetears.core.collections.epoch_change import ChangedRow
+    from threetears.core.collections.epoch_change import ChangedRow, OwedKind
 
 __all__ = [
     "L2_WRITE_GENERATION",
@@ -60,6 +67,7 @@ __all__ = [
     "WRITE_GENERATION_UNDECLARED",
     "CollectionClasses",
     "GenerationMarks",
+    "HeldMarks",
     "GenerationSource",
     "GenerationVerdict",
     "L2WriteGeneration",
@@ -178,7 +186,11 @@ async def vouched_generation(source: GenerationSource, table_name: str) -> str:
 
 
 async def announce_unheard_writes(
-    source: GenerationSource, tables: Iterable[str], *, schema: str | None = None
+    source: GenerationSource,
+    tables: Iterable[str],
+    *,
+    schema: str | None = None,
+    tenancy: Tenancy | Mapping[str, Tenancy] | None = None,
 ) -> dict[str, str]:
     """advance each table once for writes that no collection made and no row broadcast names.
 
@@ -205,6 +217,12 @@ async def announce_unheard_writes(
     :param schema: the schema the writes ran in: an agent-schema table's record goes under it
         (:func:`advance_for_write`); ``None`` for a platform writer, which an agent-schema table refuses
     :ptype schema: str | None
+    :param tenancy: the tenancy a table no class defined here declares is keyed by: one for every such table, or one
+        by table name (a table the mapping does not name keeps today's fallback). A class's declaration always wins.
+        WHY: a writer that rewrites a table no imported class declares (a provider's table in an agent schema) knows
+        it is ``TENANT_BY_SCHEMA``; without it the record goes on ``_all``, where none of the table's pods read it.
+        ``None`` keys every table by its declaration, as before
+    :ptype tenancy: Tenancy | Mapping[str, Tenancy] | None
     :return: each table's token, as :meth:`GenerationSource.advance` returned it
     :rtype: dict[str, str]
     :raises GenerationUnavailableError: when any table could not be advanced, or its advance returned
@@ -215,7 +233,9 @@ async def announce_unheard_writes(
     for table in sorted(set(tables)):
         try:
             # a write nobody listed the rows of: its reach is the table, recorded as a reset (docstring)
-            token = await advance_for_write(source, table, None, schema=schema, reason=RESET_REASON)
+            token = await advance_for_write(
+                source, table, None, schema=schema, reason=RESET_REASON, tenancy=_announced_tenancy(table, tenancy)
+            )
         except GenerationUnavailableError as exc:
             failed[table] = str(exc)
             continue
@@ -231,6 +251,25 @@ async def announce_unheard_writes(
             f"they hold of these tables until each moves again: {failed}"
         )
     return tokens
+
+
+def _announced_tenancy(table: str, given: Tenancy | Mapping[str, Tenancy] | None) -> Tenancy | None:
+    """the tenancy :func:`announce_unheard_writes` keys ``table``'s record by: its class's declaration, else the one
+    given for it.
+
+    :param table: the table
+    :ptype table: str
+    :param given: the announcer's tenancy, for every table or by table
+    :ptype given: Tenancy | Mapping[str, Tenancy] | None
+    :return: the tenancy to key by; ``None`` for :func:`advance_for_write` to look the table up as it always does
+    :rtype: Tenancy | None
+    """
+    if given is None:
+        return None
+    declared = _declared_tenancy(table)
+    if declared is not None:
+        return declared
+    return given if isinstance(given, Tenancy) else given.get(table)
 
 
 #: the optional attribute a :class:`GenerationSource` sets to ``False`` when it can advance a table's
@@ -253,24 +292,6 @@ def source_reads(source: GenerationSource | None) -> bool:
     :rtype: bool
     """
     return source is not None and bool(getattr(source, READS_GENERATIONS_ATTRIBUTE, True))
-
-
-def split_generation_token(token: str) -> tuple[str, int] | None:
-    """split a followable generation token into its incarnation and its count.
-
-    The incarnation names one lifetime of the store holding the generation: it changes when the
-    store is replaced, so a count under one incarnation is never compared with a count under
-    another. The count moves on by one with every advance.
-
-    :param token: a generation token
-    :ptype token: str
-    :return: ``(incarnation, count)``, or ``None`` when the token is not ``{incarnation}:{count}``
-    :rtype: tuple[str, int] | None
-    """
-    incarnation, separator, count = token.rpartition(":")
-    if not separator or not incarnation or not count.isdigit():
-        return None
-    return incarnation, int(count)
 
 
 class WriteGeneration:
@@ -387,10 +408,13 @@ class _Heard:
 
     :ivar rows: how many row broadcasts of the advance have arrived
     :ivar of: how many rows the advance covered, as its broadcasts state
+    :ivar data: the advance is a record a reader sees; False for quiet-time cleanup's own (:meth:`GenerationMarks.
+        passed`), which moves the walk's mark and never where the data stands (:meth:`GenerationMarks.held`)
     """
 
     rows: int
     of: int
+    data: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,19 +427,81 @@ class _TableMark:
     :ivar accounted: every advance up to and including this count, under :attr:`incarnation`, is
         accounted for
     :ivar heard: advances beyond :attr:`accounted` this pod has heard rows of, by
-        ``(incarnation, count)``; a :func:`~threetears.core.frozen_state.logged` map, so a count (one advance set)
-        copies a key about log2(n) times over its life, never every waiting advance a count. Replaced whole by
+        ``(incarnation, count)``; a :func:`~threetears.core.frozen_state.hashed_map` (a persistent hash trie), so a
+        count (one advance set) makes anew only its key's leaf and path, never every waiting advance a count, and
+        the map stores only the advances still waiting (the logged map before it kept every 4,096 changes as a chunk
+        for ever; 20,000 advances heard and passed took 237 ms CPU on it, 150 on this, 249 on a sorted map,
+        2026-12-03). Replaced whole by
         :func:`~dataclasses.replace` and a frozen ``dict`` copied each count, hearing W waiting advances cost O(W^2):
         20,000 advances heard behind one gap held one turn 0.52 s, and counting each one's last rows 0.88 s more
         (``_MAX_REMEMBERED_ADVANCES`` waiting; macOS arm64, Python 3.14, 2026-11-25)
     :ivar overflowed: whether :attr:`heard` stopped recording because it was full
+    :ivar held: the count of the table's own newest record at or below :attr:`accounted` (where the data held stands,
+        :meth:`GenerationMarks.held`); ``None`` while not known, read as :attr:`accounted` itself
+    :ivar held_known: whether :attr:`held` is a record this pod applied, heard or read as the table's newest; False for
+        a floor it adopted (a full's, a checkpoint's) and kept across a quiet move, which a read of the table's newest
+        epoch at or below the mark replaces (:meth:`GenerationMarks.saw_newest`)
+    :ivar spans: the stretches ``(held, through)`` the mark has stood in, oldest first, at most
+        :data:`_MAX_HELD_SPANS`: in each, ``held`` is the table's newest record at or before every count up to
+        ``through``. Facts of the log, true for good, so a mark a copy's older change recorded is read at its data too
+        (:meth:`GenerationMarks.held_at`)
+    :ivar withheld_from: the count of a full's floor adopted with no data mark (:meth:`GenerationMarks.adopt_full`):
+        while :attr:`held_known` is False, where the data stands at or past it is withheld from consumers (None), never
+        the floor; None when nothing is withheld
     """
 
     sighted: bool = False
     incarnation: str | None = None
     accounted: int = 0
-    heard: Mapping[tuple[str, int], _Heard] = field(default_factory=logged)
+    heard: Mapping[tuple[str, int], _Heard] = field(default_factory=hashed_map)
     overflowed: bool = False
+    held: int | None = None
+    held_known: bool = False
+    spans: tuple[tuple[int, int], ...] = ()
+    withheld_from: int | None = None
+
+
+def _withheld(mark: _TableMark, count: int) -> bool:
+    """whether where the data stands at ``count`` is withheld: a full's floor adopted with no data mark, nothing known
+    of the data since (:attr:`_TableMark.withheld_from`).
+
+    :param mark: the table's mark
+    :ptype mark: _TableMark
+    :param count: a count of the mark's incarnation
+    :ptype count: int
+    :return: whether it is withheld
+    :rtype: bool
+    """
+    return mark.withheld_from is not None and not mark.held_known and count >= mark.withheld_from
+
+
+#: how many stretches one table's mark remembers (:attr:`_TableMark.spans`): one is added only when the table's newest
+#: record moved and a quiet move follows it, so a few cover every change a copy keeps a stamp of; a mark older than
+#: every one kept is read as itself, as every mark was before marks followed the data (2026-12-15)
+_MAX_HELD_SPANS: Final = 64
+
+
+def _spanned(mark: _TableMark) -> _TableMark:
+    """``mark`` with the stretch it stands in now, ``(held, accounted)``, remembered: the last stretch widened when it
+    is of the same record, else a new one (the oldest let go past :data:`_MAX_HELD_SPANS`). Nothing to remember while
+    the mark is its own data (held unknown, or at the mark).
+
+    :param mark: the table's mark
+    :ptype mark: _TableMark
+    :return: the mark, its stretches brought up to date
+    :rtype: _TableMark
+    """
+    held = mark.held
+    if held is None or held >= mark.accounted:
+        return mark
+    spans = mark.spans
+    if spans and spans[-1][0] == held:
+        if spans[-1][1] >= mark.accounted:
+            return mark
+        spans = (*spans[:-1], (held, mark.accounted))
+    else:
+        spans = (*spans, (held, mark.accounted))[-_MAX_HELD_SPANS:]
+    return replace(mark, spans=spans)
 
 
 class GenerationMarks:
@@ -460,6 +546,16 @@ class GenerationMarks:
         """
         self._tables = without_entry(self._tables, table_name)
 
+    def waiting_advances(self) -> int:
+        """the advances heard past each table's accounted mark and still waiting (:attr:`_TableMark.heard`), summed: a
+        count of small entries (bounded a table by ``_MAX_REMEMBERED_ADVANCES``), for the process's memory report.
+        Read on any thread: each table's mark is replaced whole.
+
+        :return: the count
+        :rtype: int
+        """
+        return sum(len(mark.heard) for mark in self._tables.values())
+
     def follows(self, table_name: str) -> bool:
         """whether a mark is kept for ``table_name``.
 
@@ -492,6 +588,134 @@ class GenerationMarks:
         if mark is None or not mark.sighted or mark.incarnation is None:
             return None
         return f"{mark.incarnation}:{mark.accounted}"
+
+    def held(self, table_name: str) -> str | None:
+        """where the data this pod holds of ``table_name`` stands: the token of the table's own newest record at or
+        before :meth:`recorded`. The mark a consumer compares (a copy's ``marks()``, a pin's marks), never the walk's.
+
+        **Why** (owner's ruling 2026-12-15; cobalt dev 2026-12-15, two replicas at identical data held 951388 and
+        951416 for the same tables): :meth:`recorded` is where this pod's walk of the log stands, and a quiet move
+        (:meth:`vouch`) takes it to the log's head, a position other tables' records move, at whatever moment this
+        pod's pass ran. Two copies holding the same rows held different marks, and every consumer comparing them by
+        token (a cut's listing against a copy's position) read identical data as different until the next commit.
+        The table's newest record at or before the mark is the same on every copy holding the same rows, and moves
+        only with a record of the table.
+
+        **Why every reader stays right.** Nothing of the table lies between this and :meth:`recorded` (each move
+        past it either applied a record, which becomes this, or was vouched by the log as holding none of the table),
+        so "the copy holds every change of the table up to token T" reads the same against either, for every T that
+        is a record of the table: a cut's listing, a noted commit, a takeover head.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: ``{incarnation}:{count}``; :meth:`recorded` while the table's newest record is not known (a floor
+            adopted with the table's records gone from the log); ``None`` as :meth:`recorded`, and while a full's floor
+            adopted with no data mark is all that is known (:meth:`adopt_full`)
+        :rtype: str | None
+        """
+        mark = self._tables.get(table_name)
+        if mark is None or not mark.sighted or mark.incarnation is None or _withheld(mark, mark.accounted):
+            return None
+        return f"{mark.incarnation}:{mark.accounted if mark.held is None else mark.held}"
+
+    def held_at(self, table_name: str, token: str | None) -> str | None:
+        """:meth:`held` for a mark this pod recorded before: the table's newest record at or before ``token``, from the
+        stretch the mark stood in (:attr:`_TableMark.spans`). A copy pins each change with the marks of its walk
+        (``CopyFollower.current``), some older than :meth:`recorded`; read through here, each is at its data.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param token: a mark :meth:`recorded` answered, now or before
+        :ptype token: str | None
+        :return: the record's token; ``token`` itself when no stretch kept holds it (a record itself, another
+            incarnation's, or older than every stretch kept); None at or past a full's floor adopted with no data mark
+            while nothing is known of the data (:meth:`adopt_full`)
+        :rtype: str | None
+        """
+        mark = self._tables.get(table_name)
+        parts = None if token is None else split_generation_token(token)
+        if mark is None or parts is None or parts[0] != mark.incarnation:
+            return token
+        count = parts[1]
+        if _withheld(mark, count):
+            return None
+        if mark.held is not None and mark.held <= count <= mark.accounted:
+            return f"{mark.incarnation}:{mark.held}"
+        for held, through in reversed(mark.spans):
+            if held <= count <= through:
+                return f"{mark.incarnation}:{held}"
+        return token
+
+    def withheld(self, table_name: str) -> bool:
+        """whether :meth:`held` answers None because where the data stands is withheld (a full's floor adopted with no
+        data mark, nothing known of the data since: :meth:`adopt_full`), never because the table has no mark at all.
+
+        **Why** (owner-approved, cobalt dev 2026-12-16): a consumer reading None cannot tell "wait, the data's mark is
+        not known yet" from "the copy holds no change of this table". A reports set pass would read a withheld table as
+        the second, record the set's position without it, and its cuts' listings would then lack the table (whole
+        rewrites); before marks were withheld, a pass right after a cold start recorded the quiet head :1050283 as the
+        position of demographic_analysis and race_detail, every cut pinned the data's :945032 below it, 306 refused. A
+        consumer that names withheld tables waits for them instead: late, never wrong.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: whether its mark is withheld now; False for a table not followed or with no mark
+        :rtype: bool
+        """
+        mark = self._tables.get(table_name)
+        return mark is not None and mark.sighted and mark.incarnation is not None and _withheld(mark, mark.accounted)
+
+    def withheld_at(self, table_name: str, token: str | None) -> bool:
+        """:meth:`withheld` for a mark this pod recorded before: whether :meth:`held_at` answers None for ``token``
+        because where the data stands there is withheld, never because the token is None (no mark).
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param token: a mark :meth:`recorded` answered, now or before
+        :ptype token: str | None
+        :return: whether it is withheld
+        :rtype: bool
+        """
+        mark = self._tables.get(table_name)
+        parts = None if token is None else split_generation_token(token)
+        if mark is None or parts is None or parts[0] != mark.incarnation:
+            return False
+        return _withheld(mark, parts[1])
+
+    def saw_newest(self, table_name: str, token: str | None) -> None:
+        """take ``token``, the table's newest epoch just read, as where the data stands, when it is at or below the
+        mark: every record of the table up to the mark is accounted for, and none lies after ``token``. For a mark
+        whose data is not known (a floor adopted, :attr:`_TableMark.held_known`), and to raise a known one; never
+        lowered below a record known (a read made before a later record was applied is older than it).
+
+        No read: the catch-up reads the table's newest epoch already, to judge the mark against it.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the table's newest epoch as read (``GenerationSource.current``), or None
+        :ptype token: str | None
+        :return: nothing
+        :rtype: None
+        """
+        mark = self._tables.get(table_name)
+        parts = None if token is None else split_generation_token(token)
+        if mark is None or parts is None or not mark.sighted or parts[0] != mark.incarnation:
+            return
+        count = parts[1]
+        if count > mark.accounted:
+            return
+        if count <= 0:
+            # ":0" names no record (the table's every record left the log): nothing is learned of the data, and a
+            # full's floor withheld (adopt_full) is let go: the read the withhold waited for has run, and says no record
+            # of the table lies at or below the mark, so the mark stands as every mark did before data marks
+            if mark.withheld_from is not None:
+                self._tables = with_entry(self._tables, table_name, replace(mark, withheld_from=None))
+            return
+        if mark.held_known and mark.held is not None and count <= mark.held:
+            return
+        self._tables = with_entry(
+            self._tables, table_name, _spanned(replace(mark, held=count, held_known=True, withheld_from=None))
+        )
 
     def highest_heard(self, table_name: str) -> str | None:
         """the newest generation this pod has heard any row of or accounted for, as a token.
@@ -603,16 +827,50 @@ class GenerationMarks:
         return heard is not None and heard.rows >= heard.of and not mark.overflowed
 
     def advance_to(self, table_name: str, token: str) -> None:
-        """move the mark to ``token``: every advance of the table up to it is accounted for.
+        """move the mark to ``token``, a record of the table: every advance of the table up to it is accounted for,
+        and the data held stands at it (:meth:`held`).
 
         For a follower that walked the table's epochs up to ``token`` and applied, or heard in full,
         every one. A mark taken over no generation takes ``token``'s incarnation. Advances heard beyond
-        ``token`` stay.
+        ``token`` stay. A move to a position that is not the table's record (the log's head, a list's vouched
+        reach) is :meth:`vouch`.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the generation accounted up to: the table's record (its newest as read, or one walked)
+        :ptype token: str
+        :return: nothing
+        :rtype: None
+        """
+        self._moved_to(table_name, token, record=True)
+
+    def vouch(self, table_name: str, token: str) -> None:
+        """move the mark to ``token``, a position the log vouches holds nothing of the table after the mark (a quiet
+        move to the log's head; the durable list's reach): every advance of the table up to it is accounted for, and
+        the data held stays where it stood (:meth:`held`), or at the newest record heard and passed by the move.
+
+        **Why apart from** :meth:`advance_to` (owner's ruling 2026-12-15): the mark still moves, so a quiet table's
+        walk stays inside the log's retention (``quiet_marks_tick``); what the data stands at must not, since a head is
+        where this pod's pass happened to read the log, and two copies of the same rows then held different marks.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the position vouched through
+        :ptype token: str
+        :return: nothing
+        :rtype: None
+        """
+        self._moved_to(table_name, token, record=False)
+
+    def _moved_to(self, table_name: str, token: str, *, record: bool) -> None:
+        """:meth:`advance_to` (``record``) or :meth:`vouch`.
 
         :param table_name: the followed table
         :ptype table_name: str
         :param token: the generation accounted up to
         :ptype token: str
+        :param record: whether ``token`` is the table's record
+        :ptype record: bool
         :return: nothing
         :rtype: None
         """
@@ -621,20 +879,59 @@ class GenerationMarks:
         if mark is None or parts is None or not mark.sighted:
             return
         if mark.incarnation is None:
-            mark = replace(mark, incarnation=parts[0], accounted=0)
+            mark = replace(mark, incarnation=parts[0], accounted=0, held=None, held_known=False, spans=())
             self._tables = with_entry(self._tables, table_name, mark)
         if parts[0] != mark.incarnation or parts[1] <= mark.accounted:
             return
         incarnation = mark.incarnation
+        held, known = mark.held, mark.held_known
+        if record:
+            held, known = parts[1], True
+        else:
+            # every advance heard and passed by the move is the table's record: the newest of them is the data's
+            passed = max(
+                (
+                    key[1]
+                    for key, heard in mark.heard.items()
+                    if key[0] == incarnation and key[1] <= parts[1] and heard.data
+                ),
+                default=None,
+            )
+            if passed is not None:
+                held, known = passed, True
+            elif held is None and mark.accounted > 0:
+                # the mark was its own data (a floor adopted, or a record): it stays there; a mark at ":0" names no
+                # record, and moves as the walk does (the table's newest is learned once read, saw_newest)
+                held = mark.accounted
         mark = replace(
             mark,
             accounted=parts[1],
             overflowed=False,
-            heard=logged(
+            heard=hashed_map(
                 {key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > parts[1]}
             ),
+            held=held,
+            held_known=known,
         )
-        self._tables = with_entry(self._tables, table_name, mark)
+        self._tables = with_entry(self._tables, table_name, _spanned(mark))
+
+    def passed(self, table_name: str, token: str) -> None:
+        """record that the advance that wrote ``token`` is quiet-time cleanup's own record, applied as such: the walk's
+        mark moves past it as :meth:`applied` moves it, and where the data stands (:meth:`held`) does not.
+
+        **Why** (owner's ruling 2026-12-15, run 27 of ``diagnosis-rebuilt-cuts-token-drift``): a cleanup record
+        removes only rows stamped below its floor, which no reader sees, so it changes nothing a reader sees. Taken as
+        the data's mark, two copies of identical rows held different marks by when each last walked a cleanup record
+        (952022 against 962963, cobalt dev), and with cleanup running every 0.1 s that was nearly always.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the cleanup record's advance
+        :ptype token: str
+        :return: nothing
+        :rtype: None
+        """
+        self._applied(table_name, token, data=False)
 
     def applied(self, table_name: str, token: str) -> None:
         """record that the change of the advance that wrote ``token`` was fetched and applied in full.
@@ -649,15 +946,29 @@ class GenerationMarks:
         :return: nothing
         :rtype: None
         """
+        self._applied(table_name, token, data=True)
+
+    def _applied(self, table_name: str, token: str, *, data: bool) -> None:
+        """:meth:`applied` (``data``) or :meth:`passed`.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the advance applied
+        :ptype token: str
+        :param data: whether it is a record a reader sees
+        :ptype data: bool
+        :return: nothing
+        :rtype: None
+        """
         mark = self._tables.get(table_name)
         parts = split_generation_token(token)
         if mark is not None and parts is not None and mark.sighted and mark.incarnation is None:
-            mark = replace(mark, incarnation=parts[0], accounted=0)
+            mark = replace(mark, incarnation=parts[0], accounted=0, held=None, held_known=False, spans=())
             self._tables = with_entry(self._tables, table_name, mark)
         if mark is None or parts is None or not mark.sighted or parts[0] != mark.incarnation:
             return
         if parts[1] > mark.accounted:
-            mark = self._moved_on(replace(mark, heard=with_entry(mark.heard, parts, _Heard(rows=1, of=1))))
+            mark = self._moved_on(replace(mark, heard=with_entry(mark.heard, parts, _Heard(rows=1, of=1, data=data))))
         if mark.overflowed and not any(heard.rows < heard.of for heard in mark.heard.values()):
             # the overflow only hid which advances were heard; every one up to here is applied now
             mark = replace(mark, overflowed=False)
@@ -695,7 +1006,20 @@ class GenerationMarks:
         ):
             return False
         self._tables = with_entry(
-            self._tables, table_name, replace(mark, incarnation=restored, accounted=0, heard=logged(), overflowed=False)
+            self._tables,
+            table_name,
+            replace(
+                mark,
+                incarnation=restored,
+                accounted=0,
+                heard=hashed_map(),
+                overflowed=False,
+                held=None,
+                held_known=False,
+                spans=(),
+                # a floor withheld stays withheld under the restored log, from its start; one already known is not
+                withheld_from=0 if _withheld(mark, mark.accounted) else None,
+            ),
         )
         return True
 
@@ -706,6 +1030,10 @@ class GenerationMarks:
         everything it holds was read at or after it: there is nothing to catch up. Advances heard
         beyond ``token`` stay, since their broadcasts outran the read.
 
+        Where the data stands is not known from ``token`` alone (a full's or a checkpoint's floor may be a position
+        the log vouched, not a record): it is the mark itself until the next read of the table's newest epoch at or
+        below it says (:meth:`saw_newest`). The stretches kept of the same log stay: they are facts of it.
+
         :param table_name: the followed table
         :ptype table_name: str
         :param token: the generation read, or ``None`` when the store holds none
@@ -714,16 +1042,73 @@ class GenerationMarks:
         :rtype: None
         :raises KeyError: when ``table_name`` is not followed
         """
+        self._adopt(table_name, token, None, withhold=False)
+
+    def adopt_full(self, table_name: str, token: str | None, data: str | None) -> None:
+        """:meth:`adopt_generation` for a full's floor a copy loaded, with the table's newest data record at or before
+        it as the full's writer recorded it (``FullTable.data_at``): where the data stands is known from the first
+        moment. With none (a manifest an older writer published, or a floor no data mark is kept for), where the data
+        stands is withheld (:meth:`held` and :meth:`held_at` answer None) until it is known: the next read of the
+        table's newest epoch (:meth:`saw_newest`), or a record of the table applied.
+
+        **Why** (cobalt dev 2026-12-16): the writer's quiet pass moves a quiet table's full to the log's head by the
+        manifest alone, so a full's floor is often no record of the table. A reports pod cold-started from such a full
+        handed out the floor (:1050283) as its data mark until its first catch-up read the table's newest data record
+        (:945032); a file-set pass between recorded the floor as the set's position, and every later cut pinned
+        :945032, below it, and was refused (``FullBelowSetError``): 306 refusals, the set stuck, old files served. The
+        floor is never handed out as the data's mark: late (withheld) is survivable, a mark past the data is not.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the full's floor (``full_table_floor``), or ``None`` when its store holds none
+        :ptype token: str | None
+        :param data: the table's newest data record at or before ``token``, as the full carries it; None when it
+            carries none. One of another incarnation, past ``token`` or naming no record is taken as none
+        :ptype data: str | None
+        :return: nothing
+        :rtype: None
+        :raises KeyError: when ``table_name`` is not followed
+        """
+        self._adopt(table_name, token, data, withhold=True)
+
+    def _adopt(self, table_name: str, token: str | None, data: str | None, *, withhold: bool) -> None:
+        """:meth:`adopt_generation` (no data, nothing withheld) or :meth:`adopt_full`.
+
+        :param table_name: the followed table
+        :ptype table_name: str
+        :param token: the generation adopted, or ``None``
+        :ptype token: str | None
+        :param data: where the data stands at or before ``token``, when known
+        :ptype data: str | None
+        :param withhold: whether where the data stands is withheld while ``data`` says nothing
+        :ptype withhold: bool
+        :return: nothing
+        :rtype: None
+        :raises KeyError: when ``table_name`` is not followed
+        """
         mark = self._tables[table_name]
         incarnation, count = self._parts(token)
+        said = None if data is None else split_generation_token(data)
+        held: int | None = None
+        withheld: int | None = None
+        if said is not None and said[0] == incarnation and 0 < said[1] <= count:
+            held = said[1]
+        elif withhold and incarnation is not None and count > 0:
+            withheld = count
         mark = _TableMark(
             sighted=True,
             incarnation=incarnation,
             accounted=count,
             overflowed=False,
-            heard=logged({key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > count}),
+            heard=hashed_map(
+                {key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > count}
+            ),
+            spans=mark.spans if mark.incarnation == incarnation else (),
+            held=held,
+            held_known=held is not None,
+            withheld_from=withheld,
         )
-        self._tables = with_entry(self._tables, table_name, self._moved_on(mark))
+        self._tables = with_entry(self._tables, table_name, _spanned(self._moved_on(mark)))
 
     def _record(self, table_name: str, token: str, *, rows: int, of: int) -> None:
         """count ``rows`` rows of the advance that wrote ``token``, and move the mark on if it can.
@@ -783,9 +1168,18 @@ class GenerationMarks:
             return mark
         # each passed advance unset alone: a move past a few never rebuilds every advance still waiting
         heard = mark.heard
+        held, known = mark.held, mark.held_known
+        if held is None and mark.accounted > 0:
+            # the mark was its own data: it stays there unless a record a reader sees is passed below
+            held = mark.accounted
         for passed in range(mark.accounted + 1, accounted + 1):
+            entry = heard.get((incarnation, passed))
+            if entry is not None and entry.data:
+                # the mark moved onto an advance heard: the table's record, so the data stands at it; never onto
+                # quiet-time cleanup's own record (passed), which changes nothing a reader sees
+                held, known = passed, True
             heard = without_entry(heard, (incarnation, passed))
-        return replace(mark, accounted=accounted, heard=heard)
+        return _spanned(replace(mark, accounted=accounted, heard=heard, held=held, held_known=known))
 
     def judge(self, table_name: str, token: str | None) -> GenerationVerdict:
         """compare a generation just read with the table's mark, changing nothing.
@@ -830,6 +1224,99 @@ class GenerationMarks:
             return None, 0
         parts = split_generation_token(token)
         return parts if parts is not None else (token, 0)
+
+
+class HeldMarks(Mapping[str, str | None]):
+    """a copy's change's marks as consumers read them: each table's mark at the data it holds
+    (:meth:`GenerationMarks.held_at`), with the walk's own marks beside them as :attr:`resume`.
+
+    **Why two** (owner's ruling 2026-12-15): consumers compare a copy's marks by token (a cut's listing against the
+    copy's position, ``cut_claims.reaches``), so two copies holding the same rows must hold the same marks: the data's.
+    A checkpoint records :attr:`resume`, the walk's: a restart walks the log from it, and a quiet table's walk mark is
+    kept inside the log's retention (``quiet_marks_tick``), where its newest record may long have left the log (a
+    restart from that would be judged ``aged_out``). Nothing of the table lies between the two
+    (:meth:`GenerationMarks.held`).
+
+    **Why** :attr:`withheld` (owner-approved, cobalt dev 2026-12-16): a table whose mark is withheld (a full's floor
+    adopted with no data mark, :meth:`GenerationMarks.adopt_full`) reads None here, as a table with no mark does. A
+    consumer must tell the two apart: a reports set pass that took a withheld table for one the copy holds no change of
+    would record the set's position without it. Built with the marks, under the same pin and with no await between,
+    so the two never disagree.
+
+    **Why** :attr:`derived_whole` (owner-approved, cobalt dev 2026-12-16): a state published after a cold start and
+    before the follower's whole settle holds the copy's derived tables empty (``CopyFollower.current``'s why: a reports
+    move pinned c-21 ~0.7 s before the filled c-22 and wrote cuts 443 derived rows short). A consumer writing from the
+    state waits on one that says False.
+
+    Immutable, read on any thread: every field is built once and never changed.
+
+    :ivar resume: the walk's marks, table -> token (``CopyFollower``'s stamp marks)
+    :ivar withheld: the tables whose mark reads None because it is withheld (:meth:`GenerationMarks.withheld_at`),
+        never a table with no mark at all
+    :ivar derived_whole: whether the pinned state's derived tables are filled: False only for a state published
+        before the whole settle after a start not wholly from a checkpoint (``CopyFollower.current``)
+    """
+
+    __slots__ = ("_held", "derived_whole", "resume", "withheld")
+
+    def __init__(self, resume: Mapping[str, str | None], marks: GenerationMarks, *, derived_whole: bool = True) -> None:
+        """read each of ``resume``'s marks at its data through ``marks``.
+
+        :param resume: the walk's marks of the change
+        :ptype resume: Mapping[str, str | None]
+        :param marks: the registry's marks, whose stretches place each
+        :ptype marks: GenerationMarks
+        :param derived_whole: whether the pinned state's derived tables are filled (read before the pin)
+        :ptype derived_whole: bool
+        :return: nothing
+        :rtype: None
+        """
+        self.derived_whole: bool = derived_whole
+        self.resume: Mapping[str, str | None] = frozen(resume)
+        self._held: Mapping[str, str | None] = frozen(
+            {name: marks.held_at(name, token) for name, token in resume.items()}
+        )
+        self.withheld: frozenset[str] = frozenset(
+            name for name, token in resume.items() if marks.withheld_at(name, token)
+        )
+
+    def __getitem__(self, table: str) -> str | None:
+        """the table's mark at its data.
+
+        :param table: the table
+        :ptype table: str
+        :return: its token, or None
+        :rtype: str | None
+        :raises KeyError: when the change names no mark of the table
+        """
+        return self._held[table]
+
+    def __iter__(self) -> Iterator[str]:
+        """the tables.
+
+        :return: their names
+        :rtype: Iterator[str]
+        """
+        return iter(self._held)
+
+    def __len__(self) -> int:
+        """how many tables.
+
+        :return: the count
+        :rtype: int
+        """
+        return len(self._held)
+
+    def __repr__(self) -> str:
+        """both maps, for a log line or an assertion.
+
+        :return: the text
+        :rtype: str
+        """
+        return (
+            f"HeldMarks({dict(self._held)!r}, resume={dict(self.resume)!r}, withheld={sorted(self.withheld)!r}, "
+            f"derived_whole={self.derived_whole!r})"
+        )
 
 
 #: the three class registries below are replaced whole under this lock: a class can be defined on any thread (an
@@ -1120,13 +1607,27 @@ def tenancy_of_table(table_name: str) -> Tenancy:
         (:func:`~threetears.core.collections.undeclared_tables.report_undeclared_table`). NEXT RELEASE: refused.
     :rtype: Tenancy
     """
+    declared = _declared_tenancy(table_name)
+    if declared is not None:
+        return declared
+    report_undeclared_table(table_name, "tenancy")
+    return TENANCY_UNDECLARED
+
+
+def _declared_tenancy(table_name: str) -> Tenancy | None:
+    """the tenancy the first class defined here that names ``table_name`` declares, reporting nothing.
+
+    :param table_name: the table
+    :ptype table_name: str
+    :return: that declaration; ``None`` when no class defined here names the table with one
+    :rtype: Tenancy | None
+    """
     for cls in list(_TENANCY_CLASSES):
         if table_named_by_class(cls) == table_name:
             tenancy = getattr(cls, "tenancy", None)
             if isinstance(tenancy, Tenancy):
                 return tenancy
-    report_undeclared_table(table_name, "tenancy")
-    return TENANCY_UNDECLARED
+    return None
 
 
 async def advance_for_write(
@@ -1148,6 +1649,12 @@ async def advance_for_write(
     repair: bool = True,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    s_max: int | None = None,
+    owed_delta_file: str | None = None,
+    owed_kind: OwedKind | None = None,
+    copy_prefixes: Sequence[Mapping[str, str]] | None = None,
+    unconfirmed_outcome: Mapping[str, Any] | None = None,
+    keep: bool | None = None,
 ) -> str | None:
     """advance ``table_name`` after a write that ran in ``schema``, each record under the tenant its table declares.
 
@@ -1212,15 +1719,44 @@ async def advance_for_write(
         passes the floor its request named (``CLEANUP_FLOOR_FIELD``); ``None`` takes the enclosing ``cleanup_deleting``
         block's (``advance_recording``), none outside one
     :ptype cleanup_floor: int | None
+    :param s_max: the commit's highest row epoch (``EpochChange.s_max``), named by every record of the advance beside
+        ``s_min``: the broker passes the one its commit request named (``COMMIT_S_MAX_FIELD``); ``None`` takes the one
+        the commit being settled in this context named (``naming_commit_s_max``), and only with that commit's
+        ``s_min``: a write that joined no transaction names none (its statement stamp is a lowest, never a bracket)
+    :ptype s_max: int | None
+    :param owed_delta_file: a file the table's owning writer owes (``EpochChange.delta_file_owed``): for a writer that
+        cannot write the table's file itself (the hub resetting a table, lost-write recovery), named only for an owner
+        that declared it confirms owed files. Never beside another file: a commit naming its own file names no owed one.
+        Named only where every record goes under the key the owner reads (:func:`~threetears.core.tenancy.owner_reads`)
+    :ptype owed_delta_file: str | None
+    :param owed_kind: what the owed file holds, ``cleared`` or ``keys``
+    :ptype owed_kind: OwedKind | None
+    :param copy_prefixes: for a whole-table change of key prefixes naming its delta file, the key prefixes the commit
+        dropped from the copy only (``EpochChange.copy_prefixes``): the broker passes the ones its commit request named
+        (``COPY_PREFIXES_FIELD``'s ``copy``); a direct pool's settle passes its own. None names none
+    :ptype copy_prefixes: Sequence[Mapping[str, str]] | None
+    :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on the record of a load that stopped, exactly what of
+        the request landed (``EpochChange.unconfirmed_outcome``): the broker passes its ``L3LoadOutcome`` (the hub
+        reads this parameter from the signature before it passes it). Named only beside an unconfirmed file; ``None``
+        names none, and its writer confirms the file from L3 by key as before
+    :ptype unconfirmed_outcome: Mapping[str, Any] | None
+    :param keep: whether the table has a durable list of delta files, so its records are appended kept until the list
+        holds them (plan 2 T7b): the broker passes whether its request named the table in ``COMMIT_LISTED_FIELD``;
+        ``None`` takes whether the commit being settled in this context named it (``naming_listed_tables``), not kept
+        when it named none
+    :ptype keep: bool | None
     :return: the token the advance wrote, as :func:`~threetears.core.collections.epoch_change.advance_recording`
     :rtype: str | None
     :raises SchemaTenantUnknownError: when the table is declared per schema, the source records changes itself,
         and the write names no schema: never put on ``_all``, where none of its pods read it
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
-    :raises ValueError: when ``keys_unknown`` is set with rows, before anything is advanced
+    :raises ValueError: when ``keys_unknown`` is set with rows, or an owed file would be named under a key its owner
+        does not read (a column table's rows under a customer's), before anything is advanced
     """
     tenancy = tenancy if tenancy is not None else tenancy_of_table(table_name)
-    owner = schema_tenant(schema) if tenancy.kind == "schema" and schema else None
+    # a rowless record's key, and a schema table's rows': the one rule (record_tenant), ``_all`` for a schema table
+    # whose write names no schema (refused just below when the source records changes itself)
+    owner = record_tenant(schema or None, tenancy)
     named = rows_with_tenants(tenancy, rows) if rows else rows
     if tenancy.kind == "schema" and owner is None and records_changes(source):
         unnamed = rows is None or any(row.tenant is None for row in rows)
@@ -1230,10 +1766,21 @@ async def advance_for_write(
                 f"_all, where none of its pods read it. Name the writer's schema "
                 f"(CollectionRegistry.set_l3_schema, or the broker's schema=)"
             )
-    file = delta_file if delta_file is not None else named_delta_files().get(table_name)
+    if owed_delta_file is not None:
+        # the owner writes an owed file only from a record its own reader finds (owner_reads): every record of this
+        # advance goes under the owner's key, or none names the file. Refused, not dropped: the caller named it
+        keys = {owner} if not named else {row.tenant or owner for row in named}
+        stray = sorted(str(key) for key in keys if not owner_reads(schema, tenancy, key))
+        if stray:
+            raise ValueError(
+                f"{table_name!r}'s owed file would be named under {stray}, a key its owner (schema {schema!r}) never "
+                f"reads: an owed file is named only on the owner's key"
+            )
+    # an owed file is the record's only file: the context's commit names none for a write it did not make
+    file = delta_file if delta_file is not None or owed_delta_file is not None else named_delta_files().get(table_name)
     unconfirmed = (
         unconfirmed_delta_file
-        if unconfirmed_delta_file is not None
+        if unconfirmed_delta_file is not None or owed_delta_file is not None
         else named_unconfirmed_delta_files().get(table_name)
     )
     # a one-statement stamped write is its own commit, so its record names its own stamp (taken_statement_stamp); a
@@ -1241,6 +1788,9 @@ async def advance_for_write(
     statement = taken_statement_stamp(table_name)
     committed = named_commit_s_min()
     lowest = s_min if s_min is not None else committed if committed is not None else statement
+    # the bracket's top only beside the s_min it brackets: the caller's own pair, or the settled commit's pair. A
+    # statement's stamp has no top, and a caller's s_min with the context's s_max would pair two commits' stamps
+    highest = s_max if s_max is not None else named_commit_s_max() if s_min is None and committed is not None else None
     token = await advance_recording(
         source,
         table_name,
@@ -1256,9 +1806,15 @@ async def advance_for_write(
         scopes=(scopes if scopes is not None else named_commit_scopes()) if keys_unknown and file else None,
         unconfirmed_delta_file=unconfirmed,
         unconfirmed_writer=unconfirmed_writer if unconfirmed is not None else None,
+        unconfirmed_outcome=unconfirmed_outcome if unconfirmed is not None else None,
         repair=repair,
         s_min=lowest,
         cleanup_floor=cleanup_floor,
+        s_max=highest,
+        owed_delta_file=owed_delta_file,
+        owed_kind=owed_kind,
+        copy_prefixes=copy_prefixes if rows is None else None,
+        keep=keep if keep is not None else table_name in named_listed_tables(),
     )
     if isinstance(token, str) and token:
         # a commit settling in this context collects it: a writer folds its delta files by the generation it wrote

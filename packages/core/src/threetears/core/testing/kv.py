@@ -49,11 +49,32 @@ use:
 - :meth:`FakeKvBucket.become_unreachable` makes every operation raise a given
   error, before it touches state, until :meth:`FakeKvBucket.become_reachable`:
   an outage that loses nothing, as distinct from a vanished bucket.
+- a bucket given ``granted_key_scope`` is one a pod reaches through its grant on a shared bucket
+  (``subject_permissions.kv_owner_keys``: ``<scope>.>`` only): every operation on a key, or a listing
+  or watch of a prefix, outside ``<scope>.`` raises :class:`threetears.nats.KvError` before it touches
+  state, as the real call raises once its unanswered request runs out its deadline (a permissions
+  violation is never answered), and the key is kept in :attr:`FakeKvBucket.refused_keys`. Raised at
+  once: the double never waits. ``None`` (the default) grants every key.
 - :meth:`FakeKvBucket.watch_key` yields the key's latest message -- a value,
   or a deletion marker with ``value=None`` -- then every later write or
   delete of that key, as :meth:`threetears.nats.NatsKvBucket.watch_key`
   does. It yields :class:`threetears.nats.kv_watch.KvKeyUpdate`, the same
   type, so a consumer's test runs the code path production runs.
+- :meth:`FakeKvBucket.watch_prefix` yields every key under a prefix as it stands, ``None`` once
+  caught up, then every later change, as :meth:`threetears.nats.NatsKvBucket.watch_prefix` does: a
+  removal only of a key it yielded, a key that went while its pushes were lost
+  (:meth:`FakeKvBucket.lose_watch_pushes`) reported as deleted at the catch-up a reconnect forces
+  (:meth:`FakeKvBucket.catch_up_watches`, run by :meth:`FakeNatsClient.reconnect`).
+  :meth:`FakeNatsClient.disconnect` loses the connection: every open prefix watch fails with
+  :class:`threetears.nats.KvError`, :attr:`FakeKvBucket.connection_lost` answers ``True`` and pushes are lost until
+  :meth:`FakeNatsClient.reconnect`, which catches the watches up and resolves the future
+  :meth:`FakeKvBucket.next_reconnect` handed out, as the real client's reconnect signal does.
+  :meth:`FakeKvBucket.fail_watches` fails every open prefix watch with a given error while connected (a refusal).
+- a bucket given ``subject_delete_marker_ttl`` (``FakeNatsClient.ensure_kv_bucket``) places the
+  server's ``MaxAge`` marker when a per-entry TTL runs out -- at the moment
+  :meth:`FakeKvBucket.advance_clock` passes it -- and every watch of the key is told it went, as
+  NATS ADR-43 limit markers tell them; the marker lapses after that lifetime. Without it a lapsed
+  entry leaves nothing and tells no watcher, as on a stream without the setting.
 - :meth:`FakeNatsClient.add_reconnect_callback` registers a hook and
   :meth:`FakeNatsClient.reconnect` runs every hook, as a real reconnect does.
 - :meth:`FakeNatsClient.ensure_kv_bucket` declares as the real client does, and remembers a
@@ -84,20 +105,24 @@ from datetime import UTC, datetime, timedelta
 
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 from uuid import uuid7
 
 from pydantic import BaseModel
 
-from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
+from threetears.core.frozen_state import frozen, hashed_map, with_entry, without_entry
+from threetears.core.loop_turns import LoopTurns, stepped
 from threetears.nats.change_log import ChangeLogEntry, ChangeLogState
 from threetears.nats.errors import (
+    ChangeLogKeyMovedError,
     KvBucketNotFoundError,
     KvConfigMismatch,
     KvError,
     KvFullError,
     KvReadRefusedError,
+    KvRollupRefusedError,
+    KvValueTooLargeError,
     PublishError,
 )
 from threetears.nats.kv_watch import DEFAULT_KEY_WATCH_HEARTBEAT, DEFAULT_KEY_WATCH_RETRY, KvKeyUpdate
@@ -120,6 +145,12 @@ _STORED_MESSAGE_OVERHEAD = 16
 
 #: the header block a KV delete publishes its marker with, as nats-py encodes it
 _DELETE_MARKER_HEADERS = b"NATS/1.0\r\nKV-Operation: DEL\r\n\r\n"
+
+#: the header block of the marker the server places when a key goes by age, on a stream with limit markers (ADR-43)
+_MAX_AGE_MARKER_HEADERS = b"NATS/1.0\r\nNats-Marker-Reason: MaxAge\r\n\r\n"
+
+#: the characters a prefix watch refuses, as the real one does
+_PREFIX_WATCH_FORBIDDEN = frozenset({"*", ">", " ", "\t", "\r", "\n"})
 
 
 class _YieldOnce:
@@ -190,6 +221,9 @@ class FakeKvBucket:
         direct: bool | None = None,
         may_create: bool = True,
         max_bytes: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
+        *,
+        granted_key_scope: str | None = None,
     ) -> None:
         """initialize empty fake bucket with zero revision counter.
 
@@ -220,9 +254,30 @@ class FakeKvBucket:
         :param max_bytes: the most bytes the bucket may hold, applied as a ``discard: new`` stream
             applies it (see the module docstring); ``None``, zero or negative for no bound
         :ptype max_bytes: int | None
+        :param subject_delete_marker_ttl: the server's limit markers: a key whose per-entry TTL runs out
+            leaves a ``MaxAge`` marker living this long, and its watchers are told (see the module
+            docstring); ``None`` for none
+        :ptype subject_delete_marker_ttl: timedelta | None
+        :param granted_key_scope: the owner scope a pod's grant on this bucket covers (``<scope>.>``,
+            ``subject_permissions.kv_owner_keys``): any key or prefix outside ``<scope>.`` is refused, as the broker
+            refuses it (see the module docstring). WHY: a key a pod's code forgot to scope passed every test on an
+            ungranted double and was refused on the real pod, each read costing the call's deadline (2026-12-09).
+            ``None`` grants every key
+        :ptype granted_key_scope: str | None
         :return: None
         :rtype: None
+        :raises ValueError: when ``subject_delete_marker_ttl`` is under one second, as the real declaration refuses;
+            when ``granted_key_scope`` is not one literal subject token
         """
+        _check_marker_ttl(bucket_name, subject_delete_marker_ttl)
+        if granted_key_scope is not None and (
+            not granted_key_scope or any(char in "*>. \t\r\n" for char in granted_key_scope)
+        ):
+            raise ValueError(f"granted_key_scope must be one literal subject token, got {granted_key_scope!r}")
+        self._granted_key_scope = granted_key_scope
+        # every key or prefix the grant refused, in order: read-only, replaced whole
+        self._refused_keys: tuple[str, ...] = ()
+        self._marker_ttl = subject_delete_marker_ttl
         self._bucket_name = bucket_name
         self._may_create = may_create
         self._ttl = ttl
@@ -230,19 +285,22 @@ class FakeKvBucket:
         self._direct = direct
         self._max_bytes = max_bytes
         # every map below is a read-only snapshot replaced whole: a fake that changed one in place could hide the very
-        # races (a reader holding it across an await) it exists to catch. The ones that grow with keys are logged
-        # (frozen_state.logged): a write copies a key about log2(n) times, never the whole map (a 33,786-row refill held the loop
-        # 15 ms a write when each copied every key)
-        self._entries: Mapping[str, _Entry] = logged()
+        # races (a reader holding it across an await) it exists to catch. The ones that grow with keys are hashed maps
+        # (frozen_state.hashed_map, a persistent hash trie): a write makes anew its key's leaf and path, never the whole
+        # map (a 33,786-row refill held the loop 15 ms a write when each copied every key), and what they store is their
+        # live keys however long a test writes. Measured (2026-12-03, CPU, median of 7, host shared, load ~13 on 10
+        # cores), a 33,786-write refill of two maps: logged map 407 ms, hashed 235, sorted (B-tree) 410; the same keys
+        # written again: 230, 134, 241. Their order is no order: keys() sorts by revision, as the real bucket lists them
+        self._entries: Mapping[str, _Entry] = hashed_map()
         # the stored size of each key's latest message (its value or its deletion marker), and their
         # total: what a bounded bucket counts against ``max_bytes``
-        self._sizes: Mapping[str, int] = logged()
+        self._sizes: Mapping[str, int] = hashed_map()
         self._stored_bytes = 0
         # the revision of each deleted key's marker: its latest message once its value is gone.
-        self._markers: Mapping[str, int] = logged()
+        self._markers: Mapping[str, int] = hashed_map()
         # the bucket-clock time the server removes a marker given a lifetime (``delete``'s
         # ``marker_ttl``), by key; a marker absent here lives as long as the bucket.
-        self._marker_expiry: Mapping[str, timedelta] = logged()
+        self._marker_expiry: Mapping[str, timedelta] = hashed_map()
         self._revision = 0
         self._date_created = datetime.now(UTC)
         # set by vanish(): the stream is gone until the next operation recreates it.
@@ -254,6 +312,55 @@ class FakeKvBucket:
         self._elapsed = timedelta(0)
         # one queue per open watch_key iterator, keyed by the key it watches.
         self._key_watchers: Mapping[str, tuple[asyncio.Queue[KvKeyUpdate], ...]] = frozen()
+        # one (prefix, queue) per open watch_prefix iterator; a None in a queue asks it to catch up, an exception
+        # fails it
+        self._prefix_watchers: tuple[tuple[str, asyncio.Queue[KvKeyUpdate | Exception | None]], ...] = ()
+        # set by lose_watch_pushes(): changes are not pushed to prefix watches until they catch up
+        self._pushes_lost = False
+        # set by lose_connection(), cleared by reconnected(); the future the next reconnect resolves, as the real
+        # client's ReconnectSignal hands it out
+        self._connection_lost = False
+        self._next_reconnect: asyncio.Future[None] | None = None
+
+    @property
+    def granted_key_scope(self) -> str | None:
+        """the owner scope this bucket's grant covers; ``None`` when it grants every key.
+
+        :return: the scope, or ``None``
+        :rtype: str | None
+        """
+        return self._granted_key_scope
+
+    @property
+    def refused_keys(self) -> tuple[str, ...]:
+        """every key or prefix the grant refused (:attr:`granted_key_scope`), in order, for a test asserting that
+        nothing was refused even where the code under test contains the error.
+
+        :return: the refused keys and prefixes
+        :rtype: tuple[str, ...]
+        """
+        return self._refused_keys
+
+    def _granted(self, operation: str, key: str) -> None:
+        """refuse ``key`` when the bucket's grant does not cover it, as the broker refuses it.
+
+        :param operation: the operation, for the error
+        :ptype operation: str
+        :param key: the key, or the prefix of a listing or watch
+        :ptype key: str
+        :return: None
+        :rtype: None
+        :raises KvError: when :attr:`granted_key_scope` is set and ``key`` does not start with ``<scope>.``: the
+            error the real call raises once its unanswered request runs out its deadline (no server error code)
+        """
+        scope = self._granted_key_scope
+        if scope is None or key.startswith(f"{scope}."):
+            return
+        self._refused_keys = (*self._refused_keys, key)
+        raise KvError(
+            f"KV {operation} failed: bucket={self._bucket_name} key={key}: no answer before the deadline; this "
+            f"connection's grant covers only {scope}.> (a NATS permissions violation is never answered)"
+        )
 
     async def _arrive(self) -> None:
         """what every operation does first: yield to the loop, fail if unreachable, heal if vanished.
@@ -283,8 +390,8 @@ class FakeKvBucket:
             self._vanished = False
             self._date_created = datetime.now(UTC)
             self._revision = 0
-            self._markers = logged()
-            self._marker_expiry = logged()
+            self._markers = hashed_map()
+            self._marker_expiry = hashed_map()
 
     def advance_clock(self, delta: timedelta) -> None:
         """move this bucket's clock forward, lapsing any per-entry TTL it passes.
@@ -298,6 +405,11 @@ class FakeKvBucket:
         if delta < timedelta(0):
             raise ValueError("FakeKvBucket.advance_clock cannot move the clock backwards")
         self._elapsed += delta
+        if self._marker_ttl is not None:
+            # the server removes a lapsed entry when its TTL runs out, not when it is next read, and with limit
+            # markers on it tells the key's watchers then: every lapsed entry goes now
+            for key in tuple(self._entries):
+                self._live(key)
 
     def _live(self, key: str) -> _Entry | None:
         """the entry under ``key``, or ``None`` once its per-entry TTL has lapsed.
@@ -309,11 +421,35 @@ class FakeKvBucket:
         """
         entry = self._entries.get(key)
         if entry is not None and entry.expires_at is not None and self._elapsed >= entry.expires_at:
-            # the server removes a lapsed entry's message, leaving no marker behind.
+            # the server removes a lapsed entry's message, leaving no marker behind -- unless the stream has limit
+            # markers, when it places a MaxAge marker in its place (ADR-43)
             self._entries = without_entry(self._entries, key)
             self._forget_size(key)
+            self._mark_aged(key, entry.expires_at)
             entry = None
         return entry
+
+    def _mark_aged(self, key: str, lapsed_at: timedelta) -> None:
+        """the ``MaxAge`` marker the server places when ``key``'s entry went by age, on a stream with limit markers,
+        and its watchers told; nothing on one without. The server places it whatever the bound (it replaces the
+        entry), and it lives the stream's marker lifetime from the moment the entry lapsed.
+
+        :param key: the key whose entry lapsed
+        :ptype key: str
+        :param lapsed_at: the bucket-clock time it lapsed
+        :ptype lapsed_at: timedelta
+        :return: None
+        :rtype: None
+        """
+        if self._marker_ttl is None:
+            return
+        self._revision += 1
+        size = len(f"$KV.{self._bucket_name}.{key}") + len(_MAX_AGE_MARKER_HEADERS) + _STORED_MESSAGE_OVERHEAD
+        self._stored_bytes += size
+        self._sizes = with_entry(self._sizes, key, size)
+        self._markers = with_entry(self._markers, key, self._revision)
+        self._marker_expiry = with_entry(self._marker_expiry, key, lapsed_at + self._marker_ttl)
+        self._notify(KvKeyUpdate(key=key, value=None, revision=self._revision))
 
     def _latest_revision(self, key: str) -> int:
         """the revision of the key's latest message: its live value, its deletion marker, or 0.
@@ -465,6 +601,13 @@ class FakeKvBucket:
         """
         for queue in self._key_watchers.get(update.key, ()):
             queue.put_nowait(update)
+        if self._pushes_lost:
+            # a short disconnect: the server counts a push to an unacknowledging consumer delivered, and this one
+            # never arrives; the prefix watch learns of it at the catch-up a reconnect forces
+            return
+        for prefix, prefix_queue in self._prefix_watchers:
+            if update.key.startswith(prefix):
+                prefix_queue.put_nowait(update)
 
     def _latest_message(self, key: str) -> KvKeyUpdate | None:
         """the key's latest message as a watch first delivers it, or ``None`` when it has none.
@@ -511,6 +654,7 @@ class FakeKvBucket:
         if not key or any(char in "*> \t\r\n" for char in key):
             raise ValueError(f"watch_key needs one literal key, got {key!r}")
         await self._arrive()
+        self._granted("watch_key", key)
         queue: asyncio.Queue[KvKeyUpdate] = asyncio.Queue()
         # registered and read with no await between, so no write can fall between the two.
         self._key_watchers = with_entry(self._key_watchers, key, (*self._key_watchers.get(key, ()), queue))
@@ -526,6 +670,200 @@ class FakeKvBucket:
                 self._key_watchers = with_entry(self._key_watchers, key, watchers)
             else:
                 self._key_watchers = without_entry(self._key_watchers, key)
+
+    @property
+    def watched_prefixes(self) -> tuple[str, ...]:
+        """the prefix of every :meth:`watch_prefix` open now, one per watch, so a test can count the watches a
+        follower keeps.
+
+        :return: the prefixes, in the order the watches opened
+        :rtype: tuple[str, ...]
+        """
+        return tuple(prefix for prefix, _queue in self._prefix_watchers)
+
+    async def watch_prefix(
+        self,
+        *,
+        prefix: str,
+        heartbeat: timedelta = DEFAULT_KEY_WATCH_HEARTBEAT,
+        retry: timedelta = DEFAULT_KEY_WATCH_RETRY,
+    ) -> AsyncGenerator[KvKeyUpdate | None]:
+        """every key under ``prefix`` as it stands, ``None`` once caught up, then every later change, until iteration
+        stops.
+
+        Mirrors :meth:`threetears.nats.NatsKvBucket.watch_prefix`: each live key's latest value first, then ``None``;
+        a value is yielded once per revision and value; a removal (a delete, a purge, a ``MaxAge`` marker) only of a
+        key it yielded. Pushes lost to a short disconnect (:meth:`lose_watch_pushes`) are made good at the catch-up a
+        reconnect forces (:meth:`catch_up_watches`): each changed key yielded, each vanished one yielded as deleted,
+        then ``None`` again. ``heartbeat`` and ``retry`` are accepted and unused: there is no consumer to lose.
+
+        :param prefix: ``""`` or a literal prefix ending in ``.``
+        :ptype prefix: str
+        :param heartbeat: accepted for signature parity; unused
+        :ptype heartbeat: timedelta
+        :param retry: accepted for signature parity; unused
+        :ptype retry: timedelta
+        :return: each key's updates, and ``None`` each time the watch has caught up with the prefix
+        :rtype: AsyncGenerator[KvKeyUpdate | None]
+        :raises ValueError: when ``prefix`` carries a wildcard or whitespace, or does not end on a token boundary, as
+            the real watch refuses it
+        """
+        del heartbeat, retry
+        if any(char in _PREFIX_WATCH_FORBIDDEN for char in prefix) or (prefix and not prefix.endswith(".")):
+            raise ValueError(f"watch_prefix needs '' or a literal prefix ending in '.', got {prefix!r}")
+        await self._arrive()
+        self._granted("watch_prefix", prefix)
+        queue: asyncio.Queue[KvKeyUpdate | Exception | None] = asyncio.Queue()
+        watcher = (prefix, queue)
+        # registered and read with no await between, so no write can fall between the two
+        self._prefix_watchers = (*self._prefix_watchers, watcher)
+        known: dict[str, tuple[int, bytes]] = {}
+        try:
+            for update in self._caught_up(prefix, known):
+                yield update
+            while True:
+                pushed = await queue.get()
+                if isinstance(pushed, Exception):
+                    raise pushed
+                if pushed is None:
+                    for update in self._caught_up(prefix, known):
+                        yield update
+                elif pushed.deleted:
+                    if known.pop(pushed.key, None) is not None:
+                        yield pushed
+                elif pushed.value is not None and known.get(pushed.key) != (pushed.revision, pushed.value):
+                    known[pushed.key] = (pushed.revision, pushed.value)
+                    yield pushed
+        finally:
+            self._prefix_watchers = tuple(held for held in self._prefix_watchers if held is not watcher)
+
+    def _caught_up(self, prefix: str, known: dict[str, tuple[int, bytes]]) -> list[KvKeyUpdate | None]:
+        """what a prefix watch yields as its consumer delivers every key's latest: each live key not yielded at its
+        revision and value, each yielded key no longer live as deleted, then ``None``. ``known`` is brought up to
+        date. Taken whole, with no await, so it is one moment's state.
+
+        :param prefix: the watch's prefix
+        :ptype prefix: str
+        :param known: each yielded key's revision and value
+        :ptype known: dict[str, tuple[int, bytes]]
+        :return: the updates, ``None`` last
+        :rtype: list[KvKeyUpdate | None]
+        """
+        updates: list[KvKeyUpdate | None] = []
+        live: set[str] = set()
+        for key in tuple(self._entries):
+            entry = self._live(key)
+            if entry is None or not key.startswith(prefix):
+                continue
+            live.add(key)
+            if known.get(key) != (entry.revision, entry.value):
+                known[key] = (entry.revision, entry.value)
+                updates.append(KvKeyUpdate(key=key, value=entry.value, revision=entry.revision))
+        for key in sorted(set(known) - live):
+            del known[key]
+            updates.append(KvKeyUpdate(key=key, value=None, revision=0))
+        updates.append(None)
+        return updates
+
+    def lose_watch_pushes(self) -> None:
+        """from now on, changes are not pushed to this bucket's prefix watches, as a short disconnect loses the pushes
+        the server sent an unacknowledging consumer, until :meth:`catch_up_watches` (or
+        :meth:`FakeNatsClient.reconnect`) makes them catch up. Writes land as ever.
+
+        :return: None
+        :rtype: None
+        """
+        self._pushes_lost = True
+
+    def lose_connection(self) -> None:
+        """the client's connection is lost (:meth:`FakeNatsClient.disconnect`): every open prefix watch fails with a
+        :class:`threetears.nats.KvError`, :attr:`connection_lost` answers ``True`` and pushes are lost until
+        :meth:`reconnected`. Writes land as ever (another process's connection lives).
+
+        :return: None
+        :rtype: None
+        """
+        self._connection_lost = True
+        self._pushes_lost = True
+        for prefix, queue in self._prefix_watchers:
+            queue.put_nowait(KvError(f"watch of {prefix!r} on {self._bucket_name}: the connection was lost"))
+
+    def reconnected(self) -> None:
+        """the client's connection is back (:meth:`FakeNatsClient.reconnect`): every prefix watch catches up
+        (:meth:`catch_up_watches`), then the future :meth:`next_reconnect` handed out resolves.
+
+        :return: None
+        :rtype: None
+        """
+        self._connection_lost = False
+        self.catch_up_watches()
+        pending, self._next_reconnect = self._next_reconnect, None
+        if pending is not None and not pending.done():
+            pending.set_result(None)
+
+    def fail_watches(self, error: Exception) -> None:
+        """every open prefix watch fails with ``error`` while the connection lives: a refusal, never a lost
+        connection.
+
+        :param error: what each watch raises
+        :ptype error: Exception
+        :return: None
+        :rtype: None
+        """
+        for _prefix, queue in self._prefix_watchers:
+            queue.put_nowait(error)
+
+    def next_reconnect(self) -> asyncio.Future[None]:
+        """the future the client's next reconnect resolves, as :meth:`threetears.nats.NatsKvBucket.next_reconnect`
+        hands it out: every caller before it gets the same one.
+
+        :return: the future
+        :rtype: asyncio.Future[None]
+        """
+        pending = self._next_reconnect
+        if pending is None or pending.done():
+            pending = asyncio.get_running_loop().create_future()
+            self._next_reconnect = pending
+        return pending
+
+    @property
+    def connection_lost(self) -> bool:
+        """whether the client's connection is down and reconnecting (:meth:`lose_connection`).
+
+        :return: ``True`` while a reconnect is awaited
+        :rtype: bool
+        """
+        return self._connection_lost
+
+    def catch_up_watches(self) -> None:
+        """every prefix watch catches up, as one does when a reconnect replaces its consumer: each key changed or gone
+        since it last saw it is yielded, then ``None``; pushes are delivered again.
+
+        :return: None
+        :rtype: None
+        """
+        self._pushes_lost = False
+        for _prefix, queue in self._prefix_watchers:
+            queue.put_nowait(None)
+
+    @property
+    def subject_delete_marker_ttl(self) -> timedelta | None:
+        """the lifetime of the server's limit markers on this bucket; ``None`` when it places none.
+
+        :return: the marker lifetime
+        :rtype: timedelta | None
+        """
+        return self._marker_ttl
+
+    async def limit_marker_ttl(self) -> timedelta | None:
+        """the lifetime of the server's limit markers on this bucket, as the server would report it now
+        (:meth:`threetears.nats.NatsKvBucket.limit_marker_ttl`); ``None`` when it places none.
+
+        :return: the marker lifetime, or ``None``
+        :rtype: timedelta | None
+        """
+        await self._arrive()
+        return self._marker_ttl
 
     def _expiry(self, ttl: timedelta | None) -> timedelta | None:
         """the bucket-clock removal time for an entry written now with ``ttl``.
@@ -557,23 +895,26 @@ class FakeKvBucket:
         Public because the alternative is reaching into the fake's entries, which the underscore
         contract forbids across classes and which every consumer was otherwise doing.
 
-        :return: the live keys, in insertion order
+        :return: the live keys, in stream order: by the revision of each key's latest message, as the real bucket
+            lists them (a key written again moves to the end)
         :rtype: tuple[str, ...]
         """
-        return tuple(key for key in tuple(self._entries) if self._live(key) is not None)
+        live = {key: entry.revision for key in tuple(self._entries) if (entry := self._live(key)) is not None}
+        return tuple(sorted(live, key=live.__getitem__))
 
     async def list_keys(self, *, prefix: str = "") -> list[str]:
         """every live key starting with ``prefix``, as :meth:`threetears.nats.kv.NatsKvBucket.list_keys`.
 
         :param prefix: keep keys starting with this; ``""`` lists every key
         :ptype prefix: str
-        :return: the live keys, in insertion order
+        :return: the live keys, in stream order (see :meth:`keys`)
         :rtype: list[str]
         :raises ValueError: when ``prefix`` carries a wildcard or whitespace, as the real one does
         """
         if any(char in prefix for char in ("*", ">", " ", "\t", "\r", "\n")):
             raise ValueError(f"list_keys needs a literal prefix, got {prefix!r}")
         await self._arrive()
+        self._granted("list_keys", prefix)
         return [key for key in self.keys() if key.startswith(prefix)]
 
     def wipe(self, *, date_created: datetime | None = None) -> None:
@@ -591,10 +932,10 @@ class FakeKvBucket:
         """
         if date_created is not None and date_created.tzinfo is None:
             raise ValueError("FakeKvBucket.wipe requires a timezone-aware date_created")
-        self._entries = logged()
-        self._markers = logged()
-        self._marker_expiry = logged()
-        self._sizes = logged()
+        self._entries = hashed_map()
+        self._markers = hashed_map()
+        self._marker_expiry = hashed_map()
+        self._sizes = hashed_map()
         self._stored_bytes = 0
         self._date_created = date_created if date_created is not None else datetime.now(UTC)
         self._vanished = False
@@ -616,10 +957,10 @@ class FakeKvBucket:
         :return: None
         :rtype: None
         """
-        self._entries = logged()
-        self._markers = logged()
-        self._marker_expiry = logged()
-        self._sizes = logged()
+        self._entries = hashed_map()
+        self._markers = hashed_map()
+        self._marker_expiry = hashed_map()
+        self._sizes = hashed_map()
         self._stored_bytes = 0
         self._vanished = True
 
@@ -656,7 +997,13 @@ class FakeKvBucket:
         return self._vanished
 
     def reconcile(
-        self, *, ttl: timedelta | None, direct: bool, storage: str | None = None, max_bytes: int | None = None
+        self,
+        *,
+        ttl: timedelta | None,
+        direct: bool,
+        storage: str | None = None,
+        max_bytes: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> None:
         """take a declaration's reconciled fields, as a real declaration does.
 
@@ -673,9 +1020,16 @@ class FakeKvBucket:
             bound asks nothing of it. entries already held past a lowered bound are kept, as the
             server keeps them, and only later writes are refused
         :ptype max_bytes: int | None
+        :param subject_delete_marker_ttl: the declared limit markers' lifetime; ``None`` keeps the live one, as the
+            real declaration never turns them off (enable-only)
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: None
         :rtype: None
+        :raises ValueError: when ``subject_delete_marker_ttl`` is under one second
         """
+        _check_marker_ttl(self._bucket_name, subject_delete_marker_ttl)
+        if subject_delete_marker_ttl is not None:
+            self._marker_ttl = subject_delete_marker_ttl
         self._ttl = ttl
         self._direct = direct
         if max_bytes is not None:
@@ -777,6 +1131,7 @@ class FakeKvBucket:
         :rtype: int | None
         """
         await self._arrive()
+        self._granted("create", key)
         if self._live(key) is not None:
             return None
         return self._write(key, value, ttl)
@@ -790,6 +1145,7 @@ class FakeKvBucket:
         :rtype: bytes | None
         """
         await self._arrive()
+        self._granted("get", key)
         entry = self._live(key)
         if entry is None:
             return None
@@ -804,6 +1160,7 @@ class FakeKvBucket:
         :rtype: tuple[bytes, int] | None
         """
         await self._arrive()
+        self._granted("get_entry", key)
         entry = self._live(key)
         if entry is None:
             return None
@@ -819,6 +1176,7 @@ class FakeKvBucket:
         :rtype: tuple[bytes | None, int]
         """
         await self._arrive()
+        self._granted("get_latest", key)
         entry = self._live(key)
         if entry is None:
             marker = self._marker(key)
@@ -855,6 +1213,7 @@ class FakeKvBucket:
         :rtype: int | None
         """
         await self._arrive()
+        self._granted("update", key)
         if self._latest_revision(key) != revision:
             return None
         return self._write(key, value, ttl)
@@ -875,6 +1234,7 @@ class FakeKvBucket:
         :rtype: bool
         """
         await self._arrive()
+        self._granted("delete", key)
         entry = self._live(key)
         if entry is None:
             # A revision-guarded delete of a key that is no longer there LOST the race -- it
@@ -907,7 +1267,26 @@ class FakeKvBucket:
         :rtype: int
         """
         await self._arrive()
+        self._granted("put", key)
         return self._write(key, value, ttl)
+
+
+def _check_marker_ttl(bucket: str, marker_ttl: timedelta | None) -> None:
+    """refuse a limit markers' lifetime under one second, as the real declaration does.
+
+    :param bucket: the bucket's name, for the message
+    :ptype bucket: str
+    :param marker_ttl: the lifetime, or ``None``
+    :ptype marker_ttl: timedelta | None
+    :return: None
+    :rtype: None
+    :raises ValueError: when it is under one second
+    """
+    if marker_ttl is not None and marker_ttl < timedelta(seconds=1):
+        raise ValueError(
+            f"KV bucket {bucket!r}: subject_delete_marker_ttl must be at least one second (the server's minimum), "
+            f"got {marker_ttl}; pass None to leave limit markers off"
+        )
 
 
 def _subject_matches(pattern: str, key: str) -> bool:
@@ -927,6 +1306,39 @@ def _subject_matches(pattern: str, key: str) -> bool:
         if index >= len(given) or (token != "*" and token != given[index]):
             return False
     return len(given) == len(wanted)
+
+
+#: from this many records held, :meth:`FakeChangeLog.records_after` matches them on a thread taking turns with the
+#: caller's loop (:func:`_records_matched`), never in the caller's turn. Why (test_changes_off_loop, 2026-12-16): the
+#: server matches a read's records in its own process and the client takes them a message at a time over many turns;
+#: this stand-in matched all 4,000 in the caller's one turn, 1.6-3.2 ms of the loop's CPU, and was the longest hold of
+#: changes_of and of the walk: 2.0-3.8 ms against the 5 ms bound (12 runs, macOS arm64 at a load of 40 on 10 CPUs),
+#: past it on brooks-nas (5.0 and 5.6 ms, CI 2026-12-16). Matched on a thread taking turns: 1.2-1.3 ms, the turns'
+#: own floor (the same runs). Below it (about 0.3 ms of matching) the read stays in the turn, as a small log is read
+_MATCH_INLINE: Final = 512
+
+
+def _records_matched(
+    held: Sequence[ChangeLogEntry], key: str, seq: int, upto: int, loop: asyncio.AbstractEventLoop | None
+) -> list[ChangeLogEntry]:
+    """the records of ``held`` under ``key`` (or a filter) after ``seq`` and up to ``upto``, as the server matches
+    them; on a thread taking turns with ``loop`` (:data:`_MATCH_INLINE`), or in the caller's turn with ``loop`` None.
+
+    :param held: the log's records as the read found them, in order
+    :ptype held: Sequence[ChangeLogEntry]
+    :param key: the key or filter
+    :ptype key: str
+    :param seq: the sequence to read past
+    :ptype seq: int
+    :param upto: the last sequence wanted
+    :ptype upto: int
+    :param loop: the caller's event loop, handed the turns; None when run on it
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :return: the records, in order; built here and handed back whole
+    :rtype: list[ChangeLogEntry]
+    """
+    each = held if loop is None else stepped(held, LoopTurns(loop))
+    return [entry for entry in each if seq < entry.seq <= upto and _subject_matches(key, entry.key)]
 
 
 # parity-with: threetears.nats.kv.NatsChangeLog
@@ -952,10 +1364,28 @@ class FakeChangeLog:
         self._restoring: str | None = None
         #: the cleanup floor the owner published, and the incarnation it was published for
         self._floor: tuple[str, int] | None = None
+        #: how far the log has aged out, as the owner published it, and the incarnation it was published for
+        self._aged_through: tuple[str, int] | None = None
+        #: whether the log takes kept records (the stream's ``allow_msg_ttl``): never turned off once on
+        self._keeps = False
+        #: the sequences of the kept records it holds: never dropped by :meth:`age_out`. Replaced whole
+        self._kept: frozenset[int] = frozenset()
+        #: every key a purge removed records of, in order, with the sequence it removed through
+        self.removed: list[tuple[str, int]] = []
+        #: the keyed reads of a key's last record (:meth:`last`), and the appends refused for naming a key's last
+        #: record wrongly: what a test counts of a writer's chain (plan 2 T7b)
+        self.last_reads = 0
+        self.key_moved = 0
         self._entries: list[ChangeLogEntry] = []
         self._next_seq = 1
         self._max_bytes: int | None = None
         self._max_age: timedelta | None = None
+        #: whether the log permits a superseding append (``allow_rollup_hdrs``); a declared log does not
+        self._rollups = False
+        #: the one key a log declared with an anchor takes until it is opened to every key; None once open
+        self._open_to: str | None = None
+        #: a test sets it to fail the opening of a log declared with an anchor, after the anchor is in
+        self.refuse_open: Exception | None = None
         self._bytes = 0
         #: both read-only snapshots, replaced whole
         self._seen_ids: Mapping[str, int] = frozen()
@@ -963,6 +1393,9 @@ class FakeChangeLog:
         self.unreachable: Exception | None = None
         #: a test sets it to fail appends: called with each msg_id, it returns the error to raise, or None
         self.refuse_append: Callable[[str], Exception | None] | None = None
+        #: a test sets it to the broker's advertised ``max_payload``: a record over it is refused before anything is
+        #: stored, as the client refuses the publish (``NatsChangeLog.append``); ``None`` refuses none for its size
+        self.max_payload: int | None = None
         #: a test sets it to the subject patterns a pod's grant names (``s-x.>``, ``_all.groups.e``): a read of
         #: any other key is refused as the broker refuses a subject the grant does not cover, and a read by sequence
         #: (:meth:`at`, :meth:`next_after`) always, as no pod grant names that body-keyed verb. ``None`` grants all
@@ -998,8 +1431,12 @@ class FakeChangeLog:
         first_seq: int | None = None,
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
+        anchor: tuple[str, bytes] | None = None,
     ) -> ChangeLogState:
         """create the log when absent, and say what it holds; a live log is kept as it is.
+
+        With ``anchor`` the log is created open only to the anchor's key, the anchor appended, then the log opened to
+        every key, as the real log does; a live log still open only to that key is finished the same way.
 
         :param max_age: how long a record is kept; recorded
         :ptype max_age: timedelta
@@ -1015,22 +1452,36 @@ class FakeChangeLog:
         :ptype continues: tuple[str, int | None] | None
         :param restoring: for a restore not yet finished, the lost log's incarnation
         :ptype restoring: str | None
+        :param anchor: the log's first record, ``(key, value)``; ``None`` opens it to every key at once
+        :ptype anchor: tuple[str, bytes] | None
         :return: what it holds
         :rtype: ChangeLogState
         """
         self._reachable()
         if not self._present:
+            self._open_to = None if anchor is None else anchor[0]
             self._present = True
             self._continues = continues
             self._restoring = restoring
             self._floor = None
+            self._aged_through = None
+            self._keeps = False
+            self._kept = frozenset()
             self._incarnation = incarnation or f"fake-{uuid7()}"
             self._max_bytes = max_bytes
             self._max_age = max_age
+            self._rollups = False
             self._entries = []
             self._bytes = 0
             self._seen_ids = frozen()
             self._next_seq = first_seq or 1
+        if anchor is not None and self._open_to is not None:
+            key, value = anchor
+            if await self.last(key) is None:
+                await self.append(key, value, msg_id=f"anchor-{self._incarnation}")
+            if self.refuse_open is not None:
+                raise self.refuse_open
+            self._open_to = None
         state = await self.state()
         assert state is not None
         return state
@@ -1056,6 +1507,13 @@ class FakeChangeLog:
             max_age=self._max_age,
             restoring=self._restoring,
             cleanup_floor=self._floor[1] if self._floor is not None and self._floor[0] == self._incarnation else None,
+            open_to_writers=self._open_to is None,
+            keeps_records=self._keeps,
+            aged_out_through=(
+                self._aged_through[1]
+                if self._aged_through is not None and self._aged_through[0] == self._incarnation
+                else None
+            ),
         )
 
     async def label_restored(self, *, continues: tuple[str, int | None]) -> ChangeLogState:
@@ -1087,9 +1545,53 @@ class FakeChangeLog:
         assert state is not None
         return state
 
+    async def label_aged_out_through(self, through: int) -> ChangeLogState:
+        """publish how far the log has aged out, N, for its current incarnation.
+
+        :param through: N
+        :ptype through: int
+        :return: what it holds after
+        :rtype: ChangeLogState
+        """
+        self._present_or_raise()
+        self._aged_through = (self._incarnation, through)
+        state = await self.state()
+        assert state is not None
+        return state
+
+    async def raise_bound(
+        self, max_bytes: int, *, rollups: bool, keep_records: bool = False
+    ) -> dict[str, tuple[Any, Any]]:
+        """raise the bound to ``max_bytes`` when lower (never lowering it), with ``rollups`` permit them, and with
+        ``keep_records`` permit kept records (never turned off again).
+
+        :param max_bytes: the bound the log should hold at least
+        :ptype max_bytes: int
+        :param rollups: whether to permit superseding appends
+        :ptype rollups: bool
+        :param keep_records: whether to permit kept appends
+        :ptype keep_records: bool
+        :return: each setting changed, as ``{field: (before, after)}``; empty when nothing changed
+        :rtype: dict[str, tuple[Any, Any]]
+        :raises KvBucketNotFoundError: when the log is absent
+        """
+        self._present_or_raise()
+        await _YieldOnce()
+        changes: dict[str, tuple[Any, Any]] = {}
+        if self._max_bytes is not None and 0 < self._max_bytes < max_bytes:
+            changes["max_bytes"] = (self._max_bytes, max_bytes)
+            self._max_bytes = max_bytes
+        if rollups and not self._rollups:
+            changes["allow_rollup_hdrs"] = (False, True)
+            self._rollups = True
+        if keep_records and not self._keeps:
+            changes["allow_msg_ttl"] = (False, True)
+            self._keeps = True
+        return changes
+
     @property
     def max_bytes(self) -> int | None:
-        """the byte bound it was declared with.
+        """the byte bound it holds: as declared, or as :meth:`raise_bound` raised it.
 
         :return: the bound
         :rtype: int | None
@@ -1105,8 +1607,30 @@ class FakeChangeLog:
         """
         return self._max_age
 
-    async def append(self, key: str, value: bytes, *, msg_id: str) -> int:
+    async def append(
+        self,
+        key: str,
+        value: bytes,
+        *,
+        msg_id: str,
+        supersedes: bool = False,
+        keep: bool = False,
+        expected_last: int | None = None,
+    ) -> int:
         """append one record, deduplicated by ``msg_id``, and say its sequence.
+
+        With ``expected_last`` the record lands only where the key's last record held is that sequence (``0``: none),
+        as the server checks ``Nats-Expected-Last-Subject-Sequence``; otherwise refused with
+        :class:`~threetears.nats.errors.ChangeLogKeyMovedError` and nothing stored (counted in :attr:`key_moved`).
+
+        With ``keep`` the record is never dropped by :meth:`age_out`; refused, as the server refuses a ``Nats-TTL``
+        header, while the log takes no kept records (:meth:`raise_bound` with ``keep_records``).
+
+        With ``supersedes`` the record replaces every older record under ``key``, as the server's
+        ``Nats-Rollup: sub`` does: stored first, so refused at the bound like any append, then every older record
+        of that key dropped, the log's first sequence moving past them when the oldest was among them. Refused
+        with :class:`~threetears.nats.errors.KvRollupRefusedError` while rollups are not permitted
+        (:meth:`raise_bound`).
 
         :param key: the key
         :ptype key: str
@@ -1114,16 +1638,51 @@ class FakeChangeLog:
         :ptype value: bytes
         :param msg_id: the append's identity
         :ptype msg_id: str
+        :param supersedes: whether this record replaces every older record under ``key``
+        :ptype supersedes: bool
+        :param keep: whether the record never expires by age
+        :ptype keep: bool
+        :param expected_last: the key's last record the append names, or ``None``
+        :ptype expected_last: int | None
         :return: the sequence
         :rtype: int
+        :raises KvRollupRefusedError: when ``supersedes`` and the log does not permit rollups
+        :raises KvError: when ``keep`` and the log takes no kept records
+        :raises ChangeLogKeyMovedError: when ``expected_last`` is not the key's last record
         """
         self._reachable()
         if not self._present:
             raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
         if self.refuse_append is not None and (refusal := self.refuse_append(msg_id)) is not None:
             raise refusal
+        if self.max_payload is not None and len(value) > self.max_payload:
+            raise KvValueTooLargeError(
+                f"change log {self._bucket} refused an append: the record is {len(value)} bytes, over the broker's "
+                f"max_payload of {self.max_payload} bytes",
+                bucket=self._bucket,
+                size=len(value),
+                limit=self.max_payload,
+            )
+        if self._open_to is not None and key != self._open_to:
+            # a log open only to its anchor's subject: the publish finds no stream, as the server answers it
+            raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
         if msg_id in self._seen_ids:
             return self._seen_ids[msg_id]
+        if supersedes and not self._rollups:
+            raise KvRollupRefusedError(
+                f"change log {self._bucket} refused a superseding append: rollup not permitted", bucket=self._bucket
+            )
+        if keep and not self._keeps:
+            raise KvError(f"change log {self._bucket} refused an append: per-message TTL is disabled")
+        if expected_last is not None:
+            held = next((entry.seq for entry in reversed(self._entries) if entry.key == key), 0)
+            if held != expected_last:
+                self.key_moved += 1
+                raise ChangeLogKeyMovedError(
+                    f"change log {self._bucket} refused an append: wrong last sequence: {held}",
+                    bucket=self._bucket,
+                    key=key,
+                )
         size = len(key) + len(value) + _STORED_MESSAGE_OVERHEAD
         if self._max_bytes is not None and self._bytes + size > self._max_bytes:
             raise KvFullError(
@@ -1131,8 +1690,14 @@ class FakeChangeLog:
             )
         seq = self._next_seq
         self._next_seq += 1
-        self._entries.append(ChangeLogEntry(seq=seq, key=key, value=value))
+        self._entries.append(ChangeLogEntry(seq=seq, key=key, value=value, kept=keep))
+        if keep:
+            self._kept = self._kept | {seq}
         self._bytes += size
+        if supersedes:
+            superseded = [entry for entry in self._entries if entry.key == key and entry.seq < seq]
+            self._entries = [entry for entry in self._entries if entry.key != key or entry.seq >= seq]
+            self._bytes -= sum(len(entry.key) + len(entry.value) + _STORED_MESSAGE_OVERHEAD for entry in superseded)
         self._seen_ids = with_entry(self._seen_ids, msg_id, seq)
         for watched, queues in self._watchers.items():
             if _subject_matches(watched, key):
@@ -1151,6 +1716,7 @@ class FakeChangeLog:
         """
         self._granted(key)
         self._present_or_raise()
+        self.last_reads += 1
         return next((entry for entry in reversed(self._entries) if _subject_matches(key, entry.key)), None)
 
     async def at(self, seq: int) -> ChangeLogEntry | None:
@@ -1165,6 +1731,103 @@ class FakeChangeLog:
         self._by_sequence_granted()
         self._present_or_raise()
         return next((entry for entry in self._entries if entry.seq == seq), None)
+
+    async def first_held(self, seq: int) -> ChangeLogEntry | None:
+        """the first record held at or after ``seq``, of any key.
+
+        :param seq: the sequence to look from
+        :ptype seq: int
+        :return: the record, or ``None`` when none is held from ``seq`` on
+        :rtype: ChangeLogEntry | None
+        :raises KvReadRefusedError: when :attr:`granted_reads` is set: a pod's grant never names the message get
+        """
+        self._by_sequence_granted()
+        self._present_or_raise()
+        return next((entry for entry in self._entries if entry.seq >= seq), None)
+
+    async def oldest_unkept(self, seq: int) -> tuple[int | None, int]:
+        """the oldest record at or after ``seq`` that was not appended kept, and the records read to find it (each
+        kept record passed, and the answer).
+
+        :param seq: the sequence to look from
+        :ptype seq: int
+        :return: its sequence, or ``None`` when every record from ``seq`` on is kept; and the records read
+        :rtype: tuple[int | None, int]
+        :raises KvReadRefusedError: when :attr:`granted_reads` is set: a pod's grant never names the message get
+        """
+        self._by_sequence_granted()
+        self._present_or_raise()
+        reads = 0
+        for entry in self._entries:
+            if entry.seq < seq:
+                continue
+            reads += 1
+            if entry.seq not in self._kept:
+                return entry.seq, reads
+        return None, reads + 1
+
+    async def newest_gone(self, start: int, head: int) -> tuple[int | None, int]:
+        """the newest sequence from ``start`` to ``head`` the log no longer holds, read back from ``head`` one sequence
+        at a time, and the records read to find it (each held one passed, and the answer).
+
+        :param start: the first sequence that may answer
+        :ptype start: int
+        :param head: the log's head, where the read starts
+        :ptype head: int
+        :return: its sequence, or ``None`` when every one from ``start`` to ``head`` is held; and the records read
+        :rtype: tuple[int | None, int]
+        :raises KvReadRefusedError: when :attr:`granted_reads` is set: a pod's grant never names the message get
+        """
+        self._by_sequence_granted()
+        self._present_or_raise()
+        held = {entry.seq for entry in self._entries}
+        gone: int | None = None
+        reads = 0
+        at = head
+        while gone is None and at >= max(start, 1):
+            reads += 1
+            if at not in held:
+                gone = at
+            at -= 1
+        return gone, reads
+
+    async def remove_through(self, key: str, seq: int) -> None:
+        """remove every record under ``key`` up to and including ``seq``, as a purge of the key's subject does.
+
+        :param key: the key
+        :ptype key: str
+        :param seq: the newest sequence to remove
+        :ptype seq: int
+        :return: None
+        :rtype: None
+        """
+        self._present_or_raise()
+        gone = [entry for entry in self._entries if entry.key == key and entry.seq <= seq]
+        self._entries = [entry for entry in self._entries if entry.key != key or entry.seq > seq]
+        self._bytes -= sum(len(entry.key) + len(entry.value) + _STORED_MESSAGE_OVERHEAD for entry in gone)
+        self._kept = self._kept - {entry.seq for entry in gone}
+        self.removed.append((key, seq))
+
+    def advance_head(self, count: int) -> None:
+        """move the log's head on by ``count`` records no test reads, held nowhere (they aged out as they came): a night
+        of other tables' records at no cost a record.
+
+        :param count: the records
+        :ptype count: int
+        :return: None
+        :rtype: None
+        """
+        self._next_seq += count
+
+    def holds(self, seq: int) -> bool:
+        """whether the log holds a record at ``seq``, for a test.
+
+        :param seq: the sequence
+        :ptype seq: int
+        :return: whether it does
+        :rtype: bool
+        """
+        return any(entry.seq == seq for entry in self._entries)
 
     async def next_after(self, key: str, seq: int) -> ChangeLogEntry | None:
         """the first record under ``key`` after ``seq``.
@@ -1196,7 +1859,13 @@ class FakeChangeLog:
         """
         self._granted(key)
         self._present_or_raise()
-        return [entry for entry in self._entries if seq < entry.seq <= upto and _subject_matches(key, entry.key)]
+        # the log as the read finds it: a copy of the list (in C, microseconds), so appends while the thread matches
+        # are not in this read, as a consumer reads to the last message held when it was made
+        held = tuple(self._entries)
+        if len(held) < _MATCH_INLINE:
+            return _records_matched(held, key, seq, upto, None)
+        # the server's work (matching every record held), never the caller's loop turn (_MATCH_INLINE)
+        return await asyncio.to_thread(_records_matched, held, key, seq, upto, asyncio.get_running_loop())
 
     def _granted(self, key: str) -> None:
         """record a read of ``key`` and refuse it when the test's grant does not cover it.
@@ -1261,15 +1930,16 @@ class FakeChangeLog:
             self._watchers = with_entry(self._watchers, key, _without_one(self._watchers[key], queue))
 
     def age_out(self, upto: int) -> None:
-        """drop every record up to and including sequence ``upto``, oldest first, as retention does.
+        """drop every record up to and including sequence ``upto``, oldest first, as retention does; a kept record
+        stays, as one appended ``Nats-TTL: never`` does, and holds the log's front where it is the oldest.
 
         :param upto: the newest sequence to drop
         :ptype upto: int
         :return: None
         :rtype: None
         """
-        gone = [entry for entry in self._entries if entry.seq <= upto]
-        self._entries = [entry for entry in self._entries if entry.seq > upto]
+        gone = [entry for entry in self._entries if entry.seq <= upto and entry.seq not in self._kept]
+        self._entries = [entry for entry in self._entries if entry.seq > upto or entry.seq in self._kept]
         self._bytes -= sum(len(entry.key) + len(entry.value) + _STORED_MESSAGE_OVERHEAD for entry in gone)
         if not self._entries:
             self._next_seq = max(self._next_seq, upto + 1)
@@ -1278,6 +1948,7 @@ class FakeChangeLog:
         """take the log away, as a broker restart on memory storage does."""
         self._present = False
         self._entries = []
+        self._kept = frozenset()
         self._bytes = 0
 
 
@@ -1578,8 +2249,19 @@ class FakeNatsClient:
         """
         self._reconnect_callbacks.append(callback)
 
+    def disconnect(self) -> None:
+        """lose the connection, as a network blip does: every bucket's open prefix watches fail and their pushes are
+        lost until :meth:`reconnect` (:meth:`FakeKvBucket.lose_connection`).
+
+        :return: None
+        :rtype: None
+        """
+        for bucket in self._buckets.values():
+            bucket.lose_connection()
+
     async def reconnect(self) -> None:
-        """run every owed refill, then every reconnect hook in registration order, as the real client does.
+        """run every owed refill, make every prefix watch catch up and resolve each bucket's reconnect future
+        (:meth:`FakeKvBucket.reconnected`), then every reconnect hook in registration order, as the real client does.
 
         The real client's restoration, registered ahead of every hook, takes up any refill still
         owed; the fake runs those first, in line. A hook that raises is logged and does not stop the
@@ -1589,6 +2271,10 @@ class FakeNatsClient:
         :rtype: None
         """
         await self._run_owed_refills()
+        for bucket in self._buckets.values():
+            # the real reconnect hook replaces every key watch's consumer, which redelivers each key's latest, and
+            # resolves the reconnect signal a follower waits on
+            bucket.reconnected()
         for callback in list(self._reconnect_callbacks):
             try:
                 await callback()
@@ -1701,6 +2387,7 @@ class FakeNatsClient:
         queue: str | None = None,
         max_in_flight: int | None = None,
         deadletter_on_failure: bool = True,
+        one_of_several_answerers: bool = False,
     ) -> FakeSubscription:
         """register a typed subscriber, so a real listener can run against this fake.
 
@@ -1716,10 +2403,12 @@ class FakeNatsClient:
         :ptype max_in_flight: int | None
         :param deadletter_on_failure: ignored; a callback's error reaches the publisher
         :ptype deadletter_on_failure: bool
+        :param one_of_several_answerers: ignored; the fake sends no failure answer for any subscription
+        :ptype one_of_several_answerers: bool
         :return: the subscription's handle, given back to :meth:`unsubscribe`
         :rtype: FakeSubscription
         """
-        del queue, max_in_flight, deadletter_on_failure
+        del queue, max_in_flight, deadletter_on_failure, one_of_several_answerers
         entry: tuple[Any, Any] = (cb, message_type)
         self._subscribers = with_entry(
             self._subscribers, str(subject), (*self._subscribers.get(str(subject), ()), entry)
@@ -1820,6 +2509,7 @@ class FakeNatsClient:
         max_bytes: int | None = None,
         still_wanted: Callable[[], Awaitable[bool]] | None = None,
         replicas: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> FakeKvBucket:
         """declare a bucket -- create it, or reconcile a live one in place -- or bind one somebody declared.
 
@@ -1869,9 +2559,14 @@ class FakeNatsClient:
         :param replicas: how many servers hold the bucket; checked as the real one checks it, and
             otherwise ignored, as the fake broker is one server
         :ptype replicas: int | None
+        :param subject_delete_marker_ttl: turn on the server's limit markers (see the module docstring): set on a
+            bucket this call creates or recreates, and on a live one when it has none or its owner declares another
+            lifetime -- enable-only, as the real declaration reconciles it; ``None`` asks nothing
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: the bucket, the same instance every later open receives
         :rtype: FakeKvBucket
         :raises ValueError: when ``replicas`` is given and not positive, as the real one,
+            or ``subject_delete_marker_ttl`` is under one second,
             or ``owns_bucket=True`` with ``create_if_missing=False`` or file storage,
             or ``drop_file_storage=True`` without ``owns_bucket``, or ``on_restored`` with
             ``create_if_missing=False``, as the real one
@@ -1912,7 +2607,14 @@ class FakeNatsClient:
                 f"KV bucket {name!r} does not exist, and this declaration only binds it", bucket=name
             )
         if bucket is None:
-            bucket = self._new_bucket(name=name, ttl=ttl, storage=storage, direct=direct, max_bytes=max_bytes)
+            bucket = self._new_bucket(
+                name=name,
+                ttl=ttl,
+                storage=storage,
+                direct=direct,
+                max_bytes=max_bytes,
+                subject_delete_marker_ttl=subject_delete_marker_ttl,
+            )
             self._buckets = with_entry(self._buckets, name, bucket)
         elif create_if_missing:
             # a declaration CREATES a lost bucket with its own shape; a live one keeps its TTL and
@@ -1933,11 +2635,15 @@ class FakeNatsClient:
             if bucket.is_vanished:
                 # the declaration creates the lost bucket now, empty, as the real one creates its stream
                 bucket.wipe()
+            # limit markers are enable-only: a live bucket without them gets them, and only its owner (or a
+            # recreation) changes the lifetime of the ones it has
+            markers = subject_delete_marker_ttl if takes_shape or bucket.subject_delete_marker_ttl is None else None
             bucket.reconcile(
                 ttl=ttl if takes_shape else bucket.ttl,
                 direct=direct,
                 storage=storage if takes_shape else None,
                 max_bytes=max_bytes if takes_shape else None,
+                subject_delete_marker_ttl=markers,
             )
         # the real declaration replaces the client's one cached handle with one opened as it asked
         bucket.set_may_create(create_if_missing)
@@ -1967,6 +2673,7 @@ class FakeNatsClient:
         direct: bool | None,
         may_create: bool = True,
         max_bytes: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> FakeKvBucket:
         """create one fake bucket, aged by ``bucket_age`` when the client was given one.
 
@@ -1982,11 +2689,19 @@ class FakeNatsClient:
         :ptype may_create: bool
         :param max_bytes: the bucket's bound, or ``None``
         :ptype max_bytes: int | None
+        :param subject_delete_marker_ttl: the limit markers' lifetime, or ``None``
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: the bucket
         :rtype: FakeKvBucket
         """
         bucket = FakeKvBucket(
-            bucket_name=name, ttl=ttl, storage=storage, direct=direct, may_create=may_create, max_bytes=max_bytes
+            bucket_name=name,
+            ttl=ttl,
+            storage=storage,
+            direct=direct,
+            may_create=may_create,
+            max_bytes=max_bytes,
+            subject_delete_marker_ttl=subject_delete_marker_ttl,
         )
         if self._bucket_age is not None:
             # `wipe` is how a creation time is placed, and on a bucket with no entries it

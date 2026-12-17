@@ -41,7 +41,7 @@ variable "VERSION" {
   # without any per-Dockerfile string to keep in sync. The Dockerfile ARG
   # defaults are now neutral standalone-build fallbacks only -- bake always
   # injects the resolved value via ``args``.
-  default = "v0.97.0"
+  default = "v0.97.1"
 }
 
 # Registry namespace every image is tagged under and every base image is
@@ -251,5 +251,24 @@ target "nodriver-sidecar" {
   tags = [
     "${REGISTRY}/nodriver-sidecar:${VERSION}",
     "${REGISTRY}/nodriver-sidecar:latest",
+  ]
+}
+
+# ---------------------------------------------------------------------------
+# The number service (services/numbers: Go, etcd inside)
+# ---------------------------------------------------------------------------
+
+# In-repo context like the sidecar, its own base images (a Go build stage and a
+# distroless runtime; services/numbers/Dockerfile), in no group, and published
+# with a release the way the sidecar is (release.yml, `numbers-image`).
+# scripts/numbers/check.sh builds it, with no output, on every change to
+# services/numbers.
+target "threetears-numbers" {
+  inherits   = ["common"]
+  context    = "services/numbers"
+  dockerfile = "Dockerfile"
+  tags = [
+    "${REGISTRY}/threetears-numbers:${VERSION}",
+    "${REGISTRY}/threetears-numbers:latest",
   ]
 }

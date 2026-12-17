@@ -2308,7 +2308,7 @@
     },
     "threetears.evals.kernel.JobLeases": {
       "kind": "class",
-      "signature": "JobLeases(store: LeaseStore, *, lease_s: float = 60.0) -> None",
+      "signature": "JobLeases(store: LeaseStore, *, lease_s: float = 60.0, clock: Callable[[], float] = <built-in function monotonic>, sleep: Callable[[float], Awaitable[None]] = …) -> None",
       "tier": "stable"
     },
     "threetears.evals.kernel.JobRecordStore": {

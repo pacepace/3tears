@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pyarrow as pa
 import pytest
-from threetears.core.backends.arrow_copy import WRITE_ARROW_FIELD, split_copy_request
+from threetears.core.backends.arrow_copy import APPEND_FIELD, WRITE_ARROW_FIELD, split_copy_request
 from threetears.core.backends.broker_generation import (
     CLEANUP_DELETE_FIELD,
     CLEANUP_FLOOR_FIELD,
@@ -178,6 +178,19 @@ async def test_a_copy_names_its_rows_lowest_stamp_on_tx_copy() -> None:
     assert _stamp(body) == (True, _LOW)
     [touch] = _touches(broker)
     assert touch["params"] == [_HIGH, ["NC"]]
+
+
+async def test_a_json_copys_rows_are_its_last_field_after_its_stamp_and_append() -> None:
+    """a hub reads a large JSON copy's fields from its head alone, before the rows, and refuses a field after them:
+    the stamp and the append go before the rows."""
+    broker = _Broker(_BEGIN, _DONE, _DONE, _COMMIT)
+    proxy = broker.proxy()
+    rows = [{"join_state_code": "NC", "run_id": 1, "geo_id": "a", "value": 1, EPOCH_COLUMN: _LOW}]
+    async with proxy.acquire() as conn, CallerTransaction(conn):
+        await _store(proxy).copy_many("projections", rows, max_rows=10, max_bytes=1 << 20, conn=conn, append=True)
+    [body] = broker.bodies("l3.tx.copy")
+    assert list(body)[-1] == "rows"
+    assert (_stamp(body), body[APPEND_FIELD]) == ((True, _LOW), True)
 
 
 async def test_an_arrow_write_names_its_rows_lowest_stamp_through_the_door() -> None:

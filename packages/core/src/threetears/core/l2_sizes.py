@@ -53,6 +53,7 @@ from threetears.core.eviction import (
     policy_declare,
 )
 from threetears.nats.errors import NatsClientError
+from threetears.nats.subject_permissions import PARKED_WRITES_BUCKET, POD_STATE_BUCKET
 from threetears.nats.subjects import Subject
 from threetears.observe import contain, get_logger
 from threetears.observe.background import cancel_and_wait, spawn_background
@@ -84,6 +85,7 @@ class _L2Kind(enum.StrEnum):
 
     COLLECTIONS = "collections"
     LEASES = "leases"
+    POD_STATE = POD_STATE_BUCKET
     EPOCHS = "epochs"
     EPOCH_CHANGES = "epoch-changes"
     DATA_VERSIONS = "data-versions"
@@ -106,6 +108,7 @@ class _L2Kind(enum.StrEnum):
     CHANNELS_DELIVER = "channels-deliver"
     AUDIT = "audit"
     CHECKPOINTS = "checkpoints"
+    PARKED_WRITES = PARKED_WRITES_BUCKET
     AGENT_COORDINATION = _AGENT_COORDINATION
 
 
@@ -123,6 +126,11 @@ policy_declare(
             Policy.EVICTABLE, "the platform's entity cache: a dropped entry is a miss read from L3 and written back"
         ),
         _L2Kind.LEASES: Declared(Policy.KEEP, "holds and leases: a dropped one releases a hold early (2026-11-02)"),
+        _L2Kind.POD_STATE: Declared(
+            Policy.KEEP,
+            "file sets' landed notes, set positions and failed records: a dropped position is re-derived from every "
+            "listing, a dropped failed record builds a failed cut as if it were slow (2026-12-11)",
+        ),
         _L2Kind.EPOCHS: Declared(Policy.KEEP, "each table's epoch: readers trust it to say what changed"),
         _L2Kind.EPOCH_CHANGES: Declared(
             Policy.KEEP, "the epoch change log: a follower that missed a broadcast reads it"
@@ -154,6 +162,9 @@ policy_declare(
         _L2Kind.AUDIT: Declared(Policy.KEEP, "the audit trail: a dropped record is a gap in it"),
         _L2Kind.CHECKPOINTS: Declared(
             Policy.KEEP, "a conversation's graph state: a dropped one loses the conversation"
+        ),
+        _L2Kind.PARKED_WRITES: Declared(
+            Policy.KEEP, "extra writes that failed, kept until done again: a dropped one is a write lost (2026-12-03)"
         ),
         _L2Kind.AGENT_COORDINATION: Declared(
             Policy.KEEP, "an agent's own coordination state (claims, tickets, quota cells, nonces), declared by the hub"

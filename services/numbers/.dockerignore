@@ -1,0 +1,6 @@
+# Only what `go build ./cmd/numbers` reads goes into the build: the rig, the tests and the docs stay out.
+rig/
+**/*_test.go
+*.md
+Dockerfile
+.dockerignore

@@ -62,6 +62,7 @@ from threetears.core.security.identity_token import (
     sign_identity_token,
     verify_identity_token,
 )
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 
 
 # canonical testcontainer harness from threetears.core; provides
@@ -74,7 +75,7 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(scope="session")
 def db_image() -> str:
     """pin pgvector/pg16; this suite exercises the ``vector`` codec path."""
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 _SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")

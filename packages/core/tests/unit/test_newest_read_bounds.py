@@ -125,7 +125,17 @@ class _Broker:
         if body.get("query") == _ASKS_THE_ENGINE[1]:
             version = "PostgreSQL 15.12-YB-2026.1.0.0-b0" if self._yugabyte else "PostgreSQL 16.4"
             return json.dumps({"success": True, "rows": [{"v": version}]}).encode()
-        row = {"state": "CA", "id": 1, "v": 3, "_newest_versions": 3, "_newest_kept": True, "_newest_live": True}
+        # every read's own columns: a batch's versions, a fill page's running count, a fill read's reset floor (none)
+        row = {
+            "state": "CA",
+            "id": 1,
+            "v": 3,
+            "_newest_versions": 3,
+            "_newest_read": 3,
+            "_newest_kept": True,
+            "_newest_live": True,
+            "floor": None,
+        }
         return json.dumps({"success": True, "rows": [row]}).encode()
 
     def proxy(self) -> NatsProxyL3Backend:
