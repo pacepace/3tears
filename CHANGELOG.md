@@ -17,6 +17,10 @@ packages (bumped in lock-step).
   the epochs the read did not find are judged on the loop. At 4,000 epochs the loop-side passes held one turn 2 ms on
   a fast host and 5.6 ms on the slowest runner. `changes_after`'s thread passes (its tokens, sort and resets) take
   turns too.
+- `threetears.core.testing.kv.FakeChangeLog.records_after`: from 512 records held, the stand-in matches them on a
+  thread taking turns with the loop, as the server matches them in its own process, never in the caller's one turn.
+  At 4,000 records its match was the longest hold of `changes_of` and of the walk (2.0-3.8 ms, past the 5 ms bound on
+  the slowest runner); now 1.2-1.3 ms. A test awaiting it on a log that large sees the loop run once in between.
 - `CopyFollower` (a take of files held by name): each due record's key batch and its IPC are made on a thread taking
   turns with the loop, never on the loop in one turn for every record of the pass (ten records of 100,000 keys: 85 ms
   a turn before, under 0.5 ms after; 0.28-0.30 s on the pool's busiest runners).

@@ -105,13 +105,14 @@ from datetime import UTC, datetime, timedelta
 
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 from uuid import uuid7
 
 from pydantic import BaseModel
 
 from threetears.core.frozen_state import frozen, hashed_map, with_entry, without_entry
+from threetears.core.loop_turns import LoopTurns, stepped
 from threetears.nats.change_log import ChangeLogEntry, ChangeLogState
 from threetears.nats.errors import (
     ChangeLogKeyMovedError,
@@ -1307,6 +1308,39 @@ def _subject_matches(pattern: str, key: str) -> bool:
     return len(given) == len(wanted)
 
 
+#: from this many records held, :meth:`FakeChangeLog.records_after` matches them on a thread taking turns with the
+#: caller's loop (:func:`_records_matched`), never in the caller's turn. Why (test_changes_off_loop, 2026-12-16): the
+#: server matches a read's records in its own process and the client takes them a message at a time over many turns;
+#: this stand-in matched all 4,000 in the caller's one turn, 1.6-3.2 ms of the loop's CPU, and was the longest hold of
+#: changes_of and of the walk: 2.0-3.8 ms against the 5 ms bound (12 runs, macOS arm64 at a load of 40 on 10 CPUs),
+#: past it on brooks-nas (5.0 and 5.6 ms, CI 2026-12-16). Matched on a thread taking turns: 1.2-1.3 ms, the turns'
+#: own floor (the same runs). Below it (about 0.3 ms of matching) the read stays in the turn, as a small log is read
+_MATCH_INLINE: Final = 512
+
+
+def _records_matched(
+    held: Sequence[ChangeLogEntry], key: str, seq: int, upto: int, loop: asyncio.AbstractEventLoop | None
+) -> list[ChangeLogEntry]:
+    """the records of ``held`` under ``key`` (or a filter) after ``seq`` and up to ``upto``, as the server matches
+    them; on a thread taking turns with ``loop`` (:data:`_MATCH_INLINE`), or in the caller's turn with ``loop`` None.
+
+    :param held: the log's records as the read found them, in order
+    :ptype held: Sequence[ChangeLogEntry]
+    :param key: the key or filter
+    :ptype key: str
+    :param seq: the sequence to read past
+    :ptype seq: int
+    :param upto: the last sequence wanted
+    :ptype upto: int
+    :param loop: the caller's event loop, handed the turns; None when run on it
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :return: the records, in order; built here and handed back whole
+    :rtype: list[ChangeLogEntry]
+    """
+    each = held if loop is None else stepped(held, LoopTurns(loop))
+    return [entry for entry in each if seq < entry.seq <= upto and _subject_matches(key, entry.key)]
+
+
 # parity-with: threetears.nats.kv.NatsChangeLog
 class FakeChangeLog:
     """in-memory stand-in for :class:`threetears.nats.NatsChangeLog`: one stream, every key's history kept.
@@ -1825,7 +1859,13 @@ class FakeChangeLog:
         """
         self._granted(key)
         self._present_or_raise()
-        return [entry for entry in self._entries if seq < entry.seq <= upto and _subject_matches(key, entry.key)]
+        # the log as the read finds it: a copy of the list (in C, microseconds), so appends while the thread matches
+        # are not in this read, as a consumer reads to the last message held when it was made
+        held = tuple(self._entries)
+        if len(held) < _MATCH_INLINE:
+            return _records_matched(held, key, seq, upto, None)
+        # the server's work (matching every record held), never the caller's loop turn (_MATCH_INLINE)
+        return await asyncio.to_thread(_records_matched, held, key, seq, upto, asyncio.get_running_loop())
 
     def _granted(self, key: str) -> None:
         """record a read of ``key`` and refuse it when the test's grant does not cover it.
