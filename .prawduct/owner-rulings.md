@@ -909,3 +909,9 @@ date with evals/main". (1) `discodon-search-extract.28` is tagged at that commit
 both issues stay open. The tag's message lost the line with these figures (git drops a message line that starts with
 `#`), so they are kept here; the tag is not moved. (2) `evals/main`'s tip, with `.28`'s work merged, is pushed to
 #1447's branch. Not granted: merging #1447.
+
+**2026-12-17 (develop merged back into #1447, then #1558).** Told that develop moved overnight (#1507, v0.97.0 and two
+hotfixes) and that #1447 and #1558 now conflict with it, the owner: "Yes to all. We cannot merge into develop, but we can
+merge develop back to our work". (1) develop is merged into `evals/main` (#1447) first, then into
+`chore/test-speed-develop` (#1558), each gated and pushed. (2) The owner asks for a reviewer on #1447. (3) The owner drops
+brooks-nuc's `exclusive` label on that host. Not granted: merging anything into develop.
