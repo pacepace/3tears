@@ -647,7 +647,8 @@ class PresignedUploadStore(Protocol):
         ``tagging`` is given).
 
         The URL works until it expires, not once: whoever holds it can send another body of the same size and type and
-        replace the object, so nothing checked about the object holds until the URL has expired or the object is copied.
+        replace the object, and an upload begun before it expires can land after. So nothing checked about the object
+        holds until it is copied to a key no URL signs.
 
         :param key: object key to write
         :ptype key: str

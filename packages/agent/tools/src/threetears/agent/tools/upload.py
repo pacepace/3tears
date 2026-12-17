@@ -1,8 +1,8 @@
 """Upload-side helper: sign a short-lived URL a client uploads one file to, straight into the object store.
 
 A tool that needs a browser (or any client) to send a file too big for NATS -- a video, a CSV -- to the store
-calls :func:`presign_upload` from inside its ``execute`` and returns the :class:`UploadTicket`. The bytes go from the
-client to the store; they never touch the pod.
+calls :func:`presign_upload` from inside its ``execute`` and returns the :class:`UploadTicket`. The client sends the
+bytes to the store, not through the pod.
 
 The object store and the VERIFIED caller identity both ride on the per-call
 :class:`~threetears.agent.tools.call_scope.ToolCallScope`. This helper reads them through
@@ -14,12 +14,17 @@ The URL signs the size, the content type and (when given) the tags, so the store
 the key is one of THIS customer's pending uploads, not an export, not another customer's, not a crafted path.
 
 **An upload is temporary until a tool accepts it.** It has no :class:`~threetears.interfaces.media.ObjectHandle` and is
-in no catalog, and its URL can replace it until ``expires_at``. So the accepting tool calls
+in no catalog, and whoever holds its URL can replace it, even just after ``expires_at``. So the accepting tool calls
 :func:`require_own_upload`, streams the object through :func:`~threetears.agent.tools.consume.open_object_stream`
 into :func:`~threetears.agent.tools.produce.stream_result_to_object_store`, checking the content as it goes, returns
 that handle, and deletes the upload. The copy is cataloged like any produced object and no URL can write to it. A tool
 that keeps the uploaded key instead loses the file where an orphan sweep covers the bucket. What removes uploads no
 tool accepted is the host's: an orphan sweep, or a bucket lifecycle rule on the tag ``tagging`` signs.
+
+**What the host sets up.** Signing is local, so a missing grant or rule shows only as the client's upload being
+refused, never in the pod. An upload from a browser needs a CORS rule on the bucket that allows ``PUT`` from the
+page's origin with the ``Content-Type`` header, and ``x-amz-tagging`` when ``tagging`` is given. On AWS, a tagged
+upload needs ``s3:PutObjectTagging`` as well as ``s3:PutObject`` on the credentials that sign.
 
 Fail-closed -- raising :class:`UploadError` -- when invoked outside a call scope, when the pod was wired with no
 object store, when that store cannot sign an upload (an encrypted or filesystem store: an upload straight to the
@@ -29,12 +34,16 @@ The signed URL is never logged, and never put in an error.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid7
 
-from threetears.interfaces.media import PENDING_UPLOADS_CATEGORY, PresignedUploadStore, build_object_key
+from threetears.interfaces.media import (
+    PENDING_UPLOADS_CATEGORY,
+    PresignedUploadStore,
+    build_object_key,
+    object_key_category,
+)
 from threetears.observe import get_logger
 
 from threetears.agent.tools.call_scope import current_scope, no_call_scope_message, owning_scope_label
@@ -47,16 +56,6 @@ __all__ = [
 ]
 
 _log = get_logger(__name__)
-
-# the key layout (threetears.interfaces.media.keys.build_object_key):
-# <customer_id>/<scope>/<category>/<YYYY>/<MM>/<DD>/<object_id>/<filename>
-_KEY_PARTS = 8
-_CATEGORY_INDEX = 2
-_DATE_WIDTHS = (4, 2, 2)
-
-# what build_object_key emits for a sanitized segment and filename; a key holding anything else was not built by it
-_SEGMENT = re.compile(r"[a-z0-9-]+")
-_FILENAME = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)?")
 
 # how much of a client-supplied segment a refusal logs
 _CLAIMED_MAX = 64
@@ -81,8 +80,9 @@ class UploadTicket:
     :param headers: the headers the client must send, exactly; the store refuses an upload that differs
         (a browser sets ``Content-Length`` itself from the body and lets no script set it, so it sends the others)
     :ptype headers: dict[str, str]
-    :param expires_at: when the URL stops working (timezone-aware UTC); until then it can replace the object. A store
-        signing with temporary credentials may stop honouring it sooner
+    :param expires_at: when the URL stops taking new uploads (timezone-aware UTC). An upload begun before then can
+        still land after it, so this is never when the object becomes safe to trust: copy it first. A store signing
+        with temporary credentials may stop honouring the URL sooner
     :ptype expires_at: datetime
     """
 
@@ -95,9 +95,8 @@ class UploadTicket:
 def _refusal_reason(key: str, customer_id: UUID) -> str | None:
     """Why ``key`` is not one of ``customer_id``'s pending uploads, or ``None`` when it is.
 
-    Holds the whole layout, not a substring, and each segment to what :func:`build_object_key` can emit: the
-    customer prefix, a sanitized scope, the reserved category in its own position, a date, a canonical UUID and a
-    sanitized filename. An export's key, another customer's key and a crafted path all have a reason.
+    Holds the whole layout, not a substring: the key must be one the key builder could have made, under this
+    customer and the reserved category. An export's key, another customer's key and a crafted path all have a reason.
 
     :param key: object key to check (untrusted client text)
     :ptype key: str
@@ -106,34 +105,12 @@ def _refusal_reason(key: str, customer_id: UUID) -> str | None:
     :return: ``other_customer`` / ``not_an_upload`` / ``malformed``, or ``None``
     :rtype: str | None
     """
-    parts = key.split("/")
-    if parts[0] != str(customer_id):  # convert at border: the object key's customer segment
+    if key.split("/", 1)[0] != str(customer_id):  # convert at border: the object key's customer segment
         return "other_customer"
-    if len(parts) != _KEY_PARTS:
+    category = object_key_category(key)
+    if category is None:
         return "malformed"
-    if parts[_CATEGORY_INDEX] != PENDING_UPLOADS_CATEGORY:
-        return "not_an_upload"
-    if not _SEGMENT.fullmatch(parts[1]) or not _FILENAME.fullmatch(parts[7]) or not _is_canonical_uuid(parts[6]):
-        return "malformed"
-    if any(
-        len(part) != width or not part.isascii() or not part.isdigit() for part, width in zip(parts[3:6], _DATE_WIDTHS)
-    ):
-        return "malformed"
-    return None
-
-
-def _is_canonical_uuid(text: str) -> bool:
-    """Whether ``text`` is a UUID in the one spelling ``str(UUID)`` gives.
-
-    :param text: candidate segment
-    :ptype text: str
-    :return: True for the canonical spelling; a braced, ``urn:`` or unhyphenated one is not
-    :rtype: bool
-    """
-    try:
-        return str(UUID(text)) == text
-    except ValueError:
-        return False
+    return None if category == PENDING_UPLOADS_CATEGORY else "not_an_upload"
 
 
 def _verified_customer() -> UUID:

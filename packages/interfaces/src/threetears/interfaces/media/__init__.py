@@ -11,7 +11,7 @@ from threetears.interfaces.media.facets import (
     LOCATOR_KIND_DIRECT_FILE,
     MediaFacets,
 )
-from threetears.interfaces.media.keys import PENDING_UPLOADS_CATEGORY, build_object_key
+from threetears.interfaces.media.keys import PENDING_UPLOADS_CATEGORY, build_object_key, object_key_category
 from threetears.interfaces.media.protocols import (
     EXTRACTION_STATUS_COMPLETE,
     EXTRACTION_STATUS_FAILED,
@@ -69,4 +69,5 @@ __all__ = [
     "ReferenceVisionProvider",
     "VisionProvider",
     "build_object_key",
+    "object_key_category",
 ]

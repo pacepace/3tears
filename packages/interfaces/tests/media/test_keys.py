@@ -7,7 +7,7 @@ from uuid import UUID
 
 import pytest
 
-from threetears.interfaces.media.keys import build_object_key
+from threetears.interfaces.media.keys import build_object_key, object_key_category
 
 _CUSTOMER = UUID("06a41d51-a6d5-7824-8000-29ab66754fc0")
 _OBJECT = UUID("019f1924-1a31-72d3-81b4-855415bd34ba")
@@ -184,3 +184,56 @@ class TestSharedAndDeterministicKeys:
     def test_empty_path_is_an_error(self) -> None:
         with pytest.raises(ValueError, match="at least one component"):
             build_object_key(customer_id=None, scope="s", category="c", path="///")
+
+
+@pytest.mark.parametrize("customer_id", [_CUSTOMER, None], ids=["tenant", "shared"])
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "Interview 1.MP4",
+        "data.tar.gz",
+        "r\u00e9sum\u00e9 (final).PDF",
+        "no_extension",
+        ".hidden",
+        "trailing.",
+        "a.b-c",
+        "-",
+        "",
+        None,
+    ],
+)
+def test_every_built_key_reads_back(customer_id: UUID | None, filename: str | None) -> None:
+    """Whatever the builder makes of a name, the reader takes back: the two cannot drift apart."""
+    key = build_object_key(
+        customer_id=customer_id,
+        scope="Engagement 7",
+        category="Pending_Uploads",
+        object_id=_OBJECT,
+        created=_CREATED,
+        filename=filename,
+    )
+    assert object_key_category(key) == "pending-uploads"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "",
+        f"{_CUSTOMER}/s/c/2026/06/30/{_OBJECT}",  # no filename
+        f"{_CUSTOMER}/s/c/2026/06/30/{_OBJECT}/sub/a.csv",  # too deep
+        f"not-a-customer/s/c/2026/06/30/{_OBJECT}/a.csv",
+        f"{{{_CUSTOMER}}}/s/c/2026/06/30/{_OBJECT}/a.csv",  # a UUID in another spelling
+        f"{_CUSTOMER}/S/c/2026/06/30/{_OBJECT}/a.csv",  # scope the builder would lower-case
+        f"{_CUSTOMER}/s/c_d/2026/06/30/{_OBJECT}/a.csv",  # category the builder would fold
+        f"{_CUSTOMER}/s/c/2026/6/30/{_OBJECT}/a.csv",  # unpadded month
+        f"{_CUSTOMER}/s/c/2026/13/30/{_OBJECT}/a.csv",  # no such month
+        f"{_CUSTOMER}/s/c/\u0662\u0660\u0662\u0666/06/30/{_OBJECT}/a.csv",  # digits that are not ASCII
+        f"{_CUSTOMER}/s/c/2026/06/30/not-a-uuid/a.csv",
+        f"{_CUSTOMER}/s/c/2026/06/30/{_OBJECT}/..",
+        f"{_CUSTOMER}/s/c/2026/06/30/{_OBJECT}/a.csv\n",
+        build_object_key(customer_id=_CUSTOMER, scope="s", category="tiles", path="3/1/2.mvt"),  # a path= key
+    ],
+)
+def test_a_key_the_builder_could_not_make_reads_as_none(key: str) -> None:
+    """Untrusted text is refused segment by segment, never half read."""
+    assert object_key_category(key) is None

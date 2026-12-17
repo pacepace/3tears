@@ -30,6 +30,7 @@ from threetears.interfaces.media import (
     PENDING_UPLOADS_CATEGORY,
     ObjectHandle,
     build_object_key,
+    object_key_category,
 )
 from threetears.observe import get_logger
 
@@ -147,7 +148,7 @@ async def stream_result_to_object_store(
         filename=filename,
     )
     # judged on the built key, so a spelling the key builder folds into the reserved one is refused too.
-    if key.split("/")[2] == PENDING_UPLOADS_CATEGORY:
+    if object_key_category(key) == PENDING_UPLOADS_CATEGORY:
         raise ProduceObjectError(f"category {PENDING_UPLOADS_CATEGORY!r} is reserved for files a client uploaded")
     # count the bytes actually streamed so the handle records the TRUE size,
     # not the caller's advisory hint (which may be wrong or absent).

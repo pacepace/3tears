@@ -24,13 +24,19 @@ any key that is not one of that customer's pending uploads, and logs why without
 `UploadError`, which never carries the URL. `threetears.agent.tools.call_scope` gains `owning_scope_label(context)`, the
 scope label `produce` already used, now shared.
 
+`threetears.interfaces.media.object_key_category(key)` answers the category of a key `build_object_key` made, or `None` for
+one it could not have made, so one module owns the key layout.
+
 **Changed:** `stream_result_to_object_store` raises `ProduceObjectError` for the category `pending-uploads`, so a
 produced object can't pass as a client's upload. Nothing in the Hub, the SDK or the survey product uses that name.
 
 **Consumers:** nothing to change. To take uploads, wire an `S3ObjectStore` (not an `EncryptedObjectStore`) into the tool
-pod. An upload is temporary: it is in no catalog, and its URL can replace it until it expires. The tool that accepts one
+pod. An upload is temporary: it is in no catalog, and its URL can replace it, even just after it expires. The tool that accepts one
 copies it through `stream_result_to_object_store`, returns that handle and deletes the upload. Uploads nobody accepts are
-the host's to remove, by its orphan sweep or a bucket lifecycle rule on the signed tag.
+the host's to remove, by its orphan sweep or a bucket lifecycle rule on the signed tag. An upload from a browser needs a
+CORS rule on the bucket allowing `PUT` from the page's origin with `Content-Type` (and `x-amz-tagging` when a tag is
+signed). On AWS a tagged upload also needs `s3:PutObjectTagging`. Signing checks neither, so without them the pod logs a
+signed upload and the browser's is refused.
 
 ### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
 
