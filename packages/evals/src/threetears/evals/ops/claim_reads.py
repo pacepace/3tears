@@ -964,7 +964,8 @@ def _plan(
         if model is None:
             plan.skipped.append(f"{result_id}: its run recorded no judge, and none was named")
             continue
-        done = {repeat.item for repeat in read.repeats if repeat.judge_model == model}
+        # A repeat that lost its verdict (the provider down, the cap reached) answered nothing, so its item is asked again.
+        done = {repeat.item for repeat in read.repeats if repeat.judge_model == model and repeat.loss is None}
         items = [item for item in items if item.item not in done]
         if not items:
             continue
@@ -1067,8 +1068,8 @@ async def claim_read_repeat(
     With no judge named, each cell's own run's judge is asked again (the instrument against itself); a named judge
     other than a cell's own is a second judge on it. Each cell's stored claims are verified again over the evidence
     its grade stored, and its web verdicts read again over the windows its grade stored; nothing is listed or searched
-    (:func:`~threetears.evals.kernel.claims.repeat.repeat_grade`). Cells whose every item that judge already repeated
-    are not asked again. Every call is ledgered under ``judge`` (the same judge) or ``second_judge``.
+    (:func:`~threetears.evals.kernel.claims.repeat.repeat_grade`). Cells whose every item that judge already answered
+    are not asked again; an item whose repeat was lost is. Every call is ledgered under ``judge`` (the same judge) or ``second_judge``.
 
     :param host: The host whose clients and job manager serve the repeat.
     :param read_id: The read.

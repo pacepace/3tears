@@ -1431,6 +1431,28 @@ async def test_a_cost_cap_below_the_sheet_s_cost_stops_the_model_and_the_reading
     assert unpriced.stopped == "the eval spent what nobody priced, which its cost cap cannot bound"
 
 
+async def test_a_failed_call_stops_the_reading_and_keeps_every_answer_paid_for() -> None:
+    """Flips if a provider's failure partway through a reading loses the answers before it, which were paid for."""
+
+    class _Failing(FakeReviewer):
+        async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> _Reply:
+            if len(self.sent) == 3:
+                raise ConnectionError("the provider is overloaded")
+            return await super().generate(system=system, user=user, response_format=response_format)
+
+    results, evidence = _campaign(6)
+    read = _draw(results, evidence)
+    ledger = FakeLedger()
+
+    answers, review = await _reviewed(read, _Failing(), ledger)
+
+    assert [answer.item for answer in answers] == [item.item for item in read.items[:3]]
+    assert not any(answer.skipped for answer in answers), "the case the failed call asked about is not answered"
+    assert [row.outcome for row in ledger.rows] == ["completed"] * 3 + ["raised"]
+    assert (review.calls, review.unpriced_calls) == (4, 1)
+    assert review.stopped == "the reviewer's call failed (ConnectionError: the provider is overloaded)"
+
+
 async def test_only_the_cases_asked_for_are_asked() -> None:
     results, evidence = _campaign(6)
     read = _draw(results, evidence)

@@ -22,6 +22,30 @@ for a caller to change.
   its table: those pages were counted twice (the same repro: 131.8 MB of overhead beside 10.2 MB of tables in 1 MB of
   database files). The overhead is now the store's files' bytes less its declared tables' pages.
 
+### evals: seven faults that hung a save, lost paid answers or raised false alerts
+
+**Fixed.** Nothing a host must change.
+
+- Saving an analysis or a report whose text holds a run of some 131,000 quotes or backslashes no longer loops until
+  memory runs out: every stored part holds at least half its budget.
+- A model's blind read that meets a provider failure keeps the answers it already paid for and says what stopped it
+  (`BlindReview.stopped`); the next review asks only the rest.
+- A claim read's repeat that was lost (the provider down, the cap reached) is asked again by the next
+  `claim_read_repeat` on that judge. An item is read by its latest repeat, so one recovered is not counted lost.
+- The first cancel of a run still waiting for its slot ends it at once, rather than when the runs ahead of it finish.
+- A deploy whose schedule tick failed is ticked again by the ticker's next `tick()`, which needs no `deploy=`.
+- A schedule changed between `deploy` and `daily` is active from the change, so no earlier day reads as missed.
+- `./scripts/test.sh evals`, run locally, leaves out the statistics certification's shards.
+
+### evals: each person labels a whole blind read from the label queue
+
+**Added:** `label_queue_list(rater=)`, and `rater` on its action: of a blind read, only what that person answered leaves
+their queue. Without it, an item anyone answered is left out, as before, so with several people on one read only the
+first one's answers were a random sample of it.
+
+**Consumers:** a host that serves one blind read to several people passes each as `rater`, named as its
+`attests_person` records them.
+
 ### evals: a unit dimension's judge reads the host's material, and people can check its verdicts (#1566)
 
 **Added:** a kind may hand its unit dimensions' judge what it must know beside the case, such as what the candidate's

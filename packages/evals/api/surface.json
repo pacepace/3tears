@@ -7508,7 +7508,7 @@
     },
     "threetears.evals.ops.label_queue_list": {
       "kind": "function",
-      "signature": "label_queue_list(host: EvalHost, scope_id: str, *, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, criteria: Sequence[str] | None = None, limit: int = 20, offset: int = 0) -> LabelQueue",
+      "signature": "label_queue_list(host: EvalHost, scope_id: str, *, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, rater: str | None = None, criteria: Sequence[str] | None = None, limit: int = 20, offset: int = 0) -> LabelQueue",
       "tier": "host-contract"
     },
     "threetears.evals.ops.label_queue_rate": {
@@ -7813,7 +7813,7 @@
     },
     "threetears.evals.ops.ScheduleTicker": {
       "kind": "dataclass",
-      "signature": "ScheduleTicker(host: OpsHost, environment: str, scope_ids: Sequence[str], outcomes: ScheduleSink | None = None, regressions: RegressionSink | None = None, claim_timeout_s: float = 600.0, launcher: RunLauncher = …, _serial: asyncio.Lock (derived))",
+      "signature": "ScheduleTicker(host: OpsHost, environment: str, scope_ids: Sequence[str], outcomes: ScheduleSink | None = None, regressions: RegressionSink | None = None, claim_timeout_s: float = 600.0, launcher: RunLauncher = …, _serial: asyncio.Lock (derived), _owed: Mapping[tuple[str, str | None], str] (derived))",
       "tier": "host-contract"
     },
     "threetears.evals.ops.scope_export": {

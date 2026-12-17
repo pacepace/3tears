@@ -18,6 +18,7 @@ Contracts held here, on the in-memory store and the SQLite store alike:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator
 from functools import cache
 from pathlib import Path
@@ -33,7 +34,7 @@ from threetears.evals.kernel import ConflictError, UnreadableRecordError
 from threetears.evals.kernel.campaign import EvalAnalysis
 from threetears.evals.kernel.report_snapshot import EvalReportSnapshot
 from threetears.evals.kernel.storage import EvalStorage
-from threetears.evals.kernel.stored_parts import MANIFEST_FIELD, STORED_PART_BYTES
+from threetears.evals.kernel.stored_parts import MANIFEST_FIELD, STORED_PART_BYTES, split_document
 from threetears.evals.ops import campaign_export
 from threetears.evals.schema.hashing import canonical_json
 from threetears.evals.schema.store_port import DocumentStore
@@ -104,6 +105,21 @@ def test_a_large_analysis_round_trips_through_every_read_and_no_row_passes_the_b
     assert same(storage.load_reported_analysis("campaign-1", "uni-1"), analysis)
     assert storage.analysis_archived(analysis.id, "uni-1") is False
     assert storage.analyses_archived([analysis.id], "uni-1") == {analysis.id: False}
+
+
+@pytest.mark.parametrize("run", ['"', "\\"], ids=["quotes", "backslashes"])
+def test_a_long_run_of_quotes_or_backslashes_is_split_within_the_bound(run: str) -> None:
+    """Flips if a slice window of nothing but characters JSON doubles is cut to the empty text, which never moves on:
+    the save looped until the process ran out of memory."""
+    document = {"id": "a-1", "scope_id": "uni-1", "body": run * (2 * STORED_PART_BYTES)}
+
+    head, parts = split_document(
+        document, part_doc_type="eval_analysis_part", head_fields=frozenset({"id", "scope_id"})
+    )
+
+    assert head[MANIFEST_FIELD]["count"] == len(parts) > 4
+    assert all(part["text"] and len(canonical_json(part)) <= STORED_PART_BYTES for part in parts)
+    assert json.loads("".join(part["text"] for part in parts)) == {"body": document["body"]}
 
 
 def test_a_large_snapshot_round_trips_and_no_row_passes_the_bound(store: DocumentStore) -> None:

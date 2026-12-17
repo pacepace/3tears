@@ -915,3 +915,7 @@ hotfixes) and that #1447 and #1558 now conflict with it, the owner: "Yes to all.
 merge develop back to our work". (1) develop is merged into `evals/main` (#1447) first, then into
 `chore/test-speed-develop` (#1558), each gated and pushed. (2) The owner asks for a reviewer on #1447. (3) The owner drops
 brooks-nuc's `exclusive` label on that host. Not granted: merging anything into develop.
+
+**2026-11-15** (recorded 2026-12-17). A `3tears-evals` host-contract name moves in a single cut-over: no shim is exported
+beside the new name, and its record in `packages/evals/MIGRATIONS.toml` names what replaces it. Landed in that file's
+header and in `api-contract.md`, "Deprecation & Compatibility".

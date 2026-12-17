@@ -626,7 +626,8 @@ class EvalJobManager:
         further cancel cuts at once: the cells still running are recorded cut (termination ``cancelled``), and a run
         taken up again runs them again (:func:`~threetears.evals.kernel.result_condition.runs_again`). Cutting a cell
         in flight to draw it afresh would lean a reading where a slow answer is a wrong one, so nothing cuts first. A
-        run started with no way to drain is cut by its first cancel.
+        run started with no way to drain is cut by its first cancel, and so is one still waiting for its slot: it has no
+        cell to finish, and asked only to drain it would wait out every run ahead of it to end.
 
         Cancellation is request-then-converge: the task's own
         ``CancelledError`` boundary writes the terminal ``cancelled``
@@ -655,7 +656,7 @@ class EvalJobManager:
         if job_id not in self._asked:
             self._asked = self._asked | {job_id}
             drain = self._drains.get(job_id)
-            if drain is not None:
+            if drain is not None and self._work_ran.get(job_id, False):
                 drain()
                 return True
         task.cancel()

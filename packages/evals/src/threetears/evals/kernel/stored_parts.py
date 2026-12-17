@@ -163,15 +163,16 @@ def _slices(text: str, budget: int) -> list[str]:
     """``text`` cut in order into slices whose JSON string encoding adds at most ``budget`` characters each.
 
     ``text`` is ASCII JSON, so the only characters its encoding as a JSON string doubles are a quote and a backslash
-    (a control character is already escaped inside it). Each slice is the longest from where the last one ended whose
-    length plus those characters is within the budget.
+    (a control character is already escaped inside it). A window over the budget is cut back by what it is over, never
+    below half the budget: that many characters fit whatever they are, so a window of nothing but quotes and
+    backslashes is still a slice, and every slice moves on.
     """
     slices: list[str] = []
     start = 0
     while start < len(text):
         piece = text[start : start + budget]
         while (over := len(piece) + piece.count('"') + piece.count("\\") - budget) > 0:
-            piece = piece[: len(piece) - over]
+            piece = piece[: max(len(piece) - over, budget // 2, 1)]
         slices.append(piece)
         start += len(piece)
     return slices

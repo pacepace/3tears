@@ -1564,8 +1564,8 @@ class ClaimRepeatReading:
     :ivar against: ``itself`` (the run's judge asked again) or ``model`` (another judge).
     :ivar judge_model: The judge asked.
     :ivar passes: The repeat passes behind it.
-    :ivar repeats: Its repeats in all, lost ones included.
-    :ivar lost: The repeats that gave no verdict, by the loss that cost it.
+    :ivar repeats: The items it repeated, lost ones included, each read by its latest repeat.
+    :ivar lost: The items whose latest repeat gave no verdict, by the loss that cost it.
     :ivar questions: One reading per question a repeat answers (:data:`REPEAT_QUESTIONS`).
     :ivar web: (first grade's outcome, repeat's outcome) -> claims, over claims both readings decided on the web.
     """
@@ -1589,17 +1589,20 @@ def _repeat_fails(question: ClaimQuestion, verdict: ClaimTruthVerdict | None, gr
 def read_claim_repeats(read: ClaimRead) -> tuple[ClaimRepeatReading, ...]:
     """Read a claim read's repeats against the first grade, one reading per judge asked, in the order first repeated.
 
+    An item is asked again after a repeat that lost its verdict, so each is read by its latest repeat: one it recovered
+    is not also counted lost.
+
     :param read: The read.
     :return: The readings; empty where nothing was repeated.
     """
     items = {item.item: item for item in read.items}
     strata = [stratum.stratum for stratum in read.draw.strata]
-    grouped: dict[tuple[ClaimRepeatAgainst, str], list[int]] = {}
+    grouped: dict[tuple[ClaimRepeatAgainst, str], dict[str, int]] = {}
     for at, repeat in enumerate(read.repeats):
-        grouped.setdefault((repeat.against, repeat.judge_model), []).append(at)
+        grouped.setdefault((repeat.against, repeat.judge_model), {})[repeat.item] = at
     readings = []
     for (against, judge_model), places in grouped.items():
-        repeats = [read.repeats[at] for at in places]
+        repeats = [read.repeats[at] for at in places.values()]
         lost = Counter(repeat.loss for repeat in repeats if repeat.loss is not None)
         questions = []
         for question in REPEAT_QUESTIONS:

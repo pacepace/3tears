@@ -115,9 +115,9 @@ The key observation: on turn 2, the tokens billed for input are ~90% cheaper bec
 
 Components that need to cooperate for end-to-end caching telemetry:
 
-- [x] **3tears `agent_node`** re-reads `chat_model` and `tools` from post-hook configurable. ([`nodes.py`](../packages/langgraph/src/threetears/langgraph/nodes.py))
+- [x] **3tears `agent_node`** re-reads `chat_model` and `tools` from post-hook configurable. (`nodes.py`, since removed)
 - [x] **`threetears.langgraph.caching`** provides the pure helpers. ([`caching.py`](../packages/langgraph/src/threetears/langgraph/caching.py))
-- [x] **`threetears.langgraph.PromptCachingHook`** rides `AgentNodeHook`. ([`hooks.py`](../packages/langgraph/src/threetears/langgraph/hooks.py))
+- [x] **`threetears.langgraph.PromptCachingHook`** rides `AgentNodeHook`. (`hooks.py`, since removed)
 - [x] **SDK agent_node wrapper** installs `PromptCachingHook` on recognized models. (`aibots_agents/runtime/graph.py`)
 - [ ] **Gateway wire protocol** (`aibots/gateway/wire.py`) grows a `GatewayCompletionRequest.cache_control_enabled` field and `GatewayCompletionResponse.usage.cache_read_input_tokens` / `cache_creation_input_tokens` fields. *(Follow-up shard filed in `14-eng-ai-bot`: see `docs/gateway-prompt-caching-wire.md`.)*
 - [ ] **Gateway completion handler** (`aibots/gateway/handlers/completion.py`) forwards the cache annotations from wire into LangChain messages and lifts the cache counters off the response back into the wire usage block. *(Same follow-up shard.)*

@@ -393,7 +393,7 @@ _NOT_A_DRAFT = "github.event_name != 'pull_request' || github.event.pull_request
 
 
 def test_a_draft_runs_no_suite_and_ready_for_review_runs_it() -> None:
-    """``route`` and ``integration`` skip a draft; ``ready_for_review`` is a trigger, so marking it ready runs once.
+    """every job that does not need ``route`` skips a draft itself; ``ready_for_review`` is a trigger, so marking it ready runs once.
 
     Skipping ``route`` skips ``unit-pool`` and ``unit`` through their own conditions; ``check`` keeps
     ``always()`` (pinned above), so the required context is reported on a draft rather than skipped.
@@ -403,8 +403,10 @@ def test_a_draft_runs_no_suite_and_ready_for_review_runs_it() -> None:
     assert set(trigger["types"]) >= {"opened", "synchronize", "reopened", "ready_for_review"}, trigger
     assert trigger["branches"] == ["develop", "main"], trigger
     jobs = _jobs("ci.yml")
-    assert jobs["route"].get("if") == _NOT_A_DRAFT
-    assert jobs["integration"].get("if") == _NOT_A_DRAFT
+    # a job that needs `route` is skipped with it; every other one carries the gate itself, but `check`, red on a draft
+    own_gate = {name for name, job in jobs.items() if name != "check" and "route" not in _needs(job)}
+    assert own_gate >= {"route", "static", "integration"}, own_gate
+    assert {name: jobs[name].get("if") for name in own_gate} == dict.fromkeys(own_gate, _NOT_A_DRAFT)
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="the workflow step is bash; none on this host")
@@ -662,7 +664,7 @@ def test_static_runs_beside_the_unit_route_and_check_reads_it() -> None:
     jobs = _jobs("ci.yml")
     static = jobs["static"]
     assert _needs(static) == [], "static must not wait for the unit route"
-    assert "if" not in static, "static runs for every event, so check always has its result"
+    assert static.get("if") == _NOT_A_DRAFT, "static runs for every event but a draft's, on which check is red already"
     static_steps = static["steps"]
     assert isinstance(static_steps, list)
     runs = [str(step.get("run", "")) for step in static_steps]

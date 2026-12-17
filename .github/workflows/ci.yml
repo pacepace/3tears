@@ -434,6 +434,8 @@ jobs:
   # suite, so the job waits for nothing and its failures reach a PR in minutes, not after the unit
   # route's verdict. `check` above is red unless it succeeded.
   static:
+    # no run on a draft pull request, as every job (see `route`); `check` is red on one already
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: static (lint, typecheck, CHANGELOG, dependency floors)
     runs-on: ubuntu-latest
     steps:

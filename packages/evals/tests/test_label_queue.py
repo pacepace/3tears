@@ -27,6 +27,7 @@ from typing import Any, cast
 from threetears.evals.actions import Caller, MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis import judge_agreement
 from threetears.evals.analysis.agreement import person_scores_by_result
+from threetears.evals.analysis.blind_read import read_sample
 from threetears.evals.analysis.label_queue import label_handle
 from threetears.evals.ops import result_rate
 from threetears.evals.ops.analysis import CampaignChanges, campaign_update
@@ -498,6 +499,40 @@ async def test_a_blind_read_s_pair_item_round_trips_through_the_queue() -> None:
     after = await _queue(host, read_id=read_id, limit=200)
     assert pair["handle"] not in [item["handle"] for item in after["items"]]
     assert after["labelled"] == {"person": 1} and after["total"] == queue["total"] - 1
+
+
+async def test_two_people_label_one_read_each_down_the_whole_drawn_order() -> None:
+    """Flips if what one person answered leaves another's queue: the second person started past the first's answers, so
+    theirs was no random sample of the read, and no output was read by two people."""
+    host, fixture = _world()
+    read_id = await _pair_read(host, fixture)
+    drawn = [item["handle"] for item in (await _queue(host, read_id=read_id, limit=200))["items"]]
+    for person in (PERSON, "bo@example.com"):
+        for expected in drawn[:2]:
+            (item,) = (await _queue(host, read_id=read_id, rater=person, limit=1))["items"]
+            assert item["handle"] == expected, f"{person} is served the drawn order from its top"
+            verdicts = {f"{output['slot']}/{DIM.name}": "3" for output in item["outputs"]}
+            answer = {"verdicts": verdicts, **({"prefer": "tie"} if item["kind"] == "pair" else {})}
+            rated = await _call(
+                host,
+                "label_queue_rate",
+                read_id=read_id,
+                handle=expected,
+                person=person,
+                **cast("dict[str, Any]", answer),
+            )
+            assert not rated.is_error, rated.text
+
+    read, _ = off_loop(host.eval_host.storage.load_blind_read_with_etag, read_id, TOYHOST_SCOPE)
+    assert read is not None
+    assert {person: read_sample(read, person).sample for person in (PERSON, "bo@example.com")} == {
+        PERSON: "random",
+        "bo@example.com": "random",
+    }
+    shared = await _queue(host, read_id=read_id, limit=200)
+    assert [item["handle"] for item in shared["items"]] == drawn[2:], "with no rater, what anyone answered is left out"
+    judged = await _call(host, "label_queue_list", campaign_id=fixture.campaign.id, rater=PERSON)
+    assert judged.is_error and judged.refusal.status == 422, judged.text
 
 
 async def test_a_blind_read_s_answer_is_refused_unattested_and_a_closed_read_is_no_queue() -> None:

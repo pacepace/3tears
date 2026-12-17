@@ -94,11 +94,11 @@ where `testament status --json` names the pool's `coordinator_version`), and non
 there leaves out the integration and `loop_timing` tests, the `docker` and `secrets` ones, and the
 `long_simulation` shards (`.testament.toml` selects `-m "not integration and not loop_timing and not
 docker and not secrets and not long_simulation and not release_tags"`; the `loop_timing` tests have their own suite,
-one batch a runner, which `test.sh` runs after a whole package's unit run, and CI runs them serially on its own runner;
+one batch a runner, which `test.sh` runs after a whole package's unit run;
 the `release_tags` tests have theirs too, below).
 A `long_simulation` test is one shard of the statistics certification
 (`packages/evals/tests/test_certified_simulations.py`), which only the certification command runs, as the
-manifest's `simulation` suite ("Statistical simulations" below). CI's GitHub shards still collect them. `docker` marks a test that drives a
+manifest's `simulation` suite ("Statistical simulations" below). `docker` marks a test that drives a
 Docker daemon itself, which the pool's image has none of, and `secrets` one that reads a
 credential, which never ships to a runner; both run on this machine
 (`tests/enforcement/test_docker_marker.py` and `test_secrets_marker.py` hold them to it). A
@@ -314,7 +314,7 @@ serving an earlier passing result on the same tree. Every difference from the sh
   `loop-timing`'s. It is a shared runner, so a bound can miss there for the runner's sake. `check` is red
   unless the suite passed on the pool or its fallback passed; a suite that never ran is red, never a
   pass.
-- **`long_simulation`** tests are left out of the pool's unit suite, and the shards collect them. Each is one shard
+- **`long_simulation`** tests are left out of the unit suite, on the pool and on CI's shards. Each is one shard
   of the statistics certification, which its command sends to the pool as the manifest's `simulation` suite and
   reads back ("Statistical simulations" below); a `default` run never starts it, and a shard run alone certifies
   nothing.

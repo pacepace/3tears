@@ -1413,3 +1413,79 @@ def test_a_stored_schedule_round_trips_its_per_measure_thresholds() -> None:
     assert EvalSchedule.from_dict(stored).declaration.watch.thresholds == {}
     stored["declaration"]["watch"]["measures"] = ["cost_usd", "cost_usd"]  # v17.12 let a watch name a measure twice
     assert EvalSchedule.from_dict(stored).declaration.watch.measures == ["cost_usd", "cost_usd"]
+
+
+class _ReadFails(InMemoryDocumentStore):
+    """Fails the next read of one document type, once, as a store that times out."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failing: str | None = None
+
+    def by_doc_type(
+        self,
+        doc_type: str,
+        scope_id: str,
+        *,
+        order_by: str | None = None,
+        descending: bool = True,
+        limit: int | None = None,
+        after: tuple[Any, str] | None = None,
+        exclude: Sequence[str] = (),
+        field_in: Mapping[str, Sequence[Any]] | None = None,
+        **field_eq: Any,
+    ) -> list[dict[str, Any]]:
+        if doc_type == self.failing:
+            self.failing = None
+            raise StorageError("the store did not answer")
+        return super().by_doc_type(
+            doc_type,
+            scope_id,
+            order_by=order_by,
+            descending=descending,
+            limit=limit,
+            after=after,
+            exclude=exclude,
+            field_in=field_in,
+            **field_eq,
+        )
+
+
+@pytest.mark.parametrize("failing", ["eval_schedule", "eval_schedule_fire"])
+async def test_a_deploy_whose_tick_failed_is_ticked_again_by_the_next_tick_once(failing: str) -> None:
+    """Flips if a deploy named once, as the host loop names it, is lost with the tick that failed to read the store:
+    that build's schedule never ran, and nothing recorded it. Failed at the scope's schedules, and at one's slots."""
+    clock, store = _Clock(_START), _ReadFails()
+    host = _host(clock, store=store)
+    await schedule_create(host, _declaration(cadence=ScheduleCadence(kind="deploy")), TOYHOST_SCOPE, created_by="ops")
+    ticker = _ticker(host)
+    store.failing = failing
+
+    await _tick(ticker, clock, _START + timedelta(minutes=5), deploy="build-2")
+    assert store.failing is None and _fires(host) == [], "the control: the deploy's own tick failed"
+    await _tick(ticker, clock, _START + timedelta(minutes=6))
+    await _tick(ticker, clock, _START + timedelta(minutes=7))
+
+    assert [fire.slot for fire in _fires(host)] == ["deploy:build-2"]
+    assert len(_runs(host)) == 1
+
+
+async def test_a_deploy_schedule_made_daily_misses_no_day_from_before_it_was_daily() -> None:
+    """Flips if a schedule's change from deploy to daily leaves it active since its creation: every day since, on none
+    of which it was due, reads as missed or as records reset."""
+    month_ago = _START - timedelta(days=30)
+    clock = _Clock(month_ago)
+    host = _host(clock)
+    deployed = _declaration(cadence=ScheduleCadence(kind="deploy"))
+    created = await schedule_create(host, deployed, TOYHOST_SCOPE, created_by="ops")
+    clock.at = _START
+    same = await schedule_update(host, deployed, TOYHOST_SCOPE, version=created.version)
+    assert same.active_since == created.active_since, "an edit that keeps the cadence's kind keeps its days"
+
+    daily = await schedule_update(host, _declaration(), TOYHOST_SCOPE, version=same.version)
+    outcomes = _Outcomes()
+    await _tick(_ticker(host, outcomes), clock, _START.replace(hour=6, minute=30))
+
+    assert daily.active_since == _START.isoformat()
+    assert [fire.slot for fire in _fires(host)] == ["daily:2026-11-29"]
+    assert outcomes.kinds() == [], "no day before the change is missed, and no record was reset"

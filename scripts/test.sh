@@ -433,7 +433,12 @@ if [ ${#TEST_PATHS[@]} -gt 0 ]; then
     # the caller named its tests: run exactly those, serially, as a single-package run does
     uv run pytest ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
 elif [ -n "$PACKAGE" ]; then
-    uv run pytest "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+    if [ -n "$user_marks" ]; then
+        uv run pytest "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+    else
+        # less the statistics certification's shards, hours of them in evals, which only its own command counts
+        uv run pytest "$TEST_PATH" -m "not long_simulation" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+    fi
 else
     # Mirror the CI workflow's invocation (`packages/ tests/` with
     # ``-m "not integration"``, less the statistics certification's ``long_simulation`` shards, as the pool's unit

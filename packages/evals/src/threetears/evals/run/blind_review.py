@@ -194,8 +194,9 @@ async def answer_sheet(
     have cost so far and how many went unpriced, it returns why the reading stops there, or None to go on.
 
     **A reply that cannot be used** (not the JSON asked for, a verdict missing or off its scale) leaves its item not
-    answered, as a skip, with the reason on the reading; the rest are asked. A completion that breaks the protocol
-    stops the reading, said the same way. Either way what was answered is returned.
+    answered, as a skip, with the reason on the reading; the rest are asked. A completion that breaks the protocol, or
+    a call that fails (the provider down, the account refused), stops the reading, said the same way: the items not
+    reached stay unanswered, for a later reading to ask. Either way what was answered, and paid for, is returned.
 
     :param sheet: The blinded view of a read.
     :param client: The reviewer's client, which names its model and prices its calls where it can.
@@ -228,6 +229,16 @@ async def answer_sheet(
                 broken, log=log, what=f"a model reviewer's reading of a blind read stopped: {broken}", level="error"
             )
             stopped = f"the reviewer's completion broke the protocol ({broken})"
+            calls += 1
+            unpriced += 1
+            break
+        # prawduct:ok-broad-except — a host's client raises its provider's own errors; what was answered is paid for
+        except Exception as failed:
+            # Its row was written as raised, with no price, so the call counts as one nobody priced.
+            contain(
+                failed, log=log, what=f"a model reviewer's reading of a blind read stopped: {failed}", level="error"
+            )
+            stopped = f"the reviewer's call failed ({type(failed).__name__}: {failed})"
             calls += 1
             unpriced += 1
             break

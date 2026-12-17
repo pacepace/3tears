@@ -852,7 +852,7 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
 - **`judge_profiles_record`** · function · Record the profile of every judge and criterion a judge campaign's runs measured.
   <br>`judge_profiles_record(host: EvalHost, record: JudgeProfilesRecord, scope_id: str) -> JudgeProfileRecording`
 - **`label_queue_list`** · *host contract* · function · A page of the items a person should label next, from one source, each as a blind page shows it.
-  <br>`label_queue_list(host: EvalHost, scope_id: str, *, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, criteria: Sequence[str] | None = None, limit: int = 20, offset: int = 0) -> LabelQueue`
+  <br>`label_queue_list(host: EvalHost, scope_id: str, *, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, rater: str | None = None, criteria: Sequence[str] | None = None, limit: int = 20, offset: int = 0) -> LabelQueue`
 - **`label_queue_rate`** · *host contract* · function · Record a person's label of one queue item, relayed by a caller the host attests for them.
   <br>`label_queue_rate(host: EvalHost, scope_id: str, *, collected_by: str, person: str, handle: str, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, verdicts: Mapping[str, str] | None = None, prefer: BlindPreferenceAnswer | None = None, skipped: bool = False, reason: str = '', draft_by: str | None = None) -> LabelRecorded`
 - **`report_read`** · function · The campaign's report, serialized in one form — the same report the command line's `report` prints.
@@ -875,7 +875,7 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
   <br>`schedule_resume(host: OpsHost, name: str, scope_id: str) -> EvalSchedule`
 - **`schedule_run_now`** · *host contract* · async function · Run a schedule's stored launch now, by hand, as an `apparatus` launch.
   <br>`schedule_run_now(host: OpsHost, name: str, scope_id: str) -> JobsStarted`
-- **`schedule_update`** · *host contract* · async function · Edit a schedule: its declaration replaced, at the next version.
+- **`schedule_update`** · *host contract* · async function · Edit a schedule: its declaration replaced, at the next version. A cadence of another kind is active from now.
   <br>`schedule_update(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, version: int) -> EvalSchedule`
 - **`schedules_list`** · *host contract* · async function · Every schedule in a scope, oldest first.
   <br>`schedules_list(host: OpsHost, scope_id: str) -> list[EvalSchedule]`
@@ -1648,7 +1648,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `blind_read_close` | `write` | `read_id` | Close a blind read: its answers become ratings, and what they say of the judge is read. |
 | `blind_read_get` | `read` | `read_id` | Read one blind read: what was drawn, who has answered how far, and once closed what it found. |
 | `blind_reads_list` | `read` | `campaign_id?` | List the scope's blind reads, oldest first, or those drawn over one campaign. |
-| `label_queue_list` | `read` | `campaign_id?`, `run_ids?`, `read_id?`, `criteria?`, `limit?`, `offset?` | List the items a person should label next, blind: most judge disagreement first, or a read's order. |
+| `label_queue_list` | `read` | `campaign_id?`, `run_ids?`, `read_id?`, `rater?`, `criteria?`, `limit?`, `offset?` | List the items a person should label next, blind: most judge disagreement first, or a read's order. |
 | `label_queue_rate` | `write` | `campaign_id?`, `run_ids?`, `read_id?`, `handle`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?`, `draft_by?` | Record a person's label of one queue item, relayed by a caller the host attests for them. |
 | `claim_read_create` | `write` | `claim_criterion`, `campaign_id?`, `run_ids?`, `read_aspect?`, `questions?`, `stratify_by?`, `claim_items?`, `per_stratum?`, `read_name?` | Draw a claim read: graded claims drawn by the grader's verdict, for people to label blind. |
 | `claim_read_sheet` | `read` | `claim_read_id`, `rater?` | Read a claim read's sheet: each claim, its passage and the evidence shown, for a rater to label. |
@@ -1806,7 +1806,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `question` (on `campaign_update`) | `string` or `null` | The one question the campaign asks of its arms, in the operator's words: what would make a candidate the one to adopt. A decision rule is never written here; its clauses are floors. Empty asks none. |
 | `questions` | array of `'true'` \| `'grounded'` \| `'is_claim'` or `null` | What each item asks: true, grounded, is_claim. Omitted asks all three, grounded only where the grades read groundedness. |
 | `rated_at` | `string` or `null` | When the person gave the rating, ISO-8601 with an offset, not in the future; omitted is now and replaces their stored rating of the same thing. Dated, it replaces one given at the same time or earlier; one they gave later stands, and this call is refused (conflict, 409). |
-| `rater` | `string` or `null` | Whose progress to show (answered, next), as the host names them. |
+| `rater` | `string` or `null` | Whose progress to serve, as the host names them: on a sheet, what they answered and what is next; on the label queue, a blind read's items they have not answered. |
 | `rating_reason` | `string` | Why that score, in the rater's own words. |
 | `rating_source` | `string` | Where the person gave the rating, e.g. a blind read's id. |
 | `read_aspect` | `string` or `null` | One aspect of the campaign, by its label or the short name its page prints: the read is over that aspect's runs alone, so one template. Omitted is every run of the campaign. |
