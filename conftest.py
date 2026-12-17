@@ -26,6 +26,7 @@ when langchain-core flips the default in a future release.
 
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 import warnings
@@ -158,6 +159,23 @@ def _lazy_attributes_resolved_outside_any_freeze() -> None:
     _resolve_lazy_attributes()
 
 
+#: what a loaded library imports only at its first use, by that library: the HTTP clients' transports at the first client
+#: made, and the server's protocols at its first start
+_IMPORTED_AT_FIRST_USE: dict[str, tuple[str, ...]] = {
+    "httpx": ("httpcore",),
+    "httpx2": ("httpcore2",),
+    "uvicorn": ("uvicorn.protocols.http.auto", "uvicorn.protocols.websockets.auto", "uvicorn.lifespan.on"),
+}
+
+
+def _import_what_first_use_would() -> None:
+    """import what each loaded library of :data:`_IMPORTED_AT_FIRST_USE` would import at its first use."""
+    for library, modules in _IMPORTED_AT_FIRST_USE.items():
+        if library in sys.modules:
+            for module in modules:
+                importlib.import_module(module)
+
+
 def pytest_collection_finish(session: pytest.Session) -> None:
     """pay the process's one-time costs before its first test, so no test's loop turn or time bound carries them.
 
@@ -175,7 +193,10 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     - ``PIL.Image.init()``: Pillow imports every image plugin on the first open or save that needs one, ~29 ms
       (2026-11-26; 17 ms on a laptop's second run, 575 ms cold off disk);
     - one in-memory DuckDB connection: its first open, ~5 ms, ~1 ms over a later one (2026-11-26, a laptop);
-    - one pyarrow compute call: its kernel registry, 0.1-0.4 ms the first call, nothing after (2026-11-26, a laptop).
+    - one pyarrow compute call: its kernel registry, 0.1-0.4 ms the first call, nothing after (2026-11-26, a laptop);
+    - what the loaded HTTP client and server libraries import at first use (:func:`_import_what_first_use_would`): ~40
+      modules for the first ``httpx2.AsyncClient``, as many for uvicorn's first start, ~35 ms each on a laptop. The
+      client's held an mcp test's loop 0.37 s on a pool runner at load 124 of 18 CPUs (2026-12-17).
 
     Nothing is paid on a collect-only run, which runs no test.
 
@@ -186,6 +207,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     """
     if session.config.option.collectonly:
         return
+    _import_what_first_use_would()
     _resolve_lazy_attributes()
     resolve_lazy_names()
     # a datetime, not a string: freezegun parses a string by reading the clock, which testament counts against every

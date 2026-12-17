@@ -6,6 +6,51 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.97.1 -- 2026-12-17
+
+### nats: a change log read cut before its consumer answers says it ended early
+
+**Fixed** (CI, 2026-12-17). Nothing for a caller to change.
+
+- `NatsChangeLog.records_after` documents one error for a read it cannot finish, "ended early", naming how far it read
+  and why. A read whose connection the server cut before the create's answer arrived raised "could not be read"
+  instead. It raised either way; it now says the same thing.
+
+### tests: the HTTP libraries' first-use imports are paid at the session's start
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- The first `httpx2.AsyncClient` of a process, and uvicorn's first start, each import ~40 modules; they did so in one
+  turn of whichever test's event loop came first, which held it 0.37 s on an overloaded runner. The root conftest now
+  imports them before the first test, with the other costs paid once a process.
+
+### core: the L1 ledger's fold and evictions take turns with the event loop
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- `L1Ledger`: folding a large write's or eviction's keys into a table's recency ran on the ledger's own thread but kept
+  the interpreter lock through nearly all of it, so one tick of the event loop was 71-125 ms late on the slowest runner
+  while 100,000 keys left L1 (15-57 ms on a laptop). The fold's loops over rows now take turns (`LoopTurns`): 6-20 ms
+  on the same laptop, where the fold itself takes up to about 1.8x as long on its thread.
+- An eviction, which takes a tenth of the rows held when the budget is passed, takes turns too: with 1,000,000 rows
+  held one tick was 21 ms late on a laptop, now 11 ms (72 ms, now 11 ms, when the loop gets no turn but those given).
+
+### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
+
+**Fixed** (in since 0.96.7; a hub test saw rows evicted from one L1 table while another kept all of theirs). Nothing
+for a caller to change.
+
+- `L1Ledger.measure` set the scale of its per-row estimate to every `EVICTABLE` table's measured pages over the rows
+  the ledger held. An emptied table keeps a page per b-tree, so a process with many emptied tables and a few live
+  rows got a huge scale (2,500 emptied tables, ~10 MB, against an estimate of 259 bytes: 39,537), held until the next
+  measure 30 s later, and any small write then evicted the oldest rows of every L1 table down to 90% of the
+  allowance. The scale is now measured over the tables the ledger holds rows of, and only when those rows estimate at
+  least 64 KiB a table; otherwise the scale stays and the bytes measured past it are held as fixed overhead. Emptied
+  tables' pages are fixed overhead too.
+- The overhead counted the WAL's whole size beside the tables' pages, and dbstat counts a page still in the WAL in
+  its table: those pages were counted twice (the same repro: 131.8 MB of overhead beside 10.2 MB of tables in 1 MB of
+  database files). The overhead is now the store's files' bytes less its declared tables' pages.
+
 ## v0.97.0 -- 2026-12-16
 
 ### epoch, core: a change-log read of thousands of records and a copy's take of held files keep their per-record work off the loop

@@ -31,7 +31,10 @@ bytes decide, as before.
 
 **Bytes, estimated then measured.** A row's bytes are estimated on write from its serialized values; a thread
 measures each table's real pages (``dbstat``) every :data:`_MEASURE_SECONDS` and scales the estimate by what it
-found, so the hot path never touches the file system and the budget is held in real bytes.
+found, so the hot path never touches the file system and the budget is held in real bytes. The scale is measured
+over the tables the ledger holds rows of only, and only when those rows are enough to measure against; the pages of
+emptied tables, and the files' bytes beyond the tables (counted once: a page in the WAL is in its table's pages too),
+are a fixed part of the allowance (0.97.1, :meth:`L1Ledger.measure`).
 
 **The budget**: ``THREETEARS_L1_BUDGET_BYTES`` (the deploy config sets it from SIZING.md), else half the L1
 directory's file system (a memory-backed ``emptyDir`` is mounted at its ``sizeLimit``), said once in the log.
@@ -74,6 +77,7 @@ from threetears.core.eviction import (
     policy_declare,
     policies_declared,
 )
+from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, stepped
 from threetears.core.packed_keys import NO_KEYS, key_text, packed, parts_of, texts
 from threetears.observe import BuildOnce, FrozenWeakValues, contain, get_logger
 
@@ -100,6 +104,10 @@ _EVICT_TO: Final = 0.9
 #: an estimate's fixed cost per row (SQLite's record header, cell pointer and the key's index entry, roughly) until
 #: the first measure scales it
 _ROW_OVERHEAD: Final = 48
+#: a measure rescales only when the rows the ledger holds estimate at least this many bytes per table measured:
+#: each table's b-trees hold a page however few rows (its own and each index's root, a last page partly filled), so
+#: under about 16 pages of rows a table that fixed floor, not the rows, is most of what dbstat measures
+_SCALE_FLOOR_PER_TABLE: Final = 64 * 1024
 _TIER: Final = Tier.L1.value
 #: rows of a write checked against the budget at a time, so a big batch evicts as it crosses it, as one row would
 _SLICE_ROWS: Final = 256
@@ -224,8 +232,8 @@ class _Store(Protocol):
         """each table's declared policy."""
         ...
 
-    def side_bytes(self) -> int:
-        """the bytes the store holds beside its tables (the WAL)."""
+    def file_bytes(self) -> int:
+        """the bytes of the store's files (the database, its WAL and the WAL's index)."""
         ...
 
 
@@ -360,6 +368,13 @@ def _folded(table: _Table) -> _Table:
     rest in order of use. Columns are copied in slices (C); the loops are over the hand-offs' rows and one pass over
     the held keys' texts.
 
+    Every loop over rows takes turns (:class:`LoopTurns`; a sleep, since the ledger's thread serves the whole process
+    and knows no one loop). Why: a fold of 100,000 keys is 40 ms of Python on an M-series laptop and 120-130 ms on the
+    CI pool's slowest Linux runner, and with none the event loop waited for the interpreter lock through nearly all of
+    it: each system call in a loop's turn (its select, its wake-up pipe's reads) lets the lock go, and the fold took it
+    back for another 5 ms switch interval every time. One tick of the loop was 71-125 ms late in 12 runs of 12 on that
+    runner while 100,000 keys left L1. The garbage collector had no part in it: no pass ran over 3 ms.
+
     :param table: the table
     :ptype table: _Table
     :return: the table, folded
@@ -367,10 +382,12 @@ def _folded(table: _Table) -> _Table:
     """
     if not table.pending:
         return table
+    turns = LoopTurns()
     # function-local: each named key's latest use, (bytes, tick, order); _TOUCH waits for the held row's bytes
     latest: dict[str, tuple[int, float, int]] = {}
     for batch in table.pending:
-        for text, size, tick, seq in zip(texts(batch.texts), batch.sizes, batch.ticks, batch.seqs, strict=True):
+        uses = zip(texts(batch.texts), batch.sizes, batch.ticks, batch.seqs, strict=True)
+        for text, size, tick, seq in stepped(uses, turns):
             if size != _TOUCH:
                 latest[text] = (size, tick, seq)
                 continue
@@ -381,34 +398,40 @@ def _folded(table: _Table) -> _Table:
                 latest[text] = (before[0], tick, seq)
     held = table.held
     names = texts(held.texts)
-    cuts = [row for row, text in enumerate(names) if text in latest]
+    cuts = [row for row, text in stepped(enumerate(names), turns) if text in latest]
     kept: list[str] = []
     sizes, ticks, seqs = array("q"), array("d"), array("q")
     start = 0
-    for cut in [*cuts, len(names)]:
+    for cut in stepped([*cuts, len(names)], turns):
         kept += names[start:cut]
         sizes += held.sizes[start:cut]
         ticks += held.ticks[start:cut]
         seqs += held.seqs[start:cut]
         start = cut + 1
-    for cut in cuts:
+    for cut in stepped(cuts, turns):
         use = latest[names[cut]]
         if use[0] == _TOUCH:
             latest[names[cut]] = (held.sizes[cut], use[1], use[2])
     # the hand-offs' rows are in order of use already: each key follows the rest at its latest use (a walk, never a
     # sort, which would hold the GIL in C for the whole of it)
     for batch in table.pending:
-        for text, seq in zip(texts(batch.texts), batch.seqs, strict=True):
+        for text, seq in stepped(zip(texts(batch.texts), batch.seqs, strict=True), turns):
             use = latest[text]
             if use[2] == seq and use[0] >= 0:
                 kept.append(text)
                 sizes.append(use[0])
                 ticks.append(use[1])
                 seqs.append(seq)
+    # each a C call over every row kept, which no turn can cut
+    turns.take()
+    estimated = sum(sizes)
+    turns.take()
+    folded = packed(kept)
+    turns.take()
     return replace(
         table,
-        held=_Rows(packed(kept), sizes, ticks, seqs),
-        estimated=sum(sizes),
+        held=_Rows(folded, sizes, ticks, seqs),
+        estimated=estimated,
         pending=(),
         pending_rows=0,
         unsettled=0,
@@ -764,6 +787,10 @@ class L1Ledger:
         """pick the least recent rows past the allowance across the (folded) tables, in order of use, taking them out
         of the recency.
 
+        The pick takes turns with the event loop, as the fold does (:func:`_folded`): an eviction goes down to
+        :data:`_EVICT_TO` of the allowance, so one pass can pick a tenth of every row held, 100,000 of 1,000,000,
+        which is 41 ms of Python on an M-series laptop.
+
         :return: each table's victims: the table, their key texts, their estimated bytes, the last one's last use
         :rtype: list[tuple[_Table, list[str], int, float]]
         """
@@ -778,7 +805,11 @@ class L1Ledger:
         fronts = [0] * len(keys)
         estimated = self._estimated
         last = (-1, 0.0)
+        turns, picked = LoopTurns(), 0
         while estimated > target:
+            picked += 1
+            if picked % STEP_ITEMS == 0:
+                turns.take()
             oldest = -1
             for at, held in enumerate(rows):
                 if fronts[at] < len(held) and (oldest < 0 or held.seqs[fronts[at]] < rows[oldest].seqs[fronts[oldest]]):
@@ -795,11 +826,18 @@ class L1Ledger:
             if not taken:
                 continue
             table, held = tables[key], rows[at]
+            # each a C call over the table's rows, which no turn can cut: one after another they were one stretch
+            turns.take()
             names = texts(held.texts)
+            turns.take()
             freed = sum(held.sizes[:taken])
+            left = names[taken:]
+            turns.take()
+            remaining = packed(left)
+            turns.take()
             tables[key] = replace(
                 table,
-                held=_Rows(packed(names[taken:]), held.sizes[taken:], held.ticks[taken:], held.seqs[taken:]),
+                held=_Rows(remaining, held.sizes[taken:], held.ticks[taken:], held.seqs[taken:]),
                 estimated=table.estimated - freed,
             )
             victims.append((table, names[:taken], freed, last[1] if last[0] == at else held.ticks[taken - 1]))
@@ -811,19 +849,21 @@ class L1Ledger:
         return victims
 
     def _evict(self, victims: list[tuple[_Table, list[str], int, float]]) -> None:
-        """delete the victims' rows, a table at a time, on the ledger's thread; count them.
+        """delete the victims' rows, a table at a time, on the ledger's thread; count them. Their keys are made from
+        their texts in turns with the event loop (:meth:`_over_budget`'s why; 22 ms for 100,000 on the same laptop).
 
         :param victims: from :meth:`_over_budget`
         :ptype victims: list[tuple[_Table, list[str], int, float]]
         :return: nothing
         :rtype: None
         """
+        turns = LoopTurns()
         for table, names, size, _tick in victims:
             store = table.store()
             if store is None:
                 continue
             try:
-                store.evict_keys(table.name, [_key_of(text) for text in names])
+                store.evict_keys(table.name, [_key_of(text) for text in stepped(names, turns)])
             except Exception as exc:  # noqa: BLE001  # NOSILENT: a failed eviction leaves rows cached, a miss later at worst; said
                 contain(exc, log=log, what=f"L1 eviction of {table.name} failed; its rows stay cached")
                 continue
@@ -859,24 +899,50 @@ class L1Ledger:
         :rtype: dict[str, int]
         """
         self._settle()
+        self._fold_all()
         kept = evictable = overhead = 0
+        # the scale is measured over the tables the ledger holds rows of only (their pages against their estimate);
+        # an EVICTABLE table it holds none of (emptied by deletes, or not yet written through it) keeps a page per
+        # b-tree however empty, which no eviction frees: those bytes are a fixed part of the allowance, like overhead.
+        # 0.97.0 scaled every EVICTABLE table's pages by the rows held: 2,500 emptied tables (~10 MB) against an
+        # estimate of 259 bytes made a scale of 39,537, held 30 s, so a 125 KB write evicted down to 90% of a 3.9 GiB
+        # budget, across every table of the process
+        scaled = unheld = 0
+        held_estimate = held_tables = 0
         for store in list(self._stores.values()):
             policies = store.table_policies()
             measured = store.table_bytes()
+            declared_bytes = 0
             for table, size in measured.items():
                 declared = policies.get(table)
                 if declared is None:
-                    overhead += size  # SQLite's own schema pages, a raw table's shadow tables
-                    continue
+                    continue  # SQLite's own schema pages, a raw table's shadow tables: in the files' overhead below
+                declared_bytes += size
                 if declared.policy is Policy.KEEP:
                     kept += size
+                    continue
+                evictable += size
+                recency = self._tables.get((id(store), table))
+                if recency is None or recency.estimated <= 0:
+                    unheld += size
                 else:
-                    evictable += size
-            overhead += store.side_bytes()
-        self._fold_all()
-        self._kept, self._overhead = kept, overhead
-        if self._estimated > 0 and evictable > 0:
-            self._scale = evictable / self._estimated
+                    scaled += size
+                    held_estimate += recency.estimated
+                    held_tables += 1
+            # the files' bytes once: dbstat counts a page still in the WAL in its table, so the WAL's size beside
+            # the tables counted it twice (the repro: 131.8 MB of WAL counted as overhead beside 10.2 MB of tables,
+            # in 1 MB of database files). What the files hold beyond the declared tables (the WAL's older frames,
+            # its index, free pages, SQLite's schema, undeclared tables) is the overhead
+            overhead += max(0, store.file_bytes() - declared_bytes)
+        self._kept = kept
+        if held_tables and held_estimate >= _SCALE_FLOOR_PER_TABLE * held_tables:
+            self._scale = scaled / held_estimate
+            self._overhead = overhead + unheld
+        else:
+            # too few bytes to measure a scale against (each table's last pages and its indexes' roots are most of
+            # it): the scale stays, and what the pages measure past the scaled estimate is held fixed, so the budget
+            # still holds real bytes without one row's share of a page passing to every later row
+            self._overhead = overhead + unheld + max(0, round(scaled - held_estimate * self._scale))
         failed = self._budget is not None and kept > self._budget
         victims = self._over_budget()
         if failed and not self._sizing_failed:

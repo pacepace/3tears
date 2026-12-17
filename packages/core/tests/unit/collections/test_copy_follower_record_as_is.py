@@ -13,6 +13,7 @@ tests are those real follower passes wrote (``record_world``); the jobs run thro
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -275,7 +276,9 @@ async def test_five_keys_against_the_large_table_read_five_keys_record_entries_a
         (check,) = checks
         assert from_ipc(check[4]).num_rows == 5
         assert from_ipc(check[11]).num_rows == 5
-        held = world.version().rows[RESULTS]
+        # on a thread: the test's own read of every row into Python, not the copy's work; at twice this table's rows it
+        # held the loop 0.25 s in one turn, the loop-stall guard's limit
+        held = (await asyncio.to_thread(world.version)).rows[RESULTS]
         assert not [geo for geo in range(0, 1_000, 200) if ("S00", geo) in held], "a late older upsert landed"
         assert len(held) == 100_000 - 1_000
     finally:

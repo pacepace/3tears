@@ -14,6 +14,7 @@ writes name the write set of an upsert, so none of them is whole. A support modu
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -265,7 +266,20 @@ class LargeRecordWorld(RecordWorld):
         self.per_state = per_state
 
     async def started(self) -> LargeRecordWorld:
-        """the large full published on the volume at ``FULL_VERSION``, and the copy started from it and current."""
+        """the large full published on the volume at ``FULL_VERSION``, and the copy started from it and current.
+
+        The full is made and published on a thread: it is the test's own setup (the writer's work, which the copy under
+        test never does), and 100,000 rows of it, made, fingerprinted, written and synced in one turn, were 0.30 s of
+        the loop's CPU on a busy laptop, half of it ``rows_fingerprint``, past the loop-stall guard's 0.25 s."""
+        await asyncio.to_thread(self._publish_full)
+        self.follower.register()
+        await self.shared.started()
+        await self.follower.start()
+        await self.caught_up()
+        return self
+
+    def _publish_full(self) -> None:
+        """the large full's part files and manifest written to the volume; blocking (:meth:`started`)."""
         rows = _large_rows(self.per_state)
         tables = {}
         for name in (RESULTS, TALLIES):
@@ -282,8 +296,3 @@ class LargeRecordWorld(RecordWorld):
             )
             tables[name] = FullTable(version=FULL_VERSION, parts=parts)
         publish_full_manifest(self.volume, term=1, tables=tables)
-        self.follower.register()
-        await self.shared.started()
-        await self.follower.start()
-        await self.caught_up()
-        return self
