@@ -894,8 +894,15 @@ def _counting_uuid(calls: list[str]) -> type[UUID]:
 class TestAGrantCheckCostsAKeyNotTheGrants:
     """allows() runs on EVERY request: what it costs must not grow with the grants held or how long they changed."""
 
+    @pytest.fixture
+    def rows(self) -> list[dict[str, Any]]:
+        """the 20,000 grant rows, made in a sync fixture, outside the event loop: their 40,000 uuid4 took 42 ms of
+        CPU (markpace-mbp, 2026-12-16), and made in the test's body they and the fill were one turn of ~70 ms, past
+        the loop-stall guard's limit on a loaded pool runner (the 0.97.0 release run)."""
+        return [_row(uuid4(), f"tool.{each % 50}") for each in range(_REAL_GRANTS)]
+
     @pytest.mark.asyncio
-    async def test_a_grant_check_at_20000_grants_reads_a_bounded_path(self) -> None:
+    async def test_a_grant_check_at_20000_grants_reads_a_bounded_path(self, rows: list[dict[str, Any]]) -> None:
         """Flips if a check of a principal, its groups and its roles at 20,000 grants, 2,000 of them changed by key,
         hashes the key more than once a lookup or compares it anywhere but where it is found: one hash finds its leaf
         and the leaf's dict reuses it (a tuple keeps its hash, Python 3.14), one comparison confirms the hit. A sorted
@@ -903,7 +910,6 @@ class TestAGrantCheckCostsAKeyNotTheGrants:
         0.28 us at 20,000 grants (2026-12-03). Counted, not timed: the measured CPU numbers are in the why-comment at
         the authorizer's maps. (The logged map before 0.96.6 walked a dict a chunk on the tuple's kept hash, which
         this count cannot see; its growth is held by frozen_state's test_a_hashed_map_keeps_only_its_live_keys_*.)"""
-        rows = [_row(uuid4(), f"tool.{each % 50}") for each in range(_REAL_GRANTS)]
         moved_to = uuid4()
         changed = [row["grant_id"] for row in rows[:_CHANGED_GRANTS]]
         kept = {grant_id for grant_id in changed[: _CHANGED_GRANTS // 2]}
