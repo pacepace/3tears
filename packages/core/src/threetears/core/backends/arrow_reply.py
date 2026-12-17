@@ -51,6 +51,7 @@ __all__ = [
     "flag_type",
     "without_counted",
     "without_full_groups",
+    "without_running",
     "arrow_schema_text",
     "l3_fetch_arrow",
     "read_reply",
@@ -337,6 +338,22 @@ def without_counted(table: Any, column: str) -> tuple[Any, int]:
     """
     total = pc.sum(table.column(column)).as_py()
     return table.drop_columns([column]), int(total or 0)
+
+
+def without_running(table: Any, column: str) -> tuple[Any, int]:
+    """``table`` without the running count ``column`` a statement answered beside its rows, and that column's largest
+    value: the rows the statement read through its last row (``threetears.interfaces.keyed.keys.NEWEST_READ``; Arrow's
+    own max, no value made a Python object).
+
+    :param table: the rows read
+    :ptype table: pyarrow.Table
+    :param column: the running count's column
+    :ptype column: str
+    :return: the rows without it, and its largest value (0 for no rows)
+    :rtype: tuple[pyarrow.Table, int]
+    """
+    most = pc.max(table.column(column)).as_py() if table.num_rows else None
+    return table.drop_columns([column]), int(most or 0)
 
 
 def without_full_groups(table: Any, columns: Sequence[str], at_least: int) -> tuple[Any, Any]:

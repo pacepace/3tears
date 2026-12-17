@@ -4,8 +4,8 @@ The SQLite L1 refuses a table with no policy (``EVICTABLE`` or ``KEEP``, with wh
 startup. This holds it before then: every ``TableSchema(...)`` and SQLAlchemy ``Table(...)`` in a package's source
 names its policy (``l1_eviction=`` / ``info={L1_EVICTION_INFO: ...}``), and the policies are listed in
 ``_l1_table_policies.txt``, so a new table, or a table whose policy changes, shows in review with its reason
-(Pace, 2026-11-15: "some tables can't be LRU'd": the policy decides by what the table is doing). A table a call names
-by a variable (a factory's) is listed by the variable.
+(Pace, 2026-11-15: some tables cannot be evicted, so the policy decides by what the table is doing).
+A table a call names by a variable (a factory's) is listed by the variable.
 """
 
 from __future__ import annotations

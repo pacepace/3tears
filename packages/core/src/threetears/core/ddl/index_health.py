@@ -32,6 +32,7 @@ from threetears.core.declared import whole_read
 from threetears.core.ddl.session import ConnectionSession
 from threetears.core.sql_fragments import quote_identifier
 from threetears.observe import get_logger
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "IndexDuplicateKeysError",
@@ -105,7 +106,7 @@ class UnusableIndex:
     key_terms: tuple[str, ...]
 
 
-class IndexDuplicateKeysError(RuntimeError):
+class IndexDuplicateKeysError(PicklesWhole, RuntimeError):
     """a unique index cannot be built again: its table holds duplicate keys under its predicate.
 
     :ivar index: the index

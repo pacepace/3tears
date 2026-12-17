@@ -9,6 +9,7 @@ hashed about 36 times in one start.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import os
@@ -40,6 +41,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     take_segment,
     write_full_part,
 )
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 _KEY = ("state", "run_id", "geo_id")
 _RUNS = 6
@@ -129,9 +131,9 @@ def test_a_start_hashes_each_part_once_and_reverifies_a_part_replaced_between_st
     part replaced on disk since (a new file at its path, or its bytes rewritten in place with their write time put
     back), without verifying it in full."""
     part = write_full_part(tmp_path, _TABLE.name, "state:AK", _rows("AK", "1"), "inc:1", key=_KEY)
-    path = tmp_path / part.file
+    path = tmp_path / part.whole_file
     hashed = _hashes(monkeypatch)
-    plain, runs = part_runs_job(str(path), part.rows, _KEY, "run_id", "at")
+    plain, runs = as_the_pool(part_runs_job, str(path), part.rows, _KEY, "run_id", "at")
     assert plain is not None and runs is not None
     checked = delta_files.CheckedFile.from_plain(plain)
     assert len(hashed) == 1, f"the plan's job hashes the part once, not {len(hashed)} times"
@@ -143,7 +145,7 @@ def test_a_start_hashes_each_part_once_and_reverifies_a_part_replaced_between_st
 
     # replaced between steps: a new file renamed onto its path (a writer's rename, a new inode)
     other = write_full_part(tmp_path, _TABLE.name, "state:AK", _rows("AK", "2"), "inc:2", key=_KEY)
-    os.replace(tmp_path / other.file, path)
+    os.replace(tmp_path / other.whole_file, path)
     read = _step(path, part.rows, [0], [_RUN_ROWS], checked)
     assert len(hashed) == 2, "a part replaced on disk since its plan verified it is verified again"
     assert read.column("estimate").to_pylist() == ["2"] * _RUN_ROWS, "the step reads the file on disk now"
@@ -197,16 +199,19 @@ async def test_a_starts_plan_carries_each_parts_identity_to_every_step(
     """Flips if a start's plan (``VolumeFulls.part_plan``) does not carry the part as its job verified it to each step
     it stages (``VolumeFulls.stage_segment``), so the steps' reads hash every part again: over two states' parts and a
     step bound that cuts every part into several steps, the start hashes each part once."""
-    parts = [
-        write_full_part(tmp_path, _TABLE.name, f"state:{state}", _rows(state, "1"), "inc:1", key=_KEY)
-        for state in ("AK", "AL")
-    ]
+    # the writer's part files are written in a thread, off the loop the stall guard watches
+    parts = await asyncio.to_thread(
+        lambda: [
+            write_full_part(tmp_path, _TABLE.name, f"state:{state}", _rows(state, "1"), "inc:1", key=_KEY)
+            for state in ("AK", "AL")
+        ]
+    )
     fulls = VolumeFulls(tmp_path, [_TABLE], poll_seconds=0.05)
     hashed = _hashes(monkeypatch)
 
     async def part_runs(table: FollowedTable, part: FullPart, path: Path) -> tuple[Any, Any]:
         assert table.runs is not None
-        plain, found = part_runs_job(str(path), part.rows, tuple(table.key), *table.runs)
+        plain, found = as_the_pool(part_runs_job, str(path), part.rows, tuple(table.key), *table.runs)
         checked = None if plain is None else delta_files.CheckedFile.from_plain(plain)
         return checked, None if found is None else pa.ipc.open_stream(found).read_all()
 
@@ -237,7 +242,7 @@ async def test_a_starts_plan_carries_a_part_whose_inode_is_above_the_signed_rang
 
     async def part_runs(table: FollowedTable, part: FullPart, path: Path) -> tuple[Any, Any]:
         assert table.runs is not None
-        plain, found = part_runs_job(str(path), part.rows, tuple(table.key), *table.runs)
+        plain, found = as_the_pool(part_runs_job, str(path), part.rows, tuple(table.key), *table.runs)
         assert plain is not None and found is not None
         checked = dataclasses.replace(delta_files.CheckedFile.from_plain(plain), inode=high, device=high - 1)
         return checked, pa.ipc.open_stream(found).read_all()

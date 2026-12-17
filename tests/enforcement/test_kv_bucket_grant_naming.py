@@ -45,9 +45,11 @@ in this repository and can therefore be compared to each other.
 
 from __future__ import annotations
 
+import inspect
 from typing import TypedDict
 
 import pytest
+from threetears.core.coordination.parked_writes import ParkedWrites
 from threetears.nats.subject_permissions import Principal, PrincipalPermissions, build_permissions, kv_bucket_names
 
 #: Stand-in namespace, visually distinct from any bucket suffix so a mis-slice reads
@@ -174,6 +176,20 @@ def test_the_epoch_bucket_the_pods_are_granted_is_the_one_epochclient_opens() ->
             f"and bump from this principal would block to its deadline and read as an "
             f"unreachable broker."
         )
+
+
+def test_the_hub_is_granted_the_parked_writes_bucket_parkedwrites_declares() -> None:
+    """The hub's parked-writes grant and the bucket ``ParkedWrites`` declares by default must agree.
+
+    Read out of the class's own default rather than restated, as the registry's catalog pair is: a grant naming
+    another bucket would leave every park blocking to its deadline, each counted lost.
+    """
+    default = inspect.signature(ParkedWrites.__init__).parameters["bucket_name"].default
+    granted = kv_bucket_names(build_permissions(Principal.HUB, conn_id="conn-1"))
+    assert f"{_NAMESPACE}-{default}" in granted, (
+        f"the hub is not granted the parked-writes bucket ParkedWrites declares ('{_NAMESPACE}-{default}'); "
+        f"it holds {list(granted)}."
+    )
 
 
 def test_no_pod_is_granted_the_bucket_the_checkpointer_l2_defaults_to() -> None:

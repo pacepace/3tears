@@ -141,6 +141,49 @@ class TestTheBudget:
         assert ledger.status()["evictable_bytes"] == estimated
         backend.reset()
 
+    def test_emptied_tables_never_scale_a_small_write_past_a_budget_it_is_far_under(self, tmp_path: Path) -> None:
+        """0.97.0: a measure set the scale to every EVICTABLE table's pages over the rows the ledger holds, so a
+        process with many emptied tables (a page each, however empty) and a few live rows had a scale in the
+        thousands until the next measure, and a small write 'passed' a budget it was nowhere near. The hub saw rows
+        evicted from one table while another kept all of theirs (a 3.9 GiB budget, 2,500 emptied tables ~10 MB
+        against an estimate of 259 bytes: scale 39,537)."""
+        emptied = [f"lru_emptied_{uuid.uuid4().hex[:6]}_{i:03d}" for i in range(200)]
+        metadata = _metadata()
+        for name in emptied:
+            Table(
+                name,
+                metadata,
+                Column("id", String, primary_key=True),
+                Column("body", String),
+                info={L1_EVICTION_INFO: _CACHED},
+            )
+        budget = 8 << 20
+        ledger = L1Ledger(budget, thread=False)
+        backend = SQLiteBackend(db_name=f"lru_{uuid.uuid4().hex[:8]}", directory=tmp_path, budget=ledger)
+        backend.initialize(metadata)
+        for name in emptied:
+            backend.upsert_many(name, [{"id": f"e{i}", "body": _BODY} for i in range(5)])
+            backend.delete_many_by_id(name, [f"e{i}" for i in range(5)])
+        _fill(backend, "lru_cached", ["live"])
+        ledger.measure()
+        keys = [f"k{i:03d}" for i in range(100)]
+        backend.upsert_many("lru_cached", [{"id": key, "body": _BODY} for key in keys])
+        ledger.drain(fold=True)
+        assert _held(backend, "lru_cached", ["live", *keys]) == ["live", *keys], "a write far under budget evicted"
+        assert ledger.status()["evictable_bytes"] < budget // 20, ledger.status()
+        backend.reset()
+
+    def test_the_measured_parts_count_the_files_bytes_once(self, tmp_path: Path) -> None:
+        """a table's pages not yet checkpointed are in the WAL: dbstat counts them in the table, and the WAL's own
+        bytes counted them again as overhead (the 0.97.0 repro: 131.8 MB of overhead beside 10.2 MB of tables in
+        1 MB of database files). What the measure holds against the budget is the files' bytes, once."""
+        backend, ledger = _backend(tmp_path, 1 << 30)
+        for chunk in range(20):
+            backend.upsert_many("lru_cached", [{"id": f"r{chunk}-{i}", "body": _BODY} for i in range(50)])
+        parts = ledger.measure()
+        assert sum(parts.values()) <= backend.file_bytes(), (parts, backend.file_bytes())
+        backend.reset()
+
     @pytest.mark.loop_timing
     def test_a_read_pays_little_for_its_recency(self, tmp_path: Path) -> None:
         """a hit moves its key in memory, under a lock it never waits for: no write, no file-system call."""

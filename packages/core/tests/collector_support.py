@@ -1,0 +1,42 @@
+"""a test's setup that builds millions of Python objects on a thread pays the garbage collector's walk of them there, never
+on the event loop (:func:`collected_where_built`).
+
+Why: an automatic collection runs on whichever thread's allocation crosses its threshold, and a full one walks every
+object the collector tracks. A setup that builds a stand-in log of change records on a thread (a ``ChangedRow`` a key,
+a pydantic model: itself, a dict, a list and a set) leaves millions of them: 2.4 million at 600,000 keys, 3.6 million
+at 1,100,000, a full walk 0.16 s and 0.33 s (2026-12-17, Python 3.14.9, an M-series laptop). The build thread paid
+most of those walks, but not all: one ran on the loop, from a task's step the build's end woke (0.341 s of loop-thread
+CPU in ``call_soon``) or from a pass's turn while the build ran beside the copy's 10 ms file polls (0.310 s in
+``text_key_batch``, 0.290 s in ``_take_files_of``), past the stall guard's 0.25 s, on PR 1583's CI and before it, while
+those turns spend 20-40 ms of their own. That walk is the setup's cost, as the guard's own ``gc.freeze`` before each
+test makes an earlier test's heap: :func:`collected_where_built` keeps every automatic collection off while the block
+builds (so none can land on the loop, whichever thread allocates), then walks what it built once, on the block's
+thread, and starts the counters from zero, so a later full collection needs a quarter of the heap new.
+"""
+
+from __future__ import annotations
+
+import gc
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+
+@contextmanager
+def collected_where_built() -> Iterator[None]:
+    """automatic collection off while the block runs, then one full collection on the block's thread as it ends.
+
+    Run it on the thread that builds (inside the function given to ``asyncio.to_thread``), never on the loop: the
+    collection it ends with walks the whole heap. The collector is put back as it was, the block raising or not.
+
+    :return: a context manager; the block's objects walked once as it ends
+    :rtype: Iterator[None]
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        # collected before it is enabled again: enabled first, the loop's next allocation could start the walk there
+        gc.collect()
+        if was_enabled:
+            gc.enable()

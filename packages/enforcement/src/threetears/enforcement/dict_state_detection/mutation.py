@@ -37,6 +37,16 @@ The widened walk (``widened=True``; Pace's ruling of 2026-11-24, opt-in per repo
   through a name bound to it or to an entry of it; reported as ``(module).NAME``. A constant built at import and never
   changed after stays fine.
 
+Every walk, narrow or widened, also closes gap (e): state reached through an object's attribute dict. A value read out
+of ``x.__dict__`` or ``vars(x)`` (``x.__dict__.setdefault(k, {})``, ``x.__dict__[k]``, ``x.__dict__.get(k)``,
+``vars(x)[k]``, ``vars(x).setdefault(k, [])``; through a name bound to the attribute dict too) is the attribute ``k``
+of ``x`` -- an application's ``request.app.state``, a module, any object another coroutine or thread reaches -- and is
+refused when it, an entry of it, or a name bound to either is changed in place, in any function: a method, or a
+module-level function in a module with no other shared state. Reported as ``(x.__dict__).k``. What stays fine:
+reading the attribute dict, building a new value from it (``dict(x.__dict__)``, ``{**vars(x)}``, ``.copy()``), a
+local container never read out of one, and setting an attribute through it (``x.__dict__[k] = v``,
+``x.__dict__.setdefault(k, v)``, ``vars(x).update(...)``), which replaces the attribute whole as ``setattr`` does.
+
 An ``asyncio.Queue`` (the approved hand-off between coroutines, Pace 2026-11-23) is no container here: ``put_nowait``
 / ``get_nowait`` on one hand an item over, in order, behind whatever bound its owner keeps, so a FIFO hand-off holds
 one rather than a deque it pops.
@@ -53,17 +63,11 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 
-from threetears.enforcement.common import Violation, iter_python_files, parse_python_file, relative_posix_path
-from threetears.enforcement.dict_state_detection.call_scope import call_scoped_classes
+from threetears.enforcement.common import Violation, relative_posix_path
+from threetears.enforcement.dict_state_detection.walked import WalkedTrees
 from threetears.enforcement.dict_state_detection.config import DictStateAllowlistEntry
 
-__all__ = [
-    "find_mutated_state_violations",
-    "find_serving_state_violations",
-    "find_stale_immutable_debts",
-    "is_non_serving",
-    "without_call_scoped",
-]
+__all__ = ["find_mutated_state_violations", "find_stale_immutable_debts", "is_non_serving", "without_call_scoped"]
 
 _CATEGORY = "dict_state_detection.mutated_in_place"
 _STALE_CATEGORY = "dict_state_detection.stale_immutable_debt"
@@ -125,6 +129,10 @@ _MODULE_HOLDER = "(module)"
 
 #: the reads that hand back an entry of a dict (bound to a name, a change of the name is a change of the entry)
 _ENTRY_READS: frozenset[str] = frozenset({"get", "setdefault"})
+
+#: gap (e): what a name bound to an object's attribute dict itself (``ns = x.__dict__``) is held as among a function's
+#: aliases: never state of its own (``ns[k] = v`` sets an attribute whole), only where an attribute is read from
+_ATTRIBUTE_DICT = "(attribute dict)"
 
 
 @dataclass(frozen=True)
@@ -336,6 +344,67 @@ def _class_fields(cls: ast.ClassDef, rules: _Rules) -> frozenset[str]:
     return frozenset(found)
 
 
+def _attribute_dict(node: ast.expr, aliases: dict[str, str]) -> str | None:
+    """gap (e): the object whose attribute dict ``node`` is (``x`` of ``x.__dict__`` / ``vars(x)``, or of a name bound
+    to one), as source text; None for anything else.
+
+    :param node: the expression
+    :ptype node: ast.expr
+    :param aliases: the function's names bound to state or to an attribute dict
+    :ptype aliases: dict[str, str]
+    :return: the object's source text
+    :rtype: str | None
+    """
+    found: str | None = None
+    if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+        found = ast.unparse(node.value)
+    elif (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "vars"
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        found = ast.unparse(node.args[0])
+    elif isinstance(node, ast.Name) and aliases.get(node.id, "").startswith(f"{_ATTRIBUTE_DICT}:"):
+        found = aliases[node.id].removeprefix(f"{_ATTRIBUTE_DICT}:")
+    return found
+
+
+def _attribute_read(node: ast.expr, aliases: dict[str, str]) -> str | None:
+    """gap (e): the attribute ``node`` reads out of an object's attribute dict, or of an entry of it, as
+    ``(x.__dict__).k``: ``x.__dict__[k]``, ``x.__dict__.get(k)``, ``x.__dict__.setdefault(k, ...)`` (``vars(x)`` the
+    same), and ``...[j]`` beneath one. None for anything else, the attribute dict itself among them.
+
+    :param node: the expression
+    :ptype node: ast.expr
+    :param aliases: the function's names bound to state or to an attribute dict
+    :ptype aliases: dict[str, str]
+    :return: the attribute, or None
+    :rtype: str | None
+    """
+    found: str | None = None
+    current: ast.expr | None = node
+    while found is None and current is not None:
+        holder: str | None = None
+        key: ast.expr | None = None
+        if isinstance(current, ast.Subscript):
+            holder, key = _attribute_dict(current.value, aliases), current.slice
+        elif (
+            isinstance(current, ast.Call)
+            and isinstance(current.func, ast.Attribute)
+            and current.func.attr in _ENTRY_READS
+            and current.args
+        ):
+            holder, key = _attribute_dict(current.func.value, aliases), current.args[0]
+        if holder is not None and key is not None:
+            name = key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else ast.unparse(key)
+            found = f"({holder}.__dict__).{name}"
+        # an entry beneath an attribute read is the attribute changed: walk out through the subscripts
+        current = current.value if isinstance(current, ast.Subscript) else None
+    return found
+
+
 def _reached(node: ast.expr, scope: _Scope, aliases: dict[str, str], rules: _Rules) -> str | None:
     """the state ``node`` is, or is an entry of (through subscripts, or a name bound to either), as ``Class.attr``.
 
@@ -350,23 +419,21 @@ def _reached(node: ast.expr, scope: _Scope, aliases: dict[str, str], rules: _Rul
     :return: the state's ``Class.attr``, or None
     :rtype: str | None
     """
+    found = _attribute_read(node, aliases)
     while isinstance(node, ast.Subscript):
         node = node.value
-    if isinstance(node, ast.Name):
-        if node.id in aliases:
-            return aliases[node.id]
-        return f"{_MODULE_HOLDER}.{node.id}" if node.id in scope.module else None
-    if not isinstance(node, ast.Attribute):
-        return None
-    if isinstance(node.value, ast.Name) and node.value.id in rules.receivers:
-        name = _receiver_attr(node, rules)
-        if name is not None and name in scope.own:
-            return f"{scope.owner}.{name}"
-        return None
-    for attr, holders in scope.shared:
-        if attr == node.attr:
-            return f"{holders}.{attr}"
-    return None
+    if found is None and isinstance(node, ast.Name):
+        if node.id in aliases and not aliases[node.id].startswith(_ATTRIBUTE_DICT):
+            found = aliases[node.id]
+        elif node.id in scope.module:
+            found = f"{_MODULE_HOLDER}.{node.id}"
+    elif found is None and isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name) and node.value.id in rules.receivers:
+            name = _receiver_attr(node, rules)
+            found = f"{scope.owner}.{name}" if name is not None and name in scope.own else None
+        else:
+            found = next((f"{holders}.{attr}" for attr, holders in scope.shared if attr == node.attr), None)
+    return found
 
 
 def _entry_of(node: ast.expr, scope: _Scope, aliases: dict[str, str], rules: _Rules) -> str | None:
@@ -383,9 +450,13 @@ def _entry_of(node: ast.expr, scope: _Scope, aliases: dict[str, str], rules: _Ru
     :return: the state's ``Class.attr``, or None
     :rtype: str | None
     """
+    found: str | None = None
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _ENTRY_READS:
-        return _reached(node.func.value, scope, aliases, rules)
-    return _reached(node, scope, aliases, rules)
+        found = _reached(node.func.value, scope, aliases, rules)
+    if found is None:
+        # gap (e): ``x.__dict__.setdefault(k, {})`` is no state's entry, it is the attribute ``k`` itself
+        found = _reached(node, scope, aliases, rules)
+    return found
 
 
 def _changed(stmt: ast.AST, scope: _Scope, aliases: dict[str, str], rules: _Rules) -> str | None:
@@ -404,16 +475,20 @@ def _changed(stmt: ast.AST, scope: _Scope, aliases: dict[str, str], rules: _Rule
     """
     if isinstance(stmt, (ast.Assign, ast.Delete)):
         for target in stmt.targets:
+            # the container a subscript changes is what it subscripts: ``x.__dict__[k] = v`` sets an attribute
+            # whole, ``x.__dict__[k][j] = v`` changes the attribute ``k`` in place (gap (e))
             if isinstance(target, ast.Subscript):
-                name = _reached(target, scope, aliases, rules)
+                name = _reached(target.value, scope, aliases, rules)
                 if name is not None:
                     return name
     elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Subscript):
-        return _reached(stmt.target, scope, aliases, rules)
+        return _reached(stmt.target.value, scope, aliases, rules)
     elif isinstance(stmt, ast.AugAssign):
         # a name bound to an entry is rebound by an augmented assignment (``count += 1``), never changed in place
         target = stmt.target
-        if isinstance(target, (ast.Subscript, ast.Attribute)):
+        if isinstance(target, ast.Subscript):
+            return _reached(target.value, scope, aliases, rules)
+        if isinstance(target, ast.Attribute):
             return _reached(target, scope, aliases, rules)
         if isinstance(target, ast.Name) and target.id in scope.module and target.id not in aliases:
             # gap (d): ``global X`` then ``X += ...`` changes a module-level container in place
@@ -444,10 +519,19 @@ def _scan_function(
     """
     aliases: dict[str, str] = {}
     for stmt in ast.walk(function):
+        bound: tuple[ast.Name, ast.expr] | None = None
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            name = _entry_of(stmt.value, scope, aliases, rules)
-            if name is not None:
-                aliases[stmt.targets[0].id] = name
+            bound = (stmt.targets[0], stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            # ``locks: dict[...] = x.__dict__.setdefault(k, {})`` binds as a bare assignment does
+            bound = (stmt.target, stmt.value)
+        if bound is not None:
+            holder = _attribute_dict(bound[1], aliases)
+            name = _entry_of(bound[1], scope, aliases, rules)
+            if holder is not None:
+                aliases[bound[0].id] = f"{_ATTRIBUTE_DICT}:{holder}"
+            elif name is not None:
+                aliases[bound[0].id] = name
     kinds = "dict, set, list or deque" if rules.widened else "dict or set"
     found: list[Violation] = []
     for stmt in ast.walk(function):
@@ -589,16 +673,12 @@ def _scan_module(tree: ast.Module, module_path: Path, rules: _Rules) -> list[Vio
     if shared:
         for function in _module_functions(tree.body):
             violations.extend(_scan_function(function, _Scope(None, frozenset(), shared), module_path, rules))
-    if not rules.widened:
-        return violations
-    state = _module_state(tree, rules)
-    if state:
-        units = [*_module_functions(tree.body), *(method for cls in classes for method in _methods(cls))]
-        for function in units:
-            reached = state - _locally_bound(function)
-            if reached:
-                scope = _Scope(None, frozenset(), (), module=reached)
-                violations.extend(_scan_function(function, scope, module_path, rules))
+    units = [*_module_functions(tree.body), *(method for cls in classes for method in _methods(cls))]
+    state = _module_state(tree, rules) if rules.widened else frozenset()
+    for function in units:
+        reached = state - _locally_bound(function)
+        # gap (e), in every walk: with nothing else to reach, a function still reaches attribute dicts
+        violations.extend(_scan_function(function, _Scope(None, frozenset(), (), module=reached), module_path, rules))
     # a function nested in a class nested in a function is walked from both; each change counts once
     seen: set[tuple[int, str]] = set()
     unique: list[Violation] = []
@@ -630,6 +710,7 @@ def find_mutated_state_violations(
     *,
     widened: bool = False,
     non_serving: tuple[Path, ...] = (),
+    walked: WalkedTrees | None = None,
 ) -> list[Violation]:
     """every change in place of an object's dict or set state outside ``__init__`` under ``roots``.
 
@@ -643,57 +724,27 @@ def find_mutated_state_violations(
     :param non_serving: roots that are not serving code (:attr:`DictStateConfig.non_serving_roots`): no site under one
         is reported, though their modules still count as places a class is built or kept
     :ptype non_serving: tuple[Path, ...]
+    :param walked: the run's parse of ``roots``, shared with its other walks (one is made when not given)
+    :ptype walked: WalkedTrees | None
     :return: the violations, root-major, then file, then line
     :rtype: list[Violation]
-    """
-    _kept, mutated = find_serving_state_violations([], roots, repo_root, widened=widened, non_serving=non_serving)
-    return mutated
-
-
-def find_serving_state_violations(
-    init_violations: list[Violation],
-    roots: tuple[Path, ...],
-    repo_root: Path,
-    *,
-    widened: bool = False,
-    non_serving: tuple[Path, ...] = (),
-) -> tuple[list[Violation], list[Violation]]:
-    """``init_violations`` and every change in place under ``roots``, each less the state of call-scoped classes when
-    ``widened``: :func:`without_call_scoped` and :func:`find_mutated_state_violations` over the same ``roots``, with
-    one parse of them and one call-scope index between the two, not one each.
-
-    :param init_violations: ``Class.attr`` violations (the ``__init__`` walker's, say) to drop the call-scoped ones of;
-        kept whole when not ``widened``
-    :ptype init_violations: list[Violation]
-    :param roots: the trees (directories or single modules) where state is immutable, and where a class's uses are
-        looked for
-    :ptype roots: tuple[Path, ...]
-    :param repo_root: the repo's root (kept for parity with the sibling walkers)
-    :ptype repo_root: Path
-    :param widened: see :func:`find_mutated_state_violations`
-    :ptype widened: bool
-    :param non_serving: see :func:`find_mutated_state_violations`
-    :ptype non_serving: tuple[Path, ...]
-    :return: ``init_violations`` left, and the changes in place (root-major, then file, then line)
-    :rtype: tuple[list[Violation], list[Violation]]
+    :raises ValueError: ``walked`` is a parse of other roots
     """
     _ = repo_root
+    trees = _walked(roots, walked)
     rules = _WIDE if widened else _NARROW
-    parsed = _parsed(roots)
-    mutated: list[Violation] = []
-    for module_path, tree in parsed:
+    violations: list[Violation] = []
+    for _root, module_path, tree in trees.modules:
         if not is_non_serving(module_path, non_serving):
-            mutated.extend(_scan_module(tree, module_path, rules))
-    if not widened:
-        return init_violations, mutated
-    found = [*init_violations, *mutated]
-    if not found:
-        return init_violations, mutated
-    scoped = call_scoped_classes((tree for _, tree in parsed), among=_holders(found))
-    return _unscoped(init_violations, scoped), _unscoped(mutated, scoped)
+            violations.extend(_scan_module(tree, module_path, rules))
+    if widened:
+        violations = [violation for violation in violations if not _call_scoped(violation.symbol, trees.call_scoped)]
+    return violations
 
 
-def without_call_scoped(violations: list[Violation], roots: tuple[Path, ...]) -> list[Violation]:
+def without_call_scoped(
+    violations: list[Violation], roots: tuple[Path, ...], walked: WalkedTrees | None = None
+) -> list[Violation]:
     """``violations`` less those on the state of a call-scoped class (decided across every module under ``roots``):
     an object that lives and dies inside one call is no persistent state, whatever it starts with.
 
@@ -701,54 +752,32 @@ def without_call_scoped(violations: list[Violation], roots: tuple[Path, ...]) ->
     :ptype violations: list[Violation]
     :param roots: the trees a class's uses are looked for in
     :ptype roots: tuple[Path, ...]
+    :param walked: the run's parse of ``roots``, shared with its other walks (one is made when not given)
+    :ptype walked: WalkedTrees | None
     :return: the violations left
     :rtype: list[Violation]
+    :raises ValueError: ``walked`` is a parse of other roots
     """
-    if not violations:
-        return violations
-    scoped = call_scoped_classes((tree for _, tree in _parsed(roots)), among=_holders(violations))
-    return _unscoped(violations, scoped)
+    trees = _walked(roots, walked)
+    if violations:
+        violations = [violation for violation in violations if not _call_scoped(violation.symbol, trees.call_scoped)]
+    return violations
 
 
-def _parsed(roots: tuple[Path, ...]) -> list[tuple[Path, ast.Module]]:
-    """every module under ``roots`` (directories or single modules) that parses, with its tree.
+def _walked(roots: tuple[Path, ...], walked: WalkedTrees | None) -> WalkedTrees:
+    """``walked``, or a parse of ``roots`` of this call's own when none is shared.
 
-    :param roots: the trees
+    :param roots: the trees the caller walks
     :ptype roots: tuple[Path, ...]
-    :return: each module's path and tree, root-major
-    :rtype: list[tuple[Path, ast.Module]]
+    :param walked: the run's shared parse, if any
+    :ptype walked: WalkedTrees | None
+    :return: a parse of ``roots``
+    :rtype: WalkedTrees
+    :raises ValueError: ``walked`` is a parse of other roots (its answers would be about the wrong trees)
     """
-    parsed: list[tuple[Path, ast.Module]] = []
-    for root in roots:
-        for module_path in [root] if root.is_file() else list(iter_python_files(root)):
-            tree = parse_python_file(module_path)
-            if tree is not None:
-                parsed.append((module_path, tree))
-    return parsed
-
-
-def _holders(violations: list[Violation]) -> frozenset[str]:
-    """the classes whose state ``violations`` are on: the only ones a call-scope question need be asked about.
-
-    :param violations: ``Class.attr`` violations (``A/B.x`` for a field name shared by several)
-    :ptype violations: list[Violation]
-    :return: the class names
-    :rtype: frozenset[str]
-    """
-    return frozenset(holder for violation in violations for holder in violation.symbol.rsplit(".", 1)[0].split("/"))
-
-
-def _unscoped(violations: list[Violation], scoped: frozenset[str]) -> list[Violation]:
-    """``violations`` less those whose every holder is call-scoped.
-
-    :param violations: ``Class.attr`` violations
-    :ptype violations: list[Violation]
-    :param scoped: the call-scoped classes
-    :ptype scoped: frozenset[str]
-    :return: the violations left
-    :rtype: list[Violation]
-    """
-    return [violation for violation in violations if not _call_scoped(violation.symbol, scoped)]
+    if walked is not None and walked.roots != roots:
+        raise ValueError(f"walked parses {walked.roots}, not {roots}")
+    return walked if walked is not None else WalkedTrees(roots)
 
 
 def _call_scoped(symbol: str, scoped: frozenset[str]) -> bool:
@@ -772,6 +801,7 @@ def find_stale_immutable_debts(
     *,
     widened: bool = False,
     non_serving: tuple[Path, ...] = (),
+    walked: WalkedTrees | None = None,
 ) -> list[Violation]:
     """each tracked change in place that no longer happens: the redesign landed, so the entry goes.
 
@@ -785,14 +815,19 @@ def find_stale_immutable_debts(
     :ptype widened: bool
     :param non_serving: the roots that are not serving code (see :func:`find_mutated_state_violations`)
     :ptype non_serving: tuple[Path, ...]
+    :param walked: the run's parse of ``roots``, shared with its other walks (one is made when not given)
+    :ptype walked: WalkedTrees | None
     :return: one violation a stale entry
     :rtype: list[Violation]
+    :raises ValueError: ``walked`` is a parse of other roots
     """
     if not debts:
         return []
     real = {
         (relative_posix_path(violation.file, repo_root), violation.symbol)
-        for violation in find_mutated_state_violations(roots, repo_root, widened=widened, non_serving=non_serving)
+        for violation in find_mutated_state_violations(
+            roots, repo_root, widened=widened, non_serving=non_serving, walked=walked
+        )
     }
     return [
         Violation(

@@ -628,6 +628,119 @@ async def test_of_two_replicas_writing_at_once_the_later_finish_stands(later_fir
     assert recorded is not None and recorded.outcome.result == "later"
 
 
+@dataclass
+class _Measured:
+    """a run's result with a figure that fills in after the run ended (a measure it handed off)."""
+
+    rows: int
+    seconds: float | None = None
+
+
+def _render_measured(result: _Measured) -> dict[str, Any]:
+    return {"rows": result.rows, "seconds": result.seconds}
+
+
+async def _measured_run(
+    client: FakeNatsClient, pod_id: str
+) -> tuple[BackgroundOperation[Any], SharedOutcome, _Measured]:
+    """a replica whose run ended with its figure still unmeasured, recorded so."""
+    measured = _Measured(rows=3)
+
+    async def body() -> _Measured:
+        return measured
+
+    operation, _, shared = _replica(client, pod_id, body, render_result=_render_measured)
+    operation.start()
+    await operation.wait()
+    return operation, shared, measured
+
+
+async def test_a_run_republished_once_its_figure_is_measured_fills_the_same_record_for_every_reader() -> None:
+    client = FakeNatsClient()
+    operation, shared, measured = await _measured_run(client, "replica-a")
+    _, other_status, _ = _replica(client, "replica-b", _gate(), render_result=_render_measured)
+    bucket = await _bucket(client)
+    first = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert first is not None and json.loads(first[0])["result"] == {"rows": 3, "seconds": None}
+    assert operation.last is not None and operation.last.run_id is not None
+    watch = bucket.watch_key(key=_OUTCOME_KEY)
+    assert json.loads((await anext(watch)).value or b"")["result"]["seconds"] is None
+
+    measured.seconds = 1.25
+    assert await operation.republish(operation.last.run_id)
+
+    # the same key at a later revision, and the watch hears it: nobody asks again on a timer
+    pushed = await asyncio.wait_for(anext(watch), timeout=1)
+    await watch.aclose()
+    again = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert again is not None and again[1] > first[1] and pushed.revision == again[1]
+    assert json.loads(again[0])["result"] == {"rows": 3, "seconds": 1.25}
+    elsewhere = await other_status.run()
+    assert elsewhere.metadata is not None
+    assert elsewhere.metadata["last"]["result"] == {"rows": 3, "seconds": 1.25}
+    assert elsewhere.metadata["last"]["run_id"] == operation.last.run_id
+    # the run is the one it was: its times and id unchanged
+    recorded = await shared.read()
+    assert recorded is not None and recorded.outcome.finished_at == operation.last.finished_at
+
+
+async def test_a_late_republish_never_replaces_a_newer_runs_record() -> None:
+    client = FakeNatsClient()
+    older, older_shared, measured = await _measured_run(client, "replica-a")
+    assert older.last is not None and older.last.run_id is not None
+    older_run = older.last.run_id
+    await asyncio.sleep(0.002)
+    # a newer run, on another replica, takes the record
+    newer, _, newer_measured = await _measured_run(client, "replica-b")
+    assert newer.last is not None
+    bucket = await _bucket(client)
+    held = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert held is not None
+
+    measured.seconds = 9.0
+    assert not await older.republish(older_run)
+    assert not await older_shared.republish(older.last)
+
+    after = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert after == held
+    recorded = await older_shared.read()
+    assert recorded is not None and recorded.replica == "replica-b" and recorded.outcome.run_id == newer.last.run_id
+    assert recorded.outcome.result == {"rows": 3, "seconds": None}
+
+    # a newer run of the same replica: the older run is no longer its last, and is never written again
+    first_newer = newer.last.run_id
+    assert first_newer is not None
+    await asyncio.sleep(0.002)
+    newer.start()
+    await newer.wait()
+    assert newer.last.run_id != first_newer
+    newest = await bucket.get_entry(key=_OUTCOME_KEY)
+    newer_measured.seconds = 0.5
+    assert not await newer.republish(first_newer)
+    assert await bucket.get_entry(key=_OUTCOME_KEY) == newest
+
+
+async def test_a_republished_record_is_read_by_a_reader_of_the_first_form() -> None:
+    client = FakeNatsClient()
+    operation, _, measured = await _measured_run(client, "replica-a")
+    bucket = await _bucket(client)
+    first = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert first is not None and operation.last is not None and operation.last.run_id is not None
+
+    measured.seconds = 2.0
+    assert await operation.republish(operation.last.run_id)
+
+    again = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert again is not None
+    # the fields and their forms are the first write's: an older reader parses it as it parsed that one
+    assert set(json.loads(again[0])) == set(json.loads(first[0]))
+    # a reader that predates run ids reads the fields it always read, and the filled figure
+    old_reader = json.loads(again[0])
+    assert datetime.fromisoformat(old_reader["finished_at"]) == operation.last.finished_at
+    assert old_reader["replica"] == "replica-a" and old_reader["error"] is None
+    assert old_reader["result"] == {"rows": 3, "seconds": 2.0}
+
+
 async def test_a_replica_whose_own_run_is_newer_than_the_record_reports_its_own(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1411,3 +1524,77 @@ async def test_the_shared_record_carries_the_run_id_and_one_written_without_it_r
     assert older is not None and older.replica == "replica-c" and older.outcome.run_id is None
     reported = (await other_status.run()).metadata
     assert reported is not None and reported["last"]["replica"] == "replica-c" and reported["last"]["run_id"] is None
+
+
+# the shared record's bounds, as numbers: the record shares the platform's bounded leases bucket with every lease
+# (background_operation._OUTCOME_RECORD_MAX_BYTES, _RECORDED_ERROR_CHARS)
+_RECORD_MAX_BYTES = 4096
+_ERROR_CHARS = 512
+
+
+async def test_a_failed_runs_reason_is_kept_short_in_the_shared_record_and_whole_on_its_replica() -> None:
+    client = FakeNatsClient()
+    body = _gate()
+    # a reason with a traceback's length in it: a driver error quoting its statement, a group of errors
+    reason = "statement: " + "SELECT x FROM t WHERE y IN (...);\n" * 3000
+    body.fail_with = RuntimeError(reason)
+    operation, status, shared = _replica(client, "replica-a", body)
+    _, other_status, _ = _replica(client, "replica-b", _gate())
+
+    await _finish(operation, body)
+
+    stored = await (await _bucket(client)).get(key=_OUTCOME_KEY)
+    assert stored is not None and len(stored) <= _RECORD_MAX_BYTES
+    recorded = await shared.read()
+    assert recorded is not None and recorded.outcome.error is not None
+    assert len(recorded.outcome.error) <= _ERROR_CHARS
+    assert recorded.outcome.error.startswith("RuntimeError: statement: SELECT x FROM t")
+    # the replica that ran it keeps the whole reason; another reports the short one, saying it failed
+    assert operation.last is not None and operation.last.error == f"RuntimeError: {reason}"
+    elsewhere = (await other_status.run()).metadata
+    assert elsewhere is not None and elsewhere["state"] == "failed"
+    assert elsewhere["last"]["error"] == recorded.outcome.error
+
+
+async def test_a_result_too_large_for_the_shared_record_is_named_by_its_size_and_whole_on_its_replica() -> None:
+    client = FakeNatsClient()
+    # a drain's rendered result grows with its units: here 300 of ~1 KB each
+    large = {"refreshes": [{"table": f"t{n}", "timings": "x" * 1000} for n in range(300)]}
+
+    async def body() -> dict[str, Any]:
+        return large
+
+    operation, status, shared = _replica(client, "replica-a", body)
+    _, other_status, _ = _replica(client, "replica-b", _gate())
+
+    operation.start()
+    await operation.wait()
+
+    stored = await (await _bucket(client)).get(key=_OUTCOME_KEY)
+    assert stored is not None and len(stored) <= _RECORD_MAX_BYTES
+    recorded = await shared.read()
+    assert recorded is not None and recorded.outcome.error is None
+    assert isinstance(recorded.outcome.result, dict) and "omitted" in recorded.outcome.result
+    assert (await status.run()).metadata["last"]["result"] is large  # type: ignore[index]
+    elsewhere = (await other_status.run()).metadata
+    assert elsewhere is not None and elsewhere["state"] == "succeeded"
+    assert elsewhere["last"]["result"] == recorded.outcome.result
+
+
+async def test_a_full_runs_record_never_leaves_the_bounded_leases_bucket_refusing_a_lease() -> None:
+    # the platform's leases bucket: bounded, discard new (the hub's declaration, scaled down)
+    client = FakeNatsClient()
+    await client.ensure_kv_bucket(name="leases", max_bytes=32 * 1024)
+    large = {"refreshes": [{"table": f"t{n}", "timings": "x" * 1000} for n in range(30)]}
+
+    async def body() -> dict[str, Any]:
+        return large
+
+    operation, _, _ = _replica(client, "replica-a", body)
+    operation.start()
+    await operation.wait()
+
+    # every lease a pod takes after it is a new key: each must land
+    leases = KVLease(client, pod_id="replica-a", key_scope="enr")
+    taken = [await leases.acquire(f"cut.{n}", ttl_seconds=30, max_wait_seconds=0) for n in range(40)]
+    assert len(taken) == 40

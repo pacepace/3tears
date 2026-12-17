@@ -194,6 +194,7 @@ class InMemoryNatsBus:
         queue: Any = None,  # noqa: ARG002
         max_in_flight: Any = None,  # noqa: ARG002
         deadletter_on_failure: bool = True,  # noqa: ARG002
+        one_of_several_answerers: bool = False,  # noqa: ARG002
     ) -> FakeSubscription:
         """typed subscribe matching wrapper kw-only api."""
         subject_str = str(subject)

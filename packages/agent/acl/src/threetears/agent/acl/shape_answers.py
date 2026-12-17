@@ -196,6 +196,9 @@ class ShapeDependencies:
         self._marks = GenerationMarks()
         # per table: a few, so each change rebuilds the snapshot whole
         self._floor: Mapping[str, _Generation | None] = frozen(dict.fromkeys(self._tables))
+        # the tables whose floor a row naming no generation took while this cache's mark had none: the row's
+        # reach is unknown at every generation heard so far, so the floor comes back past them (_restore_floor)
+        self._lost: frozenset[str] = frozenset()
         # dep -> table -> the newest generation of a row of that table reaching it. One per group, role or agent
         # some heard row reached (a person's own membership reaches none), each an access-table write: rarely
         # changed, so each change rebuilds the snapshots whole
@@ -204,6 +207,8 @@ class ShapeDependencies:
         # small and bounded (a listener per watcher): a tuple replaced whole, never changed in place (decision 45)
         self._listeners: tuple[Callable[[frozenset[str] | None], None], ...] = ()
         self._watching: Callable[[], bool] | None = None
+        # says which watch is not running when ``_watching`` answers False; replaced whole with it
+        self._why_not_watching: Callable[[], str | None] | None = None
         self._lock = threading.Lock()
 
     @property
@@ -224,15 +229,21 @@ class ShapeDependencies:
         """
         return self._tables
 
-    def followed_by(self, watching: Callable[[], bool] | None) -> None:
+    def followed_by(
+        self, watching: Callable[[], bool] | None, *, why_not_watching: Callable[[], str | None] | None = None
+    ) -> None:
         """record how to ask whether every table's watch is running; ``None`` when nobody follows.
 
         :param watching: answers whether every watch is running now
         :ptype watching: Callable[[], bool] | None
+        :param why_not_watching: names the watches not running while ``watching`` answers ``False``
+            (:meth:`why_untrusted`); a generic reason is given when ``None``
+        :ptype why_not_watching: Callable[[], str | None] | None
         :return: nothing
         :rtype: None
         """
         self._watching = watching
+        self._why_not_watching = why_not_watching
         if watching is None:
             self._notify(None)
 
@@ -299,9 +310,13 @@ class ShapeDependencies:
         """
         self._marks.adopt(table, self._registry.generation_marks)
         floor = _generation(self._marks.highest_heard(table))
+        # a floor lost to a row naming no generation comes back past everything heard (_restore_floor)
+        past_now = past_now or table in self._lost
         self._floor = with_entry(
             self._floor, table, floor if floor is None or not past_now else (floor[0], floor[1] + 1)
         )
+        if floor is not None:
+            self._lost = self._lost - {table}
         self._changed = frozen((dep, without_entry(tables, table)) for dep, tables in self._changed.items())
 
     def _on_row(self, table: str, message: CacheInvalidationMessage) -> None:
@@ -328,6 +343,7 @@ class ShapeDependencies:
                     changed_at = None if newest is None else (newest[0], newest[1] + 1)
                 if changed_at is None:
                     self._floor = with_entry(self._floor, table, None)
+                    self._lost = self._lost | {table}
                 else:
                     moved: dict[str, Mapping[str, _Generation]] = {}
                     for dep in deps:
@@ -347,7 +363,8 @@ class ShapeDependencies:
 
         A table's epochs are not numbered one apart, so a heard row never moves this cache's mark by
         itself; the registry's walk of the table's epochs does, and this follows it. The floor and the
-        changes recorded stay: an answer stamped before the move is judged by them as before.
+        changes recorded stay: an answer stamped before the move is judged by them as before. A floor
+        that is unset is set here once the mark has a generation (:meth:`_restore_floor`).
 
         :param table: the table caught up
         :ptype table: str
@@ -356,6 +373,46 @@ class ShapeDependencies:
         """
         with self._lock:
             self._marks.adopt(table, self._registry.generation_marks)
+            # the only restore: a floor is unset only while the mark has no generation (_adopt sets it from the
+            # mark, _on_row unsets it only then), and a mark gains one only by an adopt; a row's hear never gives
+            # it one, so _on_row never finds an unset floor beside a mark with a generation
+            self._restore_floor(table)
+
+    def _restore_floor(self, table: str) -> None:
+        """set an unset floor for ``table`` from the newest generation heard, once its mark has one.
+
+        Called under the lock, on the catch-up that already arrives, after the mark is adopted; nothing waits or
+        polls.
+
+        Why (2026-12-08, a hub on a new database: ``group_members`` and ``namespaces`` held floors of
+        ``None`` while every mark had a generation, so :meth:`stamp` was ``None`` for good and the
+        access-shape prewarm answered 503): a floor was set only by :meth:`_adopt`, and one left unset --
+        by a first sight while the store held no generation, or by a row naming no generation heard
+        while this cache's mark had none -- was never set again.
+
+        Why the floor chosen is safe: an answer is served only when its stamp is at or past the floor
+        (:meth:`valid`), so whatever is stamped below it is not trusted. While the floor was unset this
+        replica stamped nothing (:meth:`stamp` is ``None``), and every row it heard naming a generation
+        was recorded against its deps, so an unset floor with nothing lost comes back where
+        :meth:`_adopt` would put it, the newest generation heard. A floor lost to a row naming no
+        generation comes back one past the newest heard, as that row's reach is recorded when this
+        cache's mark has a generation (:meth:`_on_row`): the row may have landed after any answer
+        stamped at or below that generation, on this replica or a peer that put it in L2, so none of
+        those is trusted; only an answer stamped after a later generation is applied here.
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        if self._floor.get(table) is not None or self._marks.recorded(table) is None:
+            return
+        newest = _generation(self._marks.highest_heard(table))
+        if newest is None:
+            return
+        lost = table in self._lost
+        self._floor = with_entry(self._floor, table, (newest[0], newest[1] + 1) if lost else newest)
+        self._lost = self._lost - {table}
 
     def _on_first_sight(self, table: str) -> None:
         """start ``table`` from the registry's mark at its first sight; nothing derived is dropped.
@@ -404,6 +461,31 @@ class ShapeDependencies:
         """
         watching = self._watching
         return watching is not None and watching() and self.stamp() is not None
+
+    def why_untrusted(self) -> str | None:
+        """why :attr:`trusted` is ``False`` now, naming every failing part and its table; read from memory only.
+
+        Why (cobalt dev, 2026-12-16): three freshly started hubs answered the access-shape prewarm with 503
+        and logged only that "a table or the access cache is not followed", which told nobody which.
+
+        :return: ``None`` when trusted; else each failing part, ``; ``-separated
+        :rtype: str | None
+        """
+        parts: list[str] = []
+        watching = self._watching
+        if watching is None:
+            parts.append(f"no follower set for the tables ({', '.join(self._tables)})")
+        elif not watching():
+            why = self._why_not_watching
+            parts.append((why() if why is not None else None) or "a watch of the tables is not running")
+        with self._lock:
+            for table in self._tables:
+                if self._marks.recorded(table) is None:
+                    parts.append(f"table {table} not stamped (its generation never applied here)")
+                elif self._floor.get(table) is None:
+                    cause = "a row naming no generation was heard" if table in self._lost else "first seen with none"
+                    parts.append(f"table {table} not trusted from any generation yet ({cause})")
+        return "; ".join(parts) or None
 
     def fence(self) -> int:
         """the fence to take before deriving: it moves with every row that reaches any answer.
@@ -713,6 +795,17 @@ class AccessShapeAnswers(DerivedCollection[ShapeAnswerRow]):
         """
         return self._dependencies.trusted and self._acl_cache.followed and self._acl_cache.trusted
 
+    def why_untrusted(self) -> str | None:
+        """why :attr:`trusted` is ``False`` now: every failing part, with the table(s) concerned.
+
+        Read from memory only; it reads nothing and changes nothing.
+
+        :return: ``None`` when trusted; else a short reason, parts ``; ``-separated
+        :rtype: str | None
+        """
+        parts = [why for why in (self._dependencies.why_untrusted(), self._acl_cache.why_not_followed()) if why]
+        return "; ".join(parts) or None
+
     async def _uncached(
         self, shape: AccessShape, compute: Callable[[UUID], Awaitable[str | None]]
     ) -> ShapeAnswer | None:
@@ -732,10 +825,11 @@ class AccessShapeAnswers(DerivedCollection[ShapeAnswerRow]):
             self._on_change(None)
         if not self._untrusted_logged:
             self._untrusted_logged = True
+            why = self.why_untrusted() or "trusted again since this ask began"
             log.warning(
-                "access-shape answers are not trusted (a table or the access cache is not followed); each is "
-                "derived afresh and kept nowhere until they are",
-                extra={"extra_data": {"table": self.table_name}},
+                "access-shape answers are not trusted (%s); each is derived afresh and kept nowhere until they are",
+                why,
+                extra={"extra_data": {"table": self.table_name, "why": why}},
             )
         record_tier_read(self.table_name, ReadTier.L3)
         body = await compute(self._actors.actor_for(shape))

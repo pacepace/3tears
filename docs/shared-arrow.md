@@ -257,19 +257,34 @@ async def main() -> None:
   server as it is made (`threetears.core.processes.start_worker_server`), so make the pool as the pod starts or on a
   thread: that start is the one `fork_exec` of the serving process. Pass `preload=["my_app.jobs"]` to have the server
   import the jobs' modules once, so a worker starts without imports; only the first server start in a process reads
-  it. One whose private memory passes `private_bytes` after a job is replaced, so what it allocated goes back to the
-  system. Pass `initializer=` to size its thread pools to its CPU share.
+  it. One whose private memory passes `private_bytes` while a job runs hands what it freed back in place after the
+  job (Python's cycles, Arrow's unused pages, glibc's `malloc_trim`); one still past it then is replaced, so what it
+  allocated goes back to the system. The replacement starts on a thread at once while the old workers keep taking
+  jobs; once every new worker has answered a job the new ones take over and the old ones finish their jobs and exit,
+  so no job waits for a worker to start (`pool.waited_for_start` counts those that did: only the first, or after a
+  death). Pass `initializer=` to size its thread pools to its CPU share.
 - Each worker exits within a second or so of the serving process dying (a SIGKILL, an OOM kill), and the server after
   its last worker.
 - At most `workers` jobs run at once; the rest wait their turn. `run(..., reader=True)` marks a job a client waits
-  on: it takes the next free worker ahead of every background job waiting, first come first served within each.
+  on: it takes the next free worker ahead of every background job waiting. A whole rewrite (a reset's rewrite of every
+  file cut) submits its jobs under `with job_kind(JobKind.REWRITE):`, so they wait while any ordinary background job
+  (a live load's) waits; with none waiting, every worker serves them. First come first served within each; a running
+  job is never stopped. The kind is a context variable read as `run` is awaited, so it reaches jobs submitted by code
+  called inside the block (3tears' moved-keys and moved-rows jobs) and by tasks started inside it; a thread entered
+  through `loop.run_in_executor` does not carry it. `pool.waiting` and the gauge
+  `threetears_shared_arrow_jobs_waiting` (`pool`, `kind`: `reader`, `background`, `rewrite`) count the jobs waiting.
 - `run` leases the version current when a worker is free for the job (or `read="v1"` for a named one, `read=False`
   for none) and holds it until the worker is done with it, even if the caller stops waiting. A newer version
   published meanwhile does not disturb the job.
 - `context.version.tables` gives the mapped `pyarrow.Table`s; `context.version.connect(schema=...)` gives a DuckDB
   connection with each table as a view, no row copied.
 - A worker keeps its last version mapped between jobs and lets it go after a job that finds a newer one current.
-- What the job raises is raised by `run`. A worker that dies raises `BrokenProcessPool` and its pool is replaced.
+- What the job raises is raised by `run`. A worker that dies raises `BrokenProcessPool` and its pool is replaced: the
+  executor is broken whole by the death, so the replacement starts as soon as the death is heard, and only jobs that
+  arrive before it is up wait for it. A worker that exits as asked says goodbye on its lifeline first, so a death
+  heard while the pool is closing or a generation is being retired is still a death: the generation's other workers
+  are killed, and `close()` never waits on a worker stuck behind the dead one. A healthy close kills nothing. `run`
+  after `close()` raises `RuntimeError`.
 
 ## Hand a worker's result tables back without a pickle
 
@@ -298,6 +313,10 @@ async def caller(pool) -> None:
 - `result_bytes` reserves a slot counted at that size against `max_bytes` until it is claimed or discarded; a store
   without room raises `SharedArrowFullError` before the job runs.
 - A worker writing more than its slot holds gets `SharedArrowFullError` in the worker, raised by `run`; nothing is kept.
+- A result written in pieces (`result_pieces=`, growing to `result_grow_to=`) with one file past that bound gets
+  `ResultFileTooBigError`, a `SharedArrowFullError` carrying `needs` (the file's bytes) and `bound`: no room in the
+  store would fit it, so tell it from a store without room by its type (`except ResultFileTooBigError`), never by the
+  message.
 - The serving process owns the slot from reservation to release. A job that raises, a caller that stops waiting (at
   any point: while the job is submitted, run, or its result claimed) and a worker that dies mid-write all end with
   the slot discarded, or the claimed result closed, once the worker is done; a dead writer's staging directory is

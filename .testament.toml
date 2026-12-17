@@ -208,6 +208,7 @@ platform = [
     "packages/mcp/**",
     "packages/models/**",
     "packages/nats/**",
+    "packages/numbers/**",
     "packages/object-store/**",
     "packages/observe/**",
     "packages/registry/**",
@@ -235,6 +236,12 @@ command = ["uv", "run", "--frozen", "pytest", "-m", "loop_timing and not integra
 default_selection = ["packages/", "tests/"]
 exclusive = true
 uncacheable = "a wall-clock or CPU bound: its verdict measures how quiet the host was, which no tree or input keys, so a result is never reused"
+# `docker-heavy`: the capacity label the pool's big machines declare. The suite holds
+# test_copy_start_prod_shape.py, which builds a start at cobalt prod's shape and refuses under 12 GiB free. On
+# markpace-mbp (no such label; its Docker had 6.0 to 6.6 GiB free) it refused 10 runs of 10, 2026-12-03 to 12-04; on
+# brooks-14th-mbp and brooks-nas (both labelled) it passed 7 of 7. With no labelled quiet runner the suite ends
+# unavailable, as above, never a pass.
+requires = ["docker-heavy"]
 
 [suites.loop_timing.areas]
 evals = ["packages/evals/**"]
@@ -254,6 +261,7 @@ platform = [
     "packages/mcp/**",
     "packages/models/**",
     "packages/nats/**",
+    "packages/numbers/**",
     "packages/object-store/**",
     "packages/observe/**",
     "packages/registry/**",
@@ -374,6 +382,10 @@ default_selection = [
     "packages/nats/tests/integration/test_agent_bucket_grant_live.py",
     "packages/nats/tests/integration/test_agent_table_grant_live.py",
     "packages/nats/tests/integration/test_an_existing_durable_follows_its_code_live.py",
+    "packages/nats/tests/integration/test_change_log_chain_live.py",
+    "packages/nats/tests/integration/test_change_log_read_bounded_live.py",
+    "packages/nats/tests/integration/test_change_log_reads_share_one_connection_live.py",
+    "packages/nats/tests/integration/test_change_log_rollup_live.py",
     "packages/nats/tests/integration/test_connection_kick_live.py",
     "packages/nats/tests/integration/test_credential_refusal_live.py",
     "packages/nats/tests/integration/test_credential_renewal_live.py",
@@ -390,6 +402,7 @@ default_selection = [
     "packages/nats/tests/integration/test_kv_bucket_not_found_live.py",
     "packages/nats/tests/integration/test_kv_bucket_reconcile_live.py",
     "packages/nats/tests/integration/test_kv_cas_delete_round_trip.py",
+    "packages/nats/tests/integration/test_kv_expiry_marker_heard_live.py",
     "packages/nats/tests/integration/test_kv_get_latest_round_trip.py",
     "packages/nats/tests/integration/test_kv_removal_markers_live.py",
     "packages/nats/tests/integration/test_kv_self_heal_round_trip.py",
@@ -773,7 +786,10 @@ inputs = [
 ]
 
 [suites.integration.selection]
-ignore = ["packages/enforcement/**", "packages/evals/**", "docs/**", "*.md", ".prawduct/**", ".claude/**"]
+ignore = [
+    "packages/enforcement/**", "packages/evals/**", "packages/numbers/**", "docs/**", "*.md", ".prawduct/**",
+    ".claude/**",
+]
 
 [suites.integration_timing.areas."agent.acl"]
 tests = ["packages/agent/acl/**"]
@@ -1063,7 +1079,10 @@ inputs = [
 ]
 
 [suites.integration_timing.selection]
-ignore = ["packages/enforcement/**", "packages/evals/**", "docs/**", "*.md", ".prawduct/**", ".claude/**"]
+ignore = [
+    "packages/enforcement/**", "packages/evals/**", "packages/numbers/**", "docs/**", "*.md", ".prawduct/**",
+    ".claude/**",
+]
 
 [suites.integration_yugabyte.areas."agent.acl"]
 tests = ["packages/agent/acl/**"]
@@ -1353,7 +1372,10 @@ inputs = [
 ]
 
 [suites.integration_yugabyte.selection]
-ignore = ["packages/enforcement/**", "packages/evals/**", "docs/**", "*.md", ".prawduct/**", ".claude/**"]
+ignore = [
+    "packages/enforcement/**", "packages/evals/**", "packages/numbers/**", "docs/**", "*.md", ".prawduct/**",
+    ".claude/**",
+]
 
 [suites.integration_yugabyte_timing.areas."agent.acl"]
 tests = ["packages/agent/acl/**"]
@@ -1643,5 +1665,8 @@ inputs = [
 ]
 
 [suites.integration_yugabyte_timing.selection]
-ignore = ["packages/enforcement/**", "packages/evals/**", "docs/**", "*.md", ".prawduct/**", ".claude/**"]
+ignore = [
+    "packages/enforcement/**", "packages/evals/**", "packages/numbers/**", "docs/**", "*.md", ".prawduct/**",
+    ".claude/**",
+]
 # END integration areas

@@ -17,6 +17,7 @@ from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.copy_parts import (
     TIER_FLOOR_BYTES,
     WHOLE_PART,
+    DeclaredTable,
     Locator,
     PartRule,
     part_rules,
@@ -205,3 +206,29 @@ class TestArrowEndToEnd:
         assert isinstance(locator.located, pa.Table)
         assert self._python_bytes(lambda: parts_of_keys(rule, keys, locator)) < self._BOUND
         assert self._python_bytes(lambda: parts_of_keys(PartRule("results", _RACE_KEY), keys)) < self._BOUND
+
+
+def test_a_table_kept_across_scopes_keeps_its_bound_in_one_part_or_a_part_per_scope() -> None:
+    """Flips if a table kept across scopes (``across_scopes``: a derived table its settle sees whole, at most that many
+    rows a part) loses its bound on the way to its part rule, is not one part with no scope, is not a part per scope
+    value declared with a scope (the owner's ruling of 2026-12-11 19:45Z), or is taken with a bound under one row or
+    cut by anything but a key column (a locator, a run)."""
+    columns = (Column(name="model", column_type=STRING_TYPE), Column(name="finished", column_type=BIGINT_TYPE))
+    rules = part_rules(
+        [
+            DeclaredTable("models", ("model",), across_scopes=300),
+            FollowedTable(name="finish", key=("model",), columns=columns, across_scopes=200),
+            DeclaredTable("by_state", ("model", "state"), scope=("state", "state:"), across_scopes=100),
+        ]
+    )
+    assert rules["models"] == PartRule("models", ("model",), across_scopes=300)
+    assert rules["finish"] == PartRule("finish", ("model",), across_scopes=200)
+    assert not rules["models"].split and not rules["models"].across
+    assert rules["by_state"] == PartRule("by_state", ("model", "state"), scope_column="state", across_scopes=100)
+    assert rules["by_state"].split and rules["by_state"].across
+    with pytest.raises(ValueError, match="declares a positive row bound"):
+        DeclaredTable("models", ("model",), across_scopes=0)
+    with pytest.raises(ValueError, match="bounded by a positive row count"):
+        PartRule("models", ("model",), across_scopes=0)
+    with pytest.raises(ValueError, match="cut by a key column alone, no locator and no run"):
+        PartRule("models", ("model", "run"), scope_column="model", run_column="run", across_scopes=300)
