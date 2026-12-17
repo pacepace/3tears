@@ -451,6 +451,17 @@ class _SqliteStoreConnection:
         """
         return self._store
 
+    async def answers_from_yugabyte(self) -> bool:
+        """``False``, as the store this connection writes answers: a keyset read handed this connection (a read or a
+        filtered delete inside a transaction, of a table keyed by more than one column) asks which database spells
+        its statement, and SQLite has no ``version()`` to be asked
+        (:func:`~threetears.core.backends.dialect.known_on_yugabyte`).
+
+        :return: ``False``
+        :rtype: bool
+        """
+        return await self._store.answers_from_yugabyte()
+
     async def fetch(self, query: str, *params: Any, **_scope: Any) -> list[dict[str, Any]]:
         """run a SELECT on this connection; every row as a dict."""
         self._held()

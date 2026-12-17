@@ -54,6 +54,13 @@ OWNERS = TableSchema(
     columns=[Column("owner_id", STRING_TYPE), Column("rank", STRING_TYPE, nullable=True)],
     l1_eviction=TEST_L1_TABLE,
 )
+#: a table keyed by two columns: a read that pins the second and names the first by membership walks the key
+TALLIES = TableSchema(
+    name="flt_tallies",
+    primary_key=("id", "kind"),
+    columns=[Column("id", STRING_TYPE), Column("kind", STRING_TYPE), Column("count", INT_TYPE, nullable=True)],
+    l1_eviction=TEST_L1_TABLE,
+)
 
 POINTS = TableSchema(
     name="flt_points",
@@ -73,7 +80,7 @@ POINTS = TableSchema(
 )
 
 #: every table the read and delete contracts write, registered by the ``store`` fixture over empty tables
-FILTERED_SCHEMAS: tuple[TableSchema, ...] = (NOTES, OWNERS)
+FILTERED_SCHEMAS: tuple[TableSchema, ...] = (NOTES, OWNERS, TALLIES)
 #: every table the nearest-vector contract writes: a store that claims it registers these too
 NEAREST_SCHEMAS: tuple[TableSchema, ...] = (POINTS, OWNERS)
 
@@ -121,6 +128,14 @@ _NOTES: tuple[dict[str, Any], ...] = (
         date_due=_D0 + timedelta(days=7),
     ),
 )
+#: the two-column-keyed rows, in key order
+_TALLIES: tuple[dict[str, Any], ...] = (
+    {"id": "a", "kind": "seen", "count": 1},
+    {"id": "a", "kind": "sent", "count": 2},
+    {"id": "b", "kind": "seen", "count": 3},
+    {"id": "c", "kind": "seen", "count": 4},
+    {"id": "c", "kind": "sent", "count": 5},
+)
 _OWNERS: tuple[dict[str, Any], ...] = (
     {"owner_id": "o1", "rank": "high"},
     {"owner_id": "o2", "rank": "low"},
@@ -136,7 +151,12 @@ class _HeldNotes:
         """the store, holding the contract's rows."""
         await store.upsert_many(NOTES.name, list(_NOTES), max_rows=100, max_bytes=1_000_000)
         await store.upsert_many(OWNERS.name, list(_OWNERS), max_rows=100, max_bytes=1_000_000)
+        await store.upsert_many(TALLIES.name, list(_TALLIES), max_rows=100, max_bytes=1_000_000)
         return store
+
+    async def _tallies(self, store: Any, where: RowFilter, **options: Any) -> list[tuple[str, str]]:
+        rows = await store.fetch_where(TALLIES.name, where, columns=["id", "kind"], **options)
+        return [(row["id"], row["kind"]) for row in rows]
 
     async def _ids(self, store: Any, where: RowFilter, **options: Any) -> list[str]:
         return [row["id"] for row in await store.fetch_where(NOTES.name, where, columns=["id"], **options)]
@@ -257,6 +277,40 @@ class FilteredReadContract(_HeldNotes):
             inside = await self._ids(notes, RowFilter(equals={"kind": "memo"}), conn=conn)
             assert inside == ["a", "b", "f"]
 
+    async def test_among_keys_reads_the_rows_of_those_keys(self, notes: Any) -> None:
+        assert await self._ids(notes, RowFilter(among={"id": ["c", "a", "zz"]})) == ["a", "c"]
+
+    async def test_among_keys_in_a_transaction_reads_the_rows_of_those_keys(self, notes: Any) -> None:
+        async with notes.transaction() as conn:
+            await notes.upsert(NOTES.name, _note("f", kind="memo"), conn=conn)
+            inside = await self._ids(notes, RowFilter(among={"id": ["f", "a", "zz"]}), conn=conn)
+            assert inside == ["a", "f"]
+
+    async def test_a_two_column_key_reads_in_key_order_whichever_column_is_pinned(self, notes: Any) -> None:
+        assert await self._tallies(notes, RowFilter()) == [(row["id"], row["kind"]) for row in _TALLIES]
+        assert await self._tallies(notes, RowFilter(equals={"kind": "seen"})) == [
+            ("a", "seen"),
+            ("b", "seen"),
+            ("c", "seen"),
+        ]
+        assert await self._tallies(notes, RowFilter(equals={"id": "c"})) == [("c", "seen"), ("c", "sent")]
+        named = RowFilter(equals={"kind": "sent"}, among={"id": ["c", "a", "zz"]})
+        assert await self._tallies(notes, named) == [("a", "sent"), ("c", "sent")]
+
+    async def test_a_two_column_key_reads_the_same_in_a_transaction(self, notes: Any) -> None:
+        async with notes.transaction() as conn:
+            await notes.upsert(TALLIES.name, {"id": "b", "kind": "sent", "count": 6}, conn=conn)
+            assert await self._tallies(notes, RowFilter(), conn=conn) == [
+                ("a", "seen"),
+                ("a", "sent"),
+                ("b", "seen"),
+                ("b", "sent"),
+                ("c", "seen"),
+                ("c", "sent"),
+            ]
+            named = RowFilter(equals={"kind": "sent"}, among={"id": ["b", "a", "zz"]})
+            assert await self._tallies(notes, named, conn=conn) == [("a", "sent"), ("b", "sent")]
+
     async def test_newest_first_without_a_limit_is_refused(self, store: Any) -> None:
         with pytest.raises(ValueError, match="needs a limit"):
             await store.fetch_where(NOTES.name, RowFilter(), newest_by="seen_at")
@@ -354,6 +408,39 @@ class FilteredDeleteContract(_HeldNotes):
                 assert await self._ids(notes, RowFilter(), conn=conn) == ["c"]
                 raise _Undone
         assert await self._ids(notes, RowFilter()) == ["a", "b", "c", "d", "e"]
+
+    async def test_rows_of_a_two_column_key_are_deleted_by_one_column_and_a_membership_of_the_other(
+        self, notes: Any
+    ) -> None:
+        named = RowFilter(equals={"kind": "seen"}, among={"id": ["c", "a", "zz"]})
+        assert await notes.delete_where(TALLIES.name, named) == 2
+        assert await self._tallies(notes, RowFilter()) == [("a", "sent"), ("b", "seen"), ("c", "sent")]
+
+    async def test_rows_of_a_two_column_key_are_deleted_in_a_transaction_and_undone_with_it(self, notes: Any) -> None:
+        named = RowFilter(equals={"kind": "seen"}, among={"id": ["c", "a", "zz"]})
+        with pytest.raises(_Undone):
+            async with notes.transaction() as conn:
+                assert await notes.delete_where(TALLIES.name, named, conn=conn) == 2
+                assert await self._tallies(notes, RowFilter(), conn=conn) == [
+                    ("a", "sent"),
+                    ("b", "seen"),
+                    ("c", "sent"),
+                ]
+                raise _Undone
+        assert await self._tallies(notes, RowFilter()) == [(row["id"], row["kind"]) for row in _TALLIES]
+        async with notes.transaction() as conn:
+            assert await notes.delete_where(TALLIES.name, named, conn=conn) == 2
+        assert await self._tallies(notes, RowFilter()) == [("a", "sent"), ("b", "seen"), ("c", "sent")]
+
+    async def test_the_rows_of_the_keys_named_are_deleted(self, notes: Any) -> None:
+        assert await notes.delete_where(NOTES.name, RowFilter(among={"id": ["c", "a", "zz"]})) == 2
+        assert await self._ids(notes, RowFilter()) == ["b", "d", "e"]
+
+    async def test_the_rows_of_the_keys_named_are_deleted_in_a_transaction(self, notes: Any) -> None:
+        async with notes.transaction() as conn:
+            where = RowFilter(equals={"region": "north"}, among={"id": ["c", "a", "d"]})
+            assert await notes.delete_where(NOTES.name, where, conn=conn) == 2
+        assert await self._ids(notes, RowFilter()) == ["b", "d", "e"]
 
     async def test_a_column_the_table_does_not_hold_is_refused(self, store: Any) -> None:
         with pytest.raises(ValueError, match="no column 'nope'"):
