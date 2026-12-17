@@ -94,7 +94,7 @@ import secrets
 import socket
 from asyncio import selector_events
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -514,10 +514,24 @@ def _check_subject(subject: str) -> None:
         raise BadSubjectError
 
 
-async def publish_unjoined(connection: Client, subject: str, payload: bytes, reply: str = "") -> None:
+def _header_block(headers: Mapping[str, str]) -> bytes:
+    """the ``NATS/1.0`` header block an ``HPUB`` carries ahead of its payload, as nats-py's ``_send_publish`` writes it.
+
+    :param headers: the headers, names and values free of CR and LF
+    :ptype headers: Mapping[str, str]
+    :return: the block, ending in the blank line
+    :rtype: bytes
+    """
+    lines = "".join(f"{name.strip()}: {value.strip()}\r\n" for name, value in headers.items())
+    return f"NATS/1.0\r\n{lines}\r\n".encode()
+
+
+async def publish_unjoined(
+    connection: Client, subject: str, payload: bytes, reply: str = "", headers: Mapping[str, str] | None = None
+) -> None:
     """publish ``payload`` as nats-py's ``publish`` does, without copying it into one command.
 
-    nats-py's ``publish`` then ``_send_publish`` (no headers), step for step: subject checks
+    nats-py's ``publish`` then ``_send_publish``, step for step (an ``HPUB`` when given headers): subject checks
     unless the connection skips them, closed / draining / reconnect-buffer / max-payload refusals,
     ``out_msgs`` / ``out_bytes`` stats, the pending-size flush past the limit and the flusher
     wake. The differences: the ``PUB`` line, the payload object and the CRLF go into the
@@ -534,6 +548,8 @@ async def publish_unjoined(connection: Client, subject: str, payload: bytes, rep
     :ptype payload: bytes
     :param reply: the reply subject, empty for none
     :ptype reply: str
+    :param headers: headers to send ahead of the payload (an ``HPUB``), ``None`` for a plain ``PUB``
+    :ptype headers: Mapping[str, str] | None
     :return: nothing
     :rtype: None
     :raises BadSubjectError: for an empty subject or one holding whitespace
@@ -559,7 +575,11 @@ async def publish_unjoined(connection: Client, subject: str, payload: bytes, rep
         raise MaxPayloadError
     if subject == "":
         raise BadSubjectError
-    head = f"{PUB_OP} {subject} {reply} {payload_size}\r\n".encode()
+    block = b"" if headers is None else _header_block(headers)
+    if block:
+        head = f"HPUB {subject} {reply} {len(block)} {len(block) + payload_size}\r\n".encode() + block
+    else:
+        head = f"{PUB_OP} {subject} {reply} {payload_size}\r\n".encode()
     bound_socket_sends(connection)
     connection.stats["out_msgs"] += 1
     connection.stats["out_bytes"] += payload_size
@@ -575,8 +595,10 @@ async def publish_unjoined(connection: Client, subject: str, payload: bytes, rep
         await connection._flush_pending()
 
 
-async def request_unjoined(connection: Client, subject: str, payload: bytes, timeout: float) -> Msg:
-    """nats-py's ``request`` (new style, no headers), publishing through :func:`publish_unjoined`.
+async def request_unjoined(
+    connection: Client, subject: str, payload: bytes, timeout: float, headers: Mapping[str, str] | None = None
+) -> Msg:
+    """nats-py's ``request`` (new style), publishing through :func:`publish_unjoined`.
 
     The same response mux as nats-py's ``_request_new_style``: one wildcard inbox subscription per
     connection (made on first use), a fresh token per request, a future in the mux's map that
@@ -590,6 +612,8 @@ async def request_unjoined(connection: Client, subject: str, payload: bytes, tim
     :ptype payload: bytes
     :param timeout: seconds to wait for the reply once the request is published
     :ptype timeout: float
+    :param headers: headers the request carries, ``None`` for none
+    :ptype headers: Mapping[str, str] | None
     :return: the reply
     :rtype: Msg
     :raises ConnectionDrainingError: when the connection is draining its publishes
@@ -613,7 +637,7 @@ async def request_unjoined(connection: Client, subject: str, payload: bytes, tim
     future: asyncio.Future[Msg] = asyncio.get_running_loop().create_future()
     future.add_done_callback(lambda _done: connection._resp_map.pop(key, None))
     connection._resp_map[key] = future
-    await publish_unjoined(connection, subject, payload, reply=inbox.decode())
+    await publish_unjoined(connection, subject, payload, reply=inbox.decode(), headers=headers)
     try:
         msg = await asyncio.wait_for(future, timeout)
     except TimeoutError as exc:

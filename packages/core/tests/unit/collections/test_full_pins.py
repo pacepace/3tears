@@ -9,6 +9,7 @@ reloads of lsf_feed_why failed on ``FileNotFoundError`` of a part swept under th
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +68,7 @@ def test_the_sweep_keeps_every_file_a_pinned_manifest_names_and_deletes_them_onc
     it keeps them after the pin drops, if a failed read of the pins (None) lets it delete anything, or if a pin naming
     a path (not a manifest's own name) makes it read outside the manifests."""
     read = _publish(tmp_path, 1, votes=1)
-    tx_read = next(p.file for p in read.tables[_TABLE].parts if p.scope == "state:TX")
+    tx_read = next(p.whole_file for p in read.tables[_TABLE].parts if p.scope == "state:TX")
     for term in (2, 3, 4, 5):
         _publish(tmp_path, term, votes=term)
         _swept(tmp_path, pinned=(read.name,))
@@ -110,8 +111,10 @@ async def test_two_reads_of_one_manifest_pin_it_until_both_are_done_and_a_pins_o
     None
 ):
     """Flips if one reader's unpin drops another's pin of the same manifest (two tables reloading from one full), or if
-    a copy beating for its pins alone (a fold that keeps its delta files) puts its beat after every change (an L2 put a
-    change on every replica) or says marks a deleting fold would judge."""
+    a copy beating for its pins (a fold that keeps its delta files) puts its beat after every change (an L2 put a
+    change on every replica), or if its puts do not say the marks it held at them (a fold that keeps its files judges
+    a failed load's file that landed nothing by them: Pace's ruling, 2026-12-03); a mark moved by a change and not yet
+    put is not said."""
     nats = FakeNatsClient()
     copy = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-a", marks=False)
     reader = CopyBeats(KVLease(nats, pod_id="reports"))
@@ -119,7 +122,7 @@ async def test_two_reads_of_one_manifest_pin_it_until_both_are_done_and_a_pins_o
     assert await copy.beat({_TABLE: "inc:1"}, renew=False), "the first beat after the start is put"
     assert not await copy.beat({_TABLE: "inc:2"}, renew=False), "a pins-only beat was put for a change"
     [beat] = (await reader.positions()).beats
-    assert dict(beat.epochs) == {} and not beat.starting
+    assert dict(beat.epochs) == {_TABLE: "inc:1"} and not beat.starting
 
     await copy.pin_full("full-a.json")
     await copy.pin_full("full-a.json")
@@ -202,3 +205,23 @@ def test_the_sweep_keeps_the_piece_files_of_a_pinned_pieced_manifest_not_only_th
     _swept(tmp_path, pinned=())
     left = [file for file in files if (tmp_path / file).exists()]
     assert not left, f"the pin dropped and the sweep kept its part's files: {left}"
+
+
+async def test_a_stopped_copys_and_a_gone_copys_beats_leave_nothing_in_the_leases_bucket() -> None:
+    """Flips if a copy's beat key outlives the copy in the shared, bounded leases bucket: a clean stop or the recovery
+    that removes a gone copy's beat leaving a delete marker that is never written over (the key names a copy that never
+    beats again), kept until the hub's next start swept it and listed by every recovery pass meanwhile."""
+    now = [1_000_000.0]
+    nats = FakeNatsClient()
+    stopping = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-a", clock=lambda: now[0])
+    dying = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-b", clock=lambda: now[0])
+    await stopping.beat({_TABLE: "inc:1"})
+    await dying.beat({_TABLE: "inc:1"})
+    now[0] += 3_600.0  # copy-b died: no beat for an hour
+    await stopping.beat({_TABLE: "inc:2"})
+    assert await stopping.recover_pass() == ("copy-b",)
+    await stopping.stop()
+
+    bucket = await nats.kv_bucket(name="leases")
+    bucket.advance_clock(timedelta(seconds=6))  # past a removal marker's lifetime (lease.RELEASED_MARKER_TTL)
+    assert bucket.stored_messages == 0, "a removed beat's marker stays in the bucket"

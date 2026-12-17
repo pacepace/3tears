@@ -11,6 +11,8 @@ import hashlib
 import itertools
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import threading
@@ -18,7 +20,7 @@ import time
 import inspect
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Final, cast
 
 import pytest
 
@@ -467,6 +469,131 @@ async def test_a_spin_runs_on_the_performance_cores_at_most(
         assert asked == [min(path, cores)] * 3, f"a path on {path} threads"
 
 
+class _Cores:
+    """scripted cores for the module's own probe's ``spun=`` (:data:`_OWN_PROBE`), idle until the probe that made
+    them: a block takes 1 ms on warm cores and 2 ms on cold ones. ``cold`` cores are slow for their first 100 blocks (clocked down, or the
+    threads first placed on slow cores: an Apple M4 reached its top clock ~105 ms into a spin); ``crowded`` ones are
+    slow on every block (their threads wait for a core throughout)."""
+
+    def __init__(self, *, cold: bool, crowded: bool) -> None:
+        self._cold_blocks = 100 if cold else 0
+        self._crowded = crowded
+
+    def __call__(self, threads: int, rounds: int) -> float:
+        seconds = 0.0
+        for _ in range(rounds):
+            seconds += 0.002 if self._crowded or self._cold_blocks > 0 else 0.001
+            self._cold_blocks = max(0, self._cold_blocks - 1)
+        return seconds
+
+
+#: the module's own probe, as :func:`trusted` declares it (its ``probe=`` default, the host's spin unless a test
+#: scripts one); it takes the cores it spins on as ``spun=``. Read off the front door's signature so the warm-up and
+#: takes the test judges are the module's own
+_OWN_PROBE: Final = cast(Callable[..., float], inspect.signature(trusted).parameters["probe"].default)
+
+
+def _cores_probe(*, cold: bool, crowded: bool) -> Callable[[int], float]:
+    """a ``probe=`` taking the module's own probe on fresh scripted cores (:class:`_Cores`) each time: the cores idle
+    between probes, as they do over a window that waits."""
+    return lambda threads: _OWN_PROBE(threads, spun=_Cores(cold=cold, crowded=crowded))
+
+
+async def test_cores_slow_only_as_a_probe_starts_are_not_crowded_and_cores_slow_throughout_are(
+    scripted: Callable[[list[float]], None], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Flips if a probe on cores slow only for its start (an idle machine's: clocked down a moment before) reads them
+    crowded against the host's record, set on warm cores -- 41 of 50 such probes read past 1.50x on an idle Apple M4,
+    and four speed tests ended "could not measure" on a quiet host -- or if cores slow on every spin stop reading
+    crowded."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    scripted([0.0, 0.0, 0.0])
+    # the host's record: a probe on warm cores (one right after a window's work)
+    await trusted(
+        _on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=_cores_probe(cold=False, crowded=False)
+    )
+
+    ticks, _ = await trusted(
+        _on_time(_WINDOWS),
+        _window,
+        host_may_be_late=_BUDGET,
+        threads=1,
+        attempts=1,
+        probe=_cores_probe(cold=True, crowded=False),
+    )
+
+    assert ticks == _WINDOWS[0][0]
+    with pytest.raises(CouldNotMeasure, match=r"waited for cores before the window and after it: .* took 2\.00x"):
+        await trusted(
+            _on_time(_WINDOWS),
+            _window,
+            host_may_be_late=_BUDGET,
+            threads=1,
+            attempts=1,
+            probe=_cores_probe(cold=False, crowded=True),
+        )
+
+
+async def test_crowding_says_which_side_of_the_window_was_slow_with_both_numbers(
+    scripted: Callable[[list[float]], None],
+    spin: Callable[[list[float]], tuple[Callable[[int], float], list[int]]],
+) -> None:
+    """Flips if a crowded window's failure says only the worse side: slow before the window points at the host (or
+    the test's earlier work), slow only after it at the window's own leftover work, and the message must tell them
+    apart, with both numbers."""
+    scripted([0.0, 0.0])
+    slow_before, _ = spin([0.010, 0.020, 0.010])
+    with pytest.raises(
+        CouldNotMeasure,
+        match=(
+            r"the path's threads waited for cores before the window: a spin on them took 2\.00x the host's fastest "
+            r"before the window and 1\.00x after it \(past 1\.50x\)"
+        ),
+    ):
+        await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, attempts=1, probe=slow_before)
+
+    slow_after, _ = spin([0.010, 0.010, 0.020])
+    with pytest.raises(
+        CouldNotMeasure,
+        match=r"waited for cores after it: a spin on them took 1\.00x the host's fastest before the window and 2\.00x",
+    ):
+        await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, attempts=1, probe=slow_after)
+
+
+async def test_a_record_of_another_spin_shape_is_never_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scripted: Callable[[list[float]], None],
+    spin: Callable[[list[float]], tuple[Callable[[int], float], list[int]]],
+) -> None:
+    """Flips if the host's record of the old probe (no warm-up, 3 spins: its fastest set on warm cores) is compared
+    with a probe of the new shape: a record 10x faster under the old key leaves a quiet window trusted, and stays as
+    it was beside the new shape's own."""
+    # the key the new shape records under, learned from a run on a record of its own: ``<host>|<model>|1|<shape>``
+    learned = tmp_path / "learned"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(learned))
+    scripted([0.0, 0.0])
+    learning, _ = spin([0.010] * 3)
+    await trusted(
+        _on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=learning, disk_waits=lambda: 0
+    )
+    (new_key,) = json.loads((learned / "threetears" / "cpu-spin-reference.json").read_text(encoding="utf-8"))
+    host, model, threads, shape = new_key.split("|")
+    assert (host, threads) == (socket.gethostname(), "1") and shape, new_key
+    old_key = f"{host}|{model}|{threads}"  # the old key's own spelling: no shape
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    records = tmp_path / "threetears" / "cpu-spin-reference.json"
+    records.parent.mkdir(parents=True)
+    records.write_text(json.dumps({old_key: 0.001}), encoding="utf-8")
+    probe, _ = spin([0.010] * 3)
+
+    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=probe, disk_waits=lambda: 0)
+
+    held = json.loads(records.read_text(encoding="utf-8"))
+    assert held[old_key] == 0.001
+    assert held[f"{old_key}|{shape}"] == 0.010  # the key names the shape
+
+
 def _hogged(threads: int) -> Callable[[], None]:
     """start ``threads`` threads hashing off the interpreter lock; returns what stops them."""
     stop = threading.Event()
@@ -526,8 +653,10 @@ def _recorded(tmp_path: Path) -> tuple[str, int]:
     assert len(records) == 1, f"one host record expected under {tmp_path}: {records}"
     keys = list(json.loads(records[0].read_text(encoding="utf-8")))
     assert len(keys) == 1, f"one record key expected: {keys}"
-    rest, threads = keys[0].rsplit("|", 1)
-    return rest.split("|", 1)[1], int(threads)
+    _, model, threads, shape = keys[0].split("|")
+    # the spin's shape as the module spells it: ``sha256-1MiB-warm<rounds>-<takes>x<rounds>``
+    assert re.fullmatch(r"sha256-1MiB-warm\d+-\d+x\d+", shape), f"the record key names the spin's shape: {keys[0]}"
+    return model, int(threads)
 
 
 def _sysctl_program(name: str) -> str:

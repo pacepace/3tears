@@ -12,11 +12,14 @@ from __future__ import annotations
 from enum import StrEnum
 
 __all__ = [
+    "ChangeLogKeyMovedError",
+    "ChangeLogUpdateRefusedError",
     "KvBucketNotFoundError",
     "KvConfigMismatch",
     "KvError",
     "KvFullError",
     "KvReadRefusedError",
+    "KvRollupRefusedError",
     "KvStoreExhaustedError",
     "KvValueTooLargeError",
     "LockLossReason",
@@ -33,7 +36,11 @@ __all__ = [
     "PayloadTooLargeError",
     "PublishError",
     "PublishTimeoutError",
+    "ReadWindowWaitError",
+    "RequestBusyError",
     "RequestError",
+    "RequestFailedError",
+    "RequestFailureKind",
     "RequestTimeoutError",
     "StreamSubjectsOverlapError",
     "SubscribeError",
@@ -208,6 +215,87 @@ class RequestTimeoutError(RequestError):
     """
 
 
+class RequestFailureKind(StrEnum):
+    """what a responder whose handler failed told its caller about the work.
+
+    A wire vocabulary as well as a type: the value travels in the failure answer's header, so a member is added,
+    never renamed.
+
+    :cvar BUSY: the responder ran out of a resource it waits for; the step that needed it did not run, though
+        earlier steps of the handler may have; whether sending again is safe is the caller's to know
+    :cvar BROKE: something broke while the request was handled; part of it may have run, so only the caller
+        knows whether sending it again is safe
+    """
+
+    BUSY = "busy"
+    BROKE = "broke"
+
+
+class RequestFailedError(RequestError):
+    """raised AT ONCE when the responder answered that its handler failed, instead of waiting out the timeout.
+
+    The responder's client sends this answer for any request whose handler raised before answering (see
+    :meth:`threetears.nats.NatsClient.subscribe`). It carries what failed and how, never why: the error's text,
+    which can carry table names or pieces of a statement, stays in the responder's log, on a line that carries
+    the same :attr:`reference`. Nothing is sent again for it: the handler may have done part of its work, so
+    only the caller knows whether sending again is safe. :class:`RequestBusyError` is the kind on which the
+    responder ran out of a resource it waits for: the step that needed it did not run, which often makes sending
+    again later safe -- the caller's to judge.
+
+    :ivar subject: the subject the request was sent on
+    :ivar kind: what the responder said about the work
+    :ivar reference: the short code on the responder's log line for this failure
+    """
+
+    def __init__(self, *, subject: str, kind: RequestFailureKind, reference: str) -> None:
+        """name the failure in plain words, with the reference that finds the responder's log line.
+
+        :param subject: the subject the request was sent on
+        :ptype subject: str
+        :param kind: what the responder said about the work
+        :ptype kind: RequestFailureKind
+        :param reference: the code on the responder's log line
+        :ptype reference: str
+        :return: nothing
+        :rtype: None
+        """
+        if kind is RequestFailureKind.BUSY:
+            text = (
+                f"the responder to {subject} ran out of a resource it waits for; the step that needed it did not "
+                f"run, though earlier steps may have; whether sending again is safe is the caller's to know "
+                f"(reference {reference} in the responder's log)"
+            )
+        else:
+            text = (
+                f"the responder to {subject} failed while handling the request, and part of it may have run "
+                f"(reference {reference} in the responder's log)"
+            )
+        super().__init__(text)
+        self.subject = subject
+        self.kind = kind
+        self.reference = reference
+
+
+class RequestBusyError(RequestFailedError):
+    """raised when the responder answered busy: it ran out of a resource it waits for.
+
+    The step that needed the resource did not run; earlier steps of the same handler may have. Whether sending
+    again is safe is the caller's to know; the client never sends it again itself.
+    """
+
+    def __init__(self, *, subject: str, reference: str) -> None:
+        """a :class:`RequestFailedError` of kind :attr:`RequestFailureKind.BUSY`.
+
+        :param subject: the subject the request was sent on
+        :ptype subject: str
+        :param reference: the code on the responder's log line
+        :ptype reference: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(subject=subject, kind=RequestFailureKind.BUSY, reference=reference)
+
+
 class KvError(NatsClientError):
     """raised when a JetStream KV bucket operation fails.
 
@@ -225,6 +313,11 @@ class KvError(NatsClientError):
     """
 
     server_error_code: int | None = None
+
+
+class ReadWindowWaitError(KvError):
+    """raised when a change log read waited too long for a read window on its connection
+    (:mod:`threetears.nats.read_windows`): the reads ahead of it are not moving, said rather than waited on."""
 
 
 class KvReadRefusedError(KvError):
@@ -317,6 +410,87 @@ class KvFullError(KvError):
         self.bucket = bucket
 
 
+class KvRollupRefusedError(KvError):
+    """raised when a stream refuses a write carrying a rollup header (``Nats-Rollup``): the stream does not
+    permit rollups (``allow_rollup_hdrs`` off, or ``deny_purge`` on). The server answers "rollup not
+    permitted" and stores nothing.
+
+    the same write is refused every time until the stream's owner permits rollups, so the caller either
+    writes without the header or waits for the owner; a retry, a re-open or a reconnect changes nothing.
+
+    :ivar bucket: the fully-qualified bucket name
+    """
+
+    def __init__(self, message: str, *, bucket: str) -> None:
+        """build the error, carrying the bucket's name on the instance.
+
+        :param message: human-readable explanation, naming the server's own description
+        :ptype message: str
+        :param bucket: the fully-qualified bucket name
+        :ptype bucket: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.bucket = bucket
+
+
+class ChangeLogKeyMovedError(KvError):
+    """raised when a change log refuses an append that named its key's last record
+    (``Nats-Expected-Last-Subject-Sequence``) and the key's last record is another: another writer appended to the key
+    first, or the record named left the log (aged out, or removed once listed). Nothing is stored; the writer reads
+    the key's last record again, by key, and appends naming it (plan 2 T7b, option B: each record names its key's
+    previous one, so a reader notices a record that went missing, whoever wrote it).
+
+    :ivar bucket: the fully-qualified bucket name
+    :ivar key: the key the append was refused under
+    """
+
+    def __init__(self, message: str, *, bucket: str, key: str) -> None:
+        """build the error, carrying the bucket's name and the key on the instance.
+
+        :param message: human-readable explanation, naming the server's own description
+        :ptype message: str
+        :param bucket: the fully-qualified bucket name
+        :ptype bucket: str
+        :param key: the key the append was refused under
+        :ptype key: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.bucket = bucket
+        self.key = key
+
+
+class ChangeLogUpdateRefusedError(KvError):
+    """raised when the change log's owner updates its stream in place (``$JS.API.STREAM.UPDATE.<stream>``) and nothing
+    answers: the shape a request the connection is not granted takes, since the server never answers one. The owner
+    opens a log declared with its anchor to every key, and raises its bound and turns rollups on, by that update
+    (:class:`threetears.nats.kv.NatsChangeLog`), so its grant must carry ``STREAM.UPDATE`` on the log's stream, not
+    only ``STREAM.CREATE``. The message names the stream, the subject to grant and the state the log is left in.
+
+    :ivar bucket: the fully-qualified bucket name
+    :ivar stream: the log's stream
+    """
+
+    def __init__(self, message: str, *, bucket: str, stream: str) -> None:
+        """build the error, carrying the bucket's and the stream's names on the instance.
+
+        :param message: human-readable explanation, naming what to grant and the log's state
+        :ptype message: str
+        :param bucket: the fully-qualified bucket name
+        :ptype bucket: str
+        :param stream: the log's stream
+        :ptype stream: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.bucket = bucket
+        self.stream = stream
+
+
 class KvStoreExhaustedError(KvError):
     """raised when a KV write is refused because the server's JetStream has no storage left for the
     stream's storage type (memory or file), whatever the bucket's own bound says.
@@ -348,20 +522,29 @@ class KvValueTooLargeError(KvError):
     the same value is refused every time, so the remedy is a smaller value or a larger limit.
 
     :ivar bucket: the fully-qualified bucket name
+    :ivar size: the refused value's bytes, when the refusal measured it (``None`` otherwise)
+    :ivar limit: the limit it passed, when known: the broker's advertised ``max_payload`` for a client-side refusal;
+        ``None`` for a server's ``max_msg_size`` refusal, which does not say it
     """
 
-    def __init__(self, message: str, *, bucket: str) -> None:
-        """build the error, carrying the bucket's name on the instance.
+    def __init__(self, message: str, *, bucket: str, size: int | None = None, limit: int | None = None) -> None:
+        """build the error, carrying the bucket's name, and the size and limit when known, on the instance.
 
         :param message: human-readable explanation
         :ptype message: str
         :param bucket: the fully-qualified bucket name
         :ptype bucket: str
+        :param size: the refused value's bytes, when measured
+        :ptype size: int | None
+        :param limit: the limit it passed, when known
+        :ptype limit: int | None
         :return: nothing
         :rtype: None
         """
         super().__init__(message)
         self.bucket = bucket
+        self.size = size
+        self.limit = limit
 
 
 class ObjectStoreError(NatsClientError):

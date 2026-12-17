@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -15,7 +16,14 @@ from threetears.core.tool_wire import CallContext
 from threetears.core.tool_wire import HeartbeatMessage, RegistrationManifest, ToolManifestEntry
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
-from threetears.nats import IncomingMessage, RequestError, set_default_namespace
+from threetears.nats import (
+    IncomingMessage,
+    RequestBusyError,
+    RequestError,
+    RequestFailedError,
+    RequestFailureKind,
+    set_default_namespace,
+)
 from threetears.registry.catalog import CatalogEntry, ToolCatalog, ToolEndpoint
 from threetears.registry.discovery import DiscoverRequest, DiscoverToolEntry, DiscoveryHandler
 from threetears.registry.health import HeartbeatSubscriber
@@ -567,6 +575,133 @@ class TestMultiPodFailover:
         published = nc.publish_reply.call_args.kwargs["message"]
         assert published.success is False
         assert published.error_code == "TOOL_TIMEOUT"
+
+    @pytest.mark.asyncio
+    async def test_a_pod_whose_handler_failed_is_not_failed_over(self) -> None:
+        """a pod that answered its handler failed may have run the tool: TOOL_FAILED, never sent to a sibling.
+
+        Flips if the failure answer reads as a dead pod (TOOL_UNAVAILABLE), which the loop sends to the next pod
+        and the hub's scheduled calls retry, running a tool that may have done part of its work a second time
+        (owner ruling 1: nothing is sent again for a failure answer).
+        """
+        catalog = ToolCatalog()
+        entry = _make_catalog_entry(
+            endpoints=[
+                _make_endpoint(pod_id="pod-A", in_flight=0),
+                _make_endpoint(pod_id="pod-B", in_flight=0),
+            ],
+        )
+        await catalog.register(entry)
+
+        proxy = _make_proxy(catalog, namespace="test", timeout=5.0)
+        nc = AsyncMock()
+        failed = RequestFailedError(
+            subject="test.tools.internal.pod-A", kind=RequestFailureKind.BROKE, reference="1a2b3c4d"
+        )
+        nc.request_raw = AsyncMock(side_effect=failed)
+        await proxy.start(nc)
+
+        request = _make_call_request()
+        msg = _make_nats_msg(data=request.model_dump_json().encode("utf-8"))
+        await proxy.handle_call(msg)
+        await asyncio.sleep(0)
+
+        assert nc.request_raw.await_count == 1
+        published = nc.publish_reply.call_args.kwargs["message"]
+        assert published.success is False
+        assert published.error_code == "TOOL_FAILED"
+        assert "1a2b3c4d" in published.error and "may have run" in published.error
+
+    @pytest.mark.asyncio
+    async def test_a_failure_answer_is_logged_as_the_pods_answer_with_its_reference(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """the hub's log line for a pod's failure answer says the pod answered, and carries the answer's reference.
+
+        Flips if it is logged as a transport failure (the dead-pod story) or without the reference, which is the one
+        thing that finds the pod's own line for the failure (Critic R-4).
+        """
+        catalog = ToolCatalog()
+        await catalog.register(_make_catalog_entry(endpoints=[_make_endpoint(pod_id="pod-A", in_flight=0)]))
+        proxy = _make_proxy(catalog, namespace="test", timeout=5.0)
+        nc = AsyncMock()
+        nc.request_raw = AsyncMock(
+            side_effect=RequestFailedError(
+                subject="test.tools.internal.pod-A", kind=RequestFailureKind.BROKE, reference="9c8d7e6f"
+            )
+        )
+        await proxy.start(nc)
+
+        request = _make_call_request()
+        with caplog.at_level(logging.WARNING, logger="threetears.registry.proxy"):
+            await proxy.handle_call(_make_nats_msg(data=request.model_dump_json().encode("utf-8")))
+            await asyncio.sleep(0)
+
+        messages = [record.getMessage() for record in caplog.records]
+        assert "tool call failed in transport" not in messages
+        (answered,) = [
+            record for record in caplog.records if record.getMessage() == "tool pod answered a call with a failure"
+        ]
+        extra = getattr(answered, "extra_data", {})
+        assert extra["reference"] == "9c8d7e6f"
+        assert extra["pod_id"] == "pod-A"
+        assert extra["error_code"] == "TOOL_FAILED"
+
+    @pytest.mark.asyncio
+    async def test_a_transport_failure_is_still_logged_as_one(self, caplog: pytest.LogCaptureFixture) -> None:
+        """a call that never got an answer (no responders) keeps the transport line."""
+        catalog = ToolCatalog()
+        await catalog.register(_make_catalog_entry(endpoints=[_make_endpoint(pod_id="pod-A", in_flight=0)]))
+        proxy = _make_proxy(catalog, namespace="test", timeout=5.0)
+        nc = AsyncMock()
+        nc.request_raw = AsyncMock(side_effect=RequestError("no responders available for request"))
+        await proxy.start(nc)
+
+        request = _make_call_request()
+        with caplog.at_level(logging.WARNING, logger="threetears.registry.proxy"):
+            await proxy.handle_call(_make_nats_msg(data=request.model_dump_json().encode("utf-8")))
+            await asyncio.sleep(0)
+
+        messages = [record.getMessage() for record in caplog.records]
+        assert "tool call failed in transport" in messages
+        assert "tool pod answered a call with a failure" not in messages
+
+    @pytest.mark.asyncio
+    async def test_a_busy_answer_reaches_the_caller_with_no_second_pod_asked(self) -> None:
+        """a pod that answered busy ran out of a resource it waits for, but earlier steps of the tool may have run:
+        the caller hears TOOL_NOT_READY at once and no sibling is asked (owner ruling 1: nothing is sent again).
+
+        Flips if busy reads as a dead pod (TOOL_UNAVAILABLE), which the loop sends to the next pod.
+        """
+        catalog = ToolCatalog()
+        entry = _make_catalog_entry(
+            endpoints=[
+                _make_endpoint(pod_id="pod-busy", in_flight=0),
+                _make_endpoint(pod_id="pod-live", in_flight=0),
+            ],
+        )
+        await catalog.register(entry)
+
+        proxy = _make_proxy(catalog, namespace="test", timeout=5.0)
+        nc = AsyncMock()
+        nc.request_raw = AsyncMock(
+            side_effect=[
+                RequestBusyError(subject="test.tools.internal.pod-busy", reference="5e6f7a8b"),
+                _make_tool_response(success=True, content="result: ok"),
+            ]
+        )
+        await proxy.start(nc)
+
+        request = _make_call_request()
+        msg = _make_nats_msg(data=request.model_dump_json().encode("utf-8"))
+        await proxy.handle_call(msg)
+        await asyncio.sleep(0)
+
+        assert nc.request_raw.await_count == 1
+        published = nc.publish_reply.call_args.kwargs["message"]
+        assert published.success is False
+        assert published.error_code == "TOOL_NOT_READY"
+        assert "5e6f7a8b" in published.error and "earlier steps of the tool may have" in published.error
 
     @pytest.mark.asyncio
     async def test_all_pods_dead_removes_entry(self) -> None:

@@ -27,7 +27,55 @@ which a follower reads again harmlessly. Few enough rows are recorded by name; m
 window as their bracket, which each follower pages from the same read (``l3.noted_keys``,
 :func:`~threetears.core.collections.change_notes.noted_keys_page`) and evicts exactly. A run deleted in the window (its
 run marker, :mod:`~threetears.core.ddl.run_markers`) is re-recorded whole by its prefixes: the ONE whole change this
-module records, and only for the window's own deletes.
+module records, and only for the window's own deletes. Its record names each prefix's delete epoch beside the prefix
+(``EpochChange.run_deleted_at``: L3 hides every row under it stamped below). No follower reads the field yet: a copy of
+a table that opts in to delta files still refuses the record and reloads the states its prefixes name from the
+writer's next full, and any other follower drops the prefixes (``docs/design-pod-delta-files.md`` decision 56 says
+what the reading half needs). The window's whole changes are recorded
+before its named or bracketed rows: a follower that clears a prefix at its record's epoch then reads the rows the
+window wrote again after it at a later epoch, never the other way round. A run deleted's prefixes too many for one
+record are one advance a run of them, in order, each record within the bound (:func:`_whole_parts`).
+
+**Redo.** A table's window is announced whole or not at all: an advance of it that fails (one run of a split change
+too) fails the table (:func:`announce_window`). A dead writer's key is deleted only once no table of its window failed,
+and a table that failed is announced again, every advance of it, at the recoverer's next try
+(:meth:`WriteBackstop._recover_dead`, its ``landed`` tables aside); a migration's table is held in the ledger and
+announced again the same way. So a prefix may be named twice (a follower drops it twice, harmlessly), never not at all.
+
+**Owed files** (``owners_write_owed``). For a table whose owner declared it writes owed files (the capability is the
+owner's, so the caller says it per relation: asked with the relation as its restore declaration names it, schema,
+table and tenancy, never the bare name two owners' schemas may share; ``None``, the default, is today's records), each
+advance names an owed file
+(:mod:`~threetears.core.collections.epoch_change`) its owner writes by key, so no reader meets keys unknown or reloads:
+named rows and a run deleted (its prefixes) owe a ``keys`` file, a reset a ``cleared`` one, and a window of too many
+rows a ``keys`` file of the window's bracket ``[s_min, s_max]`` (:func:`~threetears.core.collections.epoch_reads
+.epoch_range`, the bracket the owner reads by the restore index's range read). The whole changes are recorded first
+then: a reader applies the clear, then reads every named key's current row, so a row written after a reset in the
+window stays (a reset recorded after it would clear it again).
+
+**A bracket's file holds cleanup** (:mod:`~threetears.core.collections.owed_holds`, Pace 2026-12-03). Right after the
+append naming a bracket's ``keys`` file lands, one row is inserted into the owner's own schema's holds table
+(:func:`~threetears.core.collections.owed_holds.hold_owed_file`, idempotent, by its key): quiet cleanup keeps every
+version from ``cleanup_floor(s_min)`` up until the owner confirms the file, since it reads them by the restore index.
+A ``cleared`` file and a ``keys`` file of named rows or prefixes read nothing from L3 and are held by nothing. A crash
+between the append and the insert leaves that one file unheld, as before holds; a failed insert fails the table's
+announce, which is retried.
+
+**Only under the key the owner reads** (:func:`_under_owner_key`). The owner writes an owed file only from a record its
+own reader finds: ``PodTenants(schema=<its schema>).keys_for(<the relation's tenancy>)``
+(:func:`~threetears.core.tenancy.owner_reads`), ``s-<schema>`` for a schema table and ``_all`` for every other. Every
+record's key is the one rule (:func:`~threetears.core.tenancy.record_tenant`), the same rule that reader reads by: a
+relation's rowless records and its rows go under ``s-<schema>`` for a schema table and ``_all`` for any other (a table
+that declares no tenancy in a pod's schema too: one record, under the key its owner reads). Only a column table's rows
+go under several keys, each row's tenant's, so only its record under the owner's key (``_all``) names an owed file;
+a customer's record is the one recorded before owed files (it names none). A record naming one under a key the
+owner never reads is a file nobody writes, and every platform reader of ``*.<table>.e`` waits on it for ever.
+
+**One relation at a time.** Owners keep their tables in schemas of their own, so two schemas may hold a table of one
+name. A window is read and recorded a relation at a time (:func:`_announce_table_window`): each relation's rows, its
+whole changes and its owed files are its own, never one advance shared across owners, so one owner's owed file is
+never named by another owner's records, and a relation of too many rows never stops another's whole changes from being
+read.
 
 **What a table is switched on by.** Its epoch: every table whose writes advance a generation carries ``epoch BIGINT
 NOT NULL`` (:func:`tables_switched_by_epoch`), versioned or stamped, its restore index declaring it in the catalog
@@ -41,10 +89,11 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 from typing import Any, Final, Protocol
 
 from uuid import uuid7
@@ -54,18 +103,29 @@ from threetears.observe import contain, get_logger
 from threetears.observe.periodic import PeriodicTask
 from threetears.observe.metrics import counter, gauge
 
-from threetears.core.collections.epoch_change import ChangedRow, advance_recording
-from threetears.core.collections.epoch_reads import epoch_range, range_rows, tenant_of_relation, whole_changes
+from threetears.core.collections.epoch_change import (
+    OWED_CLEARED,
+    OWED_KEYS,
+    RESET_REASON,
+    ChangedRow,
+    OwedKind,
+    advance_recording,
+    changed_prefix_runs,
+    owed_delta_file_name,
+    records_changes,
+)
+from threetears.core.collections.epoch_reads import RangeRow, epoch_range, range_rows, whole_changes
 from threetears.core.collections.noted_change import NotedChange
+from threetears.core.collections.owed_holds import hold_owed_file
 from threetears.core.collections.table_restore import RestoredTable, restored_tables
 from threetears.core.collections.generation import GenerationSource, written_l2_first
-from threetears.core.coordination.lease import KVLease, LeaseUnavailable
+from threetears.core.coordination.lease import RELEASED_MARKER_TTL, KVLease, LeaseUnavailable
 from threetears.core.ddl.epoch_catalog import tables_carrying_epoch
 from threetears.core.exceptions import GenerationUnavailableError
-from threetears.core.collections.recovery_tenants import recovery_tenants
 from threetears.core.collections.undeclared_tables import is_undeclared_table
 from threetears.core.collections.whole_reloads import LOST_WRITES, WHOLE_RELOADS
 from threetears.core.declared import whole_read_block
+from threetears.core.tenancy import owner_reads, record_tenant
 from threetears.core.utils.write_ledger import CLOCK_SKEW, WRITE_GRACE, WriteLedger, process_write_ledger
 
 __all__ = [
@@ -87,6 +147,12 @@ _STALE_SECONDS: Final = 30.0
 #: the KV key prefix a writer's beat is kept under, then its database (the ring's schema) and its process: the key
 #: scope a tool pod opted in to delta files is granted to read them by, so the two never drift
 _BEAT_PREFIX: Final = WRITER_BEAT_KEY_SCOPE
+
+#: the longest a dead writer whose window failed in part waits before its next try: the wait doubles from one beat
+#: (:data:`_BEAT_SECONDS`) a failure, up to this. Why: a table that kept failing had every pass
+#: (each beat) announce the whole window again, every other table of it too: each such advance costs every follower a
+#: re-read of the window's keys, and a window holding a run deleted a whole reload of that table by every copy
+_RECOVERY_RETRY_MAX_SECONDS: Final = 60.0
 
 #: the lease one recoverer holds for a pass, and how long a dead holder's hold lasts
 _LEASE_KEY: Final = "write-ledger-recovery"
@@ -183,7 +249,8 @@ async def _switched_tables(pool: SqlConnection) -> dict[str, tuple[RestoredTable
     for relation in await restored_tables(pool):
         table = relation.table
         # a table no class declares (a tool pod's own) is never written L2-first: asked of no registry, so no
-        # undeclared lookup is reported for it (:mod:`~threetears.core.collections.recovery_tenants`)
+        # undeclared lookup is reported for it; its records' key is its restore declaration's tenancy alone
+        # (record_tenant), so no registry is asked for that either
         if is_undeclared_table(table) or not written_l2_first(table):
             found.setdefault(table, []).append(relation)
     return {table: tuple(relations) for table, relations in found.items()}
@@ -225,12 +292,12 @@ class _TableAnnounced:
 async def _changes_of(
     pool: SqlConnection,
     *,
-    platform_schema: str,
     table: str,
     relations: Sequence[RestoredTable],
     since: datetime,
     until: datetime,
-    tenants: tuple[str | None, ...],
+    tenant: str | None,
+    rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows,
 ) -> list[_Advance]:
     """what the window's writes to ``table`` changed, from the table's own rows stamped in the window: each advance
     to record.
@@ -242,15 +309,14 @@ async def _changes_of(
     scope's or a bucket's index range a keyset page at a time, stopped as soon as more distinct rows are held than one
     record names. Few enough rows are named, each under its own tenant with every declared invalidation column (a row
     a write moved, again with the tenant and values it left); a reset in the window (its reset marker) is recorded
-    whole as a reset, and a run deleted in it (its run marker) whole under its tenant, naming its prefixes
-    (:func:`~threetears.core.collections.epoch_reads.whole_changes`). More rows than one record names are recorded keys
-    unknown with the window as their bracket, under each tenant, which each follower pages from the table's versions
+    whole as a reset, and a run deleted in it (its run marker) whole under its tenant, naming its prefixes and each
+    prefix's delete epoch (:func:`~threetears.core.collections.epoch_reads.whole_changes`). The whole changes come
+    first, the rows after them (module docstring). More rows than one record names are recorded keys unknown with
+    the window as their bracket, under the relation's tenant, which each follower pages from the table's versions
     in it (:func:`~threetears.core.collections.change_notes.noted_keys_page`), said at WARNING and counted.
 
     :param pool: the L3 pool
     :ptype pool: SqlConnection
-    :param platform_schema: the platform schema: an undeclared table there is ``_all``'s
-    :ptype platform_schema: str
     :param table: the table
     :ptype table: str
     :param relations: its relations the window's writes ran in
@@ -259,8 +325,12 @@ async def _changes_of(
     :ptype since: datetime
     :param until: the window's end
     :ptype until: datetime
-    :param tenants: the tenants a rowless record goes under
-    :ptype tenants: tuple[str | None, ...]
+    :param tenant: the relation's tenant (:func:`~threetears.core.tenancy.record_tenant`): its rowless records' key,
+        and its rows' unless a column table's row names its own
+    :ptype tenant: str | None
+    :param rows_in_range: the read of a relation's rows stamped in an epoch range, a page at a time
+        (:func:`~threetears.core.collections.epoch_reads.range_rows`, the default)
+    :ptype rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]]
     :return: each advance to record; empty when the window holds no row of the table
     :rtype: list[_Advance]
     """
@@ -273,12 +343,11 @@ async def _changes_of(
     too_many = False
     whole: list[NotedChange] = []
     for relation in relations:
-        own = tenant_of_relation(relation, platform_schema)
         by_column = relation.tenancy.kind == "column"
-        async for rows in range_rows(pool, relation, floor, ceiling, page=_MAX_NOTED_ROWS + 1):
+        async for rows in rows_in_range(pool, relation, floor, ceiling, page=_MAX_NOTED_ROWS + 1):
             for row in rows:
                 held = tuple(row.columns.items()) if row.columns else ()
-                named.setdefault((row.tenant if by_column else own, row.keys, held), row.columns)
+                named.setdefault((row.tenant if by_column else tenant, row.keys, held), row.columns)
             if len(named) > _MAX_NOTED_ROWS:
                 too_many = True
                 break
@@ -293,8 +362,10 @@ async def _changes_of(
             whole.extend(await whole_changes(pool, relation, floor, ceiling))
         if too_many:
             break
+    # first, before the rows: a follower clearing a run's prefixes at their record's epoch then reads every row the
+    # window wrote again under them at a later one
+    advances = [_Advance(tenant=change.tenant, whole=change) for change in whole]
     if not too_many:
-        advances: list[_Advance] = []
         if named:
             advances.append(
                 _Advance(
@@ -304,7 +375,6 @@ async def _changes_of(
                     ]
                 )
             )
-        advances.extend(_Advance(tenant=change.tenant, whole=change) for change in whole)
         return advances
     _KEYS_UNKNOWN.labels(table=table, reason="too_many_rows").inc()
     log.warning(
@@ -313,31 +383,96 @@ async def _changes_of(
         extra={"extra_data": {"table": table, "reason": "too_many_rows", "whole_changes": len(whole)}},
     )
     # a run deleted in the window is a write of its own whose advance may have been lost too: recorded whole beside
-    # the bracket, since a follower applying the bracket's keys never acts on a run in it. A run names its prefixes,
-    # so no tenant is covered whole: the bracket goes under every tenant
-    unnamed = [_Advance(tenant=tenant, keys_unknown=True, noted_between=(since, until)) for tenant in tenants]
-    return [*unnamed, *(_Advance(tenant=change.tenant, whole=change) for change in whole)]
+    # the bracket, since a follower applying the bracket's keys never acts on a run in it. The whole changes come
+    # first (module docstring). One bracket, under the relation's one key (record_tenant): a column table's rows of
+    # every customer are read by its followers there too
+    unnamed = _Advance(tenant=tenant, keys_unknown=True, noted_between=(since, until))
+    return [*advances, unnamed]
+
+
+def _owed_of(table: str, advance: _Advance) -> tuple[str, OwedKind, int | None, int | None]:
+    """the owed file one advance names, its kind, and its bracket: a reset's clear alone, else the keys it names (its
+    rows, its run's prefixes, or its window's bracket).
+
+    :param table: the table
+    :ptype table: str
+    :param advance: the advance
+    :ptype advance: _Advance
+    :return: ``(name, kind, s_min, s_max)``
+    :rtype: tuple[str, OwedKind, int | None, int | None]
+    :raises ValueError: for a whole change naming no prefixes that is no reset
+    """
+    whole = advance.whole
+    name = owed_delta_file_name(table)
+    if whole is not None and not whole.prefixes:
+        # Why a refusal and not an answer: a window's whole changes are ``epoch_reads.whole_changes``' alone, which
+        # are ``table_resets``' (each a reset) and ``run_marker_changes``' (each naming at least one prefix), so
+        # nothing records this one. Answered as a reset it would owe a clear of the whole table, and every copy
+        # would drop rows L3 still holds; answered as keys it would name none. A new kind of whole change says here
+        # what it owes before it is recorded
+        if whole.reason != RESET_REASON:
+            raise ValueError(
+                f"{table}: a whole change that names no prefix and is no reset (reason {whole.reason!r}); "
+                "nothing records one, and what it owes is not decided"
+            )
+        return name, OWED_CLEARED, None, None
+    if advance.noted_between is not None:
+        s_min, s_max = epoch_range(advance.noted_between)
+        return name, OWED_KEYS, s_min, s_max
+    return name, OWED_KEYS, None, None
+
+
+def _under_owner_key(advances: Sequence[_Advance], relation: RestoredTable) -> list[tuple[_Advance, bool]]:
+    """each advance with whether it names an owed file: only one whose records go under a key the relation's owner
+    reads (:func:`~threetears.core.tenancy.owner_reads`, the owner's own ``PodTenants.keys_for``). The owner alone
+    writes an owed file, from a record its reader finds; one named under another key is never written, and every
+    platform reader of the table waits on it for ever. A rowless advance goes under its tenant; an advance of rows is
+    split by its rows' tenants (a column table's), each tenant's its own advance, so no owed file spans two keys. Every
+    advance under another key is the record it was before owed files: it names none.
+
+    :param advances: the relation's advances
+    :ptype advances: Sequence[_Advance]
+    :param relation: the relation
+    :ptype relation: RestoredTable
+    :return: ``(advance, owes)`` per advance, in order
+    :rtype: list[tuple[_Advance, bool]]
+    """
+    keyed: list[tuple[_Advance, bool]] = []
+    for advance in advances:
+        if advance.rows is None:
+            keyed.append((advance, owner_reads(relation.schema, relation.tenancy, advance.tenant)))
+            continue
+        # function-local: at most one record's worth of rows (_MAX_NOTED_ROWS), grouped by their key
+        groups: dict[str | None, list[ChangedRow]] = {}
+        for row in advance.rows:
+            groups.setdefault(row.tenant, []).append(row)
+        keyed.extend(
+            (_Advance(rows=rows), owner_reads(relation.schema, relation.tenancy, tenant))
+            for tenant, rows in groups.items()
+        )
+    return keyed
 
 
 async def _announce_table_window(
     pool: SqlConnection,
     *,
     generation_source: GenerationSource,
-    notes_schema: str,
     table: str,
     since: datetime,
     until: datetime,
     relations: Sequence[RestoredTable],
     schema: str | None = None,
+    owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
+    rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows,
 ) -> _TableAnnounced:
-    """advance ``table`` once for each change its rows stamped in the window name; nothing when there are none.
+    """advance ``table`` once for each change its rows stamped in the window name; nothing when there are none. Each
+    relation of the name (one a schema holding it) is read and recorded on its own (module docstring, "One relation at
+    a time").
 
     :param pool: the L3 pool
     :ptype pool: SqlConnection
     :param generation_source: advances the table (the epoch bucket's writer)
     :ptype generation_source: GenerationSource
-    :param notes_schema: the platform schema
-    :ptype notes_schema: str
     :param table: the table
     :ptype table: str
     :param since: the window's start, by the database's clock, already widened by the clocks' skew
@@ -348,56 +483,181 @@ async def _announce_table_window(
     :ptype relations: Sequence[RestoredTable]
     :param schema: the one schema the window's writes ran in (a migration run's); ``None`` for any
     :ptype schema: str | None
+    :param owed: whether a relation's owner writes owed files: each advance of a relation it answers yes for names one
+        (module docstring), whole changes first; ``None`` names none
+    :ptype owed: Callable[[RestoredTable], Awaitable[bool]] | None
+    :param rows_in_range: the read of a relation's rows stamped in the window (:func:`_changes_of`)
+    :ptype rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]]
     :return: what was recorded
     :rtype: _TableAnnounced
     :raises GenerationUnavailableError: when an advance failed; the advances before it stand
     """
     held = [relation for relation in relations if schema is None or relation.schema == schema]
-    if not held:
-        return _TableAnnounced(table=table, tokens=(), records=())
-    tenants = recovery_tenants(
-        table,
-        held[0].tenancy,
-        [relation.schema for relation in relations],
-        platform_schema=notes_schema,
-        schema=schema,
-    )
     tokens: list[str | None] = []
     records: list[Mapping[str, Any]] = []
-    for advance in await _changes_of(
-        pool,
-        platform_schema=notes_schema,
-        table=table,
-        relations=held,
-        since=since,
-        until=until,
-        tenants=tenants,
-    ):
-        whole = advance.whole
-        # the caller holds the window itself for a retry: a failed advance here is not handed to the ledger again
-        token = await advance_recording(
-            generation_source,
-            table,
-            advance.rows,
-            keys_unknown=advance.keys_unknown,
-            tenant=advance.tenant,
-            noted_between=advance.noted_between,
-            prefixes=list(whole.prefixes) or None if whole is not None else None,
-            reason=whole.reason if whole is not None else None,
-            repair=False,
-        )
-        tokens.append(token)
-        records.append(
-            {
-                "epoch": token,
-                "tenant": advance.tenant,
-                "rows": None if advance.rows is None else len(advance.rows),
-                "keys_unknown": advance.keys_unknown,
-                "bracket": None if advance.noted_between is None else [t.isoformat() for t in advance.noted_between],
-                "whole": None if whole is None else {"reason": whole.reason, "prefixes": len(whole.prefixes)},
-            }
+    for relation in held:
+        await _announce_relation_window(
+            pool,
+            generation_source=generation_source,
+            relation=relation,
+            since=since,
+            until=until,
+            owed=owed is not None and await owed(relation),
+            tokens=tokens,
+            records=records,
+            rows_in_range=rows_in_range,
         )
     return _TableAnnounced(table=table, tokens=tuple(tokens), records=tuple(records))
+
+
+async def _announce_relation_window(
+    pool: SqlConnection,
+    *,
+    generation_source: GenerationSource,
+    relation: RestoredTable,
+    since: datetime,
+    until: datetime,
+    owed: bool,
+    tokens: list[str | None],
+    records: list[Mapping[str, Any]],
+    rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows,
+) -> None:
+    """advance one relation once for each change its rows stamped in the window name, adding each token and record.
+
+    :param pool: the L3 pool
+    :ptype pool: SqlConnection
+    :param generation_source: advances the table
+    :ptype generation_source: GenerationSource
+    :param relation: the relation
+    :ptype relation: RestoredTable
+    :param since: the window's start
+    :ptype since: datetime
+    :param until: the window's end
+    :ptype until: datetime
+    :param owed: the relation's owner writes owed files: each advance under a key its reader reads names one (module
+        docstring, "Only under the key the owner reads"), whole changes first
+    :ptype owed: bool
+    :param tokens: each advance's token, added to (function-local to the caller)
+    :ptype tokens: list[str | None]
+    :param records: what each advance recorded, added to (function-local to the caller)
+    :ptype records: list[Mapping[str, Any]]
+    :param rows_in_range: the read of the relation's rows stamped in the window (:func:`_changes_of`)
+    :ptype rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]]
+    :return: nothing
+    :rtype: None
+    :raises GenerationUnavailableError: when an advance failed; the advances before it stand
+    """
+    table = relation.table
+    advances = await _changes_of(
+        pool,
+        table=table,
+        relations=[relation],
+        since=since,
+        until=until,
+        # one change, one key: the key its owner's reader reads it by (record_tenant, the rule keys_for reads by)
+        tenant=record_tenant(relation.schema, relation.tenancy),
+        rows_in_range=rows_in_range,
+    )
+    keyed = _under_owner_key(advances, relation) if owed else [(advance, False) for advance in advances]
+    if owed:
+        # the clears first, then the keys: a reader reads each named key's current row after the clear, so a row
+        # written after a reset in the window is kept (module docstring)
+        keyed = [each for each in keyed if each[0].whole is not None] + [
+            each for each in keyed if each[0].whole is None
+        ]
+    for advance, owes in keyed:
+        whole = advance.whole
+        parts = _whole_parts(table, whole, generation_source)
+        for part, (prefixes, deleted_at) in enumerate(parts):
+            # each run of a split change names its own owed file beside its own delete dates (one file a record, as a
+            # restore's records do): the owner writes each from its record's own prefixes alone
+            owed_file, owed_kind, s_min, s_max = _owed_of(table, advance) if owes else (None, None, None, None)
+            # the caller holds the window itself for a retry: a failed advance here is not handed to the ledger again.
+            # One run's advance failing fails the table: the whole table, every run, is announced again by the retry
+            # (module docstring, "redo"), so no prefix is left unnamed; one named twice is dropped twice, harmlessly
+            token = await advance_recording(
+                generation_source,
+                table,
+                advance.rows,
+                keys_unknown=advance.keys_unknown,
+                tenant=advance.tenant,
+                noted_between=advance.noted_between,
+                prefixes=prefixes,
+                reason=whole.reason if whole is not None else None,
+                run_deleted_at=deleted_at,
+                repair=False,
+                s_min=s_min,
+                s_max=s_max,
+                owed_delta_file=owed_file,
+                owed_kind=owed_kind,
+            )
+            if owed_file is not None and s_min is not None and s_max is not None:
+                # the bracket's keys file: its owner reads every key stamped in [s_min, s_max] through the restore
+                # index when it writes it, so quiet cleanup holds the table at cleanup_floor(s_min) until the owner
+                # confirms it (owed_holds; Pace 2026-12-03). Written AFTER the append that names it, never before: a
+                # crash between the two leaves this one file with no hold, as before holds. One insert by the hold's
+                # key, in the owner's own schema; a listed-keys or cleared file reads nothing from L3 and is held by
+                # nothing
+                await hold_owed_file(pool, relation.schema, table, file=owed_file, s_min=s_min, s_max=s_max)
+            tokens.append(token)
+            named: dict[str, Any] | None = None
+            if whole is not None:
+                named = {
+                    "reason": whole.reason,
+                    "prefixes": len(whole.prefixes) if prefixes is None else len(prefixes),
+                    "dated": bool(whole.prefix_epochs),
+                }
+                if len(parts) > 1:
+                    # which run of the change this record is: the change is one reload, counted at run 0
+                    # (announce_window)
+                    named["run"], named["runs"] = part, len(parts)
+            records.append(
+                {
+                    "epoch": token,
+                    "tenant": advance.tenant,
+                    "rows": None if advance.rows is None else len(advance.rows),
+                    "keys_unknown": advance.keys_unknown,
+                    "bracket": None
+                    if advance.noted_between is None
+                    else [t.isoformat() for t in advance.noted_between],
+                    "whole": named,
+                    "owed": owed_kind,
+                    "schema": relation.schema,
+                }
+            )
+
+
+def _whole_parts(
+    table: str, whole: NotedChange | None, generation_source: GenerationSource
+) -> list[tuple[list[Mapping[str, str]] | None, list[int] | None]]:
+    """the prefixes (and their delete epochs) of each advance one announced change is recorded as: one, but for a run
+    deleted's prefixes too many for one record, which are one a run of them, in order, each record within the bound.
+
+    Why (2026-12-05): one whole-table record of a window's every run deleted passes the 262,144-byte record bound past
+    about 2,500 runs (the restore's of a 3,734-run load was 392,639 bytes); the advance raised on every try and the
+    dead writer's window was never repaired. Split by :func:`~threetears.core.collections.epoch_change
+    .changed_prefix_runs`, as a commit of too many rows is one advance a run of ``changed_row_runs``. Only a source
+    that records the change has the bound: any other makes one plain advance as before, never one a run. One run is
+    the call (and the record) as it always was.
+
+    :param table: the table
+    :ptype table: str
+    :param whole: the advance's whole change; ``None`` for one of rows or keys unknown
+    :ptype whole: NotedChange | None
+    :param generation_source: the source the advances go through
+    :ptype generation_source: GenerationSource
+    :return: per advance, its prefixes and their delete epochs (``None`` for none)
+    :rtype: list[tuple[list[Mapping[str, str]] | None, list[int] | None]]
+    :raises GenerationUnavailableError: when one prefix alone is past the bound (the advance would refuse it too)
+    """
+    if whole is None:
+        return [(None, None)]
+    if whole.prefixes and records_changes(generation_source):
+        runs = changed_prefix_runs(table, whole.prefixes, whole.prefix_epochs)
+        if len(runs) > 1:
+            return [(list(run.prefixes), list(run.deleted_at) or None) for run in runs]
+    # a run deleted names each prefix's delete epoch (module docstring); a reset names none
+    return [(list(whole.prefixes) or None, list(whole.prefix_epochs) or None if whole.prefixes else None)]
 
 
 @dataclass(frozen=True)
@@ -422,6 +682,8 @@ async def announce_window(
     why: str,
     schema: str | None = None,
     tables: Mapping[str, tuple[RestoredTable, ...]] | None = None,
+    owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
+    rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows,
 ) -> _WindowAnnounced:
     """advance every switched table the window's change notes name, each from its own notes.
 
@@ -432,7 +694,8 @@ async def announce_window(
     :ptype pool: SqlConnection
     :param generation_source: advances each table
     :ptype generation_source: GenerationSource
-    :param notes_schema: the schema holding the ring
+    :param notes_schema: the platform schema. No record's key is read from it (each relation's is
+        :func:`~threetears.core.tenancy.record_tenant`); kept for its callers
     :ptype notes_schema: str
     :param since: the window's start, by the database's clock, already widened by the clocks' skew
     :ptype since: datetime
@@ -444,6 +707,16 @@ async def announce_window(
     :ptype schema: str | None
     :param tables: the switched tables (:func:`_switched_tables`); ``None`` reads them
     :ptype tables: Mapping[str, tuple[RestoredTable, ...]] | None
+    :param owners_write_owed: whether a relation's owner declared it writes owed files (module docstring), so its
+        advances name them. Asked with each relation as its restore declaration names it (schema, table, tenancy),
+        never the bare name; the pool is one database, so the gate is built for it. ``None``, the default, names none
+        (today's records)
+    :ptype owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None
+    :param rows_in_range: the read of a relation's rows stamped in the window, called as
+        ``rows_in_range(pool, relation, floor, ceiling, page=...)`` and yielding each page's rows;
+        :func:`~threetears.core.collections.epoch_reads.range_rows`, the default, reads them from L3. A test hands in
+        its own rows here
+    :ptype rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]]
     :return: what was done
     :rtype: _WindowAnnounced
     """
@@ -459,12 +732,13 @@ async def announce_window(
             done = await _announce_table_window(
                 pool,
                 generation_source=generation_source,
-                notes_schema=notes_schema,
                 table=table,
                 since=since,
                 until=until,
                 relations=relations,
                 schema=schema,
+                owed=owners_write_owed,
+                rows_in_range=rows_in_range,
             )
         # prawduct:allow prawduct/broad-except -- one table that cannot be advanced is reported and retried by the caller; the rest are announced
         except Exception as exc:
@@ -483,9 +757,11 @@ async def announce_window(
             if why == "recovery":
                 # a dead writer's whole change recorded again: every copy reloads the table whole, a recovery never
                 # silent (counted and said at WARNING, a replay fails on it; Pace, 2026-11-26). A migration's window
-                # (and its retry, ``repair``) is the run's own write, not a lost one
+                # (and its retry, ``repair``) is the run's own write, not a lost one. One naming an owed file is no
+                # reload: every copy applies the owner's file
                 for record in done.records:
-                    if record["whole"] is not None:
+                    # a change recorded as several runs of its prefixes is one reload, counted at its first run
+                    if record["whole"] is not None and record["owed"] is None and record["whole"].get("run", 0) == 0:
                         WHOLE_RELOADS.count(LOST_WRITES, table=table)
             log.info(
                 "a table was advanced from the change notes of a lost write's window",
@@ -568,6 +844,23 @@ class _WriterBeat:
 
 
 @dataclass(frozen=True)
+class _Retrying:
+    """a dead writer's window this recoverer announced in part: what it is not announced again for, and when it is
+    tried next.
+
+    :ivar revision: the beat key's revision it was read at: a key written since is another window, tried whole
+    :ivar landed: the tables advanced (or holding no note in the window) by an earlier try: never announced again
+    :ivar failures: the tries that left a table failed
+    :ivar next_at: the earliest clock (wall seconds) of its next try
+    """
+
+    revision: int
+    landed: frozenset[str]
+    failures: int
+    next_at: float
+
+
+@dataclass(frozen=True)
 class _RecoveryPass:
     """what one recovery pass did.
 
@@ -575,12 +868,14 @@ class _RecoveryPass:
     :ivar live: writers whose beat was fresh
     :ivar recovered: dead writers whose window was announced and whose key was deleted
     :ivar failed: dead writers whose window could not be announced in full; kept for the next pass
+    :ivar waiting: dead writers whose window failed in part before, not tried this pass: their wait is not over
     """
 
     skipped: bool = False
     live: int = 0
     recovered: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
+    waiting: tuple[str, ...] = ()
 
 
 class WriterBeats:
@@ -649,6 +944,13 @@ class WriteBackstop:
     :ptype recover: bool
     :param clock: wall-clock seconds since the epoch
     :ptype clock: Callable[[], float]
+    :param owners_write_owed: whether a relation's owner declared it writes owed files, so a window's advances of it
+        name them (:func:`announce_window`): asked with the relation (schema, table, tenancy) of this database;
+        ``None``, the default, names none (today's records)
+    :ptype owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None
+    :param rows_in_range: the read of a relation's rows stamped in a window (:func:`announce_window`);
+        :func:`~threetears.core.collections.epoch_reads.range_rows`, the default, reads them from L3
+    :ptype rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]]
     """
 
     def __init__(
@@ -664,6 +966,8 @@ class WriteBackstop:
         beat_seconds: float = _BEAT_SECONDS,
         stale_seconds: float = _STALE_SECONDS,
         clock: Callable[[], float] = time.time,
+        owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
+        rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows,
     ) -> None:
         if stale_seconds <= beat_seconds:
             raise ValueError("a writer is stale only after more than one beat was missed")
@@ -679,6 +983,13 @@ class WriteBackstop:
         self._beat_seconds = beat_seconds
         self._stale_seconds = stale_seconds
         self._clock = clock
+        self._owed = owners_write_owed
+        self._rows_in_range = rows_in_range
+        #: each dead writer's window announced in part by this recoverer, by its beat key: replaced whole by the
+        #: recovery pass (its one writer), never changed in place. Held in this process only: a recoverer that takes
+        #: the lease over without it announces the window whole once, as before (a table advanced twice costs its
+        #: followers a re-read, never a miss)
+        self._retrying: Mapping[str, _Retrying] = MappingProxyType({})
         # the passes, each its own loop; a failed pass is logged and the next one runs
         self._loops = [
             # the first beat runs at once, in the loop, not in start(): the hub declares the leases bucket, and a
@@ -783,6 +1094,8 @@ class WriteBackstop:
             why="migration",
             schema=schema,
             tables=switched,
+            owners_write_owed=self._owed,
+            rows_in_range=self._rows_in_range,
         )
         for table, error in done.failed.items():
             self._ledger.lost_advance(table, self._retry_table(table, switched[table], start, end, schema), error=error)
@@ -798,6 +1111,8 @@ class WriteBackstop:
                 until=until,
                 why="repair",
                 schema=schema,
+                owners_write_owed=self._owed,
+                rows_in_range=self._rows_in_range,
             )
             if done.failed:
                 raise GenerationUnavailableError(f"a held window's tables are still not advanced: {dict(done.failed)}")
@@ -812,12 +1127,13 @@ class WriteBackstop:
             return await _announce_table_window(
                 self._pool,
                 generation_source=self._source,
-                notes_schema=self._notes_schema,
                 table=table,
                 since=since,
                 until=until,
                 relations=relations,
                 schema=schema,
+                owed=self._owed,
+                rows_in_range=self._rows_in_range,
             )
 
         return again
@@ -844,7 +1160,10 @@ class WriteBackstop:
         live = 0
         recovered: list[str] = []
         failed: list[str] = []
+        waiting: list[str] = []
         switched: dict[str, tuple[RestoredTable, ...]] | None = None
+        # function-local: this pass's view of the windows announced in part, set whole on the backstop at its end
+        retrying: dict[str, _Retrying] = {}
         for key in await bucket.list_keys(prefix=prefix):
             entry = await bucket.get_entry(key=key)
             if entry is None:
@@ -858,9 +1177,18 @@ class WriteBackstop:
             if (now - beat.beat_at).total_seconds() <= self._stale_seconds:
                 live += 1
                 continue
+            before = self._retrying.get(key)
+            if before is not None and before.revision != revision:
+                before = None
+            if before is not None and now.timestamp() < before.next_at:
+                # its last try failed in part: tried again once its wait is over, never at every pass
+                retrying[key] = before
+                waiting.append(beat.process)
+                continue
             since, until = beat.window(now)
             if switched is None:
                 switched = await _switched_tables(self._pool)
+            landed = frozenset() if before is None else before.landed
             done = await announce_window(
                 self._pool,
                 generation_source=self._source,
@@ -868,15 +1196,41 @@ class WriteBackstop:
                 since=since,
                 until=until,
                 why="recovery",
-                tables=switched,
+                # only the tables an earlier try left failed: one advanced already is never announced again for it
+                tables={table: relations for table, relations in switched.items() if table not in landed},
+                owners_write_owed=self._owed,
+                rows_in_range=self._rows_in_range,
             )
             if done.failed:
-                # kept: the next pass announces the window again (a table advanced twice costs its followers a re-read
-                # of the window's keys, never a miss)
+                # kept, and tried again after a wait doubling a failure up to _RECOVERY_RETRY_MAX_SECONDS: only the
+                # tables that failed, over the window as it is then (each table's advance covers the window up to
+                # its own try, as one whole recovery's does)
+                failures = 1 if before is None else before.failures + 1
+                wait = min(self._beat_seconds * 2 ** (failures - 1), _RECOVERY_RETRY_MAX_SECONDS)
+                retrying[key] = _Retrying(
+                    revision=revision,
+                    landed=landed | frozenset(table for table in switched if table not in done.failed),
+                    failures=failures,
+                    next_at=now.timestamp() + wait,
+                )
                 failed.append(beat.process)
                 _RECOVERIES.labels(outcome="failed").inc()
+                log.warning(
+                    "a dead writer's window was announced in part: the tables that failed are tried again after a wait",
+                    extra={
+                        "extra_data": {
+                            "process": beat.process,
+                            "failed": sorted(done.failed),
+                            "landed": len(retrying[key].landed),
+                            "failures": failures,
+                            "wait_seconds": wait,
+                        }
+                    },
+                )
                 continue
-            await bucket.delete(key=key, revision=revision)
+            # a lapsing marker: the key names a process that is gone, so a plain delete's marker was a key nobody
+            # writes again, kept (and listed by every later pass) until the hub's next start swept it
+            await bucket.delete(key=key, revision=revision, marker_ttl=RELEASED_MARKER_TTL)
             recovered.append(beat.process)
             _RECOVERIES.labels(outcome="recovered").inc()
             log.warning(
@@ -891,9 +1245,11 @@ class WriteBackstop:
                     }
                 },
             )
+        # a key recovered, deleted or written again since is forgotten: only this pass's windows in part are kept
+        self._retrying = MappingProxyType(retrying)
         _WRITERS.labels(state="live").set(live)
-        _WRITERS.labels(state="stale").set(len(failed))
-        return _RecoveryPass(live=live, recovered=tuple(recovered), failed=tuple(failed))
+        _WRITERS.labels(state="stale").set(len(failed) + len(waiting))
+        return _RecoveryPass(live=live, recovered=tuple(recovered), failed=tuple(failed), waiting=tuple(waiting))
 
     async def start(self) -> None:
         """run the beat (its first at once), the repairs and (with ``recover``) recovery, each a
@@ -928,7 +1284,8 @@ class WriteBackstop:
                 await self.beat()
             else:
                 bucket = await self._lease.bucket()
-                await bucket.delete(key=self.key)
+                # a lapsing marker, as the recovery removes a dead writer's: this process's key is never written again
+                await bucket.delete(key=self.key, marker_ttl=RELEASED_MARKER_TTL)
         # prawduct:allow prawduct/broad-except -- a key left behind is a stale beat: recovery announces its window once
         except Exception as exc:
             contain(exc, log=log, what="could not settle this writer's beat key on stop; recovery reads it as stale")

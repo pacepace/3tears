@@ -50,12 +50,19 @@ counters are ints of this object, written only by its task.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from typing import Final
 
-from threetears.core.collections.shared_copy import Applied, ChangePage, SharedCopyBackend, StagedReload
+from threetears.core.collections.shared_copy import (
+    Applied,
+    ChangePage,
+    ReloadScope,
+    SharedCopyBackend,
+    StagedReload,
+)
+from threetears.core.process_memory import HolderSize, register_holder, unregister_holders
 from threetears.observe import contain, get_logger
 
 __all__ = [
@@ -150,7 +157,7 @@ class ChangeWatch:
             return
         kept = tuple(page for page in self.pages if page.table not in replaced) + mine
         self.pages, self.whole = kept, self.whole | replaced
-        self.nbytes = sum(page.rows.nbytes for page in kept)
+        self.nbytes = sum(page.nbytes for page in kept)  # as each page was made: never measured on the loop
         if self.nbytes > self.max_bytes:
             self.pages, self.nbytes, self.overrun = (), 0, True
 
@@ -161,14 +168,35 @@ class ReloadStep:
     :ivar staged: the reload, staged (its owner closes it)
     :ivar watch: the changes kept to apply over it
     :ivar mark: its mark
+    :ivar pages: a change published with the reload, in the same version, after the watch's (its caller's own: a
+        copy follower's pass that lands the reload). Never counted against the watch's bound, which holds the changes
+        others applied during the reload: the landing's own change, however large its held backlog, never sends the
+        reload round again
+    :ivar whole: the tables ``pages`` replace whole
+    :ivar states: each table published by scope and the values published (``SharedCopyBackend.publish_reload``'s
+        ``states``); None for the whole reload. A publish by scope applies none of the watch's pages: its caller holds
+        every change of the values not yet published until they are (a copy follower's landing holds them in every
+        table), so nothing kept is of them
     :ivar cancelled: set before its turn, it publishes nothing
     :ivar publishing: set as its turn starts: past this point it is not cancelled
     """
 
-    def __init__(self, staged: StagedReload, watch: ChangeWatch, mark: int | None) -> None:
+    def __init__(
+        self,
+        staged: StagedReload,
+        watch: ChangeWatch,
+        mark: int | None,
+        *,
+        pages: tuple[ChangePage, ...] = (),
+        whole: frozenset[str] = frozenset(),
+        states: Mapping[str, ReloadScope] | None = None,
+    ) -> None:
         self.staged = staged
         self.watch = watch
         self.mark = mark
+        self.pages = pages
+        self.whole = whole
+        self.states = states
         self.cancelled = False
         self.publishing = False
 
@@ -268,6 +296,47 @@ class ApplyLane:
         self._watches: tuple[ChangeWatch, ...] = ()
         self._reloads = 0
         self._settles = 0
+        #: the change being applied, its pages held until it is done: read by the process's memory report alone
+        #: (:meth:`_applying_size`); set and cleared by the lane's task
+        self._applying: _Change | None = None
+        # the lane's holders in the process's memory report (``process_memory.register_holder``): each from a count
+        # the lane keeps, never a walk of its pages
+        for name, measure in (
+            ("copy_lane.queued", ApplyLane._queued_size),
+            ("copy_lane.applying", ApplyLane._applying_size),
+            ("copy_lane.reload_kept", ApplyLane._kept_size),
+        ):
+            register_holder(self, name, measure)
+
+    def _queued_size(self) -> HolderSize:
+        """the changes queued behind the one applying: their pages' bytes, kept as each is queued and taken (the lane's
+        own bound, ``max_bytes``), and how many. Read on the memory report's thread.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        return HolderSize(nbytes=self._queued_bytes, count=len(self._queue))
+
+    def _applying_size(self) -> HolderSize:
+        """the change being applied: its pages' bytes (counted as it was given), and its pages.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        change = self._applying
+        return HolderSize(nbytes=0, count=0) if change is None else HolderSize(change.nbytes, len(change.pages))
+
+    def _kept_size(self) -> HolderSize:
+        """the changes the reloads' watches keep to apply over their reloads: their pages' bytes (each watch's own
+        count, bounded by its ``max_bytes``), and their pages.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        watches = self._watches
+        return HolderSize(
+            nbytes=sum(watch.nbytes for watch in watches), count=sum(len(watch.pages) for watch in watches)
+        )
 
     def status(self) -> LaneStatus:
         """what the lane holds and has done.
@@ -311,7 +380,7 @@ class ApplyLane:
             pages=held,
             whole=frozenset(whole),
             mark=mark,
-            nbytes=sum(page.rows.nbytes for page in held),
+            nbytes=sum(page.nbytes for page in held),  # as each page was made: never measured on the loop
             done=loop.create_future(),
             seq=self._given,
             reload=reload,
@@ -497,6 +566,7 @@ class ApplyLane:
             self._changed.notify_all()
         if self._task is not None:
             await self._task
+        unregister_holders(self)
 
     # -- the lane's task -------------------------------------------------------------------------------------------
 
@@ -511,6 +581,7 @@ class ApplyLane:
                 return False
             change, self._queue = self._queue[0], self._queue[1:]
             self._queued_bytes -= change.nbytes
+            self._applying = change
             self._busy = True
             self._changed.notify_all()
             return change
@@ -524,6 +595,10 @@ class ApplyLane:
                     else:
                         await self._merge_once()
                 finally:
+                    # the change applied is let go now, not when the next arrives: its pages (a pass's store files,
+                    # ``copy_stages.SharedCopyStages.merged_rows``) were held while the lane waited, idle
+                    step = None
+                    self._applying = None
                     async with self._changed:
                         self._busy = False
                         self._changed.notify_all()
@@ -585,15 +660,16 @@ class ApplyLane:
             self._merge_turn = True
 
     async def _publish_reload(self, change: _Change, step: ReloadStep) -> None:
-        """a reload's publish in its turn: the changes its watch kept applied over it, in one version; or nothing,
-        cancelled or overrun. A failure fails no change behind it."""
+        """a reload's publish in its turn: the changes its watch kept applied over it, then the change published with
+        it (:attr:`ReloadStep.pages`), in one version; or nothing, cancelled or overrun. A failure fails no change
+        behind it. Every other reload's watch keeps the change published with it, as it keeps any change's."""
         self.unwatch(step.watch)
         watch = step.watch
         try:
             if step.cancelled:
                 raise ReloadCancelled("the reload was cancelled before its publish")
             step.publishing = True
-            if watch.overrun:
+            if watch.overrun and step.states is None:
                 raise ReloadOverrun(
                     f"the changes given during the reload of {sorted(watch.tables)} passed the {watch.max_bytes} "
                     f"bytes kept to apply over it; the reload is read again"
@@ -616,6 +692,10 @@ class ApplyLane:
                 )
             raise
         self._reloads += 1
+        if step.pages or step.whole:
+            for other in self._watches:
+                if change.seq > other.after:
+                    other.keep(step.pages, step.whole, mark)
         self._merge_after(applied)
         if not change.done.done():
             change.done.set_result(applied)
@@ -660,9 +740,14 @@ class ApplyLane:
     async def _reload_once_more(self, step: ReloadStep, mark: int | None) -> Applied:
         """a reload's publish; given once more to a fresh apply worker when its worker died."""
         watch = step.watch
+        # a publish by scope applies only its own change (ReloadStep.states says why)
+        kept, replaced = ((), frozenset()) if step.states is not None else (watch.pages, watch.whole)
+        pages, whole = (*kept, *step.pages), replaced | step.whole
         for attempt in range(2):
             try:
-                return await self._backend.publish_reload(step.staged, watch.pages, whole=watch.whole, mark=mark)
+                return await self._backend.publish_reload(
+                    step.staged, pages, whole=whole, mark=mark, states=step.states
+                )
             except BrokenProcessPool as died:
                 self._restarts += 1
                 if attempt:

@@ -26,7 +26,7 @@ from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError, NoStream
 
 from threetears.nats import KvError, NatsKvBucket
 from threetears.nats.errors import PublishTimeoutError
-from threetears.nats.kv import KvTimings
+from threetears.nats.kv import KvTimings, ReconnectSignal
 
 #: a bucket whose operations give up after 50ms, so a test of a wedged broker spends milliseconds.
 _FAST_OPS = KvTimings(op_timeout_seconds=0.05)
@@ -54,6 +54,9 @@ class _FakeKv:
         self.store: dict[str, tuple[bytes, int]] = {}
         # the revision of each key's deletion marker, as nats-py reports it on KeyNotFoundError.entry
         self.markers: dict[str, int] = {}
+        # the revision of each key's marker the SERVER placed when it expired (Nats-Marker-Reason: MaxAge): no
+        # KV-Operation, so nats-py's get answers it as an entry with no value, and its create is refused over it
+        self.server_markers: dict[str, int] = {}
         self.next_revision = 0
         self.fail_next: BaseException | None = None
 
@@ -66,6 +69,8 @@ class _FakeKv:
     async def get(self, key: str) -> _FakeEntry:
         self._maybe_fail()
         entry = self.store.get(key)
+        if entry is None and key in self.server_markers:
+            return _FakeEntry(value=None, revision=self.server_markers[key])
         if entry is None:
             marker = self.markers.get(key)
             if marker is not None:
@@ -82,7 +87,7 @@ class _FakeKv:
 
     async def create(self, key: str, value: bytes) -> int:
         self._maybe_fail()
-        if key in self.store:
+        if key in self.store or key in self.server_markers:
             raise KeyWrongLastSequenceError()
         self.next_revision += 1
         self.store[key] = (value, self.next_revision)
@@ -91,7 +96,9 @@ class _FakeKv:
     async def update(self, key: str, value: bytes, revision: int) -> int:
         self._maybe_fail()
         existing = self.store.get(key)
-        if existing is None or existing[1] != revision:
+        if existing is None and self.server_markers.get(key) == revision:
+            del self.server_markers[key]
+        elif existing is None or existing[1] != revision:
             raise KeyWrongLastSequenceError()
         self.next_revision += 1
         self.store[key] = (value, self.next_revision)
@@ -303,6 +310,28 @@ async def test_create_returns_none_on_conflict() -> None:
     await bucket.create(key="k", value=b"v")
     second = await bucket.create(key="k", value=b"v2")
     assert second is None
+
+
+@pytest.mark.asyncio
+async def test_create_lands_over_a_marker_the_server_placed_when_the_key_expired() -> None:
+    """Flips if a create over a key whose holder's entry expired (the server's MaxAge marker, which nats-py's create
+    reads as a live value) is lost: a dead holder's lease then cannot be taken until the marker itself ages out."""
+    bucket, kv = _make_bucket()
+    kv.next_revision = 7
+    kv.server_markers["k"] = 7
+    assert await bucket.get_entry(key="k") is None
+    rev = await bucket.create(key="k", value=b"v")
+    assert rev == 8
+    assert await bucket.get_entry(key="k") == (b"v", 8)
+
+
+@pytest.mark.asyncio
+async def test_create_is_lost_over_a_live_value() -> None:
+    """Flips if a create over a live value lands: only a removal marker's revision is written over."""
+    bucket, kv = _make_bucket()
+    await bucket.put(key="k", value=b"live")
+    assert await bucket.create(key="k", value=b"v") is None
+    assert await bucket.get_entry(key="k") == (b"live", kv.store["k"][1])
 
 
 @pytest.mark.asyncio
@@ -634,6 +663,63 @@ class TestDateCreated:
             await _bucket_over(js).date_created()
         assert js.reopened == []
         assert len(js.asked) == 1
+
+
+class TestLimitMarkerTtl:
+    """whether the server places limit markers is read from the stream's own config, fresh: one STREAM.INFO."""
+
+    @pytest.mark.asyncio
+    async def test_a_bucket_with_markers_answers_their_lifetime(self) -> None:
+        js = _StreamInfoJetStream(info=MagicMock(config=MagicMock(subject_delete_marker_ttl=5.0)))
+        assert await _bucket_over(js).limit_marker_ttl() == timedelta(seconds=5)
+        assert js.asked == ["KV_3tears-tests"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("unset", [None, 0, 0.0])
+    async def test_a_bucket_without_markers_answers_none(self, unset: float | None) -> None:
+        js = _StreamInfoJetStream(info=MagicMock(config=MagicMock(subject_delete_marker_ttl=unset)))
+        assert await _bucket_over(js).limit_marker_ttl() is None
+
+    @pytest.mark.asyncio
+    async def test_a_failing_stream_info_raises_kverror(self) -> None:
+        js = _StreamInfoJetStream(error=NatsTimeoutError())
+        with pytest.raises(KvError, match="stream info failed"):
+            await _bucket_over(js).limit_marker_ttl()
+
+
+class TestReconnectTold:
+    """a follower of the bucket hears the client's reconnects through the handle, and whether one is awaited."""
+
+    @staticmethod
+    def _bucket(*, connected: bool, closed: bool, reconnects: ReconnectSignal | None) -> NatsKvBucket:
+        client = MagicMock(is_closed=closed, raw=MagicMock(is_connected=connected))
+        return NatsKvBucket(
+            client=client,
+            full_name="3tears-tests",
+            kv=_FakeKv(),  # type: ignore[arg-type]
+            ttl=timedelta(seconds=60),
+            reconnects=reconnects,
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_future_handed_out_is_the_client_signal_s_and_its_reconnect_resolves_it(self) -> None:
+        signal = ReconnectSignal()
+        bucket = self._bucket(connected=True, closed=False, reconnects=signal)
+        waiting = bucket.next_reconnect()
+        assert waiting is not None and waiting is signal.next_reconnect() and not waiting.done()
+        signal.reconnected()
+        assert waiting.done()
+
+    def test_a_handle_no_client_tells_hands_out_nothing(self) -> None:
+        assert self._bucket(connected=True, closed=False, reconnects=None).next_reconnect() is None
+
+    @pytest.mark.parametrize(
+        ("connected", "closed", "lost"), [(True, False, False), (False, False, True), (False, True, False)]
+    )
+    def test_the_connection_is_lost_only_while_down_and_not_closed_for_good(
+        self, connected: bool, closed: bool, lost: bool
+    ) -> None:
+        assert self._bucket(connected=connected, closed=closed, reconnects=None).connection_lost is lost
 
 
 @pytest.mark.asyncio
