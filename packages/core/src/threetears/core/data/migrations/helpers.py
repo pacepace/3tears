@@ -41,6 +41,7 @@ from typing import Protocol, runtime_checkable
 
 from threetears.core.backends.protocol import parse_rowcount
 from threetears.observe import contain, get_logger, traced
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "InboundFk",
@@ -93,7 +94,7 @@ _UNIQUE_VIOLATION = "23505"
 _INTERNAL_ERROR = "XX000"
 
 
-class UniqueIndexBuildFailedError(RuntimeError):
+class UniqueIndexBuildFailedError(PicklesWhole, RuntimeError):
     """
     a unique index build met duplicate rows, on PostgreSQL (a unique violation) or YugabyteDB (its internal error,
     the index left behind not valid). Resolve the duplicates, then run the migration again: :func:`add_index` builds

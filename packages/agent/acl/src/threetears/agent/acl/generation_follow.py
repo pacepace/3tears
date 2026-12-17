@@ -128,7 +128,7 @@ def follow_access_tables(
         restart_delay=restart_delay,
         max_restart_delay=max_restart_delay,
     )
-    cache.followed_by(lambda: following.follower.watching)
+    cache.followed_by(lambda: following.follower.watching, why_not_watching=following.follower.why_not_watching)
     return following
 
 
@@ -355,7 +355,7 @@ def follow_access_shape_answers(
     )
     follower.start()
     unbind = dependencies.bind()
-    dependencies.followed_by(lambda: follower.watching)
+    dependencies.followed_by(lambda: follower.watching, why_not_watching=follower.why_not_watching)
 
     def remove() -> None:
         dependencies.followed_by(None)

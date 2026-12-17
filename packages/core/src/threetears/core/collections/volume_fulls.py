@@ -13,8 +13,8 @@ a whole is current to (a state with no part holds no rows at it). A delta file m
 its delete markers are dropped as it loads, and any column beyond the table's own is left out. Files never change once
 written; a new full is new parts for the states that changed plus a new manifest naming every part.
 
-**Uncompressed, each key once, in key order** (0.96.2, Pace 2026-12-01: "I don't care at all about EFS space in this
-regard"). A part is written with no codec inside (:func:`write_full_part`), so a copy's apply worker maps it and
+**Uncompressed, each key once, in key order** (0.96.2, Pace 2026-12-01: EFS space is no concern
+here). A part is written with no codec inside (:func:`write_full_part`), so a copy's apply worker maps it and
 copies it into the shared store as it is, never decoding it into its own memory: Arrow reads an uncompressed IPC file
 off a memory map zero-copy, and a compressed one only by decoding every buffer into new memory. Its rows are each key
 once, in the table's key order, and its metadata says so (:data:`ORDERED_METADATA`, the key they are ordered by), so
@@ -26,8 +26,8 @@ writer's part (zstd, its rows in the order folded, nothing said of order) and an
 delta file is written so too from 0.96.2 (``delta_files.build_file_table``), so a delta named as a part is uncompressed
 and in key order like any part, and says so when its rows are each key once.
 
-**Written as a copy's store holds it** (Pace, 2026-12-02: "don't we need the writer to write in a format that is easy
-to read?"). The writer's fold names, per state's part, the copy's part it is (``copy_parts.part_name`` of its one scope
+**Written as a copy's store holds it** (Pace asked, 2026-12-02, whether the writer should write a format
+that is easy to read; it does). The writer's fold names, per state's part, the copy's part it is (``copy_parts.part_name`` of its one scope
 value) and :data:`STORE_LAYOUT`, and writes the column tokens a store's part carries: the file's IPC bytes are then the
 part. A copy whose rule holds the table a part a scope value (no run tiers, no packs, nothing computed or respelled)
 copies those bytes into its store as the part, hashing them as they pass, and converts no row
@@ -37,6 +37,13 @@ cuts otherwise load as before, so writers and copies upgrade at different times.
 is the pod's memory and the volume a network disk, and a store's version is linked, mapped and swept on its own
 files. A per-run table loads newest first by its runs' ranges (``start_plan``), never whole files: its tiers are the
 copy's own cut, which the writer does not make.
+
+**Pieces with no whole file** (decision 59, :data:`PIECES_2_LAYOUT`: a full is the previous full plus what was
+added). A per-run state may instead be written as pieces alone, cut by the stable cut (``full_pieces``):
+:func:`write_state_pieces` writes only the pieces a fold's plan names, each a store file and a side file (the fold's
+columns of the same rows), plus the state's newest and keep indexes, and names every other piece as before, its files
+untouched. The part's rows and fingerprint are its pieces' sums, so what a fold writes follows its change, never the
+state's size.
 
 **Fenced by term** (decision 15). Every manifest is named by the writer's term (its write lease's, only ever going up
 across handovers) and a sequence within the term: ``full-<term>-<seq>.json``. Readers take the highest term, then the
@@ -76,6 +83,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -89,20 +97,25 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter, histogram
 
-from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind
+from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind, fetch_arrow_sized
 from threetears.core.collections.delta_files import (
     CHECKED_FILE_TYPE,
+    FULL_TABLE_METADATA,
     ORDERED_METADATA,
     CheckedFile,
     DeltaFileUnreadableError,
     delta_file_version,
     in_key_order,
     one_batch,
+    part_epochs_unknown,
     read_volume_file,
+    unverified_volume_body,
     write_volume_file,
 )
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.schema_backed import rail_arrow_types
+from threetears.core.collections.volume_lookup import directory_on_volume, file_on_volume, on_volume
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.keyed import InlineDuckDB, read_state_arrow, run_inline
 
 if TYPE_CHECKING:
@@ -113,9 +126,23 @@ try:
     import numpy as np
     import pyarrow as pa
     import pyarrow.compute as pc
+    import pyarrow.ipc as pa_ipc
 
-    from threetears.core.arrow_keys import instant_seconds
-    from threetears.core.collections.copy_parts import TIER_BYTES, TIER_TARGET, newest_runs, part_name, tier_part
+    from threetears.core.arrow_keys import instant_seconds, utc_micros
+    from threetears.core.collections.copy_parts import (
+        TIER_BYTES,
+        TIER_TARGET,
+        newest_runs,
+        part_name,
+        run_list,
+        run_list_of,
+        tier_of,
+        tier_part,
+        tier_scope,
+        with_run_list,
+    )
+    from threetears.core.collections.full_newest import PIECES_SCHEMA, newest_flags
+    from threetears.core.collections.full_pieces import Piece, PiecesPlan, Written
     from threetears.core.shared_arrow import COLUMN_TOKENS_KEY, stamped
 
     _PYARROW = True
@@ -146,21 +173,30 @@ __all__ = [
     "StaleTermError",
     "StatesNotSplitError",
     "VolumeFulls",
+    "acurrent_full_manifest",
+    "claim_holding",
+    "claimed_holding",
     "current_full_manifest",
     "deletable_full_files",
     "fingerprint_columns",
     "fingerprint_comparable",
     "fingerprint_kinds",
+    "fingerprint_sum",
+    "every_full_data_mark",
+    "full_data_marks",
     "full_table_floor",
     "other_columns_parts",
     "piece_bytes",
+    "pieces_of",
     "take_segment",
     "publish_full_manifest",
     "read_full_part",
     "row_digests",
     "rows_fingerprint",
+    "state_groups",
     "state_rows",
     "write_full_part",
+    "write_state_pieces",
 ]
 
 log = get_logger(__name__)
@@ -214,8 +250,16 @@ _MANIFESTS: Final = "manifests"
 _PARTS: Final = "parts"
 #: a manifest's name: its term and sequence, zero-padded so a listing reads in order
 _MANIFEST_NAME: Final = re.compile(r"^full-(\d{20})-(\d{20})\.json$")
-#: the manifest's format; one of another is refused
+#: the manifest's format when it names no :data:`PIECES_2_LAYOUT` part: such a manifest encodes byte for byte as before
+#: format 2 existed, so an older reader takes it as it always did
 _FORMAT: Final = 1
+#: the manifest's format when it names a :data:`PIECES_2_LAYOUT` part, and only then. Why (design "a full is the previous
+#: full plus what was added", section E): a pieces-2 part has no whole file, so a reader of format 1 alone (0.96.5,
+#: 0.96.6) would misread it; it refuses this number instead. Every other number is refused
+_FORMAT_PIECES: Final = 2
+#: the newest writer holding's claim (decision 61), one small file under :data:`_FULLS`, read by name: no listing of
+#: the manifests or parts lists it, so no clean-up deletes it
+_HOLDING: Final = "holding.json"
 #: a part's suffix: the delta files' own, so a delta named as a part reads the same way
 _SUFFIX: Final = ".arrow"
 #: the suffix of a file being written, before its rename; never a name a manifest holds
@@ -233,13 +277,18 @@ STORE_LAYOUT: Final = "store-1"
 #: a part's layout when its file holds the writer's own columns (the L3 table's, bookkeeping and all, as the fold reads
 #: them) and its pieces (:attr:`FullPart.pieces`) hold the state's rows exactly as a copy's store holds them, each a
 #: part byte for byte (:data:`STORE_LAYOUT`'s shape, in the consumer's declared store schema, ``write_full_part``'s
-#: ``stored``): a per-run state's run-range tiers, or one piece the state's part. Why (Pace, 2026-12-02: "the writer
-#: writes exactly the columns the pod holds"): the fold's file never equals the copy's schema (five L3 bookkeeping
+#: ``stored``): a per-run state's run-range tiers, or one piece the state's part. Why (Pace, 2026-12-02: the writer
+#: writes the very columns the pod holds): the fold's file never equals the copy's schema (five L3 bookkeeping
 #: columns, NUMERIC as text, the copy's computed columns missing), so a copy adopted none of it (reports wiring test:
 #: ``parts_adopted`` 0 for every table). The file stays the fold's: the fold, its fingerprint and older copies read it
 PIECES_LAYOUT: Final = "pieces-1"
+#: a part's layout when it has no whole file (:attr:`FullPart.file` None): each of its pieces names a store file and a
+#: side file beside it (:attr:`FullPiece.side`, the fold's columns of the same rows), with their bytes, fingerprint and
+#: newest run time, so a fold rewrites only the pieces a change touches and reads no ``stat``. Its rows and fingerprint
+#: are the sums over its pieces (:func:`fingerprint_sum`). Written only in a manifest of :data:`_FORMAT_PIECES`
+PIECES_2_LAYOUT: Final = "pieces-2"
 #: a part's schema metadata: its table, its state and the version it is current to
-_TABLE_METADATA: Final = b"threetears.full.table"
+_TABLE_METADATA: Final = FULL_TABLE_METADATA
 _SCOPE_METADATA: Final = b"threetears.full.scope"
 _VERSION_METADATA: Final = b"threetears.full.version"
 
@@ -260,13 +309,16 @@ _HALF_MODULUS: Final = 1 << 64
 _STORED_INSTANT_FORMAT: Final = "%Y-%m-%dT%H:%M:%S+00:00"
 #: the rows a batch DuckDB scans a fingerprint's rows in: a batch a scan thread
 _SCAN_BATCH_ROWS: Final = 32_768
-#: ISO text that names its offset; text that names none is the rail's UTC kept without its zone
-_ZONED_TEXT: Final = r"(Z|[+-]\d\d(:?\d\d)?)$"
 
 
 class StaleTermError(RuntimeError):
     """a writer would publish a full under a term older than the current manifest's: another writer took the lease
-    since, so this one's full is refused before it is written (readers would ignore it anyway)."""
+    since, so this one's full is refused before it is written (readers would ignore it anyway).
+
+    Raised too for a full from a holding of the write lease older than the one claimed on the volume
+    (:func:`claim_holding`, decision 61): a later holding began since, maybe at the same term. Every round's stale path
+    takes both alike (its files are kept for the next round, the parts it wrote left for the newest holding's
+    clean-up), so the message alone tells them apart: no caller catches the holding's case by its own type."""
 
 
 def fingerprint_kinds(types: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
@@ -311,18 +363,10 @@ def _canonical_column(values: Any, kind: str) -> Any:
     :rtype: pyarrow.ChunkedArray
     """
     held = values.type
-    textual = pa.types.is_string(held) or pa.types.is_large_string(held)
     if kind == "instant":
-        if textual:
-            zoned = pc.match_substring_regex(values, _ZONED_TEXT)
-            values = pc.cast(
-                pc.if_else(zoned, values, pc.binary_join_element_wise(values, "+00:00", "")),
-                pa.timestamp("us", tz="UTC"),
-            )
-        elif pa.types.is_timestamp(held):
-            # a naive timestamp's storage is its wall clock, which is the rail's UTC: the same integer
-            values = pc.cast(values, pa.timestamp("us", tz=held.tz), safe=False)
-        return pc.cast(pc.cast(values, pa.int64()), pa.string())
+        # the one reading of an instant every comparer takes (the files check's matches too), so a fingerprint, the
+        # drift sample and a match never read one spelling apart
+        return pc.cast(utc_micros(values), pa.string())
     if kind == "text" and pa.types.is_timestamp(held):
         utc = pc.cast(pc.cast(values, pa.timestamp("us", tz=held.tz), safe=False), pa.timestamp("us", tz="UTC"))
         return pc.strftime(utc, format=_STORED_INSTANT_FORMAT)
@@ -384,7 +428,10 @@ def row_digests(rows: Any, kinds: Sequence[tuple[str, str]]) -> Any:
     canonical, text = _rendered_rows(rows, kinds)
     with duckdb.connect(config={"threads": _FINGERPRINT_THREADS}) as con:
         # a projection over one Arrow scan keeps the rows' order (DuckDB's preserve_insertion_order, on by default)
-        return con.from_arrow(canonical).select(f"md5({text}) AS digest").to_arrow_table().column("digest")
+        # right-sized, never DuckDB's one million-row batch: a writer's sample of a handful of rows keeps
+        # buffers sized by its rows (cache.duckdb.fetch_arrow_sized)
+        digests: Any = fetch_arrow_sized(con.from_arrow(canonical).select(f"md5({text}) AS digest"))
+        return digests.column("digest")
 
 
 def rows_fingerprint(rows: Any, kinds: Sequence[tuple[str, str]] | None = None) -> str:
@@ -418,6 +465,52 @@ def rows_fingerprint(rows: Any, kinds: Sequence[tuple[str, str]] | None = None) 
     count, upper, lower = summed
     upper, lower = (upper or 0) % _HALF_MODULUS, (lower or 0) % _HALF_MODULUS
     return f"{FINGERPRINT_FORMAT}:{fingerprint_columns(kinds)}-{count}-{upper:016x}{lower:016x}"
+
+
+#: a fingerprint of the current format, as :func:`rows_fingerprint` spells it: the columns' hash, the row count, and
+#: the two 64-bit sums as 16 hex digits each
+_FINGERPRINT_PARTS: Final = re.compile(
+    rf"{re.escape(FINGERPRINT_FORMAT)}:(?P<columns>[0-9a-f]{{8}})-(?P<count>\d+)-(?P<upper>[0-9a-f]{{16}})"
+    r"(?P<lower>[0-9a-f]{16})"
+)
+
+
+def fingerprint_sum(fingerprints: Sequence[str]) -> str:
+    """the fingerprint of some rows put together from the fingerprints of its slices: the counts added and each
+    64-bit half added modulo 2**64. It equals :func:`rows_fingerprint` of all the rows at once, whatever the slices
+    and their order, because that fingerprint is itself a count and two sums over the rows (a full held as pieces
+    fingerprints its state from its pieces' own, never by reading the state's rows). A slice of no rows adds nothing.
+    Pure arithmetic over a handful of texts: no rows are read.
+
+    :param fingerprints: each slice's :func:`rows_fingerprint`, all of the current format and of the same columns
+    :ptype fingerprints: Sequence[str]
+    :return: the fingerprint of all the slices' rows
+    :rtype: str
+    :raises ValueError: no fingerprints; one not of the current format (:data:`FINGERPRINT_FORMAT`); or two of other
+        columns, whose rows are not comparable
+    """
+    if not fingerprints:
+        raise ValueError("fingerprint_sum needs at least one fingerprint: no slices name no columns")
+    columns: str | None = None
+    count = upper = lower = 0
+    for fingerprint in fingerprints:
+        parts = _FINGERPRINT_PARTS.fullmatch(fingerprint)
+        if parts is None:
+            raise ValueError(
+                f"fingerprint {fingerprint!r} is not of the current format ({FINGERPRINT_FORMAT}), so it cannot be "
+                f"added to others"
+            )
+        if columns is None:
+            columns = parts["columns"]
+        elif parts["columns"] != columns:
+            raise ValueError(
+                f"fingerprints of other columns cannot be added: {parts['columns']} differs from {columns} "
+                f"(in {fingerprint!r})"
+            )
+        count += int(parts["count"])
+        upper = (upper + int(parts["upper"], 16)) % _HALF_MODULUS
+        lower = (lower + int(parts["lower"], 16)) % _HALF_MODULUS
+    return f"{FINGERPRINT_FORMAT}:{columns}-{count}-{upper:016x}{lower:016x}"
 
 
 def fingerprint_comparable(fingerprint: str | None) -> bool:
@@ -503,6 +596,13 @@ class FullPiece:
     :ivar last: its highest run; None for a state's whole part
     :ivar newest: whether it holds some group's newest row (``copy_parts.newest_runs``): a start loads these before
         it serves (``VolumeFulls.part_plan``), the rest as its back fill. A state's whole part always
+    :ivar side: a :data:`PIECES_2_LAYOUT` part's piece only: the side file, relative to the root, holding the fold's
+        columns of the same rows (bookkeeping columns included, NUMERIC as text), uncompressed, in key order; None for
+        an older piece. The fields below are set exactly when this is
+    :ivar bytes: the store file's bytes
+    :ivar side_bytes: the side file's bytes
+    :ivar fingerprint: :func:`rows_fingerprint` of the side file's rows
+    :ivar at: the newest run time in the piece, in seconds since the epoch
     """
 
     file: str
@@ -511,6 +611,20 @@ class FullPiece:
     first: int | None
     last: int | None
     newest: bool
+    side: str | None = None
+    bytes: int | None = None
+    side_bytes: int | None = None
+    fingerprint: str | None = None
+    at: float | None = None
+
+    def __post_init__(self) -> None:
+        """refuse a piece with only some of the side fields: a pieces-2 piece names them all, an older one none.
+
+        :raises ValueError: when some but not all are set
+        """
+        sides = (self.side, self.bytes, self.side_bytes, self.fingerprint, self.at)
+        if any(value is not None for value in sides) and any(value is None for value in sides):
+            raise ValueError(f"piece {self.part!r} names only some of its side, bytes, side_bytes, fingerprint and at")
 
     @property
     def tier(self) -> bool:
@@ -530,6 +644,10 @@ class FullPiece:
         body: dict[str, Any] = {"file": self.file, "part": self.part, "rows": self.rows, "newest": self.newest}
         if self.tier:
             body["first"], body["last"] = self.first, self.last
+        if self.side is not None:
+            # an older piece writes none of these, so a manifest of format 1 encodes as it always did
+            body["side"], body["bytes"], body["side_bytes"] = self.side, self.bytes, self.side_bytes
+            body["fingerprint"], body["at"] = self.fingerprint, self.at
         return body
 
     @classmethod
@@ -541,6 +659,7 @@ class FullPiece:
         :return: the piece
         :rtype: FullPiece
         """
+        side = body.get("side")
         return cls(
             file=_relative_file(str(body["file"])),
             part=str(body["part"]),
@@ -548,6 +667,11 @@ class FullPiece:
             first=None if body.get("first") is None else int(body["first"]),
             last=None if body.get("last") is None else int(body["last"]),
             newest=bool(body["newest"]),
+            side=None if side is None else _relative_file(str(side)),
+            bytes=None if side is None else int(body["bytes"]),
+            side_bytes=None if side is None else int(body["side_bytes"]),
+            fingerprint=None if side is None else str(body["fingerprint"]),
+            at=None if side is None else float(body["at"]),
         )
 
 
@@ -557,7 +681,8 @@ class FullPart:
 
     :ivar scope: the state, as the writer's seqlock names it (``state:TX``); None for a table with no scope
     :ivar file: the file, relative to the delta files' root: a part's own (``.fulls/parts/<table>/<id>.arrow``) or a
-        delta file named as the part (``<table>/<write>.arrow``)
+        delta file named as the part (``<table>/<write>.arrow``); None for a :data:`PIECES_2_LAYOUT` part, which has
+        no whole file (its pieces' side files hold the fold's rows instead: :meth:`fold_files`)
     :ivar version: the table's generation token the part is current to: deltas of this version or older are in it
     :ivar rows: the rows it holds (a delta named as a part: its rows written, delete markers not counted)
     :ivar fingerprint: :func:`rows_fingerprint` of its rows, the table's columns (decision 32); None for a part an
@@ -572,25 +697,170 @@ class FullPart:
     :ivar pieces: a per-run state's rows again, cut by contiguous run range into files a copy's store holds as its
         tiers, highest range first (:class:`FullPiece`); empty for none. Beside :attr:`file`, never instead of it:
         an older copy and the writer's own fold read the state's one file (expand first), a copy that knows pieces
-        takes them as its parts as they are
+        takes them as its parts as they are. A :data:`PIECES_2_LAYOUT` part's pieces are its rows, each with its side
+        file; its :attr:`rows` and :attr:`fingerprint` are their sums (:meth:`of_pieces`)
+    :ivar keep: a :data:`PIECES_2_LAYOUT` part's keep index file, relative to the root; None when the table's keep rule
+        keeps every row, and for every other layout
+    :ivar newest_index: a :data:`PIECES_2_LAYOUT` part's newest-index file, relative to the root; None for every other
+        layout
     """
 
     scope: str | None
-    file: str
+    file: str | None
     version: str
     rows: int
     fingerprint: str | None = None
     layout: str | None = None
     part: str | None = None
     pieces: tuple[FullPiece, ...] = ()
+    keep: str | None = None
+    newest_index: str | None = None
 
-    def own_files(self) -> tuple[str, ...]:
-        """every file the part names: its own and its pieces'.
+    def __post_init__(self) -> None:
+        """refuse a part whose form does not hold: a :data:`PIECES_2_LAYOUT` part has no whole file, a named part, at
+        least one piece, every piece with its side file, and its rows and fingerprint the sums over its pieces; every
+        other part has its whole file and no keep or newest index.
+
+        :raises ValueError: when the form does not hold
+        """
+        if self.layout != PIECES_2_LAYOUT:
+            if self.file is None or self.keep is not None or self.newest_index is not None:
+                raise ValueError(f"part {self.scope!r} of layout {self.layout!r} needs its file and names no index")
+            return
+        if self.file is not None or self.part is None or not self.pieces:
+            raise ValueError(f"part {self.scope!r} of layout {PIECES_2_LAYOUT} needs no file, a part and its pieces")
+        if any(piece.side is None for piece in self.pieces):
+            raise ValueError(f"part {self.scope!r} of layout {PIECES_2_LAYOUT} has a piece with no side file")
+        rows = sum(piece.rows for piece in self.pieces)
+        fingerprint = fingerprint_sum([str(piece.fingerprint) for piece in self.pieces])
+        if self.rows != rows or self.fingerprint != fingerprint:
+            raise ValueError(
+                f"part {self.scope!r} holds {self.rows} rows, fingerprint {self.fingerprint!r}; its pieces sum to "
+                f"{rows}, {fingerprint!r}"
+            )
+
+    @classmethod
+    def of_pieces(
+        cls,
+        *,
+        scope: str | None,
+        version: str,
+        part: str,
+        pieces: Sequence[FullPiece],
+        keep: str | None = None,
+        newest_index: str | None = None,
+    ) -> FullPart:
+        """a :data:`PIECES_2_LAYOUT` part of ``pieces``, its rows and fingerprint their sums.
+
+        :param scope: the state
+        :ptype scope: str | None
+        :param version: the generation token it is current to
+        :ptype version: str
+        :param part: the copy's part it is
+        :ptype part: str
+        :param pieces: its pieces, each with its side file, highest run range first
+        :ptype pieces: Sequence[FullPiece]
+        :param keep: its keep index file; None when the keep rule keeps every row
+        :ptype keep: str | None
+        :param newest_index: its newest-index file
+        :ptype newest_index: str | None
+        :return: the part
+        :rtype: FullPart
+        :raises ValueError: when a piece has no side file or two pieces' fingerprints are of other columns
+        """
+        return cls(
+            scope=scope,
+            file=None,
+            version=version,
+            rows=sum(piece.rows for piece in pieces),
+            fingerprint=fingerprint_sum([str(piece.fingerprint) for piece in pieces]),
+            layout=PIECES_2_LAYOUT,
+            part=part,
+            pieces=tuple(pieces),
+            keep=keep,
+            newest_index=newest_index,
+        )
+
+    @property
+    def whole_file(self) -> str:
+        """the part's whole file, for a reader of the old form only (:data:`PIECES_2_LAYOUT` has none).
+
+        :return: the file, relative to the root
+        :rtype: str
+        :raises ValueError: for a :data:`PIECES_2_LAYOUT` part
+        """
+        if self.file is None:
+            raise ValueError(f"part {self.scope!r} of layout {self.layout!r} has no whole file")
+        return self.file
+
+    def fold_files(self) -> tuple[str, ...]:
+        """the files holding the part's rows in the fold's columns: the whole file, or each piece's side file.
 
         :return: the files, relative to the root
         :rtype: tuple[str, ...]
         """
-        return (self.file, *(piece.file for piece in self.pieces))
+        if self.file is not None:
+            return (self.file,)
+        return tuple(str(piece.side) for piece in self.pieces)
+
+    def fold_bytes(self, root: Path) -> int:
+        """the bytes of the part's rows in the fold's columns: a ``stat`` of the whole file, or the sum of its pieces'
+        side bytes from the manifest, nothing read (the same number the whole file's ``stat`` gave).
+
+        :param root: the delta files' root
+        :ptype root: Path
+        :return: the bytes
+        :rtype: int
+        """
+        if self.file is not None:
+            return (root / self.file).stat().st_size
+        return sum(int(piece.side_bytes or 0) for piece in self.pieces)
+
+    def store_bytes(self, root: Path) -> int:
+        """the bytes of the part as a copy's store holds it: a ``stat`` of the whole file (as a copy sized it before
+        format 2), or the sum of its pieces' store bytes from the manifest, nothing read.
+
+        :param root: the delta files' root
+        :ptype root: Path
+        :return: the bytes
+        :rtype: int
+        """
+        if self.file is not None:
+            return (root / self.file).stat().st_size
+        return sum(int(piece.bytes or 0) for piece in self.pieces)
+
+    def identity(self) -> tuple[tuple[str, ...], str | None]:
+        """what the part is: every file it names and its fingerprint. Two parts of equal identity hold the same rows.
+
+        :return: ``(files, fingerprint)``
+        :rtype: tuple[tuple[str, ...], str | None]
+        """
+        return self.own_files(), self.fingerprint
+
+    @property
+    def cut_by_run(self) -> bool:
+        """whether the part is cut by run in its pieces: a store's layout whose every piece is a run range (a tier), so a
+        copy plans any of its runs from the manifest alone (``VolumeFulls.part_plan``), nothing read. A
+        :data:`PIECES_2_LAYOUT` part is too: it has no whole file to fall back to, so a start, a back fill and the
+        writer's cut-by-run ask take its store pieces (order 8b).
+
+        :return: whether it is
+        :rtype: bool
+        """
+        layouts = (STORE_LAYOUT, PIECES_LAYOUT, PIECES_2_LAYOUT)
+        return self.layout in layouts and bool(self.pieces) and all(p.tier for p in self.pieces)
+
+    def own_files(self) -> tuple[str, ...]:
+        """every file the part names: its own, its pieces' and their side files, and its keep and newest indexes.
+
+        :return: the files, relative to the root
+        :rtype: tuple[str, ...]
+        """
+        if self.file is not None:
+            return (self.file, *(piece.file for piece in self.pieces))
+        sides = tuple(str(piece.side) for piece in self.pieces)
+        indexes = tuple(file for file in (self.keep, self.newest_index) if file is not None)
+        return (*(piece.file for piece in self.pieces), *sides, *indexes)
 
     def encode(self) -> dict[str, Any]:
         """the part as the manifest's JSON holds it.
@@ -598,7 +868,10 @@ class FullPart:
         :return: the body
         :rtype: dict[str, Any]
         """
-        body: dict[str, Any] = {"scope": self.scope, "file": self.file, "version": self.version, "rows": self.rows}
+        body: dict[str, Any] = {"scope": self.scope, "version": self.version, "rows": self.rows}
+        if self.file is not None:
+            # a pieces-2 part has none, and leaves it out
+            body["file"] = self.file
         if self.fingerprint is not None:
             # left out when unknown: a manifest an older reader takes holds only the fields it knows
             body["fingerprint"] = self.fingerprint
@@ -609,6 +882,10 @@ class FullPart:
             body["part"] = self.part
         if self.pieces:
             body["pieces"] = [piece.encode() for piece in self.pieces]
+        if self.keep is not None:
+            body["keep"] = self.keep
+        if self.newest_index is not None:
+            body["newest_index"] = self.newest_index
         return body
 
     @classmethod
@@ -624,6 +901,20 @@ class FullPart:
         fingerprint = body.get("fingerprint")
         layout, part = body.get("layout"), body.get("part")
         known = layout is not None and part is not None
+        keep, newest_index = body.get("keep"), body.get("newest_index")
+        if known and layout == PIECES_2_LAYOUT:
+            return cls(
+                scope=None if scope is None else str(scope),
+                file=None,
+                version=str(body["version"]),
+                rows=int(body["rows"]),
+                fingerprint=None if fingerprint is None else str(fingerprint),
+                layout=PIECES_2_LAYOUT,
+                part=str(part),
+                pieces=tuple(FullPiece.decode(piece) for piece in body.get("pieces", ())),
+                keep=None if keep is None else _relative_file(str(keep)),
+                newest_index=None if newest_index is None else _relative_file(str(newest_index)),
+            )
         return cls(
             scope=None if scope is None else str(scope),
             file=_relative_file(str(body["file"])),
@@ -647,13 +938,73 @@ class FullTable:
         write's version (:func:`~threetears.core.collections.delta_files.delta_file_version`). None for a manifest an
         older writer published, which claims nothing: every file is then read as before
     :ivar open: the delta files below :attr:`folded_below` not folded into this full (told and not yet due, or waiting
-        for the writer to confirm them), sorted
+        for the writer to confirm them, or a share of a write that has not committed its state), sorted
+    :ivar commit_gated: whether every part was built under the rule "a row counts for a state only once that state
+        committed at the row's own write" (owner, 2026-12-13; ``DeltaFolds``' "A share folds only once its write
+        committed the state"): no part holds a row of a write that did not commit the part's state. False for a
+        manifest an older or ungated writer published, and for a table rebuilt or recovered from L3 (those reads do not
+        apply the rule yet). Written only when true, so an ungated full encodes byte for byte as before; an older reader
+        ignores the key (``FullTable.decode`` reads its fields by name, as prod's 3tears of 2026-12-13 does; pinned by
+        ``test_volume_full_commit_gated.py``). A copy refuses to start a table from a full without it while a scope of
+        the table is withheld (``CopyFollower``'s ``UngatedFullRefusedError``)
+    :ivar data_mark: ``(floor, data)``: the table's newest record that is not quiet-time cleanup's at or before the
+        full's floor (:func:`full_table_floor`), as the writer knew it when it set that floor (the quiet pass's newest
+        data read, a fold's own record), with the floor it is of; None when the writer said none (an older writer, a
+        rebuild, a recovery). Read through :meth:`data_at`, which answers it only for that very floor, so a publish that
+        moves the floor without saying the data drops it rather than lies. A copy loading the full starts with it as
+        where its data stands (``GenerationMarks.adopt_full``). Written only when known, so an entry with none encodes
+        byte for byte as before, and an older reader ignores the key (:meth:`decode` reads its fields by name).
+        Why (cobalt dev 2026-12-16): a quiet move takes a full's floor to the log's head by the manifest alone; a copy
+        cold-started from it handed the head (:1050283) out as its data mark until its first catch-up read the data
+        (:945032), a file-set pass between recorded the head as the set's position, and 306 cuts were refused
     """
 
     version: str
     parts: tuple[FullPart, ...] = ()
     folded_below: int | None = None
     open: tuple[str, ...] = ()
+    commit_gated: bool = False
+    data_mark: tuple[str, str] | None = None
+
+    def data_at(self, floor: str) -> str | None:
+        """the table's newest data record at or before ``floor``, when this entry carries it for that very floor
+        (:attr:`data_mark`): a mark of the floor's incarnation, naming a record, at or below it. None otherwise.
+
+        :param floor: the floor a copy loads the table at (:func:`full_table_floor`)
+        :ptype floor: str
+        :return: the data's token, or None
+        :rtype: str | None
+        """
+        if self.data_mark is None or self.data_mark[0] != floor:
+            return None
+        data, at = split_generation_token(self.data_mark[1]), split_generation_token(floor)
+        if data is None or at is None or data[0] != at[0] or not 0 < data[1] <= at[1]:
+            return None
+        return self.data_mark[1]
+
+    def kept_data_mark(self, table: str, records: Collection[str]) -> tuple[str, str] | None:
+        """the data mark this entry is published with by a fold or recovery that may have moved its floor: the one it
+        carries when it is of the floor the entry stands at now; else the floor itself when that is one of ``records``
+        (a commit of the table the publish carried, so the table's newest data record at or before it is itself); else
+        none, and a copy loading the full withholds the table's data mark until it reads it
+        (``GenerationMarks.adopt_full``). Never a guess: a floor moved past the mark's onto no record known drops it.
+
+        :param table: the table, for the floor's error
+        :ptype table: str
+        :param records: the tokens of the table's commits the publish carried, folded or not
+        :ptype records: Collection[str]
+        :return: ``(floor, data)``, or None
+        :rtype: tuple[str, str] | None
+        """
+        try:
+            floor = full_table_floor(table, self)
+        except ValueError:
+            # NOSILENT: versions that are no tokens, or of two incarnations, have no floor a copy loads at: no mark is
+            # said, which only withholds a copy's mark until it reads the table's newest
+            return None
+        if self.data_at(floor) is not None:
+            return self.data_mark
+        return (floor, floor) if floor in records else None
 
     def covers(self, file: str) -> bool:
         """whether this full holds the change of ``file``, a delta file of the table, exactly by its name: its write's
@@ -670,6 +1021,32 @@ class FullTable:
         version = delta_file_version(file)
         return version is not None and version < self.folded_below and file not in self.open
 
+    def floor(self) -> tuple[str, int] | None:
+        """the position this table holds every record of its table through: its incarnation, and the oldest position
+        of its parts of that incarnation (its version with no such part). What a restarted writer walks the log from
+        (``DeltaFolds._relearn``), what a reset naming no file is judged history against
+        (``DeltaFolds._fileless_past_full``), and what an operator's read-only check of a retained log judges such a
+        record by (reports' ``scripts/check-fileless-resets.sh``).
+
+        :return: (incarnation, position), or None when its version is no token
+        :rtype: tuple[str, int] | None
+        """
+        held = split_generation_token(self.version)
+        floor = None
+        if held is not None:
+            floor = (
+                held[0],
+                min(
+                    (
+                        parsed[1]
+                        for parsed in (split_generation_token(part.version) for part in self.parts)
+                        if parsed is not None and parsed[0] == held[0]
+                    ),
+                    default=held[1],
+                ),
+            )
+        return floor
+
     def encode(self) -> dict[str, Any]:
         """the table as the manifest's JSON holds it.
 
@@ -681,6 +1058,12 @@ class FullTable:
             # left out when unknown: a manifest an older reader takes holds only the fields it knows
             body["folded_below"] = self.folded_below
             body["open"] = list(self.open)
+        if self.commit_gated:
+            # written only when true: an ungated table encodes as before, and an older reader ignores the key
+            body["commit_gated"] = True
+        if self.data_mark is not None:
+            # written only when known: an entry with none encodes as before, and an older reader ignores the key
+            body["data_mark"] = {"floor": self.data_mark[0], "data": self.data_mark[1]}
         return body
 
     @classmethod
@@ -694,11 +1077,20 @@ class FullTable:
         :rtype: FullTable
         """
         below = body.get("folded_below")
+        said = body.get("data_mark")
+        # an entry an older writer published says none: its copies withhold the table's data mark until they read it
+        data_mark = (
+            (said["floor"], said["data"])
+            if isinstance(said, Mapping) and isinstance(said.get("floor"), str) and isinstance(said.get("data"), str)
+            else None
+        )
         return cls(
             version=str(body["version"]),
             parts=tuple(FullPart.decode(part) for part in body["parts"]),
             folded_below=None if below is None else int(below),
             open=tuple(sorted(_relative_file(str(file)) for file in body.get("open", ()))),
+            commit_gated=body.get("commit_gated") is True,
+            data_mark=data_mark,
         )
 
     def covered_as(self, *, folded_below: int | None, open_files: Iterable[str]) -> FullTable:
@@ -735,12 +1127,15 @@ class FullManifest:
     :ivar previous: the name of the manifest that was current when this one was published (kept beside it, since a
         reader may still be loading it); None for the first
     :ivar tables: each table's entry
+    :ivar holding: the writer's holding of the write lease that published it (decision 61); None for a manifest a
+        writer that passed no holding published, which reads as every manifest did before
     """
 
     term: int
     seq: int
     previous: str | None
     tables: Mapping[str, FullTable]
+    holding: int | None = None
 
     @property
     def name(self) -> str:
@@ -765,32 +1160,44 @@ class FullManifest:
         :return: the bytes
         :rtype: bytes
         """
+        pieced = any(part.layout == PIECES_2_LAYOUT for entry in self.tables.values() for part in entry.parts)
         body = {
-            "format": _FORMAT,
+            "format": _FORMAT_PIECES if pieced else _FORMAT,
             "term": self.term,
             "seq": self.seq,
             "previous": self.previous,
             "tables": {name: entry.encode() for name, entry in sorted(self.tables.items())},
         }
+        if self.holding is not None:
+            # written only when known, so a manifest with none encodes byte for byte as before; an older reader
+            # ignores the key (decode reads its fields by name)
+            body["holding"] = self.holding
         return json.dumps(body, sort_keys=True).encode()
 
     @classmethod
     def decode(cls, raw: bytes) -> FullManifest:
         """a manifest read back.
 
-        :raises ValueError: when it is not a manifest of this format
+        :raises ValueError: when it is not a manifest of format 1 or 2, or one of format 1 names a pieces-2 part
         :raises KeyError: when a field is missing
         """
         body = json.loads(raw)
-        if body.get("format") != _FORMAT:
-            raise ValueError(f"a full manifest of format {body.get('format')!r}, not {_FORMAT}")
+        if body.get("format") not in (_FORMAT, _FORMAT_PIECES):
+            raise ValueError(f"a full manifest of format {body.get('format')!r}, not {_FORMAT} or {_FORMAT_PIECES}")
         previous = body.get("previous")
-        return cls(
+        holding = body.get("holding")
+        manifest = cls(
             term=int(body["term"]),
             seq=int(body["seq"]),
             previous=None if previous is None else str(previous),
             tables={str(name): FullTable.decode(entry) for name, entry in body["tables"].items()},
+            holding=None if holding is None else int(holding),
         )
+        pieced = any(part.layout == PIECES_2_LAYOUT for entry in manifest.tables.values() for part in entry.parts)
+        if pieced and body["format"] != _FORMAT_PIECES:
+            # an older reader would take this manifest as its own and misread the part with no whole file
+            raise ValueError(f"a full manifest of format {body['format']!r} names a {PIECES_2_LAYOUT} part")
+        return manifest
 
 
 def _manifest_name(term: int, seq: int) -> str:
@@ -831,7 +1238,8 @@ def _write_renamed(final: Path, write: Any) -> None:
     :raises FileExistsError: when ``final`` exists
     """
     final.parent.mkdir(parents=True, exist_ok=True)
-    if final.exists():
+    # by the volume's answer alone (volume_lookup): a volume error read as nothing there renamed over the file
+    if on_volume(final):
         raise FileExistsError(f"{final} exists; a full's files are never overwritten")
     partial = final.parent / f".{final.name}.{uuid.uuid7().hex}{_PARTIAL_SUFFIX}"
     renamed = False
@@ -885,8 +1293,8 @@ def write_full_part(
     :param scope_column: with ``key`` and ``scope``, the table's scope column: a part whose rows hold one value of it
         is written as a copy's store holds that value's part (:data:`STORE_LAYOUT`: its column tokens in its metadata,
         ``shared_arrow.stamped``) and its manifest entry names the part (``copy_parts.part_name``), so a copy takes
-        the file's bytes as its part, no row converted. Why (Pace, 2026-12-02: "don't we need the writer to write in a
-        format that is easy to read?"): the writer holds the part's rows in its worker already; a copy that cut,
+        the file's bytes as its part, no row converted. Why (Pace asked, 2026-12-02, whether the writer should write a
+        format that is easy to read; it does): the writer holds the part's rows in its worker already; a copy that cut,
         checked and re-wrote them did it for every part of every table at every start. None writes no layout
     :ptype scope_column: str | None
     :param runs: with a store layout, a per-run table's runs as its copy follows them (``FollowedTable.runs``: run
@@ -1093,6 +1501,385 @@ def _in_key_order(table: str, scope: str | None, rows: Any, key: tuple[str, ...]
     return rows
 
 
+#: a writer's marked piece name that dropped its range (``copy_parts.tier_part``: a scope over 60 characters,
+#: ``<scope>-r-<level>-w<seq>.<ordinal>``): its level, which ``copy_parts.tier_of`` gives only for a ranged name
+_UNRANGED_LEVEL: Final = re.compile(r"-r-(?P<level>\d+)-[cw]\d+\.\d+$")
+
+
+def pieces_of(part: FullPart, root: Path | None = None) -> tuple[Piece, ...]:
+    """a :data:`PIECES_2_LAYOUT` part's pieces as the stable cut's planner takes them
+    (:class:`~threetears.core.collections.full_pieces.Piece`, for ``full_pieces.reach``), lowest range first: each its
+    run range, rows, store bytes and newest time from the manifest, its level from its name (any form
+    ``copy_parts.tier_part`` writes: unmarked, marked ``-w<seq>.<ordinal>``, or marked without its range), its store
+    file as the piece's ``file``, by which :func:`write_state_pieces` finds the piece a plan keeps, and with ``root``
+    its run list (``Piece.runs``) from its side file's footer (:func:`write_state_pieces` writes it there).
+
+    **The run list** (``design-copy-writes-only-what-changed.md`` 2.1 and section 4, order C11) is what the fold
+    routes by: a piece holds the runs its list names, so a run no piece holds is new whatever its number, and ranges may
+    overlap. It is read from the side file's footer alone (``ipc.open_file`` on the mapped file reads the footer and
+    no page of rows): one small read a piece, at most about 20 a state, never a row; it is not checksummed (hashing
+    would read the whole state each fold), so it is checked against the manifest instead: its rows must be the piece's
+    and its runs inside the piece's range, else the piece is refused. A piece written before the list (no key in its footer) has
+    ``runs`` None: it holds every run in its range, as before.
+
+    :param part: the state's part
+    :ptype part: FullPart
+    :param root: the delta files' root, to read each piece's run list from; None reads nothing (every ``runs`` None)
+    :ptype root: Path | None
+    :return: the pieces, lowest range first
+    :rtype: tuple[Piece, ...]
+    :raises ValueError: for a part of another layout, a piece not named as a tier, or a run list that does not match
+        its piece
+    """
+    if part.layout != PIECES_2_LAYOUT:
+        raise ValueError(f"part {part.scope!r} of layout {part.layout!r} is not cut by the stable cut")
+    pieces: list[Piece] = []  # function-local: one a piece
+    for piece in part.pieces:
+        level = _piece_level(piece.part)
+        if level is None or piece.first is None or piece.last is None:
+            raise ValueError(f"piece {piece.part!r} of part {part.scope!r} is not a run range")
+        pieces.append(
+            Piece(
+                first=piece.first,
+                last=piece.last,
+                rows=piece.rows,
+                bytes=int(piece.bytes or 0),
+                at=float(piece.at if piece.at is not None else -math.inf),
+                level=level,
+                part=piece.part,
+                file=piece.file,
+                runs=None if root is None else _footer_runs(root, piece),
+            )
+        )
+    return tuple(sorted(pieces, key=lambda piece: piece.first))
+
+
+def _piece_level(name: str) -> int | None:
+    """a piece's level from its name, in any form ``copy_parts.tier_part`` writes; None for a name not a tier's."""
+    tier = tier_of(name)
+    if tier is not None:
+        return tier[1]
+    found = _UNRANGED_LEVEL.search(name) if tier_scope(name) is not None else None
+    return None if found is None else int(found["level"])
+
+
+def _footer_runs(root: Path, piece: FullPiece) -> Any:
+    """a piece's run list from its side file's footer (``copy_parts.run_list_of``), None when it carries none,
+    checked against its manifest entry (its rows the piece's, its runs inside the piece's range).
+
+    :raises ValueError: when the list does not match the piece
+    """
+    if piece.side is None:
+        return None
+    body, _digest = unverified_volume_body(root / piece.side)
+    listed = run_list_of(pa_ipc.open_file(pa.BufferReader(body)).schema.metadata)
+    if listed is None:
+        return None
+    runs = np.asarray(listed.column("run").to_numpy(zero_copy_only=False), dtype=np.int64)
+    rows = int(pc.sum(listed.column("rows")).as_py() or 0)
+    first, last = int(piece.first or 0), int(piece.last or 0)  # set: pieces_of checked them
+    if rows != piece.rows or (len(runs) and (int(runs[0]) < first or int(runs[-1]) > last)):
+        raise ValueError(
+            f"piece {piece.part!r}: its run list ({rows} rows, runs {runs[:1].tolist()}..{runs[-1:].tolist()}) does "
+            f"not match its manifest ({piece.rows} rows, runs {piece.first}..{piece.last})"
+        )
+    return listed
+
+
+def write_state_pieces(
+    root: Path,
+    table: str,
+    scope: str,
+    version: str,
+    rows: Any,
+    plan: PiecesPlan,
+    *,
+    part: str,
+    previous: FullPart | None,
+    key: Sequence[str],
+    runs: Sequence[str],
+    stored: Callable[[Any], Any],
+    newest: Any,
+    keep: Any = None,
+) -> FullPart | None:
+    """one state's part as the stable cut's plan says (decision 59, ``full_pieces``: a full is the previous full plus
+    what was added): each piece the plan writes as a side file (the fold's columns of its rows) and a store file (the
+    same rows as the copy's store holds them), the state's newest index and keep index as files beside them, and every
+    piece the plan keeps named as the previous part names it, its files untouched. No whole file is written
+    (:data:`PIECES_2_LAYOUT`). Blocking, CPU: run it in the writer's fold worker, as :func:`write_full_part`.
+
+    **What is written follows the change.** Only ``rows`` are written, and they must be exactly the rows of the pieces
+    the plan writes: every row's run in one written piece's run list (in its range for a piece of no list), and each
+    written piece's row count the plan's.
+    Anything else is refused, never written partly: a row in no written piece would be lost from the full, a count
+    other than the plan's means the fold planned other rows than it hands.
+
+    **Fingerprints.** Each piece's fingerprint is :func:`rows_fingerprint` of its side rows (the fold's columns, as the
+    whole file's was); the part's is their sum (:func:`fingerprint_sum`, :meth:`FullPart.of_pieces`), equal to the
+    fingerprint of the state's rows at once, so a copy's drift check compares the same value as before. A kept piece
+    keeps its own: nothing of it is read.
+
+    **Newest flags** come from the state's newest index (``full_newest.newest_flags``): a written piece's fresh, a
+    kept piece's only gaining (its flag as the previous part holds it, or set when the index now names a run its run
+    list names, or, with no list, a run in its range), so the flagged pieces always hold every group's newest row.
+    Each written piece's side file carries its run list in its footer (:func:`pieces_of` reads it back).
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table
+    :ptype table: str
+    :param scope: the state
+    :ptype scope: str
+    :param version: the generation token the rows are current to
+    :ptype version: str
+    :param rows: the rows of every piece the plan writes, the fold's columns, each key once: the reached pieces' rows
+        after the change, the new runs', and the rows of every piece a merge takes (``PiecesPlan.merged_in`` too)
+    :ptype rows: pyarrow.Table
+    :param plan: ``full_pieces.plan`` of this change
+    :ptype plan: PiecesPlan
+    :param part: the copy's part the state is (``copy_parts.part_name`` of its scope value; the plan's pieces are named
+        from it)
+    :ptype part: str
+    :param previous: the state's part before the change: a :data:`PIECES_2_LAYOUT` part, whose pieces the plan's kept
+        ones are; None when the plan keeps none (a state's first pieces)
+    :ptype previous: FullPart | None
+    :param key: the table's key columns, in key order: each file's rows are written in it
+    :ptype key: Sequence[str]
+    :param runs: the table's runs as its copy follows them (``FollowedTable.runs``: run column, time column, then any
+        newest by)
+    :ptype runs: Sequence[str]
+    :param stored: a piece's rows as the copy's store holds them, from its side rows in key order (the fold's
+        ``_as_stored``): the same rows one for one, refused otherwise
+    :ptype stored: Callable[[pyarrow.Table], pyarrow.Table]
+    :param newest: the state's newest index after the change (``full_newest``), written as the part's newest-index file
+    :ptype newest: pyarrow.Table
+    :param keep: the state's keep index after the change (``DeltaKeepRule.settle``), written as the part's keep file;
+        None for a rule that keeps every row (no file)
+    :ptype keep: pyarrow.Table | None
+    :return: the part, to name in a manifest; None when the plan leaves the state no piece (it holds no rows)
+    :rtype: FullPart | None
+    :raises ValueError: when the table is not an identifier, a row lies in no written piece, a written piece's rows
+        are not the plan's count, a kept piece is not the previous part's, or the store rows are not the side rows
+    :raises ImportError: without pyarrow
+    """
+    if not _PYARROW:
+        raise ImportError("a full needs pyarrow: install 3tears[snapshot]")
+    if not _TABLE_NAME.match(table):
+        raise ValueError(f"a full's table must be an identifier, got {table!r}")
+    ordered_key = tuple(key)
+    run, time_column = runs[0], runs[1]
+    written = sorted(plan.written, key=lambda one: one.piece.first)
+    rows = _in_key_order(table, scope, rows, ordered_key)
+    place = _written_place(table, scope, rows.column(run), written)
+    metadata = {
+        _TABLE_METADATA: table.encode(),
+        _VERSION_METADATA: version.encode(),
+        _SCOPE_METADATA: scope.encode(),
+    }
+    side_metadata = {**metadata, ORDERED_METADATA: json.dumps(list(ordered_key)).encode()}
+    fresh: list[FullPiece] = []  # function-local: one a piece written
+    fresh_lists: list[Any] = []  # function-local: each written piece's run list, as its side file's footer carries it
+    for at, one in enumerate(written):
+        # take keeps the rows' key order
+        side_rows = rows.take(pa.array(np.flatnonzero(place == at), pa.int64()))
+        made, listed = _written_piece(
+            root, table, scope, one.piece, side_rows, side_metadata, ordered_key, (run, time_column), stored
+        )
+        fresh.append(made)
+        fresh_lists.append(listed)
+    kept = _kept_pieces(scope, plan.kept, previous)
+    if not fresh and not kept:
+        return None
+    kept_lists = {piece.file: piece.runs for piece in plan.kept}  # function-local, read-only: one a piece
+    pieces = _flagged(fresh, kept, newest, run, [*fresh_lists, *(kept_lists.get(piece.file) for piece in kept)])
+    newest_file = _index_file(root, table, newest, metadata)
+    keep_file = None if keep is None else _index_file(root, table, keep, metadata)
+    return FullPart.of_pieces(
+        scope=scope, version=version, part=part, pieces=pieces, keep=keep_file, newest_index=newest_file
+    )
+
+
+def _written_place(table: str, scope: str, column: Any, written: Sequence[Written]) -> Any:
+    """each row's written piece (its place in ``written``, lowest range first), by its run: NumPy over the run column,
+    never a Python object a row. Refused when a row lies in no written piece, or a piece's rows are not the plan's
+    count.
+
+    **By run list** when every written piece carries one (``Piece.runs``: the plan's, and every plan of a fold that
+    routes by run list): a row goes to the piece whose list names its run. Pieces' ranges may then overlap (a run no
+    piece held is a piece of its own whatever its number, ``design-copy-writes-only-what-changed.md`` section 4), so a
+    range would place a row in the wrong piece. **By range** otherwise (a plan whose merge took a piece written before
+    the list, so ranges apart).
+
+    :raises ValueError: when they are not, or two written pieces list one run
+    """
+    numbers = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+    if numbers.null_count:
+        raise ValueError(f"a full's part of {table} {scope}: a row's run is null")
+    values = np.asarray(numbers.to_numpy(zero_copy_only=False), dtype=np.int64)
+    lists = [one.piece.runs for one in written]  # function-local: one a piece
+    if written and all(listed is not None for listed in lists):
+        place, inside = _listed_place(table, scope, values, lists)
+    else:
+        firsts = np.fromiter((one.piece.first for one in written), np.int64, len(written))
+        lasts = np.fromiter((one.piece.last for one in written), np.int64, len(written))
+        place = np.searchsorted(firsts, values, side="right") - 1
+        inside = place >= 0
+        inside[inside] = values[inside] <= lasts[place[inside]]
+    if not inside.all():
+        raise ValueError(
+            f"a full's part of {table} {scope}: {int((~inside).sum())} rows lie in no piece the plan writes: they would "
+            "be lost from the full"
+        )
+    counts = np.bincount(place, minlength=len(written))
+    planned = np.fromiter((one.piece.rows for one in written), np.int64, len(written))
+    if not np.array_equal(counts, planned):
+        raise ValueError(
+            f"a full's part of {table} {scope}: the rows handed per written piece ({counts.tolist()}) are not the "
+            f"plan's ({planned.tolist()})"
+        )
+    return place
+
+
+def _listed_place(table: str, scope: str, values: Any, lists: Sequence[Any]) -> tuple[Any, Any]:
+    """each run's written piece by the pieces' run lists (sorted runs searched, one NumPy step), and whether a list
+    names it.
+
+    :raises ValueError: when two written pieces list one run
+    """
+    runs = np.concatenate(
+        [np.asarray(listed.column("run").to_numpy(zero_copy_only=False), np.int64) for listed in lists]
+    )
+    owner = np.concatenate([np.full(listed.num_rows, at, np.int64) for at, listed in enumerate(lists)])
+    order = np.argsort(runs, kind="stable")
+    runs, owner = runs[order], owner[order]
+    if len(runs) > 1 and bool((runs[1:] == runs[:-1]).any()):
+        raise ValueError(f"a full's part of {table} {scope}: two pieces the plan writes list one run")
+    found = np.searchsorted(runs, values)
+    inside = found < len(runs)
+    inside[inside] = runs[found[inside]] == values[inside]
+    place = np.full(len(values), -1, np.int64)
+    place[inside] = owner[found[inside]]
+    return place, inside
+
+
+def _written_piece(
+    root: Path,
+    table: str,
+    scope: str,
+    piece: Piece,
+    side_rows: Any,
+    metadata: Mapping[bytes, bytes],
+    key: tuple[str, ...],
+    runs: tuple[str, str],
+    stored: Callable[[Any], Any],
+) -> tuple[FullPiece, Any]:
+    """one piece a plan writes: its side file (the fold's columns, its run list in its footer), its store file (the
+    copy's, its column tokens stamped), each under a new name, and its manifest entry with both files' bytes, the side
+    rows' fingerprint and newest time. Its newest flag is set later, from the index (:func:`_flagged`).
+
+    **The run list** (``copy_parts.with_run_list``) is computed from the rows written, never taken from the plan: it
+    is what the next fold routes by (:func:`pieces_of`), so it must be the file's own runs.
+
+    **Why the side file's footer, not the store file's** (order C11, measured 2026-12-07): an Arrow IPC file carries
+    its schema's metadata twice (its first message and its footer), so the list adds 1,136 bytes to a file of one run,
+    1,664 to one of 12 runs and 49,088 to one of 1,000. A piece's store bytes are what the planner sizes it by
+    (:attr:`FullPiece.bytes`, ``FullPart.store_bytes``), so a list there moves every piece's size and with it every
+    cut and merge; the side file's bytes size nothing. The copy's adoption of a piece by its run list
+    (``design-copy-writes-only-what-changed.md`` 2.4) needs it in the store file too: that is not written here.
+
+    :return: the manifest entry and the run list
+    """
+    run, time_column = runs
+    store_rows = _stored_rows(table, scope, side_rows, stored(side_rows), key)
+    store_metadata = dict(metadata)
+    store_metadata[COLUMN_TOKENS_KEY] = stamped(store_rows, None).schema.metadata[COLUMN_TOKENS_KEY]
+    listed = run_list(side_rows, run, time_column)
+    side = f"{_FULLS}/{_PARTS}/{table}/{uuid.uuid7().hex}{_SUFFIX}"
+    file = f"{_FULLS}/{_PARTS}/{table}/{uuid.uuid7().hex}{_SUFFIX}"
+    side_held = one_batch(with_run_list(side_rows.replace_schema_metadata(dict(metadata)), listed))
+    store_held = one_batch(store_rows.replace_schema_metadata(store_metadata))
+    side_bytes = _written_file(root / side, side_held)
+    store_bytes = _written_file(root / file, store_held)
+    seconds = pc.max(instant_seconds(side_rows.column(time_column))).as_py()
+    made = FullPiece(
+        file=file,
+        part=piece.part,
+        rows=side_held.num_rows,
+        first=piece.first,
+        last=piece.last,
+        newest=False,
+        side=side,
+        bytes=store_bytes,
+        side_bytes=side_bytes,
+        fingerprint=rows_fingerprint(side_rows),
+        # a null time below every other, as the planner and the newest index read it
+        at=-math.inf if seconds is None else float(seconds),
+    )
+    return made, listed
+
+
+def _kept_pieces(scope: str, kept: Sequence[Piece], previous: FullPart | None) -> list[FullPiece]:
+    """the pieces a plan keeps, as the previous part names them (found by their store file): nothing read or written.
+
+    :raises ValueError: when one is not a piece of the previous :data:`PIECES_2_LAYOUT` part
+    """
+    if not kept:
+        return []
+    if previous is None or previous.layout != PIECES_2_LAYOUT:
+        raise ValueError(f"a plan of {scope} keeps pieces of no {PIECES_2_LAYOUT} part")
+    named = {piece.file: piece for piece in previous.pieces}  # function-local, read-only: one a piece
+    found = [named.get(str(piece.file)) for piece in kept]
+    missing = [piece.part for piece, one in zip(kept, found, strict=True) if one is None]
+    if missing:
+        raise ValueError(f"a plan of {scope} keeps pieces its previous part does not name: {missing}")
+    return [one for one in found if one is not None]
+
+
+def _flagged(
+    fresh: Sequence[FullPiece], kept: Sequence[FullPiece], newest: Any, run: str, lists: Sequence[Any]
+) -> tuple[FullPiece, ...]:
+    """the state's pieces, highest range first as the manifest lists them, each with its newest flag from the state's
+    newest index (``full_newest.newest_flags``, by each piece's run list, by range for a piece with none): a written
+    piece's judged fresh, a kept piece's only gaining. One row a piece, never a row of the state. ``lists`` are the
+    pieces' run lists, ``fresh`` then ``kept``."""
+    held = [*fresh, *kept]  # function-local
+    order = sorted(range(len(held)), key=lambda at: int(held[at].first or 0), reverse=True)
+    pieces = pa.table(
+        {
+            "first": pa.array([held[at].first for at in order], pa.int64()),
+            "last": pa.array([held[at].last for at in order], pa.int64()),
+            "at": pa.array([held[at].at for at in order], pa.float64()),
+        },
+        schema=PIECES_SCHEMA,
+    )
+    before = pa.array([None if at < len(fresh) else held[at].newest for at in order], pa.bool_())
+    flags = newest_flags(newest, run, pieces, before, lists=[lists[at] for at in order]).to_numpy(zero_copy_only=False)
+    return tuple(replace(held[at], newest=bool(flag)) for at, flag in zip(order, flags, strict=True))
+
+
+def _written_file(final: Path, held: Any) -> int:
+    """write one volume file (:func:`_write_renamed`, closed by its checksum) and answer its bytes, as written: no
+    ``stat`` after."""
+    size = 0
+
+    def write(sink: Any) -> None:
+        nonlocal size
+        write_volume_file(sink, held)
+        size = sink.tell()
+
+    _write_renamed(final, write)
+    return size
+
+
+def _index_file(root: Path, table: str, index: Any, metadata: Mapping[bytes, bytes]) -> str:
+    """one of a state's index files (its newest index, its keep index) under a new name beside its pieces: uncompressed
+    Arrow IPC closed by its checksum, as every file of a full, read back whole by the fold (``read_volume_file``)."""
+    file = f"{_FULLS}/{_PARTS}/{table}/{uuid.uuid7().hex}{_SUFFIX}"
+    held = one_batch(index.replace_schema_metadata({**(index.schema.metadata or {}), **metadata}))
+    _write_renamed(root / file, lambda sink: write_volume_file(sink, held))
+    return file
+
+
 def read_full_part(root: Path, part: FullPart) -> Any:
     """a part's rows off the volume, its checksum verified first: a delta file named as the part read without its
     delete markers. Blocking: run it on a thread.
@@ -1106,7 +1893,7 @@ def read_full_part(root: Path, part: FullPart) -> Any:
     :raises DeltaFileUnreadableError: when the file is damaged (never read as other rows)
     :raises FileNotFoundError: when it is not on the volume
     """
-    rows = read_volume_file(root / part.file)
+    rows = read_volume_file(root / part.whole_file)
     if _DELETED_COLUMN in rows.column_names:
         # a delta named as the part: its rows written, never its delete markers
         rows = rows.filter(pc.invert(rows.column(_DELETED_COLUMN))).drop_columns([_DELETED_COLUMN])
@@ -1116,7 +1903,9 @@ def read_full_part(root: Path, part: FullPart) -> Any:
 def _listed_manifests(root: Path) -> list[tuple[int, int, str]]:
     """every published manifest under ``root``, as (term, seq, name), oldest first; a temporary one is not listed."""
     directory = _manifests_dir(root)
-    if not directory.is_dir():
+    # by the volume's answer alone (volume_lookup): a volume error read as no manifest at all, so a copy saw no full
+    # and a writer published one naming no previous, past a higher term's
+    if not directory_on_volume(directory):
         return []
     listed = []
     for path in directory.iterdir():
@@ -1151,7 +1940,164 @@ def current_full_manifest(root: Path) -> FullManifest | None:
     return manifest
 
 
-def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTable]) -> FullManifest:
+async def acurrent_full_manifest(root: Path) -> FullManifest | None:
+    """:func:`current_full_manifest` awaited from the event loop: its directory listing and file read run on a thread
+    here, the one place that does so, so no caller (in 3tears or a consumer) starts a thread of its own for it.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :return: the manifest
+    :rtype: FullManifest | None
+    :raises ValueError: when the current manifest does not read back
+    """
+    return await asyncio.to_thread(current_full_manifest, root)
+
+
+def full_data_marks(root: str, tables: tuple[str, ...]) -> tuple[tuple[str | None, str | None], ...]:
+    """each of ``tables``' floor in the current full (:func:`full_table_floor`) and the writer's data mark for that
+    very floor (:meth:`FullTable.data_at`); ``(None, None)`` for a table the full does not hold or whose versions name
+    no floor, and for every table when no full is published or the current manifest does not read back: an answer that
+    vouches nothing. A worker's job (blocking): the manifest's JSON is decoded there and only these pairs come back.
+
+    What a full's quiet check (``cut_updates.check_full``) asks where the epoch log has aged past the pin and the durable
+    list cannot cover the span: the mark says the table's newest data record at or before the floor, so no data record
+    lies after it up to the floor.
+
+    Reads, by name: the manifests directory (a current manifest and the one it replaced, :func:`deletable_full_files`
+    deleting the rest) and the current manifest.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param tables: the tables
+    :ptype tables: tuple[str, ...]
+    :return: per table, in order, its floor and data mark
+    :rtype: tuple[tuple[str | None, str | None], ...]
+    """
+    manifest = _readable_full_manifest(root)
+    return tuple(_data_mark_of(manifest, table) for table in tables)
+
+
+def every_full_data_mark(root: str) -> tuple[tuple[str, str | None, str | None], ...]:
+    """every table's floor and data mark in the current full (:func:`full_data_marks`, each table the manifest holds):
+    ``(table, floor, data mark)``; nothing when no full is published or the current manifest does not read back. A
+    worker's job (blocking): the manifest's JSON is decoded there and only these triples come back, one a table of the
+    full (tens, never rows).
+
+    What a move's checks read once (``delta_list.QuietSpans.full_data_marks``): every refused cut of a move asks the
+    same manifest, so one decode answers them all, whatever tables each asks.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :return: per table of the full, its floor and data mark
+    :rtype: tuple[tuple[str, str | None, str | None], ...]
+    """
+    manifest = _readable_full_manifest(root)
+    if manifest is None:
+        return ()
+    return tuple((table, *_data_mark_of(manifest, table)) for table in sorted(manifest.tables))
+
+
+def _readable_full_manifest(root: str) -> FullManifest | None:
+    """the current full manifest, None when none is published or it does not read back. Blocking."""
+    try:
+        return current_full_manifest(Path(root))
+    except OSError, ValueError, KeyError:
+        # NOSILENT: a manifest that cannot be read vouches nothing, and the check that asked refuses loudly (its
+        # WARNING and refused-fulls count)
+        return None
+
+
+def _data_mark_of(manifest: FullManifest | None, table: str) -> tuple[str | None, str | None]:
+    """``table``'s floor in ``manifest`` and its data mark for that floor; ``(None, None)`` where it vouches nothing."""
+    entry = None if manifest is None else manifest.tables.get(table)
+    floor: str | None = None
+    if entry is not None:
+        try:
+            floor = full_table_floor(table, entry)
+        except ValueError:
+            # NOSILENT: versions that are no tokens, or of two incarnations, name no floor: nothing vouched
+            floor = None
+    return floor, None if entry is None or floor is None else entry.data_at(floor)
+
+
+def claimed_holding(root: Path) -> tuple[int, int] | None:
+    """the newest writer holding's claim on the volume (decision 61, :func:`claim_holding`), as ``(term, holding)``:
+    one small file read by name. Blocking: run it on a thread.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :return: the claim; None when no writer that passes a holding has claimed the volume
+    :rtype: tuple[int, int] | None
+    :raises OSError: when the volume fails the read with anything but "not there"
+    :raises ValueError: when the file is not a claim
+    """
+    try:
+        raw: bytes | None = (root / _FULLS / _HOLDING).read_bytes()
+    except FileNotFoundError:  # NOSILENT: no writer passing a holding has claimed the volume: nothing is fenced by one
+        raw = None
+    body = json.loads(raw) if raw is not None else None
+    return None if body is None else (int(body["term"]), int(body["holding"]))
+
+
+def _holding_claim(term: int, holding: int) -> bytes:
+    """a holding's claim as the file holds it, the text :func:`claimed_holding` parses: two numbers, written once per
+    holding of the write lease. No row passes here, so it is no slow path: the JSON is the claim file's own form.
+
+    :param term: the writer's term
+    :ptype term: int
+    :param holding: the holding's number
+    :ptype holding: int
+    :return: the claim file's bytes
+    :rtype: bytes
+    """
+    return json.dumps({"term": term, "holding": holding}, sort_keys=True).encode()
+
+
+def claim_holding(root: Path, *, term: int, holding: int) -> tuple[int, int]:
+    """claim the volume for a holding of the write lease (decision 61): from now on a publish or a clean-up of an
+    older ``(term, holding)`` is refused (:func:`publish_full_manifest`, :func:`deletable_full_files`). Written only
+    when above the claim on the volume, under a temporary name, flushed and renamed over it. Call it at the holding's
+    start, before its first round. Blocking: run it on a thread.
+
+    Why a file and not the lease alone: a round runs in a worker process and may go on after its pod let go of the
+    lease (the quiet fold before letting go); the volume is what both pods' rounds share. Only a holder of the lease
+    calls this, and holdings follow one another, so no two claims race.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param term: the writer's term at its start (the write's version)
+    :ptype term: int
+    :param holding: the holding's number: the write lease's KV revision when the holding began (``HeldLease.holding``)
+    :ptype holding: int
+    :return: the claim on the volume after this call: this one, or a later one already there
+    :rtype: tuple[int, int]
+    :raises OSError: when the volume fails the read or the write
+    """
+    mine = (term, holding)
+    claimed = claimed_holding(root)
+    if claimed is None or mine > claimed:
+        final = root / _FULLS / _HOLDING
+        final.parent.mkdir(parents=True, exist_ok=True)
+        partial = final.parent / f".{_HOLDING}.{uuid.uuid7().hex}{_PARTIAL_SUFFIX}"
+        raw = _holding_claim(term, holding)
+        replaced = False
+        try:
+            with partial.open("wb") as sink:
+                sink.write(raw)
+                sink.flush()
+                os.fsync(sink.fileno())
+            os.replace(partial, final)
+            replaced = True
+        finally:
+            if not replaced:
+                partial.unlink(missing_ok=True)
+        _fsync_directory(final.parent)
+    return mine if claimed is None or mine > claimed else claimed
+
+
+def publish_full_manifest(
+    root: Path, *, term: int, tables: Mapping[str, FullTable], holding: int | None = None
+) -> FullManifest:
     """publish a full: a manifest of ``tables`` at ``term``, the next sequence in it, naming the current manifest as
     its previous; written under a temporary name, flushed, renamed into place. Blocking: run it on a thread.
 
@@ -1164,9 +2110,14 @@ def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTab
     :ptype term: int
     :param tables: every table the full holds, each with every part (those it keeps of the previous full, and new ones)
     :ptype tables: Mapping[str, FullTable]
+    :param holding: the writer's holding of the write lease (decision 61, :func:`claim_holding`), recorded in the
+        manifest; None publishes unfenced by holding, as every writer did before (the expand step)
+    :ptype holding: int | None
     :return: the manifest published
     :rtype: FullManifest
     :raises StaleTermError: when the current manifest's term is higher: another writer took the lease since
+    :raises StaleTermError: also when a later holding claimed the volume (:func:`claimed_holding` above ``(term,
+        holding)``): it may hold this very term, and its parts not yet published are named by no manifest
     :raises FileExistsError: when the name is taken (two writers of one term: the lease was not held)
     """
     if term < 0:
@@ -1179,8 +2130,22 @@ def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTab
         raise StaleTermError(
             f"the current full is of term {listed[-1][0]}, above this writer's {term}: another writer took the lease"
         )
+    if holding is not None:
+        # Why (decision 61): the term is the write's version, so two holdings with no write between share it. In a
+        # cobalt dev replay both reports pods folded at term 5557 after letting go, each publishing in turn over the
+        # other's full: the later one named parts the earlier one's clean-up had deleted. One read by name, right
+        # before the write: a holding that claims between this read and the rename below is not seen, a window of one
+        # rename against the replay's 40 s between the two publishes
+        claimed = claimed_holding(root)
+        if claimed is not None and claimed > (term, holding):
+            raise StaleTermError(
+                f"the volume is claimed by holding {claimed[1]} at term {claimed[0]}, past this writer's holding "
+                f"{holding} at term {term}: a later holding of the write lease began"
+            )
     seq = max((s for t, s, _ in listed if t == term), default=0) + 1
-    manifest = FullManifest(term=term, seq=seq, previous=listed[-1][2] if listed else None, tables=dict(tables))
+    manifest = FullManifest(
+        term=term, seq=seq, previous=listed[-1][2] if listed else None, tables=dict(tables), holding=holding
+    )
     for file in manifest.files():
         _relative_file(file)
     raw = manifest.encode()
@@ -1200,7 +2165,12 @@ def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTab
 
 
 def deletable_full_files(
-    root: Path, *, covered_deltas: Collection[str] = (), pinned: Collection[str] | None = ()
+    root: Path,
+    *,
+    covered_deltas: Collection[str] = (),
+    pinned: Collection[str] | None = (),
+    term: int | None = None,
+    holding: int | None = None,
 ) -> list[str]:
     """the files of the fulls the writer may delete: every manifest but the current one, its previous and each one a
     live copy is reading (``pinned``), every part none of them names, every temporary file left by a write that died,
@@ -1228,11 +2198,63 @@ def deletable_full_files(
     :param pinned: the manifests live copies read now, kept with every file each names; None when they could not be
         read, which lists nothing
     :ptype pinned: Collection[str] | None
-    :return: the files, relative to ``root``
+    :param term: the caller's term, with ``holding``
+    :ptype term: int | None
+    :param holding: the caller's holding of the write lease (decision 61): when a later ``(term, holding)`` claimed the
+        volume (:func:`claimed_holding`), nothing is listed, since a part no manifest names yet may be that holding's,
+        written and not yet published. None (or no ``term``) lists as before (the expand step)
+    :ptype holding: int | None
+    :return: the files, relative to ``root``; none when the volume fails a lookup (when in doubt, keep)
     :rtype: list[str]
     """
-    if pinned is None:
-        return []
+    listed: list[str] = []
+    if pinned is not None:
+        try:
+            # Why (decision 61): in a cobalt dev replay one pod's clean-up after its publish (496 files deleted) took
+            # the parts the other pod's round, at the same term, had written and not yet published; that pod then
+            # published them, so every later full named a part no longer on the volume
+            outheld = _outheld(root, term, holding)
+            listed = [] if outheld else _deletable_full_files(root, covered_deltas, pinned)
+            if outheld:
+                log.info(
+                    "an older writer holding's clean-up deletes nothing: a later holding claimed the volume",
+                    extra={"extra_data": {"root": str(root), "term": term, "holding": holding}},
+                )
+        except OSError as error:
+            # NOSILENT: logged; nothing is listed this round (when in doubt, keep), and the next round lists again.
+            # Why not raised: every caller lists after its own publish, and a round failed past its publish is tried
+            # whole
+            log.warning(
+                "the fulls' files to delete could not be listed: the volume failed a lookup, so none is deleted this "
+                "round",
+                extra={"extra_data": {"root": str(root), "error": repr(error)}},
+            )
+    return listed
+
+
+def _outheld(root: Path, term: int | None, holding: int | None) -> bool:
+    """whether a later writer holding than ``(term, holding)`` claimed the volume (decision 61); False when either is
+    None (a caller that passes no holding is fenced by term alone, as before).
+
+    :raises OSError: when the volume fails the claim's read
+    """
+    claimed = claimed_holding(root) if term is not None and holding is not None else None
+    return claimed is not None and term is not None and holding is not None and claimed > (term, holding)
+
+
+def _deletable_full_files(root: Path, covered_deltas: Collection[str], pinned: Collection[str]) -> list[str]:
+    """:func:`deletable_full_files`' listing; blocking.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param covered_deltas: as :func:`deletable_full_files`
+    :ptype covered_deltas: Collection[str]
+    :param pinned: as :func:`deletable_full_files`, read
+    :ptype pinned: Collection[str]
+    :return: the files, relative to ``root``
+    :rtype: list[str]
+    :raises OSError: when the volume fails a lookup with anything but "not there"
+    """
     current = current_full_manifest(root)
     if current is None:
         return []
@@ -1243,7 +2265,8 @@ def deletable_full_files(
     if current.previous is not None:
         held.add(current.previous)
     for name in sorted(held):
-        if (_manifests_dir(root) / name).is_file():
+        # by the volume's answer alone (volume_lookup): a volume error read as gone listed the parts a live copy reads
+        if file_on_volume(_manifests_dir(root) / name):
             kept_manifests.add(name)
             kept_files |= _read_manifest(root, name).files()
     deletable: list[str] = []
@@ -1293,6 +2316,49 @@ def full_table_floor(table: str, entry: FullTable) -> str:
     :raises ValueError: when a version is not a generation token, or two are of different incarnations
     """
     return _versions_floor(table, [entry.version, *(part.version for part in entry.parts)])
+
+
+def state_groups(entry: FullTable, states: Collection[str], most_rows: int) -> tuple[frozenset[str], ...]:
+    """``states`` of a table cut into groups whose parts in ``entry`` hold at most ``most_rows`` rows between them, by
+    the rows the manifest says each part holds (nothing read off the volume): a reload of some states stages and applies
+    one group at a time (``CopyFollower._reload_from_volume``), each state whole in one group. A state whose parts alone
+    hold more than ``most_rows`` is a group of its own; a state with no part (no rows at the table's version) joins
+    any group. In the states' order, so the same ask cuts the same groups.
+
+    Why (2026-12-05, a reports pod back filling lsf_projections from a real warehouse, run 3): a copy past its held cap
+    reloaded 51 states, 5,706,290 rows, as one change; its apply worker passed 5.0 GiB of private memory and died, was
+    given the change again and died again (``ApplyWorkerDied``), and the pod ran out of memory. The same reload of
+    0.85 M rows had peaked at 1.8 GB private, of 1.5 M rows at 3.35 GB (1.5-1.8 KB a row of the change), while a
+    start stages at most ``START_SEGMENT_ROWS`` a step. Run 2 died the same way reloading 52 states, 5,185,587 rows.
+
+    :param entry: the table's entry in the full the states are reloaded from
+    :ptype entry: FullTable
+    :param states: the states, as scopes
+    :ptype states: Collection[str]
+    :param most_rows: the most rows a group's parts hold, but for a state larger alone
+    :ptype most_rows: int
+    :return: the groups, in order; none for no state
+    :rtype: tuple[frozenset[str], ...]
+    """
+    wanted = frozenset(states)
+    # one entry a state, function-local: the rows its parts hold (never a row's object)
+    sizes: dict[str, int] = dict.fromkeys(wanted, 0)
+    for part in entry.parts:
+        if part.scope in wanted:
+            sizes[part.scope] += int(part.rows)
+    groups: list[frozenset[str]] = []
+    group: list[str] = []
+    rows = 0
+    for state in sorted(wanted):
+        size = sizes[state]
+        if group and rows + size > most_rows:
+            groups.append(frozenset(group))
+            group, rows = [], 0
+        group.append(state)
+        rows += size
+    if group:
+        groups.append(frozenset(group))
+    return tuple(groups)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1361,12 +2427,14 @@ class _StagesPartFiles(Protocol):
         lengths: Any = None,
         checked: CheckedFile | None = None,
         part: str | None = None,
+        side: str | None = None,
     ) -> int:
         """stage the part at ``path`` (``rows`` rows, ``nbytes`` bytes on the volume) under ``stage``, or only its
         ranges (``starts``, ``lengths``: each range's first row and rows, ascending); ``checked``, the file as the
         start's plan verified it (its apply worker skips the hash while the file is still that one); ``part``, the
         copy's part the file is written as (:data:`STORE_LAYOUT`), which the apply worker takes as is when its rule
-        holds the table so; the rows staged."""
+        holds the table so; ``side``, with ``part``, the piece's side file, whose footer carries its run list (passed
+        only for a piece that has one); the rows staged."""
         ...
 
 
@@ -1420,6 +2488,9 @@ START_PLAN_SCHEMA: Final[Any] = (
             pa.field("checked", CHECKED_FILE_TYPE),
             # the copy's part the range's file is as a whole (a piece, FullPiece): staged whole, never cut by a step
             pa.field("part", pa.string()),
+            # with ``part``, the piece's side file, absolute (FullPiece.side; null for a piece written before it): its
+            # footer carries the piece's run list, which the copy adopts the piece by (shared_copy._side_run_list)
+            pa.field("side", pa.string()),
         ]
     )
     if _PYARROW
@@ -1514,6 +2585,7 @@ class VolumeFulls:
         part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[Any]] | None = None,
         segment_rows: int = 0,
         on_loaded: Callable[[str, Any], None] | None = None,
+        by_prefix: bool = False,
     ) -> StagedFull | FullAbsent:
         """stage each table's parts of the current full beside the copy, a part at a time; :class:`FullAbsent` when no
         full is published, or the current one does not hold every table.
@@ -1560,8 +2632,8 @@ class VolumeFulls:
             the copy's worker; None when its runs are not ranges of it): the
             table is then loaded newest first, never whole: the runs holding each key's newest row, of every state, in
             steps of at most ``segment_rows`` (the first whole, emptying the table), and its older runs are left to the
-            caller's back fill (``on_loaded``). Why (Pace, 2026-12-02): "we load the newest first and work back", "we
-            can't do a full load". None loads every table whole
+            caller's back fill (``on_loaded``). Why (Pace, 2026-12-02): load the newest first and work back,
+            never a full load. None loads every table whole
         :ptype part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[tuple[CheckedFile | None, Any]]] | None
         :param segment_rows: the most rows a step of a per-run table stages (with ``part_runs``)
         :ptype segment_rows: int
@@ -1569,6 +2641,12 @@ class VolumeFulls:
             its older runs left to load (:data:`START_PLAN_SCHEMA`, newest first; None for a table loaded whole): what
             the caller keeps across looks (``loaded``) and back fills
         :ptype on_loaded: Callable[[str, pyarrow.Table | None], None] | None
+        :param by_prefix: staged by state, a table whose key leads with its state column has the copy's rows of the
+            states leave by that leading column (the keys stage holds each state's value alone, the change keyed by
+            it), none of the copy's keys read. Why (a reload landed state by state, ``CopyFollower._stage_by_state``):
+            one read of the copy's keys a state was a query worker's round trip a state, which put a 50-state reload
+            past its budget; the delete by the state removes every row of it the copy holds, as the keys did
+        :ptype by_prefix: bool
         :return: what was staged, or why nothing was
         :rtype: StagedFull | FullAbsent
         :raises FileNotFoundError: when a part the manifest names is not on the volume
@@ -1577,7 +2655,7 @@ class VolumeFulls:
         """
         loaded = MappingProxyType({}) if loaded is None else loaded
         if manifest is None:
-            manifest = await asyncio.to_thread(current_full_manifest, self.root)
+            manifest = await acurrent_full_manifest(self.root)
         if manifest is None:
             return FullAbsent("no full on the volume yet; the writer publishes one", lacking=tuple(sorted(self.tables)))
         missing = sorted(set(self.tables) - set(manifest.tables) - set(loaded))
@@ -1603,7 +2681,9 @@ class VolumeFulls:
         if states is not None:
             if reads is None:
                 raise ValueError("a full staged by state reads the copy's keys of each state: give the copy's reads")
-            return await self._stage_states(backend, reads, manifest, stage_name, frozenset(states))
+            return await self._stage_states(
+                backend, reads, manifest, stage_name, frozenset(states), by_prefix=by_prefix
+            )
         versions: dict[str, dict[str | None, str]] = {}
         marks: dict[str, str] = {}
         entries: dict[str, FullTable] = {}
@@ -1727,39 +2807,76 @@ class VolumeFulls:
     ) -> Any | None:
         """a per-run table's runs over every part of its entry (:data:`START_PLAN_SCHEMA`), in the parts' order.
 
-        :return: the plan; None when a part's runs are not ranges of it (the table loads whole)
+        A part whose runs are not ranges of it is planned as one range of all its rows, newest and first
+        (:meth:`part_plan`'s ``whole``): that one part loads whole in the first steps, never the table. Why: one such
+        part made the whole table load whole, every run of every state, with no newest first and no back fill.
+
+        :return: the plan; None only for an entry with no part planned (never, today: kept for the caller's contract)
         :raises FileNotFoundError: when a part is not on the volume
         """
+        began = time.monotonic()
         plans: list[Any] = []  # function-local: a plan a part (a state), never a row
         for part in entry.parts:
-            found = await self.part_plan(table, part, part_runs)
+            found = await self.part_plan(table, part, part_runs, whole=True)
             if found is None:
-                log.warning(
-                    "a per-run table's part does not hold each run as one range; it loads whole",
-                    extra={"extra_data": {"table": table.name, "part": part.file}},
-                )
                 return None
             plans.append(found)
-        return pa.concat_tables(plans) if plans else START_PLAN_SCHEMA.empty_table()
+        plan = pa.concat_tables(plans) if plans else START_PLAN_SCHEMA.empty_table()
+        # WHY (cobalt prod 2026-12-03): lsf_projections' plan was inferred at 57 s, no line marking its end
+        log.info(
+            "a start planned a per-run table's runs",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "parts": len(entry.parts),
+                    "runs": plan.num_rows,
+                    "seconds": round(time.monotonic() - began, 3),
+                }
+            },
+        )
+        return plan
 
     async def part_plan(
         self,
         table: FollowedTable,
         part: FullPart,
         part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[Any]],
+        *,
+        whole: bool = False,
     ) -> Any | None:
         """one part's runs as a start's plan (:data:`START_PLAN_SCHEMA`), found in the copy's worker (``part_runs``).
 
-        :return: its plan; None when its runs are not ranges of it
+        :param whole: a part whose runs are not ranges of it is planned as one range of all its rows, newest, its time
+            past every run's so it loads first (:meth:`start_plan`, the one caller, which asks it for every part; a
+            back fill's replan plans a swept state's part through :meth:`start_plan` too); False answers None for it
+        :ptype whole: bool
+        :return: its plan; None when its runs are not ranges of it and not ``whole``
         :raises FileNotFoundError: when it is not on the volume
         """
-        if part.layout in (STORE_LAYOUT, PIECES_LAYOUT) and part.pieces and all(piece.tier for piece in part.pieces):
+        if part.cut_by_run:
             return await asyncio.to_thread(self._pieces_plan, part)
-        path = self.root / part.file
+        path = self.root / part.whole_file
         size = (await asyncio.to_thread(path.stat)).st_size
         checked, runs = await part_runs(table, part, path)
         if runs is None:
-            return None
+            if not whole:
+                return None
+            # NOSILENT: said, and the part planned whole: its rows are every run's, so every key's newest row with them
+            log.warning(
+                "a per-run table's part does not hold each run as one range; that part loads whole, first, the rest "
+                "of the table newest first",
+                extra={"extra_data": {"table": table.name, "part": part.file, "rows": part.rows}},
+            )
+            # one range of every row: a run no run is (-1), at a time past every run's, so it sorts first
+            runs = pa.table(
+                {
+                    "run": pa.array([-1], pa.int64()),
+                    "at": pa.array([np.inf], pa.float64()),
+                    "start": pa.array([0], pa.int64()),
+                    "length": pa.array([part.rows], pa.int64()),
+                    "newest": pa.array([True], pa.bool_()),
+                }
+            )
         count = runs.num_rows
         return pa.Table.from_arrays(
             [
@@ -1769,6 +2886,7 @@ class VolumeFulls:
                 pa.repeat(pa.scalar(size, pa.int64()), count),
                 *(runs.column(column) for column in ("run", "at", "start", "length", "newest")),
                 pa.repeat(pa.scalar(None if checked is None else checked.as_row(), CHECKED_FILE_TYPE), count),
+                pa.nulls(count, pa.string()),
                 pa.nulls(count, pa.string()),
             ],
             schema=START_PLAN_SCHEMA,
@@ -1799,6 +2917,9 @@ class VolumeFulls:
                 pa.array([piece.newest for piece in pieces], pa.bool_()),
                 pa.nulls(count, CHECKED_FILE_TYPE),
                 pa.array([piece.part for piece in pieces], pa.string()),
+                pa.array(
+                    [None if piece.side is None else str(self.root / piece.side) for piece in pieces], pa.string()
+                ),
             ],
             schema=START_PLAN_SCHEMA,
         )
@@ -1854,6 +2975,7 @@ class VolumeFulls:
                         part=as_part,
                     )
                     said = group.column("checked")[0].as_py()
+                    side = group.column("side")[0].as_py()
                     starts, lengths = group.column("start").to_numpy(), group.column("length").to_numpy()
                     if as_part is not None and len(starts) == 1 and starts[0] == 0 and lengths[0] == part.rows:
                         starts = lengths = None  # a piece, whole: the apply worker takes it as its part
@@ -1866,6 +2988,7 @@ class VolumeFulls:
                         starts,
                         lengths,
                         None if said is None else CheckedFile(**said),
+                        side,
                     )
                     begin = int(end)
         except BaseException:
@@ -1882,9 +3005,12 @@ class VolumeFulls:
         manifest: FullManifest,
         stage_name: Callable[[str], str] | None,
         states: frozenset[str],
+        *,
+        by_prefix: bool = False,
     ) -> StagedFull:
         """:meth:`stage` of only some states: each table's change is not whole; the keys the copy holds of the states
-        leave and their parts' rows go in, so a row the copy holds that the full no longer does goes too.
+        leave and their parts' rows go in, so a row the copy holds that the full no longer does goes too. ``by_prefix``
+        (:meth:`stage`'s): a table whose key leads with its state column has them leave by that column instead.
 
         :raises StatesNotSplitError: when a table's rows are not split by state
         :raises ValueError: when a state is not one of a table's scopes
@@ -1915,21 +3041,35 @@ class VolumeFulls:
             stage = f"{STAGE_PREFIX}{name}__rows" if stage_name is None else stage_name(name)
             # named through stage_name too, so a reload's keys stage is a reload's (is_reload_stage) and no pass sweeps it
             keys_stage = f"{STAGE_PREFIX}{name}__keys" if stage_name is None else stage_name(f"{name}__keys")
-            await asyncio.to_thread(backend.drop_stage, stage, keys_stage)
+            # the columns the copy's rows leave by: the key's leading state column alone (by_prefix), or the key
+            column = table.scope[0]
+            leaving = (column,) if by_prefix and tuple(table.key[:1]) == (column,) else tuple(table.key)
             try:
-                await asyncio.to_thread(backend.stage_rows, stage, name, pa.table({}), table.key)
-                await asyncio.to_thread(backend.stage_keys, keys_stage, name, table.key, pa.table({}))
-                for state in sorted(states):
-                    # the copy's keys of the state, an Arrow table straight into the keys stage, never rows in Python
-                    held_keys = await reads.run_job(state_rows, (table, state[len(table.scope[1]) :], tuple(table.key)))
-                    await asyncio.to_thread(backend.stage_keys, keys_stage, name, table.key, held_keys)
-                for part in parts:
-                    rows += await asyncio.to_thread(self._stage_part, backend, stage, table, part)
+                if len(leaving) == 1:
+                    # the states' values alone: every row of them the copy holds leaves, none of them read; every
+                    # step one turn of a worker thread (_stage_by_value's why)
+                    values = pa.table({column: pa.array([state[len(table.scope[1]) :] for state in sorted(states)])})
+                    rows += await asyncio.to_thread(
+                        self._stage_by_value, backend, stage, keys_stage, table, leaving, values, parts
+                    )
+                else:
+                    await asyncio.to_thread(backend.drop_stage, stage, keys_stage)
+                    await asyncio.to_thread(backend.stage_rows, stage, name, pa.table({}), table.key)
+                    await asyncio.to_thread(backend.stage_keys, keys_stage, name, leaving, pa.table({}))
+                    for state in sorted(states):
+                        # the copy's keys of the state, an Arrow table straight into the keys stage, never rows in
+                        # Python
+                        held_keys = await reads.run_job(
+                            state_rows, (table, state[len(table.scope[1]) :], tuple(table.key))
+                        )
+                        await asyncio.to_thread(backend.stage_keys, keys_stage, name, leaving, held_keys)
+                    for part in parts:
+                        rows += await asyncio.to_thread(self._stage_part, backend, stage, table, part)
             except BaseException:
                 staged = [stage_ for change in changes for stage_ in (change.keys, change.rows) if stage_]
                 await asyncio.to_thread(backend.drop_stage, *staged, stage, keys_stage)
                 raise
-            changes.append(StagedChange(table=name, key=table.key, keys=keys_stage, rows=stage))
+            changes.append(StagedChange(table=name, key=leaving, keys=keys_stage, rows=stage))
         log.info(
             "states staged from the volume's full",
             extra={
@@ -1945,6 +3085,46 @@ class VolumeFulls:
             entries=MappingProxyType({name: manifest.tables[name] for name in versions if name in manifest.tables}),
         )
 
+    def _stage_by_value(
+        self,
+        backend: FollowerStages,
+        stage: str,
+        keys_stage: str,
+        table: FollowedTable,
+        leaving: Sequence[str],
+        values: Any,
+        parts: Sequence[FullPart],
+    ) -> int:
+        """:meth:`_stage_states`' stages of states left by the key's leading state column (``by_prefix``), made in one
+        call on the caller's worker thread: both stages dropped and made again, the states' values staged as the keys
+        that leave, and each part's rows staged. Blocking (IO and the backend's statements).
+
+        **Why one call** (2026-12-14): a reload landed state by state stages each state alone (``CopyFollower.
+        _stage_by_state``), and each step a thread turn of its own was five turns a state, 260 for a 50-state reload,
+        each a wait for the loop on a busy machine; the steps are the backend's and the volume's, never the loop's.
+
+        :param backend: the copy's stages
+        :ptype backend: FollowerStages
+        :param stage: the rows stage
+        :ptype stage: str
+        :param keys_stage: the keys stage
+        :ptype keys_stage: str
+        :param table: the table
+        :ptype table: FollowedTable
+        :param leaving: the key's leading state column, the one the copy's rows leave by
+        :ptype leaving: Sequence[str]
+        :param values: the states' values, that column alone
+        :ptype values: pyarrow.Table
+        :param parts: the states' parts
+        :ptype parts: Sequence[FullPart]
+        :return: the rows staged
+        :rtype: int
+        """
+        backend.drop_stage(stage, keys_stage)
+        backend.stage_rows(stage, table.name, pa.table({}), table.key)
+        backend.stage_keys(keys_stage, table.name, leaving, values)
+        return sum(self._stage_part(backend, stage, table, part) for part in parts)
+
     def _stage_part(
         self,
         backend: FollowerStages,
@@ -1954,21 +3134,43 @@ class VolumeFulls:
         starts: Any = None,
         lengths: Any = None,
         checked: CheckedFile | None = None,
+        side: str | None = None,
     ) -> int:
         """one part read off the volume and staged, on the caller's worker thread, or only its ranges (``starts``,
         ``lengths``: each range's first row and rows, ascending); staged by its file alone for a backend that loads it
         in its apply worker (:class:`_StagesPartFiles`), which checks it there (its checksum, then the rows its
         manifest says, raising as this does), its hash skipped while the file is still the one the start's plan
-        verified (``checked``).
+        verified (``checked``). A piece named as the copy's part is staged with its side file (``side``, absolute):
+        its footer carries the run list the copy adopts the piece by.
+
+        A :data:`PIECES_2_LAYOUT` part has no whole file: its rows are staged from its pieces' side files, one at a
+        time, each as an old part's whole file (the fold's columns, converted the same way; never adopted as a store
+        part), and nothing else of it. Why (build plan "a full is the previous full plus what was added", order 8b):
+        the side files are the same rows in the same columns the whole file held, so an asked reload stages exactly
+        the asked states' side files and gives the copy the same rows, and no file of another state is named.
 
         :return: the rows staged
-        :raises ValueError: when the part holds other than the rows its manifest says
+        :raises ValueError: when the part holds other than the rows its manifest says; ranges of a
+            :data:`PIECES_2_LAYOUT` part (a start plans its store pieces instead, :meth:`part_plan`)
         :raises FileNotFoundError: when it is not on the volume
         """
+        if part.layout == PIECES_2_LAYOUT:
+            if starts is not None:
+                raise ValueError(f"part {part.scope!r} of layout {PIECES_2_LAYOUT} is staged whole, never by ranges")
+            # one call a piece (a few to tens a state), each its side file alone, its rows the manifest's count
+            return sum(
+                self._stage_part(
+                    backend,
+                    stage,
+                    table,
+                    FullPart(scope=part.scope, file=str(piece.side), version=part.version, rows=piece.rows),
+                )
+                for piece in part.pieces
+            )
         if starts is None:
             part = _as_staged(part)
         if isinstance(backend, _StagesPartFiles):
-            path = self.root / part.file
+            path = self.root / part.whole_file
             try:
                 size = path.stat().st_size  # not on the volume (swept by a newer full): raised here, as a read would
             except FileNotFoundError:
@@ -1977,7 +3179,12 @@ class VolumeFulls:
             _PART_CHECKS.labels(outcome="handed").inc()
             # a whole file written as the copy's store holds a part: named, so the apply worker can take it as is (and
             # only then: a backend that knows no layout is asked as before)
-            named = {"part": part.part} if part.layout == STORE_LAYOUT and part.part and starts is None else {}
+            named: dict[str, str] = (
+                {"part": part.part} if part.layout == STORE_LAYOUT and part.part and starts is None else {}
+            )
+            if named and side is not None:
+                # the piece's run list is in its side file's footer (order C11): the copy adopts it by that list
+                named["side"] = side
             return int(
                 backend.stage_part_file(
                     stage,
@@ -1995,7 +3202,9 @@ class VolumeFulls:
         began = time.monotonic()
         outcome = "ok"
         try:
-            rows = read_full_part(self.root, part).select([column.name for column in table.columns])
+            # a copy holding the row epoch loads a full's as unknown (delta_files.part_epochs_unknown, 2026-12-05)
+            held = rail_arrow_types(table.columns)
+            rows = part_epochs_unknown(read_full_part(self.root, part), held.get(EPOCH_COLUMN)).select(list(held))
             if rows.num_rows != part.rows:
                 outcome = "rows_differ"
                 raise ValueError(f"part {part.file} holds {rows.num_rows} rows, its manifest says {part.rows}")

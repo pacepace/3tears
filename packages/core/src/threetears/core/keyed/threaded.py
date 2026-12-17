@@ -16,10 +16,10 @@ on ``Sort(..., cast=None)``. The helpers that read by ``by``, a list of keys, a 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from threetears.core.cache.duckdb import _ARROW_BATCH_ROWS, fetch_arrow
+from threetears.core.cache.duckdb import fetch_arrow_sized, fetch_arrow
 from threetears.core.cache.duckdb_binds import run_bound
 from threetears.interfaces.keyed.filters import sqlite_numbered
 
@@ -81,8 +81,8 @@ def duckdb_arrow(
     :param types: column name -> its Arrow type, every column selected, in order; None for DuckDB's own
     :ptype types: Mapping[str, pyarrow.DataType] | None
     :param size: the most rows one Arrow batch is sized for (:func:`threetears.core.cache.duckdb.fetch_arrow`): the
-        rows the read holds at most, so a small read never carries a million-row batch's buffers; DuckDB's own
-        default when None
+        rows the read holds at most, so a small read never carries a million-row batch's buffers; None for a read
+        whose rows are not known, its buffers sized by its rows (``cache.duckdb.fetch_arrow_sized``)
     :ptype size: int | None
     :return: the rows
     :rtype: pyarrow.Table
@@ -91,8 +91,13 @@ def duckdb_arrow(
     """
     if not _PYARROW:
         raise ImportError("a DuckDB read as Arrow needs pyarrow: install 3tears[snapshot]")
-    rows = _ARROW_BATCH_ROWS if size is None else size
-    answered = run_bound(conn, query, params, lambda result: fetch_arrow(result, rows))
+    # no size: right-sized, never DuckDB's one million-row batch, whose buffers a 50-row point read held as 21.6 MB
+    # of heap for as long as its answer was kept (cache.duckdb.fetch_arrow_sized)
+    read: Callable[[Any], Any] = fetch_arrow_sized
+    if size is not None:
+        rows = size
+        read = lambda result: fetch_arrow(result, rows)  # noqa: E731
+    answered = run_bound(conn, query, params, read)
     if types is None:
         return answered
     if sorted(answered.column_names) != sorted(types):

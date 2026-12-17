@@ -72,3 +72,30 @@ class TestSlowPath:
         # the second WARNING carries the calls since the first: the two it held back, and its own
         assert getattr(logged[1], "extra_data")["taken_since_last_warning"] == 3
         assert _sample("threetears_slow_path_total", site) == 4
+
+    def test_the_warning_carries_the_detail_it_is_given_and_never_a_label_of_it(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        site = _site()
+        now = [2000.0]
+        monkeypatch.setattr(slow_path_module.time, "monotonic", lambda: now[0])
+        detail = {"table": "state_fingerprints", "column": "date_created", "kinds": "datetime"}
+        with caplog.at_level(logging.WARNING):
+            slow_path(site, 4, "a column of mixed kinds or no arrow kind", detail=detail)
+        [logged] = _warnings(caplog, site)
+        assert getattr(logged, "extra_data") == {
+            "slow_path_site": site,
+            "why": "a column of mixed kinds or no arrow kind",
+            "rows": 4,
+            "taken_since_last_warning": 1,
+            "detail": detail,
+        }
+        # the metrics stay one series a site: the detail is the log's alone
+        assert _sample("threetears_slow_path_total", site) == 1
+        labelled = [
+            sample.labels
+            for metric in REGISTRY.collect()
+            for sample in metric.samples
+            if sample.name == "threetears_slow_path_total" and sample.labels.get("site") == site
+        ]
+        assert labelled == [{"site": site}]

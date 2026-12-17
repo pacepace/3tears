@@ -231,7 +231,7 @@ def relation(table: str | Derived, alias: str, params: list[Any] | None = None) 
 IN_SUBQUERY: Final = "ANY_subquery"
 
 
-def batched_join_hint(outer: str, inner: str) -> str:
+def batched_join_hint(outer: str, inner: str, *also: str) -> str:
     """the hint every keyed join carries, as the statement's first words: YugabyteDB joins ``outer`` (the keys) to
     ``inner`` (the table) by a batched nested loop, one storage request for up to ``yb_bnl_batch_size`` keys, where
     its planner would otherwise pick a plain nested loop (one request a key: 600 keys, 600 requests). PostgreSQL reads
@@ -241,10 +241,13 @@ def batched_join_hint(outer: str, inner: str) -> str:
     :ptype outer: str
     :param inner: the alias of the table read by the keys
     :ptype inner: str
+    :param also: more hints in the same comment (pg_hint_plan reads a statement's first hint comment alone): the index
+        ``inner`` is read by (:func:`~threetears.interfaces.keyed.keys.index_scan_hint`)
+    :ptype also: str
     :return: the hint and a space
     :rtype: str
     """
-    return f"/*+ YbBatchedNL({outer} {inner}) */ "
+    return f"/*+ {' '.join((f'YbBatchedNL({outer} {inner})', *also))} */ "
 
 
 def quoted_table(table: str) -> str:

@@ -294,13 +294,17 @@ class AclCache:
         self._fence_skipped_stores = 0
         # who follows this cache: never set for a scratch cache; see :meth:`followed_by`
         self._watching: Callable[[], bool] | None = None
+        # names the watches not running while ``_watching`` answers False; replaced whole with it
+        self._why_not_watching: Callable[[], str | None] | None = None
         self._ever_followed = False
 
     # -----------------------------------------------------------------
     # trust
     # -----------------------------------------------------------------
 
-    def followed_by(self, watching: Callable[[], bool] | None) -> None:
+    def followed_by(
+        self, watching: Callable[[], bool] | None, *, why_not_watching: Callable[[], str | None] | None = None
+    ) -> None:
         """say who follows the cache, or ``None`` once nobody does any more.
 
         Set by :func:`~threetears.agent.acl.generation_follow.follow_access_tables`; a caller does
@@ -312,6 +316,9 @@ class AclCache:
         :param watching: answers whether every table's watch is running now; ``None`` when the
             follower has stopped
         :ptype watching: Callable[[], bool] | None
+        :param why_not_watching: names the watches not running while ``watching`` answers ``False``
+            (:meth:`why_not_followed`); a generic reason is given when ``None``
+        :ptype why_not_watching: Callable[[], str | None] | None
         :return: nothing
         :rtype: None
         """
@@ -319,6 +326,7 @@ class AclCache:
             if watching is None or not self._ever_followed:
                 self._empty_locked()
             self._watching = watching
+            self._why_not_watching = why_not_watching
             self._ever_followed = True
 
     @property
@@ -333,6 +341,24 @@ class AclCache:
         """
         with self._lock:
             return self._ever_followed and self._watching is not None
+
+    def why_not_followed(self) -> str | None:
+        """why :attr:`followed` and :attr:`trusted` are not both ``True`` now; read from memory only.
+
+        Unlike :attr:`trusted` it empties nothing and logs nothing.
+
+        :return: ``None`` when followed and trusted; else a short reason
+        :rtype: str | None
+        """
+        with self._lock:
+            watching, why = self._watching, self._why_not_watching
+            if not self._ever_followed:
+                return "access cache not followed (never followed)"
+            if watching is None:
+                return "access cache not followed (its follower stopped)"
+            if watching():
+                return None
+            return f"access cache not trusted: {(why() if why is not None else None) or 'a watch is not running'}"
 
     @property
     def trusted(self) -> bool:

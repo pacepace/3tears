@@ -38,17 +38,145 @@ design points:
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
 from threetears.observe import contain, get_logger
 
-__all__ = ["AsyncSyncBridge"]
+__all__ = ["AsyncSyncBridge", "to_thread"]
 
 log = get_logger(__name__)
 
 T = TypeVar("T")
+
+
+class _Outcome[R]:
+    """what a :class:`_RunOnce` call came to, emptied by the one :meth:`take` that hands it to the awaiting caller."""
+
+    __slots__ = ("_error", "_value")
+
+    def __init__(self, value: R | None, error: Exception | None) -> None:
+        self._value = value
+        self._error = error
+
+    def take(self) -> R:
+        """the call's result, or raise its error; either way this outcome holds neither afterwards.
+
+        :return: the callable's result
+        :rtype: R
+        :raises Exception: whatever the callable raised
+        """
+        value, error = self._value, self._error
+        self.drop()
+        if error is not None:
+            try:
+                raise error
+            finally:
+                error = None
+        return value  # type: ignore[return-value]  # set from fn()'s R whenever there is no error
+
+    def drop(self) -> None:
+        """let go of the result or error; the caller that would have taken it has left.
+
+        :return: nothing
+        :rtype: None
+        """
+        self._value = self._error = None
+
+
+class _RunOnce[R]:
+    """``fn`` for a worker thread, let go of the moment it has run, its outcome handed over in a box the caller empties.
+
+    A :class:`concurrent.futures.ThreadPoolExecutor` worker keeps its work item -- the callable, and the future with
+    its result or exception -- until a moment AFTER the result is set: the awaiting coroutine can resume, return, and
+    its caller drop the driver while the worker still holds them. A ``fn`` that is a bound method or closes over the
+    driver then keeps the driver alive past its last user reference, and a ``gc.collect()`` in that moment does not
+    run its finalize (the ``test_init_registers_finalize`` flake, 2026-12-03: worker -> ``_WorkItem`` -> task ->
+    ``partial`` -> ``RedshiftDriver._reset_session_sync``). An exception is held the same way, and its traceback
+    reaches every frame it passed through -- ``fn``'s, ``self`` among their locals, and the caller's coroutines.
+
+    So ``fn`` is dropped as soon as it returns, nothing is ever raised into the future, and the :class:`_Outcome`
+    the future holds is emptied by the caller that takes it -- or, when the caller left (:meth:`abandon`), as soon
+    as it exists. The lock orders an abandon against the worker's finish; nothing else shares this object.
+    """
+
+    __slots__ = ("_abandoned", "_fn", "_lock", "_outcome")
+
+    def __init__(self, fn: Callable[[], R]) -> None:
+        self._fn: Callable[[], R] | None = fn
+        self._lock = threading.Lock()
+        self._abandoned = False
+        self._outcome: _Outcome[R] | None = None
+
+    def __call__(self) -> _Outcome[R]:
+        fn, self._fn = self._fn, None
+        outcome: _Outcome[R]
+        if fn is None:
+            outcome = _Outcome(None, RuntimeError("_RunOnce called twice"))
+        else:
+            try:
+                outcome = _Outcome(fn(), None)
+            except Exception as exc:  # noqa: BLE001 -- handed whole to the awaiting caller by _Outcome.take
+                # an Exception only: SystemExit / KeyboardInterrupt in a worker go to the future as raised
+                outcome = _Outcome(None, exc)
+            # this frame stays in the error's traceback: it must not keep ``fn`` there
+            fn = None
+        with self._lock:
+            if self._abandoned:
+                outcome.drop()
+            else:
+                self._outcome = outcome
+        return outcome
+
+    def abandon(self) -> None:
+        """the caller left: drop the outcome now if the work finished, or the moment it does.
+
+        :return: nothing
+        :rtype: None
+        """
+        with self._lock:
+            self._abandoned = True
+            if self._outcome is not None:
+                self._outcome.drop()
+
+
+def _leave(run: _RunOnce[Any], inner: asyncio.Future[Any]) -> None:
+    """the caller left: stop the work if it has not started, and let go of its outcome.
+
+    :param run: the work
+    :ptype run: _RunOnce[Any]
+    :param inner: the future its outcome comes on
+    :ptype inner: asyncio.Future[Any]
+    :return: nothing
+    :rtype: None
+    """
+    run.abandon()
+    inner.cancel()
+
+
+async def to_thread(fn: Callable[[], T]) -> T:
+    """:func:`asyncio.to_thread` for a driver's own work: the default executor keeps nothing of it once run.
+
+    Use it for any ``fn`` that references a driver (a bound method, a closure over ``self``); see :class:`_RunOnce`.
+    The executor's future is awaited through :func:`asyncio.shield` for the same reason as in
+    :meth:`AsyncSyncBridge.to_thread_with_cancel`.
+
+    :param fn: zero-arg sync callable to run in the default executor
+    :ptype fn: Callable[[], T]
+    :return: the callable's result
+    :rtype: T
+    :raises Exception: whatever ``fn`` raised
+    """
+    run = _RunOnce(fn)
+    inner: asyncio.Future[_Outcome[T]] = asyncio.get_running_loop().run_in_executor(None, run)
+    try:
+        outcome = await asyncio.shield(inner)
+    except asyncio.CancelledError:
+        _leave(run, inner)
+        raise
+    return outcome.take()
 
 
 class AsyncSyncBridge:
@@ -151,11 +279,16 @@ class AsyncSyncBridge:
         if self._closed:
             raise RuntimeError(f"AsyncSyncBridge[{self._name}] is closed; cannot submit new work")
         loop = asyncio.get_running_loop()
-        future = self._executor.submit(fn)
-        wrapped = asyncio.wrap_future(future, loop=loop)
+        # _RunOnce: the worker must not keep ``fn`` -- often bound to the driver -- after the result is set
+        run = _RunOnce(fn)
+        inner = asyncio.wrap_future(self._executor.submit(run), loop=loop)
         try:
-            result = await wrapped
+            # shielded: a cancel lands on the shield's own future, never on ``inner``. ``inner`` is reachable from the
+            # worker's future (its done callback), and a cancelled future keeps the CancelledError it raised, whose
+            # traceback holds the caller's frames -- the driver among them. _leave cancels ``inner`` without raising.
+            outcome = await asyncio.shield(inner)
         except asyncio.CancelledError:
+            _leave(run, inner)
             try:
                 cancel_result = cancel_cb()
                 if asyncio.iscoroutine(cancel_result):
@@ -171,7 +304,7 @@ class AsyncSyncBridge:
                     extra={"bridge": self._name, "error": str(exc)},
                 )
             raise
-        return result
+        return outcome.take()
 
     async def close(self) -> None:
         """release the executor.

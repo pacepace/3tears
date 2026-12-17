@@ -1361,6 +1361,9 @@ async def test_a_proxied_request_goes_to_the_proxy_not_to_the_checked_address(no
 def _issue_certificate(directory: Path, name: str) -> tuple[Path, Path, Path]:
     """Write a CA, and a server certificate it signs for ``name``, under ``directory``.
 
+    Key generation, signing and the writes are run off the loop by the tests: on it they held one turn 0.48 s on a
+    busy CI runner (3tears CI on 82cd33bfb), most of it the first signing's import of cryptography's OpenSSL backend.
+
     :param directory: where to write the PEM files
     :ptype directory: Path
     :param name: the DNS name the server certificate is for -- and the only one
@@ -1425,7 +1428,7 @@ class _TlsServer:
     """A loopback HTTPS server answering 200, recording the SNI name each handshake presented."""
 
     def __init__(self, cert: Path, key: Path) -> None:
-        """Load the server's certificate.
+        """Name the server's certificate; it is loaded as the server starts.
 
         :param cert: the server certificate
         :ptype cert: Path
@@ -1434,11 +1437,21 @@ class _TlsServer:
         """
         self.server_names: list[str | None] = []
         self.requests: list[str] = []
-        self._context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-        self._context.load_cert_chain(cert, key)
-        self._context.sni_callback = self._record_sni
+        self._cert = cert
+        self._key = key
         self._server: asyncio.Server | None = None
         self.port = 0
+
+    def _tls_context(self) -> ssl.SSLContext:
+        """The server's TLS context, its certificate loaded: file reads and OpenSSL work, run off the loop.
+
+        :return: the context
+        :rtype: ssl.SSLContext
+        """
+        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        context.load_cert_chain(self._cert, self._key)
+        context.sni_callback = self._record_sni
+        return context
 
     def _record_sni(self, _socket: ssl.SSLObject, server_name: str | None, _context: ssl.SSLContext) -> None:
         """Record the name the client asked for in its handshake.
@@ -1458,7 +1471,8 @@ class _TlsServer:
         :return: this server
         :rtype: _TlsServer
         """
-        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0, ssl=self._context)
+        context = await asyncio.to_thread(self._tls_context)
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0, ssl=context)
         self.port = self._server.sockets[0].getsockname()[1]
         return self
 
@@ -1498,7 +1512,7 @@ async def test_tls_is_verified_against_the_name_while_the_socket_goes_to_the_pin
     no_proxy_env: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Pinning moves the socket, not the identity: SNI, certificate check and Host all still say the name."""
-    ca, cert, key = _issue_certificate(tmp_path, "secure.example")
+    ca, cert, key = await asyncio.to_thread(_issue_certificate, tmp_path, "secure.example")
     no_proxy_env.setenv("SSL_CERT_FILE", str(ca))
     async with _TlsServer(cert, key) as server, LocalHttpServer() as internal:
         network = _Network(no_proxy_env, {_PUBLIC: server.port, "secure.example": _port(internal)})
@@ -1516,7 +1530,7 @@ async def test_a_certificate_for_another_name_is_still_refused_at_the_pinned_add
     no_proxy_env: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Connecting to an address must not quietly turn hostname verification off."""
-    ca, cert, key = _issue_certificate(tmp_path, "someone-else.example")
+    ca, cert, key = await asyncio.to_thread(_issue_certificate, tmp_path, "someone-else.example")
     no_proxy_env.setenv("SSL_CERT_FILE", str(ca))
     async with _TlsServer(cert, key) as server:
         _Network(no_proxy_env, {_PUBLIC: server.port})

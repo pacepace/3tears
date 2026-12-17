@@ -46,6 +46,7 @@ from threetears.core.collections.shared_copy import (
     SharedCopyBackend,
     held_parts,
 )
+from threetears.core.arrow_keys import PREFIX_WIDTH, prefix_table_schema
 from threetears.core.shared_arrow import SharedArrowStore, read_version, version_files
 from threetears.core.testing.published_copy import TEST_PACK_BELOW_BYTES
 
@@ -168,7 +169,7 @@ class TestFewFiles:
                 assert _files(store) <= _MAX_VERSION_FILES
             assert most <= 2, most
             assert lane.status().merges >= 1
-            held = _held(store)
+            held = await asyncio.to_thread(_held, store)
             assert held.num_rows == 60 * 50
             assert sorted(set(held["state"].to_pylist())) == [_state(n) for n in range(60)]
         finally:
@@ -196,7 +197,7 @@ class TestAChangeRewritesOnlyItsParts:
         after = _parts(store)
         assert set(after) == set(before)
         assert all(after[part] == before[part] for part in after if part != written[0])
-        held = _held(store)
+        held = await asyncio.to_thread(_held, store)
         assert held.filter(pc.equal(held["votes"], 99)).num_rows == 1
         # a change to the big state rewrites its own part alone
         applied = await backend.apply([ChangePage(ROWS, "results", _rows("BIG", 1, votes=7))])
@@ -215,7 +216,7 @@ class TestAChangeRewritesOnlyItsParts:
         parts = _parts(store)
         assert _state(5) in parts, sorted(parts)
         assert any(is_pack(part) for part in parts)
-        assert _held(store).equals(_sorted(pa.concat_tables([rows, grown])))
+        assert await asyncio.to_thread(lambda: _held(store).equals(_sorted(pa.concat_tables([rows, grown]))))
         current = store.current
         assert current is not None
         with read_version(store.root, current.name) as mapped:
@@ -239,7 +240,68 @@ class TestTheFileBound:
             while await backend.merge() is not None:
                 pass
             assert _files(store) <= 8, sorted(_parts(store))
-            assert _held(store).equals(_sorted(rows))
+            assert await asyncio.to_thread(lambda: _held(store).equals(_sorted(rows)))
+        finally:
+            await backend.close()
+
+
+def _record(backend: SharedCopyBackend, minute: int, count: int) -> pa.Table:
+    """a record page of ``count`` full keys of ``results`` deleted in wall minute ``minute``
+    (``SharedCopyBackend.record_page``): each one's epoch that minute's wall part above the 15 logical bits."""
+    keys = _rows(_state(minute % 1_000), count).select(list(_KEY))
+    prefixes = keys.append_column(PREFIX_WIDTH, pa.array(np.full(count, len(_KEY)), pa.int32())).cast(
+        prefix_table_schema([SCHEMA.field(column) for column in _KEY])
+    )
+    stamps = pa.array([((minute * 60_000 + at) << 15) + 1 for at in range(count)], pa.int64())
+    return backend.record_page("results", prefixes, stamps, pa.array(np.zeros(count, bool)))
+
+
+class TestTheRecordIsNeverPacked:
+    async def test_a_record_bucket_stays_its_own_part_through_an_apply_and_the_packing_pass(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a record table's bucket (``SharedCopyBackend(records=)``) is packed: its buckets are let go whole
+        by scope, so each must stay a part of its own, cut so by the apply and left so by the packing pass after it,
+        while an ordinary small table still packs as it always did."""
+        backend = SharedCopyBackend(
+            store, {"results": SCHEMA}, {"results": BY_STATE}, pack_below=TEST_PACK_BELOW_BYTES, records=("results",)
+        )
+        try:
+            record = backend.record_table("results")
+            minutes = [29_480_000 + at for at in range(3)]
+            states = _rows_of([_state(n) for n in range(30)], 50)
+            await backend.apply(
+                [
+                    ChangePage(ROWS, "results", states),
+                    *(ChangePage(ROWS, record, _record(backend, m, 5)) for m in minutes),
+                ]
+            )
+            assert all(is_pack(part) for part in _parts(store)), sorted(_parts(store))
+            current = store.current
+            assert current is not None
+            before = {part: os.stat(path).st_ino for part, path in held_parts(store.root, current.name, record).items()}
+            assert sorted(before) == [str(minute) for minute in minutes]
+            # a new small state and a new 5-row bucket: each lands as a part, and the packing pass packs the state alone
+            applied = await backend.apply(
+                [
+                    ChangePage(ROWS, "results", _rows(_state(99), 50)),
+                    ChangePage(ROWS, record, _record(backend, minutes[-1] + 1, 5)),
+                ]
+            )
+            assert applied.merge_due and _state(99) in _parts(store)
+            merged = 0
+            while await backend.merge() is not None:
+                merged += 1
+            assert merged >= 1
+            assert all(is_pack(part) for part in _parts(store)), sorted(_parts(store))
+            current = store.current
+            assert current is not None
+            after = {part: os.stat(path).st_ino for part, path in held_parts(store.root, current.name, record).items()}
+            assert sorted(after) == [str(minute) for minute in [*minutes, minutes[-1] + 1]]
+            assert all(after[part] == before[part] for part in before)
+            assert f"{_PACKED}{record}" not in {
+                name.partition("@")[0] for name in version_files(store.root, current.name)
+            }
         finally:
             await backend.close()
 
@@ -266,7 +328,7 @@ class TestReloads:
                 scopes={"results": ReloadScope("state", frozenset({_state(3)}))},
             )
             await reload.done
-            held = _held(store)
+            held = await asyncio.to_thread(_held, store)
             three = held.filter(pc.equal(held["state"], _state(3)))
             assert three["candidate_id"].to_pylist() == list(range(200, 205))
             assert set(three["votes"].to_pylist()) == {42}
@@ -302,7 +364,7 @@ class TestReloads:
             gate.touch()
             await reload.done
             # the reload replaced the table whole (NC's 50 rows), and the apply beside it landed over it
-            held = _held(store)
+            held = await asyncio.to_thread(_held, store)
             assert held.num_rows == 50 + 1
             assert held.filter(pc.equal(held["state"], "VA"))["votes"].to_pylist() == [5]
         finally:
@@ -369,7 +431,7 @@ class TestApplyPieces:
             gate.touch()
             await applying
             await reload.done
-            held = _held(store)
+            held = await asyncio.to_thread(_held, store)
             assert held.num_rows == 50
             assert set(held["state"].to_pylist()) == {"NC"}
             assert store.refused == 0
@@ -414,7 +476,7 @@ class TestApplyPieces:
             await applying
             await reload.done
             assert store.status()["pieces_grown"] > grown
-            held = _held(store)
+            held = await asyncio.to_thread(_held, store)
             assert sorted(set(held["state"].to_pylist())) == ["NC", "VA"]
             assert held.filter(pc.equal(held["state"], "VA"))["votes"].to_pylist()[0] == 5
             current = store.current

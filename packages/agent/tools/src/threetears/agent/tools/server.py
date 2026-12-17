@@ -265,7 +265,8 @@ class _CallState(enum.Enum):
     ``STARTING`` (not held, not yet subscribed) -> ``OPEN`` at :meth:`ToolServer.serve`; a held replica
     (:meth:`ToolServer.hold_calls`) ``HELD`` -> ``ANSWERING_HELD`` (:meth:`ToolServer.answer_while_held`) ->
     ``OPEN`` (:meth:`ToolServer.open_calls`, also straight from ``HELD``); and any state -> ``LEFT``
-    (:meth:`ToolServer.leave_calls`), which is final. ``serving_calls`` is ``OPEN``.
+    (:meth:`ToolServer.leave_calls`), which is final. ``serving_calls`` is ``OPEN``. Leaving the control calls
+    (:meth:`ToolServer.leave_control_calls`) is apart from this state: ``ANSWERING_HELD`` goes back to ``HELD``.
     """
 
     STARTING = "starting"
@@ -1085,6 +1086,8 @@ class ToolServer:
         self._answering_held = asyncio.Event()
         self._held_subscription: Any = None
         self._joining_held: asyncio.Task[None] | None = None
+        # set once the owner says this replica answers no control call again (:meth:`leave_control_calls`); final
+        self._control_calls_left = False
         # a subscription that completed after the task awaiting it was cancelled, being drained
         self._dropping_subscriptions: frozenset[asyncio.Future[Any]] = frozenset()
         # lifecycle hooks the OWNER of this server registers before ``serve()``, run once the
@@ -1502,6 +1505,51 @@ class ToolServer:
         """
         self._answering_held.set()
 
+    async def leave_control_calls(self, *, timeout: float = LEAVE_CALLS_SECONDS) -> bool:
+        """answer no control call from now on: this replica's owner can no longer answer them (it stood down).
+
+        The control tools are those :meth:`hold_calls` named (``answering``). Each control call is handed to one
+        member of the call group and to one held replica, and the first to claim it answers (:meth:`_claim_delivery`).
+        A replica that can no longer answer them -- its owner has stood down, a newer owner holding what they answer
+        from -- but stays in the call group to answer its readers' calls would still win some of them and refuse
+        them, while the held replica beside it could answer (reports' dev, 2026-12-14: a recovery tool refused
+        ``TOOL_NOT_READY`` three times out of three). From here this replica drops every control call either group
+        hands it, before it claims the call or records its nonce, so the held replica's delivery answers it; with no
+        other replica to answer, the call goes unanswered and the caller's own deadline refuses it, never an answer
+        from here. A held replica leaves the held group too (the calls already handed it are dropped as they reach
+        their handler). Every other call is routed and answered exactly as before.
+
+        One-way for the process's life, as :meth:`leave_calls` is: an owner that stood down does not stand up again
+        (a newer owner holds what it answered from), so there is nothing to undo. Idempotent; callable before
+        :meth:`serve` (no held group is then joined). Nothing changes on the wire: the replica only stops taking
+        what it is handed.
+
+        :param timeout: longest to wait for the held group to drain, in seconds
+        :ptype timeout: float
+        :return: ``True`` when the held group was drained within ``timeout``, or never joined
+        :rtype: bool
+        """
+        first = not self._control_calls_left
+        self._control_calls_left = True
+        drained = await self._leave_held(timeout=timeout)
+        if self._call_state is _CallState.ANSWERING_HELD:
+            self._call_state = _CallState.HELD
+        if first:
+            log.info(
+                "this replica answers no control call from now on: a sibling answers them",
+                extra={"extra_data": {"pod_id": self._pod_id, "tools": sorted(self._held_answering)}},
+            )
+        return drained
+
+    @property
+    def answers_control_calls(self) -> bool:
+        """whether this replica may answer a control call: true until :meth:`leave_control_calls`.
+
+        :return: false once the replica left the control calls
+        :rtype: bool
+        """
+        return not self._control_calls_left
+
     def open_calls(self) -> None:
         """let this replica join its call queue group: the counterpart of :meth:`hold_calls`.
 
@@ -1601,7 +1649,7 @@ class ToolServer:
         await self._answering_held.wait()
         call_subject = Subjects.tools_internal(self._pod_id, namespace=self._namespace)
         queue = f"{call_subject.path}{HELD_QUEUE_SUFFIX}"
-        while self._call_state is _CallState.HELD and self._running:
+        while self._call_state is _CallState.HELD and self._running and not self._control_calls_left:
             try:
                 assert self._nc is not None  # serve() connected first
                 subscription = await self._subscribe_or_drop(
@@ -1619,8 +1667,9 @@ class ToolServer:
                 contain(exc, log=log, what="could not answer control calls while held; trying again", level="error")
                 await asyncio.sleep(JOIN_CALLS_RETRY_SECONDS)
                 continue
-            if self._call_state is not _CallState.HELD:
-                # opened or left while the subscribe was in flight: the call group (or nobody) answers now
+            if self._call_state is not _CallState.HELD or self._control_calls_left:
+                # opened, left, or the control calls left while the subscribe was in flight: the call group (or nobody)
+                # answers now
                 self._drop_subscription(subscription)
                 return
             self._held_subscription = subscription
@@ -1717,7 +1766,7 @@ class ToolServer:
             # NOSILENT: the call group's member refuses and logs a malformed envelope; answered here too, it would
             # be answered twice
             return
-        if tool_name in self._held_answering:
+        if tool_name in self._held_answering and not self._control_calls_left:
             await self._handle_call(msg, group=_HELD_GROUP)
 
     async def leave_calls(self, *, timeout: float = LEAVE_CALLS_SECONDS) -> bool:
@@ -2053,7 +2102,7 @@ class ToolServer:
         self._ready_event.set()
         if self._call_state is _CallState.HELD:
             self._joining_calls = asyncio.create_task(self._join_calls_when_opened(), name="tool-server-join-calls")
-            if self._held_answering:
+            if self._held_answering and not self._control_calls_left:
                 self._joining_held = asyncio.create_task(self._join_held_when_asked(), name="tool-server-join-held")
 
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
@@ -3164,9 +3213,21 @@ class ToolServer:
         dispatch regardless of whether the tool bothered to emit its
         own detail event.
 
+        a control call handed to a replica that left the control calls (:meth:`leave_control_calls`) is dropped
+        unclaimed, so the held replica handed the same publish answers it; the envelope is read for its tool name
+        only on such a replica.
+
         :param msg: incoming wrapper envelope carrying the call request
         :ptype msg: IncomingMessage
         """
+        if self._control_calls_left and self._held_answering:
+            try:
+                tool_name = CallRequest.model_validate_json(msg.data).tool_name
+            except ValidationError:
+                # NOSILENT: not dropped here -- the dispatch refuses and logs a malformed envelope as it always has
+                tool_name = None
+            if tool_name in self._held_answering:
+                return
         await self._handle_call(msg, group=_CALL_GROUP)
 
     async def _handle_call(self, msg: IncomingMessage, *, group: str) -> None:
