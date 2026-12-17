@@ -17,8 +17,9 @@ measured path that runs on several threads (DuckDB's) needs more than one free c
 enough to stretch it while a 1 ms idle loop stays punctual (a real-size serving read went 2.0x on a 10-core host at
 load ~9, its idle loop on time). So such a measurement also names its threads, and before and after it a fixed spin
 off the interpreter lock (:func:`_cpu_crowding`) runs on that many threads at once (held to the performance cores),
-against the fastest this host has ever run it on that many -- a record kept per host under the user's cache dir, and
-this session's first take, the lower of the two. With that many cores free it takes about as long; when fewer are
+after a warm-up, against the fastest this host has ever run it on that many -- a record kept per host and spin shape
+under the user's cache dir, and this session's first take, the lower of the two. With that many cores free it takes
+about as long; when fewer are
 free its threads wait their turn, and past :data:`_CPU_MAY_BE_CROWDED` the window is untrusted. A host with no record
 whose idle loop was late over the session's first take has no reference, and nothing in that session is trusted. A
 window in which the test's process waited on the disk for its own pages -- a major page fault, a page the host had
@@ -107,11 +108,30 @@ _REFERENCE_HOST_MAY_BE_LATE: Final[float] = 0.020
 #: at once wherever cores are free
 _SPIN_BLOCK: Final[bytes] = bytes(1 << 20)
 
-#: how many blocks each thread of the spin hashes (a few milliseconds)
+#: how many blocks each thread hashes, unmeasured, before the measured spins: long enough that cores idle a moment
+#: before (clocked down, or the threads first placed on slow cores) have reached their top clock. Measured 2026-12-12
+#: on an Apple M4 (4 performance + 6 efficiency cores, AC power), 2 threads 0.2 s apart on an idle interpreter: a
+#: round took ~1.0 ms at the start of a probe, ~0.43 ms after 50 ms of spinning and ~0.32 ms (the top clock) only after
+#: ~105 ms. The old probe (no warm-up, 3 spins of 4 rounds, ~10 ms) read every such start as crowded: 40 probes against
+#: the fastest the same spin ran on warm cores, median 2.07x, p90 2.12x, max 2.17x, all 40 past 1.50x (1 thread:
+#: median 2.08x, p90 2.24x, 37 of 40 past). 250 rounds (~110 ms from an idle start) then 8 spins of 4: 2 threads,
+#: four runs of 40-50, median 1.02-1.15x, p90 1.04-1.25x, max 1.12-1.26x; 1 thread median 1.01x, p90 1.02x, max
+#: 1.08x; 4 threads (every performance core, so the OS's own work shares them) median 1.06x, p90 1.22x, max 1.30x;
+#: none past 1.50x. 220 rounds left a max of 1.32x on 2 threads, 120 a median of 1.27x. A probe costs ~110-120 ms
+#: (it cost ~6-10 ms), taken before and after each measured window
+_SPIN_WARM_ROUNDS: Final[int] = 250
+
+#: how many blocks each thread hashes in one measured spin (~1.3 ms on that M4's warm cores)
 _SPIN_ROUNDS: Final[int] = 4
 
-#: how many times each side of the spin is taken; its fastest is kept
-_SPIN_TAKES: Final[int] = 3
+#: how many measured spins a probe takes back to back after its warm-up; its fastest is kept (8, not 3: on every
+#: performance core at once the fastest of 8 absorbs a moment of the OS's own work, p90 1.34x with 3 against 1.22x)
+_SPIN_TAKES: Final[int] = 8
+
+#: the probe's shape, part of the host record's key: a record is the fastest of one shape, and a probe of another
+#: shape (a warm-up, more takes, other rounds) compared with it reads a different spin, so it is never read again
+#: (the record of the old shape, set on cores already warm, read an idle machine 1.5-2.2x crowded)
+_SPIN_SHAPE: Final[str] = f"sha256-1MiB-warm{_SPIN_WARM_ROUNDS}-{_SPIN_TAKES}x{_SPIN_ROUNDS}"
 
 #: the most major page faults the test's process may take over a window for it to be trusted: none. A major fault is
 #: a page the host dropped from memory (a library's code, a mapped file) read back from disk while a thread of the
@@ -313,14 +333,14 @@ def hold_the_loop(seconds: float) -> None:
         pass
 
 
-def _spin() -> None:
-    for _ in range(_SPIN_ROUNDS):
+def _spin(rounds: int) -> None:
+    for _ in range(rounds):
         hashlib.sha256(_SPIN_BLOCK).digest()
 
 
-def _spun(threads: int) -> float:
-    """the seconds ``threads`` threads take to each run the spin, all at once."""
-    running = [threading.Thread(target=_spin) for _ in range(threads)]
+def _spun(threads: int, rounds: int) -> float:
+    """the seconds ``threads`` threads take to each hash ``rounds`` blocks, all at once."""
+    running = [threading.Thread(target=_spin, args=(rounds,)) for _ in range(threads)]
     began = time.perf_counter()
     for thread in running:
         thread.start()
@@ -334,7 +354,8 @@ def _cpu_crowding(threads: int, probe: Callable[[int], float]) -> float:
     on that many: about 1 with that many cores free, more as fewer are.
 
     The spin hashes a block off the interpreter lock (:data:`_SPIN_BLOCK`), so its threads run at once wherever cores
-    are free; it is taken :data:`_SPIN_TAKES` times and its fastest kept. ``threads`` is held to the host's performance
+    are free; after an unmeasured warm-up (:data:`_SPIN_WARM_ROUNDS`: cores idle a moment before start slow) it is
+    taken :data:`_SPIN_TAKES` times and its fastest kept. ``threads`` is held to the host's performance
     cores (:func:`_spin_threads`), so a host of fast and slow cores is compared on its fast ones alone. The reference is
     the lower of this session's first take and the host's record (:func:`_reference`), so a session busy from start to
     finish cannot calibrate itself busy; a faster take lowers the record. With no record and a first take the host's
@@ -368,9 +389,20 @@ def _spin_threads(threads: int) -> int:
     return max(1, min(threads, _performance_cores()))
 
 
-def _taken(threads: int) -> float:
-    """the fastest of :data:`_SPIN_TAKES` spins on ``threads`` threads at once."""
-    return min(_spun(threads) for _ in range(_SPIN_TAKES))
+def _taken(threads: int, spun: Callable[[int, int], float] = _spun) -> float:
+    """the fastest of :data:`_SPIN_TAKES` spins on ``threads`` threads at once, taken back to back after an unmeasured
+    warm-up of :data:`_SPIN_WARM_ROUNDS` on as many (cores idle a moment before start slow: the warm-up's why).
+
+    :param threads: the threads to spin on
+    :ptype threads: int
+    :param spun: runs ``rounds`` on that many threads at once and answers its seconds (:func:`_spun` unless a test
+        scripts the cores)
+    :ptype spun: Callable[[int, int], float]
+    :return: the fastest measured spin's seconds
+    :rtype: float
+    """
+    spun(threads, _SPIN_WARM_ROUNDS)
+    return min(spun(threads, _SPIN_ROUNDS) for _ in range(_SPIN_TAKES))
 
 
 def _usable_cores() -> int:
@@ -446,7 +478,8 @@ def _record_path() -> Path:
 
 
 def _record_key(threads: int) -> str:
-    return f"{socket.gethostname()}|{_cpu_model()}|{threads}"
+    # the spin's shape is in the key (:data:`_SPIN_SHAPE`): a record of another shape is never compared with this one
+    return f"{socket.gethostname()}|{_cpu_model()}|{threads}|{_SPIN_SHAPE}"
 
 
 def _stored(threads: int) -> float | None:
@@ -691,19 +724,36 @@ def _untrusted(
     :return: the reason, or None
     :rtype: str | None
     """
+    before, after = crowding
+    taken = [side for side in crowding if side is not None]
+    # which side was slow, said with both numbers: slow only before the window points at the host (or the test's own
+    # earlier work), slow only after it at the window's own leftover work
+    slow = [
+        side
+        for side, crowded in (("before the window", before), ("after it", after))
+        if crowded is not None and crowded > cpu_may_be_crowded
+    ]
+    reason: str | None = None
     if late > host_may_be_late:
-        return f"the host's idle loop ran {late * 1000:.1f} ms late (past {host_may_be_late * 1000:.1f} ms)"
-    if disk_waits > _DISK_WAITS_ALLOWED:
-        return f"the process waited on the disk for {disk_waits} pages the host had dropped from memory"
-    worst = max((taken for taken in crowding if taken is not None), default=None)
-    if worst is not None and math.isinf(worst):
-        return "no quiet reference for the path's threads: this host has no record and was busy at the session's start"
-    if worst is not None and worst > cpu_may_be_crowded:
-        return (
-            f"the path's threads waited for cores: a spin on them took {worst:.2f}x the host's fastest "
+        reason = f"the host's idle loop ran {late * 1000:.1f} ms late (past {host_may_be_late * 1000:.1f} ms)"
+    elif disk_waits > _DISK_WAITS_ALLOWED:
+        reason = f"the process waited on the disk for {disk_waits} pages the host had dropped from memory"
+    elif any(math.isinf(side) for side in taken):
+        reason = (
+            "no quiet reference for the path's threads: this host has no record and was busy at the session's start"
+        )
+    elif slow:
+        reason = (
+            f"the path's threads waited for cores {' and '.join(slow)}: a spin on them took "
+            f"{_times(before)} the host's fastest before the window and {_times(after)} after it "
             f"(past {cpu_may_be_crowded:.2f}x)"
         )
-    return None
+    return reason
+
+
+def _times(crowding: float | None) -> str:
+    """a crowding as a message says it: ``1.89x``, or ``not taken``."""
+    return "not taken" if crowding is None else f"{crowding:.2f}x"
 
 
 def _could_not_measure(seen: list[str], attempts: int) -> CouldNotMeasure:

@@ -183,30 +183,42 @@ async def test_a_change_reads_only_the_parts_whose_run_lists_name_its_runs(
         await backend.close()
 
 
-async def test_a_state_with_a_part_carrying_no_run_list_is_routed_by_range_as_before(
+async def test_a_part_carrying_no_run_list_is_refused_never_routed_by_range(
     store: SharedArrowStore, lines: _Lines
 ) -> None:
-    """The expand step: a state with one part written before run lists keeps today's range routing, and reads only
-    its parts' footers to know it. Here a change to VA's runs 1-3 (parts 1-3, each the range covering its run) reads and
-    rewrites those three parts, as before. Flips if a list-less part is required, or if such a state is read whole."""
+    """T12 (order C6, ``design-copy-writes-only-what-changed.md`` section 3): a per-run part with no run list in its
+    footer is a bug, since every part the copy writes or adopts carries one. A change to its state fails loudly, naming
+    the part; nothing is published, the held rows stay as they were, and the state is never read to rebuild an index
+    nor routed by run range. Flips back if the expand step returns (C4 routed such a state by range: it read and
+    rewrote parts 1-3 here)."""
     held = _seeded(store, unlisted=frozenset({("VA", 0)}))
+    before = store.current
+    assert before is not None
     backend = _backend(store)
     try:
         written = pa.concat_tables([_run_rows("VA", run, votes=9) for run in (1, 2, 3)])
-        applied = await backend.apply([ChangePage(ROWS, "lsf", written)])
-        line = lines.said("copy applied a change")[-1]
-        assert line["parts_read"] == 3, line
-        assert dict(applied.parts["lsf"]) == {_name("VA", place): True for place in (1, 2, 3)}
-        assert _held(store).equals(_expected(held, written, written.select(_KEY).slice(0, 0)))
+        with pytest.raises(ValueError, match=r"per-run part 'VA-r\d+-\d+-0' carries no run list in its footer"):
+            await backend.apply([ChangePage(ROWS, "lsf", written)])
+        assert not lines.said("copy applied a change"), "nothing is applied"
+        current = store.current
+        assert current is not None and current.name == before.name, "nothing is published"
+        assert _held(store).equals(held)
+        # a state whose parts all carry their lists is applied as before, beside it
+        other = _run_rows("NC", 1, votes=7)
+        applied = await backend.apply([ChangePage(ROWS, "lsf", other)])
+        assert dict(applied.parts["lsf"]) == {_name("NC", 1): True}
     finally:
         await backend.close()
 
 
-async def test_a_key_its_state_does_not_hold_is_placed_as_before(store: SharedArrowStore, lines: _Lines) -> None:
-    """Until arrival parts (order C5), a row the run index finds in no part is placed as the copy placed it before: a
-    new key of held run 17 in the range covering it (part 9), a run no part holds in a part of its own. Only part 7 is
-    probed (its list names run 17; the key is not there), and part 9 rewritten. Flips if such a row is dropped, or
-    put in the part probed."""
+async def test_a_key_its_state_does_not_hold_and_a_run_it_never_held_land_in_one_arrival_part(
+    store: SharedArrowStore, lines: _Lines
+) -> None:
+    """A row the run index finds in no part (a new key of held run 17) and a run no part holds (run 60) land together
+    in the change's one arrival part for VA, marked with its publish (c1.0) (owner's ruling, 2026-12-07). Only part 7
+    is probed (its list names run 17; the key is not there); no held part is rewritten. Before C5, part 9 (the range
+    covering run 17) was rewritten too (2 parts read). Flips if such a row is dropped, put in the part probed, or
+    placed by range."""
     held = _seeded(store)
     backend = _backend(store)
     try:
@@ -216,9 +228,9 @@ async def test_a_key_its_state_does_not_hold_is_placed_as_before(store: SharedAr
         written = pa.concat_tables([new_key, new_run])
         applied = await backend.apply([ChangePage(ROWS, "lsf", written)])
         line = lines.said("copy applied a change")[-1]
-        assert line["parts_read"] == 2, line
-        fresh = tier_part("VA", 0, _FIRST_RUN + 60, _FIRST_RUN + 60)
-        assert dict(applied.parts["lsf"]) == {_name("VA", 9): True, fresh: True}
+        assert line["parts_read"] == 1, line
+        arrival = tier_part("VA", 0, _FIRST_RUN + 17, _FIRST_RUN + 60, origin="c", seq=1, ordinal=0)
+        assert dict(applied.parts["lsf"]) == {arrival: True}
         assert _held(store).equals(_expected(held, written, written.select(_KEY).slice(0, 0)))
     finally:
         await backend.close()

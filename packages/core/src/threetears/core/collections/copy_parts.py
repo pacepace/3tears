@@ -56,8 +56,9 @@ one a row or a key.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Protocol
 
@@ -71,14 +72,18 @@ from threetears.core.frozen_state import EMPTY, frozen
 
 # the run list's one key, schema and reader live with the mappings that decode it (core never imports collections);
 # re-exported here, where the lists are built and written
-from threetears.core.shared_arrow import RUN_LIST_KEY, RUN_LIST_SCHEMA, run_list_of
+from threetears.core.shared_arrow import RUN_LIST_KEY, RUN_LIST_SCHEMA, TablePartNames, run_list_of
 
 __all__ = [
     "DeclaredTable",
+    "LOCATED_PREFIX",
+    "PACKED_PREFIX",
+    "RULE_METADATA",
     "TableShape",
     "PACK_TARGET_BYTES",
     "RUN_LIST_KEY",
     "RUN_LIST_SCHEMA",
+    "ScopesUnknown",
     "TIER_BYTES",
     "TIER_FLOOR_BYTES",
     "TIER_LIMIT",
@@ -93,10 +98,15 @@ __all__ = [
     "PartRule",
     "part_rules",
     "part_name",
+    "part_scope",
+    "parts_by_scope",
     "parts_of_keys",
+    "recorded_rule_of",
     "run_list",
     "run_list_of",
     "scope_of_part",
+    "scopes_held",
+    "shape_mismatch",
     "tier_of",
     "tier_part",
     "tier_scope",
@@ -241,6 +251,17 @@ def with_run_list(rows: pa.Table, runs: pa.Table) -> pa.Table:
 #: the one part a table with no scope column is held as
 WHOLE_PART: Final = "all"
 
+#: a split table's locator is published beside it as this prefix and its name, a part a scope value; its packs index
+#: as the other, one part (:data:`WHOLE_PART`). Named here, below every reader of a version's tables, so a keyed read
+#: of a mapped version (``keyed_parts.mapped_keyed_rows``, in the copy's merge worker) finds them as the copy's writer
+#: (``shared_copy``, which says why each is cut as it is) publishes them
+LOCATED_PREFIX: Final = "__located__"
+PACKED_PREFIX: Final = "__packed__"
+
+#: the key of a table's columns file's metadata (``{table}@.arrow``, no rows) recording the rule the version's parts
+#: of that table were cut by: JSON of the :class:`PartRule` (``shared_copy.ruled_schema`` writes it; why, there)
+RULE_METADATA: Final = b"threetears.copy.rule"
+
 #: a per-run table holding at least this many bytes (Arrow ``nbytes``) is cut by scope and run, in tiers; under it, a
 #: part per scope (the module's docstring: why). 16 MiB is the old split floor's (measured 2026-11-25,
 #: ``scripts/measure-copy-part-floor.py``: at 16 MiB a whole rebuild saves a change ~40 ms against a part's), now
@@ -376,8 +397,26 @@ class PartRule:
     scope_column: str | None = None
     locator: str | None = None
     run_column: str | None = None
+    #: a table kept across scopes (:attr:`DeclaredTable.across_scopes`): the most rows a part of it may hold, refused
+    #: past it by the apply that would write more (``shared_copy``); None for no bound. With no ``scope_column`` it is
+    #: one part (the first shape); with one, a part per scope value that the change's settle still sees whole
+    #: (:attr:`across`), so a change rewrites its own scopes' parts alone (owner's ruling 2026-12-11 19:45Z)
+    across_scopes: int | None = None
 
     def __post_init__(self) -> None:
+        if self.across_scopes is not None and self.across_scopes < 1:
+            raise ValueError(
+                f"{self.table}: a table kept across scopes is bounded by a positive row count; got {self.across_scopes!r}"
+            )
+        if (
+            self.across_scopes is not None
+            and self.scope_column is not None
+            and (self.locator is not None or self.run_column is not None or self.scope_column not in self.key)
+        ):
+            raise ValueError(
+                f"{self.table}: a table kept across scopes in a part per scope is cut by a key column alone, no locator "
+                f"and no run; got scope column {self.scope_column!r}, locator {self.locator!r}, run {self.run_column!r}"
+            )
         if self.run_column is not None and self.scope_column is None:
             raise ValueError(
                 f"{self.table}: a per-run table is cut by its scope too, and a table held as one part has none"
@@ -403,6 +442,16 @@ class PartRule:
         """
         return self.scope_column is not None
 
+    @property
+    def across(self) -> bool:
+        """whether the table is kept across scopes in a part per scope value: cut as a split table is, yet a change's
+        settle sees every scope's part (``shared_copy.AppliedTables.table``) and nothing packs its parts.
+
+        :return: True for a table kept across scopes with a scope column
+        :rtype: bool
+        """
+        return self.across_scopes is not None and self.scope_column is not None
+
 
 class TableShape(Protocol):
     """what :func:`part_rules` reads of a table: its name, its key and its declared scope. A followed table
@@ -424,6 +473,12 @@ class TableShape(Protocol):
         """its scope: ``(column, prefix)``, a row's scope being ``prefix + str(row[column])``; None for none."""
         ...
 
+    @property
+    def across_scopes(self) -> int | None:
+        """for a derived table kept across scopes (its rows replaced by key, its settle seeing every scope), the most
+        rows a part of it holds; None for any other table."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class DeclaredTable:
@@ -433,16 +488,23 @@ class DeclaredTable:
     :ivar name: the table
     :ivar key: its key's columns
     :ivar scope: its scope, ``(column, prefix)``; None for none (one part at every size)
+    :ivar across_scopes: a derived table kept across scopes (``copy_follower.FollowedTable.across_scopes``): the most
+        rows a part of it holds, refused by the apply past it; None for none. With a scope, a part per scope value
     """
 
     name: str
     key: tuple[str, ...]
     scope: tuple[str, str] | None = None
+    across_scopes: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "key", tuple(self.key))
         if not self.key:
             raise ValueError(f"{self.name}: a declared table needs a key")
+        if self.across_scopes is not None and self.across_scopes < 1:
+            raise ValueError(
+                f"{self.name}: a table kept across scopes declares a positive row bound; got {self.across_scopes!r}"
+            )
 
 
 def part_rules(
@@ -489,15 +551,24 @@ def part_rules(
                 raise ValueError(
                     f"{table.name}: a locator or a run column cuts by a scope, and the table declares none"
                 )
-            rules.append((table.name, PartRule(table.name, key)))
+            rules.append((table.name, PartRule(table.name, key, across_scopes=table.across_scopes)))
             continue
         # the declaration is checked at every size: a run column that is no key column is refused now
         run = runs.get(table.name)
-        tiered = PartRule(table.name, key, scope_column=table.scope[0], locator=locator, run_column=run)
+        tiered = PartRule(
+            table.name,
+            key,
+            scope_column=table.scope[0],
+            locator=locator,
+            run_column=run,
+            across_scopes=table.across_scopes,
+        )
         if run is not None:
             was = table.name in held and held[table.name].run_column is not None
             if int(sizes.get(table.name, 0)) < (floor // _STAY_TIERED_DIVISOR if was else floor):
-                tiered = PartRule(table.name, key, scope_column=table.scope[0], locator=locator)
+                tiered = PartRule(
+                    table.name, key, scope_column=table.scope[0], locator=locator, across_scopes=table.across_scopes
+                )
         rules.append((table.name, tiered))
     return frozen(rules)
 
@@ -681,6 +752,87 @@ def scope_of_part(name: str) -> str | None:
     return raw.decode()
 
 
+def part_scope(part: str) -> str | None:
+    """the one scope value (a state, say) a part of a copy table holds, whatever form its name takes: a part per
+    value (:func:`part_name`) and a per-run tier of one (:func:`tier_part`) name it; :data:`WHOLE_PART`, a pack and a
+    hashed name hold any number of values (their rows' scope column says which), so None.
+
+    **Why here.** Which form a part's name takes is this module's; a reader that wants a scope's parts had to
+    compose :func:`tier_of` and :func:`scope_of_part` itself, and the reports pod did so twice (audit 2026-12-02).
+
+    :param part: the part's name
+    :ptype part: str
+    :return: the value's text, or None for a part of many
+    :rtype: str | None
+    """
+    if part == WHOLE_PART:
+        return None
+    # every per-run name form (:func:`tier_scope`: marked or not, ranged or not), else a part a value's own name
+    scope = tier_scope(part)
+    return scope_of_part(part if scope is None else scope)
+
+
+@dataclass(frozen=True, slots=True)
+class ScopesUnknown:
+    """the copy cannot say which scopes of a table hold rows at a version (:func:`scopes_held`): the table is held as
+    one part or written whole, or a part of it holds many scopes (a pack, a hashed name, a split table held in one
+    part until its next change re-cuts it). Its own answer, never an empty set: a consumer that took "none" from it
+    would leave out scopes that hold rows.
+
+    :ivar table: the table
+    :ivar reason: why, for a log or a refusal
+    """
+
+    table: str
+    reason: str
+
+
+def scopes_held(table: str, prefix: str, names: TablePartNames) -> frozenset[str] | ScopesUnknown:
+    """the scopes a table's parts hold rows of, from their names alone (no row or file read): each part's one scope
+    value (:func:`part_scope`; a scope's tiers are one scope) as the scope epochs name scopes, ``prefix`` and the
+    value (``FollowedTable.scope``: ``state:VA``); :class:`ScopesUnknown` for a table written whole or with any part
+    of many scopes.
+
+    Exact both ways for a copy's version: the copy drops every part a change leaves no row
+    (``shared_copy._apply_table``, its let-go, reloads and landing), and a version's rows are its named parts' rows.
+
+    :param table: the table, for :class:`ScopesUnknown`
+    :ptype table: str
+    :param prefix: its declared scope prefix
+    :ptype prefix: str
+    :param names: its part names in the version (``SharedArrowStore.part_names``)
+    :ptype names: TablePartNames
+    :return: the scopes holding at least one row; or why the copy cannot say
+    :rtype: frozenset[str] | ScopesUnknown
+    """
+    if names.whole:
+        return ScopesUnknown(table, "written whole: one file holds every scope's rows")
+    held: set[str] = set()  # function-local: a scope a part, never one a row
+    for part in sorted(names.parts):
+        scope = part_scope(part)
+        if scope is None:
+            return ScopesUnknown(table, f"part {part!r} holds many scopes (held as one part, packed, or hashed)")
+        held.add(f"{prefix}{scope}")
+    return frozenset(held)
+
+
+def parts_by_scope[T](parts: Mapping[str, T]) -> dict[str | None, dict[str, T]]:
+    """a table's parts split by the scope value each holds (:func:`part_scope`), each kept as given (a file, a
+    table); the parts of many (:data:`WHOLE_PART`, packs, hashed names) together under None. A reader of one scope
+    reads its own parts and those under None, whose rows its scope column then sorts.
+
+    :param parts: part name -> anything (a table's part files, :class:`~threetears.core.shared_arrow.TablePartFiles`'
+        ``parts``)
+    :ptype parts: Mapping[str, T]
+    :return: scope value, or None -> part name -> as given, both in name order
+    :rtype: dict[str | None, dict[str, T]]
+    """
+    split: dict[str | None, dict[str, T]] = {}
+    for part in sorted(parts):
+        split.setdefault(part_scope(part), {})[part] = parts[part]
+    return split
+
+
 def _part_names(texts: pa.Array) -> pa.Array:
     """each scope value's part name (:func:`part_name`), in Arrow: a column of plain names is itself; else each
     distinct other value is named once (one Python object a part, never a row) and every row takes its value's.
@@ -713,6 +865,23 @@ def _scope_text(rule: PartRule, column: pa.ChunkedArray | pa.Array) -> pa.Array:
     if values.null_count:
         raise ValueError(f"{rule.table}: {values.null_count} rows hold no {rule.scope_column}, so no part")
     return _part_names(pc.cast(values, pa.string()))
+
+
+def recorded_rule_of(columns: pa.Schema) -> PartRule | None:
+    """the rule a table's columns file records (:data:`RULE_METADATA`), read from its schema: the one reading of it,
+    for a keyed read of a version's files (``shared_copy.recorded_rule``) and of a mapped version
+    (``keyed_parts.mapped_keyed_rows``) alike.
+
+    :param columns: the columns file's schema, its metadata as written
+    :ptype columns: pyarrow.Schema
+    :return: the rule; None when the file records none
+    :rtype: PartRule | None
+    """
+    said = (columns.metadata or {}).get(RULE_METADATA)
+    if said is None:
+        return None
+    fields = json.loads(said)
+    return PartRule(**{**fields, "key": tuple(fields["key"])})
 
 
 @dataclass(frozen=True, slots=True)
@@ -769,6 +938,54 @@ class Locator:
         values = newer.located[_VALUE].combine_chunks()
         kept = self.located.filter(pc.invert(pc.is_in(self.located[_VALUE], value_set=values)))
         return Locator(pa.concat_tables([kept, newer.located.cast(_LOCATED)]).combine_chunks())
+
+
+def shape_mismatch(rule: PartRule, held: Collection[str], *, any_name_form: bool = False) -> str | None:
+    """how a table's held parts, by their names, are not the shape ``rule`` names; None when they are (or none are
+    held). A table with no scope column is the one part :data:`WHOLE_PART`; a split table never holds it, and its own
+    parts (packs aside: a split table's shape at every rule) are all tiers (:func:`tier_of`) for a per-run rule and
+    none for any other; with ``any_name_form``, all per-run parts in any name form :func:`tier_part` writes
+    (:func:`tier_scope`: marked or not, ranged or not).
+
+    **Why one judgement.** The copy's apply re-cuts a table whose parts are not its rule's shape
+    (``shared_copy._misshapen``), and a keyed read refuses one (``keyed_parts.keyed_rows``): a key's part is named from
+    the rule, so in another shape the read finds no such part and would answer a held key absent.
+
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param held: the table's held part names
+    :ptype held: Collection[str]
+    :param any_name_form: a per-run part's name may drop its range (a marked name of a scope over
+        :data:`_RANGED_SCOPE_MAX` characters): the copy's own apply, which routes such a part by its run list
+        (``shared_copy._misshapen``). A keyed read leaves it False: it prunes a part with no run list by its name's
+        range, so a range-less name is refused there, never answered absent
+    :ptype any_name_form: bool
+    :return: the shape found, in words, or None
+    :rtype: str | None
+    """
+    if not held:
+        return None
+    if not rule.split:
+        if set(held) == {WHOLE_PART}:
+            return None
+        return f"{len(held)} parts ({sorted(held)[:3]}...), where the rule holds it whole as {WHOLE_PART!r}"
+    if WHOLE_PART in held:
+        return f"one whole part {WHOLE_PART!r}, where the rule cuts it by {rule.scope_column}"
+    own = [part for part in held if not is_pack(part)]
+    per_run = tier_scope if any_name_form else tier_of
+    tiered = [part for part in own if per_run(part) is not None]
+    if not own or (len(tiered) == len(own) and rule.run_column is not None):
+        return None
+    if not tiered and rule.run_column is None:
+        return None
+    if len(tiered) == len(own):
+        return f"{len(tiered)} parts cut by run ({sorted(tiered)[0]}...), where the rule does not cut it by run"
+    if not tiered:
+        return (
+            f"{len(own)} parts a {rule.scope_column} not cut by run ({sorted(own)[0]}...), where the rule cuts it by "
+            f"{rule.run_column}"
+        )
+    return f"{len(tiered)} parts cut by run and {len(own) - len(tiered)} not, at once"
 
 
 def parts_of_keys(rule: PartRule, keys: pa.Table, locator: Locator | None = None) -> pa.Array:

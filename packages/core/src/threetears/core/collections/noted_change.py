@@ -7,8 +7,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from threetears.core.collections.epoch_change import ChangedRow, check_whole_reach
+
+if TYPE_CHECKING:
+    # an annotation alone: table_restore builds these changes, so it imports this module
+    from threetears.core.collections.table_restore import RestoredTable
 
 __all__ = ["NotedChange"]
 
@@ -36,6 +41,9 @@ class NotedChange:
     :ivar s_min: the lowest row epoch its records name (:attr:`~threetears.core.collections.epoch_change.EpochChange.
         s_min`): a change rebuilt from the tables' versions names the restore's floor
         (:mod:`~threetears.core.collections.table_restore`); ``None`` for one from the change notes
+    :ivar declared: the relation the change is of, as its restore declaration names it (its schema, its table, its
+        tenancy): which owner's table it is, where two schemas hold a table of one name. Asked of an owners' gate
+        (``owners_write_owed``) by a restore. ``None`` from a producer that names none: no owner is asked of it
     """
 
     table: str
@@ -46,6 +54,7 @@ class NotedChange:
     reason: str | None = None
     bodies: tuple[bytes, ...] = ()
     s_min: int | None = None
+    declared: RestoredTable | None = None
     prefix_epochs: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:

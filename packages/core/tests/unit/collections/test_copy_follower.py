@@ -50,7 +50,9 @@ from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
 from threetears.core.collections.registry import BEHIND_REASONS, CacheInvalidationMessage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from threetears.core.backends.broker_generation import GENERATION_BY_EPOCH  # noqa: E402
-from threetears.core.collections.scope_epochs import ScopeEpochs  # noqa: E402
+from threetears.core.collections.caller_transaction import CallerTransaction  # noqa: E402
+from threetears.core.collections.scope_epochs import ScopeEpochs, WriterLease  # noqa: E402
+from packages.core.tests.unit.collections.scope_epochs_db import EpochsCollection, EpochsDb  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections.copy_queries import CopyQueries, CopyVersion  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS  # noqa: E402
@@ -58,6 +60,7 @@ from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS  #
 from packages.core.tests.unit.collections import copy_query_jobs  # noqa: E402
 from threetears.core.process_memory import MemoryReporter  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
     FAILING_AFTER,
     WHOLE_READ_WHYS,
@@ -1299,6 +1302,9 @@ class _Scopes:
         self.held: frozenset[str] | None = None
         #: the scopes a commit withheld (pending at a settled stamp: ScopeEpochs' "A commit may withhold scopes")
         self.withheld: frozenset[str] = frozenset()
+        #: of the scopes held, those only withheld: a dead write's or a commit's, no write touching them since
+        #: (``EpochSnapshot.withheld``, ``Unsettled.withheld``)
+        self.only_withheld: frozenset[str] = frozenset()
         self.on_read: Any = None
         self.reads = 0
 
@@ -1307,8 +1313,16 @@ class _Scopes:
         if self.on_read is not None and self.on_read[0] == self.reads:
             self.on_read[1]()
         if self.held is None:
-            return SimpleNamespace(version=self.version, epochs=dict(self.epochs), pending=self.withheld)
-        return Unsettled("a long write", epochs=dict(self.epochs), pending=self.held, version=self.version)
+            return SimpleNamespace(
+                version=self.version, epochs=dict(self.epochs), pending=self.withheld, withheld=self.only_withheld
+            )
+        return Unsettled(
+            "a long write",
+            epochs=dict(self.epochs),
+            pending=self.held,
+            version=self.version,
+            withheld=self.only_withheld,
+        )
 
     def commit(self, *scopes: str) -> None:
         self.version += 1
@@ -1419,6 +1433,166 @@ async def test_a_scope_a_commit_withheld_stays_settled_until_a_later_commit_move
     assert follower.stamp.epochs == lock.epochs
 
 
+async def test_the_label_names_the_scopes_held_only_because_a_dead_write_withheld_them() -> None:
+    """``PartialStamp.withheld`` (``writer_drops``' "A scope a dead write withheld"). Flips if the copy's label does not
+    say which held scopes are only withheld (a dead write's, no write touching them since), so the writer can never
+    load them again; or says it of a scope a write in progress holds, or of one the copy holds at an older epoch than
+    its last commit (the copy behind that commit, its rows not applied)."""
+    lock = _Scopes()
+    l3, log, backend, follower = _scoped_world(lock)
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    log.commit([("VA", i) for i in range(5)] + [("IL", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    # a write died part way through IL, withheld; no write in progress
+    l3.put([("IL", 0, 50)])
+    log.commit([("IL", 0)])
+    lock.withheld = lock.only_withheld = frozenset({"state:IL"})
+    assert await follower.catch_up()
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and stamp.held == stamp.withheld == frozenset({"state:IL"})
+    # a write in progress touches VA: VA is held, IL is still only withheld
+    lock.held = frozenset({"state:VA", "state:IL"})
+    l3.put([("VA", 1, 77)])
+    log.commit([("VA", 1)])
+    assert await follower.catch_up()
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and stamp.held == frozenset({"state:VA", "state:IL"})
+    assert stamp.withheld == frozenset({"state:IL"}), "a scope a write in progress holds was called only withheld"
+    # another commit moved VA while the copy held it back, then the write died and withheld VA: the copy holds VA at
+    # an older epoch than its last commit, so VA is held for that too
+    lock.commit("state:VA")
+    lock.held = None
+    lock.withheld = lock.only_withheld = frozenset({"state:VA", "state:IL"})
+    assert await follower.catch_up()
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and stamp.held == frozenset({"state:VA", "state:IL"})
+    assert stamp.withheld == frozenset({"state:IL"}), "a scope the copy is behind a commit of was called only withheld"
+
+
+@pytest.mark.parametrize("withheld_before_checkpoint", [False, True])
+async def test_a_copy_started_from_a_checkpoint_labels_a_dead_writes_withheld_scope_only_withheld(
+    withheld_before_checkpoint: bool,
+) -> None:
+    """Flips if a copy started from a checkpoint, while a dead write leaves IL withheld, labels IL held by a write in
+    progress (not in ``PartialStamp.withheld``) on its first pass or a later one: its writer's drops then neither rescue
+    IL nor load it (reports' dev, 2026-12-13 16:10Z, ``diagnosis-lsf-spin-after-restart``, the volume's twin). The
+    checkpoint is written before the withhold (a settled stamp) or after it (the label keeping IL at its epoch)."""
+    lock = _Scopes()
+    l3, log, store, pointers = _L3(), _Log(), _Store(), _Pointers()
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    log.commit([("VA", i) for i in range(5)] + [("IL", i) for i in range(5)])
+    codec: dict[str, Any] = {"encode_stamp": _encode_scoped, "decode_stamp": _decode_scoped}
+    _, writer, _ = _replica(l3, log, lock, store, pointers, "a", **codec)
+    assert not await writer.start()
+    assert await writer.catch_up()
+    settled_il = _l3_of(l3, "IL")
+
+    def dies() -> None:
+        # a write died part way through IL, withheld; no write in progress
+        l3.put([("IL", 0, 50)])
+        log.commit([("IL", 0)])
+        lock.withheld = lock.only_withheld = frozenset({"state:IL"})
+
+    if withheld_before_checkpoint:
+        dies()
+        assert await writer.catch_up()
+        assert writer.stamp.withheld == frozenset({"state:IL"})
+    await writer.checkpointed()
+    assert "votes-ckpt" in pointers.entries
+    if not withheld_before_checkpoint:
+        dies()
+    second, follower, _ = _replica(l3, log, lock, store, pointers, "b", **codec)
+    await follower.start()
+    for attempt in range(3):
+        await follower.catch_up()
+        stamp = follower.stamp
+        assert isinstance(stamp, PartialStamp) and stamp.held == frozenset({"state:IL"}), stamp
+        assert stamp.withheld == frozenset({"state:IL"}), (
+            f"pass {attempt + 1} after the start labelled IL held by a write in progress, not only withheld"
+        )
+    assert [row for row in _copy(second) if row[0] == "IL"] == settled_il, (
+        "a withheld scope's half-written rows were applied"
+    )
+
+
+class _TouchedAfterRead(_Scopes):
+    """the writer's record, with a write's touch and data commit landing right after one read of it answered: the copy
+    read the stamp, then the commit was heard before it took its marks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.after_read: tuple[int, Callable[[], Any]] | None = None
+        self.fired = False
+
+    async def settled(self) -> Any:
+        answer = await super().settled()
+        if self.after_read is not None and self.after_read[0] == self.reads:
+            self.fired = True
+            await self.after_read[1]()
+        return answer
+
+
+def _past(mark: str | None, token: str) -> bool:
+    """whether a table's mark is at or past ``token`` (both ``inc:<n>``)."""
+    return mark is not None and int(mark.split(":")[1]) >= int(token.split(":")[1])
+
+
+async def test_a_label_saying_only_withheld_never_sits_beside_a_mark_past_a_live_writes_commit() -> None:
+    """The one assumption ``WriterDrops``' prune rests on (reports' dev, 2026-12-13 05:41Z, the forecast loader waiting
+    on itself: an applied note entry whose scopes are all only withheld is let go). Flips if a pinned version of the
+    copy (``CopyFollower.current``, what ``WriterCopy.of`` reads) carries a label saying a scope is only withheld while
+    its table's mark is at or past a commit of a write in progress that touched that scope: then the writer would let
+    that live write's entry go while the copy still lacks its rows. The race: a dead write left IL withheld; a new
+    write touches IL and its data commit lands right after the copy's pass read the stamp (still saying withheld), and
+    is heard before the pass takes its marks."""
+    lock = _TouchedAfterRead()
+    registry = CollectionRegistry()
+    l3, log, backend, follower = _scoped_world(lock, registry=registry)
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    log.commit([("VA", i) for i in range(5)] + [("IL", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    # a write died part way through IL, withheld; no write in progress
+    l3.put([("IL", 0, 50)])
+    log.commit([("IL", 0)])
+    lock.withheld = lock.only_withheld = frozenset({"state:IL"})
+    assert await follower.catch_up()
+    assert follower.stamp.withheld == frozenset({"state:IL"})
+    settled_il = _of(backend, "IL")
+    live: list[str] = []
+
+    async def lands() -> None:
+        # a new write touches IL (no longer only withheld) and its first data commit lands and is heard
+        lock.held = frozenset({"state:IL"})
+        lock.only_withheld = frozenset()
+        l3.put([("IL", 3, 99)])
+        live.append(log.commit([("IL", 3)]))
+        await registry.catch_up_generation(_TABLE, live[0], changes=log)
+
+    lock.after_read = (lock.reads + 1, lands)
+    for _ in range(4):
+        await follower.catch_up()
+        async with follower.current() as (_state, stamp, marks):
+            if live and _past(marks.get(_TABLE), live[0]):
+                assert "state:IL" not in getattr(stamp, "withheld", frozenset()), (
+                    "a label said IL was only withheld beside a mark past a live write's commit of it"
+                )
+        assert _of(backend, "IL") == settled_il, "a live write's rows of a held scope were applied"
+    assert lock.fired and live
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and "state:IL" in stamp.held and "state:IL" not in stamp.withheld
+    # the write commits IL: the copy applies it, past the live commit, IL neither held nor withheld
+    lock.commit("state:IL")
+    lock.held = None
+    lock.withheld = frozenset()
+    assert await follower.catch_up()
+    async with follower.current() as (_state, stamp, marks):
+        assert _past(marks.get(_TABLE), live[0])
+        assert "state:IL" not in getattr(stamp, "withheld", frozenset())
+    assert _copy(backend) == l3.held()
+
+
 async def test_a_new_replica_is_ready_during_a_long_write_for_every_scope_it_can() -> None:
     lock = _Scopes()
     l3, log, backend, follower = _scoped_world(lock)
@@ -1435,6 +1609,67 @@ async def test_a_new_replica_is_ready_during_a_long_write_for_every_scope_it_can
     assert await follower.catch_up()
     assert _copy(backend) == l3.held()
     assert l3.rows_read == 5  # IL alone, as a key range: never the table again
+
+
+class _HeldLease:
+    """the writers' lease, held throughout: a holding that died mid-write was followed at once by the next holding of
+    the same key (reports' pod replaced under the same pod id, 2026-12-09)."""
+
+    async def held(self, key: str) -> str:
+        return "pod-a"
+
+
+async def test_a_copy_started_beside_a_dead_write_comes_current_at_the_next_holding_s_begin() -> None:
+    """Flips if a replica's copy, started from a full beside a write in progress whose holding died (its lease key taken
+    at once by the next holding, so no reader abandons it), stays behind on the scopes that write touched until the next
+    holding's own write commits. The next holding's first begin abandons the dead write (owner ruling 2026-12-09), so
+    the copy applies those scopes while the next write is still in progress. Real ``ScopeEpochs`` over a real epochs
+    table (``scope_epochs_db``); reports' local replay of 2026-12-09 waited 30 s on its own commit and failed the round."""
+    db = EpochsDb()
+    writers = {"ap": WriterLease(_HeldLease(), "ap-writer")}  # type: ignore[arg-type]
+
+    def holding() -> ScopeEpochs:
+        return ScopeEpochs(EpochsCollection(db), lanes=("ap",), writers=writers)  # type: ignore[arg-type]
+
+    async def begin(epochs: ScopeEpochs) -> int:
+        conn = db.connection()
+        async with CallerTransaction(conn):
+            return await epochs.begin(conn=conn, lane="ap")
+        raise AssertionError("the caller's transaction swallowed what begin raised")
+
+    async def touch(epochs: ScopeEpochs, version: int, *scopes: str) -> None:
+        conn = db.connection()
+        async with CallerTransaction(conn):
+            await epochs.touch(version, scopes, conn=conn, lane="ap")
+
+    reader = ScopeEpochs(EpochsCollection(db), writers=writers)  # type: ignore[arg-type]
+    l3, log, backend, follower = _scoped_world(SimpleNamespace(settled=reader.settled))  # type: ignore[arg-type]
+    first = holding()
+    version = await begin(first)
+    await touch(first, version, "state:VA", "state:IL")
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    conn = db.connection()
+    async with CallerTransaction(conn):
+        await first.commit(version, (), conn=conn, lane="ap")
+    # the next holding writes IL part way and dies; the copy starts from a full beside its write
+    dead_holding = holding()
+    dead = await begin(dead_holding)
+    await touch(dead_holding, dead, "state:IL")
+    l3.put([("IL", i, 50) for i in range(5)])
+    log.commit([("IL", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    assert _of(backend, "VA") == _l3_of(l3, "VA")
+    assert follower.stamp is not None and follower.stamp.held == frozenset({"state:IL"}), "the case: IL is held"
+
+    successor = holding()
+    running = await begin(successor)
+    assert await follower.catch_up()
+
+    assert isinstance(await reader.settled(), Unsettled), "the successor's write is still in progress"
+    assert _copy(backend) == l3.held(), "the copy waits on the dead write's scope behind the successor's begin"
+    assert follower.stamp.held == frozenset()
+    assert dead <= follower.stamp.epoch("state:IL") < running
 
 
 def _encode_scoped(stamp: Any) -> Any:
@@ -2343,7 +2578,8 @@ async def test_a_key_whose_row_is_of_a_held_scope_is_read_once_across_the_write(
     backend.initialize(_metadata())
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
-    published = PublishedCopy(backend)
+    # the copy holds the table by the follower's key, as a pod's copy does (the DuckDB's primary key is wider)
+    published = PublishedCopy(backend, rules={_TABLE: PartRule(_TABLE, ("geo_id",))})
     follower = CopyFollower(
         registry,
         [FollowedTable(name=_TABLE, key=("geo_id",), columns=_COLUMNS, scope=("state", "state:"))],
@@ -3679,7 +3915,8 @@ async def test_a_key_whose_row_is_of_a_held_scope_is_parked_and_taken_once_more_
     backend.initialize(_metadata())
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
-    published = PublishedCopy(backend)
+    # the copy holds the table by the follower's key, as a pod's copy does (the DuckDB's primary key is wider)
+    published = PublishedCopy(backend, rules={_TABLE: PartRule(_TABLE, ("geo_id",))})
     follower = CopyFollower(
         registry,
         [FollowedTable(name=_TABLE, key=("geo_id",), columns=_COLUMNS, scope=("state", "state:"))],
@@ -3794,6 +4031,35 @@ async def test_keys_heard_and_not_applied_are_reported_as_held_bytes_and_let_go_
     # the pass's line names what is left pending: nothing, once every key applied
     [line] = [record for record in caplog.records if record.getMessage() == "copy follower pass applied"]
     assert line.extra_data["pending"] == {}  # type: ignore[attr-defined]
+
+
+async def test_a_pass_line_splits_its_steps_before_the_stage_and_its_stage_by_source(
+    world: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the pass's line loses the seconds of each step before its stage (the generations read, the stamp, the
+    take of held files, the heard scopes, the deferral, the cleared prefixes, the take) or what its stage read by
+    source. Why: on the dev replay a forecast update's pass spent 1.25-1.52 s before its stage and 1.3-2.4 s staging
+    whatever its size, and its line said one total of each. Three changed keys of a table on no delta files: read from
+    L3 by key, three keys and three rows; nothing from files, nothing as it is."""
+    l3, log, _lock, _backend, follower = world
+    await _warmed(world, 10)
+    l3.put([("VA", 1, 5), ("VA", 2, 6), ("VA", 700, 7)])
+    log.commit([("VA", 1), ("VA", 2), ("VA", 700)])
+    with caplog.at_level(logging.INFO, logger=copy_follower.__name__):
+        assert await follower.catch_up()
+    [line] = [record for record in caplog.records if record.getMessage() == "copy follower pass applied"]
+    said = line.extra_data  # type: ignore[attr-defined]
+    before = said["before_stage"]
+    steps = ("generations", "settled", "take_held_files", "heard_scopes", "deferred_scopes", "cleared_prefixes", "take")
+    assert all(0 <= before[step] <= said["seconds"]["before_stage"] + 0.001 for step in steps), before
+    assert (before["held_files_read"], before["held_file_keys"], before["cleared_prefix_keys"]) == (0, 0, 0)
+    sources = said["stage_sources"]
+    assert (sources["keyed_read"]["keys"], sources["keyed_read"]["rows"]) == (3, 3)
+    assert 0 <= sources["keyed_read"]["seconds"] <= said["seconds"]["stage"] + 0.001
+    assert sources["merged_from_files"] == {"rows": 0, "seconds": 0.0}
+    assert sources["delta_as_is"] == {"files": 0, "rows": 0, "seconds": 0.0}
+    # a table the copy keeps no record of reads none: the record's entry says so, never left out
+    assert sources["record"] == {"buckets": 0, "probes": 0, "seconds": 0.0}
 
 
 async def test_keys_parked_behind_a_write_are_reported_parked_and_put_back_and_the_pass_says_so_at_info(

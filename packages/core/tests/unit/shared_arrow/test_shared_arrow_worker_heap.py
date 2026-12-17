@@ -4,6 +4,7 @@ it ran."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -50,11 +51,22 @@ def _table() -> pa.Table:
     )
 
 
+def _published(store: SharedArrowStore) -> None:
+    """:func:`_table` published to ``store`` as version ``v1``.
+
+    :param store: the store
+    :ptype store: SharedArrowStore
+    """
+    store.publish("v1", {TABLE: _table()})
+
+
 @pytest.fixture
 async def pool(tmp_path: Path) -> AsyncIterator[SharedArrowPool]:
     """one worker over a store holding :func:`_table`, at the report computes' bound; shut down after the test."""
     store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
-    store.publish("v1", {TABLE: _table()})
+    # built and published on a thread: on the loop the table's build held one turn 0.877 s of loop-thread CPU on a
+    # loaded CI runner (2026-12-15, limit 0.533 s there), the test's own setup, no pool code
+    await asyncio.to_thread(_published, store)
     made = SharedArrowPool(store, workers=1, private_bytes=_BOUND, name="heap")
     yield made
     await made.close()

@@ -63,10 +63,12 @@ from threetears.core.backends.arrow_copy import (
     with_typed_constants,
 )
 from threetears.core.backends.broker_generation import (
+    CopyPrefixesEntry,
     collecting_advanced_generations,
     collecting_load_answers,
     committed_generations_record,
     named_delta_files,
+    naming_copy_prefixes,
     naming_delta_files,
     naming_unconfirmed_delta_files,
     reply_generations_since,
@@ -104,6 +106,7 @@ from threetears.core.backends.schema_sql import (
     key_array_type,
     sql_cast,
     upsert_set_columns,
+    versioned_write_set,
 )
 from threetears.core.backends.schema_sql import (
     coerce_row as _coerce_row_fn,
@@ -136,8 +139,15 @@ from threetears.core.collections.delta_files import (
     TableDelta,
     check_delta_scope,
 )
-from threetears.core.collections.delta_keep import DeltaKeepRule
-from threetears.core.collections.epoch_change import RESET_REASON, EpochChange, WholeReach, records_changes
+from threetears.core.collections.delta_keep import DeltaKeepRule, KeepNewestUnits
+from threetears.core.collections.epoch_change import (
+    LOAD_KEY_PREFIXES_MAX_BYTES,
+    RESET_REASON,
+    EpochChange,
+    WholeReach,
+    key_prefixes_bytes,
+    records_changes,
+)
 from threetears.core.collections.flush import FlushStrategy
 from threetears.core.collections.generation import WRITE_GENERATION_UNDECLARED, WriteGenerationDeclaration
 from threetears.core.collections.l2_order import L2_EPOCH_COLUMN, L2_ORDER_COLUMNS, L2_REVISION_COLUMN
@@ -172,11 +182,13 @@ from threetears.core.ddl.tenant_moves import (
 )
 from threetears.core.declared import whole_read
 from threetears.core.entities.base import BaseEntity
+from threetears.core.exceptions import LoadPrefixesTooLargeError
 from threetears.core.eviction import Declared
 from threetears.core.keyset import keyset_pages
 from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, stepped
 from threetears.core.serialization import resolve_base_type
 from threetears.core.sql_fragments import quote_identifier
+from threetears.core.step_timing import StepTimings
 from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy
 from threetears.interfaces.keyed.filters import Fragment
 from threetears.interfaces.keyed.keys import (
@@ -246,6 +258,7 @@ __all__ = [
     "schema_datetime_columns",
     "schema_field_types",
     "rail_arrow_types",
+    "rail_instant_columns",
     "spans_partitions",
 ]
 
@@ -266,6 +279,19 @@ log = get_logger(__name__)
 #: ``committed_before`` not given (:meth:`SchemaBackedCollection._drop_and_advance`): the change was named by no broker
 #: reply (a reset, a failed load's settle, a key-prefix delete settled after its transaction)
 _NO_REPLY: Final = object()
+
+#: the line each request of :meth:`SchemaBackedCollection.load_files` logs as it ends, success or failure: its steps,
+#: in seconds (:mod:`threetears.core.step_timing`). Why: on the export path a load's write was the largest loss against
+#: a plain COPY, and the pod's own work around each request -- the delta file saved before it is sent, the file applied
+#: to this process's copy after it -- was timed nowhere, while the request's connection slot was held (reports
+#: ``diagnosis-lsf-write-steps-2026-12-09.md``, candidate 5, section 5c). Each request one line, a few clock reads:
+#: nothing a row
+LOAD_REQUEST_STEPS: Final = "a load request's steps, in seconds"
+
+#: its steps, in order: ``slot_wait`` (waiting for one of the load's ``connections``), ``save_delta`` (the request's
+#: delta file saved, in a worker), ``request`` (the store's ``load_files``: on a pod the broker's whole answer),
+#: ``apply`` (the change applied here from the file, the generation advanced); ``other_s`` is the rest
+LOAD_REQUEST_STEP_NAMES: Final = ("slot_wait", "save_delta", "request", "apply")
 
 #: the slow-path sites (:func:`threetears.observe.slow_path`, ``threetears_slow_path_total{site}``) of a change that
 #: left no delta file to apply (:meth:`SchemaBackedCollection._drop_and_advance`): key prefixes dropped here, which
@@ -596,6 +622,23 @@ def rail_arrow_types(columns: Sequence[Any]) -> dict[str, Any]:
                 f"column {name!r} ({kind}): the rail answers it otherwise than one Arrow type; read it with fetch"
             )
     return types
+
+
+def rail_instant_columns(columns: Sequence[Any]) -> frozenset[str]:
+    """the ``timestamptz`` columns (``DATETIMETZ_TYPE``) the rail answers as text (:func:`rail_arrow_types`: every one
+    but a ``date_*`` column, an instant in Arrow): those a delta file, a rebuild's rows and a copy hold in one spelling
+    (``arrow_keys.instants_respelled``), its key's or not.
+
+    :param columns: the columns, each with ``name`` and ``column_type``
+    :ptype columns: Sequence[Column]
+    :return: their names
+    :rtype: frozenset[str]
+    """
+    return frozenset(
+        column.name
+        for column in columns
+        if column.column_type == DATETIMETZ_TYPE and not column.name.startswith(_DATED_PREFIX)
+    )
 
 
 # what a delta file may hold of a column's database default (docs/design-pod-delta-files.md, decision 20): the file is
@@ -1504,6 +1547,12 @@ class TableSchema:
         process as its name); None keeps every row. Read only for a table that opts in (:attr:`delta_files`): the
         same rule the table's copy keeps by, so a full holds what a copy holds (``docs/design-pod-delta-files.md``,
         decision 13)
+    :cvar delta_keep_units: the same rule declared as data
+        (:class:`~threetears.core.collections.delta_keep.KeepNewestUnits`: each group keeps its units at the newest
+        order value), beside :attr:`delta_keep`, never with it. The fold applies it as it applies a code rule, and the
+        table's copy keeps each group's held units beside it (``FollowedTable.held_units``), so a writer can name the
+        units it stops keeping as copy-only drops. Checked against the key, the columns and :attr:`delta_state_scope`
+        where declared
     :cvar delta_scope: for a table that opts in to delta files and whose key does not name a row's state (AP results,
         keyed by the race, ``office_key``, with the state in ``join_state_code``), the row column holding the state: a
         delete marker carries the key alone otherwise, and fulls are cut per state, so each of the table's deletes
@@ -1597,7 +1646,8 @@ class TableSchema:
     # and the collection class reads its switch from it.
     write_generation: WriteGenerationDeclaration = WRITE_GENERATION_UNDECLARED
     # which tenant the table's change records belong to (threetears.core.tenancy); the
-    # collection class reads it from here, as it reads write_generation
+    # collection class reads it from here, as it reads write_generation. A table carrying an epoch records it in its
+    # restore declaration, so a class naming another is refused (SplitTenancyError): declare it here, once
     tenancy: Tenancy = TENANCY_UNDECLARED
     # the table's eviction policy in a process's SQLite L1 (threetears.core.eviction: EVICTABLE, a cache of reads a
     # miss refills; KEEP, what a reader treats as complete or a write needs), with why. No default: the L1 refuses
@@ -1609,6 +1659,9 @@ class TableSchema:
     # the rows of each state a full of the table keeps at a fold (threetears.core.collections.delta_fold); a class,
     # compared and hashed by its name like every other field, so the schema stays a value
     delta_keep: type[DeltaKeepRule] | None = None
+    # the same, declared as data (threetears.core.collections.delta_keep.KeepNewestUnits): each group keeps its units
+    # at the newest order value. Beside delta_keep, never with it: a table keeps by one rule
+    delta_keep_units: KeepNewestUnits | None = None
     # the row column a delete marker carries the row's state in, for a table whose key does not name it (decision 27):
     # the table's declared state column (DeclaredScope), the one a local copy's state read is pinned by
     delta_scope: Annotated[str | None, DeclaredScope] = None
@@ -1673,6 +1726,16 @@ class TableSchema:
             self._check_delta_scope(pk_cols)
         if self.delta_state_scope is not None:
             self._check_delta_state_scope(pk_cols)
+        if self.delta_keep_units is not None:
+            if self.delta_keep is not None:
+                raise ValueError(f"{self.name}: a table keeps by one rule: delta_keep or delta_keep_units, not both")
+            # refused where it is declared: a unit off the key's lead, a column neither held nor computed, a scoped
+            # table's unit or group without its state
+            self.delta_keep_units.checked_against(
+                pk_cols,
+                frozenset(column.name for column in self.columns),
+                None if self.delta_state_scope is None else self.delta_state_scope[0],
+            )
         # coerce partition columns to immutable so callers do not have
         # to declare both flags. partition columns identify the slot a
         # row belongs to; mutating the value would corrupt the partition
@@ -2332,6 +2395,16 @@ class TableSchema:
         :raises ValueError: naming the table, the column or feature, and why
         """
         why = "a delta file is written before the commit and cannot know the database's answer"
+        if self.row_epoch is not None and not self.row_epoch.versions:
+            # 2026-12-05 (owner's ruling): a stamped table's row epoch is the database's pick at the write,
+            # GREATEST(epoch + 1, <stamp>), so the file's epoch would differ from the one L3 ends with, and a reader
+            # keeping the row with the newer row epoch would keep the wrong one. No table declared it when refused
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): delta_files=True with row_epoch=ROW_STAMPED: the database picks a "
+                f"stamped row's epoch at the write (GREATEST(epoch + 1, <stamp>)), so the delta file would carry a "
+                f"different epoch than L3 ends with; {why}. Declare the table row_versions(<scope>) to keep delta "
+                f"files (the writer draws each version's epoch), or leave delta_files off"
+            )
         guards = [
             (self.cas_column is not None, f"cas_column={self.cas_column!r}", "a compare-and-swap fenced write"),
             (
@@ -3462,6 +3535,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             defaults=self.schema.delta_file_defaults,
             scope_column=self.schema.delta_scope,
             state_scope=self.schema.delta_state_scope,
+            # the writer draws every write's epoch of a versioned table, so its deletes and clears are stamped as L3
+            # records them, and its file says so when every one is (2026-12-05, TableDelta.stamped)
+            stamps=self.schema.versioned,
+            instants=rail_instant_columns(self.schema.columns),
         )
 
     def _refuse_unfiled(self, writer: str) -> None:
@@ -3547,8 +3624,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
 
     def _record_one(self, data: dict[str, Any], conn: Any, writer: str, *, fenced: bool = False) -> None:
         """record one row a store write sends, and the columns its statement sets in a row already held
-        (:func:`~threetears.core.backends.schema_sql.upsert_set_columns`), for the delta file of a table that opts
-        in: on the caller's transaction, or refused when there is none to save the file before.
+        (:func:`~threetears.core.backends.schema_sql.upsert_set_columns`; every column for a versioned table, whose
+        write appends a whole new version, :func:`~threetears.core.backends.schema_sql.versioned_write_set`), for the
+        delta file of a table that opts in: on the caller's transaction, or refused when there is none to save the file
+        before.
 
         :param data: the row as sent
         :ptype data: dict[str, Any]
@@ -3568,13 +3647,17 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if transaction is None:
             self._refuse_unfiled(writer)
         else:
-            transaction.record_rows(self, [data], upsert_set_columns(self.schema, data, fenced=fenced))
+            whole = versioned_write_set(self.schema)
+            written = upsert_set_columns(self.schema, data, fenced=fenced) if whole is None else whole
+            transaction.record_rows(self, [data], written)
 
     def _bulk_written(
         self, rows: Sequence[Mapping[str, Any]], store: Any, *, copy: bool
     ) -> list[str] | list[list[str]]:
         """the columns :meth:`save_rows`' statements set in a row already held, for a table that opts in to delta
-        files: a bulk statement's one ``SET`` list (every mutable column its first row's columns emit,
+        files: every column for a versioned table, whichever way its rows go (each is a whole new version,
+        :func:`~threetears.core.backends.schema_sql.versioned_write_set`); otherwise a bulk statement's one ``SET``
+        list (every mutable column its first row's columns emit,
         :func:`~threetears.core.backends.schema_sql.bulk_update_columns`), none for a copy (it inserts and never
         updates), or each row's own when the store upserts a row at a time.
 
@@ -3587,7 +3670,13 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :return: one list for every row, or one a row
         :rtype: list[str] | list[list[str]]
         """
-        if not self.writes_delta_files or not rows or copy:
+        if not self.writes_delta_files or not rows:
+            return []
+        whole = versioned_write_set(self.schema)
+        if whole is not None:
+            # one list for every row, never one a row: a row-at-a-time store's rows share it too
+            return whole
+        if copy:
             return []
         if isinstance(store, BulkDurableStore):
             return bulk_update_columns(self.schema, insert_columns_for_data(self.schema, dict(rows[0]))) or []
@@ -4221,14 +4310,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # enrolled before the write, so a write whose outcome is unknown is settled with the rest; a versioned table's
         # append names its epoch, which the transaction checks against its run markers of the table (enroll_all)
         transaction.enroll_all(enrollments, epoch=self._appended_epoch(stamps))
-        # an append (a versioned table's new version) replaces the key's row whole, as the upsert it stands for set every
-        # mutable column: its delta file records that SET list, never the append's empty one
-        written = (
-            bulk_update_columns(self.schema, insert_columns_for_data(self.schema, dict.fromkeys(stamped.column_names)))
-            or []
-            if plan.kind == "append"
-            else plan.update_columns
-        )
+        # a versioned table's write (an append, or a copy) is a whole new version: its file records every column, as
+        # the INSERT stored it (versioned_write_set: why); any other table's, the SET list its upsert names
+        whole = versioned_write_set(self.schema)
+        written: Sequence[str] = plan.update_columns if whole is None else whole
         transaction.record_arrow(self, stamped, written)
         # every key leaves L1 in one write before the store's, not one write a key
         await self._evict_l1_many_off_loop(keys)
@@ -4402,6 +4487,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         ``TRUNCATE`` that fails drops and advances too, since a reply lost after the broker ran it
         leaves the table emptied; the store's failure still reaches the caller.
 
+        A table that opts in to delta files saves its reset's file first, the clear alone (the empty prefix), and its
+        record names it once the ``TRUNCATE`` ran, so a copy applies the reset from it as any change; a failed
+        ``TRUNCATE``'s record names none.
+
         :return: nothing
         :rtype: None
         :raises ValueError: when the collection has no durable store, its store cannot truncate, or
@@ -4428,19 +4517,38 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"would land after the table was emptied"
             )
         reach = WholeReach(reason=RESET_REASON)
+        # a table that opts in to delta files owes a file like any commit: the clear alone (the empty prefix), saved
+        # before the TRUNCATE and named by its record, so a copy following by key applies the reset from it (study of
+        # unknown keys, 2026-12-02, cause 2). Never named after a failed TRUNCATE: it may not have run, and a file saying
+        # "cleared" would empty every copy of a table L3 still holds; that record names none and is read as before
+        named: dict[str, str] = {}
+        if self.writes_delta_files:
+            cleared = self.table_delta()
+            cleared.clears_table()
+            named = await save_delta_files({self.table_name: cleared}, version=None)
+        truncated = False
         try:
-            await whole_read(
-                store.truncate(self.table_name, reason=RESET_REASON),
-                kind="operator_reset",
-                reason="an operator's reset empties the table in L3 with TRUNCATE; its epoch names the reset",
-                ruling="Pace 2026-11-12: operator_reset declared in code; coordinator 2026-11-12: plain truncate() retired, reset() the one caller",
-                proof="packages/core/tests/unit/collections/test_truncate.py::test_the_store_s_truncate_is_reached_only_from_an_operator_s_reset",
-            )
-        except (Exception, asyncio.CancelledError) as exc:
-            # a reply lost or timed out may still have emptied the table: drop as if it had
-            await self._drop_and_advance_after_failure("reset failed", exc, reach=reach)
-            raise
-        await self._drop_and_advance("reset", reach=reach)
+            try:
+                # the request names the file (DELTA_FILES_FIELD), so a broker that writes the record names it too
+                with naming_delta_files(named):
+                    await whole_read(
+                        store.truncate(self.table_name, reason=RESET_REASON),
+                        kind="operator_reset",
+                        reason="an operator's reset empties the table in L3 with TRUNCATE; its epoch names the reset",
+                        ruling="Pace 2026-11-12: operator_reset declared in code; coordinator 2026-11-12: plain truncate() retired, reset() the one caller",
+                        proof="packages/core/tests/unit/collections/test_truncate.py::test_the_store_s_truncate_is_reached_only_from_an_operator_s_reset",
+                    )
+            except (Exception, asyncio.CancelledError) as exc:
+                # a reply lost or timed out may still have emptied the table: drop as if it had
+                await self._drop_and_advance_after_failure("reset failed", exc, reach=reach)
+                raise
+            truncated = True
+            with naming_delta_files(named):
+                await self._drop_and_advance("reset", reach=reach)
+        finally:
+            if named:
+                # kept once the TRUNCATE ran (its record names it); else an orphan for the sweep
+                OWN_DELTA_SAVES.settled(list(named.values()), landed=truncated)
 
     async def load_files(
         self,
@@ -4457,6 +4565,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None = None,
         write_version: int | None = None,
         lane: str | None = None,
+        prefix_column: str | None = None,
+        prefix_values: pa.Array | pa.ChunkedArray | None = None,
     ) -> int:
         """load the table in L3 from parquet files, then drop what every cache holds of it.
 
@@ -4492,6 +4602,21 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         request that fails stops the others (cancelled, then awaited, so none is left running), and the drop and the
         advance happen once, before the failure reaches the caller.
 
+        **Rows dropped from the copy only** (``delta.copy_only_prefixes``; the owner's decision of 2026-12-03): the key
+        prefixes the load's rows make obsolete (an older run of a group the load writes again), which every copy and the
+        fold drop while L3 keeps them. No statement is sent for them. They ride the load's LAST request and nothing
+        else: its delta file names them as clears applied after its rows (so a load holding two runs of one group drops
+        the older, which it wrote itself), and its record names them (``EpochChange.copy_prefixes``) beside the load's
+        reach; on the hub's broker that request carries them (``COPY_PREFIXES_FIELD``). The last request is sent only
+        once every other request committed (over several connections, the others side by side first, then it alone),
+        so the drops never apply before every row of the load is in. A load that fails part way never applies them:
+        a request before the last that fails stops the load before the last is sent, and the last failing part way is
+        recorded naming its file unconfirmed, which names no copy prefix (its file is confirmed from L3 by its keys,
+        clearing none). Running the load again (its ``replaces`` deleting what the failed run committed) carries them
+        again on its own last request, so they are never lost. Checked before anything is sent: a load of no file
+        naming them is refused (its record would name no rows that make them obsolete), as is a prefix off the key's
+        lead or a scope for a table that carries none.
+
         **A reload is analysed** (``reload=True``, said only by a caller refilling a table it emptied with
         :meth:`reset`, or a new one): after its last request, a load of :data:`ANALYZE_AFTER_ROWS` rows or more has
         its store refresh the table's planner statistics (:class:`~threetears.core.backends.protocol.AnalyzingStore`),
@@ -4517,6 +4642,15 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             None takes the one prefix the constants lead the key with. A load naming neither is refused: its epoch
             could name only the whole table
         :ptype prefixes: Sequence[Mapping[str, Any]] | None
+        :param prefix_column: with ``prefix_values``, the key prefixes as one column and its values, for a caller whose
+            data is Arrow end to end (owner ruling, 2026-12-04): one single-column prefix ``{prefix_column: value}`` a
+            value, in order, exactly as ``prefixes`` naming them (the request, the epoch and the wire are the same; the
+            values become the request's small JSON prefix list here, as the mapping form's do). Instead of
+            ``prefixes``, never beside it; None for the mapping form
+        :ptype prefix_column: str | None
+        :param prefix_values: the values of ``prefix_column``, none null; an empty array names no prefix, refused as
+            an empty ``prefixes`` is
+        :ptype prefix_values: pa.Array | pa.ChunkedArray | None
         :param reload: whether this load refills a table emptied (:meth:`reset`) or new: only such a load is analysed
         :ptype reload: bool
         :param delta: the rows the files hold, as the caller read them from the same files, and the key prefixes the
@@ -4551,12 +4685,19 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :raises ValueError: when the collection has no durable store, its store cannot load files,
             it defers its L3 writes (a buffered row would land among the loaded ones), a bound is
             under one, ``connections`` is under one, or one file alone needs a longer wait than the cap; when
-            ``on_commit`` is given with no ``delta`` (a load that saves no file has none to hand)
+            ``on_commit`` is given with no ``delta`` (a load that saves no file has none to hand); when
+            ``prefix_column`` and ``prefix_values`` are not given together, are given beside ``prefixes``, or a value is
+            null
         :raises GenerationUnavailableError: when the table's write generation had to advance and
             could not; the rows are loaded and this process's caches dropped
         :raises DeltaFileRefusedError: when the table opts in to delta files and no ``delta`` is given: the store
             copies the files itself, so no row passes through this process to be saved in one
+        :raises LoadPrefixesTooLargeError: with a ``delta``, when the load's key prefixes and its copy-only drops pass
+            :data:`~threetears.core.collections.epoch_change.LOAD_KEY_PREFIXES_MAX_BYTES`; nothing is sent, the
+            replaced prefixes' delete included
         """
+        if prefix_column is not None or prefix_values is not None:
+            prefixes = self._column_prefixes(prefixes, prefix_column, prefix_values)
         if delta is None and on_commit is not None:
             raise ValueError(
                 f"{type(self).__name__}.load_files: on_commit is given with no delta; a load that saves no delta "
@@ -4591,6 +4732,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"{type(self).__name__}.load_files: {self.table_name} defers its L3 writes, and a buffered row "
                 f"would land among the loaded ones"
             )
+        # the prefixes the load drops from the copy only, as text, each once: checked before anything is sent
+        dropped = self._load_drops(delta, files)
+        # the reach of a load that saves delta files, held to the broker's bound before anything is sent, the replaced
+        # prefixes' delete included: past it the broker records the load by its constants, and a stopped request's
+        # record would then name no file, a hole no copy can fill. A table saving none is recorded wider, never wrong
+        checked = self._load_reach(constants or {}, prefixes) if delta is not None and files else None
+        if checked is not None:
+            self._refuse_past_prefix_bound(checked, dropped)
         if delta is not None and delta.replaces:
             await self._delete_replaced(store, delta.replaces, on_commit, write_version=write_version, lane=lane)
         if not files:
@@ -4605,7 +4754,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             # The write's version stays required: its begin is what moved this process's clock past the previous
             # writer's last_epoch (ScopeEpochs.begin), so the load's rows sort above that writer's
             constants = {**(constants or {}), EPOCH_COLUMN: next_epoch()}
-        reach = WholeReach(prefixes=tuple(self._load_reach(constants or {}, prefixes)))
+        # named prefixes are the ones checked; the constants' one is taken again, from the constants now stamped
+        reach = WholeReach(
+            prefixes=tuple(
+                checked if checked is not None and prefixes is not None else self._load_reach(constants or {}, prefixes)
+            )
+        )
+        # the reach of the load's last request: its record names the drops beside it (EpochChange.copy_prefixes)
+        carried = WholeReach(prefixes=reach.prefixes, copy_prefixes=dropped) if dropped else reach
         per_transaction = self.LOAD_ROWS_PER_TRANSACTION if rows_per_transaction is None else rows_per_transaction
         bound = self.LOAD_TIMEOUT_MS if timeout_ms is None else timeout_ms
         # refused here, before anything is sent: only a single file too long for one reply
@@ -4625,11 +4781,53 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # cancel, a lost reply or a broker naming no outcome may have landed rows
         may_have_landed: list[bool] = []
 
-        async def one(request: Sequence[LoadFile]) -> int:
+        async def timed(request: Sequence[LoadFile], *, carries: bool = False) -> int:
+            # each request's own steps, logged as it ends however it ends (LOAD_REQUEST_STEPS says why)
+            steps = StepTimings.start(*LOAD_REQUEST_STEP_NAMES)
+            loaded: int | None = None
+            failure: str | None = None
+            try:
+                rows = await one(request, steps, carries=carries)
+                loaded = rows
+                return rows
+            except BaseException as exc:
+                failure = type(exc).__name__
+                raise
+            finally:
+                log.info(
+                    LOAD_REQUEST_STEPS,
+                    extra={
+                        "extra_data": {
+                            "table": self.table_name,
+                            "files": len(request),
+                            "rows": sum(file.rows for file in request),
+                            "loaded": loaded,
+                            "failure": failure,
+                            **steps.fields(),
+                        }
+                    },
+                )
+
+        async def one(request: Sequence[LoadFile], steps: StepTimings, *, carries: bool = False) -> int:
             async with slots:
+                steps.since("slot_wait", steps.began)
                 named: dict[str, str] = {}
                 if delta is not None:
-                    named = await self._save_load_delta(request, given, constants or {}, write_version)
+                    with steps.step("save_delta"):
+                        named = await self._save_load_delta(
+                            request, given, constants or {}, write_version, drops=delta if carries else None
+                        )
+                # the load's last request names its drops to the broker (COPY_PREFIXES_FIELD); every other names none
+                naming = (
+                    {
+                        self.table_name: CopyPrefixesEntry(
+                            copy=[dict(prefix) for prefix in dropped],
+                            reach=[dict(prefix) for prefix in reach.prefixes],
+                        )
+                    }
+                    if carries
+                    else {}
+                )
                 # the generations the request's commit wrote, learned as a CallerTransaction learns its own: from the
                 # broker's reply on a pod, from this process's advance on a direct pool
                 before = committed_generations_record()
@@ -4647,26 +4845,30 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 try:
                     with (
                         naming_delta_files(named),
+                        naming_copy_prefixes(naming),
                         collecting_advanced_generations(advanced),
                         collecting_load_answers(answers),
                     ):
                         sent = len(may_have_landed)
                         may_have_landed.append(True)
                         try:
-                            result = await store.load_files(
-                                self.table_name,
-                                request,
-                                columns=columns,
-                                constants=dict(constants or {}),
-                                rows_per_transaction=per_transaction,
-                                timeout_ms=bound,
-                                key_prefixes=[dict(prefix) for prefix in reach.prefixes],
-                                **laned,
-                            )
+                            with steps.step("request"):
+                                result = await store.load_files(
+                                    self.table_name,
+                                    request,
+                                    columns=columns,
+                                    constants=dict(constants or {}),
+                                    rows_per_transaction=per_transaction,
+                                    timeout_ms=bound,
+                                    key_prefixes=[dict(prefix) for prefix in reach.prefixes],
+                                    **laned,
+                                )
                         except (Exception, asyncio.CancelledError) as exc:
                             may_have_landed[sent] = not (answers and answers[-1].nothing_landed)
                             if named:
-                                # kept (named by an unconfirmed record), or an orphan for the sweep
+                                # kept (named by an unconfirmed record), or an orphan for the sweep. Settled by the
+                                # load's own reach: a request that failed names no drop (EpochChange refuses one beside
+                                # an unconfirmed file), so its drops never apply without its rows
                                 landed = await self._after_failed_request(named, reach, answers, exc)
                                 nothing_landed = landed and bool(answers) and answers[-1].nothing_landed
                             raise
@@ -4674,13 +4876,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                         if delta is not None:
                             # one epoch a request, each naming its own file: a file holding a later request's rows
                             # would hand a copy rows L3 does not hold yet, or never will once that request fails
-                            await self._drop_and_advance(
-                                "loaded from files",
-                                reach=reach,
-                                committed_before=before,
-                                rows=result.row_count,
-                                requests=1,
-                            )
+                            with steps.step("apply"):
+                                await self._drop_and_advance(
+                                    "loaded from files",
+                                    reach=carried if carries else reach,
+                                    committed_before=before,
+                                    rows=result.row_count,
+                                    requests=1,
+                                )
                     landed = True
                 finally:
                     if named:
@@ -4694,11 +4897,16 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             return result.row_count
 
         try:
+            # the drops ride the last request alone, sent once every other one committed
+            last = len(requests) - 1 if dropped else -1
             if connections == 1:
-                for request in requests:
-                    written += await one(request)
+                for at, request in enumerate(requests):
+                    written += await timed(request, carries=at == last)
             else:
-                written = sum(await _all_or_first_failure([one(request) for request in requests]))
+                others = requests[:last] if dropped else requests
+                written = sum(await _all_or_first_failure([timed(request) for request in others]))
+                if dropped:
+                    written += await timed(requests[last], carries=True)
         except (Exception, asyncio.CancelledError) as exc:
             # the load commits as it goes: the requests and transactions before a failure stay
             # committed, and a reply lost or timed out may follow a load the broker finished. A table that opts in to
@@ -4904,7 +5112,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype replaces: Sequence[Mapping[str, Any]]
         :param on_commit: told the delete's delta file and generation once it committed (:meth:`load_files`)
         :ptype on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None
-        :param write_version: the load's write version, naming the delete's delta file (:meth:`load_files`)
+        :param write_version: the load's write version, naming the delete's delta file (:meth:`load_files`) and
+            stamped on a versioned table's run markers (:meth:`delete_prefixes`' ``source_version``)
         :ptype write_version: int | None
         :param lane: the load's writer lane: a versioned table's transaction takes its turn, so the scopes it touches
             land on the lane's marks (``CallerTransaction.take_lane``); None the default lane
@@ -4925,9 +5134,41 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             declared = self.schema.row_epoch
             if lane is not None and declared is not None and declared.epochs is not None:
                 transaction.take_lane(declared.epochs, lane_mark(lane, ""))
-            await self.delete_prefixes(replaces, conn=conn)
+            # the load's write version on each run marker of a versioned table, as on its rows: a load that dies after
+            # this commit leaves markers no reader obeying the rule counts until their state commits (CountCut)
+            await self.delete_prefixes(replaces, conn=conn, source_version=write_version)
         if on_commit is not None and transaction.delta_files:
             _hand_commit(on_commit, transaction.delta_files, transaction.committed_generations)
+
+    def _load_drops(self, delta: LoadDelta | None, files: Sequence[LoadFile]) -> tuple[dict[str, str], ...]:
+        """the key prefixes a load drops from the copy only (``LoadDelta.copy_only_prefixes``), as text, each once, as
+        its last request's record names them; checked before anything is sent, as its file takes them.
+
+        :param delta: the load's delta
+        :ptype delta: LoadDelta | None
+        :param files: the load's files
+        :ptype files: Sequence[LoadFile]
+        :return: the prefixes; empty for none
+        :rtype: tuple[dict[str, str], ...]
+        :raises ValueError: when the load loads no file (no request's record would carry them, nor name rows that make
+            them obsolete), a prefix does not lead the key, or a scope is named for a table whose file carries none
+        """
+        if delta is None or not delta.copy_only_prefixes:
+            return ()
+        if not files:
+            raise ValueError(
+                f"{type(self).__name__}.load_files: {self.table_name}: the load drops key prefixes from the copy only "
+                f"and loads no file; name them on the load whose rows make them obsolete, whose last request carries "
+                f"them"
+            )
+        # refused here as the last request's file would refuse them: off the key's lead, a scope the table lacks
+        self.table_delta().copy_clears(delta.copy_only_prefixes, scope=delta.copy_only_scope)
+        named: list[dict[str, str]] = []
+        for prefix in delta.copy_only_prefixes:
+            text = self.key_prefix_of(prefix)
+            if text not in named:
+                named.append(text)
+        return tuple(named)
 
     async def _save_load_delta(
         self,
@@ -4935,9 +5176,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         given: Mapping[int, Any],
         constants: Mapping[str, Any],
         write_version: int | None,
+        *,
+        drops: LoadDelta | None = None,
     ) -> dict[str, str]:
         """save one request's delta file before the request is sent: its files' rows the caller gave, with the load's
-        constants, written as a copy writes them (inserted, never merged onto a row held).
+        constants, written as a copy writes them (inserted, never merged onto a row held; a versioned table's rows are
+        whole new versions, every column written).
 
         :param request: the request's files
         :ptype request: Sequence[LoadFile]
@@ -4947,19 +5191,116 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype constants: Mapping[str, Any]
         :param write_version: the load's write version, naming the file (:meth:`load_files`)
         :ptype write_version: int | None
+        :param drops: on the load's last request, its delta: the file names its copy-only prefixes
+            (``LoadDelta.copy_only_prefixes``) as clears applied after the rows; None on every other request
+        :ptype drops: LoadDelta | None
         :return: the table -> its file's name
         :rtype: dict[str, str]
         :raises ValueError: when a file's rows given are not as many as it holds
         :raises DeltaFileRefusedError: when no delta files directory is configured
         """
         table_delta = self.table_delta()
-        # joined, typed, checked against the files' counts and saved in the worker process the save runs in
-        table_delta.load([given[id(file)] for file in request], [file.rows for file in request], constants)
-        return await save_delta_files({self.table_name: table_delta}, version=write_version)
+        # joined, typed, checked against the files' counts and saved in the worker process the save runs in; a versioned
+        # table's load appends whole new versions, so its rows record every column written (versioned_write_set: why),
+        # any other's none (a COPY sets no column of a row held)
+        table_delta.load(
+            [given[id(file)] for file in request],
+            [file.rows for file in request],
+            constants,
+            versioned_write_set(self.schema) or (),
+        )
+        if drops is not None:
+            # applied after the request's rows, its own under them too: no statement, L3 keeps them
+            table_delta.copy_clears(drops.copy_only_prefixes, scope=drops.copy_only_scope)
+        # the file says its rows (and its copy-only clears) are its record's whole change (delta_files._LOAD_METADATA):
+        # the request only inserts, and what it makes obsolete leaves by the replaced prefixes' own commit or by those
+        # clears. Its record names the load's reach (a prefix a state), which the file never clears: clearing it would
+        # drop every other run of each state. Without the word, the keys reader answered unnamed_reach for each load and
+        # 565 browser cuts of reports dev round 1 (2026-12-09; 3 loads of lsf_projections, 10,445 rows) froze for good
+        table_delta.loaded = True
+        # the load's row constant is its highest row epoch: its copy-only clears take it as their stamp (owner's ruling,
+        # 2026-12-05), so they cover exactly the load's rows and every later writer stays above it
+        return await save_delta_files(
+            {self.table_name: table_delta}, version=write_version, s_max=constants.get(EPOCH_COLUMN)
+        )
 
     def _key_columns(self) -> tuple[str, ...]:
         key = self.schema.primary_key
         return tuple(key) if isinstance(key, tuple) else (key,)
+
+    def _column_prefixes(
+        self,
+        prefixes: Sequence[Mapping[str, Any]] | None,
+        column: str | None,
+        values: pa.Array | pa.ChunkedArray | None,
+    ) -> list[dict[str, Any]]:
+        """a load's key prefixes given as one column and an Arrow array of its values, as the mappings ``prefixes=``
+        names: one ``{column: value}`` a value, in order.
+
+        The values are read as Python here, and only here: the request carries its prefixes as a small JSON list (the
+        wire and the hub unchanged, so an old hub and a new pod keep working either way round), and a load's prefixes
+        are few (a state each, at most 51, or the races of one state). The caller's own code never turns them into
+        Python (owner ruling, 2026-12-04).
+
+        :param prefixes: the mapping form, which must not be given beside this one
+        :ptype prefixes: Sequence[Mapping[str, Any]] | None
+        :param column: the prefix's one column
+        :ptype column: str | None
+        :param values: its values, none null
+        :ptype values: pa.Array | pa.ChunkedArray | None
+        :return: the prefixes, one a value, in order (function-local)
+        :rtype: list[dict[str, Any]]
+        :raises ValueError: when only one of ``column`` and ``values`` is given, ``prefixes`` is given beside them, or a
+            value is null
+        """
+        name = f"{type(self).__name__}.load_files"
+        if prefixes is not None:
+            raise ValueError(
+                f"{name}: {self.table_name}: name the key prefixes either as mappings (prefixes=) or as one column and "
+                f"its values (prefix_column=, prefix_values=), never both"
+            )
+        if column is None or values is None:
+            raise ValueError(
+                f"{name}: {self.table_name}: prefix_column= and prefix_values= are given together, the column and its "
+                f"values; {'prefix_values' if values is None else 'prefix_column'}= is missing"
+            )
+        if values.null_count:
+            raise ValueError(
+                f"{name}: {self.table_name}: prefix_values= holds {values.null_count} null values of {column!r}; a key "
+                f"prefix names a value"
+            )
+        return [{column: value} for value in values.to_pylist()]
+
+    def _refuse_past_prefix_bound(
+        self, reach: Sequence[Mapping[str, str]], dropped: Sequence[Mapping[str, str]]
+    ) -> None:
+        """refuse a load whose key prefixes, with those its last request drops from the copies, pass what one record of
+        it holds (:data:`~threetears.core.collections.epoch_change.LOAD_KEY_PREFIXES_MAX_BYTES`), measured as the hub's
+        broker measures them. Every request names the whole reach, so one check covers them all.
+
+        :param reach: the load's key prefixes as text, each once
+        :ptype reach: Sequence[Mapping[str, str]]
+        :param dropped: the prefixes its last request drops from the copies, as text, each once; empty for none
+        :ptype dropped: Sequence[Mapping[str, str]]
+        :return: nothing
+        :rtype: None
+        :raises LoadPrefixesTooLargeError: naming the size, the bound and what to do
+        """
+        size = key_prefixes_bytes((*reach, *dropped))
+        if size <= LOAD_KEY_PREFIXES_MAX_BYTES:
+            return
+        raise LoadPrefixesTooLargeError(
+            f"{type(self).__name__}.load_files: {self.table_name}: the load names {len(reach)} key prefixes"
+            + (f" and drops {len(dropped)} from the copies" if dropped else "")
+            + f", {size} bytes as a record holds them, past the {LOAD_KEY_PREFIXES_MAX_BYTES}-byte bound of one load's "
+            f"record. Nothing was sent. Past it the hub records the load without its prefixes, and a request that "
+            f"stops would leave a record naming no delta file. Name fewer, wider prefixes (fewer leading key columns, "
+            f"e.g. the state rather than each office in it), or split the load into loads each within the bound",
+            table=self.table_name,
+            size=size,
+            limit=LOAD_KEY_PREFIXES_MAX_BYTES,
+            prefixes=len(reach),
+        )
 
     def _load_reach(
         self, constants: Mapping[str, Any], prefixes: Sequence[Mapping[str, Any]] | None
@@ -4984,6 +5325,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 )
             return [prefix]
         named: list[dict[str, str]] = []
+        # function-local: each prefix named, by its items, so a repeat is found in one look, never a walk of ``named``
+        # (a whole load's 3,734 prefixes held the loop 0.12 s by the walk, H-9)
+        seen: set[frozenset[tuple[str, str]]] = set()
         for given in prefixes:
             prefix = self.key_prefix_of(given)
             if not prefix or set(prefix) != set(given):
@@ -4991,7 +5335,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                     f"{type(self).__name__}: {self.table_name}: {dict(given)} is not a key prefix (the leading columns "
                     f"of {list(self._key_columns())}, each with a value)"
                 )
-            if prefix not in named:
+            items = frozenset(prefix.items())
+            if items not in seen:
+                seen.add(items)
                 named.append(prefix)
         if not named:
             raise ValueError(f"{type(self).__name__}: {self.table_name}: prefixes= names none")
@@ -5075,7 +5421,13 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         """
         registry = self.registry
         delta_file = named_delta_files().get(self.table_name)
-        from_file = registry is not None and reach is not None and bool(reach.prefixes) and delta_file is not None
+        # a reset naming its file (the clear, then its rows) is applied from it as a prefix change is: no copy reloads
+        from_file = (
+            registry is not None
+            and reach is not None
+            and (bool(reach.prefixes) or reach.reason == RESET_REASON)
+            and delta_file is not None
+        )
         # with a delta file the registry applies the epoch from it once the generation advances
         # (_advance_then_apply_file); without one it drops what the change reached here
         if registry is not None and not from_file:
@@ -5094,10 +5446,15 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 if why != "reset":
                     slow_path(SLOW_TABLE_DROPPED, 1, f"a whole-table change ({reason}, {why}): the table dropped")
                 registry.drop_table(self.table_name, reason=reason, why=why)
-        if registry is None or registry.get_collection(self.table_name) is not self:
+        reset_from_file = from_file and reach is not None and reach.reason == RESET_REASON
+        if registry is None or registry.get_collection(self.table_name) is not self or reset_from_file:
             # an instance the registry does not hold hears no epoch it applies, so it drops its own L1 here, after the
             # commit (a read from now on is of L3 as the change left it): one site for both paths, the whole-table
-            # change the record names (announced by the advance below)
+            # change the record names (announced by the advance below). A reset naming its file drops its own L1 here
+            # too, before the advance: the advance may name no epoch here (a collection keeping no write generation,
+            # no broker reply naming it), and this process's own rows of the old table must not outlive the commit
+            # either way; when it names one, the registry's apply of the reset drops the (now empty) L1 again, a
+            # no-op. One drop site, not a second one after the advance (the epoch rule's whole-drop ledger)
             self.drop_cached_table()
         if from_file:
             assert registry is not None and reach is not None and delta_file is not None  # noqa: S101 -- from_file
@@ -5163,10 +5520,17 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                     table=self.table_name,
                     token=token,
                     whole_table=True,
-                    prefixes=[dict(prefix) for prefix in reach.prefixes],
+                    prefixes=[dict(prefix) for prefix in reach.prefixes] or None,
+                    reason=reach.reason,
                     delta_file=delta_file,
+                    copy_prefixes=[dict(prefix) for prefix in reach.copy_prefixes] or None,
                 )
             )
+        elif reach.reason == RESET_REASON:
+            # a reset with no generation named here: this process's own rows of the table left its L1 whole before the
+            # advance (:meth:`_drop_and_advance`), and its scans leave now; its copy applies the reset from the file
+            # when the change log names it, as every other pod's copy does
+            registry.drop_local_scans(self.table_name)
         else:
             # no generation named here (a transaction's commit, whose reply names none): only this process's own rows
             # under the prefixes leave its L1. Its copy is never told the prefixes: a copy of a table that opts in
@@ -5226,7 +5590,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             return 0
         return await self.delete_rows(doomed, conn=conn)
 
-    async def delete_prefixes(self, prefixes: Sequence[Mapping[str, Any]], *, conn: Any) -> int:
+    async def delete_prefixes(
+        self,
+        prefixes: Sequence[Mapping[str, Any]],
+        *,
+        conn: Any,
+        delta_scope: Any = None,
+        source_version: int | None = None,
+    ) -> int:
         """delete every row of some key prefixes on a caller's transaction, in statements whose count and cost do not
         grow with the rows already held: what a load does when whole runs, or whole parts, are gone from its source.
 
@@ -5255,18 +5626,36 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
 
         **A table that opts in to delta files** (:attr:`TableSchema.delta_files`): the commit's delta file names the
         prefixes and no rows (:meth:`CallerTransaction.record_prefixes`), saved before the commit and named in its
-        epoch record; a copy and the fold delete their own rows under each, with no L3 read (decision 23).
+        epoch record; a copy and the fold delete their own rows under each, with no L3 read (decision 23). For a table
+        whose key does not name a row's state (:attr:`TableSchema.delta_scope`), the caller names the state it clears
+        the prefixes in (``delta_scope``), as a delete names its keys' state (:meth:`delete_rows`, decision 27): the
+        delete reads no row back, so only the caller knows it. The file carries it beside each prefix, and a reader
+        filing clears by state (``moved_keys``) files the clear into that state's cut alone; a clear naming none is
+        taken as of every state, as before.
 
         :param prefixes: the key prefixes to delete, each the key's leading columns and their values
         :ptype prefixes: Sequence[Mapping[str, Any]]
         :param conn: the caller's connection, its transaction opened by :class:`CallerTransaction`
         :ptype conn: Any
+        :param delta_scope: for a table whose key does not name a row's state, the state of every row under the
+            prefixes (the value of :attr:`TableSchema.delta_scope` in their rows); None for none named
+        :ptype delta_scope: Any
+        :param source_version: a versioned table's write version, stamped on each run marker (the owner's ruling of
+            2026-12-13: a dead write's clear of a run counts for no reader, ``threetears.interfaces.keyed.keys.
+            CountCut``); its run-marker table must hold the column (``RUN_MARKERS_EXPAND``). None leaves it NULL
+        :ptype source_version: int | None
         :return: the rows deleted
         :rtype: int
         :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the collection has no durable
             store, its store cannot delete by prefix, or it defers its L3 writes; when a prefix does not lead the key;
-            when the transaction wrote rows of the table by key
+            when the transaction wrote rows of the table by key; when ``delta_scope`` is given for a table that
+            declares no :attr:`TableSchema.delta_scope` (before any statement)
         """
+        if delta_scope is not None and self.schema.delta_scope is None:
+            raise ValueError(
+                f"{type(self).__name__}.delete_prefixes: {self.table_name} declares no delta_scope (its key names the "
+                f"state, or it names none), so no prefix of its delta file carries the state {delta_scope!r}"
+            )
         transaction = CallerTransaction.join(conn, writer=f"{type(self).__name__}.delete_prefixes")
         store = self._durable_store()
         if store is None:
@@ -5287,14 +5676,19 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         reach = self._load_reach({}, prefixes)
         # a versioned table's prefixes are run markers at the delete's epoch, ONE a prefix, never a DELETE. Drawn before
         # the enrollment, which keeps it: rows the transaction appends after the markers are taken only stamped newer
-        marking = {"epoch": self._epoch_stamp(conn, "delete_prefixes")[EPOCH_COLUMN]} if self.schema.versioned else {}
+        marking: dict[str, Any] = (
+            {"epoch": self._epoch_stamp(conn, "delete_prefixes")[EPOCH_COLUMN]} if self.schema.versioned else {}
+        )
         # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
         transaction.enroll_prefixes(self, reach, marker_epoch=marking.get("epoch"))
         # a table that opts in to delta files: the commit's file names the prefixes, which a copy and the fold clear
-        # from their own rows (decision 23); no row is listed, so L3 is never read for them
-        transaction.record_prefixes(self, prefixes)
+        # from their own rows (decision 23); no row is listed, so L3 is never read for them. Beside each, the run
+        # markers' epoch, so a reader comparing row epochs knows which rows the clear hides (2026-12-05)
+        transaction.record_prefixes(self, prefixes, scope=delta_scope, epoch=marking.get("epoch"))
+        # the write's version on each run marker, named only when given: a store from before it takes the call as before
+        stamp = {"source_version": source_version} if marking and source_version is not None else {}
         deleted = await store.delete_prefixes(
-            self.table_name, [dict(prefix) for prefix in prefixes], conn=conn, **marking
+            self.table_name, [dict(prefix) for prefix in prefixes], conn=conn, **marking, **stamp
         )
         log.debug(
             "key-prefix delete written on the caller's transaction",
@@ -5302,7 +5696,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         )
         return deleted
 
-    async def settle_prefixes(self, prefixes: Sequence[Mapping[str, str]]) -> None:
+    async def settle_prefixes(
+        self, prefixes: Sequence[Mapping[str, str]], *, copy_prefixes: Sequence[Mapping[str, str]] = ()
+    ) -> None:
         """settle the caches of the key prefixes a caller's transaction deleted (:meth:`delete_prefixes`), once it has
         ended: as :meth:`load_files` settles a load's prefixes (:meth:`_drop_and_advance`).
 
@@ -5322,6 +5718,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
 
         :param prefixes: each prefix, the key's leading columns and their values as text
         :ptype prefixes: Sequence[Mapping[str, str]]
+        :param copy_prefixes: the key prefixes the transaction dropped from the copy only
+            (:meth:`CallerTransaction.record_copy_only_prefixes`), as text: the epoch's record names them apart
+            (``EpochChange.copy_prefixes``); empty for none
+        :ptype copy_prefixes: Sequence[Mapping[str, str]]
         :return: nothing
         :rtype: None
         :raises GenerationUnavailableError: when the table's write generation had to advance and could not; this
@@ -5349,7 +5749,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             )
             return
         await self._drop_and_advance(
-            "key prefixes deleted", reach=WholeReach(prefixes=tuple(dict(prefix) for prefix in prefixes))
+            "key prefixes deleted" if not copy_prefixes else "key prefixes written beside prefixes dropped from copies",
+            reach=WholeReach(
+                prefixes=tuple(dict(prefix) for prefix in prefixes),
+                copy_prefixes=tuple(dict(prefix) for prefix in copy_prefixes),
+            ),
         )
 
     def _settles_nothing_landed(self, outcome: CommitOutcome | None) -> bool:
@@ -5380,7 +5784,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             case _:
                 assert_never(outcome)
 
-    async def reset_table(self, *, conn: Any) -> int:
+    async def reset_table(self, *, conn: Any, source_version: int | None = None) -> int:
         """reset this versioned table on a caller's transaction: ONE reset marker (the run-marker table's row under
         :data:`~threetears.core.ddl.run_markers.TABLE_RESET_SCOPE`, an empty prefix, the whole table) at the reset's
         epoch, and nothing deleted. Every read then sees no version older than the marker
@@ -5395,11 +5799,19 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         before the marker are refused (:meth:`CallerTransaction.enroll_reset`): the marker would hide them.
 
         When the transaction ends, whichever way, the table is settled as a reset (:meth:`settle_reset`): every cache
-        drops it, and its epoch's record names the whole table, a reset, so every following process and the fold read
-        it again as on a first start (a reset's record names no delta file).
+        drops it, and its epoch's record names the whole table, a reset. For a table that opts in to delta files the
+        record also names the commit's delta file, the clear (the empty prefix) and the rows appended after it, so every
+        following copy and the fold apply the reset from the file, as any change (study of unknown keys, 2026-12-02,
+        cause 2); for any other table, every following process reads it again as on a first start.
 
         :param conn: the caller's connection, its transaction opened by :class:`CallerTransaction`
         :ptype conn: Any
+        :param source_version: the write's version, stamped on the reset marker as :meth:`delete_prefixes` stamps a
+            run marker: a reader obeying the rule (``threetears.interfaces.keyed.keys.CountCut``) then counts the reset
+            for a state only once that state committed at the write, so a write that dies after this commit hides no
+            state's committed rows. Its run-marker table must hold the column (``RUN_MARKERS_EXPAND``). None leaves it
+            NULL (counts for every state), as before
+        :ptype source_version: int | None
         :return: the reset markers written (one)
         :rtype: int
         :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the table is not versioned
@@ -5429,8 +5841,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         epoch = self._epoch_stamp(conn, "reset_table")[EPOCH_COLUMN]
         # enrolled before the write, so a reset whose outcome is unknown is settled with the rest
         transaction.enroll_reset(self, marker_epoch=epoch)
+        # a table that opts in to delta files: the commit's file names the clear (the empty prefix) before the rows
+        # appended after the marker, and the reset's record names the file (study 2026-12-02, cause 2); the clear
+        # carries the marker's epoch (2026-12-05)
+        transaction.record_reset(self, epoch=epoch)
         # the empty prefix is the whole table: the store writes the table's reset marker, never a DELETE
-        written = await store.delete_prefixes(self.table_name, [{}], conn=conn, epoch=epoch)
+        # the write's version named only when given: a store or broker from before it takes the call as before
+        stamp = {"source_version": source_version} if source_version is not None else {}
+        written = await store.delete_prefixes(self.table_name, [{}], conn=conn, epoch=epoch, **stamp)
         log.debug(
             "table reset marker written on the caller's transaction",
             extra={"extra_data": {"table": self.table_name, "epoch": epoch}},
@@ -5524,12 +5942,17 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             if loop is not None
             else self._delete_keys_named(keys)
         )
-        # each key named is a delete marker in the table's delta file, whichever way it is enrolled below
-        transaction.record_deletes(self, named, scope=delta_scope)
         # a versioned table is never deleted from (its "gone" markers are appended below), nor a stamped one (its rows
         # marked gone in place), so never DELETE ... RETURNING
         versioned = self.schema.versioned
         marks = self.schema.stamps_epoch
+        # the delete's epoch, drawn before the delete is recorded so its file's markers carry the one stamp mark_gone
+        # appends in L3 (2026-12-05, design "readers keep the row with the newer row epoch", gap 1). The one draw the
+        # delete always made, moved up: no other stamp is drawn between here and the mark, so the order of the
+        # transaction's epochs is as before
+        stamp = self._epoch_stamp(conn, "delete_rows")[EPOCH_COLUMN] if marks and named else None
+        # each key named is a delete marker in the table's delta file, whichever way it is enrolled below
+        transaction.record_deletes(self, named, scope=delta_scope, epoch=stamp)
         marker_scope = self._marker_scope(delta_scope, scope) if versioned else None
         if self.invalidation_columns and named and isinstance(store, ReturningDeletingStore) and not marks:
             return await self._delete_rows_returning(store, named, transaction, conn=conn, max_rows=max_rows)
@@ -5561,7 +5984,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         deleted = 0
-        if marks and named:
+        if stamp is not None:
             # a "gone" marker a key at the delete's epoch (versioned: appended; stamped: the row marked in place), never
             # a DELETE: a real delete leaves nothing for a restore to find (append-only L3, decision 2)
             if not isinstance(store, GoneMarkingStore):
@@ -5572,7 +5995,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             deleted = await store.mark_gone(
                 self.table_name,
                 named,
-                epoch=self._epoch_stamp(conn, "delete_rows")[EPOCH_COLUMN],
+                epoch=stamp,
                 scope=marker_scope,
                 max_rows=max_rows or self.BULK_MAX_ROWS,
                 conn=conn,
@@ -5745,18 +6168,20 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # columns where the store takes them so (mark_gone_arrow), no Python object a key bound
         stamped = self.schema.stamps_epoch and not self.schema.versioned
         if stamped and isinstance(store, ArrowGoneMarkingStore) and not self.invalidation_columns:
+            # drawn before the delete is recorded, as delete_rows draws it: one stamp for L3 and the file's markers
+            stamp = self._epoch_stamp(conn, "delete_arrow")[EPOCH_COLUMN]
             # the keys read and their enrollments made on a worker thread, as save_arrow's (_arrow_enrollments)
             entity_keys, enrollments = await asyncio.to_thread(
                 self._arrow_delete_enrollments, keys, asyncio.get_running_loop()
             )
-            marked = await self._delete_marker_keys(keys)
+            marker_keys = await self._delete_marker_keys(keys)
             transaction.enroll_all(enrollments)
-            transaction.record_deletes(self, marked, scope=delta_scope)
+            transaction.record_deletes(self, marker_keys, scope=delta_scope, epoch=stamp)
             await self._evict_l1_many_off_loop(entity_keys)
             return await store.mark_gone_arrow(
                 self.table_name,
                 keys.select(key_columns),
-                epoch=self._epoch_stamp(conn, "delete_arrow")[EPOCH_COLUMN],
+                epoch=stamp,
                 max_rows=max_rows if max_rows is not None else self.BULK_MAX_ROWS,
                 conn=conn,
             )
@@ -5764,9 +6189,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             store if isinstance(store, ArrowWritingStore) and not self.invalidation_columns and not stamped else None
         )
         sent = keys
+        marked: int | None = None
         if arrow_store is not None and self.schema.versioned:
-            # append-only: the keys become "gone" markers at the delete's epoch, appended (TableSchema.versioned)
-            sent = await self._gone_markers(keys, delta_scope, scope, conn)
+            # append-only: the keys become "gone" markers at the delete's epoch, appended (TableSchema.versioned); the
+            # same epoch the file's markers carry (recorded below), drawn where it always was
+            marked = self._epoch_stamp(conn, "delete_arrow")[EPOCH_COLUMN]
+            sent = await self._gone_markers(keys, delta_scope, scope, marked)
         plan = (
             arrow_store.arrow_write_plan(
                 self.table_name,
@@ -5786,10 +6214,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         entity_keys, enrollments = await asyncio.to_thread(
             self._arrow_delete_enrollments, keys, asyncio.get_running_loop()
         )
-        marked = await self._delete_marker_keys(keys)
+        marker_keys = await self._delete_marker_keys(keys)
         # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
         transaction.enroll_all(enrollments)
-        transaction.record_deletes(self, marked, scope=delta_scope)
+        transaction.record_deletes(self, marker_keys, scope=delta_scope, epoch=marked)
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         await arrow_store.write_arrow(
@@ -5801,7 +6229,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         )
         return int(keys.num_rows)
 
-    async def _gone_markers(self, keys: Any, delta_scope: Any, scope: Any, conn: Any) -> Any:
+    async def _gone_markers(self, keys: Any, delta_scope: Any, scope: Any, stamp: int) -> Any:
         """a versioned table's "gone" markers of ``keys``, as Arrow: the key's columns, the scope (the keys' own
         column when they carry it, else the delete's ``delta_scope``), the delete's epoch and the flag, each constant
         laid out by Arrow with its declared type (:attr:`TableSchema.gone_marker_columns`).
@@ -5812,12 +6240,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype delta_scope: Any
         :param scope: the delete's named scope, or None
         :ptype scope: Any
-        :param conn: the caller's connection, its transaction's write turn taken
-        :ptype conn: Any
+        :param stamp: the delete's epoch (:meth:`_epoch_stamp`), which its delta file's markers carry too
+        :ptype stamp: int
         :return: the markers
         :rtype: pyarrow.Table
         :raises ValueError: when the markers' scope cannot be named (:meth:`_marker_scope`)
-        :raises UnstampedWriteError: when the transaction took no write's turn
         """
         epoch = self.schema.row_epoch
         assert epoch is not None and epoch.scope is not None  # noqa: S101 -- a versioned table's
@@ -5827,7 +6254,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             *((epoch.scope,) if carried and epoch.scope not in self.schema.pk_columns else ()),
         ]
         constants: dict[str, tuple[Any, Any]] = {
-            EPOCH_COLUMN: (self._epoch_stamp(conn, "delete_arrow")[EPOCH_COLUMN], pa.int64()),
+            EPOCH_COLUMN: (stamp, pa.int64()),
             GONE_COLUMN: (True, pa.bool_()),
         }
         if not carried:

@@ -19,6 +19,7 @@ import dataclasses
 import errno
 import os
 import shutil
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ from threetears.core.testing.delta_copies import NO_COPIES  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.epoch_change import EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema  # noqa: E402
+from threetears.core.collections import volume_fulls  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullAbsent,
     FullPart,
@@ -50,6 +52,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     StaleTermError,
     StatesNotSplitError,
     VolumeFulls,
+    acurrent_full_manifest,
     current_full_manifest,
     deletable_full_files,
     publish_full_manifest,
@@ -183,6 +186,26 @@ def test_a_full_s_coverage_round_trips_and_a_manifest_of_an_older_writer_claims_
     again = current_full_manifest(tmp_path)
     assert again is not None and again.tables[_TABLE].folded_below is None
     assert not again.tables[_TABLE].covers("votes/v1-x.arrow"), "an older writer's manifest claims nothing"
+
+
+async def test_the_awaitable_reads_the_same_manifest_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if ``acurrent_full_manifest`` reads a different manifest than ``current_full_manifest`` (none before a
+    publish, the newest after), or reads the volume on the event loop's own thread (a slow volume would stall it)."""
+    assert await acurrent_full_manifest(tmp_path) is None
+    _full(tmp_path, 1, VA=3)
+    current = _full(tmp_path, 1, VA=4)
+    threads: list[int] = []
+    read = volume_fulls.current_full_manifest
+
+    def noting_the_thread(root: Path) -> Any:
+        threads.append(threading.get_ident())
+        return read(root)
+
+    monkeypatch.setattr(volume_fulls, "current_full_manifest", noting_the_thread)
+    assert await acurrent_full_manifest(tmp_path) == current
+    assert threads and threading.get_ident() not in threads, "the volume is read on a thread, never the loop's"
 
 
 def test_the_highest_term_wins_over_an_older_terms_newer_sequence(tmp_path: Path) -> None:

@@ -12,6 +12,7 @@ whose ``lookup`` records each answer). Before C9 every lookup probed every row o
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -21,13 +22,13 @@ import pyarrow as pa
 import pytest
 from prometheus_client import REGISTRY
 
-from threetears.core.arrow_keys import rows_found
+from threetears.core.arrow_keys import KEY_ORDER_MARK, rows_found
 from threetears.core.collections.copy_follower import FollowedTable
-from threetears.core.collections.copy_parts import Locator, run_list, tier_part, with_run_list
+from threetears.core.collections.copy_parts import Locator, PartRule, run_list, tier_part, with_run_list
 from threetears.core.collections.copy_queries import CopyQueries, QueryAnswer
 from threetears.core.collections.copy_reads import QueriedReads
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column
-from threetears.core.collections.shared_copy import INDEX_PREFIXES
+from threetears.core.collections.shared_copy import INDEX_PREFIXES, ruled_schema
 from threetears.core.shared_arrow import Parts, SharedArrowStore, read_version
 
 #: 20 states of 10 per-run parts each, 5 runs a part, 40 candidates a run: 2,000 rows a state, 40,000 in all
@@ -55,6 +56,22 @@ _RESULTS = pa.schema(
 )
 _RACES = pa.schema([pa.field("office_key", pa.string()), *_RESULTS])
 
+#: the rules the copy's writer records with each table's columns (``shared_copy.ruled_schema``), which a lookup reads
+#: the version's parts by: results a state's runs in per-run parts, races keyed without the state, found through its
+#: locator; results held a part a state (under the tier floor) cut by state alone
+_RESULTS_RULE = PartRule("results", _RESULTS_KEY, scope_column="state", run_column="run_id")
+_RACES_RULE = PartRule("races", _RACES_KEY, scope_column="state", locator="office_key", run_column="run_id")
+_RESULTS_BY_STATE = PartRule("results", _RESULTS_KEY, scope_column="state")
+_RULES = {"results": _RESULTS_RULE, "races": _RACES_RULE}
+
+
+def _key_ordered(rows: pa.Table, key: Sequence[str]) -> pa.Table:
+    """a part's rows as the copy's writer writes them: in key order, each key once, and saying so
+    (``arrow_keys.KEY_ORDER_MARK``, ``shared_copy._order_marked``), its other metadata (a run list) kept."""
+    ordered = rows.sort_by([(column, "ascending") for column in key])
+    metadata = {**(rows.schema.metadata or {}), KEY_ORDER_MARK: json.dumps(list(key)).encode()}
+    return ordered.replace_schema_metadata(metadata)
+
 
 def _runs_of(part: int) -> range:
     first = _FIRST_RUN + part * _RUNS_A_PART
@@ -74,7 +91,8 @@ def _part_rows(state: str, part: int, *, races: bool) -> pa.Table:
     if races:
         offices = [f"{state}-{n % _OFFICES_A_STATE}" for n in range(len(runs))]
         columns = {"office_key": pa.array(offices, pa.string()), **columns}
-    return pa.table(columns, schema=_RACES if races else _RESULTS)
+    # in key order and saying so, as the copy's writer writes every part
+    return _key_ordered(pa.table(columns, schema=_RACES if races else _RESULTS), _RACES_KEY if races else _RESULTS_KEY)
 
 
 def _per_run_name(state: str, part: int) -> str:
@@ -95,15 +113,20 @@ def _per_run_parts(*, races: bool = False, listed: bool = True, states: Sequence
 def _located(states: Sequence[str] = _STATES) -> Parts:
     """the races' locator, a part a state, as the copy publishes it beside the table (``__located__``)."""
     schema = Locator().located.schema
+    value = schema.names[0]
     return Parts(
         schema,
         {
-            state: pa.table(
-                {
-                    "value": pa.array([f"{state}-{n}" for n in range(_OFFICES_A_STATE)], pa.string()),
-                    "part": pa.array([state] * _OFFICES_A_STATE, pa.string()),
-                },
-                schema=schema,
+            # in value order and saying so, as the copy's writer writes a locator part (``shared_copy._LOCATED_KEY``)
+            state: _key_ordered(
+                pa.table(
+                    {
+                        value: pa.array([f"{state}-{n}" for n in range(_OFFICES_A_STATE)], pa.string()),
+                        "part": pa.array([state] * _OFFICES_A_STATE, pa.string()),
+                    },
+                    schema=schema,
+                ),
+                (value,),
             )
             for state in states
         },
@@ -123,8 +146,17 @@ async def queries(store: SharedArrowStore) -> AsyncIterator[CopyQueries]:
     await pool.close()
 
 
-async def _publish(store: SharedArrowStore, tables: dict[str, Any], version: str = "c-0") -> None:
-    await asyncio.to_thread(store.publish, version, tables)
+async def _publish(
+    store: SharedArrowStore, tables: dict[str, Any], version: str = "c-0", rules: dict[str, PartRule] | None = None
+) -> None:
+    """``tables`` published as the copy's writer publishes them: each table's rule recorded with its columns
+    (``shared_copy.ruled_schema``), its parts as given."""
+    ruled = _RULES if rules is None else rules
+    held = {
+        name: Parts(ruled_schema(table.schema, ruled[name]), table.parts) if name in ruled else table
+        for name, table in tables.items()
+    }
+    await asyncio.to_thread(store.publish, version, held)
 
 
 def _whole_read(store: SharedArrowStore, table: str, keys: pa.Table, key: Sequence[str]) -> pa.Table:
@@ -187,14 +219,15 @@ class TestLookupByPart:
         assert _sample("threetears_cache_misses_total", store.name) == misses, "the version was mapped again"
         assert _sample("threetears_cache_hits_total", store.name) == hits + 1
 
-    async def test_parts_without_run_lists_are_read_as_their_states_alone(
+    async def test_parts_without_run_lists_are_read_by_their_names_runs_alone(
         self, store: SharedArrowStore, queries: CopyQueries
     ) -> None:
-        """Flips if a part with no run list (written before the lists) widens the read past its state's parts."""
+        """Flips if a part with no run list (the copy writes none yet) widens the read past its state's parts whose
+        name's run range holds a key's run (``keyed_parts._held_by_part``)."""
         await _publish(store, {"results": Parts(_RESULTS, _per_run_parts(listed=False))})
         keys = _results_keys([("S11", _runs_of(4)[0], 1), ("S11", _runs_of(9)[0], 2)])
         answer = await queries.lookup("results", keys, _RESULTS_KEY, scope="state", run="run_id", locator=None)
-        assert answer.probed_parts == tuple(_per_run_name("S11", part) for part in range(_PARTS_A_STATE))
+        assert answer.probed_parts == (_per_run_name("S11", 4), _per_run_name("S11", 9))
         assert (await _answer(answer)).equals(_whole_read(store, "results", keys, _RESULTS_KEY))
 
     async def test_a_table_a_part_a_state_reads_the_keys_states_parts(
@@ -204,7 +237,7 @@ class TestLookupByPart:
         part, or a scope sharing a state's prefix (``VA``, ``VAX``)."""
         states = ("VA", "VAX", *_STATES[:5])
         parts = {state: _part_rows(state, 0, races=False) for state in states}
-        await _publish(store, {"results": Parts(_RESULTS, parts)})
+        await _publish(store, {"results": Parts(_RESULTS, parts)}, rules={"results": _RESULTS_BY_STATE})
         keys = _results_keys([("VA", _runs_of(0)[0], 1), ("S03", _runs_of(0)[1], 2), ("S03", _runs_of(0)[2], 3)])
         answer = await queries.lookup("results", keys, _RESULTS_KEY, scope="state", run=None, locator=None)
         assert answer.probed_parts == ("S03", "VA")

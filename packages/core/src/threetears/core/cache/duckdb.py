@@ -27,7 +27,7 @@ from datetime import time as time_of_day
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, get_args
+from typing import Annotated, Any, Final, Literal, Protocol, get_args
 
 from sqlalchemy import Boolean, Date, DateTime, Float, Integer, LargeBinary, String, Text, Time
 from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP, TSVECTOR, UUID
@@ -62,6 +62,8 @@ __all__ = [
     "fetch_arrow",
     "fetch_arrow_sized",
     "query_arrow",
+    "read_arrow",
+    "ArrowRead",
 ]
 
 try:
@@ -386,6 +388,43 @@ def query_arrow(connection: Any, sql: str, params: Sequence[Any] = ()) -> Any:
     :rtype: pyarrow.Table
     """
     return run_bound(connection, sql, params, _typed_arrow)
+
+
+class ArrowRead(Protocol):
+    """a read that answers a statement as one Arrow table: :class:`DuckDBBackend`, and any read over one (a memo, a
+    read answering each statement once) that answers as it does."""
+
+    def execute_arrow(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        """the statement's rows as one Arrow table (:meth:`DuckDBBackend.execute_arrow`).
+
+        :param sql: the query
+        :ptype sql: str
+        :param params: its parameters
+        :ptype params: tuple[Any, ...]
+        :return: the rows
+        :rtype: pyarrow.Table
+        """
+        ...
+
+
+def read_arrow(read: ArrowRead, sql: str, params: tuple[Any, ...] = ()) -> Any:
+    """a statement's answer as Arrow from any read that answers so (:class:`ArrowRead`): its own ``execute_arrow``,
+    DuckDB writing the rows without the interpreter lock, no row ever a Python object.
+
+    No fallback to ``execute_query``: a read with no Arrow of its own is refused (``AttributeError``), never answered
+    with its rows made Python dicts and back into Arrow. Typed ``Any`` as :func:`query_arrow` is: ``pyarrow`` is
+    optional in this module.
+
+    :param read: the read
+    :ptype read: ArrowRead
+    :param sql: the query
+    :ptype sql: str
+    :param params: its parameters
+    :ptype params: tuple[Any, ...]
+    :return: the rows, as the read's ``execute_arrow`` answers them
+    :rtype: pyarrow.Table
+    """
+    return read.execute_arrow(sql, params)
 
 
 def _typed_arrow(result: Any) -> Any:
@@ -1812,7 +1851,10 @@ class DuckDBBackend:
             self._db.execute(f"CREATE TABLE IF NOT EXISTS {quoted} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
             if keys.num_rows == 0:
                 return 0
-            self._db.execute(f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
+            # the chunk is made only for the rows stage's delete: without one it was three statements a call (made,
+            # filled, dropped) that nothing read, 52 a reload landed state by state (2026-12-14)
+            if rows_quoted is not None:
+                self._db.execute(f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
             # an instant's key named in any ISO spelling is staged in the one its row is stored in
             codes = self._schema_info[table]
             staged = pa.table(
@@ -1825,7 +1867,8 @@ class DuckDBBackend:
             )
             self._db.register("_staged_keys", staged)
             try:
-                self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
+                if rows_quoted is not None:
+                    self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
                 # the keys given, typed by the stage's own columns as they were by the chunk's
                 self._db.execute(f"INSERT INTO {quoted} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
             finally:
@@ -1836,7 +1879,7 @@ class DuckDBBackend:
                     f"{rows_quoted}.{quote_identifier(c)} = {chunk}.{quote_identifier(c)}" for c in key
                 )
                 self._db.execute(f"DELETE FROM {rows_quoted} USING {chunk} WHERE {pk_join}")  # noqa: S608
-            self._db.execute(f"DROP TABLE {chunk}")
+                self._db.execute(f"DROP TABLE {chunk}")
         return int(keys.num_rows)
 
     def _key_chunk(self, chunk: str, table: str, key: Sequence[str], keys: Any) -> None:
@@ -1980,6 +2023,72 @@ class DuckDBBackend:
             finally:
                 self._db.execute(f"DROP TABLE {chunk}")
         return int(keys.num_rows)
+
+    def stage_rows_of_keys(
+        self,
+        stage: str,
+        table: str,
+        columns: Annotated[Sequence[str], DeclaredKey],
+        keys: Any,
+        out: Sequence[str],
+    ) -> Any:
+        """the rows staging table ``stage`` holds of some keys, or key prefixes: the rows whose ``columns`` (a leading
+        part of ``table``'s key, in key order) equal a row of ``keys``, of the columns ``out`` alone. Only those rows
+        reach Arrow. A follower folds the changes a table heard after its full onto that full, staged and not yet
+        applied, by reading the full's rows of the changed keys here (``CopyFollower._held_from_full``).
+
+        **Why a hash join of the stage's key columns, not an index** (owner's decision of 2026-12-14, measured alone
+        that day: 2,000,000 staged rows in random order, 5 keys asked). The stage has no key index, so DuckDB answers
+        by one hash join that scans the stage's key columns, the join every in-process apply already runs on its stages
+        (``DELETE ... USING`` in :meth:`apply_staged`): about 2.2 ms a read, the stage staged in 0.07 s. With a
+        primary key on the stage the read took about 2.5 ms (DuckDB still scans) and the staging 0.95 s, about 14
+        times as long; rows in key order read in 0.7-0.9 ms either way. The read is made once per landing of a reload
+        that reads the full once anyway, never once per change, so the scan of key columns is accepted here and
+        nowhere else; its cost test bounds the rows that reach Arrow to the keys asked
+        (``test_copy_fold_onto_staged_full.py``).
+
+        :param stage: the staging table, named with :data:`STAGE_PREFIX`
+        :ptype stage: str
+        :param table: the table the stage is of
+        :ptype table: str
+        :param columns: the key columns asked by, a leading part of the key in key order
+        :ptype columns: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys or prefixes, one column per asked column (as text, or typed)
+        :ptype keys: pyarrow.Table
+        :param out: the columns answered, in order
+        :ptype out: Sequence[str]
+        :return: the rows, each once
+        :rtype: pyarrow.Table
+        :raises ValueError: when ``table`` is unknown or ``stage`` is not a staging table's name
+        :raises LookupError: when the stage is not held (never read around: the caller reads its change again)
+        """
+        self._stage_name(stage)
+        if table not in self._schema_info:
+            raise ValueError(f"unknown table {table!r}")
+        chunk = self._stage_name(f"{stage}__asked_keys")
+        picked = ", ".join(f"held.{quote_identifier(column)}" for column in out)
+        # each relation spelled as the stage it is (its text names a stage, never a table: _stage_rest)
+        rest, given = self._stage_rest(stage), self._stage_rest(f"{stage}__asked_keys")
+        with self._db_lock:
+            found = self._db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = ?", [stage]).fetchone()
+            if found is None or not int(found[0]):
+                raise LookupError(f"stage {stage!r} of {table!r} is not held")
+            if not keys.num_rows:
+                # the stage's columns alone: no row is read
+                empty = self._db.execute(f'SELECT {picked} FROM "{STAGE_PREFIX}{rest}" AS held LIMIT 0')  # noqa: S608
+                return fetch_arrow(empty, 1)
+            self._key_chunk(chunk, table, columns, keys)
+            try:
+                # a semi join: a row is answered once however many asked rows name it
+                on = " AND ".join(f"held.{quote_identifier(c)} = given.{quote_identifier(c)}" for c in columns)
+                result = self._db.execute(
+                    f'SELECT {picked} FROM "{STAGE_PREFIX}{rest}" AS held WHERE EXISTS '  # noqa: S608
+                    f'(SELECT 1 FROM "{STAGE_PREFIX}{given}" AS given WHERE {on})'
+                )
+                # buffers sized by the rows answered, never DuckDB's million-row batch (fetch_arrow_sized's why)
+                return fetch_arrow_sized(result)
+            finally:
+                self._db.execute(f"DROP TABLE {chunk}")
 
     def move_stage(self, source: str, into: str) -> None:
         """make staging table ``source`` the staging table ``into`` (replacing what ``into`` held), by its name alone:

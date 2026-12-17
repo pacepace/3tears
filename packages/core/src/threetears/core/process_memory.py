@@ -94,6 +94,7 @@ __all__ = [
     "job_running",
     "register_duckdb",
     "register_holder",
+    "rss_anon_kib",
     "start_memory_report",
     "unregister_duckdb",
     "unregister_holders",
@@ -120,6 +121,10 @@ _STATUS_FIELDS: Final = (
     ("RssFile:", "file_mapped"),
     ("RssShmem:", "shared_memory"),
 )
+
+#: the ``/proc/self/status`` field that is the process's private memory, in KiB, as bytes for the in-place parse
+#: (:func:`rss_anon_kib`)
+_RSS_ANON_BYTES: Final = b"RssAnon:"
 
 #: the ``/proc/self/smaps_rollup`` fields read, and the bucket each is
 _ROLLUP_FIELDS: Final = (("Pss:", "proportional"), ("Pss_Shmem:", "proportional_shared_memory"))
@@ -214,6 +219,35 @@ def _fields(text: str, wanted: tuple[tuple[str, str], ...]) -> tuple[tuple[str, 
                 seen = (*seen, (bucket, int(line.split()[1]) * 1024))
                 break
     return seen
+
+
+def rss_anon_kib(status: bytes | bytearray, length: int) -> int | None:
+    """the ``RssAnon`` figure in the first ``length`` bytes of a status file's text, parsed where it lies: no line, no
+    slice, no string made: a shared Arrow worker's memory sampler reads it every 20 ms while a job runs, and a worker
+    tracing a job's allocations counts what the read makes (:mod:`threetears.core.shared_arrow`).
+
+    :param status: the status file's bytes, as read
+    :ptype status: bytes | bytearray
+    :param length: how many of them were read
+    :ptype length: int
+    :return: KiB; None when the field is not there, or its digits run to ``length`` (it may go on past what was read)
+    :rtype: int | None
+    """
+    at = status.find(_RSS_ANON_BYTES, 0, length)
+    if at < 0:
+        return None
+    index = at + len(_RSS_ANON_BYTES)
+    while index < length and status[index] in b" \t":
+        index += 1
+    kib = 0
+    digits = 0
+    while index < length and 0x30 <= status[index] <= 0x39:
+        kib = kib * 10 + status[index] - 0x30
+        digits += 1
+        index += 1
+    if digits == 0 or index >= length:
+        return None
+    return kib
 
 
 class _Cursor(Protocol):
@@ -871,6 +905,34 @@ class MemoryReporter:
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join()
 
+    async def aclose(self) -> None:
+        """:meth:`close` from the event loop: the stop and the wait for the reporter's thread run on a thread, awaited,
+        so the loop runs while a sample or report in flight (a ``/proc`` read, a DuckDB size query) ends. Harmless
+        twice.
+
+        WHY here (2026-12-11, the owner's ruling: 3tears gains awaitable forms of its blocking calls): a consumer's
+        serving process may await IO but may not hand work to a thread itself (reports' rule counts its
+        ``asyncio.to_thread(reporter.close)`` at shutdown as a breach). The join is a real blocking wait on another
+        thread, so the hand-off to a thread is the reporter's own, as the shared Arrow store's let-gos
+        (``MappedSegment.aclose``) run theirs.
+
+        A close that fails is raised here. A caller cancelled while it runs leaves it to finish on its thread (a thread
+        cannot be stopped half way); a failure then is logged and counted, since nobody is left to raise it to.
+
+        :return: nothing
+        :rtype: None
+        """
+        running = asyncio.ensure_future(asyncio.to_thread(self.close))
+        try:
+            await asyncio.shield(running)
+        except asyncio.CancelledError:
+            running.add_done_callback(_said_if_close_failed)
+            raise
+        finally:
+            # it holds the close's error, which raises through this frame: let go, or the two are a cycle only a full
+            # collection frees (frames_released's WHY)
+            del running
+
     def _run(self) -> None:
         """the reporter's thread: a sample every ``sample_seconds``, a report every ``report_seconds``, until closed.
 
@@ -981,6 +1043,20 @@ class MemoryReporter:
         self._holder_names = named
         self.last = made
         return made
+
+
+def _said_if_close_failed(done: asyncio.Future[None]) -> None:
+    """contain what a close whose caller stopped waiting raised on its thread (:meth:`MemoryReporter.aclose`), so a
+    failure is logged and counted, not left to a warning at collection.
+
+    :param done: the close's future, done
+    :ptype done: asyncio.Future[None]
+    :return: nothing
+    :rtype: None
+    """
+    failed = None if done.cancelled() else done.exception()
+    if isinstance(failed, Exception):
+        contain(failed, log=log, what="process memory: a cancelled memory report's close failed")
 
 
 def _gauge_name(bucket: str) -> str:

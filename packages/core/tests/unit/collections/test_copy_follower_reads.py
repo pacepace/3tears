@@ -38,6 +38,7 @@ from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_checkpoint import CopyCheckpoints  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable  # noqa: E402
+from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.copy_queries import CopyQueries  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
@@ -51,6 +52,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
 )
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.shared_arrow import SharedArrowStore  # noqa: E402
+from threetears.core.testing.published_copy import publish_in_parts  # noqa: E402
 
 _RESULTS = "results"
 _TALLIES = "tallies"
@@ -103,6 +105,11 @@ def store(tmp_path: Path) -> SharedArrowStore:
     return SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
 
 
+def _rules(key: tuple[str, ...]) -> dict[str, PartRule]:
+    """each table's rule as the copy's backend holds a table with no declared scope: one part, by its key."""
+    return {**{name: PartRule(name, key) for name in _OPTED}, _RACES: PartRule(_RACES, ("race_id",))}
+
+
 @pytest.fixture
 async def queries(store: SharedArrowStore) -> AsyncIterator[CopyQueries]:
     pool = CopyQueries(store, workers=1)
@@ -145,10 +152,13 @@ class _PublishedCopy:
     """the copy as a pod's backend keeps it: each change applied (here in the in-process DuckDB) and the applied state
     published to a shared Arrow store as a version with its mark, which the follower's reads then read."""
 
-    def __init__(self, backend: DuckDBBackend, store: SharedArrowStore, tables: Sequence[str]) -> None:
+    def __init__(
+        self, backend: DuckDBBackend, store: SharedArrowStore, tables: Sequence[str], rules: dict[str, PartRule]
+    ) -> None:
         self.backend = backend
         self._store = store
         self._tables = tuple(tables)
+        self._rules = rules
         self._published = 0
 
     def stage_rows(self, stage: str, table: str, rows: Any, key: Sequence[str]) -> int:
@@ -185,7 +195,8 @@ class _PublishedCopy:
                 for name in self._tables
             }
         tables[MARK_TABLE] = pa.table({"mark": pa.array([mark], pa.int64())})
-        self._store.publish(f"c-{self._published}", tables)
+        # each table cut and marked as the copy's backend holds it, so the follower's lookups read it by key
+        publish_in_parts(self._store, f"c-{self._published}", tables, self._rules)
         self._published += 1
         return rows
 
@@ -386,7 +397,7 @@ class _World:
         self.backend = DuckDBBackend()
         _OPENED.append(self.backend.reset)
         self.backend.initialize(_metadata(key))
-        self.copy = _PublishedCopy(self.backend, store, (*_OPTED, _RACES))
+        self.copy = _PublishedCopy(self.backend, store, (*_OPTED, _RACES), _rules(key))
         self.registry = CollectionRegistry()
         for name in (*_OPTED, _RACES):
             self.registry.follow_generation(name)

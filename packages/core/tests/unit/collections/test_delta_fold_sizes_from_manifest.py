@@ -26,6 +26,7 @@ import pytest
 
 pa = pytest.importorskip("pyarrow")
 
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, versioned_write_id, write_delta_file  # noqa: E402
 from threetears.core.collections.delta_fold import FoldedTable, fold_round, recovery_round  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema  # noqa: E402
@@ -146,7 +147,10 @@ def _delta_file(root: Path, unique: str, rows: Any = None, clears: Sequence[Mapp
 
 
 def _round(root: Path, *shares: tuple[str, str | None, str, str, int]) -> tuple[Any, ...]:
-    return fold_round(str(root), 1, (_plain(),), (), tuple(shares), (), (), (), (), "keep", None, ())
+    answer: tuple[Any, ...] = as_the_pool(
+        fold_round, str(root), 1, (_plain(),), (), tuple(shares), (), (), (), (), "keep", None, ()
+    )
+    return answer
 
 
 def test_a_pieces_2_part_with_no_side_files_on_the_volume_is_judged_due_by_its_manifest_bytes(
@@ -191,7 +195,8 @@ def test_a_commit_s_shares_and_the_gauge_size_a_pieces_2_part_from_its_manifest_
     stats = _Stats(monkeypatch)
 
     # the asked states alone are folded, and none is asked: the round answers the commit's shares, folding nothing
-    answer = fold_round(
+    answer = as_the_pool(
+        fold_round,
         str(tmp_path),
         1,
         (_plain(),),
@@ -204,7 +209,11 @@ def test_a_commit_s_shares_and_the_gauge_size_a_pieces_2_part_from_its_manifest_
         "keep",
         None,
         (),
-        only_asked=True,
+        (),
+        (),
+        (),
+        (),
+        True,
     )
 
     # a cleared state's share is its part's bytes, as the round sized it: the shares carry the sizes the round took
@@ -231,7 +240,8 @@ def test_the_gauge_sizes_a_published_full_s_pieces_2_part_from_its_manifest_with
         folded.append(scope)
         return replace(part, version="inc:2"), "written"
 
-    answer = fold_round(
+    answer = as_the_pool(
+        fold_round,
         str(tmp_path),
         1,
         (_plain(),),
@@ -297,7 +307,9 @@ def test_a_recovery_sizes_a_pieces_2_part_from_its_manifest_with_no_stat(
         raise _Shared(file)
 
     with pytest.raises(_Shared):
-        recovery_round(str(tmp_path), 1, _plain(), _ABSENT, "inc:2", (), (), "keep", None, (), share_step=shares)
+        as_the_pool(
+            recovery_round, str(tmp_path), 1, _plain(), _ABSENT, "inc:2", (), (), "keep", None, (), share_step=shares
+        )
 
     assert seen == [{_PIECED: sum(_SIDE_BYTES), _OLD: _OLD_BYTES}]
     assert stats.of_pieced == []

@@ -93,6 +93,7 @@ from .._private_hosts import refuse_private_hosts
 from ..driver import NavStep, RenderedPage, ScrapeDriver, egress_name
 from ..extraction import NOTICE_DOCUMENT_CLASS
 from .api import ApiDriverError, _resolve_path
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = ["MultiDocumentDriver", "MultiDocumentDriverError", "discover_links", "discover_links_labeled"]
 
@@ -116,7 +117,7 @@ _DEFAULT_MAX_DOCUMENTS = 20
 _LINK_WORKERS: Final = ProcessWorkers(workers=1, name="multi-document link discovery", process_name="3t-scrape-links")
 
 
-class MultiDocumentDriverError(Exception):
+class MultiDocumentDriverError(PicklesWhole, Exception):
     """Raised when listing discovery fails outright (not a single document's own fetch failure).
 
     Mirrors ``ApiDriverError``/``DocumentDriverError``'s ``code``/``message`` shape.

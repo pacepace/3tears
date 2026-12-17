@@ -48,6 +48,28 @@ _ARROW_DISTRIBUTIONS = frozenset({"pyarrow", "numpy"})
 #: the modules that import pyarrow or NumPy at module top, each with its reason. Everything else in core and epoch
 #: imports without them.
 _ARROW_MODULES: dict[str, str] = {
+    "threetears.core.collections.moved_keys": (
+        "the first file-set stage: each delta file's keys read and filed by cut in Arrow and NumPy, in a worker as "
+        "shared Arrow"
+    ),
+    "threetears.core.collections.moved_rows": (
+        "the second file-set stage: the moved keys' rows taken from the copy's Arrow parts by key (arrow_keys, "
+        "shared_copy)"
+    ),
+    "threetears.core.collections.cut_updates": (
+        "the fourth file-set stage: the moved keys and rows written as a cut's file; built on moved_keys and "
+        "moved_rows, its segments Arrow tables"
+    ),
+    "threetears.core.collections.cut_fulls": (
+        "a cut's full read from the copy's Arrow parts of its scope (pyarrow, NumPy), in a worker as shared Arrow; "
+        "file_sets imports it only where the arrow extra is installed, as it does arrow_keys"
+    ),
+    "threetears.core.collections.cut_update_costs": (
+        "a files update's cost meter: runs moved_keys' and shared_copy's Arrow jobs on its pool"
+    ),
+    "threetears.core.testing.change_costs": (
+        "test support: a file-set change's cost bounds, measured with an Arrow yardstick job on SharedArrowPool"
+    ),
     "threetears.core.collections.quiet_cleanup": (
         "quiet-time cleanup of versioned tables: works out what a page of versions supersedes in Arrow; run by the "
         "process that owns the tables' writes, which installs the arrow extra"
@@ -60,6 +82,9 @@ _ARROW_MODULES: dict[str, str] = {
     ),
     "threetears.core.collections.copy_parts": (
         "a copied table's parts: its rows split by its scope column in Arrow, its locator an Arrow table"
+    ),
+    "threetears.core.collections.keyed_parts": (
+        "a keyed read of a copy's parts: Arrow parts mapped and searched by key, the rows taken as Arrow"
     ),
     "threetears.core.collections.full_newest": (
         "a full's per-state newest index: an Arrow table renewed from a change's rows in Arrow and NumPy"

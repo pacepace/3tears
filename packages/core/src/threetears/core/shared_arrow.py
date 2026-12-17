@@ -66,7 +66,8 @@ finds a newer one current. A worker whose private memory (its anonymous pages: t
 own) passes the pool's bound while a job runs hands what it freed back in place after the job; one still past the
 bound then has its pool replaced, so what it allocated goes back to the system: the fresh workers start on a thread
 while the old ones keep taking jobs, so no job waits for a start while a usable worker is left. A
-reader's job (``reader=True``) is given the next free worker ahead of every background job waiting, first come first
+reader's job (``reader=True``) is given the next free worker ahead of every background job waiting, and an ordinary
+background job ahead of every whole rewrite's job waiting (:class:`JobKind`, set by :func:`job_kind`), first come first
 served within each.
 
 Guide: ``docs/shared-arrow.md``.
@@ -76,8 +77,8 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import collections
 import contextlib
+import contextvars
 import ctypes
 import enum
 import fcntl
@@ -88,7 +89,6 @@ import json
 import multiprocessing
 import multiprocessing.connection
 import os
-import pickle
 import queue
 import resource
 import threading
@@ -103,7 +103,7 @@ from pathlib import Path
 from types import MappingProxyType, TracebackType
 from typing import Any, Final, Protocol, cast
 
-from threetears.core.frozen_state import EMPTY, frozen, with_entries, without_entries
+from threetears.core.frozen_state import EMPTY, SortedMap, frozen, sorted_map, with_entries, with_entry, without_entries
 from threetears.core.held_files import HeldFiles, directory_bytes, directory_files, files_batch, files_bytes
 from threetears.core.eviction import (
     BUDGET_BYTES,
@@ -122,6 +122,14 @@ from threetears.core.eviction import (
     policy_declare,
 )
 from threetears.core.loop_turns import LoopTurns
+from threetears.core.process_workers import (
+    JobCost,
+    JobMeter,
+    PlainCost,
+    meter_job_cost,
+    trace_job_allocations,
+    with_job_cost,
+)
 from threetears.core._process_pool_internals import a_worker_died, kill_live_workers
 from threetears.core.process_memory import (
     REPORT_SECONDS,
@@ -129,12 +137,23 @@ from threetears.core.process_memory import (
     job_name,
     job_running,
     register_holder,
+    rss_anon_kib,
     start_memory_report,
     unregister_holders,
 )
-from threetears.core.processes import exit_with_parent, name_process, start_worker_server
-from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
-from threetears.observe.metrics import counter, histogram
+from threetears.core.processes import exit_with_parent, freeze_start_heap, name_process, start_worker_server
+from threetears.interfaces.errors import PicklesWhole, sendable_error
+from threetears.observe import (
+    BuildOnce,
+    FrozenWeakKeys,
+    FrozenWeakSet,
+    contain,
+    frames_released,
+    get_logger,
+    remove_tree,
+    slow_path,
+)
+from threetears.observe.metrics import counter, gauge, histogram
 
 
 # pyarrow alone carries the store, its slots and hand-offs, and the pool: a process that never opens DuckDB (the hub,
@@ -166,39 +185,55 @@ except ImportError as exc:  # NOSILENT: DuckDB over shared Arrow is optional; th
 __all__ = [
     "COLUMN_TOKENS_KEY",
     "FileTokens",
+    "FollowingPin",
     "HandedTables",
     "JobContext",
+    "JobKind",
     "JobResult",
     "MappedSegment",
     "MappedTables",
     "MappedVersion",
+    "PartNamesUnknownError",
     "Parts",
     "RUN_LIST_KEY",
     "RUN_LIST_SCHEMA",
-    "TableParts",
     "PiecedSlot",
+    "PlainSlot",
+    "ResultFileTooBigError",
+    "SegmentGoneError",
     "SegmentSlot",
     "SharedArrowFullError",
     "SharedArrowPool",
     "SharedArrowStore",
     "SharedLease",
+    "SegmentTables",
     "SharedVersion",
+    "TablePartFiles",
+    "TablePartNames",
+    "TableParts",
     "VersionFile",
     "WriteStep",
     "column_print",
     "epochs_version",
     "serving_fallback_counted",
     "file_tokens",
+    "in_pieces",
+    "job_kind",
     "merge_parts",
     "merged_rows",
+    "parts_apart",
     "plain_name",
     "private_bytes",
     "query_batches",
     "read_version",
+    "result_grow_to",
     "run_list_of",
+    "slot_of_plain",
     "stamped",
     "stamping",
+    "table_parts",
     "version_files",
+    "version_parts",
 ]
 
 log = get_logger(__name__)
@@ -235,6 +270,19 @@ _CACHED_FILE: Final = ".cached"
 #: reader keeping it mapped runs a thread waiting for a shared lock on it, and moves its mapping onto the current
 #: version when it gets one: the store closes its lock once a sweep finds the version superseded and held only cached
 _REVOKE_FILE: Final = ".revoke"
+
+#: the file in each version's directory a publish that holds exactly its base's data writes, naming that base
+#: (:meth:`SharedArrowStore.publish`'s ``same_data``: a copy's tier merges and packings, ``SharedCopyBackend.merge``,
+#: and nothing else). Written in the version's own directory before it takes its name, so it is never carried into a
+#: later version as a base's table or part would be: a version holds it only when its own publish said so. What a
+#: :class:`FollowingPin` steps along. A version written by a build before this file existed has none, and is never
+#: followed: a pin on it stays where it is, as every pin did before
+_SAME_DATA_FILE: Final = ".same-data"
+
+#: the newest publishes whose same-data chain the store remembers (:class:`FollowingPin`, ``follow``): a pin asked for
+#: a version a publish or two old (the moment between a caller naming the current version and its follow) is moved at
+#: the take onto the current version when the two hold the same data. A fixed few, whatever the publishes or the pins
+_CHAIN_KEPT: Final = 16
 
 #: the file in the versions directory naming the current version
 _CURRENT_FILE: Final = "CURRENT"
@@ -312,6 +360,24 @@ _PIECE_MINIMUM_BYTES: Final = 64 << 20
 #: bytes the file then needs and this share more, so a file written in many batches asks again only as it passes that
 #: too. A copy's part is one batch (``shared_copy._Result.write``): it asks once
 _PIECE_GROWTH_DIVISOR: Final = 8
+#: the connections the piece server's socket queues while it answers one (``listen``'s backlog). WHY not
+#: ``multiprocessing.connection.Listener``'s default of 1 (reports, 2026-12-14): the server answers one worker at a
+#: time, and two process workers writing pieced results at once (a cold start's derived jobs, two a move) found the
+#: queue full; macOS refuses a connect to a full Unix socket queue at once (``ConnectionRefusedError``: the cut's file
+#: failed), where Linux blocks it. Each worker has at most one ask open, so this covers every worker of a pod's pools
+_PIECE_BACKLOG: Final = 128
+
+#: one pool job's result file may grow its piece to at most this share of the store's ``max_bytes``
+#: (:func:`result_grow_to`).
+#:
+#: **Why** (reports' County Types diagnosis, 2026-12-08 replay). A job writing its result in fixed pieces with no
+#: leave to grow lost a whole result to 1,087 bytes: California's County Types table, one file of 16,778,303 bytes,
+#: against a 16,777,216-byte piece. Growth reserves only what the file needs (and :data:`_PIECE_GROWTH_DIVISOR`'s
+#: share more), so a small result holds nothing extra; the bound is the store's own room, the share the copy gives
+#: each of its own result pieces (``copy_pieces._APPLY_STORE_SHARE`` and ``_RELOAD_STORE_SHARE``, measured
+#: 2026-11-25), so one large file never takes the room versions and hand-offs live in. Reports' store (``values.yaml``
+#: ``maxBytes`` 8 GiB) lets one file grow to 2 GiB, over a hundred times the largest result measured
+_RESULT_STORE_SHARE: Final = 4
 
 #: what a version's and a table's name may hold: one path segment, never hidden
 _NAME_CHARS: Final = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
@@ -408,6 +474,69 @@ def epochs_version(epochs: Mapping[str, int]) -> str:
 class SharedArrowFullError(RuntimeError):
     """a write or a reservation would pass the bytes it may take (the store's, or its own bound); nothing of it was
     kept."""
+
+
+class ResultFileTooBigError(PicklesWhole, SharedArrowFullError):
+    """one file of a result needs more than one piece may grow to: refused whatever room the store has, so no retry
+    of the same result fits. A :class:`SharedArrowFullError`, so a caller catching that still does; typed, so a caller
+    tells a result too big for its bound from a store without room, and it crosses the pool as itself.
+
+    :ivar needs: the bytes the file needed
+    :ivar bound: the most bytes one piece may grow to
+    """
+
+    def __init__(self, what: str, needs: int, bound: int) -> None:
+        """record what was refused.
+
+        :param what: what the file holds
+        :ptype what: str
+        :param needs: the bytes the file needed
+        :ptype needs: int
+        :param bound: the most bytes one piece may grow to
+        :ptype bound: int
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(f"{what} needs {needs} bytes, more than one piece of {bound} bytes")
+        self.needs = needs
+        self.bound = bound
+
+
+class SegmentGoneError(LookupError):
+    """a lent result (:class:`SegmentTables`) closed by its lender and its files removed before the worker mapped it:
+    the lender broke the lending's lifetime rule (keep the result open until the job has its answer). A
+    ``LookupError``, as a hand-off released too soon is, so a caller catching that still does; typed, so a job over
+    lent tables tells a lender gone from anything else it looks up, and it crosses the pool as itself."""
+
+
+class PartNamesUnknownError(PicklesWhole, LookupError):
+    """the store cannot name a version's parts (:meth:`SharedArrowStore.part_names`): it holds no manifest of the
+    version (never published here, retired, or written before manifests), or the version holds no such table. Raised,
+    never answered as no parts: an empty answer would say no part holds a row of a version or table the store cannot
+    see, and a consumer would leave out scopes that hold rows.
+
+    :ivar version: the version asked
+    :ivar tables: the tables the version does not hold, in name order; empty when the version itself is not held
+    """
+
+    def __init__(self, version: str, tables: Sequence[str] = ()) -> None:
+        """record what was refused.
+
+        :param version: the version asked
+        :ptype version: str
+        :param tables: the tables it does not hold; empty when the store holds no manifest of the version
+        :ptype tables: Sequence[str]
+        :return: nothing
+        :rtype: None
+        """
+        what = (
+            f"version {version!r} holds no table {list(tables)}"
+            if tables
+            else f"the store holds no manifest of version {version!r}"
+        )
+        super().__init__(f"{what}: its parts cannot be named")
+        self.version = version
+        self.tables = tuple(tables)
 
 
 def _locked(path: Path, operation: int, lock_file: str = _LOCK_FILE, *, verify: bool = True) -> int | None:
@@ -1093,6 +1222,139 @@ def version_files(root: Path | str, version: str) -> dict[str, VersionFile]:
     return _files_of(Path(root) / _VERSIONS_DIR / _valid_name(version, "version"))
 
 
+@dataclass(frozen=True)
+class TablePartFiles:
+    """one table's files in a version (:func:`version_parts`), read from the version's names so no caller parses them.
+
+    **Why.** The names (``{table}.arrow``, ``{table}@.arrow``, ``{table}@{part}.arrow``) are the store's layout; a
+    reader that wants a table's parts (a state's, say) or the parts two versions do not share had to split them
+    itself, and the reports pod did so twice over (``browser_files``, ``first_views``; audit 2026-12-02).
+
+    :ivar whole: the table's one file when it was written whole (not in :class:`Parts`); None when in parts
+    :ivar parts: part name -> its file, for a table in :class:`Parts`; empty for one written whole
+    :ivar columns: its columns-only file (no rows), for a table in :class:`Parts`; None for one written whole
+    """
+
+    whole: VersionFile | None = None
+    parts: Mapping[str, VersionFile] = field(default_factory=lambda: EMPTY)
+    columns: VersionFile | None = None
+
+
+@dataclass(frozen=True)
+class TablePartNames:
+    """one table's parts in a version by name alone (:meth:`SharedArrowStore.part_names`), from the manifest the store
+    holds in memory: no file read.
+
+    In a version a part is named only while it holds rows of the table as a writer cut them; a writer that leaves a
+    part no row drops it from the version (a copy's does, ``collections.shared_copy``). So the names say which parts
+    hold rows without a row read.
+
+    :ivar whole: True for a table written whole (one file, not in :class:`Parts`): it has no parts, and its one file
+        holds every row
+    :ivar parts: the names of its parts (its columns-only file not one); empty for a table written whole, and for one
+        in parts holding none
+    """
+
+    whole: bool
+    parts: frozenset[str]
+
+
+def _part_of_file(table: str, file_name: str) -> str | None:
+    """the part a version's file of ``table`` holds: its name for ``{table}@{part}.arrow``, ``""`` for the
+    columns-only file ``{table}@.arrow``, None for ``{table}.arrow`` (the table written whole). Reads nothing.
+
+    :param table: the table (:func:`_table_of` of the name)
+    :ptype table: str
+    :param file_name: the file's name, as a version names it
+    :ptype file_name: str
+    :return: the part, ``""``, or None
+    :rtype: str | None
+    """
+    _, separator, part = file_name[len(table) : -len(_TABLE_SUFFIX)].partition(_PART_SEPARATOR)
+    return part if separator else None
+
+
+def table_parts(files: Mapping[str, VersionFile]) -> dict[str, TablePartFiles]:
+    """each table's files among a version's (:func:`version_files`' answer), by table; a name that is no table's file
+    is left out. Reads nothing.
+
+    :param files: file name -> the file, as :func:`version_files` answers
+    :ptype files: Mapping[str, VersionFile]
+    :return: table -> its files
+    :rtype: dict[str, TablePartFiles]
+    """
+    whole: dict[str, VersionFile] = {}
+    parts: dict[str, dict[str, VersionFile]] = {}
+    columns: dict[str, VersionFile] = {}
+    for name, held in files.items():
+        table = _table_of(name)
+        if table is None or not table:
+            continue
+        _, separator, part = name[: -len(_TABLE_SUFFIX)].partition(_PART_SEPARATOR)
+        if not separator:
+            whole[table] = held
+        elif part:
+            parts.setdefault(table, {})[part] = held
+        else:
+            columns[table] = held
+    return {
+        table: TablePartFiles(
+            whole=whole.get(table),
+            parts=MappingProxyType(dict(sorted(parts.get(table, {}).items()))),
+            columns=columns.get(table),
+        )
+        for table in sorted({*whole, *parts, *columns})
+    }
+
+
+def version_parts(root: Path | str, version: str) -> dict[str, TablePartFiles]:
+    """each table's files in a version, by table: :func:`version_files` (the version's manifest, no listing of a
+    directory beyond what it does) split by :func:`table_parts`. Hold the version while the files are read, as
+    :func:`version_files` says.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version
+    :ptype version: str
+    :return: table -> its files
+    :rtype: dict[str, TablePartFiles]
+    :raises FileNotFoundError: when the version is gone
+    """
+    return table_parts(version_files(root, version))
+
+
+def parts_apart(now: TablePartFiles | None, before: TablePartFiles | None) -> tuple[TablePartFiles, TablePartFiles]:
+    """a table's files that differ between two versions: what ``now`` holds that ``before`` does not hold in the same
+    file, and what ``before`` holds that ``now`` does not. A part both hold in one file is in neither: a version made
+    from another (``base=``) names the other's file for every part it did not rewrite, and a file is never rewritten,
+    so the same path is the same rows. The columns-only file holds no rows and is in neither.
+
+    **Why.** A reader diffing two versions by their part files (the rows a change wrote are in the parts it rewrote,
+    nowhere else) reads only what changed; comparing paths is the store's own identity, which only it can promise.
+
+    :param now: the table's files in the newer version (:func:`version_parts`); None when it does not hold the table
+    :ptype now: TablePartFiles | None
+    :param before: the table's files in the older version; None when it did not hold it
+    :ptype before: TablePartFiles | None
+    :return: (the newer version's files the older lacks, the older version's files the newer lacks)
+    :rtype: tuple[TablePartFiles, TablePartFiles]
+    """
+    empty = TablePartFiles()
+    now = now or empty
+    before = before or empty
+
+    def lacking(held: TablePartFiles, other: TablePartFiles) -> TablePartFiles:
+        whole = held.whole if held.whole is not None and _path_of(other.whole) != held.whole.path else None
+        parts = {part: file for part, file in held.parts.items() if _path_of(other.parts.get(part)) != file.path}
+        return TablePartFiles(whole=whole, parts=MappingProxyType(parts))
+
+    return lacking(now, before), lacking(before, now)
+
+
+def _path_of(held: VersionFile | None) -> Path | None:
+    return None if held is None else held.path
+
+
 #: the schema metadata key a file's column tokens are held under (:func:`stamped`)
 COLUMN_TOKENS_KEY: Final = b"threetears.column_tokens"
 
@@ -1147,7 +1409,7 @@ def _tokens_of(schema: Any) -> FileTokens | None:
     return tokens
 
 
-def stamped(table: Any, base: Path | None) -> Any:
+def stamped(table: Any, base: Path | None, same: Collection[str] | None = None) -> Any:
     """``table`` with its column tokens in its schema's metadata (:data:`COLUMN_TOKENS_KEY`, JSON
     ``{"rows": token, "columns": {column: token}}``): a column takes the token of ``base``'s same-named column only
     when ``base`` holds tokens, as many rows, and that column equal to it (``ChunkedArray.equals``: values and nulls
@@ -1160,10 +1422,19 @@ def stamped(table: Any, base: Path | None) -> Any:
     The compare is Arrow's own over the memory-mapped base: no Python per value. Run it where the file is written (a
     worker, :func:`stamping`), never on a serving process's loop.
 
+    ``same`` names the columns the writer proved equal to ``base``'s, position by position, from the rows it changed
+    alone (a copy's apply writing a few rows in place, ``collections.shared_copy``): those keep ``base``'s tokens and
+    every other column takes a fresh one, no column compared. **Why** (2026-12-02): compared whole, a 5-key change to a
+    1,000,000-row copy compared 117,624 values to keep tokens its own rows had already decided; the column compare is
+    a cost of the part, never of the change.
+
     :param table: the rows as they are written
     :ptype table: pa.Table | pa.RecordBatchReader
     :param base: the file holding the same rows in the version this one is made from; None when there is none
     :ptype base: Path | None
+    :param same: the columns proven equal to ``base``'s (each keeps its token when ``base`` holds as many rows), every
+        other fresh, none compared; None compares each column
+    :ptype same: Collection[str] | None
     :return: the rows, stamped
     :rtype: pa.Table | pa.RecordBatchReader
     """
@@ -1191,7 +1462,9 @@ def stamped(table: Any, base: Path | None) -> Any:
                             if (
                                 token is not None
                                 and name in before.column_names
-                                and before.column(name).equals(table.column(name))
+                                and (
+                                    name in same if same is not None else before.column(name).equals(table.column(name))
+                                )
                             ):
                                 columns[name] = token
         except OSError, pa.ArrowInvalid:
@@ -1447,13 +1720,20 @@ def _write_parts(
             held = None if base is None else base.lines.get(name)
             if held is not None and schema_file in held:
                 _, held_dir, _ = _line_fields(held[schema_file])
-                if not _held_schema(str(part_dir.parent / held_dir / schema_file)).equals(source.schema):
+                held_schema = _held_schema(str(part_dir.parent / held_dir / schema_file))
+                if not held_schema.equals(source.schema):
                     raise ValueError(f"table {name!r} changed its columns from the base version's; publish it whole")
                 # the base's schema file names the same columns: kept as its line, as an unchanged part is, never
                 # written again (an empty Arrow file's create, write and stat: about 80 us of a 2 ms publish of four
                 # changed parts on macOS, 2026-11-16)
                 table_lines = dict(held)
                 size = nbytes[name]
+                if not held_schema.equals(source.schema, check_metadata=True):
+                    # the same columns saying something new of the table (a copy's rule its parts were cut by,
+                    # ``shared_copy.ruled_schema``): written again with the parts it describes, in the same publish
+                    stat = _write_file(placed(schema_file), source.schema, iter(()), left, what=name, reclaim=reclaim)
+                    written += stat.st_size
+                    size += recorded(table_lines, schema_file, stat)
             else:
                 path = placed(schema_file)
                 stat = _write_file(path, source.schema, iter(()), left, what=name, reclaim=reclaim)
@@ -1765,11 +2045,14 @@ class TableParts:
     :ivar names: every part's name, sorted, so a caller finds a scope's parts by bisecting
     :ivar rows: part name -> the part's mapped rows
     :ivar runs: part name -> its decoded run list ``(run, rows, at)``; a part that carries none is absent
+    :ivar columns: the table's columns file's schema (part ``""``, no rows), its metadata as written (a copy records
+        the rule its parts were cut by there, ``copy_parts.recorded_rule_of``); None when the mapping holds none
     """
 
     names: tuple[str, ...]
     rows: Mapping[str, Any]
     runs: Mapping[str, Any]
+    columns: Any = None
 
 
 class MappedTables:
@@ -1798,6 +2081,9 @@ class MappedTables:
         over its files is freed, not only until :meth:`close`; each file's buffers then rest on its map and the pin
         together (:func:`_map_pinned`), zero-copy as ever
     :ptype pin: bool
+    :param only: map these tables alone (a few tables of a result holding many, :meth:`SegmentTables.mapped`); None
+        for every table the directory holds
+    :ptype only: Collection[str] | None
     :param runs: decodes a part's run list from its file's schema metadata (:func:`run_list_of`, the footer the copy
         writes), called once for each part this maps that ``reuse_runs`` does not hold already, never per read
     :ptype runs: Callable[[Mapping[bytes, bytes] | None], pa.Table | None]
@@ -1818,6 +2104,7 @@ class MappedTables:
         lock: bool,
         reuse: Mapping[Any, Any] | None = None,
         pin: bool = False,
+        only: Collection[str] | None = None,
         runs: Callable[[Mapping[bytes, bytes] | None], Any] = run_list_of,
         reuse_runs: Mapping[Any, Any] | None = None,
     ) -> None:
@@ -1865,11 +2152,12 @@ class MappedTables:
         # function-local while built; each table's turns read-only in its TableParts below
         named: dict[str, dict[str, Any]] = {}
         named_runs: dict[str, dict[str, Any]] = {}
+        named_columns: dict[str, Any] = {}
         try:
             # sorted, so a table's schema file (``{table}@.arrow``) comes before its parts, and parts in name order
             for name, file, identity in _mapped_files(path):
                 table = _table_of(name)
-                if table is not None:
+                if table is not None and (only is None or table in only):
                     piece = held.get(identity)
                     if piece is None and pin:
                         piece = _map_pinned(file, pinned)
@@ -1885,6 +2173,10 @@ class MappedTables:
                         table_parts = named.setdefault(table, {})
                         table_runs = named_runs.setdefault(table, {})
                         part = split[1]
+                        if not part:
+                            # the columns file's schema, its metadata whole: what a keyed read of the mapping reads
+                            # the table's recorded rule from, no file opened again
+                            named_columns[table] = piece.schema
                         if part:
                             # decoded once a file: taken from the mapping this one reuses when it decoded it already
                             run_list = held_runs[identity] if identity in held_runs else runs(piece.schema.metadata)
@@ -1905,7 +2197,12 @@ class MappedTables:
         # file-name order is not part-name order ("a.arrow" sorts after "a-x.arrow"): the names are sorted again
         self.parts = MappingProxyType(
             {
-                table: TableParts(tuple(sorted(rows)), MappingProxyType(rows), MappingProxyType(named_runs[table]))
+                table: TableParts(
+                    tuple(sorted(rows)),
+                    MappingProxyType(rows),
+                    MappingProxyType(named_runs[table]),
+                    named_columns.get(table),
+                )
                 for table, rows in named.items()
             }
         )
@@ -2695,6 +2992,26 @@ def _ask_store(address: str, authkey: bytes, request: Mapping[str, Any]) -> dict
     return answer
 
 
+def result_grow_to(max_bytes: int, piece_bytes: int) -> int:
+    """the most a pool job's one result file may grow its piece to (``SharedArrowPool.run``'s ``result_grow_to``,
+    ``reserve_pieces``' ``grow_to``): a quarter of the store's ``max_bytes`` (:data:`_RESULT_STORE_SHARE`'s why), never
+    under ``piece_bytes``. The piece is still reserved at ``piece_bytes``; it grows only for a file that needs it, to
+    what that file needs and an eighth more, the store's room checked again then. A file past this is refused
+    (``SharedArrowFullError``).
+
+    :param max_bytes: the store's bound (``SharedArrowStore.max_bytes``)
+    :ptype max_bytes: int
+    :param piece_bytes: the bytes the job's pieces are reserved at (its ``result_pieces``)
+    :ptype piece_bytes: int
+    :return: bytes
+    :rtype: int
+    :raises ValueError: when either is not positive
+    """
+    if max_bytes <= 0 or piece_bytes <= 0:
+        raise ValueError(f"max_bytes and piece_bytes must be positive, not {max_bytes} and {piece_bytes}")
+    return max(piece_bytes, max_bytes // _RESULT_STORE_SHARE)
+
+
 @dataclass(frozen=True)
 class PiecedSlot:
     """a place reserved for one job's result that grows a piece at a time (:meth:`SharedArrowStore.reserve_pieces`):
@@ -2724,6 +3041,35 @@ class PiecedSlot:
     address: str
     authkey: bytes = field(repr=False)
     grow_to: int = 0
+
+    def plain(self) -> tuple[str, str, int, int, str, bytes, int]:
+        """the slot as plain data, what crosses to a ``process_workers`` job (it hands nothing else); :meth:`of_plain`
+        makes it again in the worker.
+
+        :return: its fields, in order
+        :rtype: tuple[str, str, int, int, str, bytes, int]
+        """
+        return (self.root, self.slot_id, self.piece_bytes, self.first_bytes, self.address, self.authkey, self.grow_to)
+
+    @classmethod
+    def of_plain(cls, plain: tuple[str, str, int, int, str, bytes, int]) -> PiecedSlot:
+        """:meth:`plain`'s slot again, in the worker.
+
+        :param plain: its fields, in order
+        :ptype plain: tuple[str, str, int, int, str, bytes, int]
+        :return: the slot
+        :rtype: PiecedSlot
+        """
+        root, slot_id, piece_bytes, first_bytes, address, authkey, grow_to = plain
+        return cls(
+            root=root,
+            slot_id=slot_id,
+            piece_bytes=piece_bytes,
+            first_bytes=first_bytes,
+            address=address,
+            authkey=authkey,
+            grow_to=grow_to,
+        )
 
     def write(self, tables: Mapping[str, Any]) -> int:
         """write the result's tables (in the worker), as :meth:`SegmentSlot.write` does, a piece at a time.
@@ -2761,6 +3107,32 @@ class PiecedSlot:
             raise
 
 
+#: a result slot as plain data, what crosses to a ``process_workers`` job (it hands nothing else): one slot's root, id
+#: and bytes, or a slot in pieces' fields (:meth:`PiecedSlot.plain`)
+PlainSlot = tuple[str, str, int] | tuple[str, str, int, int, str, bytes, int]
+
+
+def slot_of_plain(plain: PlainSlot) -> SegmentSlot | PiecedSlot:
+    """a result slot again, in the worker, from its plain data: one slot's ``(root, id, bytes)``, or a slot in pieces'
+    :meth:`PiecedSlot.plain`. One helper for every job a caller's own workers run, so a job takes either.
+
+    WHY (reports' file cuts, 2026-12-14): the jobs took one slot reserved at their worst case; they now take a slot in
+    pieces sized to what they write (:meth:`SharedArrowStore.areserve_pieces`), and a test may still hand one slot.
+
+    :param plain: the slot's plain data
+    :ptype plain: PlainSlot
+    :return: the slot
+    :rtype: SegmentSlot | PiecedSlot
+    :raises ValueError: when it is neither shape
+    """
+    if len(plain) == 3:
+        root, slot_id, max_bytes = plain
+        return SegmentSlot(root=root, slot_id=slot_id, max_bytes=max_bytes)
+    if len(plain) == 7:
+        return PiecedSlot.of_plain(plain)
+    raise ValueError(f"a plain result slot has 3 or 7 fields, not {len(plain)}")
+
+
 class _Pieces(_Place):
     """a :class:`PiecedSlot`'s place in the worker: the piece being written, staged under its lock, and the move to
     the next one when a file would pass it.
@@ -2774,6 +3146,8 @@ class _Pieces(_Place):
         self._segments = Path(slot.root) / _SEGMENTS_DIR
         self._index = 0
         self._bytes = slot.first_bytes
+        #: the bytes the result's earlier pieces' files hold: with :attr:`written`, what it wrote before a refusal
+        self._before = 0
         #: files begun in this piece (the one being written among them)
         self._begun = 0
         staging, descriptor = _locked_staging(self._segments, _piece_name(slot.slot_id, 0))
@@ -2804,15 +3178,18 @@ class _Pieces(_Place):
         :ptype what: str
         :return: its path in the next piece
         :rtype: Path
-        :raises SharedArrowFullError: when it is the piece's only file and bigger than a piece may grow to (or than
-            the room the store had for this one), or the store has no room for another piece
+        :raises ResultFileTooBigError: when it is the piece's only file and bigger than a piece may grow to
+        :raises SharedArrowFullError: when it is the piece's only file and bigger than the room the store had for this
+            one, or the store has no room for another piece
         """
         if self._begun <= 1:
             most = max(self._slot.piece_bytes, self._slot.grow_to)
             if needs <= most and self._slot.grow_to > self._slot.piece_bytes:
                 return self._grown(path, needs, what)
-            if self._bytes >= most:
-                raise SharedArrowFullError(f"{what} needs {needs} bytes, more than one piece of {most} bytes")
+            # past the bound itself, whatever room the piece was given: the refusal names the bound, never the room
+            # (a file past ``grow_to`` in a piece reserved small once read as a store short of room)
+            if self._bytes >= most or needs > most:
+                raise ResultFileTooBigError(what, needs, most)
             raise SharedArrowFullError(
                 f"{what} needs {needs} bytes, more than the {self._bytes} bytes the store had room for"
             )
@@ -2822,7 +3199,11 @@ class _Pieces(_Place):
             {"slot": self._slot.slot_id, "piece": self._index, "staging": self._directory.name, "carried": path.name},
         )
         if "piece" not in answer:
-            raise SharedArrowFullError(f"{what}: {answer.get('refused', 'the slot is gone')}")
+            # the bytes really needed, beside the store's answer: the file's own, and what the result wrote before it
+            raise SharedArrowFullError(
+                f"{what} needs {needs} bytes past the {self._before + self.written} the result wrote before it: "
+                f"{answer.get('refused', 'the slot is gone')}"
+            )
         index = self._index + 1
         staging, descriptor = _locked_staging(self._segments, _piece_name(self._slot.slot_id, index))
         moved = staging / path.name
@@ -2836,6 +3217,7 @@ class _Pieces(_Place):
         self._unlock()
         self._directory, self._descriptor = staging, descriptor
         self._index, self._bytes, self._begun = index, int(answer["piece"]), 1
+        self._before += self.written
         self.written = 0
         return moved
 
@@ -2859,7 +3241,11 @@ class _Pieces(_Place):
             {"slot": self._slot.slot_id, "piece": self._index, "grow": needs},
         )
         if "piece" not in answer:
-            raise SharedArrowFullError(f"{what} needs {needs} bytes: {answer.get('refused', 'the slot is gone')}")
+            # the piece's only file: what the result wrote before it is its earlier pieces' files
+            raise SharedArrowFullError(
+                f"{what} needs {needs} bytes past the {self._before} the result wrote before it: "
+                f"{answer.get('refused', 'the slot is gone')}"
+            )
         self._bytes = int(answer["piece"])
         return path
 
@@ -2899,6 +3285,58 @@ class _Pieces(_Place):
             os.close(descriptor)
 
 
+#: the share of a piece a part of :func:`in_pieces` leaves to its file's framing, which ``Table.nbytes`` does not
+#: count: the IPC schema message, each batch's message, each buffer's padding to 8 bytes and the footer. A few KiB for
+#: the few-column keys and rows these results hold; an eighth of a 16 MiB piece is 2 MiB, far past it
+_PART_FRAMING_DIVISOR: Final = 8
+
+
+def in_pieces(rows: Any, slot: SegmentSlot | PiecedSlot) -> Any:
+    """a result table as a job writes it into ``slot`` (in the worker): whole when it fits one of the slot's pieces,
+    else as :class:`Parts` of its rows in order, each within a piece, so the table takes more pieces and never a bigger
+    one. Readers see one table either way (:class:`MappedTables`: its parts' rows end to end, in part-name order, no
+    row copied), the same rows in the same order; a lender lends it by its name (:meth:`MappedSegment.lend`).
+
+    **Why** (reports' dev replay 17, 2026-12-12). A set pass's moved keys are a table a cut (``moved_keys_job``), each
+    one file, and a file may not pass its piece. Files moves of 300 to 1,700 s made one pass cover about 26 minutes of
+    the night, and one state's keys were one file of 17,314,809 bytes against a 16,777,216-byte piece: every cut of
+    11 report sets failed at every move from then on (1,100 errors in nine minutes), each later range longer. In parts,
+    a range of any length is more pieces: the result's bytes are the range's distinct keys, as before, and no one file
+    grows with the range.
+
+    A slot that is one segment (:class:`SegmentSlot`) is bound as a whole: the table is given back as it is. Rows are
+    never cut below one a part (a single row past a piece is refused by the slot, as ever).
+
+    :param rows: the table
+    :ptype rows: pyarrow.Table
+    :param slot: the job's result slot (``JobContext.result``)
+    :ptype slot: SegmentSlot | PiecedSlot
+    :return: the table, or its parts
+    :rtype: pyarrow.Table | Parts
+    """
+    _require_arrow()
+    fitted = rows
+    if isinstance(slot, PiecedSlot):
+        cut = _within(rows, slot.piece_bytes - slot.piece_bytes // _PART_FRAMING_DIVISOR)
+        if len(cut) > 1:
+            # zero-padded to one width, so file-name order is row order
+            width = len(str(len(cut) - 1))
+            fitted = Parts(rows.schema, {f"{at:0{width}d}": part for at, part in enumerate(cut)})
+    return fitted
+
+
+def _within(rows: Any, budget: int) -> list[Any]:
+    """``rows`` as slices in order, each's ``nbytes`` (which counts a slice's own range of its buffers) at most
+    ``budget`` or one row: an even cut by the bytes, a slice still past it (its rows wider than the rest) cut again.
+    Slices only, no row copied."""
+    count = -(-rows.nbytes // budget)
+    held = [rows]
+    if count > 1 and rows.num_rows > 1:
+        size = -(-rows.num_rows // count)
+        held = [part for start in range(0, rows.num_rows, size) for part in _within(rows.slice(start, size), budget)]
+    return held
+
+
 @dataclass(frozen=True)
 class HandedTables:
     """one job's input tables, written by the serving process into a hand-off of their own
@@ -2932,6 +3370,58 @@ class HandedTables:
         except FileNotFoundError as exc:
             # its lock taken as a sweep renamed it away: gone all the same
             raise LookupError(f"shared Arrow hand-off {self.handoff_id!r} is gone") from exc
+
+
+@dataclass(frozen=True)
+class SegmentTables:
+    """some tables of a claimed worker result (:meth:`MappedSegment.lend`), for another job's worker to map where they
+    are: what crosses in place of the rows, as :class:`HandedTables` does for a hand-off.
+
+    **Why.** A serving process that claimed a worker's result and hands some of its tables to the next job would
+    otherwise copy them into a hand-off (:meth:`SharedArrowStore.hand`), on a thread: every row written twice, once
+    by the worker and again by the serving process, for rows already in shared memory (the reports pod's browser
+    files, every written row, audit 2026-12-02). Lent, the next worker maps the result's own files: nothing copied,
+    nothing written by the serving process.
+
+    **Who holds what.** The serving process's :class:`MappedSegment` stays its caller's: it lends, it never gives
+    up the result, and it closes it as ever. The worker holds the result's shared lock while it maps the tables
+    (:meth:`mapped`), so a close of the result meanwhile (its caller cancelled) leaves the files until the worker lets
+    go, and the first sweep after removes them. A result closed before the worker maps it is gone to the worker
+    (:class:`SegmentGoneError`, a ``LookupError``), as a hand-off released too soon is.
+
+    :ivar root: the store's directory
+    :ivar slot_id: the result's slot
+    :ivar tables: the tables lent, by their names in the result
+    """
+
+    root: str
+    slot_id: str
+    tables: tuple[str, ...]
+
+    def mapped(self) -> MappedTables:
+        """map the lent tables read-only (in the worker), no others of the result, holding the result's shared lock
+        until closed. Close it before the job returns; a context manager closes it on exit.
+
+        :return: the mapped tables
+        :rtype: MappedTables
+        :raises SegmentGoneError: when the result is gone (closed and swept before the worker mapped it)
+        :raises KeyError: when a lent table is not in it
+        """
+        _require_arrow()
+        path = Path(self.root) / _SEGMENTS_DIR / _valid_name(self.slot_id, "slot")
+        try:
+            mapped = MappedTables(self.slot_id, path, lock=True, only=frozenset(self.tables))
+        except (FileNotFoundError, LookupError) as exc:
+            # its directory removed (LookupError: no lock to take), or its lock taken as a sweep renamed it away:
+            # gone all the same, and said as the lender's, typed
+            raise SegmentGoneError(
+                f"shared Arrow result {self.slot_id!r} is gone: its lender closed it before this job mapped it"
+            ) from exc
+        missing = sorted(set(self.tables) - set(mapped.tables))
+        if missing:
+            mapped.close()
+            raise KeyError(f"shared Arrow result {self.slot_id!r} holds no table {missing}")
+        return mapped
 
 
 def _handoff_bound(tables: Mapping[str, Any]) -> int:
@@ -3014,6 +3504,22 @@ class SharedLease:
             os.close(descriptor)
             self._on_release()
 
+    async def arelease(self) -> None:
+        """:meth:`release` from the event loop: run on a thread, so the loop runs while the store sweeps its directory
+        (a version no longer current and held by nobody is retired: its files removed). Harmless twice.
+
+        WHY here (2026-12-09): a consumer lets go of its pins inside its own passes (reports' scope versions, default
+        views and compute workers), and its rule keeps the hand-off of a release to a thread out of its product code;
+        the let-go is the store's, run off the loop as :meth:`MappedSegment.aclose` runs a result's.
+
+        A release that fails is raised here. A caller cancelled while it runs leaves it to finish on its thread, and a
+        failure then is logged and counted (nobody is left to raise it to), as a cancelled result's let-go is.
+
+        :return: nothing
+        :rtype: None
+        """
+        await _off_loop_awaited(self.release, what="a cancelled shared Arrow version lease's release failed")
+
     def __enter__(self) -> SharedVersion:
         return self.version
 
@@ -3023,6 +3529,137 @@ class SharedLease:
         self.release()
 
 
+class FollowingPin:
+    """a version held for a promise about its data (an answer at an index value reads data consistent with it),
+    moved onto each newer version the store publishes as holding exactly the same data, and only those
+    (:meth:`SharedArrowStore.follow`).
+
+    **What "the same data" is.** A version whose own directory holds :data:`_SAME_DATA_FILE` naming its base: written
+    only by a publish with ``same_data`` (a copy's tier merges and packings, ``SharedCopyBackend.merge``, which rewrite
+    parts and change no row a read answers), read by key from that one version's directory, never inherited and never
+    a manifest read. Not the copy's mark: a version landing a whole change a state at a time, a let-go's and a whole
+    settle's each change rows and keep their base's mark. A pin steps from its version to the version just published
+    when that one names it as its base; a publish that is not a same-data one (a change, a let-go, a landing, a
+    settle) leaves the pin where it is, exactly as a plain lease, and a pin left so never moves again. A chain of
+    merges (one a second after a change on a busy night) is followed a step a publish: the work is one keyed read of
+    the record and, for each pin on the base (two at most in a pod), one lease taken and one let go.
+
+    **The move.** The newer version is leased first, then the older let go: never a moment with no pin. A reader that
+    took its version from the pin (:meth:`lease`) holds its own lease, so a move never takes a version from under a
+    read in flight; it keeps what it took until it lets it go.
+
+    **Why** (owner ruling 2026-12-14, "the tools' pin moves forward onto newer versions of the same data"): on cobalt
+    dev both reports pods refused every change from 10:46:10Z, "no room to grow a piece to 50,045,252 bytes in
+    8,589,934,592 bytes" (the store's bound). 1.9 GiB of it was one superseded version kept on each pod by the cache
+    tools' index pin, taken at an index move on the first tier merge after a change; the merges published after it
+    (about one a second) rewrote whole parts, and the pin kept every part they replaced. Following same-data versions,
+    the pin holds no superseded file once the merges are published, and the promise it keeps is unchanged.
+
+    :ivar steps: the moves made, each onto a newer version of the same data
+    """
+
+    def __init__(self, store: SharedArrowStore, lease: SharedLease, unfollow: Callable[[FollowingPin], None]) -> None:
+        self._store = store
+        #: the store's, called as the pin is let go: it is no longer moved
+        self._unfollow = unfollow
+        #: the lease held now; None once let go. Replaced with ``_name`` under ``_lock``
+        self._lease: SharedLease | None = lease
+        #: the version held, read without the lock by the store's publish (which alone moves it, one at a time)
+        self._name: str = lease.version.name
+        self._lock = threading.Lock()
+        self.steps = 0
+
+    @property
+    def version(self) -> str:
+        """the version held now.
+
+        :return: its name
+        :rtype: str
+        """
+        return self._name
+
+    def lease(self) -> SharedLease:
+        """a reader's own lease of the version held now: kept by the reader until it lets it go, however far the pin
+        moves meanwhile. Blocking (the store's lock): off the event loop, or :meth:`alease`.
+
+        :return: the lease
+        :rtype: SharedLease
+        :raises LookupError: when the pin was let go
+        """
+        with self._lock:
+            if self._lease is None:
+                raise LookupError("the following pin was let go")
+            # taken while the pin's own lease holds the version, so it cannot be retired in between
+            return self._store.lease(self._name)
+
+    async def alease(self) -> SharedLease:
+        """:meth:`lease` from the event loop, on a thread; a caller cancelled meanwhile has the lease, once taken,
+        released there.
+
+        :return: the lease
+        :rtype: SharedLease
+        :raises LookupError: when the pin was let go
+        """
+        return await _off_loop_awaited(
+            self.lease, what="a cancelled following pin's lease failed", let_go=SharedLease.release
+        )
+
+    def step_onto(self, newer: SharedLease) -> SharedLease:
+        """hold ``newer`` in place of the version held: what to let go is returned (the older lease, or ``newer``
+        itself when the pin was let go meanwhile), the caller releasing it after. The store's to call, as it publishes
+        a version holding the pinned one's data (:meth:`SharedArrowStore.publish`).
+
+        :param newer: a lease of the version just published
+        :ptype newer: SharedLease
+        :return: the lease to let go
+        :rtype: SharedLease
+        """
+        with self._lock:
+            older = self._lease
+            if older is None:
+                return newer
+            self._lease, self._name = newer, newer.version.name
+            self.steps += 1
+            return older
+
+    def release(self) -> None:
+        """let the pin go: no longer followed, its version retired once nothing else holds it. Harmless twice.
+        Blocking: off the event loop, or :meth:`arelease`.
+
+        :return: nothing
+        :rtype: None
+        """
+        with self._lock:
+            held, self._lease = self._lease, None
+        self._unfollow(self)
+        if held is not None:
+            held.release()
+
+    async def arelease(self) -> None:
+        """:meth:`release` from the event loop, on a thread.
+
+        :return: nothing
+        :rtype: None
+        """
+        await _off_loop_awaited(self.release, what="a cancelled following pin's release failed")
+
+
+def _same_data_of(directory: Path) -> str | None:
+    """the base a version's directory says it holds the data of (:data:`_SAME_DATA_FILE`); None when it says none
+    (any publish but a same-data one, or a version written before the file existed). One small read by key.
+
+    :param directory: the version's directory
+    :ptype directory: Path
+    :return: the base's name, or None
+    :rtype: str | None
+    """
+    try:
+        return (directory / _SAME_DATA_FILE).read_text().strip() or None
+    except FileNotFoundError:
+        # NOSILENT: a version that holds no same-data record is never followed
+        return None
+
+
 class MappedSegment(MappedTables):
     """a worker's result, claimed by the serving process and mapped here: its files are the store's until
     :meth:`close` and until the last buffer taken from them is freed (``pin``): a table kept past the close (a slice
@@ -3030,17 +3667,41 @@ class MappedSegment(MappedTables):
     store's files hold in memory however long a caller keeps a result. The first sweep after both removes them.
 
     :ivar nbytes: the bytes its files hold
+    :ivar reserved_bytes: the most bytes its slot held of the store's room while it was written: a slot's
+        ``max_bytes``, or a slot in pieces' pieces together at their peak (each reserved as the one before filled, or
+        grown for its file). Beside :attr:`nbytes`, what a caller logs to show its reservation is sized to what it
+        wrote, never its worst case
     :ivar files: table name -> its Arrow IPC file, for a publish that links it as a part (:class:`Parts`) while
         the segment is open: the version then holds the file after :meth:`close`
     """
 
-    def __init__(self, slot_id: str, path: Path, on_close: Callable[[str], object]) -> None:
+    def __init__(self, slot_id: str, path: Path, on_close: Callable[[str], object], *, reserved_bytes: int = 0) -> None:
         super().__init__(slot_id, path, lock=False, pin=True)
         self._on_close: Callable[[str], object] | None = on_close
         self.nbytes = directory_bytes(path)
+        self.reserved_bytes = reserved_bytes
         self.files: Mapping[str, Path] = MappingProxyType(
             {entry.name[: -len(_TABLE_SUFFIX)]: entry for entry in path.iterdir() if entry.name.endswith(_TABLE_SUFFIX)}
         )
+
+    def lend(self, tables: Collection[str]) -> SegmentTables:
+        """some of the result's tables, for another job's worker to map where they are (:class:`SegmentTables`: why,
+        and who holds what). The result stays this one's, open until :meth:`close`; keep it open until the job has
+        its answer.
+
+        :param tables: the tables, by their names in the result
+        :ptype tables: Collection[str]
+        :return: what crosses to the worker
+        :rtype: SegmentTables
+        :raises ValueError: when the result is closed
+        :raises KeyError: when a table is not in it
+        """
+        if self._on_close is None:
+            raise ValueError(f"shared Arrow result {self.name!r} is closed: nothing of it can be lent")
+        missing = sorted(set(tables) - set(self.tables))
+        if missing:
+            raise KeyError(f"shared Arrow result {self.name!r} holds no table {missing}")
+        return SegmentTables(str(self._path.parent.parent), self.name, tuple(sorted(set(tables))))
 
     def close(self, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """let the result go: its files are removed at once when no table taken from it is held, else by the first
@@ -3055,6 +3716,24 @@ class MappedSegment(MappedTables):
         on_close, self._on_close = self._on_close, None
         if on_close is not None:
             on_close(self.name)
+
+    async def aclose(self) -> None:
+        """:meth:`close` from the event loop: run on a thread, handed the running loop so the tables' let-go gives it
+        its turns (:func:`_free_in_turns`), so the loop runs while the files are unmapped and removed. Harmless twice.
+
+        WHY here (2026-12-09): a consumer lets go of results inside its own passes, and its rule keeps the hand-off of
+        a close to a thread out of its product code; the let-go is the store's, run as the store's own closes are.
+
+        A close that fails is raised here. A caller cancelled while it runs leaves it to finish on its thread, and a
+        failure then is logged and counted (nobody is left to raise it to), as an abandoned result's discard is.
+
+        :return: nothing
+        :rtype: None
+        """
+        await _off_loop_awaited(
+            functools.partial(self.close, loop=asyncio.get_running_loop()),
+            what="a cancelled shared Arrow result's let-go failed",
+        )
 
 
 def query_batches(
@@ -3095,12 +3774,26 @@ class _OpenPieces:
     :ivar minimum: the least room a piece is reserved at
     :ivar names: its pieces so far, in order; replaced whole (under the store's lock) as a piece is added
     :ivar grow_to: the most one piece may grow to for a file of its own; ``piece_bytes`` or less for none
+    :ivar most_bytes: the most bytes its pieces were counted at together, at any one time (:meth:`note`): what the
+        result held of the store's room at its peak, said on the claimed result (``MappedSegment.reserved_bytes``)
     """
 
     piece_bytes: int
     minimum: int
     names: tuple[str, ...]
     grow_to: int = 0
+    most_bytes: int = 0
+
+    def note(self, slots: Mapping[str, int]) -> None:
+        """count the pieces' bytes now (``slots``, the store's open slots and pieces) toward :attr:`most_bytes`.
+        Called under the store's lock, after each change to a piece's count.
+
+        :param slots: the store's open slots and pieces, by name, at their counted bytes
+        :ptype slots: Mapping[str, int]
+        :return: nothing
+        :rtype: None
+        """
+        self.most_bytes = max(self.most_bytes, sum(slots.get(name, 0) for name in self.names))
 
 
 def _serve_pieces(answer: weakref.WeakMethod[Callable[[Mapping[str, Any]], dict[str, Any]]], listener: Any) -> None:
@@ -3263,7 +3956,7 @@ class _PieceServer:
         # the stopper starts here, with the server's own thread, never in the finalizer (:class:`_Stopper`)
         wakes = _stopper_wakes()
         self.authkey = os.urandom(32)
-        listener = multiprocessing.connection.Listener(family="AF_UNIX", authkey=self.authkey)
+        listener = multiprocessing.connection.Listener(family="AF_UNIX", backlog=_PIECE_BACKLOG, authkey=self.authkey)
         self.address: str = listener.address
         self._thread = threading.Thread(
             target=_serve_pieces, args=(weakref.WeakMethod(answer), listener), name="shared-arrow-pieces", daemon=True
@@ -3454,7 +4147,20 @@ class SharedArrowStore:
         #: each written hand-off's bytes, counted once as its write ends, until its files are gone (a publish's room)
         self._handed_bytes: Mapping[str, int] = EMPTY
         self._handoffs_made = 0
+        #: the bytes every hand-off made wrote, summed: what serving processes copied into shared memory to hand jobs
+        #: their tables (a lent table costs none, :class:`SegmentTables`), read by :meth:`status`
+        self._handoff_bytes_made = 0
         self._published = 0
+        #: the pins that follow same-data versions (:class:`FollowingPin`), replaced whole under ``_state``: two at
+        #: most in a reports pod, whatever its readers
+        self._following: tuple[FollowingPin, ...] = ()
+        #: the newest publishes, each with the first version of the same-data chain it is in (itself when its publish
+        #: was not a same-data one), :data:`_CHAIN_KEPT` at most, replaced whole under ``_state``
+        self._chain: tuple[tuple[str, str], ...] = ()
+        self._pins_moved = 0
+        #: the base the version being written holds the data of (``publish``'s ``same_data``), set under
+        #: ``_publishing`` for the one write; None for any other
+        self._same_data_of: str | None = None
         self._retired = 0
         self._refused = 0
         #: what the directories' files hold, kept by every write and removal so :meth:`status` never walks them
@@ -3623,6 +4329,42 @@ class SharedArrowStore:
             default=0,
         )
 
+    def part_names(self, version: str, tables: Collection[str]) -> dict[str, TablePartNames]:
+        """each of ``tables``' parts in ``version`` by name, read from the manifest the store holds for it, as
+        :meth:`largest_file_bytes` reads it: no file opened, mapped or listed, and no manifest read from disk.
+
+        **Why** (owner's ruling 2026-12-13): a copy's consumer asks, once a move, which scopes of the version it pinned
+        hold rows; a copy drops every part a change leaves no row (``collections.shared_copy``), so the part names
+        answer it with no row read. The store already holds every held version's manifest by table
+        (:attr:`_manifests`), so the work is the asked tables' files alone, never the version's (about 9,600 files at
+        reports' night size, ``test_shared_arrow_part_names``).
+
+        Never answers empty for what it cannot see: unlike :meth:`largest_file_bytes` (0 there), a version it holds no
+        manifest of, or a table the version does not hold, is refused.
+
+        :param version: the version (held by the caller: a lease, a pin)
+        :ptype version: str
+        :param tables: the tables asked
+        :ptype tables: Collection[str]
+        :return: table -> its part names, for each table asked
+        :rtype: dict[str, TablePartNames]
+        :raises PartNamesUnknownError: for a version the store holds no manifest of, or a table the version does not
+            hold
+        """
+        # the mapping is replaced whole on a publish or a sweep, never changed in place: one read of it is one version
+        manifest = self._manifests.get(version)
+        if manifest is None:
+            raise PartNamesUnknownError(version)
+        missing = sorted(table for table in tables if table not in manifest.lines)
+        if missing:
+            raise PartNamesUnknownError(version, missing)
+        found: dict[str, TablePartNames] = {}
+        for table in tables:
+            # a Python object a file of the asked table (a part a scope, or a tier), never one a row
+            named = [_part_of_file(table, name) for name in manifest.lines[table]]
+            found[table] = TablePartNames(whole=None in named, parts=frozenset(part for part in named if part))
+        return found
+
     def held_bytes(self) -> int:
         """the bytes the directory's files hold now, staged ones included, a file shared by versions once.
 
@@ -3668,6 +4410,8 @@ class SharedArrowStore:
             # in the directory: the open ones, and those released that a worker still maps
             "handoffs_held": held_handoffs,
             "handoffs_made": self._handoffs_made,
+            # the bytes those hand-offs wrote, summed: what handing jobs their tables copied (lending copies none)
+            "handoff_bytes_made": self._handoff_bytes_made,
             "held_bytes": held_bytes,
             # of held_bytes, what superseded versions held only by idle workers hold (EVICTABLE), and the rest (KEEP)
             "evictable_bytes": evictable,
@@ -3676,11 +4420,16 @@ class SharedArrowStore:
             "evictions": self._evictions,
             "evicted_bytes": self._evicted_bytes,
             "published": self._published,
+            # the pins following same-data versions, and their moves so far (:class:`FollowingPin`)
+            "pins_following": len(self._following),
+            "pins_moved": self._pins_moved,
             "retired": self._retired,
             "refused": self._refused,
         }
 
-    def publish(self, version: str, tables: Mapping[str, Any], *, base: str | None = None) -> SharedVersion:
+    def publish(
+        self, version: str, tables: Mapping[str, Any], *, base: str | None = None, same_data: bool = False
+    ) -> SharedVersion:
         """write ``tables`` as ``version`` and make it current; a version already present is made current as it is.
 
         With ``base``, the new version starts as that version: every table of it not named in ``tables`` is kept, and
@@ -3701,11 +4450,15 @@ class SharedArrowStore:
         :param base: a version the store holds to keep what ``tables`` does not replace from; None to write every
             table whole
         :ptype base: str | None
+        :param same_data: the version holds exactly ``base``'s data (its parts rewritten, no row a read answers
+            changed: a copy's tier merge or packing). Recorded in the version's own directory (:data:`_SAME_DATA_FILE`),
+            and each pin following ``base`` (:meth:`follow`) moves onto it. Any other publish leaves pins where they are
+        :ptype same_data: bool
         :return: the version
         :rtype: SharedVersion
         :raises SharedArrowFullError: when it would pass ``max_bytes``; nothing of it is kept
         :raises ValueError: for a version, table or part name that is not one plain path segment, or a part whose
-            columns are not its table's
+            columns are not its table's; or a same-data publish with no base
         :raises LookupError: when ``base`` is not held
         """
         name = _valid_name(version, "version")
@@ -3714,29 +4467,44 @@ class SharedArrowStore:
             if isinstance(source, Parts):
                 for part in source.parts:
                     _valid_name(part, "part")
+        if same_data and base is None:
+            raise ValueError("a same-data publish names the base whose data it holds")
         target = self._versions / name
         with self._publishing, contextlib.ExitStack() as held:
             # named before the write, so no sweep (a lease released on another thread) retires the version between its
             # rename into place and its being made current
             with self._state:
                 self._pending = name
+            moving: tuple[FollowingPin, ...] = ()
             try:
                 if not (target / _LOCK_FILE).is_file():
                     # the base is held until the version is current, so no sweep retires it while it is named; let
                     # go, it leaves its sweep to the store's thread with the rest of the publish's
                     base_path = None if base is None else held.enter_context(self._lease(base, self._settle_soon)).path
-                    self._write_version(name, tables, base_path)
+                    # read by the write (under this lock, one publish at a time), so ``_write_version``'s call stays
+                    # the one a store's subclass overrides
+                    self._same_data_of = base if same_data else None
+                    try:
+                        self._write_version(name, tables, base_path)
+                    finally:
+                        self._same_data_of = None
+                # the version's own record, read by key: what a pin steps along, never the flag alone
+                same_as = _same_data_of(target)
                 with self._state:
                     published = self._described(target)
                     self._write_current(name)
-                    if self._current is not None and self._current.name != name:
+                    previous = self._current
+                    if previous is not None and previous.name != name:
                         # superseded now: the age a write short of room reports, should it wait for its let-go
-                        _stamp_superseded(self._current.path)
+                        _stamp_superseded(previous.path)
                     self._current = published
                     self._published += 1
+                    moving = self._chained(name, previous, same_as)
             finally:
                 with self._state:
                     self._pending = None
+            # under the publish lock: pins move in publish order, one publish at a time
+            self._move_pins(moving, name)
         self._settle_soon()
         log.info(
             "shared Arrow version published",
@@ -3779,6 +4547,22 @@ class SharedArrowStore:
         """
         return self._lease(version, self.sweep)
 
+    async def alease(self, version: str | None = None) -> SharedLease:
+        """:meth:`lease` from the event loop, on a thread (:func:`_off_loop_awaited`): the same version held, the same
+        error. A caller cancelled meanwhile has the lease, once taken, released there.
+
+        :param version: the version; None for the current one
+        :ptype version: str | None
+        :return: the lease; release it (:meth:`SharedLease.arelease`) when the reader is done
+        :rtype: SharedLease
+        :raises LookupError: when nothing is current, or the version named is gone
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.lease, version),
+            what="a cancelled shared Arrow version lease failed",
+            let_go=SharedLease.release,
+        )
+
     def _lease(self, version: str | None, on_release: Callable[[], object]) -> SharedLease:
         """:meth:`lease`, calling ``on_release`` as the lease is released.
 
@@ -3791,23 +4575,133 @@ class SharedArrowStore:
         :raises LookupError: when nothing is current, or the version named is gone
         """
         with self._state:
-            if version is None:
-                if self._current is None:
-                    raise LookupError("no shared Arrow version is published yet")
-                held = self._current
-            else:
-                path = self._versions / _valid_name(version, "version")
-                if self._current is not None and self._current.name == version:
-                    held = self._current
-                elif (path / _LOCK_FILE).is_file():
-                    held = self._described(path)
-                else:
-                    raise LookupError(f"shared Arrow version {version!r} is not held")
-            # under the state lock, which every retirement takes: the version cannot go between the check and this
-            descriptor = _locked(held.path, fcntl.LOCK_SH, verify=False)
+            held, descriptor = self._read_locked(version)
         if descriptor is None:
             raise LookupError(f"shared Arrow version {held.name!r} is being retired")
         return SharedLease(held, descriptor, on_release)
+
+    def _read_locked(self, version: str | None) -> tuple[SharedVersion, int | None]:
+        """a version and its read lock's descriptor (None when it is being retired). Called under ``_state``, which
+        every retirement takes: the version cannot go between the check and the lock.
+
+        :param version: the version; None for the current one
+        :ptype version: str | None
+        :return: the version, and the descriptor or None
+        :rtype: tuple[SharedVersion, int | None]
+        :raises LookupError: when nothing is current, or the version named is gone
+        """
+        if version is None:
+            if self._current is None:
+                raise LookupError("no shared Arrow version is published yet")
+            held = self._current
+        else:
+            path = self._versions / _valid_name(version, "version")
+            if self._current is not None and self._current.name == version:
+                held = self._current
+            elif (path / _LOCK_FILE).is_file():
+                held = self._described(path)
+            else:
+                raise LookupError(f"shared Arrow version {version!r} is not held")
+        return held, _locked(held.path, fcntl.LOCK_SH, verify=False)
+
+    def follow(self, version: str | None = None) -> FollowingPin:
+        """hold a version for a promise about its data, moved onto each newer version published as holding the same
+        data (:class:`FollowingPin`). ``version`` a publish or two old whose data the current version holds (the
+        moment between a caller naming the current version and this call) is followed from the current one at once;
+        any other version named is held where it is, as a lease. Blocking: off the event loop, or :meth:`afollow`.
+
+        :param version: the version; None for the current one
+        :ptype version: str | None
+        :return: the pin; release it when the promise ends
+        :rtype: FollowingPin
+        :raises LookupError: when nothing is current, or the version named is gone
+        """
+        with self._state:
+            current = self._current
+            if version is not None and current is not None and version != current.name:
+                heads = dict(self._chain)  # function-local: the few newest publishes, never more
+                head = heads.get(version)
+                if head is not None and head == heads.get(current.name):
+                    version = None
+            held, descriptor = self._read_locked(version)
+            if descriptor is None:
+                raise LookupError(f"shared Arrow version {held.name!r} is being retired")
+            # registered under the lock the publish makes a version current under: no publish falls between
+            pin = FollowingPin(self, SharedLease(held, descriptor, self._settle_soon), self._unfollow)
+            self._following = (*self._following, pin)
+        return pin
+
+    async def afollow(self, version: str | None = None) -> FollowingPin:
+        """:meth:`follow` from the event loop, on a thread; a caller cancelled meanwhile has the pin, once taken,
+        released there.
+
+        :param version: the version; None for the current one
+        :ptype version: str | None
+        :return: the pin
+        :rtype: FollowingPin
+        :raises LookupError: as :meth:`follow`
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.follow, version),
+            what="a cancelled shared Arrow following pin failed",
+            let_go=FollowingPin.release,
+        )
+
+    def _unfollow(self, pin: FollowingPin) -> None:
+        """stop moving ``pin`` (:meth:`FollowingPin.release`).
+
+        :param pin: the pin
+        :ptype pin: FollowingPin
+        :return: nothing
+        :rtype: None
+        """
+        with self._state:
+            self._following = tuple(held for held in self._following if held is not pin)
+
+    def _chained(self, name: str, previous: SharedVersion | None, same_as: str | None) -> tuple[FollowingPin, ...]:
+        """record a publish in the same-data chain and name the pins it moves: those on the version it superseded,
+        when its own record says it holds that version's data. Called under ``_state`` as ``name`` is made current.
+        Constant work: the few newest publishes and the pins (two at most in a pod), never a version's files.
+
+        :param name: the version made current
+        :ptype name: str
+        :param previous: the version it superseded; None for none
+        :ptype previous: SharedVersion | None
+        :param same_as: the base its record names (:func:`_same_data_of`); None for none
+        :ptype same_as: str | None
+        :return: the pins to move onto it
+        :rtype: tuple[FollowingPin, ...]
+        """
+        follows = same_as is not None and previous is not None and previous.name == same_as
+        head = name
+        if follows and same_as is not None:
+            head = dict(self._chain).get(same_as, same_as)  # function-local: the few newest publishes
+        self._chain = (*self._chain, (name, head))[-_CHAIN_KEPT:]
+        if not follows:
+            return ()
+        return tuple(pin for pin in self._following if pin.version == same_as)
+
+    def _move_pins(self, moving: tuple[FollowingPin, ...], name: str) -> None:
+        """move each pin onto ``name``, just published as holding its version's data: the newer version leased first,
+        then the older let go (its sweep left to the store's thread). Under the publish lock.
+
+        :param moving: the pins
+        :ptype moving: tuple[FollowingPin, ...]
+        :param name: the version
+        :ptype name: str
+        :return: nothing
+        :rtype: None
+        """
+        for pin in moving:
+            try:
+                newer = self._lease(name, self._settle_soon)
+            except LookupError as exc:
+                # NOSILENT: not reached (the version is current under the publish lock); the pin stays where it is
+                contain(exc, log=log, what="a following pin could not take the version just published; it stays")
+                continue
+            pin.step_onto(newer).release()
+            with self._state:
+                self._pins_moved += 1
 
     def reserve(self, max_bytes: int) -> SegmentSlot:
         """reserve a slot for one worker's result, counted at ``max_bytes`` until it is claimed or discarded.
@@ -3838,6 +4732,23 @@ class SharedArrowStore:
             )
             raise SharedArrowFullError(f"no room for a {max_bytes}-byte result in {self._max_bytes} bytes")
         return SegmentSlot(root=str(self._root), slot_id=slot_id, max_bytes=max_bytes)
+
+    async def areserve(self, max_bytes: int) -> SegmentSlot:
+        """:meth:`reserve` from the event loop, on a thread (:func:`_off_loop_awaited`; a reserve sweeps the store's
+        directory first): the same slot, the same error. A caller cancelled meanwhile has the slot, once reserved,
+        discarded there.
+
+        :param max_bytes: the most the result's tables may take
+        :ptype max_bytes: int
+        :return: the slot, to hand to the worker
+        :rtype: SegmentSlot
+        :raises SharedArrowFullError: when the store has no room for it, after a sweep
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.reserve, max_bytes),
+            what="a cancelled shared Arrow result slot's reserve failed",
+            let_go=self.discard,
+        )
 
     def reserve_pieces(self, piece_bytes: int, *, minimum: int | None = None, grow_to: int | None = None) -> PiecedSlot:
         """reserve a slot for one worker's result that grows a piece at a time: one piece of ``piece_bytes`` (or the
@@ -3883,6 +4794,7 @@ class SharedArrowStore:
                 piece = _piece_name(slot_id, 0)
                 self._slots = with_entries(self._slots, {piece: room})
                 opened = _OpenPieces(piece_bytes=piece_bytes, minimum=least, names=(piece,), grow_to=most)
+                opened.note(self._slots)
                 self._pieces = with_entries(self._pieces, {slot_id: opened})
             return room
 
@@ -3902,6 +4814,34 @@ class SharedArrowStore:
             address=server.address,
             authkey=server.authkey,
             grow_to=most,
+        )
+
+    async def areserve_pieces(
+        self, piece_bytes: int, *, minimum: int | None = None, grow_to: int | None = None
+    ) -> PiecedSlot:
+        """:meth:`reserve_pieces` from the event loop, on a thread (:func:`_off_loop_awaited`; a reserve sweeps the
+        store's directory first, and starts its piece server once): the same slot, the same errors. A caller cancelled
+        meanwhile has the slot, once reserved, discarded there.
+
+        WHY (reports' file cuts, 2026-12-14): a job run in the caller's own worker processes (not this store's pool,
+        whose ``run`` reserves pieces itself) reserved one slot at its worst case, and a cut whose whole read the
+        store could not hold beside its versions was refused every move. In pieces it holds what it writes.
+
+        :param piece_bytes: as :meth:`reserve_pieces`
+        :ptype piece_bytes: int
+        :param minimum: as :meth:`reserve_pieces`
+        :ptype minimum: int | None
+        :param grow_to: as :meth:`reserve_pieces`
+        :ptype grow_to: int | None
+        :return: the slot, to hand to the worker
+        :rtype: PiecedSlot
+        :raises SharedArrowFullError: when the store has less room than ``minimum``, after a sweep
+        :raises ValueError: as :meth:`reserve_pieces`
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.reserve_pieces, piece_bytes, minimum=minimum, grow_to=grow_to),
+            what="a cancelled shared Arrow result's pieces' reserve failed",
+            let_go=self.discard,
         )
 
     def _piece_room(self, piece_bytes: int, least: int) -> int | None:
@@ -3968,6 +4908,7 @@ class SharedArrowStore:
                 following = _piece_name(slot_id, index + 1)
                 self._slots = with_entries(self._slots, {following: room})
                 pieces.names = (*pieces.names, following)
+                pieces.note(self._slots)
             return room
 
         room = self._with_room(reserved)
@@ -4014,6 +4955,7 @@ class SharedArrowStore:
                 return None
             grown = min(pieces.grow_to, needs + needs // _PIECE_GROWTH_DIVISOR, room)
             self._slots = with_entries(self._slots, {name: grown})
+            pieces.note(self._slots)
             self._pieces_grown += 1
             return grown
 
@@ -4041,10 +4983,11 @@ class SharedArrowStore:
         """
         with self._state:
             if isinstance(slot, PiecedSlot):
-                self._join_pieces(slot.slot_id)
+                reserved = self._join_pieces(slot.slot_id)
             elif slot.slot_id not in self._slots:
                 raise KeyError(f"slot {slot.slot_id} is not open")
             else:
+                reserved = self._slots[slot.slot_id]
                 self._slots = without_entries(self._slots, (slot.slot_id,))
             path = self._segments / slot.slot_id
             written = path.is_dir()
@@ -4057,19 +5000,36 @@ class SharedArrowStore:
             self.sweep()
             return None
         try:
-            return MappedSegment(slot.slot_id, path, self._released)
+            return MappedSegment(slot.slot_id, path, self._released, reserved_bytes=reserved)
         except BaseException:
             self._released(slot.slot_id)
             raise
 
-    def _join_pieces(self, slot_id: str) -> None:
+    async def aclaim(self, slot: SegmentSlot | PiecedSlot) -> MappedSegment | None:
+        """:meth:`claim` from the event loop, on a thread (:func:`_off_loop_awaited`; a claim maps the result's files):
+        the same result, the same error. A caller cancelled meanwhile has the result, once mapped, closed there, as
+        the pool's own claim is (:func:`_close_claimed`).
+
+        :param slot: the slot
+        :ptype slot: SegmentSlot | PiecedSlot
+        :return: the result; None when the worker wrote nothing (the slot is closed)
+        :rtype: MappedSegment | None
+        :raises KeyError: when the slot is not open (claimed or discarded already)
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.claim, slot),
+            what="a cancelled shared Arrow result's claim failed",
+            let_go=_closed_if_claimed,
+        )
+
+    def _join_pieces(self, slot_id: str) -> int:
         """a slot in pieces is claimed: its pieces' files are joined under the slot's own name (renamed, never
         copied) and the pieces closed. Called under ``_state``, so no sweep sees a piece between.
 
         :param slot_id: the slot
         :ptype slot_id: str
-        :return: nothing
-        :rtype: None
+        :return: the most bytes its pieces were counted at together (:attr:`_OpenPieces.most_bytes`)
+        :rtype: int
         :raises KeyError: when the slot is not open
         """
         opened = self._pieces.get(slot_id)
@@ -4081,7 +5041,7 @@ class SharedArrowStore:
         target = self._segments / slot_id
         written = [self._segments / piece for piece in pieces if (self._segments / piece).is_dir()]
         if not written:
-            return
+            return opened.most_bytes
         os.rename(written[0], target)
         for joined in written[1:]:
             for entry in joined.iterdir():
@@ -4091,6 +5051,7 @@ class SharedArrowStore:
             joined.rmdir()
         self._pieces_used += len(pieces)
         _SLOT_PIECES.inc(len(pieces))
+        return opened.most_bytes
 
     def discard(self, slot: SegmentSlot | PiecedSlot) -> None:
         """close a slot nobody will claim (its job failed, was abandoned, or its worker died): whatever it holds goes,
@@ -4106,6 +5067,19 @@ class SharedArrowStore:
             self._pieces = without_entries(self._pieces, (slot.slot_id,))
             self._slots = without_entries(self._slots, (slot.slot_id, *(() if opened is None else opened.names)))
         self.sweep()
+
+    async def adiscard(self, slot: SegmentSlot | PiecedSlot) -> None:
+        """:meth:`discard` from the event loop, on a thread (:func:`_off_loop_awaited`; a discard sweeps the store's
+        directory). Harmless twice. A caller cancelled meanwhile leaves it to finish there.
+
+        :param slot: the slot
+        :ptype slot: SegmentSlot | PiecedSlot
+        :return: nothing
+        :rtype: None
+        """
+        await _off_loop_awaited(
+            functools.partial(self.discard, slot), what="a cancelled shared Arrow result slot's discard failed"
+        )
 
     def hand(self, tables: Mapping[str, Any], *, max_bytes: int | None = None) -> HandedTables:
         """write one job's input tables into a hand-off of their own, for a worker to map (:meth:`HandedTables.mapped`):
@@ -4179,7 +5153,28 @@ class SharedArrowStore:
             self._handed = self._handed | {handoff_id}
             self._handed_bytes = with_entries(self._handed_bytes, {handoff_id: written})
             self._handoffs_made += 1
+            self._handoff_bytes_made += written
         return HandedTables(root=str(self._root), handoff_id=handoff_id, tables=tuple(tables), nbytes=written)
+
+    async def ahand(self, tables: Mapping[str, Any], *, max_bytes: int | None = None) -> HandedTables:
+        """:meth:`hand` from the event loop, on a thread (:func:`_off_loop_awaited`): the same hand-off, the same error
+        (a refused or failed one keeps nothing). A caller cancelled meanwhile has the hand-off, once written, released
+        there.
+
+        :param tables: as :meth:`hand`
+        :ptype tables: Mapping[str, Any]
+        :param max_bytes: as :meth:`hand`
+        :ptype max_bytes: int | None
+        :return: the hand-off, to pass to the worker; release it (:meth:`arelease`) once its worker is done
+        :rtype: HandedTables
+        :raises SharedArrowFullError: as :meth:`hand`
+        :raises ValueError: as :meth:`hand`
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.hand, tables, max_bytes=max_bytes),
+            what="a cancelled shared Arrow hand-off failed",
+            let_go=self.release,
+        )
 
     def release(self, handed: HandedTables) -> None:
         """the worker is done with a hand-off (its job returned or raised, or its worker died): it goes now, or as soon
@@ -4205,6 +5200,19 @@ class SharedArrowStore:
                 target=self._sweep_when_let_go, args=(entry,), name="shared-arrow-handoff-wait", daemon=True
             )
             waiter.start()
+
+    async def arelease(self, handed: HandedTables) -> None:
+        """:meth:`release` from the event loop, on a thread (:func:`_off_loop_awaited`; a release sweeps the store's
+        directory). Harmless twice. A caller cancelled meanwhile leaves it to finish there.
+
+        :param handed: the hand-off
+        :ptype handed: HandedTables
+        :return: nothing
+        :rtype: None
+        """
+        await _off_loop_awaited(
+            functools.partial(self.release, handed), what="a cancelled shared Arrow hand-off's release failed"
+        )
 
     def _sweep_when_let_go(self, entry: Path) -> None:
         """wait until no reader holds ``entry``'s lock, then sweep: a released hand-off's last mapping let go.
@@ -5014,6 +6022,9 @@ class SharedArrowStore:
             # made by one create each (a Path.touch is a failed utime first: about 5 us apiece on macOS, 2026-11-16)
             for marker in (_LOCK_FILE, _CACHED_FILE):
                 os.close(os.open(staging / marker, os.O_WRONLY | os.O_CREAT, 0o666))
+            if self._same_data_of is not None:
+                # in the version's own directory before it takes its name: counted with its files, never inherited
+                (staging / _SAME_DATA_FILE).write_text(self._same_data_of)
             # made and locked by one open; held from before the version has its name: no reader can keep it mapped
             # before the store can revoke it (nothing else knows the staging name, so the lock is never refused)
             revoker = os.open(staging / _REVOKE_FILE, os.O_RDONLY | os.O_CREAT, 0o666)
@@ -5123,10 +6134,21 @@ class JobResult:
     :ivar value: what the job returned (pickled back: keep it small)
     :ivar segment: the result tables it wrote, mapped here and the caller's to close; None when it wrote none or was
         given no slot
+    :ivar cost: what the job cost its worker, measured there around its run (mapping its version and tables, the job,
+        letting them go): CPU and wall seconds and the peak memory it reached
+        (:class:`~threetears.core.process_workers.JobCost`). A job that raises carries it on its error
+        (:func:`~threetears.core.process_workers.job_cost`)
+    :ivar waited_seconds: the seconds the job waited for a worker of its own (its turn, :class:`_Turns`), from its ask
+        to the turn given, measured in the calling process; 0 when a worker was free at once. WHY (reports' dev replay,
+        2026-12-11): the writer's naming of its drops, about 0.12 s of work a 1,000 rows, waited 5-34 s an update
+        behind reader answers, report-data builds and file rewrites on the pod's two shared workers (179 s of a 189 s
+        opening load), and no number said so: :attr:`cost` is the worker's side alone
     """
 
     value: Any
     segment: MappedSegment | None
+    cost: JobCost
+    waited_seconds: float = 0.0
 
 
 def private_bytes() -> int:
@@ -5135,19 +6157,125 @@ def private_bytes() -> int:
     worker over a store is judged by (:class:`SharedArrowPool`'s ``private_bytes``): its resident memory counts every
     shared page it maps, the store's files among them, which are not its own and which replacing it frees nothing of.
 
+    Read through this process's one status reader (:class:`_ProcessStatus`), so a read allocates nothing of size: a
+    job's sampler (:class:`_PrivatePeak`) reads through here, the one name a pool's tests replace in a worker.
+
     :return: bytes
     :rtype: int
     """
+    found: int | None = None
     try:
-        with open("/proc/self/status") as status:
-            for line in status:
-                if line.startswith("RssAnon:"):
-                    return int(line.split()[1]) * 1024
+        status = _PROCESS_STATUS.get(None, _ProcessStatus)
     except OSError:
         # NOSILENT: no /proc: the peak below
         pass
+    else:
+        with status.lock:
+            found = status.reader.private_bytes()
+    if found is not None:
+        return found
     peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     return peak if os.uname().sysname == "Darwin" else peak * 1024
+
+
+#: the status file a Linux process reads its own private memory from (:func:`private_bytes`)
+_STATUS_PATH: Final = "/proc/self/status"
+
+#: how much of :data:`_STATUS_PATH` is read: only what comes before ``RssAnon`` matters, and that is the name (64
+#: escaped bytes at most), a dozen ids and sizes, and the supplementary groups: about 600 bytes with a few groups
+#: (the whole file is about 1.4 KiB; ``Cpus_allowed`` and ``Mems_allowed``, which grow with a big machine, come
+#: after it). 4 KiB leaves room for about 300 groups; past that the text read finds it (:meth:`_StatusReader.private_bytes`)
+_STATUS_BYTES: Final = 4096
+
+
+class _StatusReader:
+    """reads this process's ``RssAnon`` from :data:`_STATUS_PATH` again and again with nothing of size allocated on
+    the Python heap per read: the file opened once (``os.open``, no Python buffer) and read into one small buffer
+    made here, parsed where it lies (:func:`~threetears.core.process_memory.rss_anon_kib`).
+
+    Why: :class:`_PrivatePeak` reads it every 20 ms on a thread while a job runs, and a worker made with
+    ``trace_allocations=True`` counts a job's allocations with ``tracemalloc``, which traces every thread. A text-mode
+    ``open`` makes a 131,072-byte read buffer on Python 3.14 (``io.DEFAULT_BUFFER_SIZE``) and its decoder 8 KiB more:
+    an idle 0.2 s job reported 142,385 bytes allocated on a Linux test host, and on a loaded one a 147,606-byte job
+    that took over 20 ms reported 213,548 against its test's 200,896 bound (``test_cut_updates``' night-size
+    five-key change, 2026-12-08). Read this way, the same idle job reports 1,528 bytes, all but about 80 of them the
+    job harness's own (``test_shared_arrow_private_peak``).
+
+    :raises OSError: there is no :data:`_STATUS_PATH` (no ``/proc``)
+    """
+
+    __slots__ = ("_buffer", "_fd", "_whole")
+
+    def __init__(self) -> None:
+        self._fd: int | None = os.open(_STATUS_PATH, os.O_RDONLY | os.O_CLOEXEC)
+        self._buffer = bytearray(_STATUS_BYTES)
+        #: the buffer as a read writes into it: made once, so a read makes no view of its own
+        self._whole = memoryview(self._buffer)
+
+    def private_bytes(self) -> int | None:
+        """the process's private memory now.
+
+        :return: bytes; None when the file has no ``RssAnon`` (a kernel before 4.5)
+        :rtype: int | None
+        """
+        if self._fd is None:
+            raise ValueError("the status reader is closed")
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        length = 0
+        # one read returns the whole file (the kernel makes it whole and copies out what fits); a short one is read on
+        while length < _STATUS_BYTES:
+            got = os.readinto(self._fd, self._whole[length:] if length else self._whole)
+            if got == 0:
+                break
+            length += got
+        kib = rss_anon_kib(self._buffer, length)
+        if kib is not None:
+            return kib * 1024
+        if length < _STATUS_BYTES:
+            return None
+        # past the buffer (hundreds of supplementary groups): the text read, which allocates, finds it
+        with open(_STATUS_PATH) as status:
+            for line in status:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) * 1024
+        return None
+
+    def close(self) -> None:
+        """close the file; again, nothing.
+
+        :return: nothing
+        :rtype: None
+        """
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            self._whole.release()
+            os.close(fd)
+
+
+class _ProcessStatus:
+    """this process's one :class:`_StatusReader`, made at its first read of its private memory (:func:`private_bytes`),
+    and the lock every read takes: the reader's one buffer is read into by whichever thread asks (a job's sampler, the
+    job, the worker after it).
+
+    Why one a process rather than one a job's sampler (the v0.96.6 fold, 2026-12-08): the sampler's reads go through
+    :func:`private_bytes`, the one name a pool's tests replace in a worker to make it read past its bound, and a read
+    there allocates nothing of size (:class:`_StatusReader`'s why). Made by the first job's sampler before its meter
+    starts, so no job counts the making. A forked child, whose ``/proc/self`` file is its parent's, makes its own
+    (checked by pid on use, as :data:`_stopper` is).
+
+    :raises OSError: there is no :data:`_STATUS_PATH` (no ``/proc``)
+    """
+
+    __slots__ = ("lock", "pid", "reader")
+
+    def __init__(self) -> None:
+        self.pid = os.getpid()
+        self.reader = _StatusReader()
+        self.lock = threading.Lock()
+
+
+#: this process's status reader (:class:`_ProcessStatus`), made once a process
+_PROCESS_STATUS: BuildOnce[None, _ProcessStatus] = BuildOnce(is_current=lambda status: status.pid == os.getpid())
 
 
 #: how often a worker samples its private memory while a job runs (:class:`_PrivatePeak`), seconds
@@ -5164,6 +6292,11 @@ class _PrivatePeak:
     of lsf_projections (7.9M rows) reached 9.1 GiB of private memory within 30 s (per-second ``/proc`` sampling),
     against its 2 GiB bound, and the pod hit its 24 GiB limit before any judgment ran.
 
+    Its samples allocate nothing of size on the Python heap (:func:`private_bytes` reads through the process's one
+    :class:`_StatusReader`, made at the first job's start, before its meter), so a worker that traces what a job
+    allocates does not count the sampler's reads as the job's: a text-mode read made 142,385 bytes of an idle 0.2 s
+    job's figure on Linux.
+
     :param limit: the private bytes past which the job is said at WARNING as it crosses (once a job); None says none
     :ptype limit: int | None
     """
@@ -5171,10 +6304,11 @@ class _PrivatePeak:
     def __init__(self, limit: int | None = None) -> None:
         self._limit = limit
         self._stop = threading.Event()
-        #: written only by the sampling thread until it is joined (:meth:`peak`), then read
-        self._seen = private_bytes()
         self._thread: threading.Thread | None = None
-        if os.path.exists("/proc/self/status"):
+        #: written only by the sampling thread until it is joined (:meth:`peak`), then read; read first here, so the
+        #: process's status reader is made before the job's meter starts
+        self._seen = private_bytes()
+        if os.path.exists(_STATUS_PATH):
             self._thread = threading.Thread(target=self._sample, name="private-peak", daemon=True)
             self._thread.start()
 
@@ -5197,10 +6331,18 @@ class _PrivatePeak:
         :return: bytes
         :rtype: int
         """
+        self.close()
+        return max(self._seen, private_bytes())
+
+    def close(self) -> None:
+        """stop sampling, if :meth:`peak` has not (the job's run ended some other way); again, nothing.
+
+        :return: nothing
+        :rtype: None
+        """
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
-        return max(self._seen, private_bytes())
 
 
 #: how much more private memory a worker may hold after a job than after its last release in place (its first job's
@@ -5232,10 +6374,88 @@ class _Released:
 
     def __init__(self) -> None:
         self.held: int | None = None
+        #: the release in place running after a job's answer went back (:func:`_release_after_answer`); joined by the
+        #: worker's next job before it starts, so ``held`` is only ever read once that thread wrote it. None for none
+        self.releasing: threading.Thread | None = None
 
 
 #: this worker's :class:`_Released`
 _RELEASED = _Released()
+
+
+def _release_after_answer() -> threading.Event:
+    """start the release in place on a thread of this worker, so the job's value goes back without waiting for it
+    (:func:`_run_job`); the worker's next job joins it first (:func:`_release_done`).
+
+    WHY (hub broker, 2026-12-16): the release ran before the value went back, so every job past
+    :data:`_HAND_BACK_PAST` answered after a full collection, Arrow's pool release and glibc's trim (40-390 ms
+    measured when the release was added): the broker's 12 MB copy answered 2.5-6.1x its bare copy, and its loop timing
+    test failed on every run since that commit. The worker is idle between a job's answer and its next job, so the
+    release runs there; the next job waits only for what of it is left.
+
+    :return: what the answer sets as it is pickled to be sent (:class:`_Answer`)
+    :rtype: threading.Event
+    """
+    sent = threading.Event()
+    released = threading.Thread(target=_released_meanwhile, args=(sent,), name="shared-arrow-release", daemon=True)
+    _RELEASED.releasing = released
+    released.start()
+    return sent
+
+
+#: the most the release in place waits for the job's answer to be sent (:class:`_Answer`) before it runs anyway: an
+#: answer is a few small values (the job's tables go by the store), sent in microseconds; past this it was never sent
+_ANSWER_SENT_WAIT_SECONDS: Final = 1.0
+
+#: how long the release in place lets the worker's main thread run on once the answer is pickled, so the answer's bytes
+#: are written to the pipe before the release takes the interpreter: a full collection holds it throughout
+_AFTER_SENT_SECONDS: Final = 0.005
+
+
+class _Answer(tuple[Any, ...]):
+    """a job's answer as :func:`_run_job` returns it: a tuple that, as the worker pickles it to send it, tells the
+    release in place waiting on it (:func:`_release_after_answer`) that the answer is on its way. The serving process
+    gets a plain tuple."""
+
+    sent: threading.Event | None = None
+
+    def __reduce_ex__(self, protocol: object) -> tuple[type[tuple[Any, ...]], tuple[tuple[Any, ...]]]:
+        """pickled as a plain tuple; the release waiting on it may start.
+
+        :param protocol: the pickle protocol
+        :ptype protocol: object
+        :return: how a plain tuple of the same values is rebuilt
+        :rtype: tuple[type[tuple[Any, ...]], tuple[tuple[Any, ...]]]
+        """
+        if self.sent is not None:
+            self.sent.set()
+        return tuple, (tuple(self),)
+
+
+def _released_meanwhile(sent: threading.Event) -> None:
+    """the thread :func:`_release_after_answer` runs: once the job's answer is pickled to be sent (:class:`_Answer`),
+    the release in place, and what the worker holds after it.
+
+    :param sent: set as the answer is pickled
+    :ptype sent: threading.Event
+    :return: nothing
+    :rtype: None
+    """
+    if sent.wait(_ANSWER_SENT_WAIT_SECONDS):
+        time.sleep(_AFTER_SENT_SECONDS)
+    _RELEASED.held = _release_private()
+
+
+def _release_done() -> None:
+    """wait for a release in place still running after the last job's answer (:func:`_release_after_answer`), so a
+    job never runs beside it and is never measured with it.
+
+    :return: nothing
+    :rtype: None
+    """
+    released, _RELEASED.releasing = _RELEASED.releasing, None
+    if released is not None:
+        released.join()
 
 
 def _release_private() -> int:
@@ -5267,22 +6487,6 @@ def _release_private() -> int:
     return private_bytes()
 
 
-def _sendable(error: BaseException) -> BaseException:
-    """an error as a worker sends it back: itself when it pickles, else its text with its type named.
-
-    :param error: the error
-    :ptype error: BaseException
-    :return: what is sent
-    :rtype: BaseException
-    """
-    try:
-        pickle.dumps(error)
-    except pickle.PicklingError, TypeError, AttributeError:
-        # NOSILENT: an error that will not pickle goes back as its text, its type named in it
-        return RuntimeError(f"{type(error).__name__}: {error}")
-    return error
-
-
 def _run_job(
     root: str,
     version: str | None,
@@ -5291,9 +6495,9 @@ def _run_job(
     args: tuple[Any, ...],
     handed: HandedTables | None = None,
     private_limit: int | None = None,
-) -> tuple[Any, BaseException | None, int, int, int, tuple[int, int]]:
+) -> tuple[Any, BaseException | None, int, int, int, tuple[int, int], PlainCost]:
     """a worker's job: ``job(context, *args)``, over the version leased for it, the tables handed to it, and with the
-    slot reserved for it.
+    slot reserved for it; measured around the whole run (:class:`~threetears.core.process_workers.JobMeter`).
 
     :param root: the store's directory
     :ptype root: str
@@ -5312,30 +6516,58 @@ def _run_job(
     :ptype private_limit: int | None
     :return: its value; what it raised (None for nothing); this worker's peak private bytes while it ran
         (:class:`_PrivatePeak`); what it holds after a peak past ``private_limit`` is released in place
-        (:func:`_release_private`), else the peak; its process id; and
-        whether its version was found kept, as (hits, misses) this job added (the serving process counts them)
-    :rtype: tuple[Any, BaseException | None, int, int, int, tuple[int, int]]
+        (:func:`_release_private`), else the peak; its process id;
+        whether its version was found kept, as (hits, misses) this job added (the serving process counts them); and
+        what the run cost (:meth:`~threetears.core.process_workers.JobMeter.ended`), its error or not
+    :rtype: tuple[Any, BaseException | None, int, int, int, tuple[int, int], PlainCost]
     """
     value: Any = None
     error: BaseException | None = None
+    # the last job's release in place, if it is still running, ends before this job starts (_release_after_answer)
+    _release_done()
+    sent: threading.Event | None = None
     hits, misses = _KEPT_VERSIONS.counts()
     watch = _PrivatePeak(private_limit)
     try:
-        with contextlib.ExitStack() as held:
-            tables = None if handed is None else held.enter_context(handed.mapped())
-            mapped = None if version is None else held.enter_context(read_version(root, version))
-            with job_running(job_name(job)):
-                value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
-    except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
-        contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
-        error = _sendable(exc)
-    after_hits, after_misses = _KEPT_VERSIONS.counts()
-    # the job's peak, sampled while it ran (_PrivatePeak's why). One past the bound has what it freed handed back in
-    # place first, and the pool judges the worker by what it holds after that (_release_private's why); one under the
-    # bound is judged by its peak, which is under it, and has what it freed handed back once it holds more than
-    # _HAND_BACK_PAST over what it held after its last release (its why). A worker being replaced (no limit) is judged
-    # no more, and released no more
-    peak = watch.peak()
+        # the report's job mark outside the meter: its two resident reads are text reads of /proc (a 131,072-byte
+        # buffer each on Python 3.14), the worker's report, not the job's cost (the v0.96.6 fold put it inside, and an
+        # instant traced job reported 142,892 bytes allocated)
+        with job_running(job_name(job)):
+            # after the sampler starts, so its reading of the start (the process's status reader made) is not the
+            # job's; its samples' CPU is (tens of microseconds every 20 ms)
+            meter = JobMeter()
+            try:
+                with contextlib.ExitStack() as held:
+                    tables = None if handed is None else held.enter_context(handed.mapped())
+                    mapped = None if version is None else held.enter_context(read_version(root, version))
+                    value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
+            except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
+                # the error is kept past this block (``error``, returned): its frames are let go first, so the job's
+                # locals -- the tables it mapped, its result's pieces, its hand-off -- go as it fails, never at a later
+                # collection. WHY (reports' dev pods, 2026-12-14): kept with its traceback, ``error`` is a cycle (this
+                # frame -> error -> traceback -> this frame) holding every frame of the failed job, which only a full
+                # collection frees. A change's apply refused for room (``SharedArrowFullError``) kept 93 files the
+                # store had deleted mapped in the apply worker, 1,632,870,400 bytes of result pieces and 95,125,504
+                # of hand-off, until its next attempt: the store's count did not see them, the memory-backed volume
+                # did (9,939,296,256 bytes against its 10,737,418,240-byte limit), and each retry (about every 68 s)
+                # began with 1.7 GB less room than the store believed it had. Let go before it is logged too: a log
+                # handler keeping the record would keep the traceback; where it was raised stays in the log as a note
+                frames_released(exc)
+                contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
+                # proven to round trip, never only to pickle: one that cannot be rebuilt here breaks the whole pool
+                error = sendable_error(exc)
+            # before the release in place below: that is the worker's upkeep, not the job's cost
+            cost = meter.ended()
+        after_hits, after_misses = _KEPT_VERSIONS.counts()
+        # the job's peak, sampled while it ran (_PrivatePeak's why)
+        peak = watch.peak()
+    finally:
+        # whatever ended the run (past the job's own errors too), the sampler stops
+        watch.close()
+    # One past the bound has what it freed handed back in place first, and the pool judges the worker by what it holds
+    # after that (_release_private's why); one under the bound is judged by its peak, which is under it, and has what it
+    # freed handed back once it holds more than _HAND_BACK_PAST over what it held after its last release (its why). A
+    # worker being replaced (no limit) is judged no more, and released no more
     holds = peak
     if private_limit is not None:
         if peak > private_limit:
@@ -5346,25 +6578,11 @@ def _run_job(
             if _RELEASED.held is None:
                 _RELEASED.held = now
             elif now > _RELEASED.held + _HAND_BACK_PAST:
-                _RELEASED.held = _release_private()
-    return value, error, peak, holds, os.getpid(), (after_hits - hits, after_misses - misses)
-
-
-def _process_exists(pid: int) -> bool:
-    """whether process ``pid`` is still there (running, or dead and not yet reaped): a signal 0 finds it.
-
-    :param pid: the process id
-    :ptype pid: int
-    :return: whether it is
-    :rtype: bool
-    """
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+                # after the answer, never before it (_release_after_answer's why); the pool judges this job by its peak
+                sent = _release_after_answer()
+    answer = _Answer((value, error, peak, holds, os.getpid(), (after_hits - hits, after_misses - misses), cost))
+    answer.sent = sent
+    return answer
 
 
 def _spawned() -> int:
@@ -5433,11 +6651,14 @@ def _worker_start(
     lifelines: tuple[multiprocessing.connection.Connection, ...] = (),
     role: str = "worker",
     report_seconds: float = REPORT_SECONDS,
+    trace_allocations: bool = False,
 ) -> None:
     """a pool worker's start: it exits when the serving process dies (its parent is the fork server, which outlives
     a killed serving process while any worker lives), names itself, reports its memory under its pool's role
-    (:func:`~threetears.core.process_memory.start_memory_report`), runs the pool's own initializer, then waits for
-    the rest of its generation and keeps one lifeline of its own.
+    (:func:`~threetears.core.process_memory.start_memory_report`), traces its jobs' allocations where the pool asks
+    (:func:`~threetears.core.process_workers.trace_job_allocations`), runs the pool's own initializer, then waits for
+    the rest of its generation and keeps one lifeline of its own; last, it freezes what it holds out of the collector
+    (:func:`~threetears.core.processes.freeze_start_heap`).
 
     Waiting at ``together`` (a barrier of the generation's workers) holds every worker in its start until all are
     up, so no worker answers a job before the last is forked: the executor forks a process per submission while none
@@ -5463,6 +6684,8 @@ def _worker_start(
     :ptype role: str
     :param report_seconds: seconds between its memory reports
     :ptype report_seconds: float
+    :param trace_allocations: trace what each job allocates (a test's pool)
+    :ptype trace_allocations: bool
     :return: nothing
     :rtype: None
     """
@@ -5470,6 +6693,8 @@ def _worker_start(
     if process_name is not None:
         name_process(process_name)
     start_memory_report(role, report_seconds=report_seconds)
+    if trace_allocations:
+        trace_job_allocations()
     if initializer is not None:
         initializer(*initargs)
     if together is not None:
@@ -5479,6 +6704,9 @@ def _worker_start(
                 lifeline.close()
         kept = _LIFELINE.get(None, lambda: lifelines[place])
         atexit.register(_say_goodbye, kept)
+    # last, after the initializer: the release in place after a job (_release_private) then walks only what jobs made,
+    # never the start heap (115-146 ms a release on a hub broker worker's 755,000 objects; freeze_start_heap's why)
+    freeze_start_heap()
 
 
 def _said_goodbye(reader: multiprocessing.connection.Connection) -> bool:
@@ -5496,64 +6724,193 @@ def _said_goodbye(reader: multiprocessing.connection.Connection) -> bool:
         return False
 
 
+class JobKind(enum.StrEnum):
+    """what a pool's background job (one not a reader's) is, for its turn at a worker: an ordinary job ahead of every
+    whole rewrite's job waiting, first come first served within each. Set for everything submitted under
+    :func:`job_kind`; a job submitted outside it is ordinary, and a reader's job (``run(..., reader=True)``) goes ahead
+    of both whatever its kind.
+
+    **Why.** After a reset, a copy's whole rewrite of its file cuts and the live loads shared the pod's two workers,
+    first come first served: the rewrite finished 4 of about 21 sets in 26 minutes under load (316.7 s alone) while the
+    loads queued behind its jobs. Its jobs now wait while any ordinary job waits; a job already running is never
+    stopped, no worker is held back for either (with no ordinary job waiting, every worker serves the rewrite), and
+    no worker or memory is added.
+    """
+
+    #: a pass, a build, a live load's job: the default
+    BACKGROUND = "background"
+    #: one job of a whole rewrite (a reset's rewrite of every file cut): served once no reader or ordinary job waits
+    REWRITE = "rewrite"
+
+
+#: the kind every job submitted now is given (:meth:`SharedArrowPool.run` reads it as the job asks for its turn).
+#: A context variable, so it travels as the code submitting does: an asyncio task copies its creator's context as it
+#: is made (``create_task``, ``ensure_future``, ``gather`` of coroutines, a ``TaskGroup``), ``asyncio.to_thread`` and
+#: ``asyncio.run`` from a thread copy the calling thread's, and ``loop.run_in_executor`` copies none (a job submitted
+#: from such a thread is ordinary unless it sets the kind there itself)
+_JOB_KIND: Final[contextvars.ContextVar[JobKind]] = contextvars.ContextVar(
+    "threetears_shared_arrow_job_kind", default=JobKind.BACKGROUND
+)
+
+#: the waiting-turn label of a reader's job, beside each :class:`JobKind`'s value
+_READER: Final = "reader"
+
+#: jobs waiting for a worker, by the queue they wait in: ``reader``, then each :class:`JobKind` (served in that order)
+_JOBS_WAITING = gauge(
+    "threetears_shared_arrow_jobs_waiting",
+    description="shared Arrow jobs waiting for a worker of their own, by kind: reader, background, rewrite",
+    label_names=("pool", "kind"),
+)
+
+
+@contextlib.contextmanager
+def job_kind(kind: JobKind) -> Iterator[None]:
+    """give every pool job submitted under this block ``kind`` (:class:`JobKind`): the code inside awaits
+    :meth:`SharedArrowPool.run`, directly or through what calls it (3tears' moved-keys and moved-rows jobs among
+    them), or starts the tasks that do. The kind before is back on exit.
+
+    :param kind: the kind
+    :ptype kind: JobKind
+    :return: a context manager
+    :rtype: Iterator[None]
+    """
+    token = _JOB_KIND.set(kind)
+    try:
+        yield
+    finally:
+        _JOB_KIND.reset(token)
+
+
+@dataclass(frozen=True, slots=True)
+class _Turn:
+    """one job's turn at a worker (:meth:`_Turns.ask`): what it waits on, and where it waits.
+
+    :ivar future: done once a worker is the job's
+    :ivar label: the queue it waits in: ``reader`` or a :class:`JobKind`'s value
+    :ivar ticket: its place in that queue, oldest lowest; -1 for a turn given at once
+    """
+
+    future: Future[None]
+    label: str
+    ticket: int
+
+
 class _Turns:
     """a pool's workers handed out one job at a time: a reader's job takes the next free worker ahead of every
-    background job waiting, first come first served within each. Thread-safe: jobs ask from any thread or loop, and a
-    turn comes back from the executor's thread as its job ends.
+    background job waiting, an ordinary background job ahead of every whole rewrite's (:class:`JobKind`), first come
+    first served within each. Thread-safe: jobs ask from any thread or loop, and a turn comes back from the executor's
+    thread as its job ends.
 
     A job is given to the executor only once it has a worker of its own: an executor queues what it is given in
     submission order, so a reader given to it behind a run of background jobs waited for all of them (reports
-    worklist 2026-11-02: a client's first read queued behind the passes).
+    worklist 2026-11-02: a client's first read queued behind the passes). A turn given is never taken back: a job
+    running keeps its worker until it ends, whatever arrives meanwhile.
+
+    Each queue is a :class:`~threetears.core.frozen_state.SortedMap` of turns by ticket (the order they asked in),
+    replaced whole under the lock as a turn joins or leaves: the oldest is first, a turn whose caller stopped waiting
+    is taken out by its ticket, each at log n however many wait, so each queue's length is its waiting jobs
+    (:meth:`waiting`).
 
     :param workers: the turns there are
     :ptype workers: int
+    :param name: the pool's name in its metrics (``pool``)
+    :ptype name: str
     """
 
-    def __init__(self, workers: int) -> None:
+    def __init__(self, workers: int, name: str) -> None:
         self._free = workers
         self._lock = threading.Lock()
-        self._readers: collections.deque[Future[None]] = collections.deque()
-        self._passes: collections.deque[Future[None]] = collections.deque()
+        #: the tickets handed out: the next turn to wait takes this one
+        self._asked = 0
+        empty: SortedMap[int, Future[None]] = sorted_map()
+        #: each queue by its label, in the order a free turn is offered: readers, ordinary jobs, a rewrite's
+        self._waiting: Mapping[str, SortedMap[int, Future[None]]] = frozen(
+            (label, empty) for label in (_READER, *(kind.value for kind in JobKind))
+        )
+        self._gauges: Mapping[str, Any] = frozen(
+            (label, _JOBS_WAITING.labels(pool=name, kind=label)) for label in self._waiting
+        )
 
-    def ask(self, reader: bool) -> Future[None]:
-        """a turn: done once a worker is the job's. A caller that stops waiting cancels it; one that cannot (the turn
-        was given meanwhile) gives it back (:meth:`give_back`).
+    def ask(self, reader: bool, kind: JobKind = JobKind.BACKGROUND) -> _Turn:
+        """a turn: its future done once a worker is the job's. A caller that stops waiting withdraws it
+        (:meth:`withdraw`), and gives it back if it was given meanwhile (:meth:`give_back`).
 
-        :param reader: whether the job is a reader's
+        :param reader: whether the job is a reader's (ahead of every kind)
         :ptype reader: bool
+        :param kind: a background job's kind; read only when ``reader`` is False
+        :ptype kind: JobKind
         :return: the turn
-        :rtype: Future[None]
+        :rtype: _Turn
         """
-        turn: Future[None] = Future()
+        future: Future[None] = Future()
+        label = _READER if reader else kind.value
         with self._lock:
             if self._free > 0:
                 self._free -= 1
-                given = turn.set_running_or_notify_cancel()
+                turn = _Turn(future=future, label=label, ticket=-1)
+                given = future.set_running_or_notify_cancel()
             else:
-                (self._readers if reader else self._passes).append(turn)
+                turn = _Turn(future=future, label=label, ticket=self._asked)
+                self._asked += 1
+                queue = self._waiting[label].set(turn.ticket, future)
+                self._waiting = with_entry(self._waiting, label, queue)
+                self._gauges[label].set(len(queue))
                 given = False
         if given:
-            turn.set_result(None)
+            future.set_result(None)
         return turn
 
+    def withdraw(self, turn: _Turn) -> bool:
+        """a turn whose caller stopped waiting: cancelled and out of its queue, unless it was given meanwhile.
+
+        :param turn: the turn (:meth:`ask`)
+        :ptype turn: _Turn
+        :return: whether it was withdrawn; False when it was given, and so is the caller's to give back
+        :rtype: bool
+        """
+        with self._lock:
+            withdrawn = turn.future.cancel()
+            queue = self._waiting[turn.label]
+            if withdrawn and turn.ticket in queue:
+                queue = queue.unset(turn.ticket)
+                self._waiting = with_entry(self._waiting, turn.label, queue)
+                self._gauges[turn.label].set(len(queue))
+        return withdrawn
+
     def give_back(self) -> None:
-        """a job done with its worker: the turn goes to the first reader waiting, else the first background job,
-        else back to the free ones. A turn whose caller stopped waiting is passed over.
+        """a job done with its worker: the turn goes to the first reader waiting, else the first ordinary background
+        job, else the first of a rewrite's jobs, else back to the free ones. A turn whose caller stopped waiting is
+        passed over.
 
         :return: nothing
         :rtype: None
         """
         given: Future[None] | None = None
         with self._lock:
-            for waiting in (self._readers, self._passes):
-                while waiting and given is None:
-                    turn = waiting.popleft()
-                    if turn.set_running_or_notify_cancel():
-                        given = turn
+            for label, queue in self._waiting.items():
+                left = queue
+                while left and given is None:
+                    ticket, future = next(iter(left.items()))
+                    left = left.unset(ticket)
+                    if future.set_running_or_notify_cancel():
+                        given = future
+                if left is not queue:
+                    self._waiting = with_entry(self._waiting, label, left)
+                    self._gauges[label].set(len(left))
             if given is None:
                 self._free += 1
         if given is not None:
             given.set_result(None)
+
+    def waiting(self) -> dict[str, int]:
+        """the jobs waiting for a worker, by queue: ``reader``, then each :class:`JobKind`'s value.
+
+        :return: label -> jobs waiting
+        :rtype: dict[str, int]
+        """
+        with self._lock:
+            held = self._waiting
+        return {label: len(queue) for label, queue in held.items()}
 
 
 class _Run:
@@ -5660,6 +7017,77 @@ def _said_if_failed(done: asyncio.Future[Any], *, what: str) -> None:
         contain(failed, log=log, what=what)
 
 
+def _let_go_if_made(done: asyncio.Future[Any], *, let_go: Callable[[Any], object] | None, what: str) -> None:
+    """a store call whose caller stopped waiting, done on its thread: a failure is logged and counted
+    (:func:`_said_if_failed`), and what it made (a slot, a result, a hand-off, a lease) is let go on a thread
+    (``let_go``), as a cancelled claim's result is (:func:`_close_claimed`). Nothing is let go for a call that made
+    nothing (a claim of a slot its worker left empty answers None).
+
+    :param done: the call's future, done
+    :ptype done: asyncio.Future[Any]
+    :param let_go: what lets go of what it made (blocking); None for a call that makes nothing
+    :ptype let_go: Callable[[Any], object] | None
+    :param what: what failed, for the log
+    :ptype what: str
+    :return: nothing
+    :rtype: None
+    """
+    _said_if_failed(done, what=what)
+    made = None if done.cancelled() or done.exception() is not None else done.result()
+    if let_go is not None and made is not None:
+        _off_loop(let_go, made, what=f"{what}: what it made could not be let go")
+
+
+def _closed_if_claimed(segment: MappedSegment | None) -> None:
+    """close a claim's result, if it mapped one (:meth:`SharedArrowStore.aclaim`'s let-go when its caller is gone).
+
+    :param segment: the result; None when its worker wrote nothing
+    :ptype segment: MappedSegment | None
+    :return: nothing
+    :rtype: None
+    """
+    if segment is not None:
+        segment.close()
+
+
+async def _off_loop_awaited[T](work: Callable[[], T], *, what: str, let_go: Callable[[T], object] | None = None) -> T:
+    """``work()`` (a blocking store call) on a thread, awaited: the loop runs while it sweeps, maps, writes or removes
+    the store's files. The one body of every awaitable store call (:meth:`SharedLease.arelease`,
+    :meth:`MappedSegment.aclose`, :meth:`SharedArrowStore.areserve` and its kin): each is its blocking twin run here,
+    the same arguments, the same answer, the same error raised.
+
+    A caller cancelled while it runs leaves it to finish on its thread (a thread cannot be stopped, and a store call
+    stopped half way would leave its bookkeeping half done); its failure is then logged and counted, and what it made
+    is let go (``let_go``), so a cancel never leaves a slot reserved, a result mapped, a hand-off or a version held for
+    nobody until the process ends.
+
+    WHY here (2026-12-11, the owner's ruling): a consumer's serving process may await IO but may not hand work to a
+    thread itself (reports' rule; its enforcement counts each ``asyncio.to_thread`` of a store call as a breach). The
+    hand-off to a thread is the store's, as the pool's own claim (:meth:`SharedArrowPool.run`) and the let-gos
+    (:meth:`SharedLease.arelease`, :meth:`MappedSegment.aclose`) already ran it.
+
+    :param work: the blocking call, its arguments bound
+    :ptype work: Callable[[], T]
+    :param what: what failed, for the log, when the caller is gone
+    :ptype what: str
+    :param let_go: what lets go of what ``work`` made, when its caller is gone; None for a call that makes nothing
+    :ptype let_go: Callable[[T], object] | None
+    :return: what ``work`` answers
+    :rtype: T
+    """
+    running = asyncio.ensure_future(asyncio.to_thread(work))
+    try:
+        made = await asyncio.shield(running)
+    except asyncio.CancelledError:
+        running.add_done_callback(functools.partial(_let_go_if_made, let_go=let_go, what=what))
+        raise
+    finally:
+        # it holds the call's error, which raises through this frame: let go, or the two are a cycle only a full
+        # collection frees (SharedArrowPool.run's let-go)
+        del running
+    return made
+
+
 def _abandon_submitted(submitting: asyncio.Future[Any]) -> None:
     """a submission whose caller stopped waiting: once it is done, its slot is discarded when its worker is done.
 
@@ -5704,6 +7132,10 @@ async def _abandoned(run: _Run, future: Future[Any]) -> None:
         raise
     except Exception as exc:  # noqa: BLE001 -- the job's own error is what its caller hears; contained, so it is counted
         contain(exc, log=log, what=what)
+    finally:
+        # it holds the discard's error, whose traceback holds this frame: let go, or the two are a cycle
+        # (SharedArrowPool.run's let-go)
+        del discarding
 
 
 def _close_claimed(claiming: asyncio.Future[Any]) -> None:
@@ -5768,8 +7200,9 @@ class SharedArrowPool:
     (:func:`~threetears.core.processes.start_worker_server`): make the pool as the pod starts, or on a thread, since
     the server's own start, once per process, is the one ``fork_exec`` of the serving process left. Each worker exits
     when the process that made the pool dies. At most ``workers`` jobs are given to the workers at once; the rest wait
-    their turn, a reader's job (``run(..., reader=True)``) ahead of every background job, first come first served
-    within each.
+    their turn, a reader's job (``run(..., reader=True)``) ahead of every background job, an ordinary one ahead of every
+    whole rewrite's (:class:`JobKind`, set by :func:`job_kind`), first come first served within each; how many wait of
+    each is :attr:`waiting`.
 
     :param store: the store
     :ptype store: SharedArrowStore
@@ -5791,6 +7224,10 @@ class SharedArrowPool:
         on Linux (:func:`~threetears.core.processes.name_process`, cut to 15 bytes): every worker the fork server
         forks has its command line, so this tells this pool's workers from another's; None keeps the server's
     :ptype process_name: str | None
+    :param trace_allocations: each worker traces what its jobs allocate
+        (:attr:`~threetears.core.process_workers.JobCost.allocated_bytes`), from its start: a test's pool that bounds a
+        job's memory, never production's (``tracemalloc``'s cost: :mod:`threetears.core.process_workers`)
+    :ptype trace_allocations: bool
     :param memory_report_seconds: seconds between each worker's memory reports
         (:func:`~threetears.core.process_memory.start_memory_report`, labelled by ``process_name``, else ``name``)
     :ptype memory_report_seconds: float
@@ -5807,11 +7244,13 @@ class SharedArrowPool:
         initargs: tuple[Any, ...] = (),
         preload: Sequence[str] = (),
         process_name: str | None = None,
+        trace_allocations: bool = False,
         memory_report_seconds: float = REPORT_SECONDS,
     ) -> None:
         if workers < 1:
             raise ValueError("a pool needs a worker")
         self._process_name = process_name
+        self._trace_allocations = trace_allocations
         self._memory_report_seconds = memory_report_seconds
         self._store = store
         self._workers = workers
@@ -5823,7 +7262,7 @@ class SharedArrowPool:
         self._context = start_worker_server(preload)
         #: the process the workers work for: each exits once it is gone
         self._serving = os.getpid()
-        self._turns = _Turns(workers)
+        self._turns = _Turns(workers, name)
         #: the generation jobs are given to; None before the first is ready, and after close
         self._pool: ProcessPoolExecutor | None = None
         #: the generation being started on its thread (:meth:`_start_generation`), as the future its waiters wait on
@@ -5852,10 +7291,6 @@ class SharedArrowPool:
         #: job holds up no other pool's shutdown. never taken under ``_lock``. These four are held weakly and replaced
         #: whole under ``_reaping_lock``.
         self._shutdown_locks: FrozenWeakKeys[ProcessPoolExecutor, threading.Lock] = FrozenWeakKeys()
-        #: the current generation and its workers' process ids, as their start's probes answered them
-        #: (:meth:`_started_generation`); replaced whole under ``_reaping_lock``. A worker whose process is gone is a
-        #: death the executor and the watch may not have heard yet (:meth:`_worker_gone`)
-        self._worker_pids: tuple[ProcessPoolExecutor | None, frozenset[int]] = (None, frozenset())
         self._reaping_lock = threading.Lock()
         self._jobs = 0
         self._replaced = 0
@@ -5889,6 +7324,16 @@ class SharedArrowPool:
         return self._jobs
 
     @property
+    def max_bytes(self) -> int:
+        """the bound of the store its jobs' results are written into (:attr:`SharedArrowStore.max_bytes`): what a
+        caller sizes a job's result growth by (:func:`result_grow_to`).
+
+        :return: bytes
+        :rtype: int
+        """
+        return self._store.max_bytes
+
+    @property
     def last_private(self) -> int:
         """the last job's worker's peak private memory while the job ran (:class:`_PrivatePeak`): a diagnostic,
         written only by this object.
@@ -5918,6 +7363,26 @@ class SharedArrowPool:
         return self._starting is not None
 
     @property
+    def name(self) -> str:
+        """the pool's name, as its metrics and threads carry it.
+
+        :return: the name
+        :rtype: str
+        """
+        return self._name
+
+    @property
+    def generation(self) -> ProcessPoolExecutor | None:
+        """the generation jobs are given to now: None before the first is ready, and after close. Named so a test's
+        hold (:class:`~threetears.core.testing.unheard_deaths.UnheardDeaths`) picks this pool's executor by identity,
+        never another executor alive in the process.
+
+        :return: its executor
+        :rtype: ProcessPoolExecutor | None
+        """
+        return self._pool
+
+    @property
     def waited_for_start(self) -> int:
         """jobs that waited for workers to start, having no usable worker at all (the first job, or every worker
         dead); a worker past its bound serves on while its replacement starts, so that adds none: a diagnostic.
@@ -5926,6 +7391,17 @@ class SharedArrowPool:
         :rtype: int
         """
         return self._waited
+
+    @property
+    def waiting(self) -> dict[str, int]:
+        """jobs waiting for a worker of their own, by kind: ``reader``, then each :class:`JobKind`'s value
+        (``background``, ``rewrite``), in the order a free worker serves them; the gauge
+        ``threetears_shared_arrow_jobs_waiting`` says the same, labelled ``pool`` and ``kind``.
+
+        :return: kind -> jobs waiting
+        :rtype: dict[str, int]
+        """
+        return self._turns.waiting()
 
     @property
     def kept_in_place(self) -> int:
@@ -5951,7 +7427,8 @@ class SharedArrowPool:
         result_grow_to: int | None = None,
     ) -> JobResult:
         """run ``job(context, *args)`` in a worker, once one is free for it: a reader's job ahead of every background
-        job waiting, first come first served within each.
+        job waiting, an ordinary background job ahead of every whole rewrite's (submitted under
+        ``job_kind(JobKind.REWRITE)``, :func:`job_kind`), first come first served within each.
 
         :param job: the job, a module function (pickled by name)
         :ptype job: Callable[..., Any]
@@ -5977,7 +7454,7 @@ class SharedArrowPool:
             None for no growth
         :ptype result_grow_to: int | None
         :param reader: a reader's job (a page a client waits on), given the next free worker ahead of every background
-            job (a pass, a build) waiting
+            job (a pass, a build, a rewrite's) waiting, whatever :func:`job_kind` says
         :ptype reader: bool
         :return: its value, and its result tables mapped here (the caller closes them)
         :rtype: JobResult
@@ -5986,7 +7463,7 @@ class SharedArrowPool:
         :raises ValueError: when both ``result_bytes`` and ``result_pieces`` are named
         :raises Exception: what the job raised; ``BrokenProcessPool`` when its worker died (the pool is replaced).
             A pool whose worker died before the job was given to it (idle between jobs, or killed by another's job)
-            refuses it, or, its process gone before the executor heard of it, is found broken: the job is given to its
+            refuses it, or, its process gone before the executor heard of it, is found dead: the job is given to its
             replacement, waiting for its start
         :raises RuntimeError: when the pool is closed
         """
@@ -6000,13 +7477,18 @@ class SharedArrowPool:
             pieces = None if result_pieces is None else (result_pieces, result_minimum, result_grow_to)
             # a worker of its own first, waited for off every thread: a caller that stops waiting gives its turn up, or
             # back once given
-            turn = self._turns.ask(reader)
+            # the kind as the job is submitted: this coroutine runs in its caller's task, so the caller's context
+            # (job_kind's block, or the task it started inside one) is read here, before any thread hop
+            # the wait for a turn, timed (JobResult.waited_seconds): two clock reads a job, no timer
+            asked = time.monotonic()
+            turn = self._turns.ask(reader, _JOB_KIND.get())
             try:
-                await asyncio.wrap_future(turn)
+                await asyncio.wrap_future(turn.future)
             except asyncio.CancelledError:
-                if not turn.cancel():
+                if not self._turns.withdraw(turn):
                     self._turns.give_back()
                 raise
+            waited = time.monotonic() - asked
             # leased, reserved and submitted on a thread: a lease waits on a sweep, and a job with no usable worker at
             # all waits there for a start. A caller that stops waiting meanwhile leaves the thread to finish; what it
             # took is let go then, and the turn given back when the job is done (:meth:`_submit`)
@@ -6018,6 +7500,13 @@ class SharedArrowPool:
             except asyncio.CancelledError:
                 submitting.add_done_callback(_abandon_submitted)
                 raise
+            finally:
+                # A future holds its error (its answer, a job's error), and that error raises through this frame:
+                # each future this frame holds is let go once it is done with, or error -> traceback -> this frame ->
+                # future -> error is a cycle only a full collection frees, holding every local of every frame in it
+                # (the job's hand-off, its result's slot) until then. Reports' pods printed "BufferError: Existing
+                # exports of data" finalizing such a cycle's pickled call (2026-12, frames_released's WHY)
+                del submitting
             # handed over (in the store's shared memory now): the caller's rows are not held here while the job runs, so
             # a caller that lets its own go holds none of them (a copy's reload stages its whole table so,
             # ``copy_reload.ReloadLane``)
@@ -6026,7 +7515,9 @@ class SharedArrowPool:
             try:
                 # a dead worker's BrokenProcessPool is said, and its pool marked for replacing, by the future's own
                 # callback (:meth:`_reap_if_broken`), before this await hears it
-                value, error, private, held, worker, (hits, misses) = await asyncio.wrap_future(future)
+                value, error, private, held, worker, (hits, misses), plain = await asyncio.wrap_future(future)
+                cost = JobCost.of_plain(plain)
+                meter_job_cost(self._name, job, cost)
                 self._jobs += 1
                 self._last_private = private
                 if hits:
@@ -6051,7 +7542,10 @@ class SharedArrowPool:
                     condemning.add_done_callback(
                         functools.partial(_said_if_failed, what="a shared Arrow worker's replacement could not begin")
                     )
-                    await asyncio.shield(condemning)
+                    try:
+                        await asyncio.shield(condemning)
+                    finally:
+                        del condemning  # it holds its error (the let-go above)
                 elif private > self._private_bytes:
                     # past its bound while the job ran, under it once what it freed went back: kept, its mapped version
                     # with it (_release_private's why)
@@ -6068,7 +7562,10 @@ class SharedArrowPool:
                     )
                     self._kept_in_place += 1
                 if error is not None:
-                    raise error
+                    try:
+                        raise with_job_cost(error, cost)
+                    finally:
+                        del error  # the let-go above; the future goes below
                 segment = None
                 if run.slot is not None:
                     # the claim maps the result on a thread; a caller that stops waiting meanwhile has it closed there
@@ -6078,11 +7575,14 @@ class SharedArrowPool:
                     except asyncio.CancelledError:
                         claiming.add_done_callback(_close_claimed)
                         raise
+                    finally:
+                        del claiming  # it holds its error (the let-go above)
                 claimed = True
-                return JobResult(value=value, segment=segment)
+                return JobResult(value=value, segment=segment, cost=cost, waited_seconds=waited)
             finally:
                 if not claimed:
                     await _abandoned(run, future)
+                del future  # it holds its answer, a job's error among it, or a dead worker's (the let-go above)
         finally:
             self._in_flight_jobs -= 1
             self._in_flight_bytes -= sent
@@ -6096,7 +7596,9 @@ class SharedArrowPool:
         tables: Mapping[str, Any] | None = None,
         tables_bytes: int | None = None,
         pieces: tuple[int, int | None, int | None] | None = None,
-    ) -> tuple[_Run, Future[tuple[Any, BaseException | None, int, int, int, tuple[int, int]]], ProcessPoolExecutor]:
+    ) -> tuple[
+        _Run, Future[tuple[Any, BaseException | None, int, int, int, tuple[int, int], PlainCost]], ProcessPoolExecutor
+    ]:
         """lease the version, hand the tables over, reserve the slot and submit the job to the current generation
         (:meth:`_given`); on a thread, the job's turn taken (:class:`_Turns`) and given back once the job is done, or
         now when it is never submitted.
@@ -6118,7 +7620,7 @@ class SharedArrowPool:
         :ptype pieces: tuple[int, int | None, int | None] | None
         :return: the run (its lease, hand-off and slot), the job's future (the lease and the handed tables are
             released when it is done), and the generation it was given to
-        :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, int, tuple[int, int]]], ProcessPoolExecutor]
+        :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, int, tuple[int, int], PlainCost]], ProcessPoolExecutor]
         """
         try:
             lease = None if read is False else self._store.lease(None if read is True else read)
@@ -6186,14 +7688,12 @@ class SharedArrowPool:
                 if self._closed:
                     raise RuntimeError(f"the shared Arrow pool {self._name!r} is closed")
                 pool = self._pool
-                if pool is not None and not self._retired(pool) and (self._worker_gone(pool) or a_worker_died(pool)):
-                    # a worker died between jobs, but the executor hears a death on a thread of its own, and the watch
-                    # (:meth:`_watch`) on a thread too, and neither may have yet: a job submitted now would be failed
-                    # whole with BrokenProcessPool, a job that never ran (TestADeadWorkersPoolIsReplaced, red on a busy
-                    # runner, 2026-12-02; CI 2026-12-08, a loaded host). Retired here instead, by the path a heard death
-                    # takes, and the job waits for the replacement. Two checks, never a wait: its process gone (a
-                    # signal 0, :meth:`_worker_gone`), or its exit collected (its sentinel, :func:`a_worker_died`); a
-                    # worker that dies after them still fails the job given to it
+                if pool is not None and not self._retired(pool) and a_worker_died(pool):
+                    # dead, and not yet heard by the executor's thread or the watch (each wakes on its own schedule):
+                    # the executor would take the job and then fail it whole with BrokenProcessPool, a job that never
+                    # ran (CI 2026-12-08, a loaded host). Retired here instead, by the path a heard death takes, and
+                    # the job waits for the replacement. A check of the processes' sentinels, never a wait; a worker
+                    # that dies after it still fails the job given to it
                     self._broken(pool)
                 if pool is not None and not self._retired(pool):
                     # a worker of a generation being replaced is judged no more: it goes once its replacement is up,
@@ -6219,7 +7719,12 @@ class SharedArrowPool:
                         return pool, future
                 starting = self._replacement()
             waited = True
-            starting.result()
+            try:
+                starting.result()
+            finally:
+                # it holds a failed start's error, which raises through this frame: let go, or the two are a cycle
+                # (SharedArrowPool.run's let-go)
+                del starting
 
     def _retired(self, pool: ProcessPoolExecutor) -> bool:
         """whether ``pool`` is retired: broken (:meth:`_broken`), replaced, or failed at its start.
@@ -6294,11 +7799,14 @@ class SharedArrowPool:
         began = time.monotonic()
         _STARTS_BEGUN.labels(pool=self._name).inc()
         try:
-            pool, readers, pids = self._started_generation()
+            pool, readers = self._started_generation()
         except Exception as exc:  # noqa: BLE001 -- handed to the start's waiters, and the next need begins another
             with self._lock:
                 self._starting = self._starter = None
             _STARTS_FAILED.labels(pool=self._name).inc()
+            # its traceback holds this frame, which holds ``starting``: handed to it with its frames let go, or the
+            # two are a cycle (frames_released's WHY); where it was raised stays on it as a note, and in the log
+            frames_released(exc)
             contain(exc, log=log, what=f"shared Arrow workers of {self._name!r} did not start", level="warning")
             starting.set_exception(exc)
             return
@@ -6316,7 +7824,6 @@ class SharedArrowPool:
                 with self._reaping_lock:
                     watcher.start()
                     self._watchers = self._watchers | {watcher}
-                    self._worker_pids = (pool, pids)
         if closed:
             for reader in readers:
                 reader.close()
@@ -6339,15 +7846,12 @@ class SharedArrowPool:
             )
         starting.set_result(None)
 
-    def _started_generation(
-        self,
-    ) -> tuple[ProcessPoolExecutor, tuple[multiprocessing.connection.Connection, ...], frozenset[int]]:
+    def _started_generation(self) -> tuple[ProcessPoolExecutor, tuple[multiprocessing.connection.Connection, ...]]:
         """a generation of ``workers`` workers, every one started and through its initializer, the pool having
-        answered a trivial job for each; the read ends of its workers' lifelines (:func:`_worker_start`); and the
-        process ids those jobs answered (:meth:`_worker_gone`).
+        answered a trivial job for each; and the read ends of its workers' lifelines (:func:`_worker_start`).
 
-        :return: the generation, its lifelines' read ends and its workers' process ids
-        :rtype: tuple[ProcessPoolExecutor, tuple[multiprocessing.connection.Connection, ...], frozenset[int]]
+        :return: the generation and its lifelines' read ends
+        :rtype: tuple[ProcessPoolExecutor, tuple[multiprocessing.connection.Connection, ...]]
         :raises Exception: what the start raised; ``TimeoutError`` past :data:`_START_SECONDS`
         """
         together = self._context.Barrier(self._workers)
@@ -6368,6 +7872,7 @@ class SharedArrowPool:
                 lifelines,
                 self._process_name or self._name,
                 self._memory_report_seconds,
+                self._trace_allocations,
             ),
         )
         with self._reaping_lock:
@@ -6377,7 +7882,10 @@ class SharedArrowPool:
             # one job a worker: no worker leaves its start before the last is forked (the barrier), so none is idle
             # while these are given, and each forks a worker
             probes = [pool.submit(_spawned) for _ in range(self._workers)]
-            pids = frozenset(probe.result(timeout=max(0.0, deadline - time.monotonic())) for probe in probes)
+            # each taken off the list as it is waited for: no probe whose error raises through this frame is held by it,
+            # or the two are a cycle (SharedArrowPool.run's let-go)
+            while probes:
+                probes.pop().result(timeout=max(0.0, deadline - time.monotonic()))
         except BaseException:
             together.abort()
             for reader in readers:
@@ -6388,7 +7896,7 @@ class SharedArrowPool:
             # the workers hold their own copies now; this process's would keep every lifeline open
             for lifeline in lifelines:
                 lifeline.close()
-        return pool, readers, pids
+        return pool, readers
 
     def _watch(self, pool: ProcessPoolExecutor, readers: tuple[multiprocessing.connection.Connection, ...]) -> None:
         """watch a generation's workers' lifelines until every one has ended, or one died. A worker that exits as
@@ -6447,19 +7955,6 @@ class SharedArrowPool:
                 reader.close()
             with self._reaping_lock:
                 self._watchers = self._watchers - {threading.current_thread()}
-
-    def _worker_gone(self, pool: ProcessPoolExecutor) -> bool:
-        """whether a worker of ``pool``, the current generation, has no process any more: a death the executor (and
-        the watch, :meth:`_watch`) may not have heard yet. A signal 0 a worker, microseconds each.
-
-        :param pool: the generation
-        :ptype pool: ProcessPoolExecutor
-        :return: whether one is gone
-        :rtype: bool
-        """
-        with self._reaping_lock:
-            owner, pids = self._worker_pids
-        return owner is pool and not all(map(_process_exists, pids))
 
     def _reap_if_broken(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
         """a job's future's callback: when its worker died, say so, and sweep once

@@ -547,3 +547,90 @@ async def test_a_copy_sent_as_json_is_counted_and_one_sent_as_arrow_is_not() -> 
     budget = len(copy_rows_arrow(_COLUMNS, records).ipc) + 64 * 1024 - 1
     await _copied({COPY_ARROW_FIELD: True, "max_request_bytes": budget}, records)
     assert _slow(site) == before + 2
+
+
+#: the copy's own slow-path sites, a column converted value by value or sent as JSON text
+_COLUMN_SITES = ("arrow_copy.converted_column", "arrow_copy.json_column")
+
+_AT = datetime(2026, 12, 10, 8, 44, 7, 123456, tzinfo=UTC)
+
+
+def _fresh(value: Any) -> Any:
+    """a new object equal to ``value``, never ``value`` itself: a row's own value, as a caller builds one per row."""
+    if isinstance(value, datetime):
+        copied: Any = datetime.fromisoformat(value.isoformat())
+    elif isinstance(value, (dict, list)):
+        copied = json.loads(json.dumps(value))
+    else:
+        copied = type(value)(str(value))
+    assert copied == value and copied is not value
+    return copied
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _AT,
+        _AT.replace(tzinfo=None),
+        UUID(int=7),
+        Decimal("12.50"),
+        {"k": [1, 2.5, None]},
+        ["a", None, 3],
+    ],
+    ids=["aware", "naive", "uuid", "decimal", "object", "array"],
+)
+def test_a_column_holding_one_object_in_every_row_is_the_column_its_values_give_and_counts_no_slow_path(
+    value: Any,
+) -> None:
+    """``save_rows`` stamps every row with one datetime object (its ``date_created`` / ``date_updated``). Converted
+    once and laid out as one value repeated, the column is the one its rows converted value by value give: the same
+    Arrow type, the same values, the same JSON columns. Cobalt dev: one 4-row ``save_rows`` a writer holding took the
+    slow path for its two stamp columns."""
+    columns = ["key", "stamp"]
+    shared = [(f"k{n}", value) for n in range(300)]
+    apart = [(f"k{n}", _fresh(value)) for n in range(300)]
+    before = tuple(_slow(site) for site in _COLUMN_SITES)
+    once = copy_rows_arrow(columns, shared)
+    assert tuple(_slow(site) for site in _COLUMN_SITES) == before
+    each = copy_rows_arrow(columns, apart)
+    assert tuple(_slow(site) for site in _COLUMN_SITES) != before, "rows of their own values are still converted"
+    assert once.json_columns == each.json_columns
+    assert pa.ipc.open_stream(once.ipc).read_all().equals(pa.ipc.open_stream(each.ipc).read_all())
+
+
+def test_one_object_beside_nulls_or_another_object_is_converted_as_before() -> None:
+    before = _slow("arrow_copy.converted_column")
+    copy_rows_arrow(["stamp"], [(_AT,), (None,), (_AT,)])
+    copy_rows_arrow(["stamp"], [(_AT,), (_fresh(_AT),)])
+    assert _slow("arrow_copy.converted_column") == before + 2
+
+
+def test_the_slow_path_names_the_table_the_column_and_the_kinds_it_saw(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, int, dict[str, str] | None]] = []
+
+    def recorded(site: str, rows: int, why: str, *, detail: dict[str, str] | None = None) -> None:
+        del why
+        calls.append((site, rows, detail))
+
+    monkeypatch.setattr(arrow_copy, "slow_path", recorded)
+    copy_rows_arrow(["id", "mixed"], [(UUID(int=n + 1), (1, "a")[n % 2]) for n in range(4)], table="results")
+    copy_rows_arrow(["big"], [(2**64,), (1,)])
+    assert calls == [
+        ("arrow_copy.converted_column", 4, {"table": "results", "column": "id", "kinds": "UUID"}),
+        ("arrow_copy.converted_column", 4, {"table": "results", "column": "mixed", "kinds": "int,str"}),
+        ("arrow_copy.json_column", 4, {"table": "results", "column": "mixed", "kinds": "int,str"}),
+        ("arrow_copy.json_column", 2, {"table": "", "column": "big", "kinds": "int"}),
+    ]
+
+
+async def test_a_copy_on_the_rail_names_its_table_in_each_slow_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: set[str] = set()
+
+    def recorded(site: str, rows: int, why: str, *, detail: dict[str, str] | None = None) -> None:
+        del site, rows, why
+        assert detail is not None
+        tables.add(detail["table"])
+
+    monkeypatch.setattr(arrow_copy, "slow_path", recorded)
+    await _copied({COPY_ARROW_FIELD: True}, _RECORDS)
+    assert tables == {"rows"}

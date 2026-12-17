@@ -30,6 +30,7 @@ from threetears.core.collections.schema_backed import STRING_TYPE, Column, Schem
 from threetears.core.collections.scope_epochs import WHOLE, EpochSnapshot, ScopeEpochs
 from threetears.core.collections.stamped_cleanup import clear_stamped_gone
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
+from threetears.core.collections.owed_holds import OWED_FILES_TABLE
 from threetears.core.ddl.row_epoch import ROW_STAMPED
 from threetears.core.entities.base import BaseEntity
 from threetears.core.keyed import ThreadedDuckDB
@@ -141,6 +142,10 @@ def db() -> Iterator[duckdb.DuckDBPyConnection]:
     conn.execute(
         f"CREATE TABLE {CLEANUP_PROGRESS_TABLE} (table_name VARCHAR, scope VARCHAR, cleaned_to BIGINT, "
         "PRIMARY KEY (table_name, scope))"
+    )
+    conn.execute(
+        f"CREATE TABLE {OWED_FILES_TABLE} (table_name VARCHAR, s_min BIGINT, file VARCHAR, s_max BIGINT, "
+        "PRIMARY KEY (table_name, s_min, file))"
     )
     conn.execute("INSERT INTO sp_parent VALUES ('p1', 'one', 1, false, 2), ('p2', 'two', 1, false, 2)")
     conn.execute("INSERT INTO sp_child VALUES ('c1', 'p1', 1, false, 5), ('c2', 'p1', 1, false, 11)")

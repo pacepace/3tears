@@ -717,6 +717,28 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     every version of the state before narrowing. Until `_key_only` knows it, the kept read binds its run set as a list,
     in one place inside `prefix_pages` (`_set_condition`). The set is a state's kept runs of one table, about 150 at
     run 18, never one a row.
+61. **Each writer holding has its own number; an older holding neither publishes nor sweeps** (owner's ruling,
+    option B). **Bottom line:** decision 15's term is the write's version, so two holdings with no write between
+    them share a term. The holding number tells them apart.
+    **Why:** in a cobalt dev replay, both reports pods ran their quiet fold at term 5557, each round going on after
+    its pod let go. dx66h published `5557-20`, and its clean-up (496 files deleted) took the parts jp92q had written
+    but not yet published. jp92q then published `5557-22` naming them (522 deleted). Every later full named a part
+    no longer on the volume, and every fold round failed on it.
+    **The number:** the KV revision the write lease's entry got when the holding began (`HeldLease.holding`, and
+    `CoalescedRun.holding` for the run in progress). A KV revision is the bucket's stream sequence, so every later
+    holding's revision is above every earlier one's. No clock or timer is involved.
+    **Where it is kept:** the writer's start (`DeltaFolds.start(holding=)`) writes `(term, holding)` to
+    `.fulls/holding.json` before its first round. That one file is read by name and replaced only by a higher pair.
+    **Order:** readers still take the highest term, then the newest sequence in it, by name. Nothing a reader does
+    changes. Writes are fenced by `(term, holding)`: a publish or a clean-up whose pair is below the claimed pair is
+    refused. A publish is refused with a `StaleTermError` (its message names the holding), so each round's existing "stale"
+    path keeps its files and leaves its written parts for the newest holding to sweep. A clean-up lists nothing,
+    because a part no manifest names yet may be the newest holding's, unpublished. Each manifest carries its holding.
+    **Rollout, expand (now):** a writer that passes a holding claims, checks and records it. One that passes none
+    works as before. A manifest without the field reads as before, and old readers ignore it. **Contract (later):**
+    every writer passes a holding, and a publish or clean-up without one is refused. If the lease bucket is ever
+    recreated, its revisions start again. Holdings at the claimed term are then refused until the next write raises
+    the term.
 
 ## How it works
 

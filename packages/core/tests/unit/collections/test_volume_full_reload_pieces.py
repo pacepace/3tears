@@ -13,6 +13,7 @@ The contract this pins (``volume_fulls.VolumeFulls._stage_part``, ``FullPart.cut
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -155,6 +156,9 @@ def _state_rows() -> dict[str, Any]:
 
 
 def _pieced_full(root: Path) -> tuple[FullPart, ...]:
+    """the full of every state's pieces-2 part, written as the writer writes it: blocking, so a test runs it on a
+    thread. Why: written in a test's loop turn, its pieces' fingerprints and fsyncs held the loop 0.26 s on
+    brooks-14th-mbp, past the loop gate (2026-12-16)."""
     parts = tuple(_pieced(root, state, rows) for state, rows in _state_rows().items())
     publish_full_manifest(root, term=1, tables={_TABLE: FullTable(version="inc:7", parts=parts)})
     return parts
@@ -248,8 +252,9 @@ async def test_a_reload_from_pieces_gives_the_rows_of_todays_whole_file_reload(
     today's reload of the same rows written as one whole file a state: a row of a piece left out or doubled, a row of
     a state not asked replaced, or the reload refused for a part with no whole file."""
     whole_root, pieced_root = tmp_path / "whole", tmp_path / "pieced"
-    _whole_full(whole_root)
-    _pieced_full(pieced_root)
+    # the writer's side, off the loop: the fulls written are the test's, not the copy's reload (_pieced_full's why)
+    await asyncio.to_thread(_whole_full, whole_root)
+    await asyncio.to_thread(_pieced_full, pieced_root)
     today = await _reloaded(whole_root, _seeded(_initialized(DuckDBBackend())), states)
     from_pieces = await _reloaded(pieced_root, _seeded(_initialized(DuckDBBackend())), states)
     assert from_pieces == today
@@ -263,7 +268,7 @@ async def test_an_asked_reload_names_only_the_asked_states_side_files(tmp_path: 
     """Flips if a reload of asked states names a file of a state not asked, a store piece, or an index file, or misses
     a side file of an asked state; or stages a side file as a store part (adopted, not converted as the whole file
     was), or by other rows or bytes than its manifest says. The reload is state-sized by design: nothing else read."""
-    parts = _pieced_full(tmp_path)
+    parts = await asyncio.to_thread(_pieced_full, tmp_path)
     stages = _FileStages()
     backend = _seeded(_initialized(stages))
     held = await _reloaded(tmp_path, backend, _ASKED)
@@ -291,7 +296,7 @@ async def test_a_pieces_2_part_is_cut_by_run_and_a_start_plans_its_store_pieces(
     """Flips if a pieces-2 part is not cut by run (a start, a back fill or the writer's cut-by-run ask would fall back
     to a whole file it does not have), or a start's plan of it names a side file, or asks the copy's worker for the
     part's runs instead of planning from the manifest."""
-    part = _pieced_full(tmp_path)[0]
+    part = (await asyncio.to_thread(_pieced_full, tmp_path))[0]
     assert part.cut_by_run
 
     async def part_runs(*_args: Any) -> Any:

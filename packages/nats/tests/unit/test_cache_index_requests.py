@@ -86,6 +86,38 @@ class TestTheRequest:
         with pytest.raises(ValidationError):
             CacheIndexMovedRequest(identity_token=SecretStr("tok"), correlation_id=uuid7(), **values)
 
+    @pytest.mark.parametrize(
+        ("report_set", "report"), [("", ""), ("elections-2026", "governor-va"), ("elections-2026", "")]
+    )
+    def test_the_report_set_and_report_round_trip_with_and_without_them(self, report_set: str, report: str) -> None:
+        request = CacheIndexMovedRequest(
+            identity_token=SecretStr("tok"),
+            correlation_id=uuid7(),
+            customer_id=_CUSTOMER,
+            conversion="enr-2026",
+            version="v1f3a",
+            report_set=report_set,
+            report=report,
+        )
+        back = CacheIndexMovedRequest.model_validate_json(request.model_dump_json())
+        assert back == request
+        assert (back.report_set, back.report) == (report_set, report)
+
+    def test_a_request_naming_neither_is_the_global_index(self) -> None:
+        request = CacheIndexMovedRequest(
+            identity_token=SecretStr("tok"), correlation_id=uuid7(), customer_id=_CUSTOMER, conversion="c", version="v"
+        )
+        assert (request.report_set, request.report) == ("", "")
+
+    @pytest.mark.parametrize("field", ["report_set", "report"])
+    def test_an_over_long_report_set_or_report_is_refused(self, field: str) -> None:
+        def values(length: int) -> dict[str, Any]:
+            return {"customer_id": _CUSTOMER, "conversion": "c", "version": "v", field: "x" * length}
+
+        CacheIndexMovedRequest(identity_token=SecretStr("tok"), correlation_id=uuid7(), **values(256))
+        with pytest.raises(ValidationError):
+            CacheIndexMovedRequest(identity_token=SecretStr("tok"), correlation_id=uuid7(), **values(257))
+
     def test_the_reply_round_trips(self) -> None:
         reply = CacheIndexMovedReply(
             success=False, correlation_id=uuid7(), error_code="PURGE_FAILED", error_message="x"
@@ -108,6 +140,21 @@ class TestThePodsReport:
         assert hub.subjects == [Subjects.hub_cache_index_moved().path]
         asked = hub.asked[0]
         assert (asked.customer_id, asked.conversion, asked.version, asked.scope) == (_CUSTOMER, "enr-2026", "v2", "VA")
+        assert (asked.report_set, asked.report) == ("", ""), "the global index unless the pod names a report"
+
+    async def test_the_hub_is_told_the_report_set_and_report(self) -> None:
+        hub = _Hub(CacheIndexMovedReply(success=True))
+        await report_cache_index_moved(
+            hub,
+            identity_token="tok",
+            customer_id=_CUSTOMER,
+            conversion="enr-2026",
+            version="v2",
+            report_set="elections-2026",
+            report="governor-va",
+        )
+        asked = hub.asked[0]
+        assert (asked.report_set, asked.report) == ("elections-2026", "governor-va")
 
     async def test_a_hub_that_does_not_answer_is_unavailable(self) -> None:
         with pytest.raises(CacheIndexRequestUnavailableError):

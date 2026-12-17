@@ -36,6 +36,7 @@ exclude-newer-span = "P14D"
 3tears-mcp = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-models = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-nats = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-numbers = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-object-store = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-observe = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-registry = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
@@ -74,6 +75,7 @@ members = [
     "3tears-mcp",
     "3tears-models",
     "3tears-nats",
+    "3tears-numbers",
     "3tears-object-store",
     "3tears-observe",
     "3tears-registry",
@@ -1092,6 +1094,23 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.10" },
 ]
 provides-extras = ["client"]
+
+[[package]]
+name = "3tears-numbers"
+version = "0.97.0"
+source = { editable = "packages/numbers" }
+dependencies = [
+    { name = "3tears-interfaces" },
+    { name = "3tears-observe" },
+    { name = "httpx" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "3tears-interfaces", editable = "packages/interfaces" },
+    { name = "3tears-observe", editable = "packages/observe" },
+    { name = "httpx", specifier = ">=0.27" },
+]
 
 [[package]]
 name = "3tears-object-store"

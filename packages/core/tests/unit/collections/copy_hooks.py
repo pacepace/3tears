@@ -43,6 +43,92 @@ class StateTotals:
 
 
 @dataclass(frozen=True, slots=True)
+class TouchedTotals:
+    """derives the total votes of each state the change touched (``AppliedTables.touched``) alone: one row of
+    :data:`TOTALS` a touched state, every other row left as held."""
+
+    def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
+        """the totals of the touched states' results parts.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: one rows page of totals, or none
+        :rtype: Sequence[ChangePage]
+        """
+        parts = applied.parts.get("results", {})
+        states = sorted(state for state in applied.touched or () if state in parts)
+        votes = [pc.sum(parts[state]["votes"]).as_py() or 0 for state in states]
+        rows = pa.table({"state": pa.array(states, pa.string()), "votes": pa.array(votes, pa.int64())})
+        return [ChangePage(ROWS, TOTALS, rows)] if states else []
+
+
+@dataclass(frozen=True, slots=True)
+class TotalsReplacedWhole:
+    """:class:`StateTotals`' pages, replacing :data:`TOTALS` whole (a change may not, for a table kept across scopes)."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the totals, the table replaced whole.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: the totals, whole
+        :rtype: DerivedPages
+        """
+        return DerivedPages(pages=tuple(StateTotals().derive(applied)), whole=frozenset({TOTALS}))
+
+
+#: a derived table kept across scopes: each scope's items counted in 7 buckets (``item % 7``), 357 rows for 51 scopes
+COUNTS = "counts"
+COUNTS_SCHEMA = pa.schema([pa.field("scope", pa.string()), pa.field("bucket", pa.int64()), pa.field("n", pa.int64())])
+
+
+@dataclass(frozen=True, slots=True)
+class BucketCounts:
+    """derives :data:`COUNTS` rows of the (scope, bucket) keys the change's ``items`` rows name alone, counted over the
+    touched scopes' rows as the change leaves them."""
+
+    def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
+        """the counts of the keys the change named.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: one rows page of counts, or none
+        :rtype: Sequence[ChangePage]
+        """
+        changed = applied.rows.get("items")
+        if changed is None or not changed.num_rows:
+            return []
+        held = applied.table("items", scopes=applied.touched)
+        counted = (
+            pa.table({"scope": held["scope"], "bucket": pc.cast(_bucket(held["item"]), pa.int64())})
+            .group_by(["scope", "bucket"])
+            .aggregate([([], "count_all")])
+        )
+        named = pc.unique(_named_bucket(changed["scope"], _bucket(changed["item"])))
+        rows = counted.filter(pc.is_in(_named_bucket(counted["scope"], counted["bucket"]), value_set=named))
+        return [
+            ChangePage(
+                ROWS,
+                COUNTS,
+                pa.table(
+                    {"scope": rows["scope"], "bucket": rows["bucket"], "n": pc.cast(rows["count_all"], pa.int64())},
+                    schema=COUNTS_SCHEMA,
+                ),
+            )
+        ]
+
+
+def _bucket(items: pa.ChunkedArray) -> pa.ChunkedArray:
+    """each item's bucket: ``item % 7``."""
+    return pc.subtract(items, pc.multiply(pc.divide(items, 7), 7))
+
+
+def _named_bucket(scopes: pa.ChunkedArray, buckets: pa.ChunkedArray) -> pa.ChunkedArray:
+    """each (scope, bucket) as one text, ``scope:bucket``."""
+    return pc.binary_join_element_wise(scopes, pc.cast(buckets, pa.string()), ":")
+
+
+@dataclass(frozen=True, slots=True)
 class WaitFor:
     """holds each change in the apply worker until a file exists: a lane's change applying as long as a test wants.
 
@@ -423,6 +509,75 @@ class VoteTotals:
         return DerivedPages(pages=[ChangePage(ROWS, VOTE_TOTALS, totals)], whole=frozenset({VOTE_TOTALS}))
 
 
+#: the change-cost test's derived table kept across scopes (``test_kept_across_scopes_change_cost``): each followed
+#: ``votes`` row as a change wrote it, so each state holds its own few rows of it, as reports'
+#: ``lsf_model_state_finish`` holds a state's models x long tables
+MIRRORED = "mirrored_votes"
+MIRRORED_SCHEMA = pa.schema(
+    [pa.field("state", pa.string()), pa.field("geo_id", pa.int64()), pa.field("votes", pa.int64())]
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MirroredVotes:
+    """derives :data:`MIRRORED` from the followed ``votes`` table's change alone: the rows the change wrote, by key,
+    no held row read."""
+
+    def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
+        """the change's own rows of ``votes``, as :data:`MIRRORED`'s.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: one rows page, or none
+        :rtype: Sequence[ChangePage]
+        """
+        rows = applied.rows.get("votes")
+        pages: list[ChangePage] = []
+        if rows is not None and rows.num_rows:
+            pages.append(ChangePage(ROWS, MIRRORED, rows.select(MIRRORED_SCHEMA.names).cast(MIRRORED_SCHEMA)))
+        return pages
+
+
+@dataclass(frozen=True, slots=True)
+class TotalsOf:
+    """:class:`VoteTotals` over another followed table, ``source``: its changed states' totals marked ``change`` on a
+    change, every state's marked ``whole`` at a whole settle.
+
+    :ivar source: the followed table the totals are derived from
+    """
+
+    source: str
+
+    def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
+        """the totals of the states the change wrote or deleted of ``source``.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: one rows page of totals, or none
+        :rtype: Sequence[ChangePage]
+        """
+        rows = applied.rows.get(self.source)
+        deleted = applied.deleted.get(self.source)
+        states = set(rows["state"].to_pylist()) if rows is not None else set()
+        states |= set(deleted["state"].to_pylist()) if deleted is not None else set()
+        if not states:
+            return []
+        votes = applied.table(self.source)
+        votes = votes.filter(pc.is_in(votes["state"], value_set=pa.array(sorted(states), pa.string())))
+        return [ChangePage(ROWS, VOTE_TOTALS, _vote_totals(votes, "change"))]
+
+    def derive_whole(self, applied: AppliedTables) -> DerivedPages:
+        """every state's totals of ``source``, replacing the table whole.
+
+        :param applied: the version read whole
+        :ptype applied: AppliedTables
+        :return: the totals
+        :rtype: DerivedPages
+        """
+        totals = _vote_totals(applied.table(self.source), "whole")
+        return DerivedPages(pages=[ChangePage(ROWS, VOTE_TOTALS, totals)], whole=frozenset({VOTE_TOTALS}))
+
+
 #: the lane's whole-settle test's derived table, per run (``PartRule.run_column``): each results state's runs
 RUNS = "runs"
 RUNS_SCHEMA = pa.schema(
@@ -505,6 +660,90 @@ class MergesNone:
         return None
 
 
+#: what the hooks heard of the last change to ``items`` (:class:`HeardRows`): its upserted rows, and its touched scopes
+HEARD = "heard"
+HEARD_SCHEMA = pa.schema(
+    [
+        pa.field("scope", pa.string()),
+        pa.field("item", pa.int64()),
+        pa.field("n", pa.int64()),
+        pa.field("epoch", pa.int64()),
+    ]
+)
+HEARD_TOUCHED = "heard_touched"
+HEARD_TOUCHED_SCHEMA = pa.schema([pa.field("scope", pa.string())])
+#: the ``items`` rows the last change deleted, as the hooks heard them (``AppliedTables.deleted_rows``)
+HEARD_GONE = "heard_gone"
+HEARD_GONE_SCHEMA = pa.schema([pa.field("scope", pa.string()), pa.field("item", pa.int64())])
+
+
+@dataclass(frozen=True, slots=True)
+class HeardRows:
+    """derives :data:`HEARD` (the ``items`` rows the change upserted, as the hooks hear them), :data:`HEARD_TOUCHED`
+    (the scopes it touched) and :data:`HEARD_GONE` (the rows it deleted), each replaced whole by every change: what
+    the last change told the hooks."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the rows and scopes the change reported.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: both tables, whole
+        :rtype: DerivedPages
+        """
+        rows = applied.rows.get("items", HEARD_SCHEMA.empty_table())
+        if "epoch" not in rows.column_names:
+            rows = rows.append_column("epoch", pa.nulls(rows.num_rows, pa.int64()))
+        heard = rows.select(HEARD_SCHEMA.names).cast(HEARD_SCHEMA)
+        touched = pa.table({"scope": pa.array(sorted(applied.touched or ()), pa.string())}, schema=HEARD_TOUCHED_SCHEMA)
+        gone = applied.deleted_rows.get("items", HEARD_GONE_SCHEMA.empty_table())
+        gone = gone.select(HEARD_GONE_SCHEMA.names).cast(HEARD_GONE_SCHEMA)
+        return DerivedPages(
+            pages=(
+                ChangePage(ROWS, HEARD, heard),
+                ChangePage(ROWS, HEARD_TOUCHED, touched),
+                ChangePage(ROWS, HEARD_GONE, gone),
+            ),
+            whole=frozenset({HEARD, HEARD_TOUCHED, HEARD_GONE}),
+        )
+
+
+#: every table and scope a change told the hooks of (:class:`HeardTables`): where it was named, and the name
+HEARD_TABLES = "heard_tables"
+HEARD_TABLES_SCHEMA = pa.schema([pa.field("where", pa.string()), pa.field("name", pa.string())])
+
+
+@dataclass(frozen=True, slots=True)
+class HeardTables:
+    """derives :data:`HEARD_TABLES`, replaced whole by every change: each table the change named to the hooks in any
+    of :class:`AppliedTables`' fields, and each scope it named in ``touched``."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """every name the change told the hooks.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: the table, whole
+        :rtype: DerivedPages
+        """
+        named = [
+            ("rows", applied.rows),
+            ("deleted", applied.deleted),
+            ("parts", applied.parts),
+            ("deleted_rows", applied.deleted_rows),
+            ("whole", applied.whole),
+            ("reloaded", applied.reloaded),
+            ("rules", applied.rules),
+            ("schemas", applied.schemas),
+            ("touched", applied.touched or ()),
+        ]
+        pairs = [(where, name) for where, names in named for name in sorted(names) if name != HEARD_TABLES]
+        heard = pa.table(
+            {"where": [where for where, _ in pairs], "name": [name for _, name in pairs]}, schema=HEARD_TABLES_SCHEMA
+        )
+        return DerivedPages(pages=(ChangePage(ROWS, HEARD_TABLES, heard),), whole=frozenset({HEARD_TABLES}))
+
+
 #: the start-from-the-volume settle test's derived table: each followed table's rows a state, and ``how`` they were
 #: derived (``change`` by a change's ``derive``, ``whole`` by the whole settle's ``derive_whole``)
 TABLE_ROWS = "table_rows"
@@ -577,3 +816,48 @@ class CountedTableRows:
             pages=[ChangePage(ROWS, TABLE_ROWS, _table_rows(applied, self.sources, "whole"))],
             whole=frozenset({TABLE_ROWS}),
         )
+
+
+#: :class:`ThinsSettledRuns`' derived table: a row a (state, run) of its source, the run's rows
+SETTLED_RUNS = pa.schema([pa.field("state", pa.string()), pa.field("run_id", pa.int64()), pa.field("rows", pa.int64())])
+
+
+@dataclass(frozen=True, slots=True)
+class ThinsSettledRuns:
+    """derives, from each change's rows of ``source``, a row a (state, run) into ``table`` (a derived per-run table,
+    as reports' ``lsf_settle_runs``); and when a change's rows of ``source`` hold run ``at``, lets go of ``thin``'s
+    runs of ``table`` in the touched states, found by :meth:`AppliedTables.table`'s ``runs`` (a thinning step).
+
+    :ivar source: the table whose changes are settled
+    :ivar table: the derived table (:data:`SETTLED_RUNS`)
+    :ivar thin: the runs let go
+    :ivar at: the run whose arrival lets them go
+    """
+
+    source: str
+    table: str
+    thin: tuple[int, ...]
+    at: int
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the change's runs settled, and the thinned runs let go.
+
+        :param applied: what the change did, the version with it applied
+        :ptype applied: AppliedTables
+        :return: the derived pages and the let-go rows
+        :rtype: DerivedPages
+        """
+        rows = applied.rows.get(self.source)
+        if rows is None or not rows.num_rows:
+            return DerivedPages()
+        counted = rows.group_by(["state", "run_id"]).aggregate([("run_id", "count")])
+        settled = pa.table(
+            {"state": counted["state"], "run_id": counted["run_id"], "rows": counted["run_id_count"]},
+            schema=SETTLED_RUNS,
+        )
+        let_go: list[LetGoRows] = []
+        if pc.any(pc.equal(rows["run_id"], self.at)).as_py():
+            held = applied.table(self.table, scopes=applied.touched, runs=pa.array(self.thin, pa.int64()))
+            if held.num_rows:
+                let_go.append(LetGoRows(self.table, held.select(["state", "run_id"])))
+        return DerivedPages(pages=[ChangePage(ROWS, self.table, settled)], let_go=let_go)

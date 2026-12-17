@@ -25,6 +25,7 @@ import pytest
 
 from threetears.core.backends.schema_sql import json_default, transport_param
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_SCHEMA
+from threetears.core.collections.owed_holds import OWED_FILES_SCHEMA
 from threetears.core.collections.quiet_cleanup import LoadGate, QuietCleanup
 from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, INT_TYPE, STRING_TYPE, Column, TableSchema
@@ -136,7 +137,9 @@ async def conn(db_container: str) -> AsyncIterator[asyncpg.Connection]:
         await held.execute(f"SET search_path = {schema}")
         # the hub's session answers in UTC
         await held.execute("SET TIME ZONE 'UTC'")
-        for declared in (_SNAPSHOTS, RUN_MARKERS_SCHEMA, CLEANUP_PROGRESS_SCHEMA):
+        # the owed-file holds table beside the tables, as a schema cleanup runs on declares it: cleanup reads its holds
+        # before it removes anything (QuietCleanup's owed_files)
+        for declared in (_SNAPSHOTS, RUN_MARKERS_SCHEMA, CLEANUP_PROGRESS_SCHEMA, OWED_FILES_SCHEMA):
             for statement in declared.create_statements(yugabyte=yugabyte):
                 await held.execute(statement)
         yield held

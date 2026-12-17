@@ -30,6 +30,7 @@ pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
 pytest.importorskip("duckdb")
 
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 import numpy as np  # noqa: E402
 
 from threetears.core.collections import delta_fold, full_pieces, run_pieces  # noqa: E402
@@ -159,8 +160,21 @@ def _asked(root: Path, rows: Any, count: int, token: str) -> None:
     delta.arrow(rows, ["run_at", "votes", "note"])
     file = write_delta_file(root, delta, versioned_write_id(5, f"w{count:04d}"))
     share = (_TABLE, _SCOPE, file, token, (root / file).stat().st_size)
-    answer = fold_round(
-        str(root), 1, (_FOLDED.plain(),), (), (share,), (), (), (), (), "keep", None, (), forced=((_TABLE, (_SCOPE,)),)
+    answer = as_the_pool(
+        fold_round,
+        str(root),
+        1,
+        (_FOLDED.plain(),),
+        (),
+        (share,),
+        (),
+        (),
+        (),
+        (),
+        "keep",
+        None,
+        (),
+        ((_TABLE, (_SCOPE,)),),
     )
     assert answer[3] == "folded", answer
 

@@ -261,6 +261,17 @@ async def test_a_delete_outside_a_caller_s_transaction_is_refused() -> None:
         await collection.delete_prefixes([{"state": "PA"}], conn=_Conn())
 
 
+async def test_a_state_named_for_a_table_whose_key_names_it_is_refused_before_any_statement() -> None:
+    """Flips if ``delete_prefixes(delta_scope=)`` is taken for a table that declares no ``delta_scope`` (its key names
+    the state): no prefix of its delta file would carry the state, so the caller's word would be silently dropped."""
+    collection, _ = _runs()
+    conn = _Conn({("PA", 1): 4})
+    async with CallerTransaction(conn):
+        with pytest.raises(ValueError, match="declares no delta_scope"):
+            await collection.delete_prefixes([{"state": "PA", "run_id": 1}], conn=conn, delta_scope="PA")
+    assert conn.executed == [] and conn.fetched == []
+
+
 async def test_a_table_takes_prefix_deletes_or_keyed_writes_in_one_transaction_never_both() -> None:
     collection, _ = _runs()
     conn = _Conn({("PA", 1): 4})

@@ -9,7 +9,7 @@ holder identity and expiry are the genuine article.
 **Every test runs in VIRTUAL time.** ``HeldLease`` times everything on the event loop's clock --
 renewals every 50ms against a one-second TTL, an expiry timer, bounded waits -- so on the wall clock
 these tests measured the host: under a loaded CI runner a renewal scheduled at 50ms ran late enough
-to cross the TTL and the lease was reported lost. :class:`~.virtual_time.VirtualTimeLoop` is a stock selector loop
+to cross the TTL and the lease was reported lost. :class:`~threetears.core.testing.VirtualTimeLoop` is a stock selector loop
 whose clock stands still while work is ready and jumps straight to the next timer when nothing is:
 the production code runs unchanged, and every interleaving is a function of the schedule alone.
 """
@@ -33,7 +33,7 @@ from threetears.core.coordination.lease import (
 from threetears.nats.kv import KvTimings
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 
-from .virtual_time import in_virtual_time
+from threetears.core.testing import in_virtual_time
 
 _BUCKET = "held"
 _TTL = timedelta(seconds=1)

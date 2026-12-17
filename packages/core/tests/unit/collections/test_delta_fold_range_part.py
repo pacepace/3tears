@@ -23,6 +23,7 @@ from prometheus_client import REGISTRY
 pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
 
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 import numpy as np  # noqa: E402
 
 from threetears.core.collections import delta_fold  # noqa: E402
@@ -222,8 +223,8 @@ def test_a_rewrite_holding_fewer_rows_than_the_part_is_never_published_and_answe
 
     monkeypatch.setattr(delta_fold, "write_full_part", short)
     plain = FoldedTable.of(_schema(), scope=_SCOPE, runs=_RUNS).plain()
-    answer = fold_round(
-        str(tmp_path), 1, (plain,), (), (), (), (), (), (), "keep", None, (), (), (), ((_TABLE, (_STATE,)),)
+    answer = as_the_pool(
+        fold_round, str(tmp_path), 1, (plain,), (), (), (), (), (), (), "keep", None, (), (), (), ((_TABLE, (_STATE,)),)
     )
 
     outcome, folded = answer[3], answer[4]
@@ -346,8 +347,23 @@ def test_an_ask_for_a_state_a_round_folds_by_reusing_its_delta_file_still_gets_t
     file = write_delta_file(tmp_path, delta, versioned_write_id(5, "w0001"))
     plain = FoldedTable.of(_schema(), scope=_SCOPE, runs=_RUNS).plain()
     asked = ((_TABLE, (_STATE,)),)
-    answer = fold_round(
-        str(tmp_path), 1, (plain,), ((_TABLE, file, "inc:2"),), (), (), (), (), (), "keep", None, (), asked, (), asked
+    answer = as_the_pool(
+        fold_round,
+        str(tmp_path),
+        1,
+        (plain,),
+        ((_TABLE, file, "inc:2"),),
+        (),
+        (),
+        (),
+        (),
+        (),
+        "keep",
+        None,
+        (),
+        asked,
+        (),
+        asked,
     )
 
     assert answer[3] == "folded", answer[3]

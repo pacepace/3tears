@@ -24,6 +24,7 @@ import numpy as np  # noqa: E402
 
 from prometheus_client import REGISTRY  # noqa: E402
 
+from threetears.core.arrow_keys import PREFIX_WIDTH, prefix_table_schema  # noqa: E402
 from threetears.core.collections import delta_files  # noqa: E402
 from threetears.core.collections.caller_transaction import CallerTransaction, save_delta_files  # noqa: E402
 from threetears.core.backends.schema_sql import (  # noqa: E402
@@ -39,6 +40,8 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     DeltaFileUnreadableError,
     LoadDelta,
     TableDelta,
+    key_text_table,
+    keys_lacking,
     read_volume_file,
     read_delta_file_keys,
     OWN_DELTA_SAVES,
@@ -989,3 +992,55 @@ def test_every_name_let_go_from_a_capped_hold_of_this_process_s_saves_is_logged_
         record for record in caplog.records if record.levelno == logging.WARNING and "let go" in record.getMessage()
     ]
     assert sorted(record.extra_data["held"] for record in lines) == sorted(before), "one WARNING a let-go"  # type: ignore[attr-defined]
+
+
+#: keys_lacking's key: a text state and an integer count, so a typed prefix's integer is spelled as a key's text is
+_LACKING_KEY = ("state", "n")
+
+
+def _lacking_keys(states: list[str], counts: list[int]) -> Any:
+    """keys as keys_lacking takes them: typed, then spelled as text (key_text_table)."""
+    typed = pa.table({"state": pa.array(states, pa.string()), "n": pa.array(counts, pa.int64())})
+    return key_text_table(typed, _LACKING_KEY)
+
+
+def _typed_prefixes(prefixes: list[dict[str, str]]) -> Any:
+    """the same prefixes as text dicts give, typed as a file's reader holds them (file_prefixes' schema)."""
+    schema = prefix_table_schema([pa.field("state", pa.string()), pa.field("n", pa.int64())])
+    return pa.table(
+        {
+            "state": pa.array([prefix.get("state") for prefix in prefixes], pa.string()),
+            "n": pa.array([prefix.get("n") for prefix in prefixes], pa.string()).cast(pa.int64()),
+            PREFIX_WIDTH: pa.array([len(prefix) for prefix in prefixes], pa.int32()),
+        },
+        schema=schema,
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefixes", "expected"),
+    [
+        pytest.param([], 3, id="no-prefix"),
+        pytest.param([{"state": "TX"}], 2, id="cleared-by-one-column"),
+        pytest.param([{"state": "TX"}, {"state": "WA", "n": "7"}], 1, id="cleared-by-one-and-two-columns"),
+        pytest.param([{"state": "TX"}, {}], 0, id="cleared-by-the-empty-prefix"),
+    ],
+)
+def test_keys_lacking_counts_alike_for_typed_and_text_prefixes(prefixes: list[dict[str, str]], expected: int) -> None:
+    """the writer (a typed prefix table) and a copy (text dicts) count the same keys lacking from the same file: a key
+    held, keys cleared by a one- and a two-column prefix and by the empty prefix (the whole table), a key lacking."""
+    held = _lacking_keys(["CA"], [1])
+    named = _lacking_keys(["CA", "TX", "WA", "NY"], [1, 2, 7, 3])
+    as_text = keys_lacking(named, held, prefixes, _LACKING_KEY)
+    as_typed = keys_lacking(named, held, _typed_prefixes(prefixes), _LACKING_KEY)
+    assert as_text == expected
+    assert as_typed == as_text
+
+
+def test_keys_lacking_an_empty_prefix_table_clears_nothing() -> None:
+    """a typed prefix table of no row, and None, clear no key: the count is the keys the file does not hold."""
+    held = _lacking_keys(["CA"], [1])
+    named = _lacking_keys(["CA", "TX", "NY"], [1, 2, 3])
+    assert keys_lacking(named, held, _typed_prefixes([]), _LACKING_KEY) == 2
+    assert keys_lacking(named, held, None, _LACKING_KEY) == 2
+    assert keys_lacking(named, held, [], _LACKING_KEY) == 2

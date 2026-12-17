@@ -76,7 +76,7 @@ from threetears.core.collections.delete_cascade import (
 )
 from threetears.core.collections.flush import FlushStrategy, WriteBuffer
 from threetears.core.ddl.tenant_moves import taken_moves
-from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, rows_with_tenants, schema_tenant
+from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, owner_reads, record_tenant, rows_with_tenants
 from threetears.core.collections.generation import (
     WRITE_GENERATION,
     WRITE_GENERATION_UNDECLARED,
@@ -129,12 +129,14 @@ from threetears.core.exceptions import (
     L2ScopeNotConfiguredError,
     L2WriteRefusedError,
     SchemaTenantUnknownError,
+    SplitTenancyError,
 )
 from threetears.nats.errors import KvError
 from threetears.observe import BuildOnce, contain, get_logger, set_span_attribute, slow_path, traced
 from threetears.observe.metrics import counter
 from threetears.core.eviction import HITS, MISSES, Declared, Policy, Tier, policies_declared
 from threetears.core.cache.l1_lru import L1_EVICTION_INFO
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     # annotation-only: importing these eagerly would load the NATS client into
@@ -190,6 +192,62 @@ def _unnamed_schema_message(table: str) -> str:
     )
 
 
+#: a stand-in for the schema a table is kept in, to ask the key rule whether a class's reader reads its restored
+#: records: the answer does not depend on which schema (both keys are derived from the same one)
+_ANY_SCHEMA: Final = "any_schema"
+
+
+def _refuse_split_tenancy(name: str, table: str, own: Tenancy, declared: Tenancy, *, carries_epoch: bool) -> None:
+    """refuse, at class definition, a class whose tenancy and its ``TableSchema``'s key the table two ways.
+
+    WHERE EACH IS READ. ``cls.tenancy`` keys the class's live writes (``_with_tenants``, ``_record_rows``) and its
+    pod's reader (``tenancy_of_table`` -> ``PodTenants.keys_for``). ``TableSchema.tenancy`` is rendered into a table
+    carrying an epoch's restore declaration (``TableSchema._restore_comment``, read back by
+    ``table_restore._tenancy``), which the log restore and lost-write recovery key the table's changes by: the hub
+    imports no consumer's classes. The class takes the schema's when it declares none (``__init_subclass__``), so the
+    two are one declaration unless the class names its own. The schema is not derived from the class: its DDL is
+    rendered with no class at all (the hub creates a pod's tables from the SDK's ``epoch_table_schema``).
+
+    Refused: a class naming a tenancy its schema contradicts (kind or tenant column), and, over a table carrying an
+    epoch whose schema names none, a class tenancy whose reader would never read the restored records' key
+    (``owner_reads``): ``TENANT_BY_SCHEMA`` reads ``s-<schema>`` alone, restored on ``_all``. A class-only
+    ``no_tenant`` or tenant column over such a table is read on ``_all`` too, so it stays (the hub's platform tables).
+
+    :param name: the collection class's name
+    :ptype name: str
+    :param table: its ``TableSchema``'s table name
+    :ptype table: str
+    :param own: the class's tenancy, already taken from the schema where the class declared none
+    :ptype own: Tenancy
+    :param declared: its ``TableSchema``'s tenancy
+    :ptype declared: Tenancy
+    :param carries_epoch: the schema carries a row epoch, so its DDL writes a restore declaration
+    :ptype carries_epoch: bool
+    :return: nothing
+    :rtype: None
+    :raises SplitTenancyError: when the two would key the table's changes two ways
+    """
+    fix = (
+        f"declare the tenancy once, on the TableSchema ({table!r}: tenancy=...), and drop {name}.tenancy: the "
+        f"class reads its schema's, and the schema's is what the table's restore declaration records"
+    )
+    if declared.kind != "undeclared" and (own.kind, own.column) != (declared.kind, declared.column):
+        raise SplitTenancyError(
+            f"{name}.tenancy is {own!r} and its TableSchema {table!r} declares {declared!r}: its pod would "
+            f"read the table by one and its restored changes be keyed by the other. To fix it, {fix}"
+        )
+    if (
+        carries_epoch
+        and declared.kind == "undeclared"
+        and not owner_reads(_ANY_SCHEMA, own, record_tenant(_ANY_SCHEMA, declared))
+    ):
+        raise SplitTenancyError(
+            f"{name}.tenancy is {own!r} and its TableSchema {table!r}, which carries an epoch, declares "
+            f"none: its restore declaration names no tenancy, so a log restore and lost-write recovery key its "
+            f"changes _all, a key its pod never reads. To fix it, {fix}"
+        )
+
+
 def _note_undeclared_tenancy(table: str) -> None:
     """count one change record of a table with no tenancy declaration, and WARN once for the table.
 
@@ -220,7 +278,7 @@ def _warn_undeclared_tenancy(table: str) -> bool:
 _REFUSED_CHANGE_LOG_SAID: BuildOnce[str, bool] = BuildOnce()
 
 
-class PrefixNotLeadingError(ValueError):
+class PrefixNotLeadingError(PicklesWhole, ValueError):
     """a slice clear named a key prefix that does not lead the table's key (an older writer's partition): refused,
     never walked (decision 34 of ``docs/design-pod-delta-files.md``: old and new versions never run side by side, so no
     writer names one). L1 has no index to read such a prefix by; walking every key it holds was a whole read.
@@ -453,7 +511,11 @@ def _reach_kw(reach: WholeReach | None) -> dict[str, Any]:
     """
     if reach is None:
         return {}
-    return {"prefixes": [dict(prefix) for prefix in reach.prefixes] or None, "reason": reach.reason}
+    named: dict[str, Any] = {"prefixes": [dict(prefix) for prefix in reach.prefixes] or None, "reason": reach.reason}
+    if reach.copy_prefixes:
+        # only when named: the record's key prefixes dropped from the copy only (EpochChange.copy_prefixes)
+        named["copy_prefixes"] = [dict(prefix) for prefix in reach.copy_prefixes]
+    return named
 
 
 def _unadvanced_absence_error(table_name: str) -> GenerationUnavailableError:
@@ -723,7 +785,9 @@ class BaseCollection(ABC, Generic[EntityT]):
     #: which tenant this table's change records belong to (:mod:`threetears.core.tenancy`):
     #: an agent-schema table's schema, a platform table's declared tenant column, or none (platform-wide,
     #: with its reason). A tenant column joins :attr:`invalidation_columns`, so every record and change
-    #: note carries it. Undeclared, records go on ``_all`` and the collection census lists the table.
+    #: note carries it. Undeclared, records go on ``_all`` and the collection census lists the table. A class over a
+    #: ``TableSchema`` reads it from there; one that also names its own is refused unless the two key the table alike
+    #: (:class:`~threetears.core.exceptions.SplitTenancyError`).
     tenancy: ClassVar[Tenancy] = TENANCY_UNDECLARED
 
     #: Each foreign key that points at this table with ``ON DELETE CASCADE`` or ``ON DELETE SET
@@ -771,6 +835,8 @@ class BaseCollection(ABC, Generic[EntityT]):
             :attr:`negative_cache_max_entries` is under one, or :attr:`write_generation` is not
             one of the three declarations, or opts out while :attr:`negative_cache_max_age` is
             set, or :attr:`invalidation_columns` is not a tuple of column names
+        :raises SplitTenancyError: when :attr:`tenancy` and its ``TableSchema``'s would key the table's changes two
+            ways (:func:`_refuse_split_tenancy`)
         """
         super().__init_subclass__(**kwargs)
         # the switch is the table's declaration (TableSchema.write_generation): a class over a
@@ -788,9 +854,18 @@ class BaseCollection(ABC, Generic[EntityT]):
             cls.write_generation = described
         declared_tenancy = getattr(schema, "tenancy", None)
         if isinstance(declared_tenancy, Tenancy) and cls.tenancy.kind == "undeclared":
+            # one declaration: the class reads its schema's, as it reads write_generation
             cls.tenancy = declared_tenancy
         if not isinstance(cls.tenancy, Tenancy):
             raise TypeError(f"{cls.__name__}.tenancy must be a Tenancy; got {cls.tenancy!r}")
+        if isinstance(declared_tenancy, Tenancy):
+            _refuse_split_tenancy(
+                cls.__name__,
+                str(getattr(schema, "name", "?")),
+                cls.tenancy,
+                declared_tenancy,
+                carries_epoch=getattr(schema, "row_epoch", None) is not None,
+            )
         schema_columns = getattr(schema, "invalidation_columns", ())
         if isinstance(schema_columns, tuple) and isinstance(cls.invalidation_columns, tuple):
             if getattr(schema, "row_epoch", None) is not None:
@@ -1837,7 +1912,12 @@ class BaseCollection(ABC, Generic[EntityT]):
             return None
         try:
             token = await advance_for_write(
-                source, self.table_name, self._with_tenants(changed), schema=self._l3_schema_named(), **_reach_kw(reach)
+                source,
+                self.table_name,
+                self._with_tenants(changed),
+                schema=self._l3_schema_named(),
+                tenancy=self._own_tenancy(),
+                **_reach_kw(reach),
             )
             if token is None:
                 # a source that advanced nothing (a pod whose broker names no generation for the
@@ -1912,6 +1992,21 @@ class BaseCollection(ABC, Generic[EntityT]):
             _note_undeclared_tenancy(self.table_name)
         return rows_with_tenants(self.tenancy, changed)
 
+    def _own_tenancy(self) -> Tenancy | None:
+        """the tenancy this collection's own advance keys its records by: its class's declaration, never a lookup.
+
+        WHY: the registry lookup (:func:`~threetears.core.collections.generation.tenancy_of_table`) finds a
+        declaration by the name a class gives its table, and an instance may be bound to another: the hub's audit
+        collection declares ``platform_audit.audit_events`` and each instance writes ``<schema>_audit.audit_events``,
+        answering ``audit_events``. Asked by the bound name, the lookup found no class, took its undeclared fallback
+        and reported the table undeclared (once a process on the hub, 2026-12-09), a fallback that becomes a refusal.
+        The collection holds its own declaration; the lookup is only for a writer that holds none.
+
+        :return: the class's tenancy; ``None`` when it declares none, for the lookup (and its report) as before
+        :rtype: Tenancy | None
+        """
+        return None if self.tenancy.kind == "undeclared" else self.tenancy
+
     def _l3_schema_named(self) -> str | None:
         """the schema this collection's L3 writes land in, as its registry names it (``set_l3_schema``).
 
@@ -1941,7 +2036,8 @@ class BaseCollection(ABC, Generic[EntityT]):
         if schema is None:
             raise SchemaTenantUnknownError(_unnamed_schema_message(self.table_name))
         return [
-            row if row.tenant is not None else row.model_copy(update={"tenant": schema_tenant(schema)}) for row in rows
+            row if row.tenant is not None else row.model_copy(update={"tenant": record_tenant(schema, self.tenancy)})
+            for row in rows
         ]
 
     def _refuse_an_unnamed_schema(self) -> None:
@@ -2015,7 +2111,12 @@ class BaseCollection(ABC, Generic[EntityT]):
         rows = 1 if changed is None else len(changed)
         try:
             token = await advance_for_write(
-                source, self.table_name, self._with_tenants(changed), schema=self._l3_schema_named(), **_reach_kw(reach)
+                source,
+                self.table_name,
+                self._with_tenants(changed),
+                schema=self._l3_schema_named(),
+                tenancy=self._own_tenancy(),
+                **_reach_kw(reach),
             )
         except GenerationNotCommittedError as exc:
             # the commit did not land (a rolled-back transaction settling): nothing to advance

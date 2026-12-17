@@ -73,7 +73,7 @@ from threetears.core.collections.table_restore import (
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.keyed import Fragment, KeyPage, Selected, Sort, keyset_cursor, keyset_page
 from threetears.core.sql_fragments import quote_identifier
-from threetears.core.tenancy import column_tenant_sql, schema_tenant
+from threetears.core.tenancy import column_tenant_sql, record_tenant, schema_tenant
 
 __all__ = [
     "RangeRow",
@@ -81,7 +81,6 @@ __all__ = [
     "epoch_range",
     "range_rows",
     "relations_named",
-    "tenant_of_relation",
     "whole_changes",
 ]
 
@@ -143,22 +142,24 @@ async def relations_named(pool: Any, table: str) -> list[RestoredTable]:
     return sorted((each for each in await restored_tables(pool) if each.table == table), key=lambda each: each.schema)
 
 
-def tenant_of_relation(table: RestoredTable, platform_schema: str) -> str | None:
-    """the tenant every row of a schema-tenancy or undeclared ``table`` belongs to, ``None`` for ``_all``. A
-    column-tenancy table's rows each name their own (:func:`range_rows`' ``tenant``); this answers ``None`` for it.
+def _asker_of_relation(table: RestoredTable, platform_schema: str) -> str | None:
+    """whose token a keyed page of ``table``'s rows answers (:func:`noted_keys_page`): ``None`` for ``_all``. An access
+    rule, never a record's key: the hub's ``l3.noted_keys`` door pages for a pod by its own schema's token, so a pod
+    reads its own schema's tables, and a platform reader of ``_all`` reads the platform schema's. That is the record's
+    key (:func:`~threetears.core.tenancy.record_tenant`) for every table but one that declares no tenancy kept in a
+    pod's schema: its records go under ``_all``, the key its owner reads it by, while its rows are that pod's own and
+    are paged for that pod's token ``s-<schema>``. A column-tenancy table's rows each name their own
+    (:func:`range_rows`' ``tenant``); this answers ``None`` for it.
 
     :param table: the relation
     :ptype table: RestoredTable
     :param platform_schema: the platform schema: an undeclared table there is ``_all``'s
     :ptype platform_schema: str
-    :return: the tenant
+    :return: the asker's tenant
     :rtype: str | None
     """
-    kind = table.tenancy.kind
-    if kind == "schema":
-        return schema_tenant(table.schema)
-    if kind == "column" or table.schema == platform_schema:
-        return None
+    if table.tenancy.kind in ("schema", "column") or table.schema == platform_schema:
+        return record_tenant(table.schema, table.tenancy)
     return schema_tenant(table.schema)
 
 
@@ -186,7 +187,7 @@ def _asked(
         if tenant is None:
             return True, (Fragment(f"{named} IS NULL", ()),), (Fragment('t."tenant" IS NULL', ()),)
         return True, (Fragment(f"{named} = $1", (tenant,)),), (Fragment('t."tenant" = $1', (tenant,)),)
-    return tenant_of_relation(table, platform_schema) == tenant, (), ()
+    return _asker_of_relation(table, platform_schema) == tenant, (), ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,11 +472,52 @@ async def whole_changes(pool: Any, table: RestoredTable, floor: int, ceiling: in
     :return: the whole-table changes, resets first
     :rtype: list[NotedChange]
     """
+    return await _whole_changes(pool, table, floor, ceiling, await _whole_stations(pool, table, floor))
+
+
+async def _whole_stations(pool: Any, table: RestoredTable, floor: int) -> list[tuple[int, str | None]] | None:
+    """the ranges :func:`whole_changes` needs of ``table`` (a versioned table's changed scopes, which name its run
+    markers' scopes), read once; None for a table whose whole changes read none (a stamped table, or no run markers).
+
+    :param pool: the L3 pool, or one connection
+    :ptype pool: Any
+    :param table: the relation
+    :ptype table: RestoredTable
+    :param floor: the range's floor
+    :ptype floor: int
+    :return: the ranges, or None
+    :rtype: list[tuple[int, str | None]] | None
+    """
+    if not table.run_markers or not isinstance(table, VersionedTable):
+        return None
+    return await _stations(pool, table, floor)
+
+
+async def _whole_changes(
+    pool: Any, table: RestoredTable, floor: int, ceiling: int, stations: list[tuple[int, str | None]] | None
+) -> list[NotedChange]:
+    """:func:`whole_changes`, given the ranges :func:`_whole_stations` read: a page's walk shares them, so the scope
+    epochs are read once a page, never once for the whole changes and again for the walk (plan T9b: 102 scope epochs
+    rows read for 51 scopes, now 51).
+
+    :param pool: the L3 pool, or one connection
+    :ptype pool: Any
+    :param table: the relation
+    :ptype table: RestoredTable
+    :param floor: the range's floor
+    :ptype floor: int
+    :param ceiling: the range's ceiling
+    :ptype ceiling: int
+    :param stations: the ranges :func:`_whole_stations` read of ``table``
+    :ptype stations: list[tuple[int, str | None]] | None
+    :return: the whole-table changes, resets first
+    :rtype: list[NotedChange]
+    """
     if not table.run_markers:
         return []
     found = await table_resets(pool, table, floor, ceiling)
     if isinstance(table, VersionedTable):
-        values = [value for _, value in await _stations(pool, table, floor) if value is not None]
+        values = [value for _, value in stations or () if value is not None]
         found.extend(await run_marker_changes(pool, table, values, floor, ceiling))
     return found
 
@@ -489,10 +531,12 @@ async def _whole_in_range(
     platform_schema: str,
     tenant: str | None,
     every: bool,
-) -> bool:
+) -> tuple[bool, tuple[list[tuple[int, str | None]] | None, ...]]:
     """whether any of ``tables`` was reset, or a run of it deleted, in the range under the asked tenant
     (:func:`whole_changes`): a reach no key list names (the notes' whole-table note, until 0.95). A column-tenancy
-    table's change of no one tenant (a reset; a run whose prefix names no tenant) is every tenant's.
+    table's change of no one tenant (a reset; a run whose prefix names no tenant) is every tenant's. With it, the ranges
+    read of each table it looked at (:func:`_whole_stations`), in ``tables``' order, for the walk to take as they are:
+    the scope epochs are read once a page (plan T9b).
 
     :param pool: the L3 pool, or one connection
     :ptype pool: Any
@@ -508,17 +552,21 @@ async def _whole_in_range(
     :ptype tenant: str | None
     :param every: every tenant's
     :ptype every: bool
-    :return: whether one was
-    :rtype: bool
+    :return: whether one was, and the ranges read of each table looked at (None for one whose whole changes read
+        none), stopping where one was
+    :rtype: tuple[bool, tuple[list[tuple[int, str | None]] | None, ...]]
     """
+    read: list[list[tuple[int, str | None]] | None] = []
     for table in tables:
-        for change in await whole_changes(pool, table, floor, ceiling):
+        ranges = await _whole_stations(pool, table, floor)
+        read.append(ranges)
+        for change in await _whole_changes(pool, table, floor, ceiling, ranges):
             if table.tenancy.kind == "column":
                 if every or change.tenant is None or change.tenant == tenant:
-                    return True
-            elif every or tenant_of_relation(table, platform_schema) == tenant:
-                return True
-    return False
+                    return True, tuple(read)
+            elif every or _asker_of_relation(table, platform_schema) == tenant:
+                return True, tuple(read)
+    return False, tuple(read)
 
 
 async def epoch_keys_page(
@@ -570,14 +618,18 @@ async def epoch_keys_page(
         return "notes_unavailable"
     asked = [(each, _asked(each, platform_schema, tenant_token, every_tenant)) for each in relations]
     tables = [(each, filters, moving) for each, (read, filters, moving) in asked if read]
-    whole = cursor is None and await _whole_in_range(
-        pool,
-        [each for each, _, _ in tables],
-        floor,
-        ceiling,
-        platform_schema=platform_schema,
-        tenant=tenant_token,
-        every=every_tenant,
+    whole, read = (
+        await _whole_in_range(
+            pool,
+            [each for each, _, _ in tables],
+            floor,
+            ceiling,
+            platform_schema=platform_schema,
+            tenant=tenant_token,
+            every=every_tenant,
+        )
+        if cursor is None
+        else (False, ())
     )
     keys: list[tuple[str, ...]] = []
     columns: list[dict[str, str | None] | None] = []
@@ -592,9 +644,13 @@ async def epoch_keys_page(
         if cursor.schema not in schemas:
             return "not_covered"
         start = schemas.index(cursor.schema)
-    for each, filters, moving in tables[start:]:
+    for index, (each, filters, moving) in enumerate(tables[start:], start):
         rows_order = _order(each, await _key_types(pool, each))
-        stations = [(slot, scope or "") for slot, scope in await _stations(pool, each, floor)]
+        # the ranges the whole-change check already read of this table (the first page's), else read now: the scope
+        # epochs once a page, never twice (plan T9b)
+        held = read[index] if index < len(read) else None
+        ranges = held if held is not None else await _stations(pool, each, floor)
+        stations = [(slot, scope or "") for slot, scope in ranges]
         at: tuple[int, str] | None = None
         if cursor is not None and cursor.schema == each.schema:
             # a scope or bucket at or past the cursor's: a scope first touched since sorts where it falls

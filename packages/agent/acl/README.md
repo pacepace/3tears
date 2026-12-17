@@ -195,8 +195,8 @@ Exports (see `src/threetears/agent/acl/__init__.py`):
   subclasses. Three collections key on two columns: `(row_scope,
   group_id)` for groups, `(row_scope, assignment_id)` for
   role_assignments, `(group_id, id)` for group_members. Roles key on
-  `role_id`, and namespaces on `namespace_id` alone, with their
-  `row_scope` an ordinary column.
+  `role_id` and namespaces on `namespace_id` alone; a namespace's
+  `row_scope` is an ordinary column.
 - The tables are created by this package's own migrations
   (`threetears.agent.acl.migrations.register(runner)`).
 - `CollectionMembershipLoader`, `CollectionGrantLoader` -- concrete

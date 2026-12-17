@@ -63,8 +63,8 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 
-from threetears.enforcement.common import Violation, iter_python_files, parse_python_file, relative_posix_path
-from threetears.enforcement.dict_state_detection.call_scope import call_scoped_classes
+from threetears.enforcement.common import Violation, relative_posix_path
+from threetears.enforcement.dict_state_detection.walked import WalkedTrees
 from threetears.enforcement.dict_state_detection.config import DictStateAllowlistEntry
 
 __all__ = ["find_mutated_state_violations", "find_stale_immutable_debts", "is_non_serving", "without_call_scoped"]
@@ -710,6 +710,7 @@ def find_mutated_state_violations(
     *,
     widened: bool = False,
     non_serving: tuple[Path, ...] = (),
+    walked: WalkedTrees | None = None,
 ) -> list[Violation]:
     """every change in place of an object's dict or set state outside ``__init__`` under ``roots``.
 
@@ -723,29 +724,27 @@ def find_mutated_state_violations(
     :param non_serving: roots that are not serving code (:attr:`DictStateConfig.non_serving_roots`): no site under one
         is reported, though their modules still count as places a class is built or kept
     :ptype non_serving: tuple[Path, ...]
+    :param walked: the run's parse of ``roots``, shared with its other walks (one is made when not given)
+    :ptype walked: WalkedTrees | None
     :return: the violations, root-major, then file, then line
     :rtype: list[Violation]
+    :raises ValueError: ``walked`` is a parse of other roots
     """
     _ = repo_root
+    trees = _walked(roots, walked)
     rules = _WIDE if widened else _NARROW
-    parsed: list[tuple[Path, ast.Module]] = []
-    for root in roots:
-        modules = [root] if root.is_file() else list(iter_python_files(root))
-        for module_path in modules:
-            tree = parse_python_file(module_path)
-            if tree is not None:
-                parsed.append((module_path, tree))
     violations: list[Violation] = []
-    for module_path, tree in parsed:
+    for _root, module_path, tree in trees.modules:
         if not is_non_serving(module_path, non_serving):
             violations.extend(_scan_module(tree, module_path, rules))
-    if not widened:
-        return violations
-    scoped = call_scoped_classes(tree for _, tree in parsed)
-    return [violation for violation in violations if not _call_scoped(violation.symbol, scoped)]
+    if widened:
+        violations = [violation for violation in violations if not _call_scoped(violation.symbol, trees.call_scoped)]
+    return violations
 
 
-def without_call_scoped(violations: list[Violation], roots: tuple[Path, ...]) -> list[Violation]:
+def without_call_scoped(
+    violations: list[Violation], roots: tuple[Path, ...], walked: WalkedTrees | None = None
+) -> list[Violation]:
     """``violations`` less those on the state of a call-scoped class (decided across every module under ``roots``):
     an object that lives and dies inside one call is no persistent state, whatever it starts with.
 
@@ -753,19 +752,32 @@ def without_call_scoped(violations: list[Violation], roots: tuple[Path, ...]) ->
     :ptype violations: list[Violation]
     :param roots: the trees a class's uses are looked for in
     :ptype roots: tuple[Path, ...]
+    :param walked: the run's parse of ``roots``, shared with its other walks (one is made when not given)
+    :ptype walked: WalkedTrees | None
     :return: the violations left
     :rtype: list[Violation]
+    :raises ValueError: ``walked`` is a parse of other roots
     """
-    if not violations:
-        return violations
-    trees: list[ast.Module] = []
-    for root in roots:
-        for module_path in [root] if root.is_file() else list(iter_python_files(root)):
-            tree = parse_python_file(module_path)
-            if tree is not None:
-                trees.append(tree)
-    scoped = call_scoped_classes(trees)
-    return [violation for violation in violations if not _call_scoped(violation.symbol, scoped)]
+    trees = _walked(roots, walked)
+    if violations:
+        violations = [violation for violation in violations if not _call_scoped(violation.symbol, trees.call_scoped)]
+    return violations
+
+
+def _walked(roots: tuple[Path, ...], walked: WalkedTrees | None) -> WalkedTrees:
+    """``walked``, or a parse of ``roots`` of this call's own when none is shared.
+
+    :param roots: the trees the caller walks
+    :ptype roots: tuple[Path, ...]
+    :param walked: the run's shared parse, if any
+    :ptype walked: WalkedTrees | None
+    :return: a parse of ``roots``
+    :rtype: WalkedTrees
+    :raises ValueError: ``walked`` is a parse of other roots (its answers would be about the wrong trees)
+    """
+    if walked is not None and walked.roots != roots:
+        raise ValueError(f"walked parses {walked.roots}, not {roots}")
+    return walked if walked is not None else WalkedTrees(roots)
 
 
 def _call_scoped(symbol: str, scoped: frozenset[str]) -> bool:
@@ -789,6 +801,7 @@ def find_stale_immutable_debts(
     *,
     widened: bool = False,
     non_serving: tuple[Path, ...] = (),
+    walked: WalkedTrees | None = None,
 ) -> list[Violation]:
     """each tracked change in place that no longer happens: the redesign landed, so the entry goes.
 
@@ -802,14 +815,19 @@ def find_stale_immutable_debts(
     :ptype widened: bool
     :param non_serving: the roots that are not serving code (see :func:`find_mutated_state_violations`)
     :ptype non_serving: tuple[Path, ...]
+    :param walked: the run's parse of ``roots``, shared with its other walks (one is made when not given)
+    :ptype walked: WalkedTrees | None
     :return: one violation a stale entry
     :rtype: list[Violation]
+    :raises ValueError: ``walked`` is a parse of other roots
     """
     if not debts:
         return []
     real = {
         (relative_posix_path(violation.file, repo_root), violation.symbol)
-        for violation in find_mutated_state_violations(roots, repo_root, widened=widened, non_serving=non_serving)
+        for violation in find_mutated_state_violations(
+            roots, repo_root, widened=widened, non_serving=non_serving, walked=walked
+        )
     }
     return [
         Violation(

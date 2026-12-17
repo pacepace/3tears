@@ -92,6 +92,12 @@ its source to raise the log's ``max_bytes`` to the bound the source declares (ne
 rollups (``EpochGenerationSource.raise_bound(rollups=True)``). Never before the anchor, so a log with rollups on always
 holds one.
 
+**How far the log aged out, published** (plan 2 T7b, the owner's ruling). A listed table's records are appended
+kept (``Nats-TTL: never``) until its durable list holds them, so a kept record can hold the log's front while the
+records after it age out. At each mark the owner publishes N, the oldest record the log holds that is not kept, less
+one (``EpochGenerationSource.publish_aged_out_through``), and every reader judges age by it
+(``ChangeLogState.held_from``). Nothing is read on a log that keeps no records.
+
 **The fill, on the keeper's timer.** At each mark the owner calls its source's ``observe_change_log_fill``: one
 ``STREAM.INFO`` every 30 s sets ``threetears_epoch_changes_fill_ratio`` and its WARNING at 75 %, with no Prometheus
 scrape needed.
@@ -101,6 +107,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from bisect import bisect_left
 from collections.abc import AsyncIterable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
@@ -282,6 +289,17 @@ class _ChangeLogKeeping(Protocol):
         """
         ...
 
+    async def oldest_held(self, seq: int) -> EpochChange | None:
+        """the first record the log holds at or after ``seq`` under its current incarnation, of whichever table.
+
+        :param seq: the sequence to look from
+        :ptype seq: int
+        :return: the record, or ``None`` when the log holds none from ``seq`` on
+        :rtype: EpochChange | None
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        ...
+
     async def label_cleanup_floor(self, floor: int) -> ChangeLogState:
         """publish the restore window's cleanup floor F in the log's state, for its current incarnation.
 
@@ -428,6 +446,21 @@ class _ChangeLogKeeping(Protocol):
         ...
 
 
+@runtime_checkable
+class _AgedOutPublishing(Protocol):
+    """a log source that publishes how far the log has aged out (:class:`threetears.epoch.EpochGenerationSource`): one
+    built before it publishes none, and every reader judges age by the log's front, as before."""
+
+    async def publish_aged_out_through(self) -> int | None:
+        """publish N where it moved; nothing on a log that keeps no records.
+
+        :return: N as published, or None
+        :rtype: int | None
+        :raises GenerationUnavailableError: when the log cannot be read or updated
+        """
+        ...
+
+
 class _Pool(Protocol):
     """what the keeper needs of the L3 pool (an ``asyncpg.Pool`` is one)."""
 
@@ -463,7 +496,7 @@ class ScrubPass:
     :ivar others: records skipped: another database's. The log's owner reads and skips them; a keeper beside never reads
         them, and counts the range's records not of its tables
     :ivar margin_violations: records after a keeper mark whose lowest stamp (``s_min``) is below the mark's restore
-        floor X: a restore from that mark would miss part of them (:meth:`LogKeeper._check_margins`)
+        floor X: a restore from that mark would miss part of them (:meth:`LogKeeper.check_margins`)
     """
 
     checked: int = 0
@@ -528,6 +561,71 @@ def _x(mark: _Mark) -> int:
     :rtype: int
     """
     return restore_floor(int(mark.at.timestamp() * 1000))
+
+
+def _record_name(table: str) -> tuple[str | None, str]:
+    """a record's table as ``(schema, table)``: a name qualified ``schema.table`` (a table of a second schema of the
+    database, as :class:`~threetears.core.data.migrations.stamp_tables.StampingTable` ``schema`` names it) names its
+    schema; a bare name names none.
+
+    :param table: the table the record names
+    :ptype table: str
+    :return: its schema (None for a bare name) and its bare name
+    :rtype: tuple[str | None, str]
+    """
+    schema, dot, name = table.partition(".")
+    return (schema, name) if dot else (None, table)
+
+
+def _restorable(tables: Sequence[RestoredTable]) -> set[tuple[str | None, str]]:
+    """the record names (:func:`_record_name`) of the tables a restore reads back: each declared table under its own
+    schema; and bare, every declared table's name. A bare record names no schema, so it can be judged by its name
+    alone: writers of the keeper's own schema, of a schema tenancy and of a second schema reached on its own
+    connection all name their table bare, and a restore names every record bare.
+
+    WHY every declared name counts bare (2026-12-10, cobalt dev): counting a bare name only for the keeper's own
+    schema and schema tenancies reported 4,600 bare ``audit_events`` records in one scrub, a table declared stamped in
+    ``aibots_audit`` whose writer names it bare.
+
+    WHY by schema and table (2026-12-10, cobalt dev): the catalog names each declared table bare and its schema apart
+    (``restored_tables``), while a record of a table in a second schema names it qualified. Compared by bare name alone,
+    ``aibots_audit.audit_events``, declared stamped, was reported as a table a restore cannot read back on every scrub;
+    and a declaration in one schema would have excused a record of the same name in another.
+
+    :param tables: the declared tables (``restored_tables``)
+    :ptype tables: Sequence[RestoredTable]
+    :return: the names
+    :rtype: set[tuple[str | None, str]]
+    """
+    names: set[tuple[str | None, str]] = {(table.schema, table.table) for table in tables}
+    names.update((None, table.table) for table in tables)
+    return names
+
+
+def _below_floor(records: Sequence[EpochChange], marks: Sequence[_Mark]) -> list[tuple[EpochChange, int, _Mark, int]]:
+    """the stamped records whose ``s_min`` is below the restore floor X of the newest mark before them, each with its
+    ``s_min``, that mark and its X. A record before every mark, or naming no ``s_min``, is judged by none.
+
+    WHY by bisect (2026-12-10, cobalt dev): each record's newest mark before it was found by a list built over every
+    mark, about 1,000 records x 600 marks = 600,000 comparisons a catch-up pass on the serving loop. The marks come in
+    position order (seq, then id), so the newest before a record is the one just left of where its position would go
+    among them: the same mark, its id the tiebreak of two at one position, in about 10 comparisons a record.
+
+    :param records: the records
+    :ptype records: Sequence[EpochChange]
+    :param marks: the marks, in position order (``_MARKS_ORDER``)
+    :ptype marks: Sequence[_Mark]
+    :return: the violations, in the records' order
+    :rtype: list[tuple[EpochChange, int, _Mark, int]]
+    """
+    positions = [mark.seq for mark in marks]
+    found: list[tuple[EpochChange, int, _Mark, int]] = []
+    for record in records:
+        at = bisect_left(positions, _seq(record))
+        s_min = record.s_min
+        if at and s_min is not None and s_min < _x(marks[at - 1]):
+            found.append((record, s_min, marks[at - 1], _x(marks[at - 1])))
+    return found
 
 
 def _bytes(change: NotedChange) -> int:
@@ -946,6 +1044,10 @@ class LogKeeper:
         await self.keep_window_marks(state)
         if self._keeps_log:
             await self._publish_floor(state)
+            if isinstance(self._log, _AgedOutPublishing):
+                # WHY (the owner's ruling): a kept record holds the log's front, so readers judge age by the
+                # number published here (ChangeLogState.held_from). Nothing read on a log that keeps no records
+                await self._log.publish_aged_out_through()
             # WHY here: the fill gauge and its 75 % WARNING were set only when Prometheus scraped the hub; on the mark's
             # timer they need no scrape.
             # One STREAM.INFO a mark (30 s), the observation's own read
@@ -990,25 +1092,50 @@ class LogKeeper:
         )
         return swept.deleted
 
-    async def marks_past(self, incarnation: str, floor: int | None) -> list[dict[str, Any]]:
-        """the marks of the log ``incarnation`` names past the position ``floor``, in position order: a page at a time
-        through the marks' position index.
+    async def marks_past(
+        self, incarnation: str, floor: int | None, *, below: int | None = None, anchored: bool = False
+    ) -> list[dict[str, Any]]:
+        """the marks of the log ``incarnation`` names past the position ``floor`` (and before ``below``), in position
+        order: a page at a time through the marks' position index. ``anchored``, the newest mark at or before ``floor``
+        first, from the same index (one row, newest first, as :meth:`keep_window_marks` finds its anchor).
 
         :param incarnation: the log's incarnation
         :ptype incarnation: str
         :param floor: the position the marks are past; every mark when None
         :ptype floor: int | None
+        :param below: the position the marks are before; no bound when None
+        :ptype below: int | None
+        :param anchored: also the newest mark at or before ``floor``, first
+        :ptype anchored: bool
         :return: the marks (``seq``, ``at``, ``id``)
         :rtype: list[dict[str, Any]]
         """
-        return await keyset_rows(
+        start = -1 if floor is None else floor
+        anchor: list[dict[str, Any]] = []
+        if anchored:
+            newest = await keyset_page(
+                self._pool,
+                self._marks_table,
+                columns=("seq", "at", "id"),
+                by={"log_incarnation": incarnation},
+                order=_MARKS_NEWEST,
+                limit=1,
+                # seq < floor + 1: the statement keep_window_marks' anchor sends, its plan proven on the same index
+                where=[Fragment('t."seq" < $1', (start + 1,))],
+            )
+            anchor = newest.rows[:1]
+        bounds = [Fragment('t."seq" > $1', (start,))]
+        if below is not None:
+            bounds.append(Fragment('t."seq" < $1', (below,)))
+        past = await keyset_rows(
             self._pool,
             self._marks_table,
             columns=("seq", "at", "id"),
             by={"log_incarnation": incarnation},
             order=_MARKS_ORDER,
-            where=[Fragment('t."seq" > $1', (-1 if floor is None else floor,))],
+            where=bounds,
         )
+        return [*anchor, *past]
 
     async def keep_window_marks(self, state: ChangeLogState) -> int:
         """drop only the marks no restore of the log's window could need: those older than the window's anchor.
@@ -1372,16 +1499,16 @@ class LogKeeper:
             # the range's other records, counted, never read (a sequence a reset's rollup removed counts among them)
             others = max(0, end - start - len(records))
         result = ScrubPass(checked=len(records), position=_token(incarnation, end), others=others)
-        result.margin_violations = await self._check_margins(incarnation, records)
-        restorable = {table.table for table in await restored_tables(self._pool)} if records else set()
+        result.margin_violations = await self.check_margins(incarnation, records)
+        restorable = _restorable(await restored_tables(self._pool)) if records else set()
         for record in records:
-            if record.table in restorable:
+            if _record_name(record.table) in restorable:
                 continue
             result.missing += 1
             _MISSING.labels(table=record.table).inc()
             log.error(
                 "a record the change log holds is of a table a restore cannot read back (no versioned or stamped table "
-                "of the name carries an epoch): a restore after a NATS loss would not put it back",
+                "of the name in its schema carries an epoch): a restore after a NATS loss would not put it back",
                 extra={"extra_data": {"table": record.table, "epoch": record.token}},
             )
         if self._scrubbed is began:
@@ -1391,7 +1518,7 @@ class LogKeeper:
         _SCRUB_BEHIND.set(max(0, state.last_seq - end))
         return result
 
-    async def _check_margins(self, incarnation: str, records: Sequence[EpochChange]) -> int:
+    async def check_margins(self, incarnation: str, records: Sequence[EpochChange]) -> int:
         """the records after a keeper mark whose lowest stamp is below that mark's restore floor X: each is said at
         ERROR with its table, scopes and epochs, and counted (``threetears_restore_margin_violations_total``).
 
@@ -1409,22 +1536,10 @@ class LogKeeper:
         :rtype: int
         """
         stamped = [record for record in records if record.s_min is not None]
-        if not stamped:
-            return 0
-        marks = await self._marks_of(incarnation)
-        violations = 0
-        for record in stamped:
-            seq = _seq(record)
-            before = [mark for mark in marks if mark.seq < seq]
-            if not before:
-                continue
-            mark = before[-1]
-            floor = _x(mark)
-            s_min = record.s_min
-            assert s_min is not None  # narrow: filtered above
-            if s_min >= floor:
-                continue
-            violations += 1
+        seqs = [_seq(record) for record in stamped]
+        marks = await self.marks_around(incarnation, min(seqs), max(seqs)) if stamped else []
+        found = _below_floor(stamped, marks)
+        for record, s_min, mark, floor in found:
             _MARGIN_VIOLATIONS.labels(table=record.table).inc()
             log.error(
                 "a change-log record after a keeper mark carries a stamp below the mark's restore floor: a restore from "
@@ -1444,7 +1559,33 @@ class LogKeeper:
                     }
                 },
             )
-        return violations
+        return len(found)
+
+    async def marks_around(self, incarnation: str, first: int, last: int) -> list[_Mark]:
+        """the marks a batch of records from ``first`` to ``last`` is judged against, in position order: the newest
+        mark before ``first`` and every mark from ``first`` to before ``last``. The newest mark before any record of
+        the batch is among them.
+
+        WHY two keyed reads, never every mark of the log (2026-12-10, cobalt dev): ``check_margins`` read every mark of
+        the incarnation each pass (600 and more, one every 30 s across the log's window) and compared each of up to
+        1,000 records with all of them, about 600,000 comparisons on the serving loop a catch-up pass, a 0.05 to 0.08 s
+        stall once a minute. Both reads go by the marks' position index, key ``(log_incarnation, seq)``: the anchor
+        reads one row and the one past it its page asks (``seq < first``, newest first, limit 1, as
+        ``keep_window_marks``' anchor read does); the range reads only the marks written while the batch's records were
+        (``first <= seq < last``): at one mark every 30 s, a handful for a catch-up batch, one or none at the head.
+        Neither grows with the log's window. Both are :meth:`marks_past`'s (``anchored``), the index's declared read.
+
+        :param incarnation: the log's incarnation
+        :ptype incarnation: str
+        :param first: the batch's first record's position
+        :ptype first: int
+        :param last: the batch's last record's position
+        :ptype last: int
+        :return: the marks
+        :rtype: list[_Mark]
+        """
+        rows = await self.marks_past(incarnation, first - 1, below=last, anchored=True)
+        return [_Mark(incarnation=incarnation, seq=int(row["seq"]), at=row["at"]) for row in rows]
 
     async def _epochs_between(self, start: int, end: int) -> list[EpochChange]:
         """the records the log holds after ``start`` up to ``end``, read :data:`_SCRUB_READS_AT_ONCE` at a time.

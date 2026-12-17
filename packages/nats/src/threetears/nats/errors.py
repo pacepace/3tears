@@ -12,6 +12,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 __all__ = [
+    "ChangeLogKeyMovedError",
     "ChangeLogUpdateRefusedError",
     "KvBucketNotFoundError",
     "KvConfigMismatch",
@@ -35,6 +36,7 @@ __all__ = [
     "PayloadTooLargeError",
     "PublishError",
     "PublishTimeoutError",
+    "ReadWindowWaitError",
     "RequestBusyError",
     "RequestError",
     "RequestFailedError",
@@ -313,6 +315,11 @@ class KvError(NatsClientError):
     server_error_code: int | None = None
 
 
+class ReadWindowWaitError(KvError):
+    """raised when a change log read waited too long for a read window on its connection
+    (:mod:`threetears.nats.read_windows`): the reads ahead of it are not moving, said rather than waited on."""
+
+
 class KvReadRefusedError(KvError):
     """raised when the server refused this connection a read: its grant does not name the subject.
 
@@ -428,6 +435,34 @@ class KvRollupRefusedError(KvError):
         self.bucket = bucket
 
 
+class ChangeLogKeyMovedError(KvError):
+    """raised when a change log refuses an append that named its key's last record
+    (``Nats-Expected-Last-Subject-Sequence``) and the key's last record is another: another writer appended to the key
+    first, or the record named left the log (aged out, or removed once listed). Nothing is stored; the writer reads
+    the key's last record again, by key, and appends naming it (plan 2 T7b, option B: each record names its key's
+    previous one, so a reader notices a record that went missing, whoever wrote it).
+
+    :ivar bucket: the fully-qualified bucket name
+    :ivar key: the key the append was refused under
+    """
+
+    def __init__(self, message: str, *, bucket: str, key: str) -> None:
+        """build the error, carrying the bucket's name and the key on the instance.
+
+        :param message: human-readable explanation, naming the server's own description
+        :ptype message: str
+        :param bucket: the fully-qualified bucket name
+        :ptype bucket: str
+        :param key: the key the append was refused under
+        :ptype key: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.bucket = bucket
+        self.key = key
+
+
 class ChangeLogUpdateRefusedError(KvError):
     """raised when the change log's owner updates its stream in place (``$JS.API.STREAM.UPDATE.<stream>``) and nothing
     answers: the shape a request the connection is not granted takes, since the server never answers one. The owner
@@ -487,20 +522,29 @@ class KvValueTooLargeError(KvError):
     the same value is refused every time, so the remedy is a smaller value or a larger limit.
 
     :ivar bucket: the fully-qualified bucket name
+    :ivar size: the refused value's bytes, when the refusal measured it (``None`` otherwise)
+    :ivar limit: the limit it passed, when known: the broker's advertised ``max_payload`` for a client-side refusal;
+        ``None`` for a server's ``max_msg_size`` refusal, which does not say it
     """
 
-    def __init__(self, message: str, *, bucket: str) -> None:
-        """build the error, carrying the bucket's name on the instance.
+    def __init__(self, message: str, *, bucket: str, size: int | None = None, limit: int | None = None) -> None:
+        """build the error, carrying the bucket's name, and the size and limit when known, on the instance.
 
         :param message: human-readable explanation
         :ptype message: str
         :param bucket: the fully-qualified bucket name
         :ptype bucket: str
+        :param size: the refused value's bytes, when measured
+        :ptype size: int | None
+        :param limit: the limit it passed, when known
+        :ptype limit: int | None
         :return: nothing
         :rtype: None
         """
         super().__init__(message)
         self.bucket = bucket
+        self.size = size
+        self.limit = limit
 
 
 class ObjectStoreError(NatsClientError):
