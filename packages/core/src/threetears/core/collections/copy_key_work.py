@@ -138,9 +138,6 @@ __all__ = [
     "HEAR_NONE",
     "HEAR_OWN",
     "HEAR_WHOLE",
-    "restaged_answer",
-    "restaged_job",
-    "restaged_of",
     "row_scope_counts",
     "stage_cut",
     "staged_of",
@@ -164,6 +161,9 @@ _EPOCH: Final = "__epoch"
 
 #: a key's scope column, beside its key columns
 _SCOPE: Final = "__scope"
+#: how a pair heard with no epoch is spelled when it is matched against the stage's (:func:`_pair_texts`): no epoch
+#: is ever spelled so (epochs are ``incarnation:count``)
+_NO_EPOCH_TEXT: Final = "\x00no epoch"
 
 #: a pair's key's position among a pass's keys
 _AT: Final = "__at"
@@ -590,11 +590,17 @@ def taken_of(
     staged: Any,
     held: Any,
     bar: str | None,
-) -> tuple[Any, Any, Any, int, bool]:
+) -> tuple[Any, Any, Any, int, bool, Any, Any]:
     """a pass's keys of one table from its batches heard (joined): each key at each epoch once, those of a scope a
     write holds left pending (when the key names its scope), and for a table that opts in to delta files, every epoch
     a key was staged from by an earlier pass beside the new ones, so its row is merged again from every change not yet
     applied.
+
+    Which pairs and keys the stage holds already is said beside them, so the pass adds to the stage's bookkeeping only
+    what is new: a key at an epoch it was not staged at, a key not staged before. Why (2026-12-18): a top-up added
+    every pair and scope of a key staged again beside the ones the stage held, three passes of one moving state holding
+    3,000 keys as 9,000 scope rows and 18,000 keys at epochs; working the stage out whole again each pass instead cost
+    the stage's size, not the change's.
 
     :param key: the table's key columns
     :ptype key: Sequence[str]
@@ -611,9 +617,9 @@ def taken_of(
     :param bar: the table's generation read before the pass's stamp; None for none
     :ptype bar: str | None
     :return: the keys (each once, in key order), the pairs (each key at each epoch, ``__at`` its key's position, in
-        that order), the pairs left pending (None for none), how many keys they hold, and whether some were heard past
-        ``bar``
-    :rtype: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, int, bool]
+        that order), the pairs left pending (None for none), how many keys they hold, whether some were heard past
+        ``bar``, per pair whether the stage lacks it, and per key whether the stage lacks it (numpy flags)
+    :rtype: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, int, bool, numpy.ndarray, numpy.ndarray]
     """
     key = list(key)
     rows = distinct_keys(heard, [*key, _EPOCH])
@@ -634,7 +640,8 @@ def taken_of(
         rows = rows.filter(pa.array(~later))
         left_keys += distinct_keys(late, key).num_rows
         left = late if left is None else pa.concat_tables([left, late])
-    if staged is not None and staged.num_rows and rows.num_rows:
+    known = staged is not None and staged.num_rows > 0
+    if known and rows.num_rows:
         # a key heard again at an epoch an earlier pass staged it at (its row broadcast and its epoch's record, one
         # before the pass and one after) is staged already: read again, it was read twice for one change (the live
         # refresh test, 2 runs in 6, 2026-11-24). Each record's keys are read once; a key heard with no epoch has none
@@ -651,7 +658,28 @@ def taken_of(
     keys = distinct_keys(rows, key).sort_by([(column, "ascending") for column in key])
     positions = pc.index_in(joined_key_texts(rows, key), value_set=joined_key_texts(keys, key)).cast(pa.int64())
     pairs = rows.append_column(_AT, positions).sort_by([(_AT, "ascending")])
-    return keys, pairs, left, left_keys, held_later
+    if known and pairs.num_rows:
+        fresh_pairs = ~_flags_in(_pair_texts(pairs, key), _pair_texts(staged, key))
+        fresh_keys = ~_flags_in(joined_key_texts(keys, key), joined_key_texts(staged, key))
+    else:
+        fresh_pairs = np.ones(pairs.num_rows, dtype=bool)
+        fresh_keys = np.ones(keys.num_rows, dtype=bool)
+    return keys, pairs, left, left_keys, held_later, fresh_pairs, fresh_keys
+
+
+def _pair_texts(rows: Any, key: Sequence[str]) -> Any:
+    """each key at its epoch as one text, a key heard with no epoch spelled as such (never null), so a pair the stage
+    holds is matched whether or not its epoch is known.
+
+    :param rows: keys at their epochs (key columns as text, ``__epoch``)
+    :ptype rows: pyarrow.Table
+    :param key: the key columns
+    :ptype key: Sequence[str]
+    :return: one text a row
+    :rtype: pyarrow.Array
+    """
+    epochs = pc.fill_null(rows.column(_EPOCH), _NO_EPOCH_TEXT)
+    return joined_key_texts(rows.select(list(key)).append_column(_EPOCH, epochs), [*key, _EPOCH])
 
 
 def taken_job(
@@ -662,7 +690,7 @@ def taken_job(
     staged: bytes,
     held: tuple[str, ...] | None,
     bar: str | None,
-) -> tuple[bytes, bytes, bytes, int, bool]:
+) -> tuple[bytes, bytes, bytes, int, bool, bytes, bytes]:
     """:func:`taken_of`: the worker's job.
 
     :param key: the table's key columns
@@ -680,27 +708,45 @@ def taken_job(
     :param bar: the table's generation read before the pass's stamp; None for none
     :ptype bar: str | None
     :return: the keys and the pairs, IPC; the pairs left pending, IPC (empty for none); their keys' count; whether
-        some were heard past ``bar``
-    :rtype: tuple[bytes, bytes, bytes, int, bool]
+        some were heard past ``bar``; the flags of the pairs and of the keys the stage lacks, as bytes
+    :rtype: tuple[bytes, bytes, bytes, int, bool, bytes, bytes]
     """
     _one_cpu()
     among = None if held is None else pa.array(held, pa.string())
-    keys, pairs, left, left_keys, later = taken_of(
+    keys, pairs, left, left_keys, later, fresh_pairs, fresh_keys = taken_of(
         key, scope_at, delta_files, from_ipc(heard), from_ipc(staged) if staged else None, among, bar
     )
-    return ipc_bytes(keys), ipc_bytes(pairs), b"" if left is None else ipc_bytes(left), left_keys, later
+    return (
+        ipc_bytes(keys),
+        ipc_bytes(pairs),
+        b"" if left is None else ipc_bytes(left),
+        left_keys,
+        later,
+        fresh_pairs.tobytes(),
+        fresh_keys.tobytes(),
+    )
 
 
-def taken_answer(answer: tuple[bytes, bytes, bytes, int, bool]) -> tuple[Any, Any, Any, int, bool]:
+def taken_answer(
+    answer: tuple[bytes, bytes, bytes, int, bool, bytes, bytes],
+) -> tuple[Any, Any, Any, int, bool, Any, Any]:
     """:func:`taken_job`'s answer read back.
 
     :param answer: the answer
-    :ptype answer: tuple[bytes, bytes, bytes, int, bool]
+    :ptype answer: tuple[bytes, bytes, bytes, int, bool, bytes, bytes]
     :return: as :func:`taken_of`
-    :rtype: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, int, bool]
+    :rtype: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, int, bool, numpy.ndarray, numpy.ndarray]
     """
-    keys, pairs, left, left_keys, later = answer
-    return from_ipc(keys), from_ipc(pairs), from_ipc(left) if left else None, left_keys, later
+    keys, pairs, left, left_keys, later, fresh_pairs, fresh_keys = answer
+    return (
+        from_ipc(keys),
+        from_ipc(pairs),
+        from_ipc(left) if left else None,
+        left_keys,
+        later,
+        np.frombuffer(fresh_pairs, dtype=bool).copy(),
+        np.frombuffer(fresh_keys, dtype=bool).copy(),
+    )
 
 
 def under_of(key: Sequence[str], rows: Any, prefixes: Sequence[Sequence[tuple[str, str]]]) -> Any:
@@ -2684,9 +2730,17 @@ def merged_answer(
     )
 
 
-def stage_cut(key: Sequence[str], keys: Any, pairs: Any, staged: Any, left_out: Any) -> tuple[Any, Any, Any]:
+def stage_cut(
+    key: Sequence[str],
+    keys: Any,
+    pairs: Any,
+    staged: Any,
+    left_out: Any,
+    fresh_pairs: Any = None,
+) -> tuple[Any, Any, Any]:
     """a pass's take cut by which keys were staged and which left out: filters, each a copy of the rows kept (memory,
-    no judgment a value), each table whole (its chunks combined).
+    no judgment a value), each table whole (its chunks combined). Of the staged pairs, only those the stage lacked are
+    kept (:func:`taken_of`'s flags): the stage's bookkeeping grows by the change, never again by what it holds.
 
     :param key: the table's key columns
     :ptype key: Sequence[str]
@@ -2698,12 +2752,16 @@ def stage_cut(key: Sequence[str], keys: Any, pairs: Any, staged: Any, left_out: 
     :ptype staged: numpy.ndarray
     :param left_out: per key of the take, whether it was left pending for a held scope a row of it is of
     :ptype left_out: numpy.ndarray
-    :return: the staged keys at their epochs, the keys at their epochs left pending (None for none), the staged keys
+    :param fresh_pairs: per pair, whether the stage lacked it; None for every one
+    :ptype fresh_pairs: numpy.ndarray | None
+    :return: the staged keys at their epochs the stage lacked, the keys at their epochs left pending (None for none),
+        the staged keys
     :rtype: tuple[pyarrow.Table, pyarrow.Table | None, pyarrow.Table]
     """
     heard = [*key, _EPOCH]
     at = np.asarray(pairs.column(_AT).to_numpy(), dtype=np.int64)
-    kept_pairs = pairs.filter(pa.array(staged[at])).select(heard).combine_chunks()
+    new_pairs = staged[at] if fresh_pairs is None else staged[at] & fresh_pairs
+    kept_pairs = pairs.filter(pa.array(new_pairs)).select(heard).combine_chunks()
     late = pairs.filter(pa.array(left_out[at])).select(heard).combine_chunks() if left_out.any() else None
     return kept_pairs, late if late is not None and late.num_rows else None, keys.filter(pa.array(staged))
 
@@ -2749,6 +2807,8 @@ def staged_of(
     staged: Any,
     left_out: Any,
     row_scopes: Any,
+    fresh_pairs: Any = None,
+    fresh_keys: Any = None,
 ) -> tuple[Any, Any, tuple[str | None, ...], Any, int]:
     """one table's keyed stage of a pass, cut from its take by which keys were staged and which left out
     (:func:`stage_cut`), with each staged key's scope (:func:`_staged_scopes_of`).
@@ -2768,14 +2828,19 @@ def staged_of(
     :param left_out: per key of the take, whether it was left pending for a held scope a row of it is of
     :ptype left_out: numpy.ndarray
     :param row_scopes: for a table whose scope is in its rows, the staged keys with their rows' scopes (key columns,
-        ``__scope``), joined; None otherwise
+        ``__scope``), joined, those the stage holds already left out; None otherwise
     :ptype row_scopes: pyarrow.Table | None
-    :return: the staged keys at their epochs, the staged keys with their scopes, the distinct scopes, the keys at
-        their epochs left pending (None for none), and how many keys they are
+    :param fresh_pairs: per pair, whether the stage lacked it; None for every one
+    :ptype fresh_pairs: numpy.ndarray | None
+    :param fresh_keys: per key, whether the stage lacked it; None for every one
+    :ptype fresh_keys: numpy.ndarray | None
+    :return: the staged keys at their epochs the stage lacked, the staged keys with their scopes the stage lacked, the
+        distinct scopes of every key staged, the keys at their epochs left pending (None for none), and how many keys
+        they are
     :rtype: tuple[pyarrow.Table, pyarrow.Table, tuple[str | None, ...], pyarrow.Table | None, int]
     """
     key = list(key)
-    kept_pairs, late, kept = stage_cut(key, keys, pairs, staged, left_out)
+    kept_pairs, late, kept = stage_cut(key, keys, pairs, staged, left_out, fresh_pairs)
     if scope_at is not None:
         column, scope_set = _staged_scopes_of(scope_at[0], kept.column(key[scope_at[1]]))
         scopes = kept.append_column(_SCOPE, column)
@@ -2785,6 +2850,10 @@ def staged_of(
     else:
         scopes = kept.append_column(_SCOPE, pa.nulls(kept.num_rows, pa.string()))
         scope_set = (None,) if kept.num_rows else ()
+    if fresh_keys is not None and not row_scoped:
+        # a key the stage holds already holds its scope there (its key, or none, names it): its row is staged again,
+        # never its scope
+        scopes = scopes.filter(pa.array(fresh_keys[staged]))
     return kept_pairs, scopes.select([*key, _SCOPE]).combine_chunks(), scope_set, late, int(left_out.sum())
 
 
@@ -2902,56 +2971,6 @@ def without_keys_answer(
     """
     back, kept, scopes, scope_set, back_scopes, back_set = answer
     return from_ipc(back), from_ipc(kept), _table_or_none(scopes), scope_set, _table_or_none(back_scopes), back_set
-
-
-def restaged_of(key: Sequence[str], heard: Any, scopes: Any) -> tuple[Any, Any]:
-    """a keyed stage's bookkeeping, earlier passes' and this one's joined, holding each key at each epoch once and each
-    key with each scope once: a pass that tops a kept stage up stages a key heard again anew, merged from every epoch
-    it was staged from (:func:`taken_of`), so its earlier epochs and its scope come again beside the ones the stage
-    already held; its row in the rows stage replaces the earlier one. Joined as they were, three passes of one moving
-    state held 3,000 keys as 9,000 scope rows and 18,000 keys at epochs (2026-12-18), counted against the kept stage's
-    bound as that many keys.
-
-    :param key: the table's key columns
-    :ptype key: Sequence[str]
-    :param heard: the stage's keys at their epochs, joined (key columns as text, ``__epoch``)
-    :ptype heard: pyarrow.Table
-    :param scopes: the stage's keys with their scopes, joined (key columns as text, ``__scope``)
-    :ptype scopes: pyarrow.Table
-    :return: each key at each epoch once, and each key with each scope once
-    :rtype: tuple[pyarrow.Table, pyarrow.Table]
-    """
-    key = list(key)
-    return distinct_keys(heard, [*key, _EPOCH]), distinct_keys(scopes, [*key, _SCOPE])
-
-
-def restaged_job(key: tuple[str, ...], heard: bytes, scopes: bytes) -> tuple[bytes, bytes]:
-    """:func:`restaged_of`: the worker's job.
-
-    :param key: the table's key columns
-    :ptype key: tuple[str, ...]
-    :param heard: the stage's keys at their epochs, IPC
-    :ptype heard: bytes
-    :param scopes: the stage's keys with their scopes, IPC
-    :ptype scopes: bytes
-    :return: each key at each epoch once, and each key with each scope once, IPC
-    :rtype: tuple[bytes, bytes]
-    """
-    _one_cpu()
-    pairs, scoped = restaged_of(key, from_ipc(heard), from_ipc(scopes))
-    return ipc_bytes(pairs), ipc_bytes(scoped)
-
-
-def restaged_answer(answer: tuple[bytes, bytes]) -> tuple[Any, Any]:
-    """:func:`restaged_job`'s answer read back.
-
-    :param answer: the answer
-    :ptype answer: tuple[bytes, bytes]
-    :return: as :func:`restaged_of`
-    :rtype: tuple[pyarrow.Table, pyarrow.Table]
-    """
-    pairs, scoped = answer
-    return from_ipc(pairs), from_ipc(scoped)
 
 
 def newest_by_scope_of(key: Sequence[str], pairs: Any, scopes: Any, unknown: str) -> tuple[tuple[str | None, str], ...]:

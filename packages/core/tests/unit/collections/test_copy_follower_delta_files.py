@@ -873,6 +873,130 @@ async def test_a_kept_stage_of_keys_changed_at_two_epochs_carries_its_keys_not_i
     assert l3.statements == 0
 
 
+#: the first geo_id of the held kept stage's keys (past the warmed rows')
+_HELD_FROM = 1_000
+#: the worker jobs a pass hands the stage to by design, to look keys up in it: the take (a key at an epoch staged
+#: already is not read again) and a moved scope's keys found among those staged
+_STAGE_LOOKUPS = frozenset({"taken_job", "leaving_keys_job"})
+
+
+def _held_va(volume: Path, l3: _L3, keys: int) -> str:
+    """VA's ``keys`` keys from :data:`_HELD_FROM` loaded in one commit: its file and L3's rows as Arrow (no Python row a
+    key). Blocking: run it on a thread."""
+    rows = pa.table(
+        {
+            "state": pa.array(["VA"] * keys, pa.string()),
+            "geo_id": pa.array(range(_HELD_FROM, _HELD_FROM + keys), pa.int64()),
+            "votes": pa.array(range(keys), pa.int64()),
+            "note": pa.array(["held"] * keys, pa.string()),
+            "date_created": pa.array([_LATER] * keys, pa.timestamp("us", tz="UTC")),
+        }
+    )
+    name = _save_arrow(volume, f"held{keys}", rows, list(_NAMES))
+    l3.db.register("_held", rows)
+    try:
+        l3.db.execute(f"INSERT INTO {_TABLE} ({', '.join(_NAMES)}) SELECT {', '.join(_NAMES)} FROM _held")  # noqa: S608
+    finally:
+        l3.db.unregister("_held")
+    return name
+
+
+def _top_up(volume: Path, l3: _L3, log: _Log, lock: _Scopes, write: str, keys: int) -> None:
+    """a load setting the note of the held stage's first ``keys`` keys: its own file, keys unknown (one record past the
+    record cap), L3 as it merged it."""
+    rows = pa.table(
+        {
+            "state": pa.array(["VA"] * keys, pa.string()),
+            "geo_id": pa.array(range(_HELD_FROM, _HELD_FROM + keys), pa.int64()),
+            "note": pa.array([write] * keys, pa.string()),
+        }
+    )
+    name = _save_arrow(volume, write, rows, ["state", "geo_id", "note"])
+    l3.db.execute(
+        f"UPDATE {_TABLE} SET note = ? WHERE state = 'VA' AND geo_id >= ? AND geo_id < ?",  # noqa: S608
+        [write, _HELD_FROM, _HELD_FROM + keys],
+    )
+    log.too_large(name, scopes=["state:VA"])
+    lock.commit("state:VA")
+
+
+@pytest.mark.parametrize("held", [100_000, 1_000_000])
+async def test_a_kept_stage_topped_up_costs_the_change_not_the_stage(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, held: int
+) -> None:
+    """Flips if a pass topping up a kept stage works its bookkeeping out again whole (every key at every epoch and every
+    scope row it holds, joined and made distinct in the copy's worker each pass: cost grew with the stage, 1,000,000
+    rows a pass for a load of 5,000), or adds again what the stage holds. A stage of ``held`` keys of VA kept beside the
+    copy (VA moves while each pass reads) is topped up by a load of 5,000 of its keys a pass: each pass stages 5,000
+    rows, adds 5,000 keys at their new epoch to the stage and no scope row, and the stage holds each key once and each
+    key at each epoch once; then the copy is L3's, with no L3 read."""
+    changed = 5_000
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 2 * held)
+    monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", 2 * held)
+    world = _world(page_size=50_000)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    name = await asyncio.to_thread(_held_va, _volume, l3, held)
+    log.too_large(name, scopes=["state:VA"])
+    lock.commit("state:VA")
+    loads = iter(range(1, 5))
+
+    def moves() -> None:
+        _top_up(_volume, l3, log, lock, f"top{next(loads)}", changed)
+
+    staged_rows: list[int] = []
+    stage_rows = backend.stage_rows
+
+    def counted(stage: str, table: str, rows: Any, key: Sequence[str], **kwargs: Any) -> int:
+        staged_rows.append(rows.num_rows)
+        return int(stage_rows(stage, table, rows, key, **kwargs))
+
+    monkeypatch.setattr(backend, "stage_rows", counted)
+    # each job's hand-off to the copy's worker this pass: its name and the bytes it was given
+    handed: list[tuple[str, int]] = []
+    run = _WORKERS.run
+
+    async def handing(job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
+        handed.append((job.__name__, sum(len(arg) for arg in args if isinstance(arg, bytes | bytearray))))
+        return await run(job, *args, inline=inline)
+
+    monkeypatch.setattr(_WORKERS, "run", handing)
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+    kept: list[tuple[int, int]] = []
+    per_pass: list[int] = []
+    largest: list[dict[str, int]] = []
+    for _ in range(3):
+        caplog.clear()
+        staged_rows.clear()
+        handed.clear()
+        lock.on_read = (lock.reads + 2, moves)
+        # nothing applies: VA's every key is left out
+        await follower.catch_up()
+        (said,) = _kept_said(caplog)
+        kept.append((said["kept_keys"][_TABLE], said["kept_rows"][_TABLE]))
+        per_pass.append(sum(staged_rows))
+        jobs: dict[str, int] = {}
+        for job, size in handed:
+            jobs[job] = max(jobs.get(job, 0), size)
+        largest.append(jobs)
+    lock.on_read = None
+
+    # the first pass stages the held keys; each top-up after stages the change alone
+    assert per_pass == [held, changed, changed], per_pass
+    # each key at each epoch once: the held keys at their load, the changed ones at each top-up since; each key once
+    assert kept == [(held, held), (held + changed, held), (held + 2 * changed, held)], kept
+    # what a top-up hands the copy's worker is the change's size, whatever the stage holds: the take's lookup of the
+    # stage's keys (taken_job) and the moved scope's keys found in the stage (leaving_keys_job) are its only lookups of
+    # the stage, by key; nothing works the stage's bookkeeping out again (500 bytes a key changed: the merge's keys,
+    # rows and plan of a key at its three epochs are under 100)
+    for jobs in largest[1:]:
+        over = {job: size for job, size in jobs.items() if job not in _STAGE_LOOKUPS and size > 500 * changed}
+        assert not over, f"a top-up handed the worker the stage's size: {over} (held {held})"
+    assert await follower.catch_up()
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
 async def test_a_commit_too_big_to_list_is_applied_whole_from_its_file_reading_neither_l3_nor_the_notes(
     _volume: Path,
 ) -> None:

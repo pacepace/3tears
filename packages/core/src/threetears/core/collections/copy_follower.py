@@ -189,9 +189,6 @@ from threetears.core.collections.copy_key_work import (
     past_floor_of,
     past_states_job,
     record_since,
-    restaged_answer,
-    restaged_job,
-    restaged_of,
     row_scope_counts,
     scopes_by_epoch,
     stage_cut,
@@ -226,6 +223,7 @@ from threetears.core.collections.delta_files import (
     DeltaFileUnreadableError,
     delta_file_version,
     delta_files_root,
+    joined_key_texts,
     key_text_table,
     read_delta_file_keys,
     text_key_batch,
@@ -1375,6 +1373,8 @@ class _Take:
     :ivar left_keys: how many keys ``left`` holds
     :ivar later: whether some of them were heard past the generation read before the pass's stamp
         (:func:`~threetears.core.collections.copy_key_work.later_than`)
+    :ivar fresh_pairs: per pair, whether the table's stage lacked it (numpy); None for every one
+    :ivar fresh_keys: per key, whether the table's stage lacked it (numpy); None for every one
     """
 
     keys: Any
@@ -1383,6 +1383,8 @@ class _Take:
     left: Any
     left_keys: int
     later: bool = False
+    fresh_pairs: Any = None
+    fresh_keys: Any = None
 
 
 def record_window(held: int | None, staged: int | None, newest: int) -> tuple[int, int]:
@@ -1484,17 +1486,27 @@ def _unparked(state: _TableState, held: frozenset[str] | None) -> tuple[Any, ...
     return state.heard if parked is None else tuple(batch for batch in state.heard if batch is not parked)
 
 
-def _take_of(answer: tuple[Any, Any, Any, int, bool]) -> _Take:
+def _take_of(answer: tuple[Any, Any, Any, int, bool, Any, Any]) -> _Take:
     """a take from :func:`taken_of`'s answer: the pairs' positions read as numpy (the column's own buffer).
 
-    :param answer: the keys, the pairs, those left pending, their keys' count, and whether some were heard late
-    :ptype answer: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, int, bool]
+    :param answer: the keys, the pairs, those left pending, their keys' count, whether some were heard late, and the
+        flags of the pairs and keys the stage lacked
+    :ptype answer: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, int, bool, numpy.ndarray, numpy.ndarray]
     :return: the take
     :rtype: _Take
     """
-    keys, pairs, left, left_keys, later = answer
+    keys, pairs, left, left_keys, later, fresh_pairs, fresh_keys = answer
     at = np.asarray(pairs.column(_AT).to_numpy(), dtype=np.int64)
-    return _Take(keys=keys, pairs=pairs, at=at, left=left, left_keys=left_keys, later=later)
+    return _Take(
+        keys=keys,
+        pairs=pairs,
+        at=at,
+        left=left,
+        left_keys=left_keys,
+        later=later,
+        fresh_pairs=fresh_pairs,
+        fresh_keys=fresh_keys,
+    )
 
 
 def _taken(
@@ -1610,7 +1622,7 @@ def _stage_cut_and_source(
         whose scope is not in its rows), and the column's IPC or None
     :rtype: tuple[pyarrow.Table, pyarrow.Table | None, pyarrow.Table, pyarrow.Table | None, bytes | None]
     """
-    pairs, late, kept = stage_cut(key, take.keys, take.pairs, staged, left_out)
+    pairs, late, kept = stage_cut(key, take.keys, take.pairs, staged, left_out, take.fresh_pairs)
     joined_scopes = None if row_scopes is None else _joined(row_scopes, schema)
     if at is not None:
         source: bytes | None = ipc_bytes(kept.select([key[at[1]]]))
@@ -1619,6 +1631,30 @@ def _stage_cut_and_source(
     else:
         source = None
     return pairs, late, kept, joined_scopes, source
+
+
+def _scope_rows_lacked(key: Sequence[str], rows: Any, held: Sequence[Any]) -> tuple[Any, frozenset[str | None]]:
+    """of a pass's staged keys with their rows' scopes (a table whose scope is in its rows), those the stage does not
+    hold already, each key with its scope matched as text in Arrow, and every scope of them (one a scope). Blocking:
+    run it on a thread.
+
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param rows: the staged keys with their scopes (key columns as text, ``__scope``)
+    :ptype rows: pyarrow.Table
+    :param held: the stage's keys with their scopes
+    :ptype held: Sequence[pyarrow.Table]
+    :return: those of ``rows`` the stage lacks, and the distinct scopes of ``rows``
+    :rtype: tuple[pyarrow.Table, frozenset[str | None]]
+    """
+    every = frozenset(pc.unique(rows.column(_SCOPE)).to_pylist())  # one a scope (a state), never a key
+    known = [batch for batch in held if batch.num_rows]
+    if not known or not rows.num_rows:
+        return rows, every
+    columns = [*key, _SCOPE]
+    texts = joined_key_texts(pa.concat_tables([batch.select(columns) for batch in known]), columns)
+    there = pc.fill_null(pc.is_in(joined_key_texts(rows, columns), value_set=texts), False)
+    return rows.filter(pc.invert(there)), every
 
 
 def _merge_ipc(
@@ -2007,7 +2043,7 @@ class _Keeping:
 
 def _stage_rows(scope_rows: Sequence[Any]) -> int:
     """the rows a keyed stage holds: its keys with their scopes (:attr:`CopyFollower._staged_scope_rows`), each key
-    once a scope (:meth:`CopyFollower._restaged`), as the rows stage holds each key once. Never its keys at their
+    once a scope (:func:`~threetears.core.collections.copy_key_work.taken_of`'s flags), as the rows stage holds each key once. Never its keys at their
     epochs: a key staged from two loads' files is two of those and one row (the held-cap test's backlog, 2026-12-18:
     1,320,010 keys at epochs, 1,100,010 rows, counted as the former against :data:`KEPT_STAGE_ROWS`).
 
@@ -13696,8 +13732,7 @@ class CopyFollower:
                 # the table keeps its stage, earlier passes' and the pages this one finished; every key taken goes back
                 # pending (_unstaged), and the next pass reads only those not staged (_taken). The pass fails as it did
                 if part.staged is not None and part.staged.pairs.num_rows:
-                    once = await self._restaged(table, part.staged)
-                    self._staged_more(table, part.staged, keys_stage, rows_stage, once=once)
+                    self._staged_more(table, part.staged, keys_stage, rows_stage)
                 self._reading = None
                 raise part.cause from part.cause.__cause__  # as it was raised, its own cause kept
             except _FileWaitError as wait:
@@ -13727,44 +13762,9 @@ class CopyFollower:
                 )
                 self._park_behind_write(name, park, put)
             if staged.pairs.num_rows:
-                once = await self._restaged(table, staged)
-                self._staged_more(table, staged, keys_stage, rows_stage, finished, once=once)
+                self._staged_more(table, staged, keys_stage, rows_stage, finished)
             del pending[name]
             self._reading = None
-
-    async def _restaged(self, table: FollowedTable, staged: _Staged) -> tuple[Any, Any] | None:
-        """the table's stage's keys at their epochs and its keys with their scopes once ``staged`` joins them, each
-        held once (:func:`~threetears.core.collections.copy_key_work.restaged_of`): a pass topping up a stage stages a
-        key heard again anew, merged from every epoch it was staged from (:func:`_taken`), its row replacing the
-        earlier one, so its earlier epochs and its scope would otherwise be held again beside the ones already there,
-        and the kept stage's carry counts its keys (:data:`KEPT_STAGE_ROWS`). In the copy's worker past
-        :data:`INLINE_KEYS` rows, on the loop under it (:meth:`_without_keys`' measure).
-
-        :param table: the table
-        :ptype table: FollowedTable
-        :param staged: what this pass staged of it
-        :ptype staged: _Staged
-        :return: the keys at their epochs and the keys with their scopes, each once; None when the table holds no
-            earlier stage, or its stage changed while this was worked out (this pass's then added as they are)
-        :rtype: tuple[pyarrow.Table, pyarrow.Table] | None
-        """
-        name = table.name
-        pairs, scopes = self._staged_heard.get(name, ()), self._staged_scope_rows.get(name, ())
-        heard = tuple(batch for batch in (*pairs, staged.pairs) if batch.num_rows)
-        scoped = tuple(batch for batch in (*scopes, staged.scopes) if batch.num_rows)
-        if len(heard) < 2 or not scoped:
-            return None
-        schema = _heard_schema(table.key)
-        if sum(batch.num_rows for batch in (*heard, *scoped)) < INLINE_KEYS:
-            once = restaged_of(table.key, _joined(heard, schema), pa.concat_tables(scoped))
-        else:
-            heard_ipc, scopes_ipc = await asyncio.to_thread(
-                lambda: (joined_ipc(heard, schema), ipc_bytes(pa.concat_tables(scoped)))
-            )
-            once = restaged_answer(await self._workers.run(restaged_job, tuple(table.key), heard_ipc, scopes_ipc))
-        if self._staged_heard.get(name, ()) is not pairs or self._staged_scope_rows.get(name, ()) is not scopes:
-            return None
-        return once
 
     def _staged_more(
         self,
@@ -13773,12 +13773,11 @@ class CopyFollower:
         keys_stage: str,
         rows_stage: str,
         finished: frozenset[str] | None = None,
-        *,
-        once: tuple[Any, Any] | None = None,
     ) -> None:
         """a table's keyed stage this pass, added to what earlier passes staged of it: its change, its keys at their
-        epochs and their scopes (the owner's, on the loop). With ``once`` (:meth:`_restaged`), the stage's keys at
-        their epochs and its keys with their scopes are those, earlier passes' and this one's held once.
+        epochs and their scopes (the owner's, on the loop). ``staged`` holds only what the stage lacked
+        (:func:`~threetears.core.collections.copy_key_work.taken_of`'s flags), so the append holds each key at each
+        epoch once and each key with each scope once.
 
         With ``finished``, the keys were staged from the files of finished loads alone (order B5 of design "the copy
         applies finished loads under a write", :meth:`_catch_up`): the states of them in ``finished`` carry the mark
@@ -13796,9 +13795,6 @@ class CopyFollower:
         :ptype rows_stage: str
         :param finished: the states staged from finished loads' files alone; None for a stage of any other source
         :ptype finished: frozenset[str] | None
-        :param once: the stage's keys at their epochs and its keys with their scopes, each once, this pass's among
-            them; None to add this pass's to the earlier passes' as they are
-        :ptype once: tuple[pyarrow.Table, pyarrow.Table] | None
         :return: nothing
         :rtype: None
         """
@@ -13816,14 +13812,10 @@ class CopyFollower:
                 whole_kind=None if was is None else was.whole_kind,
             ),
         )
-        if once is None:
-            self._staged_heard = with_entry(self._staged_heard, name, (*self._staged_heard.get(name, ()), staged.pairs))
-            self._staged_scope_rows = with_entry(
-                self._staged_scope_rows, name, (*self._staged_scope_rows.get(name, ()), staged.scopes)
-            )
-        else:
-            self._staged_heard = with_entry(self._staged_heard, name, (once[0],))
-            self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (once[1],))
+        self._staged_heard = with_entry(self._staged_heard, name, (*self._staged_heard.get(name, ()), staged.pairs))
+        self._staged_scope_rows = with_entry(
+            self._staged_scope_rows, name, (*self._staged_scope_rows.get(name, ()), staged.scopes)
+        )
         self._staged_scopes = with_entry(
             self._staged_scopes, name, self._staged_scopes.get(name, frozenset()) | frozenset(staged.scope_set)
         )
@@ -14870,6 +14862,15 @@ class CopyFollower:
         row_scoped = table.scope is not None and table.scope_in_key is None
         schema = pa.schema([(column, pa.string()) for column in key] + [(_SCOPE, pa.string())])
         late_keys = int(np.count_nonzero(left_out))
+        # every scope staged this pass, a key's the stage held already among them (its finished mark, _staged_more)
+        also: frozenset[str | None] = frozenset()
+        if row_scoped and take.fresh_keys is not None and not take.fresh_keys[staged].all():
+            # a key the stage holds already, whose scope is in its rows: its row's scope is new to the stage only if
+            # the stage lacks that key with that scope (the row may have moved state)
+            lacked, also = await asyncio.to_thread(
+                _scope_rows_lacked, key, _joined(row_scopes, schema), self._staged_scope_rows.get(table.name, ())
+            )
+            row_scopes = (lacked,)
         if take.pairs.num_rows < INLINE_KEYS:
             pairs, scopes, scope_set, late, late_keys = staged_of(
                 key,
@@ -14880,8 +14881,12 @@ class CopyFollower:
                 staged,
                 left_out,
                 _joined(row_scopes, schema) if row_scoped else None,
+                take.fresh_pairs,
+                take.fresh_keys,
             )
-            return _Staged(pairs=pairs, scopes=scopes, scope_set=frozenset(scope_set), late=late, late_keys=late_keys)
+            return _Staged(
+                pairs=pairs, scopes=scopes, scope_set=frozenset(scope_set) | also, late=late, late_keys=late_keys
+            )
         # the cut is filters, a copy of the rows kept (memory, as _filtered): on a thread, with the scope column's hand-off
         at = _scope_at(table)
         pairs, late, kept, joined_scopes, source = await asyncio.to_thread(
@@ -14895,8 +14900,14 @@ class CopyFollower:
             column, scope_set = await self._workers.run(staged_scopes_job, None if at is None else at[0], source)
             assert at is not None or joined_scopes is not None  # noqa: S101 -- a source is one or the other
             scopes = joined_scopes if at is None else kept.append_column(_SCOPE, from_ipc(column).column(_SCOPE))
+        if take.fresh_keys is not None and not row_scoped:
+            # a key the stage holds already holds its scope there (its key, or none, names it): its row is staged
+            # again, never its scope
+            scopes = await asyncio.to_thread(scopes.filter, pa.array(take.fresh_keys[staged]))
         scopes = scopes.select([*key, _SCOPE])
-        return _Staged(pairs=pairs, scopes=scopes, scope_set=frozenset(scope_set), late=late, late_keys=late_keys)
+        return _Staged(
+            pairs=pairs, scopes=scopes, scope_set=frozenset(scope_set) | also, late=late, late_keys=late_keys
+        )
 
     async def _heard_batches(self, table: FollowedTable, batches: Sequence[tuple[Any, str | None]]) -> list[Any]:
         """each batch of keys at its epoch as the batch heard (:func:`_heard_batch`), spelled in the copy's worker
