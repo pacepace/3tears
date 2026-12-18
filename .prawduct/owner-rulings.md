@@ -988,3 +988,14 @@ stable, and other parts still in flux". Slice only what is shown to be stable; w
 certificate claims gave identical counts on every run and 22 (the engine drain and cut claims) changed on every run,
 so #1522's exact-output fingerprint cannot cover those 22. Asked whether they (a) re-certify only when a file on the
 engine/drain path they exercise changes, or (b) certify once per family release, the owner: "a makes sense".
+
+**2026-12-18 (the back-merge PR without a release token).** A PR opened by a workflow with `GITHUB_TOKEN` runs no CI,
+and the Actions setting that lets a workflow open PRs could not be read. Asked whether the owner would create a scoped
+`RELEASE_PR_TOKEN` secret, the owner: "I can't do that, we need to work around for now". So `release.yml` checks that
+the tag and the GitHub Release exist and prints the next step; the releaser opens the `main` -> `develop` PR from
+their own checkout with `scripts/release-followup.sh <tag>`, so the PR is theirs and its CI runs.
+
+**2026-12-18 (slice 2 of the evals line lands without #1555).** The core and search fixes that exist only on evals/main
+go to develop the way #1558 does (one branch, a PR into develop, the same branch merged into evals/main). Asked whether
+#1555's fix (1.79x on its one run against a 2.0x bound) rides in it, the owner accepted the recommendation: land #1559,
+the #1509 keyset test and the #1463 held-cap tests now, and #1555 once it passes its bound.
