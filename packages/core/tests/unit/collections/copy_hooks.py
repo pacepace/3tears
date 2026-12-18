@@ -731,6 +731,7 @@ class HeardTables:
             ("deleted", applied.deleted),
             ("parts", applied.parts),
             ("deleted_rows", applied.deleted_rows),
+            ("replaced_rows", applied.replaced_rows),
             ("whole", applied.whole),
             ("reloaded", applied.reloaded),
             ("rules", applied.rules),
@@ -861,3 +862,70 @@ class ThinsSettledRuns:
             if held.num_rows:
                 let_go.append(LetGoRows(self.table, held.select(["state", "run_id"])))
         return DerivedPages(pages=[ChangePage(ROWS, self.table, settled)], let_go=let_go)
+
+
+#: the ``items`` rows the last change's writes replaced, as the hooks heard them (``AppliedTables.replaced_rows``)
+HEARD_OVER = "heard_over"
+
+
+def _with_epoch(rows: pa.Table) -> pa.Table:
+    """``items`` rows in :data:`HEARD_SCHEMA`, a null epoch where the table holds none."""
+    if "epoch" not in rows.column_names:
+        rows = rows.append_column("epoch", pa.nulls(rows.num_rows, pa.int64()))
+    return rows.select(HEARD_SCHEMA.names).cast(HEARD_SCHEMA)
+
+
+@dataclass(frozen=True, slots=True)
+class HeardReplaced:
+    """derives :data:`HEARD_OVER` (the ``items`` rows the change's writes replaced, as the version held them) and
+    :data:`HEARD_GONE` (the rows it deleted), each replaced whole by every change, and hands back named counts of what
+    it heard (``DerivedPages.counts``): ``heard_rows`` (rows upserted), ``heard_over_rows`` and ``heard_changes``."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the rows the change wrote over and deleted, and counts of them.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: both tables, whole, and the counts
+        :rtype: DerivedPages
+        """
+        over = _with_epoch(applied.replaced_rows.get("items", HEARD_SCHEMA.empty_table()))
+        gone = applied.deleted_rows.get("items", HEARD_GONE_SCHEMA.empty_table())
+        gone = gone.select(HEARD_GONE_SCHEMA.names).cast(HEARD_GONE_SCHEMA)
+        upserted = applied.rows.get("items")
+        return DerivedPages(
+            pages=(ChangePage(ROWS, HEARD_OVER, over), ChangePage(ROWS, HEARD_GONE, gone)),
+            whole=frozenset({HEARD_OVER, HEARD_GONE}),
+            counts={
+                "heard_rows": 0 if upserted is None else upserted.num_rows,
+                "heard_over_rows": over.num_rows,
+                "heard_changes": 1,
+            },
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CountsOnly:
+    """derives nothing and hands back ``counts`` as given: a whole settle's too (``derive_whole``)."""
+
+    counts: tuple[tuple[str, int], ...]
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the counts alone.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: no pages, the counts
+        :rtype: DerivedPages
+        """
+        return DerivedPages(counts=dict(self.counts))
+
+    def derive_whole(self, applied: AppliedTables) -> DerivedPages:
+        """the counts alone, of a whole settle.
+
+        :param applied: the current version, read whole
+        :ptype applied: AppliedTables
+        :return: no pages, the counts
+        :rtype: DerivedPages
+        """
+        return DerivedPages(counts=dict(self.counts))

@@ -293,6 +293,7 @@ __all__ = [
     "LEAVE",
     "RecordSpec",
     "MARK_TABLE",
+    "MOST_HOOK_COUNTS",
     "record_rows",
     "PARTS",
     "ROWS",
@@ -395,6 +396,54 @@ def _count_reordered(when: str, parts: int) -> None:
     """count ``parts`` repaired into key order by a change of kind ``when``. On the event loop."""
     if parts:
         _REORDERED.labels(when=when).inc(parts)
+
+
+#: the most named counts a product's hooks hand back for one job (:attr:`DerivedPages.counts`): a handful of ints, each
+#: name a metric label, so a hook counting per row or key is refused in the worker rather than blowing up the labels
+MOST_HOOK_COUNTS = 32
+
+#: the product's hooks' own counts (:attr:`DerivedPages.counts`), by the name the hook gives each: counted in the
+#: worker where the hooks run, handed back with the job's outcome (a few ints, as the job's cost crosses back) and
+#: added here, in the serving process, once the change (or whole settle) is published. A product's dashboard reads it
+#: (reports' settle work) with no metric registry of its own in the apply worker
+_HOOK_COUNTS = counter(
+    "shared_copy_hook_counts_total",
+    description="the product's settle hooks' own counts of their work, by the name the hook gives each, counted in the "
+    "apply worker and added in the serving process for each published change and whole settle",
+    label_names=("name",),
+)
+
+
+def _hook_counts(counts: Mapping[str, int]) -> tuple[tuple[str, int], ...]:
+    """the hooks' named counts checked and in name order, in the worker: each name a non-empty text, each value a
+    non-negative int, at most :data:`MOST_HOOK_COUNTS` of them.
+
+    :param counts: the hooks' counts (:attr:`DerivedPages.counts`)
+    :ptype counts: Mapping[str, int]
+    :return: (name, value) pairs in name order
+    :rtype: tuple[tuple[str, int], ...]
+    :raises ValueError: for more than :data:`MOST_HOOK_COUNTS` names, a name not a non-empty text, or a value not a
+        non-negative int
+    """
+    if len(counts) > MOST_HOOK_COUNTS:
+        raise ValueError(
+            f"settle hooks handed back {len(counts)} counts, past {MOST_HOOK_COUNTS}: counts are a fixed handful of "
+            "names a job, never one a row or key"
+        )
+    checked: list[tuple[str, int]] = []
+    for name, value in counts.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"a settle hook count's name must be non-empty text, not {name!r}")
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 0:
+            raise ValueError(f"settle hook count {name!r} must be a non-negative int, not {value!r}")
+        checked.append((name, int(value)))
+    return tuple(sorted(checked))
+
+
+def _count_hooks(counts: tuple[tuple[str, int], ...]) -> None:
+    """add the hooks' counts of a published change to :data:`_HOOK_COUNTS`. On the event loop: a few ints."""
+    for name, value in counts:
+        _HOOK_COUNTS.labels(name=name).inc(value)
 
 
 #: the column the copy holds each row's epoch in (``ddl.row_epoch.EPOCH_COLUMN``), its own bookkeeping that no reader of
@@ -717,6 +766,12 @@ class AppliedTables:
         scope: their parts are here, their reloaded rows are not in ``rows`` (only the changes applied over them)
     :ivar deleted_rows: each changed table's rows the change deleted and wrote not again, as the version held them
         (every column): a table replaced whole names none (it is read whole, :meth:`table`)
+    :ivar replaced_rows: each changed table's rows the change's writes replaced, as the version held them before the
+        change (every column): a held row of each key the change wrote (in its part, or in the part a located key
+        moved out of), never a key it deleted (``deleted_rows``) nor one whose written row was turned away
+        (``keep_newer``). Taken from the rows the splice already found to write the change, a ``take`` of those rows
+        alone, no part read for them. A table replaced whole, or loaded from part files as they are, names none. Seen
+        by ``derive`` alone (empty for :class:`ColumnHooks` and :class:`LeaveOutHooks`, which run before the write)
     :ivar whole: the tables the change replaced whole (a whole change's, a whole reload's): read them from
         :meth:`table`, their ``rows`` are only the change's
     :ivar touched: the part names of the scope values the change wrote, deleted or reloaded, of every split table
@@ -736,6 +791,7 @@ class AppliedTables:
     deleted_rows: Mapping[str, pa.Table] = EMPTY
     whole: frozenset[str] = frozenset()
     touched: frozenset[str] | None = frozenset()
+    replaced_rows: Mapping[str, pa.Table] = EMPTY
     files: Mapping[str, Any] = EMPTY
     rules: Mapping[str, PartRule] = EMPTY
     schemas: Mapping[str, pa.Schema] = EMPTY
@@ -844,11 +900,16 @@ class DerivedPages:
         of their own right after the change's (a change's pages never wait on its let-go), under the same apply turn:
         no change or merge lands between. A whole settle's are in its one publish (:meth:`SharedCopyBackend.
         settle_whole`)
+    :ivar counts: named counts of the hooks' own work on this change (rows settled, keys remade, ...), each a
+        non-negative int, at most :data:`MOST_HOOK_COUNTS` names: handed back to the serving process with the job's
+        outcome and added there to ``shared_copy_hook_counts_total{name=...}`` once the change is published. A handful
+        of ints a job, a fixed set of names (each name is a metric label): never a count a row or key
     """
 
     pages: Sequence[ChangePage] = ()
     whole: frozenset[str] = frozenset()
     let_go: Sequence[LetGoRows] = ()
+    counts: Mapping[str, int] = EMPTY
 
 
 class ApplyHooks(Protocol):
@@ -1437,6 +1498,9 @@ class _Outcome:
     #: and the line said one worker total, so the change's own pages, the settle hooks and their derived pages could
     #: not be told apart
     steps: tuple[tuple[str, float, int], ...] = ()
+    #: the hooks' named counts of their own work (:attr:`DerivedPages.counts`), checked in the worker
+    #: (:func:`_hook_counts`), in name order: added to :data:`_HOOK_COUNTS` once the change is published
+    counts: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -4380,6 +4444,20 @@ def _part_rows(
     newer: _Newer | None = None,
     found: np.ndarray | None = None,
 ) -> pa.Table | None:
+    """:func:`_part_rows_found`'s rows alone."""
+    return _part_rows_found(schema, held, written, key, named, result, newer, found)[0]
+
+
+def _part_rows_found(
+    schema: pa.Schema,
+    held: pa.Table | None,
+    written: pa.Table | None,
+    key: Sequence[str],
+    named: pa.Table | None,
+    result: _Result | None = None,
+    newer: _Newer | None = None,
+    found: np.ndarray | None = None,
+) -> tuple[pa.Table | None, np.ndarray | None]:
     """a part's rows with a change applied: its held rows but those whose keys the change names, and the rows it
     writes, in key order; written in place when the change replaces held rows one for one (:func:`_in_place`).
 
@@ -4401,8 +4479,9 @@ def _part_rows(
     :param found: the held rows the change names, found (and counted) before (:func:`_moved_newer`), the rows of
         keys it turned away left out; None finds them here
     :ptype found: np.ndarray | None
-    :return: the rows; None for a held part the change leaves as it is
-    :rtype: pa.Table | None
+    :return: the rows (None for a held part the change leaves as it is), and the held rows of the keys the change
+        names that it replaced or deleted, by row number (those of keys turned away left out; None for none)
+    :rtype: tuple[pa.Table | None, np.ndarray | None]
     """
     hits = None
     if found is not None:
@@ -4433,7 +4512,21 @@ def _part_rows(
                 rows = _key_sorted(joined, key)
             if result is not None:
                 result.ordered += _judged(joined, key) + (0 if ascending else _sort_cost(joined, key))
-    return rows
+    return rows, hits
+
+
+def _replaced_of(
+    held: pa.Table | None, hits: np.ndarray | None, deleted: pa.Table, key: Sequence[str]
+) -> pa.Table | None:
+    """the held rows a change's writes replaced (:attr:`AppliedTables.replaced_rows`), of a part rewritten by its join:
+    its held rows of the keys the change names (``hits``, the join's own find) but those it deleted. A take of those
+    rows and one hash of them against the change's deleted keys: the change's size, never the part's."""
+    if held is None or hits is None or not len(hits):
+        return None
+    named = held.take(pa.array(hits))
+    if deleted.num_rows:
+        named = named.take(rows_not_named(named, deleted, key))
+    return named if named.num_rows else None
 
 
 def _by_part(keys: pa.Table, parts: pa.Array) -> Mapping[str, pa.Table]:
@@ -4607,12 +4700,22 @@ class _Spliced:
     :ivar gone: the held rows of the change's deleted keys; None for none
     :ivar same: the columns equal to the held part's, position by position (their tokens kept, none compared)
     :ivar compared: the key values compared proving the rows in key order (:attr:`Applied.ordered`)
+    :ivar over: the held rows the change's writes replaced: each written row's held row of its key, and the rows of
+        keys it moves out of the part (written into another part); None for none
     """
 
     rows: pa.Table | None
     gone: pa.Table | None
     same: frozenset[str]
     compared: int
+    over: pa.Table | None = None
+
+
+def _spliced_over(held: pa.Table, left: np.ndarray, replaced: np.ndarray | None = None) -> pa.Table | None:
+    """the held rows a splice's writes replaced (:attr:`_Spliced.over`): those of the keys moved out (``left``) and
+    each written row's held row (``replaced``, -1 for a new key), found by the splice already. A take of them alone."""
+    at = left if replaced is None else np.concatenate([left, replaced[replaced >= 0]])
+    return held.take(pa.array(np.sort(at))) if len(at) else None
 
 
 def _spliced_part(
@@ -4675,6 +4778,8 @@ def _spliced_part(
     leaving = _leaving(named, written, deleted, key) if leaving_at is None else None
     gone = None
     found_rows: list[np.ndarray] = []
+    #: the held rows of the keys the change moves out of this part: replaced by its rows in another part
+    left = np.empty(0, dtype=np.int64)
     if deleted is not None and deleted.num_rows:
         found = key_places(own, _key_sorted_rows(deleted.select(list(key)), key), key)
         result.matched += found.compared
@@ -4682,17 +4787,19 @@ def _spliced_part(
         if found.held.any():
             gone = held.take(pa.array(found.places[found.held]))
     if leaving_at is not None:
+        left = np.asarray(leaving_at, dtype=np.int64)
         found_rows.append(leaving_at)
     elif leaving is not None:
         found = key_places(own, _key_sorted_rows(leaving, key), key)
         result.matched += found.compared
-        found_rows.append(found.places[found.held])
+        left = np.asarray(found.places[found.held], dtype=np.int64)
+        found_rows.append(left)
     dropped = np.concatenate(found_rows) if found_rows else np.empty(0, dtype=np.int64)
     if written is None or not written.num_rows:
         if not len(dropped):
             return _Spliced(None, gone, frozenset(), 0)
         # rows let go alone: the rows kept keep their order
-        return _Spliced(_without(held, dropped), gone, frozenset(), 0)
+        return _Spliced(_without(held, dropped), gone, frozenset(), 0, _spliced_over(held, left))
     ordered = _key_sorted_rows(written, key)
     spliced: SplicedOrder = spliced_order(own, ordered, dropped, key)
     compared = spliced.compared
@@ -4709,7 +4816,7 @@ def _spliced_part(
             if not ordered.num_rows:
                 if not len(dropped):
                     return _Spliced(None, gone, frozenset(), compared)
-                return _Spliced(_without(held, dropped), gone, frozenset(), compared)
+                return _Spliced(_without(held, dropped), gone, frozenset(), compared, _spliced_over(held, left))
             spliced = spliced_order(own, ordered, dropped, key)
             compared += spliced.compared
     count = ordered.num_rows
@@ -4734,9 +4841,10 @@ def _spliced_part(
                 index[spliced.replaced] = held.num_rows + np.arange(count, dtype=np.int64)
             columns.append(pa.concat_arrays([*values.chunks, *ordered.column(name).chunks]).take(pa.array(index)))
         rows = pa.Table.from_arrays(columns, schema=held.schema)
-        return _Spliced(rows, gone, frozenset(same), compared)
+        return _Spliced(rows, gone, frozenset(same), compared, _spliced_over(held, left, spliced.replaced))
     joined = pa.concat_tables([held, ordered.select(held.schema.names).cast(held.schema)])
-    return _Spliced(joined.take(pa.array(spliced.order)), gone, frozenset(), compared)
+    over = _spliced_over(held, left, spliced.replaced)
+    return _Spliced(joined.take(pa.array(spliced.order)), gone, frozenset(), compared, over)
 
 
 # -- the apply, in the worker --------------------------------------------------------------------------------------
@@ -5051,6 +5159,9 @@ class _TableApplied:
     #: the keys of the written rows turned away, below their held rows' epoch (:attr:`ApplyPlan.keep_newer`): left
     #: out of what the hooks hear (:func:`_landed_only`); None for none
     turned: pa.Table | None = None
+    #: the held rows the change's writes replaced, as the version held them (:attr:`AppliedTables.replaced_rows`);
+    #: None for none
+    replaced_rows: pa.Table | None = None
 
 
 def _landed_only(change: _Settled, turned: pa.Table | None, key: Sequence[str]) -> _Settled:
@@ -5210,6 +5321,8 @@ def _apply_table(
     result.bring(table, change.rows.num_rows)
     after: dict[str, pa.Table] = {}
     gone: list[pa.Table] = []
+    #: the held rows the change's writes replaced, found as each part is rewritten (:attr:`_TableApplied.replaced_rows`)
+    over: list[pa.Table] = []
     # flagged, each written row is compared with its held row by epoch where both hold it (2026-12-05: _Newer's why);
     # a whole change has no held row to compare with
     newer = _Newer() if tables.keep_newer and EPOCH_COLUMN in schema.names and table not in tables.whole else None
@@ -5238,9 +5351,12 @@ def _apply_table(
             result.read += len(held)
             if (found := _deleted_of(before, change.deleted, key)) is not None:
                 gone.append(found)
-        rows = (
-            change.rows if before is None else (_part_rows(schema, before, written, key, named, newer=newer) or before)
-        )
+        rows = change.rows
+        if before is not None:
+            joined, hits = _part_rows_found(schema, before, written, key, named, newer=newer)
+            rows = joined or before
+            if (replaced := _replaced_of(before, hits, change.deleted, key)) is not None:
+                over.append(replaced)
         # a per-run table's runs land in the shared planner's parts (_whole_tiers), never a part a run; small scopes
         # land in packs
         if tables.packing(table):
@@ -5261,7 +5377,7 @@ def _apply_table(
         turned = _turned(result, newer, key)
         if turned is not None:
             touched = _touched_landed(rule, change, named_names, turned)
-        return _TableApplied(frozen(after), _concat(schema, gone), touched, turned)
+        return _TableApplied(frozen(after), _concat(schema, gone), touched, turned, _concat(schema, over))
     # a change of a table keyed without its scope column finds its values in the locator by key, each once: the
     # parts its keys name, and the locator parts its moved values leave and land in
     by_value = _change_located(rule, change, locator, result) if _by_locator(rule, change.named) else None
@@ -5355,10 +5471,14 @@ def _apply_table(
             if held_rows is not None and (found := _deleted_of(held_rows, change.deleted, key, result)) is not None:
                 gone.append(found)
             hits = None if leaves is None else leaves.hits
-            rows = _part_rows(schema, held_rows, by_part.get(part), key, named, result, newer, hits)
+            rows, hits = _part_rows_found(schema, held_rows, by_part.get(part), key, named, result, newer, hits)
+            if (replaced := _replaced_of(held_rows, hits, change.deleted, key)) is not None:
+                over.append(replaced)
         else:
             if spliced.gone is not None:
                 gone.append(spliced.gone)
+            if spliced.over is not None:
+                over.append(spliced.over)
             rows = spliced.rows
             proven = {"ordered": spliced.compared, "same": spliced.same}
         if rows is None:
@@ -5402,7 +5522,7 @@ def _apply_table(
             _write_locator(result, table, located, whole, whole.extended(rule, landed.rows))
         else:
             _write_moved(result, table, rule, locator, landed.rows, by_value)
-    return _TableApplied(frozen(after), _concat(schema, gone), touched, turned)
+    return _TableApplied(frozen(after), _concat(schema, gone), touched, turned, _concat(schema, over))
 
 
 def _scope_tiers(rule: PartRule, rows: pa.Table, row_bytes: float) -> list[tuple[str, pa.Table]] | None:
@@ -5780,6 +5900,7 @@ def _joined_applied(settled: _TableApplied | None, pieced: _TableApplied) -> _Ta
         frozen(sorted({**settled.parts, **pieced.parts}.items())),
         settled.deleted_rows,
         settled.touched | pieced.touched,
+        replaced_rows=settled.replaced_rows,
     )
 
 
@@ -7501,6 +7622,7 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             proof="packages/core/tests/unit/collections/test_copy_stages.py::test_the_whole_settle_job_runs_once_at_a_start_not_wholly_from_a_checkpoint_never_on_a_pass",
             speed="packages/core/tests/unit/collections/test_copy_settle_hooks.py::test_a_whole_settle_of_100k_rows_keeps_its_budget",
         )
+        counts = _hook_counts(derived.counts)
         let_go = _let_go_by_table(tables, derived.let_go)
         _refuse_kept_by_rule(plan.keeps, derived, let_go)
         derived = replace(derived, pages=(*derived.pages, *kept.pages), whole=frozenset(derived.whole) | kept.whole)
@@ -7540,6 +7662,7 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         ordered=result.ordered,
         matched=result.matched,
         stamped=result.stamped,
+        counts=counts,
     )
 
 
@@ -7657,11 +7780,13 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         dropped = _dropped_rows(tables, settled, after)
         rows += sum(change.rows.num_rows for change in settled.values())
         derived_keys: tuple[tuple[str, bytes], ...] = ()
+        counts: tuple[tuple[str, int], ...] = ()
         kept = _HeldUnits()
         if plan.hooks is not None or plan.keeps:
             applied = _applied_tables(plan, version, tables, files, settled, after, view, result)
             began = time.monotonic()
             derived = _derived(plan.hooks.derive(applied)) if plan.hooks is not None else DerivedPages()
+            counts = _hook_counts(derived.counts)
             hooked = time.monotonic()
             steps.append(("settle_hooks", hooked - began, 0))
             step_parts = len(result.parts)
@@ -7744,6 +7869,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         held_bytes=result.held_bytes,
         read=result.read,
         steps=tuple(steps),
+        counts=counts,
     )
 
 
@@ -7829,6 +7955,11 @@ def _applied_tables(
         parts=frozen((table, _as_left(_parts_of(files, table), parts, result, table)) for table, parts in left.items()),
         reloaded=reloaded,
         deleted_rows=frozen((table, done.deleted_rows) for table, done in after.items() if done.deleted_rows.num_rows),
+        replaced_rows=frozen(
+            (table, done.replaced_rows)
+            for table, done in after.items()
+            if done.replaced_rows is not None and done.replaced_rows.num_rows
+        ),
         whole=whole,
         touched=frozenset(touched),
         files=files,
@@ -9219,6 +9350,7 @@ class SharedCopyBackend:
         let_gone = _with_dropped(let_gone, outcome.dropped)
         self._count_let_go(let_gone)
         _count_reordered("apply", outcome.reordered)
+        _count_hooks(outcome.counts)
         return Applied(
             version=version,
             parts=frozen((table, frozen(done_parts)) for table, done_parts in parts.items()),
@@ -9524,6 +9656,7 @@ class SharedCopyBackend:
         let_gone = LetGone(version=version, parts=EMPTY, rows=frozen(outcome.lost)) if outcome.lost else None
         self._count_let_go(let_gone)
         _count_reordered("settle", outcome.reordered)
+        _count_hooks(outcome.counts)
         return Applied(
             version=version,
             parts=frozen((table, frozen(done_parts)) for table, done_parts in parts.items()),
