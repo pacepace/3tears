@@ -293,7 +293,6 @@ __all__ = [
     "LEAVE",
     "RecordSpec",
     "MARK_TABLE",
-    "MOST_HOOK_COUNTS",
     "record_rows",
     "PARTS",
     "ROWS",
@@ -400,7 +399,7 @@ def _count_reordered(when: str, parts: int) -> None:
 
 #: the most named counts a product's hooks hand back for one job (:attr:`DerivedPages.counts`): a handful of ints, each
 #: name a metric label, so a hook counting per row or key is refused in the worker rather than blowing up the labels
-MOST_HOOK_COUNTS = 32
+_MOST_HOOK_COUNTS = 32
 
 #: the product's hooks' own counts (:attr:`DerivedPages.counts`), by the name the hook gives each: counted in the
 #: worker where the hooks run, handed back with the job's outcome (a few ints, as the job's cost crosses back) and
@@ -416,18 +415,18 @@ _HOOK_COUNTS = counter(
 
 def _hook_counts(counts: Mapping[str, int]) -> tuple[tuple[str, int], ...]:
     """the hooks' named counts checked and in name order, in the worker: each name a non-empty text, each value a
-    non-negative int, at most :data:`MOST_HOOK_COUNTS` of them.
+    non-negative int, at most :data:`_MOST_HOOK_COUNTS` of them.
 
     :param counts: the hooks' counts (:attr:`DerivedPages.counts`)
     :ptype counts: Mapping[str, int]
     :return: (name, value) pairs in name order
     :rtype: tuple[tuple[str, int], ...]
-    :raises ValueError: for more than :data:`MOST_HOOK_COUNTS` names, a name not a non-empty text, or a value not a
+    :raises ValueError: for more than :data:`_MOST_HOOK_COUNTS` names, a name not a non-empty text, or a value not a
         non-negative int
     """
-    if len(counts) > MOST_HOOK_COUNTS:
+    if len(counts) > _MOST_HOOK_COUNTS:
         raise ValueError(
-            f"settle hooks handed back {len(counts)} counts, past {MOST_HOOK_COUNTS}: counts are a fixed handful of "
+            f"settle hooks handed back {len(counts)} counts, past {_MOST_HOOK_COUNTS}: counts are a fixed handful of "
             "names a job, never one a row or key"
         )
     checked: list[tuple[str, int]] = []
@@ -901,7 +900,7 @@ class DerivedPages:
         no change or merge lands between. A whole settle's are in its one publish (:meth:`SharedCopyBackend.
         settle_whole`)
     :ivar counts: named counts of the hooks' own work on this change (rows settled, keys remade, ...), each a
-        non-negative int, at most :data:`MOST_HOOK_COUNTS` names: handed back to the serving process with the job's
+        non-negative int, at most 32 names (``_MOST_HOOK_COUNTS``): handed back to the serving process with the job's
         outcome and added there to ``shared_copy_hook_counts_total{name=...}`` once the change is published. A handful
         of ints a job, a fixed set of names (each name is a metric label): never a count a row or key
     """

@@ -8,14 +8,15 @@ packages (bumped in lock-step).
 
 ### core: settle hooks hand named counts back to the serving process
 
-**Added.** `DerivedPages.counts` and `shared_copy.MOST_HOOK_COUNTS` are new; nothing for an existing hook to change.
+**Added.** `DerivedPages.counts` is new; nothing for an existing hook to change, nor in how `apply_job` is run (its
+outcome now also carries the counts).
 
 - core: an `ApplyHooks.derive` (or `WholeHooks.derive_whole`) may return `DerivedPages(counts={"name": n, ...})`:
   named non-negative ints for the hook's own work on that change (rows settled, keys remade). They cross back with
   the apply job's outcome and the serving process adds them to `shared_copy_hook_counts_total{name="..."}` once the
   change (or whole settle) is published, as the job's cost reaches `threetears_worker_job_*`. The hooks run in the
   apply worker, whose own metrics no scrape reads, so this is the way a settle's work reaches a dashboard.
-- At most `MOST_HOOK_COUNTS` (32) names a job, each a non-empty name (a metric label: keep the set fixed), each value a
+- At most 32 names a job, each a non-empty name (a metric label: keep the set fixed), each value a
   non-negative int; anything else refuses the change in the worker with `ValueError`. Never a count a row or key.
 - A hook that sets no counts (a plain `DerivedPages`, or a plain sequence of pages) adds nothing.
 

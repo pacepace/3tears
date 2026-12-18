@@ -26,7 +26,6 @@ from packages.core.tests.unit.collections import copy_hooks
 from threetears.core.collections.copy_parts import WHOLE_PART, PartRule
 from threetears.core.collections.shared_copy import (
     KEYS,
-    MOST_HOOK_COUNTS,
     ROWS,
     ChangePage,
     SharedCopyBackend,
@@ -39,6 +38,8 @@ _PLAIN = pa.schema([pa.field("scope", pa.string()), pa.field("item", pa.int64())
 _BY_SCOPE = PartRule("items", ("scope", "item"), scope_column="scope")
 _BY_ITEM = PartRule("items", ("item",), scope_column="scope", locator="item")
 _METRIC = "shared_copy_hook_counts_total"
+#: the most named counts a job hands back (``shared_copy._MOST_HOOK_COUNTS``)
+_MOST_COUNTS = 32
 
 
 @pytest.fixture
@@ -192,7 +193,7 @@ class TestHookCounts:
     @pytest.mark.parametrize(
         ("counts", "said"),
         [
-            (tuple((f"c{at}", 1) for at in range(MOST_HOOK_COUNTS + 1)), "past"),
+            (tuple((f"c{at}", 1) for at in range(_MOST_COUNTS + 1)), "past"),
             ((("rows", -1),), "non-negative"),
             ((("", 1),), "non-empty"),
         ],
@@ -201,7 +202,7 @@ class TestHookCounts:
     async def test_counts_past_the_bound_or_not_counts_are_refused(
         self, store: SharedArrowStore, counts: tuple[tuple[str, int], ...], said: str
     ) -> None:
-        """Flips if a hook may hand back a count a row (past :data:`MOST_HOOK_COUNTS` names), a negative count or a
+        """Flips if a hook may hand back a count a row (past 32 names), a negative count or a
         nameless one: the change is refused in the worker, loudly, and nothing is added."""
         backend = await _backend(store, hooks=copy_hooks.CountsOnly(counts))
         try:
