@@ -13098,7 +13098,7 @@ class CopyFollower:
             table = self._tables[name]
             if carry > KEPT_STAGE_ROWS:
                 # the sliced state within its own bound keeps its slices; every other state left out goes back
-                sliced = self._staged_scopes.get(name, frozenset()) & self._part_staged
+                sliced = self._part_staged & self._staged_scopes.get(name, frozenset())
                 returned[name] = returned.get(name, 0) + await self._put_back_unsliced(
                     name, self._left_scopes & self._staged_scopes.get(name, frozenset())
                 )
