@@ -970,3 +970,16 @@ writer file set; the step and its backstop live in Discodon's runbook.
 check's ~20-30 recorded runs caught no writer regression (five failures: infrastructure, a flake, a harness API break),
 the owner confirmed to the Discodon session, which relayed it, that the paid analysis-gen check is a release-time
 judgment step with no scheduled backstop: "too much complexity for little benefit".
+
+**2026-12-18 (release velocity: four answers).** An audit of recent releases (develop-to-tag latency up from under half
+a day to 13-17 days; 8 of 11 release runs since 11-30 failed the pool unit gate on a tree byte-identical to a develop
+commit CI had passed; 9 of 30 sampled red CI runs were the API-growth gate between releases) put four questions. The
+owner:
+(1) At tag time, reuse a passing pool verdict for a commit with the identical tree (pool verdicts only, never the
+GitHub-shard fallback), and run only the checks a tag changes: "Yes". This amends the 11-30 release-gate design.
+(2) `test_the_workspace_declares_an_honest_version` stops failing PRs into develop between releases; it stays a hard
+gate in the version-bump PR and in `release.yml`, where a version is chosen, so API growth still cannot ship without a
+minor: "Yes". The 2026-10-19 ruling (the maintainer sets versions at release) stands.
+(3) Delegating merges of mechanical release PRs, or a fixed release cadence: "Leave these alone".
+(4) Landing the evals line (#1447) into develop in slices: "Slicing makes sense if there are parts we're confident are
+stable, and other parts still in flux". Slice only what is shown to be stable; what is still moving stays on evals/main.
