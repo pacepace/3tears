@@ -46,6 +46,32 @@ returns `CarrierText(..., whole=...)`; agent-tools' PDF reader already does. A h
 every carrier received in `candidate.fetches`. A reader on 0.96 rejects a candidate carrying the new fields, as with
 any additive contract field (the skew stance in `search/contracts/_base.py`).
 
+### tooling: `scripts/typecheck.sh` keeps mypy's cache on the machine's own disk, one per checkout
+
+**Changed** (#1472). Nothing for a caller to change.
+
+- mypy's cache moves out of the checkout (a host bind mount, where its sqlite cache was slow and each worktree's
+  230 MB landed on the host's disk) to `${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<8 hex of the
+  sha1 of its resolved path>`. An explicit `--cache-dir` or `MYPY_CACHE_DIR` wins.
+- A new checkout's cache is seeded once by copy: a linked worktree from the main worktree's, anything else from its
+  own old `.mypy_cache`. Caches whose checkout is gone are removed when a new one is seeded. A failed seed runs cold
+  with a warning; a base that cannot be created or written keeps mypy's default. CI has nothing to seed and runs as
+  before. Old in-checkout `.mypy_cache` directories stay; `docs/dev-workflow.md` gives the command to delete them.
+
+### testing: speed budgets and speed ratios run on a quiet host, and the timing guard holds them there
+
+**Changed** (#1488). Nothing for a caller to change.
+
+- A unit test held one sub-millisecond median under twice another and failed on a loaded runner with no defect. The
+  speed-budget and speed-ratio tests that timed themselves on a bare clock are marked `loop_timing` now, so they run
+  apart on a quiet host, every limit as it was: core, iam, nats, langgraph and evals.
+- Where an integration test also checked correctness, it is split, since CI's integration job runs `not loop_timing`:
+  the correctness assertions stay in the unmarked test and only the bound moves to a marked sibling
+  (`test_scope_epochs_live.py` twice, `test_connection_kick_live.py`, `test_derived_cross_pod.py`).
+- `tests/speed_budgets.py` reads each test's source, and `tests/timing_suite.py` fails an unmarked test at setup when
+  it asserts a measured time under a multiple of another, a quotient of two measured times, or a budget under a
+  second. Seconds-scale hang caps, lower bounds and poll-loop deadlines are left alone.
+
 ### search: Extract reads a page in one job, from one parse, and dates it by its address
 
 **Breaking:** `threetears.search.page_read.page_facts` is gone, and `page_read.page_article` takes the address that
