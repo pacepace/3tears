@@ -57,7 +57,7 @@ from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import tier_reads_total
 from threetears.core.collections.generation import GenerationMarks, GenerationVerdict
 from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
-from threetears.core.collections.epoch_change import EpochChange, EpochWalk
+from threetears.core.collections.epoch_change import RESET_REASON, EpochChange, EpochWalk
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 
@@ -488,8 +488,10 @@ class TestAChangeDropsOnlyWhatItReaches:
         replica = await _replica(bus, store)
         shape = await estate.shape(store, estate.reader)
         await _ask(replica, estate, shape, _Computer())
-        # an epoch whose change is the whole table (a truncate, a bulk load), caught up from its record
-        whole = EpochChange(table="groups", token="inc:1", whole_table=True)
+        # an epoch whose change is the whole table (a migration, a restore, a bulk repair), caught up from its record:
+        # the reset form every writer records for it from 3tears 0.96.4 (generation.announce_change); the form naming no
+        # reach and no reason is refused from 0.98.0 and holds the table behind (registry.WHOLE_RECORD_REFUSED)
+        whole = EpochChange(table="groups", token="inc:1", whole_table=True, reason=RESET_REASON)
 
         class _Log:
             async def change(self, table_name: str, token: str) -> EpochChange | None:
