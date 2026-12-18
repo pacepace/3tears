@@ -8,6 +8,7 @@ what actually went out.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -891,8 +892,31 @@ async def test_unresponsive_engines_become_a_notice() -> None:
     result = await adapter.search(SearchRequest(query="capybara"))
 
     assert len(result.notices) == 1
-    assert "startpage" in result.notices[0]
-    assert "wikidata" in result.notices[0]
+    assert "startpage (CAPTCHA)" in result.notices[0]
+    assert "wikidata (timeout)" in result.notices[0]
+    assert "did not answer" not in result.notices[0]
+
+
+async def test_an_unresponsive_engine_notice_carries_the_reason_from_either_entry_shape(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The reason tells a timeout from a billing refusal; a bare entry names the engine alone."""
+    raw = json.loads(TWO_RESULTS_BODY)
+    raw["unresponsive_engines"] = [
+        ["braveapi", "Suspended: access denied"],
+        {"engine": "mojeek", "error": "HTTP error 429"},
+        ["bing"],
+        {"name": "qwant"},
+    ]
+    adapter, _ = _scripted(TransportScript(body=json.dumps(raw).encode()))
+    with caplog.at_level("WARNING"):
+        result = await adapter.search(SearchRequest(query="capybara"))
+
+    assert result.notices == (
+        "searxng reported engines unresponsive, so this result set is narrower than the query: "
+        "bing, braveapi (Suspended: access denied), mojeek (HTTP error 429), qwant",
+    )
+    assert "braveapi (Suspended: access denied)" in caplog.text
 
 
 async def test_a_healthy_fan_in_reports_no_notices() -> None:
