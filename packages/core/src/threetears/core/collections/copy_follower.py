@@ -2031,6 +2031,7 @@ class _Keeping:
     :ivar carry: the rows the stage carries, its own keys and those applied from it (:data:`KEPT_STAGE_ROWS`)
     :ivar copies: each of the change's stages with the stage holding its kept keys through the apply; empty when the
         whole stage is kept, in place, and none of it applied
+    :ivar scope_counts: the rows kept of each scope (:attr:`CopyFollower._staged_scope_counts`)
     """
 
     change: StagedChange
@@ -2039,6 +2040,11 @@ class _Keeping:
     scope_set: frozenset[str | None]
     carry: int
     copies: tuple[tuple[str, str], ...]
+    scope_counts: Mapping[str | None, int]
+
+
+#: no rows of any scope
+_NO_COUNTS: Mapping[str | None, int] = frozen()
 
 
 def _stage_rows(scope_rows: Sequence[Any]) -> int:
@@ -2055,23 +2061,50 @@ def _stage_rows(scope_rows: Sequence[Any]) -> int:
     return sum(batch.num_rows for batch in scope_rows)
 
 
-def _rows_of_scopes(scope_rows: Sequence[Any], scopes: frozenset[str]) -> int:
-    """how many of a stage's rows are of ``scopes``: counted over the stage's own scope column (its keys with the scope
-    of each row, :attr:`CopyFollower._staged_scope_rows`), Arrow, never a row at a time. Blocking: run it on a thread.
+def _scope_counts(scopes: Any) -> dict[str | None, int]:
+    """the rows of each scope among some keys with their scopes (key columns, ``__scope``): one count a scope (a
+    state), never one a key, counted in Arrow. Function-local to the caller, read-only once kept.
 
-    :param scope_rows: the stage's batches of keys with their scopes
-    :ptype scope_rows: Sequence[pyarrow.Table]
-    :param scopes: the scopes
-    :ptype scopes: frozenset[str]
-    :return: the rows
-    :rtype: int
+    :param scopes: the keys with their scopes
+    :ptype scopes: pyarrow.Table
+    :return: the rows of each scope
+    :rtype: dict[str | None, int]
     """
-    wanted = pa.array(sorted(scopes), pa.string())
-    return sum(
-        int(pc.sum(pc.is_in(batch.column(_SCOPE), value_set=wanted)).as_py() or 0)
-        for batch in scope_rows
-        if batch.num_rows
+    if not scopes.num_rows:
+        return {}
+    counted = pc.value_counts(scopes.column(_SCOPE))
+    return dict(
+        zip(
+            counted.field("values").to_pylist(),  # one a scope
+            (int(count) for count in counted.field("counts").to_pylist()),
+            strict=True,
+        )
     )
+
+
+def _counts_moved(
+    held: Mapping[str | None, int],
+    add: Mapping[str | None, int] | None = None,
+    less: Mapping[str | None, int] | None = None,
+) -> Mapping[str | None, int]:
+    """a stage's rows of each scope with ``add`` staged and ``less`` taken out: a new mapping, ``held`` left as it is
+    (replaced whole, never edited), a scope of none dropped.
+
+    :param held: the rows of each scope held
+    :ptype held: Mapping[str | None, int]
+    :param add: the rows of each scope added; None for none
+    :ptype add: Mapping[str | None, int] | None
+    :param less: the rows of each scope taken out; None for none
+    :ptype less: Mapping[str | None, int] | None
+    :return: the rows of each scope after
+    :rtype: Mapping[str | None, int]
+    """
+    moved = dict(held)  # function-local, frozen below
+    for scope, count in (add or {}).items():
+        moved[scope] = moved.get(scope, 0) + count
+    for scope, count in (less or {}).items():
+        moved[scope] = moved.get(scope, 0) - count
+    return frozen({scope: count for scope, count in moved.items() if count > 0})
 
 
 def _prefix_keys(columns: Sequence[str], lead: Sequence[str], last: Sequence[str]) -> Any:
@@ -4180,6 +4213,10 @@ class CopyFollower:
         #: each table's keyed stage: its keys with the scope of each row of them, immutable batches: a scope the stamp
         #: moved under while a pass read (or a write took) leaves the stage by these keys alone (:meth:`_still`)
         self._staged_scope_rows: Mapping[str, tuple[Any, ...]] = frozen()
+        #: by table, the rows its stage holds of each scope, kept with :attr:`_staged_scope_rows` (added as each pass
+        #: stages, less what goes back or is let go): what a sliced state is judged against :data:`KEPT_STAGE_ROWS` by,
+        #: a number, never a read of the stage's rows. Replaced whole, never edited
+        self._staged_scope_counts: Mapping[str, Mapping[str | None, int]] = frozen()
         #: the keys each partition stage of a table with no scope replaces, immutable batches: with the keyed stage's,
         #: what a checkpoint patches the table's one part by
         self._staged_touched: Mapping[str, tuple[Any, ...]] = frozen()
@@ -11452,6 +11489,7 @@ class CopyFollower:
             self._staged = frozen()
             self._staged_heard = frozen()
             self._staged_scope_rows = frozen()
+            self._staged_scope_counts = frozen()
             self._staged_touched = frozen()
             self._staged_whole = frozen()
             self._staged_emptied = frozen()
@@ -11772,6 +11810,7 @@ class CopyFollower:
         self._staged = frozen()
         self._staged_heard = frozen()
         self._staged_scope_rows = frozen()
+        self._staged_scope_counts = frozen()
         self._staged_touched = frozen()
         self._staged_whole = frozen()
         self._let_go_of_left_out()
@@ -13017,13 +13056,17 @@ class CopyFollower:
                 continue
             pairs = self._staged_heard.get(name, ())
             carry = self._kept_carry.get(name, 0) + _stage_rows(self._staged_scope_rows.get(name, ()))
-            if carry > KEPT_STAGE_ROWS and await self._part_past_keep(name, carry):
+            if carry > KEPT_STAGE_ROWS and self._part_past_keep(name, carry):
                 returned[name] = sum(batch.num_rows for batch in pairs)
                 continue
             if carry > KEPT_STAGE_ROWS and not self._staged_scopes.get(name, frozenset()) & self._part_staged:
                 returned[name] = sum(batch.num_rows for batch in pairs)
                 self._forget_tables_now([name])
                 continue
+            if carry > KEPT_STAGE_ROWS:
+                # the sliced state within its own bound keeps its slices; every other state's kept keys go back
+                returned[name] = await self._put_back_unsliced(name, self._staged_scopes.get(name, frozenset()))
+                pairs = self._staged_heard.get(name, ())
             schema = _heard_schema(self._tables[name].key)
             keeping[name] = _Keeping(
                 change=change,
@@ -13032,18 +13075,20 @@ class CopyFollower:
                 scope_set=self._staged_scopes.get(name, frozenset()),
                 carry=self._kept_carry.get(name, 0),
                 copies=(),
+                scope_counts=self._staged_scope_counts.get(name, _NO_COUNTS),
             )
             # held aside: neither applied nor dropped by this change
             self._staged = without_entry(self._staged, name)
             self._staged_heard = without_entry(self._staged_heard, name)
             self._staged_scope_rows = without_entry(self._staged_scope_rows, name)
+            self._staged_scope_counts = without_entry(self._staged_scope_counts, name)
             self._staged_scopes = without_entry(self._staged_scopes, name)
         for name, keys in leaving.items():
             change = self._staged.get(name)
             if change is None:
                 continue
             carry = self._kept_carry.get(name, 0) + _stage_rows(self._staged_scope_rows.get(name, ()))
-            if carry > KEPT_STAGE_ROWS and await self._part_past_keep(name, carry):
+            if carry > KEPT_STAGE_ROWS and self._part_past_keep(name, carry):
                 returned[name] = returned.get(name, 0) + keys.num_rows
                 continue
             if carry > KEPT_STAGE_ROWS and not self._staged_scopes.get(name, frozenset()) & self._part_staged:
@@ -13051,6 +13096,20 @@ class CopyFollower:
                 returned[name] = returned.get(name, 0) + keys.num_rows
                 continue
             table = self._tables[name]
+            if carry > KEPT_STAGE_ROWS:
+                # the sliced state within its own bound keeps its slices; every other state left out goes back
+                sliced = self._staged_scopes.get(name, frozenset()) & self._part_staged
+                returned[name] = returned.get(name, 0) + await self._put_back_unsliced(
+                    name, self._left_scopes & self._staged_scopes.get(name, frozenset())
+                )
+                keys, _ = await self._leaving_keys(
+                    table,
+                    self._staged_scope_rows.get(name, ()),
+                    self._staged_heard.get(name, ()),
+                    sliced & self._left_scopes,
+                )
+                if not keys.num_rows:
+                    continue
             stages = [stage for stage in (change.keys, change.rows) if stage is not None]
             copies = tuple((stage, f"{stage}{_KEPT_STAGE_SUFFIX}") for stage in stages)
             kept = await self._without_keys(
@@ -13069,9 +13128,15 @@ class CopyFollower:
                 scope_set=kept.back_scope_set,
                 carry=carry - kept.back_scopes.num_rows,
                 copies=copies,
+                scope_counts=frozen(_scope_counts(kept.back_scopes)),
             )
             self._staged_heard = with_entry(self._staged_heard, name, (kept.pairs,))
             self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (kept.scopes,))
+            self._staged_scope_counts = with_entry(
+                self._staged_scope_counts,
+                name,
+                _counts_moved(self._staged_scope_counts.get(name, _NO_COUNTS), less=_scope_counts(kept.back_scopes)),
+            )
             self._staged_scopes = with_entry(self._staged_scopes, name, frozenset(kept.scope_set))
         self._keeping = with_entries(self._keeping, keeping)
         if leaving or returning or every:
@@ -13093,7 +13158,7 @@ class CopyFollower:
                 },
             )
 
-    async def _part_past_keep(self, name: str, carry: int) -> bool:
+    def _part_past_keep(self, name: str, carry: int) -> bool:
         """``name``'s stage holds a state staged in slices (:attr:`_part_staged`) whose own staged rows pass
         :data:`KEPT_STAGE_ROWS`: the state is too large to stage beside the copy, a slice a pass, and apply whole. With
         fulls for the table it waits for the writer's full of the states its keys name instead, as a table waiting for
@@ -13112,8 +13177,8 @@ class CopyFollower:
         together, and judged by the whole carry a load's 1,100,000-key backlog over ten states of ~110,000 keys each
         (one of them sliced) waited for a full it never needed, the writer asked for every state
         (``test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it`` with records of
-        the writer's bound, 2026-12-18). Counted from the stage's own scope column (:func:`_rows_of_scopes`), Arrow,
-        on a thread, nothing read.
+        the writer's bound, 2026-12-18). Read off the stage's rows of each scope, counted as its slices were staged
+        (:attr:`_staged_scope_counts`): a number, no row of the stage read.
 
         :param name: the table
         :ptype name: str
@@ -13126,7 +13191,8 @@ class CopyFollower:
         part = frozenset(scope for scope in self._staged_scopes.get(name, frozenset()) if scope in self._part_staged)
         if not part:
             return False
-        sliced = await asyncio.to_thread(_rows_of_scopes, self._staged_scope_rows.get(name, ()), part)
+        counts = self._staged_scope_counts.get(name, _NO_COUNTS)
+        sliced = sum(counts.get(scope, 0) for scope in part)
         if sliced <= KEPT_STAGE_ROWS:
             return False
         if self._fulls is None or name not in self._fulls.tables:
@@ -13183,7 +13249,35 @@ class CopyFollower:
         self._unmark_finished(frozenset(kept.back_scope_set))
         self._staged_heard = with_entry(self._staged_heard, name, (kept.pairs,))
         self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (kept.scopes,))
+        self._staged_scope_counts = with_entry(
+            self._staged_scope_counts,
+            name,
+            _counts_moved(self._staged_scope_counts.get(name, _NO_COUNTS), less=_scope_counts(kept.back_scopes)),
+        )
         self._staged_scopes = with_entry(self._staged_scopes, name, frozenset(kept.scope_set))
+
+    async def _put_back_unsliced(self, name: str, scopes: AbstractSet[str | None]) -> int:
+        """of ``name``'s stage past :data:`KEPT_STAGE_ROWS`, holding a state staged in slices within its own bound, the
+        keys of ``scopes`` but the sliced states' taken out and put back pending at the epochs they were staged from
+        (:meth:`_unstage_back`), as any stage past the bound's left-out keys are: the sliced state keeps its slices, and
+        the stage does not grow past the bound while it is sliced.
+
+        :param name: the table
+        :ptype name: str
+        :param scopes: the scopes whose keys may go back
+        :ptype scopes: AbstractSet[str | None]
+        :return: how many keys went back
+        :rtype: int
+        """
+        others = frozenset(scope for scope in scopes if scope is not None and scope not in self._part_staged)
+        if not others:
+            return 0
+        keys, _ = await self._leaving_keys(
+            self._tables[name], self._staged_scope_rows.get(name, ()), self._staged_heard.get(name, ()), others
+        )
+        if keys.num_rows:
+            await self._unstage_back(name, keys)
+        return int(keys.num_rows)
 
     async def _keep_left_out(self) -> None:
         """once the change applied (or nothing of it is): each kept stage of :meth:`_leave_out` is its table's stage
@@ -13202,6 +13296,7 @@ class CopyFollower:
             self._staged = with_entry(self._staged, name, held.change)
             self._staged_heard = with_entry(self._staged_heard, name, (held.pairs,))
             self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (held.scopes,))
+            self._staged_scope_counts = with_entry(self._staged_scope_counts, name, held.scope_counts)
             self._staged_scopes = with_entry(self._staged_scopes, name, held.scope_set)
         self._kept_carry = frozen({name: held.carry for name, held in keeping.items()})
 
@@ -13444,6 +13539,7 @@ class CopyFollower:
             self._staged = without_entry(self._staged, name)
             self._staged_scopes = without_entry(self._staged_scopes, name)
             self._staged_scope_rows = without_entry(self._staged_scope_rows, name)
+            self._staged_scope_counts = without_entry(self._staged_scope_counts, name)
             self._staged_touched = without_entry(self._staged_touched, name)
             self._staged_files = without_entry(self._staged_files, name)
             # its keys at their epochs go back heard (each key is staged again from its files), its partitions go
@@ -13815,6 +13911,11 @@ class CopyFollower:
         self._staged_heard = with_entry(self._staged_heard, name, (*self._staged_heard.get(name, ()), staged.pairs))
         self._staged_scope_rows = with_entry(
             self._staged_scope_rows, name, (*self._staged_scope_rows.get(name, ()), staged.scopes)
+        )
+        self._staged_scope_counts = with_entry(
+            self._staged_scope_counts,
+            name,
+            _counts_moved(self._staged_scope_counts.get(name, _NO_COUNTS), add=_scope_counts(staged.scopes)),
         )
         self._staged_scopes = with_entry(
             self._staged_scopes, name, self._staged_scopes.get(name, frozenset()) | frozenset(staged.scope_set)

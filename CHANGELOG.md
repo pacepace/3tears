@@ -26,15 +26,22 @@ packages (bumped in lock-step).
 - core: a stage kept beside the copy (its scope moved while a pass read) that a later pass topped up held each key it
   staged again twice more: its scope row again, and its earlier epochs again beside the new one (each top-up merges a
   key from every epoch staged). Three passes of one moving state held 3,000 keys as 9,000 scope rows and 18,000 keys
-  at epochs. The stage now holds each key once and each key at each epoch once, worked out in the copy's worker
-  process past `INLINE_KEYS` rows.
+  at epochs. A pass now adds to the stage only the keys at epochs and the scope rows it lacks (the take already looks
+  the stage up), so a top-up costs the change: 5,000 rows a pass, whether the stage holds 100,000 keys or 1,000,000.
 - core: `KEPT_STAGE_ROWS` counted a stage's keys at their epochs, so a key changed by two loads counted twice (a
   backlog of 1,100,010 keys counted as 1,320,010) and a stage under the bound was put back. It now counts the
   stage's rows, each key once.
 - core: a stage holding a state staged in slices waited for the writer's full when the whole stage passed
   `KEPT_STAGE_ROWS`, though no state of it did alone: a load's backlog over ten states, one of them sliced, asked the
-  writer for a full of every state. Only the sliced state's own rows are judged now. One sliced state past the bound
-  alone still waits for its full (a table with fulls), or keeps its stage and says so at WARNING (one without).
+  writer for a full of every state. Only the sliced state's own rows are judged now, read off a count of each
+  state's rows kept with the stage (no row of the stage read). Past the bound the other states' kept keys still go
+  back pending while the sliced state keeps its slices, so the stage stays bounded while a state is sliced. One sliced
+  state past the bound alone still waits for its full (a table with fulls), or keeps its stage and says so at WARNING
+  (one without).
+- core: a copy's read of delta files held every file's keys until the read ended; it holds the last file's alone.
+  For a table whose state is in its rows, a split commit's file had its states read once a record; once a commit
+  now. A whole-table change split into prefix runs heard its file once a record, staged once a record; it is heard
+  once, at the write's (last record's) epoch.
 
 ### core: settle hooks hand named counts back to the serving process
 

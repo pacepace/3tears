@@ -7441,6 +7441,50 @@ async def test_a_stage_of_states_each_under_the_kept_bound_whose_sum_passes_it_w
     assert world.l3.statements[_RESET] == 0
 
 
+async def _il_tx_kept_then_va_sliced(world: _World) -> None:
+    """IL's and TX's four keys each staged and kept beside the copy (their scopes move while each pass reads), then
+    VA's twelve keys staged a slice of five, IL and TX still moving: thirteen rows on the stage, VA's five."""
+
+    def moves() -> None:
+        world.lock.commit("state:IL", "state:TX")
+
+    for state in ("IL", "TX"):
+        world.write(_RESET, [(state, 100 + i, 1) for i in range(4)])
+        world.lock.on_read = (world.lock.reads + 2, moves)
+        await world.follower.catch_up()
+    world.lock.on_read = (world.lock.reads + 2, moves)
+    await _sliced_va(world, 1)
+    world.lock.on_read = None
+
+
+async def test_a_stage_past_the_kept_bound_puts_back_its_other_states_and_keeps_the_sliced_states_slices(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a stage past ``KEPT_STAGE_ROWS`` that holds a state staged in slices within its own bound keeps every
+    state's kept keys: the stage then grows past the bound with no limit while the state is sliced. As for any stage
+    past the bound, the other states' kept keys go back pending (staged again from their files by key) and the sliced
+    state keeps its slices. Thirteen rows against ten: IL's and TX's eight go back, VA's five stay; then every state
+    applies, with no full and no L3 read."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", 10)
+    world = _World(_volume)
+    await world.started()
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+    await _il_tx_kept_then_va_sliced(world)
+
+    said = [
+        getattr(record, "extra_data", {})
+        for record in caplog.records
+        if record.getMessage().startswith("copy follower left scopes out of a change")
+    ][-1]
+    assert (said["kept_rows"], said["put_back_keys"]) == ({_RESET: 5}, {_RESET: 8}), said
+    for _ in range(4):
+        await world.follower.catch_up()
+    assert world.same()
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert world.l3.statements[_RESET] == 0
+
+
 async def test_one_sliced_state_past_the_kept_bound_alone_waits_for_the_writers_full(
     _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
