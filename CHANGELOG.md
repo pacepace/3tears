@@ -6,7 +6,6 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-<<<<<<< HEAD
 ### tooling: `scripts/typecheck.sh` keeps mypy's cache on the machine's own disk, one per checkout
 
 **Changed** (#1472). Nothing for a caller to change.
@@ -66,7 +65,6 @@ recorded `failed` with "the page has no readable text". The two reasons stay dis
 
 **Dependencies:** the `[extract]` extra names `htmldate`, which trafilatura already installs.
 
-=======
 ### core, langgraph: loop-timing tests keep their own work off the event loop
 
 **Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
@@ -83,7 +81,6 @@ recorded `failed` with "the page has no readable text". The two reasons stay dis
   the guard's 0.25 s. Both, and its sibling speed test's setup, snapshot and restores, now run on a thread (the test
   database allows any one thread at a time). Its longest loop turn went from 84-89 ms of CPU on an M-series laptop to
   3-4 ms; the bounds it asserts are unchanged.
->>>>>>> origin/fix/develop-timing-reds
 ## v0.97.1 -- 2026-12-17
 
 ### core: the L1 ledger's fold and evictions take turns with the event loop
