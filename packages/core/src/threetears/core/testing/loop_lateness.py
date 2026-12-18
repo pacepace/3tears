@@ -614,11 +614,11 @@ async def trusted(
     faults = _disk_waits if disk_waits is None else disk_waits
     seen: list[str] = []
     for _ in range(attempts):
-        before = _crowding(threads, probe)
+        before = await _crowding_off_the_loop(threads, probe)
         waits = faults()
         measured = await measure()
         waited = faults() - waits
-        after = _crowding(threads, probe)
+        after = await _crowding_off_the_loop(threads, probe)
         ticks, host = window(measured)
         verdict = _untrusted(
             host_lateness(host, ticks), (before, after), host_may_be_late, cpu_may_be_crowded, disk_waits=waited
@@ -689,6 +689,25 @@ def quietly(
 def _crowding(threads: int | None, probe: Callable[[int], float]) -> float | None:
     """:func:`_cpu_crowding` on ``threads`` threads; None when the measurement names none (a loop's ticks alone)."""
     return None if threads is None else _cpu_crowding(threads, probe)
+
+
+async def _crowding_off_the_loop(threads: int | None, probe: Callable[[int], float]) -> float | None:
+    """:func:`_crowding` for :func:`trusted`, taken on a thread while the test's loop waits.
+
+    The probe starts its spin threads and joins them, reads and writes the host's record, and on a session's first
+    take starts the host's idle-loop process (:func:`_first_take`): 0.12-0.28 s of wall on an Apple M-series laptop,
+    and on the pool's slowest timing host 0.17-0.22 s of the loop thread's own CPU in :func:`_spun` with a planted
+    spin beside it, which held the test's loop in one turn past the loop-stall guard's 0.25 s (2026-12-14 and
+    2026-12-17, brooks-nas). It measures the host's cores, never the loop, so it is the same answer from any thread.
+
+    :param threads: the threads the measured path runs on, or None
+    :ptype threads: int | None
+    :param probe: takes the spin (:func:`_taken` on a real host)
+    :ptype probe: Callable[[int], float]
+    :return: the crowding, or None when no threads are named
+    :rtype: float | None
+    """
+    return None if threads is None else await asyncio.to_thread(_cpu_crowding, threads, probe)
 
 
 def _disk_waits() -> int:

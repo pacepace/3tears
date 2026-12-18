@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, langgraph: loop-timing tests keep their own work off the event loop
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- `threetears.core.testing.loop_lateness.trusted` took its CPU-crowding probe (spin threads started and joined, the
+  host's record read and written, a session's first take beside a host ticker) on the test's own event loop, before
+  and after every measurement: the loop-stall guard caught 0.17-0.22 s of the loop thread's CPU in it, past its
+  0.25 s with the rest of the turn, on the pool's slowest timing host. The probe now runs on a thread while the loop
+  waits; it measures the cores, so its answer is the same. The longest loop turn in
+  `test_a_spin_planted_on_the_path_s_threads_makes_the_window_untrusted_and_a_quiet_one_is_trusted` went from
+  1.2-1.5 s of wall (17-22 ms CPU) on an M-series laptop to 1 ms.
 ## v0.97.1 -- 2026-12-17
 
 ### core: the L1 ledger's fold and evictions take turns with the event loop
