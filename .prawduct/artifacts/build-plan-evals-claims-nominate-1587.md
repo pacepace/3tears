@@ -108,7 +108,7 @@ that.)
    `asserted_true` and that its parts sum to the asserted claims neither true nor contradicted. A restatement counts
    as `asserted_true` already counts it (by its own stored verdict and web state, which are its original's).
 3. **No new calls; filled where a tally is counted.** A new run, a re-judge, a re-grade, or a re-measure that re-cuts
-   the cell counts it. A plain re-measure keeps the stored tally (`run/remeasure.py` re-reads only what a moved
+   the cell counts it. A plain re-measure keeps the stored tally (`packages/evals/src/threetears/evals/run/remeasure.py` re-reads only what a moved
    definition touches), so a stored run does not gain the split from it. [DECISION 2026-12-18, correcting the first
    draft, which assumed re-measure recounts: no backfill step. Discodon's opted-in arm takes a new fingerprint and
    never pools with stored runs, and Discodon computed the split for its stored passes itself. A re-measure step that
@@ -116,15 +116,15 @@ that.)
    fill it.] Nothing in a grade or a criterion's definition or fingerprint moves; a newly counted tally's bundle
    evidence fingerprint does, as it did when `asserted_true` arrived.
 4. **Core minor 15.40, additive**: a 15.39 build reads a tally carrying it under its newer-minor tolerance, keeps it
-   and writes it back. MIGRATIONS.toml, the versioning ledger, schema pins, `api/surface.json`, generated docs, the
+   and writes it back. MIGRATIONS.toml, the versioning ledger, schema pins, `packages/evals/api/surface.json`, generated docs, the
    root CHANGELOG's evals entry.
 5. `<c>_undetermined`'s description names its five parts; each part's description says what would move it (more
    budget reaches `skipped`; opting in to `uncited` reaches `unsearched`; neither reaches `unsettled` or `conflict`).
 
 - Files: `packages/evals/src/threetears/evals/schema/models.py` (`UndeterminedCauses`, `ClaimTally`),
-  `kernel/claims/readings.py` (`_READINGS`, `claim_readings`, `claim_tally`), `schema/versioning.py`,
-  `packages/evals/MIGRATIONS.toml`, pins, `api/surface.json`, generated docs, `CHANGELOG.md`; whatever lists claim
-  reading names (`quick/claims.py`, golden reading lists).
+  `packages/evals/src/threetears/evals/kernel/claims/readings.py` (`_READINGS`, `claim_readings`, `claim_tally`), `packages/evals/src/threetears/evals/schema/versioning.py`,
+  `packages/evals/MIGRATIONS.toml`, pins, `packages/evals/api/surface.json`, generated docs, `CHANGELOG.md`; whatever lists claim
+  reading names (`packages/evals/src/threetears/evals/quick/claims.py`, golden reading lists).
 - Tests: one cell holding one claim of each cause reads each count 1 and `undetermined` 5; a tally without the record
   reads none of the five and still reads `undetermined`; the validator refuses parts that do not sum, and the record
   without `asserted_true`; a hedged or attributed unverifiable claim counts in no part; a tally stored at 15.39 loads.

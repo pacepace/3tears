@@ -89,7 +89,8 @@ PINNED_CORE_SCHEMA_MINOR = 40
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
     # Re-taken at 15.40, which lets a claim tally say why its undetermined claims are undetermined
-    # (``ClaimTally.undetermined_causes``), after 15.39 let a claim's grade say a criterion nominated it for the web
+    # (``ClaimTally.undetermined_causes``) and the criterion's own skipped nominations
+    # (``ClaimJudgeCounts.web_skipped_criterion``), after 15.39 let a claim's grade say a criterion nominated it for the web
     # check (``GradedClaim.nominated_by`` ``criterion``), 15.38 let a cell's claim evidence carry what its unit
     # dimensions' judge must know beside the case material (``ClaimEvidence.unit_material``), 15.37 recorded what
     # each unit-scoped rubric dimension's judge left on each unit (``EvalResult.unit_scores``), 15.36 let an
@@ -104,7 +105,7 @@ CORE_SHAPE_DIGESTS: dict[str, str] = {
     "eval_launch": "601fae85da418289a0b36c8ea19977c7ebb985e9301b2cffaac8f05563d3cb82",
     "eval_out_of_run_spend": "fd33a1d526bd0ed89546bd131410e6cd9bf23764faf253bdd43c0d4cf955976e",
     "eval_regrade_guard": "9b7c71d8e901caccc4cbd841dd5e4b705a34596bee99f3fd516471ae96ed5dbb",
-    "eval_result": "76d6929a954b8524aa2f74247e04a4d9f302b7a3bff9cdd2a946f60768a0fc67",
+    "eval_result": "cd220ac4df752566829485dbd085b256b7220664bd5daa0271c8ac002e51433b",
     "eval_run": "ff04e90a7fb0f1064fd966858607d469fa651649c6449eb947cb74efd63b1be2",
     "eval_schedule_fire": "b9ce7364aa23044d34b152e8dcf8dcafc237d2088262d5cf4ebfc6b1dbdcc2e3",
     "eval_second_judge_pass": "fbd6c4504697429ca3edb4fa719f07261daf0ea018d0dd5ffbc93f44b4aa2e7f",

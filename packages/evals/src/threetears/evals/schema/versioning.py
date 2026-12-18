@@ -771,9 +771,12 @@ CORE_SCHEMA_VERSION: int = 15
 #:   the first cause that holds for it: ``conflict`` (case evidence on both sides), ``unsettled`` (checked on the web),
 #:   ``skipped`` (nominated and not checked), ``lost`` (left by a failed web step) and ``unsearched`` (never sent to
 #:   the web). The five add up to the asserted claims neither true nor contradicted, so the record needs
-#:   ``asserted_true``. Five diagnostic readings read it; a tally without it carries none of them. In no identity, key,
-#:   label key or digest; a bundle's tally fingerprint leaves the field out while None. An older build reads such a
-#:   result under its newer-minor tolerance and keeps the field.
+#:   ``asserted_true``. Five diagnostic readings read it; a tally without it carries none of them. Beside it,
+#:   ``ClaimJudgeCounts.web_skipped_criterion`` (default 0, left out while 0) counts, of ``web_skipped`` less
+#:   ``web_unstored``, the claims the criterion nominated, so the skipped-claims caveat counts only the judge's; a tally
+#:   stored before it reads 0, which is true, since no criterion nominated a claim before v15.39. Neither is in any
+#:   identity, key, label key or digest; a bundle's tally fingerprint leaves each out while unset. An older build reads
+#:   such a result under its newer-minor tolerance and keeps the fields.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 CORE_SCHEMA_MINOR: int = 40
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""

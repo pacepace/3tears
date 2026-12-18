@@ -942,3 +942,10 @@ covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say 
 against its entity's key facts before the web decides it) is built before ask 1 (the undetermined share split by cause),
 the owner: "Yes" to keeping the order, ask 1 first. Item 3 bites only a keyed arm that opts in to `"uncited"`; Discodon's
 no-key arm is unblocked by ask 2, and its keyed arm stays on `"doubted"` until item 3 lands.
+
+**2026-12-18 (#1587's verify-resolutions review runs past the version checks).** Asked whether the verify-resolutions
+review of the final review's fixes (rev-20261218T130639Z-0fb6afd4) may run with `--force` while
+`test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` fail, both
+failing on merge-base a70ca5345 too because the evals line has not taken develop's v0.98.0, the owner: "1 yes". It
+covers those two failures only (whole run 14:05Z, 74,741 passed); any other red still stops the commit, and the whole
+suite runs again at the PR.

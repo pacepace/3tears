@@ -1019,6 +1019,11 @@ def test_a_tally_holds_every_count_the_diagnostics_read_and_the_tags_nest() -> N
         ),
         pytest.param({"web_checked": 0, "web_decided": 0}, "true_ungrounded", id="true-ungrounded-unchecked"),
         pytest.param({"web_decided": 3, "web_checked": 3}, "web_decided", id="web-decided-unasserted"),
+        pytest.param(
+            {"web_skipped": 1, "web_unstored": 1, "web_skipped_criterion": 1},
+            "web_skipped_criterion",
+            id="criterion-skips-beyond-the-budget-skips",
+        ),
     ],
 )
 def test_counts_no_set_of_claims_could_give_are_refused(changes: dict[str, Any], named: str) -> None:

@@ -7508,7 +7508,8 @@ class GradedClaim(CoreShapeModel):
         default="none",
         description="`checked` on the web; `skipped_cap`, nominated and not checked (past the cell's web budget, "
         "refused by the cost cap, cut by the cell's deadline, or, graded again under today's definition, with no "
-        "stored web check to read: `web_unstored`); `lost`, nominated and left undecided by a web step that failed "
+        "stored web check to read: `web_unstored`); `lost`, nominated within the cell's web budget and left undecided by a "
+        "web step that failed "
         "(the grade's `web_loss`); or `none`. A restatement reads its original's.",
     )
     web_unstored: bool = Field(
@@ -7831,7 +7832,8 @@ class ClaimGrade(CoreShapeModel):
         default=None,
         exclude_if=lambda value: value is None,
         description="Why the web step failed (CLAIM_LOSSES), which costs the cell only the web's decisions: the claims "
-        "it had not decided read `lost` and unverifiable, never false, and every verdict case evidence or an earlier "
+        "within the cell's web budget it had not decided read `lost` and unverifiable, never false (those past the "
+        "budget read `skipped_cap`, as they would had it not failed), and every verdict case evidence or an earlier "
         "web check decided stands. None (left out) when it did not fail, or was not asked.",
     )
     web_replayed: bool = Field(
@@ -8020,6 +8022,16 @@ class ClaimJudgeCounts(CoreShapeModel):
         "stored web check to read (`GradedClaim.web_unstored`): no budget skipped them, and only a new run, which "
         "searches live, checks them. 0 (left out) when none was, and on a tally stored before the count.",
     )
+    web_skipped_criterion: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description="Of `web_skipped`, less `web_unstored`, the claims the criterion nominated (`GradedClaim."
+        "nominated_by` `criterion`, a web budget that nominates uncited claims) that its budget, the cost cap or the "
+        "deadline left unchecked: the opt-in's designed reach, which a rerun skips again, so the skipped-claims caveat "
+        "counts only the judge's. In no reading. 0 (left out) when none was, and on a tally stored before the count, "
+        "which is true of it: no criterion nominated a claim before core minor 15.39.",
+    )
 
     @model_validator(mode="after")
     def _counts_nest(self) -> Self:
@@ -8061,6 +8073,7 @@ class ClaimJudgeCounts(CoreShapeModel):
             ("evidence_conflicts", self.evidence_conflicts, supported + self.unverifiable),
             ("web_checked + web_skipped", self.web_checked + self.web_skipped, self.claims),
             ("web_unstored", self.web_unstored, self.web_skipped),
+            ("web_skipped_criterion", self.web_skipped_criterion, self.web_skipped - self.web_unstored),
             ("true_ungrounded", self.true_ungrounded, self.web_checked),
             ("web_decided", self.web_decided, min(self.asserted, self.web_checked)),
         )
@@ -8149,13 +8162,14 @@ class UndeterminedCauses(CoreShapeModel):
     )
     skipped: int = Field(
         ge=0,
-        description="Nominated and not checked (`web` `skipped_cap`): past the cell's web budget, refused by the cost "
-        "cap, cut by the cell's deadline, or, graded again from what the cell stored, with no stored web check to read "
+        description="Nominated and not checked (`web` `skipped_cap`): past the cell's web budget (whether or not its "
+        "web step failed), refused by the cost cap, cut by the cell's deadline, or, graded again from what the cell stored, with no stored web check to read "
         "(`GradedClaim.web_unstored`). More budget, or a new live run, reaches it.",
     )
     lost: int = Field(
         ge=0,
-        description="Nominated and left undecided by a web step that failed (`web` `lost`, the grade's `web_loss`). "
+        description="Nominated within the cell's web budget and left undecided by a web step that failed (`web` "
+        "`lost`, the grade's `web_loss`). "
         "A re-judge that finishes the web step reaches it.",
     )
     unsearched: int = Field(

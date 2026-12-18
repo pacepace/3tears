@@ -836,9 +836,14 @@ def _in_conflict(citations: Sequence[ClaimCitation], outranks: Mapping[str, froz
     return stances == {"supports", "contradicts"}
 
 
+#: Who nominated a claim for the web check: the judge, which doubts it, or the criterion, whose web budget nominates
+#: every claim no case evidence cites (``GradedClaim.nominated_by``).
+Nominator = Literal["judge", "criterion"]
+
+
 def nominations(
     claims: Sequence[ExtractedClaim], verification: Verification, *, nominate: Literal["doubted", "uncited"]
-) -> dict[int, Literal["judge", "criterion"]]:
+) -> dict[int, Nominator]:
     """The claims the truth step nominates for the web check under the criterion's rule, each a world claim that
     restates nothing, with who nominated it (:func:`truth_verdict`): what a grade, a re-grade and a repeat check.
 
@@ -847,7 +852,7 @@ def nominations(
     :param nominate: The criterion's nomination rule (``WebBudget.nominate``).
     :return: claim position -> ``judge`` or ``criterion``, in claim order.
     """
-    nominated: dict[int, Literal["judge", "criterion"]] = {}
+    nominated: dict[int, Nominator] = {}
     for position, (claim, finding) in enumerate(zip(claims, verification.findings, strict=True)):
         if finding is None or claim.restates is not None:
             continue

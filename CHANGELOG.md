@@ -67,6 +67,17 @@ criterion's definition or its fingerprint moves. They read one new stored record
 counted again: a re-judge, a re-grade, or a re-measure that re-cuts the cell. A plain re-measure does not count them
 again. A host claim reader that answered one of the five names renames it.
 
+**Changed:** the `claims_web_skipped` caveat ("resume or rerun") counts only a claim the judge doubted that the budget,
+the cost cap or the deadline skipped. Under `nominate = "uncited"`, skipping the criterion's own nominations past the
+budget is the opt-in's designed reach, which a rerun skips again, so `<c>_undetermined_skipped` reports it and no
+caveat does. The tally counts those claims apart (`ClaimJudgeCounts.web_skipped_criterion`, same minor, in no
+reading).
+
+**Fixed:** a web step that failed stored every nominated claim it had not decided as `lost`, those past
+`max_checked_per_cell` included, which the budget would never have reached. Only the claims within the budget read
+`lost` now, and the rest `skipped_cap`, as a re-grade over stored checks already read them. A grade stored before this
+build may hold such claims as `lost`, and a re-judge that finishes its web step reads them `skipped_cap`.
+
 ### evals: seven faults that hung a save, lost paid answers or raised false alerts
 
 **Fixed.** Nothing a host must change.

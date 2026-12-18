@@ -300,8 +300,8 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             None,
             share=False,
             formula="asserted world claims neither true nor false nominated for the web check and not checked: past "
-            "the cell's budget, refused by the cost cap, cut by the cell's deadline, or with no stored web check to "
-            "read",
+            "the cell's budget (whether or not its web step failed), refused by the cost cap, cut by the cell's "
+            "deadline, or with no stored web check to read",
             population=_SPLIT,
             evidence=f"{_CAUSE}; {_ASSERTED}. More web budget (max_checked_per_cell), a higher cost cap or a later "
             "deadline reaches it; a grade made again from what its cell stored counts here each claim it has no "
@@ -311,8 +311,8 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             "Undetermined claims a failed web step left",
             None,
             share=False,
-            formula="asserted world claims neither true nor false nominated for the web check and left undecided by "
-            "a web step that failed",
+            formula="asserted world claims neither true nor false nominated for the web check within the cell's web "
+            "budget and left undecided by a web step that failed",
             population=_SPLIT,
             evidence=f"{_CAUSE}; {_ASSERTED}. A re-judge, which finishes the lost web step, reaches it",
         ),
@@ -968,9 +968,9 @@ def claim_tally(
       any of its segments holds an asserted contradicted world claim, read off the segment, which a claim's ``unit``
       must agree with. The units are the cut's (``ClaimEvidence.segmentation``), which the cell's result records
       (``EvalResult.claim_cut``): cells under two cuts are two definitions of every per-unit reading, never pooled.
-    - A **failed web step** costs only the web's decisions: the claims it left undecided read ``lost`` and count
-      unverifiable, and the tally carries the grade's ``web_loss``, read off the stored grade so a tally recomputed
-      from it keeps the loss.
+    - A **failed web step** costs only the web's decisions: the claims it left undecided within the cell's budget
+      read ``lost`` (those past it ``skipped_cap``, as in a step that does not fail) and count unverifiable, and the
+      tally carries the grade's ``web_loss``, read off the stored grade so a tally recomputed from it keeps the loss.
     - **Replayed web checks**: the tally carries the grade's ``web_replayed``, so a page can say its web verdicts read
       a recording, never a live search; and its ``web_stored``, so a re-grade's web readings over the checks its cell
       stored pool apart from a live search's (:func:`~threetears.evals.kernel.scoring.claim_definitions`).
@@ -1149,6 +1149,10 @@ def _counted(call: ClaimCall, claims: list[GradedClaim], *, ground_read: bool) -
         web_checked=sum(claim.web == "checked" for claim in claims),
         web_skipped=sum(claim.web == "skipped_cap" for claim in claims),
         web_unstored=sum(claim.web_unstored for claim in claims),
+        web_skipped_criterion=sum(
+            claim.web == "skipped_cap" and not claim.web_unstored and claim.nominated_by == "criterion"
+            for claim in claims
+        ),
     )
 
 
