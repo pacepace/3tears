@@ -81,8 +81,48 @@ fingerprint, so its runs never pool with today's. (5) A grade stored before the 
 
 ## Chunk 02: say why a claim is undetermined (#1587 ask 1)
 
-Planned after the pin: split `<criterion>_undetermined_share` by cause (searched and not settled, `skipped_cap`, never
-nominated, `evidence_conflict`), read from what the grade stores. Its design is written here before it is built.
+Ordered before #1587 item 3 by the owner (2026-12-18, `.prawduct/owner-rulings.md`).
+
+**The problem.** `<c>_undetermined` (asserted world claims neither true nor false) mixes claims the web searched and
+could not settle with claims nobody searched. A reader of the no-key arm cannot tell how much of it more search would
+reach. (The issue says `undetermined_share`; the reading that exists is the count `<c>_undetermined`, and this splits
+that.)
+
+**Design (mine, flagged for the boundary review):**
+
+1. **Five diagnostics that add up to `<c>_undetermined`**, each a count of asserted world claims whose verdict is
+   `unverifiable`, by one cause, checked in this order so each claim has one:
+   - `<c>_undetermined_conflict`: case evidence both supports and contradicts it (`evidence_conflict`);
+   - `<c>_undetermined_unsettled`: checked on the web, which did not settle it (`web` `checked`);
+   - `<c>_undetermined_skipped`: nominated and not checked: past the cell's budget, the cost cap, the deadline, or no
+     stored check to read (`web` `skipped_cap`, `web_unstored` included);
+   - `<c>_undetermined_lost`: nominated and left undecided by a failed web step (`web` `lost`);
+   - `<c>_undetermined_unsearched`: never sent to the web: nobody nominated it, or the criterion has no web budget
+     (`web` `none`).
+   Counts, not shares, as `<c>_undetermined` is: they sum over cells, and a share is a ratio the reader takes over the
+   population they choose. Diagnostics (no better end). A conflict carries case citations, so it is never nominated:
+   the order only makes the partition explicit.
+2. **Stored on the tally as one optional record**, `ClaimTally.undetermined_causes: UndeterminedCauses | None` (the
+   five counts), counted in `claim_tally` beside `asserted_true`, over every judge. None (left out) on a tally stored
+   before it, so the five readings are absent there, never 0. The tally's validator holds that it needs
+   `asserted_true` and that its parts sum to the asserted claims neither true nor contradicted. A restatement counts
+   as `asserted_true` already counts it (by its own stored verdict and web state, which are its original's).
+3. **No new calls, no re-grade:** a stored run gains the split by re-measuring, which recomputes tallies from stored
+   grades. Nothing in a grade, a criterion's definition or its fingerprint moves.
+4. **Core minor 15.40, additive**: a 15.39 build reads a tally carrying it under its newer-minor tolerance, keeps it
+   and writes it back. MIGRATIONS.toml, the versioning ledger, schema pins, `api/surface.json`, generated docs, the
+   root CHANGELOG's evals entry.
+5. `<c>_undetermined`'s description names its five parts; each part's description says what would move it (more
+   budget reaches `skipped`; opting in to `uncited` reaches `unsearched`; neither reaches `unsettled` or `conflict`).
+
+- Files: `packages/evals/src/threetears/evals/schema/models.py` (`UndeterminedCauses`, `ClaimTally`),
+  `kernel/claims/readings.py` (`_READINGS`, `claim_readings`, `claim_tally`), `schema/versioning.py`,
+  `packages/evals/MIGRATIONS.toml`, pins, `api/surface.json`, generated docs, `CHANGELOG.md`; whatever lists claim
+  reading names (`quick/claims.py`, golden reading lists).
+- Tests: one cell holding one claim of each cause reads each count 1 and `undetermined` 5; a tally without the record
+  reads none of the five and still reads `undetermined`; the validator refuses parts that do not sum, and the record
+  without `asserted_true`; a hedged or attributed unverifiable claim counts in no part; a tally stored at 15.39 loads.
+- Critic: `final` (the plan's last chunk).
 
 ## Verification
 
