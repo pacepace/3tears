@@ -8130,6 +8130,41 @@ class ClaimUnitWeb(CoreShapeModel):
         return self
 
 
+class UndeterminedCauses(CoreShapeModel):
+    """Why a cell's undetermined claims are undetermined: its asserted world claims that read ``unverifiable``, each
+    counted under one cause, the first of these that holds for it (:attr:`ClaimTally.undetermined_causes`). The five
+    add up to the asserted claims neither true nor false, and say how much of them more search would reach."""
+
+    model_config = _CLAIM_RECORD
+
+    conflict: int = Field(
+        ge=0,
+        description="Case evidence both supports and contradicts it (`GradedClaim.evidence_conflict`). It cites case "
+        "evidence, so it is never nominated, and no web check reaches it.",
+    )
+    unsettled: int = Field(
+        ge=0,
+        description="Checked on the web, which did not settle it (`GradedClaim.web` `checked`). More budget does not "
+        "reach it.",
+    )
+    skipped: int = Field(
+        ge=0,
+        description="Nominated and not checked (`web` `skipped_cap`): past the cell's web budget, refused by the cost "
+        "cap, cut by the cell's deadline, or, graded again from what the cell stored, with no stored web check to read "
+        "(`GradedClaim.web_unstored`). More budget, or a new live run, reaches it.",
+    )
+    lost: int = Field(
+        ge=0,
+        description="Nominated and left undecided by a web step that failed (`web` `lost`, the grade's `web_loss`). "
+        "A re-judge that finishes the web step reaches it.",
+    )
+    unsearched: int = Field(
+        ge=0,
+        description="Never sent to the web (`web` `none`): nobody nominated it, or the criterion has no web budget. "
+        "Opting the criterion in to uncited claims (`WebBudget.nominate` `uncited`) reaches the ones nobody nominated.",
+    )
+
+
 class ClaimTally(CoreShapeModel):
     """A cell's counts under one claim criterion, derived from its grade, on the result
     (:attr:`EvalResult.claim_tallies`) so every reading is computed without reading the trace."""
@@ -8232,6 +8267,15 @@ class ClaimTally(CoreShapeModel):
         "judge. None (left out) for a tally stored before the count, which no other count gives, so the readings that "
         "need it are absent.",
     )
+    undetermined_causes: UndeterminedCauses | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Its asserted world claims neither true nor false, over every judge, each counted under why: case "
+        "evidence in conflict, checked on the web and unsettled, nominated and not checked, left by a failed web step, "
+        "or never sent to the web. The parts add up to the asserted claims less the true and the contradicted, so it "
+        "needs `asserted_true`. None (left out) for a tally stored before the split, which no other count gives, so "
+        "its five readings are absent, never 0.",
+    )
     web_units: tuple[ClaimUnitWeb, ...] = Field(
         default=(),
         exclude_if=lambda value: not value,
@@ -8280,7 +8324,8 @@ class ClaimTally(CoreShapeModel):
             step that was asked and not lost; a lost ground step where it asks none;
             a ground step lost to undeclared documents where documents were declared; more dropped asserted specific
             world items than dropped items; a silent cell counting a unit, a claim, a dropped item, a loss or a
-            derived reading; or two entries for one judge.
+            derived reading; undetermined causes beside no true count, whose parts do not add up to the asserted claims
+            neither true nor false, or a cause above its judges' count of that state; or two entries for one judge.
         """
         if self.silent and (
             self.units
@@ -8337,6 +8382,27 @@ class ClaimTally(CoreShapeModel):
                     f"a tally counts {self.asserted_true} asserted claims true, and its judges count {asserted} "
                     f"asserted, {false} of them false, {decided_true} claims true and {unverifiable} unverifiable"
                 )
+        if (causes := self.undetermined_causes) is not None:
+            if self.asserted_true is None:
+                raise ValueError(
+                    "a tally splits its undetermined claims by cause, and counts no true claims: the undetermined "
+                    "claims are the asserted ones less the true and the false, so the split needs asserted_true"
+                )
+            undetermined = sum(entry.asserted for entry in self.by_judge) - self.asserted_true - false
+            parts = causes.conflict + causes.unsettled + causes.skipped + causes.lost + causes.unsearched
+            if parts != undetermined:
+                raise ValueError(
+                    f"a tally splits {parts} undetermined claims by cause, and counts {undetermined} asserted claims "
+                    "neither true nor false"
+                )
+            # Each cause is a part of the claims of every tag its judges count under the same state.
+            nested = (
+                ("conflict", causes.conflict, sum(entry.evidence_conflicts for entry in self.by_judge)),
+                ("unsettled", causes.unsettled, sum(entry.web_checked for entry in self.by_judge)),
+                ("skipped", causes.skipped, sum(entry.web_skipped for entry in self.by_judge)),
+            )
+            if over := [name for name, part, whole in nested if part > whole]:
+                raise ValueError(f"a tally's undetermined causes do not nest in its judges' counts: {', '.join(over)}")
         if not self.documents_declared and any(entry.grounded_specific for entry in self.by_judge):
             raise ValueError("a tally counts grounded claims, and the cell declared no documents to ground them")
         if not self.grounded and (self.ground_loss is not None or any(e.grounded_specific for e in self.by_judge)):

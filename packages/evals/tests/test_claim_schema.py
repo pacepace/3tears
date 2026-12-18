@@ -64,6 +64,7 @@ from threetears.evals.schema.models import (
     JudgedArtifact,
     JudgeEvidence,
     TextSpan,
+    UndeterminedCauses,
     WebCheckRecord,
     WebWindow,
     fingerprint_judged_output,
@@ -1050,6 +1051,47 @@ def test_a_count_of_true_claims_no_set_of_claims_could_give_is_refused(
 def test_a_silent_cell_counts_no_true_claim() -> None:
     with pytest.raises(ValidationError, match="silent cell"):
         _tally(silent=True, units=0, session_claims=0, by_judge=(), asserted_true=1)
+
+
+def _causes(**changes: int) -> UndeterminedCauses:
+    """``_mixed``'s one undetermined claim (two asserted, one false, none true), never sent to the web."""
+    return UndeterminedCauses(**{"conflict": 0, "unsettled": 0, "skipped": 0, "lost": 0, "unsearched": 1, **changes})
+
+
+def test_a_tally_s_undetermined_causes_add_up_to_its_undetermined_claims_and_are_left_out_while_unset() -> None:
+    split = _tally(by_judge=(_mixed(),), units_with_false=1, asserted_true=0, undetermined_causes=_causes())
+
+    assert split.undetermined_causes == _causes()
+    assert "undetermined_causes" not in _tally(by_judge=(_mixed(),), units_with_false=1, asserted_true=0).model_dump()
+
+
+@pytest.mark.parametrize(
+    ("asserted_true", "causes", "named"),
+    [
+        pytest.param(0, _causes(lost=1), "splits 2 undetermined claims by cause, and counts 1", id="parts-over"),
+        pytest.param(0, _causes(unsearched=0), "splits 0 undetermined claims by cause, and counts 1", id="parts-under"),
+        pytest.param(None, _causes(), "the split needs asserted_true", id="no-true-count"),
+        pytest.param(0, _causes(conflict=1, unsearched=0), "do not nest in its judges' counts: conflict", id="nest"),
+    ],
+)
+def test_undetermined_causes_no_set_of_claims_could_give_are_refused(
+    asserted_true: int | None, causes: UndeterminedCauses, named: str
+) -> None:
+    with pytest.raises(ValidationError, match=re.escape(named)):
+        _tally(by_judge=(_mixed(),), units_with_false=1, asserted_true=asserted_true, undetermined_causes=causes)
+
+
+def test_a_result_stored_at_15_39_reads_no_undetermined_cause_and_its_tally_loads() -> None:
+    """A tally stored before the split carries none, and is written back without one: its five readings are absent."""
+    tallied = make_eval_result(
+        id="res-1", scored_at=FIXED_AT, claim_tallies={"rules.claims": _tally(by_judge=(_mixed(),), units_with_false=1)}
+    )
+    document = {**tallied.to_dict(), "schema_minor": 39}
+
+    read = EvalResult.from_dict(document)
+
+    assert read.claim_tallies["rules.claims"].undetermined_causes is None
+    assert "undetermined_causes" not in read.to_dict()["claim_tallies"]["rules.claims"]
 
 
 def test_a_tally_s_units_with_a_false_claim_rest_on_asserted_contradictions_and_grounding_on_documents() -> None:

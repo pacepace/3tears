@@ -765,7 +765,17 @@ CORE_SCHEMA_VERSION: int = 15
 #:   the sentence below is false for such a trace, and true for every other document of this minor. A host that has
 #:   graded under ``uncited`` does not roll back past this build.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 39
+#: - **v15.40** — a claim tally says why its undetermined claims are undetermined (#1587):
+#:   ``ClaimTally.undetermined_causes`` (default None, left out while None, so a tally stored before it is stored byte
+#:   for byte as before), an ``UndeterminedCauses`` counting each asserted world claim that reads unverifiable under
+#:   the first cause that holds for it: ``conflict`` (case evidence on both sides), ``unsettled`` (checked on the web),
+#:   ``skipped`` (nominated and not checked), ``lost`` (left by a failed web step) and ``unsearched`` (never sent to
+#:   the web). The five add up to the asserted claims neither true nor contradicted, so the record needs
+#:   ``asserted_true``. Five diagnostic readings read it; a tally without it carries none of them. In no identity, key,
+#:   label key or digest; a bundle's tally fingerprint leaves the field out while None. An older build reads such a
+#:   result under its newer-minor tolerance and keeps the field.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 40
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
