@@ -1,0 +1,90 @@
+---
+artifact: build-plan
+version: 1
+scope: evals-claims-nominate-1587
+branch: evals/claims-nominate-1587
+base: evals/main
+working-branches: []
+last_validated: 2026-12-18
+governed_by:
+  - artifact: project-preferences
+    dispositions:
+      - "a failure reaches the caller or is recorded (docs/exceptions.md) → conforms: no new handler; a refused state raises ValueError by name"
+      - "leading underscores are a stability contract → conforms: tests reach the nomination through WebBudget, grade_cell/WebChecker.check and GradedClaim"
+      - "lockstep family versions; API growth ships in a MINOR → conforms: no version bump (work PRs never bump)"
+      - "a schema minor is shipped once a consumer pins a commit that writes it → conforms: the new field and the new nominated_by value go in core minor 15.39; nothing shipped is reshaped"
+partition: "serial, one builder in .claude/wt/evals-claims-nominate-1587 cut at origin/evals/main (a70ca5345); one commit per chunk; the coordinating session reviews, integrates into integrate/discodon-search-extract and tags for the Discodon pin"
+---
+
+# Build plan: nominating uncited, undoubted claims for the web check (#1587)
+
+## Goals
+
+**Response taken:** Proceed, citing #1587 ask 2 (filed by the Discodon consumer session; it blocks Discodon as of
+2026-12-18, figures in the issue's comment of that date). Ask 1 (the undetermined share split by cause) is Chunk 02,
+after the pin.
+
+**The problem.** A world claim no case evidence bears on and that the judge does not doubt reads `unverifiable` and is
+never searched: `truth_verdict` nominates only `not citations and suspect`. On Discodon v2.45.8 the no-key arm decides
+91 of 135 true controls (67%); 31 of the 44 undecided were never searched, and even every searched claim decided would
+reach 104 of 135 (77%). Discodon's gate needs 75%.
+
+**Success.** (1) A criterion can opt in, on its `WebBudget`, to nominate every world claim that restates nothing and
+that no case evidence bears on, up to the cell's cap, doubted ones first. (2) Such a claim is graded by the web as a
+doubted one is (`true_ungrounded`, `contradicted`, or `unverifiable`) and stored with its own `nominated_by` value. (3)
+A criterion that does not opt in grades, stores and fingerprints exactly as today. (4) An opted-in criterion has a new
+fingerprint, so its runs never pool with today's. (5) A grade stored before the change loads and reads as it did.
+
+**Decisions (mine, flagged for the boundary review; the consumer agreed to a new value and a moved fingerprint):**
+
+1. **The opt-in is `WebBudget.nominate: Literal["doubted", "uncited"] = "doubted"`**, left out of the dump at its
+   default (`exclude_if`), so every criterion declared today keeps its `web_definition` digest and fingerprint.
+   `uncited` adds every claim with no case citation (cited for or against, before precedence) that the judge did not
+   doubt. A claim with case evidence is never nominated: the web never overrules case evidence.
+2. **The new value is `nominated_by="criterion"`**: the criterion's budget nominated it, not the judge. `judge` still
+   means `suspect`; `criterion` means not suspect and no truth citation. `GradedClaim`'s validator holds both.
+3. **Doubted first, then the rest, each tier spread across units** (#1554's `web_order`): the cap is spent on the
+   judge's nominations in the spread order, and what is left on the criterion's, in the spread order, counting the
+   doubted checks already taken as each unit's turns. A finished lost step continues in the same order. The rule joins
+   `_ORDER_RULE`'s text only through the budget dump (the dump differs only when `nominate` is `uncited`), so a
+   default criterion's digest does not move.
+4. **The web step's prompts are unchanged** where they are neutral about who doubted the claim; if a prompt tells the
+   model the claim is doubted, the `uncited` tier gets its own wording, which is in the definition only when the
+   criterion opts in. The builder reports which.
+5. **Re-grades and repeats nominate as the first grade did**, read from the criterion's budget (`grading.py`
+   `nominated`, `repeat.py`), so a stored opted-in grade re-reads its stored checks and a default one is unchanged.
+6. **Readings are unchanged in formula**: `web_skipped`, `web_units` and the shares count every nominated claim
+   whoever nominated it. Splitting by cause is ask 1 (Chunk 02).
+7. **#1553's post-run re-check is not the place for ask 2**: it already re-checks every unverifiable claim, undoubted
+   ones included, but as a separate reading beside the grade. Discodon's gate reads the arm's own grade, so the
+   in-run opt-in is what raises it. The re-check is untouched.
+8. **Core minor 15.39** carries the field and the widened `nominated_by` Literal (MIGRATIONS.toml, the schema pins,
+   `api/surface.json`, CHANGELOG).
+
+## Chunk 01: nominate uncited claims, opt-in (#1587 ask 2)
+
+- `packages/evals/src/threetears/evals/schema/models.py`: `WebBudget.nominate`; `GradedClaim.nominated_by` widened,
+  its validator.
+- `packages/evals/src/threetears/evals/kernel/claims/verification.py`: `truth_verdict` takes the criterion's
+  nomination rule; `TruthVerdict.nominated_by` widened; the web outcome refusal holds for a claim neither rule
+  nominates.
+- `packages/evals/src/threetears/evals/kernel/claims/web.py`: the two-tier order; the definition.
+- `packages/evals/src/threetears/evals/kernel/claims/grading.py`, `repeat.py`, and every other `truth_verdict` caller.
+- `packages/evals/src/threetears/evals/schema/versioning.py` (15.39), `packages/evals/MIGRATIONS.toml`, pins,
+  `packages/evals/api/surface.json`, generated docs, root `CHANGELOG.md` (the evals entry).
+- Tests: an uncited undoubted claim is searched under `uncited` and never under the default; a cited claim is never
+  searched under either; doubted claims take the cap first and the rest are spread; a default criterion's fingerprint
+  equals today's (a pinned digest, not a recomputation); an `uncited` criterion's differs; a stored grade with
+  `nominated_by="judge"` loads; `criterion` on a suspect claim, or `judge` on an undoubted one, is refused; a repeat of
+  an opted-in grade re-reads its stored checks.
+- Critic: mid-build (`chunk`), then integrated for the Discodon pin.
+
+## Chunk 02: say why a claim is undetermined (#1587 ask 1)
+
+Planned after the pin: split `<criterion>_undetermined_share` by cause (searched and not settled, `skipped_cap`, never
+nominated, `evidence_conflict`), read from what the grade stores. Its design is written here before it is built.
+
+## Verification
+
+Evals package tests touched plus `tests/enforcement/` (ruling 2026-12-15), `lint.sh`, `typecheck.sh`, and
+`test_stats_certificate.py`; a re-certification only if a `DECIDES` file moved.
