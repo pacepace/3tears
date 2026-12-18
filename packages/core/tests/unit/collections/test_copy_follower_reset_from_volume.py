@@ -100,6 +100,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     ChangedRow,
     EpochChange,
     EpochWalk,
+    changed_row_runs,
     owed_delta_file_name,
     walk_by_count,
 )
@@ -278,10 +279,28 @@ class _Log:
         return f"{incarnation}:1"
 
     def commit(self, table: str, keys: list[tuple[str, int]], delta_file: str | None = None) -> str:
-        token = self._next(table)
-        self.records[(table, token)] = EpochChange(
-            table=table, token=token, rows=[ChangedRow(ids=[s, str(g)]) for s, g in keys], delta_file=delta_file
-        )
+        """a commit's records as the writer appends them: one a run of rows that fits the record bound
+        (``changed_row_runs``: 256 KiB, about 4,000 keys), each naming the commit's file and its place among them
+        (``part``), the last one's epoch the commit's. Never one record of more keys than a writer can record: a
+        stand-in record of 100,000 keys made one turn of the registry's apply 25 times prod's largest
+        (``text_key_batch``: 0.256-0.342 s of loop-thread CPU at 100,000 keys on a loaded runner, PR 1596's and
+        PR 1599's CI)."""
+        rows = [ChangedRow(ids=[s, str(g)]) for s, g in keys]
+        runs = changed_row_runs(table, rows) if rows else [rows]
+        token = ""
+        first = 0
+        for index, run in enumerate(runs):
+            token = self._next(table)
+            first = first or self.count[table]
+            named = delta_file is not None
+            self.records[(table, token)] = EpochChange(
+                table=table,
+                token=token,
+                rows=run,
+                delta_file=delta_file,
+                part=(index, len(runs)) if named else None,
+                part_from=first if named and index else None,
+            )
         return token
 
     def clear(self, table: str, prefixes: list[dict[str, str]], delta_file: str) -> str:
