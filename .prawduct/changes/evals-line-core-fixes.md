@@ -22,5 +22,6 @@ were built on evals/main and are stable, with nothing from the evals package.
 #1555's rebuild fix (`delta_fold.py`), until it passes its 2.0x bound.
 
 ## Consumer note
-A SearXNG search whose engine was unresponsive now says why in its notice ("mojeek (HTTP error 429)" rather than
-"mojeek"). Nothing else changes for a consumer.
+A SearXNG search whose engine was unresponsive now says why in its notice and warning log
+(`braveapi (access denied)`), and the notice's lead-in changed to "searxng reported engines unresponsive, so this result
+set is narrower than the query: ...". A host that matches on the old wording must match on the new one.
