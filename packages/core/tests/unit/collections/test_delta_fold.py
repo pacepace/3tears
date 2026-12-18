@@ -4289,6 +4289,10 @@ async def test_a_failed_round_waits_its_backoff_however_many_commits_come_and_lo
         await _until(lambda: _failed_rounds() == failed + 2, "the round tried once its wait ended")
         await folds.wait()
         assert _failed_rounds() == failed + 2 and failures() == 2, "one round a wait"
+        # the doubled wait is slept by a task the failed round starts as it ends, whose first step runs on the loop's
+        # next turn: the round can end on the same turn the poll above wakes, the fold's wait then returning before
+        # that task asked its sleep (2 of 30 on a loaded runner). Wait for it to be asked, then judge it exactly
+        await _until(lambda: len(clock.waits) == 2, "the second wait asked")
         assert clock.waits == [1.0, 2.0], "the wait doubles"
         blocked.unlink()
         clock.end()
@@ -4370,6 +4374,10 @@ async def test_a_failed_recovery_waits_its_backoff_however_many_commits_come_and
         await _until(lambda: _failed_recoveries() == failed + 2, "the recovery tried once its wait ended")
         await folds.wait()
         assert _failed_recoveries() == failed + 2 and failures() == 2, "one try a wait"
+        # the doubled wait is slept by a task the failed round starts as it ends, whose first step runs on the loop's
+        # next turn: the round can end on the same turn the poll above wakes, the fold's wait then returning before
+        # that task asked its sleep (2 of 30 on a loaded runner). Wait for it to be asked, then judge it exactly
+        await _until(lambda: len(clock.waits) == 2, "the second wait asked")
         assert clock.waits == [1.0, 2.0], "the wait doubles"
         outage[0] = False
         clock.end()
