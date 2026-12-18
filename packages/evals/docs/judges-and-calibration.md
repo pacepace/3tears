@@ -1392,7 +1392,12 @@ claim read checks that judgement against people, the page says it reads as a scr
 Beside them, and ranking nothing, each answer's asserted claims are counted true (`_true`), false (`_false`) and
 undetermined (`_undetermined`: no shared evidence settled them), which add up to its asserted claims, and the false
 share of the decided ones (`_false_decided_share`, false over true and false). An undetermined claim is in neither part
-of that share, so an arm that says more than the evidence can check reads neither better nor worse on it.
+of that share, so an arm that says more than the evidence can check reads neither better nor worse on it. Five counts
+say why the undetermined ones are, and add up to them: case evidence in conflict (`_undetermined_conflict`), checked on
+the web and unsettled (`_undetermined_unsettled`), nominated and not checked (`_undetermined_skipped`, which more web
+budget reaches), left by a failed web step (`_undetermined_lost`), and never sent to the web
+(`_undetermined_unsearched`, which a web budget opted in to uncited claims, `WebBudget.nominate = "uncited"`,
+reaches).
 
 - **Truth** is decided by the case's own evidence, the same for every arm: `case_documents` names the field holding it
   (a text, a list of texts, or mappings with `text`, `title` and `url`), or is a callable rendering a case's documents.

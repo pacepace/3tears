@@ -48,6 +48,36 @@ launch the criterion by name. It also refuses, by name (`nominated_by`), a trace
 this build everywhere before you opt in, and do not roll back past it once you have. Traces from criteria that do not
 opt in read under older builds as before. If you match `nominated_by` exhaustively, add `"criterion"`.
 
+### evals: a claim criterion says why its undetermined claims are undetermined (#1587)
+
+**Added:** five diagnostic readings that split `<c>_undetermined` by cause and add up to it, so a reader can tell how
+much of it more search would reach. Each asserted claim that reads `unverifiable` counts under the first cause that
+holds for it:
+
+- `<c>_undetermined_conflict`: case evidence both supports and contradicts it. No web check reaches it.
+- `<c>_undetermined_unsettled`: checked on the web, which did not settle it. More budget does not reach it.
+- `<c>_undetermined_skipped`: nominated and not checked (past the cell's budget, the cost cap or the deadline, or a
+  re-grade with no stored check to read). More budget, or a new live run, reaches it.
+- `<c>_undetermined_lost`: left undecided by a failed web step. A re-judge, which finishes the step, reaches it.
+- `<c>_undetermined_unsearched`: never sent to the web. Opting in with `WebBudget.nominate = "uncited"` reaches it.
+
+They are counts, as `<c>_undetermined` is, so they sum over cells. No call is made and nothing in a grade, a
+criterion's definition or its fingerprint moves. They read one new stored record, `ClaimTally.undetermined_causes`
+(core minor 15.40, optional), so a tally stored before it reads none of the five, never 0, until its cell's claims are
+counted again: a re-judge, a re-grade, or a re-measure that re-cuts the cell. A plain re-measure does not count them
+again. A host claim reader that answered one of the five names renames it.
+
+**Changed:** the `claims_web_skipped` caveat ("resume or rerun") counts only a claim the judge doubted that the budget,
+the cost cap or the deadline skipped. Under `nominate = "uncited"`, skipping the criterion's own nominations past the
+budget is the opt-in's designed reach, which a rerun skips again, so `<c>_undetermined_skipped` reports it and no
+caveat does. The tally counts those claims apart (`ClaimJudgeCounts.web_skipped_criterion`, same minor, in no
+reading).
+
+**Fixed:** a web step that failed stored every nominated claim it had not decided as `lost`, those past
+`max_checked_per_cell` included, which the budget would never have reached. Only the claims within the budget read
+`lost` now, and the rest `skipped_cap`, as a re-grade over stored checks already read them. A grade stored before this
+build may hold such claims as `lost`, and a re-judge that finishes its web step reads them `skipped_cap`.
+
 ### evals: seven faults that hung a save, lost paid answers or raised false alerts
 
 **Fixed.** Nothing a host must change.

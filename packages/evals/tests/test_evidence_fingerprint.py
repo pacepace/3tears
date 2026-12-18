@@ -74,6 +74,7 @@ from threetears.evals.schema.models import (
     RatedOutput,
     RubricDim,
     RunCompleteness,
+    UndeterminedCauses,
     label_key_of,
 )
 from threetears.evals.storage import InMemoryDocumentStore
@@ -1404,3 +1405,11 @@ def test_a_field_a_claim_tally_gained_at_its_default_moves_no_stored_fingerprint
     moved = _claim_result_digests(_CLAIM_TALLY.model_copy(update={"maps_dropped": True}))
     assert moved["result"] != _CLAIM_RESULT_BEFORE_MAPS["result"]
     assert moved["reading"] != _CLAIM_RESULT_BEFORE_MAPS["reading"]
+    # A record the tally gains (why its undetermined claims are), left out while None, moves it once set.
+    split = ClaimTally.model_validate(
+        {
+            **_CLAIM_TALLY.model_dump(),
+            "undetermined_causes": UndeterminedCauses(conflict=0, unsettled=0, skipped=0, lost=0, unsearched=0),
+        }
+    )
+    assert _claim_result_digests(split)["result"] != _CLAIM_RESULT_BEFORE_MAPS["result"]

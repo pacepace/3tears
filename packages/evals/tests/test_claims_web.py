@@ -2122,7 +2122,7 @@ async def _recheck(
         cast(CompletionClient, judge), budget=budget, repairs=RepairBudget(rounds=2, max_items_per_cell=4)
     )
     web = await checker.recheck(
-        claims, list(range(len(claims))), stored, ledger=RoleUsageLedger(role="judge"), calls_before=0
+        claims, dict.fromkeys(range(len(claims)), "judge"), stored, ledger=RoleUsageLedger(role="judge"), calls_before=0
     )
     return web, judge
 
@@ -2373,7 +2373,7 @@ async def test_a_cap_stopping_the_web_step_partway_leaves_the_checks_it_made_spr
     )
 
     web = await checker.check(
-        claims, list(range(6)), search=capped, ledger=RoleUsageLedger(role="judge"), calls_before=0
+        claims, dict.fromkeys(range(6), "judge"), search=capped, ledger=RoleUsageLedger(role="judge"), calls_before=0
     )
 
     assert web.loss is None, "a budget's stop is no loss"
@@ -2381,6 +2381,37 @@ async def test_a_cap_stopping_the_web_step_partway_leaves_the_checks_it_made_spr
     assert len(made) == 2 and len({claims[p].unit for p in made}) == 2, "one check in each of two units"
     assert list(web.made[:2]) == sorted(made, key=web.made.index), "made in the spread order"
     assert {web.outcomes[p].outcome for p in range(6) if p not in made} == {"skipped_cap"}
+
+
+async def test_a_web_step_failing_partway_loses_only_the_budgeted_claims_and_leaves_the_rest_past_its_budget() -> None:
+    """Three units of two doubted claims each and room for three checks, the port failing the second search: the one
+    check made stands, the two budgeted claims it had not decided read lost, and the three past the budget, which it
+    would never have reached, read skipped, as they would had it not failed."""
+    port = _FakeWebSearch()
+
+    async def failing(query: str) -> WebSearchResult:
+        if len(port.queries) == 1:
+            raise ClaimGradingFailed("the search port failed", loss="port_error")
+        return await port.search(query)
+
+    claims = _spread_claims((0, 0, 1, 1, 2, 2))
+    checker = WebChecker(
+        cast(CompletionClient, _FakeWebJudge()),
+        budget=_WEB.model_copy(update={"max_checked_per_cell": 3}),
+        repairs=RepairBudget(rounds=1, max_items_per_cell=2),
+    )
+
+    web = await checker.check(
+        claims, dict.fromkeys(range(6), "judge"), search=failing, ledger=RoleUsageLedger(role="judge"), calls_before=0
+    )
+
+    assert web.loss == "port_error"
+    made, budgeted = [record.claim for record in web.records], list(web.made)
+    assert len(made) == 1 and len(budgeted) == 3 and made[0] == budgeted[0]
+    assert {position: web.outcomes[position].outcome for position in budgeted[1:]} == dict.fromkeys(
+        budgeted[1:], "lost"
+    )
+    assert {web.outcomes[position].outcome for position in range(6) if position not in budgeted} == {"skipped_cap"}
 
 
 def test_a_step_dropping_checks_for_the_trace_drops_its_last_made_and_stores_the_rest_in_claim_order() -> None:
@@ -2575,11 +2606,10 @@ async def test_a_criterions_nominations_under_a_budget_that_nominates_only_doubt
     with pytest.raises(ValueError, match="only claims the judge doubts"):
         await checker.check(
             _spread_claims((0, 0, 1, 1, 2, 2)),
-            [0, 1],
+            {0: "criterion", 1: "judge"},
             search=_FakeWebSearch().search,
             ledger=RoleUsageLedger(role="judge"),
             calls_before=0,
-            by_criterion=[0],
         )
 
 
@@ -2594,11 +2624,10 @@ async def test_a_regrade_over_stored_checks_reads_the_judges_nominations_before_
 
     web = await checker.recheck(
         [_extracted(0, _FIRST), _extracted(1, _SECOND)],
-        [0, 1],
+        {criterions: "criterion", 1 - criterions: "judge"},
         [_stored(0, _FIRST), _stored(1, _SECOND)],
         ledger=RoleUsageLedger(role="judge"),
         calls_before=0,
-        by_criterion=[criterions],
     )
 
     assert web.outcomes[criterions] == WebGraded("skipped_cap")
@@ -2607,8 +2636,8 @@ async def test_a_regrade_over_stored_checks_reads_the_judges_nominations_before_
 
 async def test_a_finished_lost_step_checks_the_judges_lost_nominations_before_the_criterions() -> None:
     """Claim 0 undoubted, claims 1 and 2 doubted, no units, room for two. The first grade checked claim 1, then the
-    port failed claim 2's search, leaving 2 and 0 lost; finished with room for one more, claim 2 is checked, never
-    claim 0, though it comes first in claim order."""
+    port failed claim 2's search, leaving 2 lost and 0, past the budget, skipped; finished with room for one more,
+    claim 2 is checked, never claim 0, though it comes first in claim order."""
     first = _FakeWebJudge(
         script={
             **_THREE,
@@ -2627,7 +2656,18 @@ async def test_a_finished_lost_step_checks_the_judges_lost_nominations_before_th
     assert result.claim_tallies[_CRITERION].web_loss == "port_error"
     stored = off_loop(host.storage.load_eval_trace, result.id, "u")
     assert stored is not None
-    assert [claim.web for claim in stored.claim_grades[_CRITERION].claims] == ["lost", "checked", "lost"]
+    assert [claim.web for claim in stored.claim_grades[_CRITERION].claims] == ["skipped_cap", "checked", "lost"]
+    first_readings = claim_readings(_CRITERION, result.claim_tallies[_CRITERION], grounded=False)
+    assert (
+        first_readings[f"{_CRITERION}_undetermined_lost"],
+        first_readings[f"{_CRITERION}_undetermined_skipped"],
+    ) == (
+        1.0,
+        1.0,
+    ), "the budgeted claim the failure struck is lost; the one past the budget is skipped"
+    assert [entry.web_skipped_criterion for entry in result.claim_tallies[_CRITERION].by_judge] == [1], (
+        "the skipped claim is the criterion's nomination, counted apart for the caveat"
+    )
     port = _FakeWebSearch()
 
     rejudged = await rejudge_result(host, result.id, "u", web_search=port)

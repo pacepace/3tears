@@ -126,6 +126,7 @@ from threetears.evals.schema.models import (
     ClaimTally,
     ClaimUnitWeb,
     CutSegment,
+    UndeterminedCauses,
     ClientRequestSettings,
     ContextComponents,
     EvalCaseStratum,
@@ -415,10 +416,19 @@ _CLAIM_TALLY_FIXED: Final = frozenset(
 #: How a cell's web budget reached one unit: every field as stored (an empty list of them is left out, as unset).
 _CLAIM_UNIT_WEB: Final[Mapping[str, Any]] = _derived(ClaimUnitWeb, fixed=frozenset({"unit", "nominated", "checked"}))
 
+#: Why a cell's undetermined claims are undetermined: every count as stored (left out, as unset, on a tally without it).
+_UNDETERMINED_CAUSES: Final[Mapping[str, Any]] = _derived(
+    UndeterminedCauses, fixed=frozenset({"conflict", "unsettled", "skipped", "lost", "unsearched"})
+)
+
 _CLAIM_TALLY: Final[Mapping[str, Any]] = _derived(
     ClaimTally,
     fixed=_CLAIM_TALLY_FIXED,
-    nested={"by_judge": _Each(_CLAIM_COUNTS), "web_units": _Each(_CLAIM_UNIT_WEB)},
+    nested={
+        "by_judge": _Each(_CLAIM_COUNTS),
+        "web_units": _Each(_CLAIM_UNIT_WEB),
+        "undetermined_causes": _UNDETERMINED_CAUSES,
+    },
 )
 
 #: The cut a cell's claim tallies are counted under: part of the definitions its claim readings are read under.
