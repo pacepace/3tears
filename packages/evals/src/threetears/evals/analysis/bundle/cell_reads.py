@@ -454,17 +454,19 @@ def _judges_of(
 
 
 def _web_skipped_cells(members: Sequence[ResultView], criterion: str) -> int:
-    """How many of a cell's results hold a claim the criterion's web check skipped past its budget (the cost cap or the
-    deadline included).
+    """How many of a cell's results hold a claim the judge doubted that the criterion's web check skipped past its
+    budget (the cost cap or the deadline included).
 
     A web step that failed is a cause apart (:func:`_web_lost_cells`, its own caveat), and so is a claim a grade made
-    again from what the cell stored had no stored check for (:func:`_web_unstored_cells`), which no budget skipped.
+    again from what the cell stored had no stored check for (:func:`_web_unstored_cells`), which no budget skipped. A
+    claim the criterion nominated (a web budget that nominates uncited claims) and the budget skipped is the opt-in's
+    designed reach, which a rerun would skip again: the undetermined_skipped reading counts it, and no caveat does.
     """
     return sum(
         1
         for result in members
         if (tally := result.claim_tallies.get(criterion)) is not None
-        and any(entry.web_skipped > entry.web_unstored for entry in tally.by_judge)
+        and any(entry.web_skipped - entry.web_unstored - entry.web_skipped_criterion > 0 for entry in tally.by_judge)
     )
 
 

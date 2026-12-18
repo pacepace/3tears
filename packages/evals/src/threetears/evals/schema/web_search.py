@@ -1,7 +1,8 @@
 """The web search port: what claims grading's web check asks a host's search for, and what it reads back.
 
 A claim criterion with a web budget (:class:`~threetears.evals.schema.models.WebBudget`) checks, on the web, the claims
-its judge nominated by its own suspicion: claims no case evidence bears on that the judge doubts. The engine writes
+it nominated: claims no case evidence bears on that the judge doubts and, where the budget nominates ``uncited``
+claims, those no case evidence bears on that it does not. The engine writes
 the searches, cuts windows from the pages a search returns, and asks its judge whether a window states the claim; a
 host's port does only the search. The engine never calls a search provider itself and never names one.
 

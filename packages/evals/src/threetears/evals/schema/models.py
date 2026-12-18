@@ -1967,6 +1967,17 @@ class WebBudget(EvalDocumentModel, CoreShapeModel):
     results_per_query: int = Field(ge=1, description="The most pages read of one search's results.")
     page_chars: int = Field(ge=1, description="The most characters of one page read and stored, in windows.")
     window_chars: int = Field(ge=1, description="The length of one window cut from a page around what a claim names.")
+    nominate: Literal["doubted", "uncited"] = Field(
+        default="doubted",
+        exclude_if=lambda value: value == "doubted",
+        description="Which world claims go to the web check. `doubted` (the default, left out of the document): only "
+        "a claim no case evidence cites that the judge doubts. `uncited`: those first, then every other claim no case "
+        "evidence cites, the judge's doubt or not, up to `max_checked_per_cell` in all; more searches per cell, and a "
+        "criterion fingerprint of its own. A claim case evidence cites, for or against, is never searched. Before the "
+        "web decides it, an undoubted claim naming a key entity is asked again against that entity's key facts, as a "
+        "doubted one is, so a key fact the re-ask cites decides it from the case before any web page can; one it cites "
+        "nothing for goes on to the web.",
+    )
 
     @model_validator(mode="after")
     def _windows_fit_the_trace(self) -> Self:
@@ -6521,7 +6532,8 @@ class JudgeEvidence(CoreShapeModel):
 #: :mod:`~threetears.evals.schema.versioning`: a claim's ``scope`` (``world``, graded for truth, or ``session``, about
 #: the output or session itself), its ``verdict`` (``supported``, ``contradicted``, ``unverifiable``,
 #: ``true_ungrounded``), what decided it (``graded_against``: ``case`` or ``web``), who nominated it for the web check
-#: (``nominated_by``: only ``judge``, never the arm's pages), whether the web checked it (``web``: ``checked``,
+#: (``nominated_by``: ``judge``, for a claim it doubts, or ``criterion``, for one it does not that a web budget
+#: nominating ``uncited`` claims sent; never the arm's pages), whether the web checked it (``web``: ``checked``,
 #: ``skipped_cap``, ``lost``, ``none``), what a web check found (``true``, ``false``, ``inconclusive``), a citation's
 #: ``stance`` (``supports``, ``contradicts``) and a call's ``role`` (``extract``, ``truth``, ``ground``, ``repair``,
 #: ``web``).
@@ -7448,7 +7460,12 @@ class GradedClaim(CoreShapeModel):
     truth_citations: tuple[ClaimCitation, ...] = ()
     ground_citations: tuple[ClaimCitation, ...] = ()
     suspect: bool = Field(default=False, description="No evidence covers it, and the judge doubts it.")
-    nominated_by: Literal["judge"] | None = Field(default=None, description="Who nominated it for the web check.")
+    nominated_by: Literal["judge", "criterion"] | None = Field(
+        default=None,
+        description="Who nominated it for the web check: `judge`, which doubts it, no case evidence citing it; or "
+        "`criterion`, whose web budget nominates every claim no case evidence cites (`WebBudget.nominate` `uncited`), "
+        "for one the judge does not doubt. None where nobody did.",
+    )
     verdict: Literal["supported", "contradicted", "unverifiable", "true_ungrounded"] | None = Field(
         default=None, description="Its truth verdict; None for a session claim."
     )
@@ -7492,7 +7509,8 @@ class GradedClaim(CoreShapeModel):
         default="none",
         description="`checked` on the web; `skipped_cap`, nominated and not checked (past the cell's web budget, "
         "refused by the cost cap, cut by the cell's deadline, or, graded again under today's definition, with no "
-        "stored web check to read: `web_unstored`); `lost`, nominated and left undecided by a web step that failed "
+        "stored web check to read: `web_unstored`); `lost`, nominated within the cell's web budget and left undecided by a "
+        "web step that failed "
         "(the grade's `web_loss`); or `none`. A restatement reads its original's.",
     )
     web_unstored: bool = Field(
@@ -7514,7 +7532,8 @@ class GradedClaim(CoreShapeModel):
 
         :raises ValueError: The excerpt's offsets are not its length; a session claim carries a truth or web grade; a
             world claim has no verdict or no deciding call; the verdict and what decided it disagree; a web check
-            nobody nominated; a claim with no stored web check to read whose web check does not read ``skipped_cap``;
+            nobody nominated; a judge's nomination of a claim it does not doubt, or a criterion's of one the judge
+            doubts or case evidence cites; a claim with no stored web check to read whose web check does not read ``skipped_cap``;
             a ground citation that contradicts; or an unresolved claim that is grounded, keeps a ground citation, or
             lacks its failure or its reply, or a failure or a reply on a claim that is not.
         """
@@ -7569,8 +7588,13 @@ class GradedClaim(CoreShapeModel):
                 f"claim {self.claim!r} has no stored web check to read, and its web check reads {self.web!r}, not "
                 "'skipped_cap'"
             )
-        if self.nominated_by is not None and not self.suspect:
+        if self.nominated_by == "judge" and not self.suspect:
             raise ValueError(f"claim {self.claim!r} was nominated by the judge, which did not suspect it")
+        if self.nominated_by == "criterion" and (self.suspect or self.truth_citations):
+            raise ValueError(
+                f"claim {self.claim!r} was nominated by the criterion, which nominates only a claim the judge does not "
+                "doubt and no case evidence cites"
+            )
         if any(citation.stance != "supports" for citation in self.ground_citations):
             raise ValueError(f"claim {self.claim!r}: a ground citation only supports")
         if self.grounded and not self.ground_citations:
@@ -7809,7 +7833,8 @@ class ClaimGrade(CoreShapeModel):
         default=None,
         exclude_if=lambda value: value is None,
         description="Why the web step failed (CLAIM_LOSSES), which costs the cell only the web's decisions: the claims "
-        "it had not decided read `lost` and unverifiable, never false, and every verdict case evidence or an earlier "
+        "within the cell's web budget it had not decided read `lost` and unverifiable, never false (those past the "
+        "budget read `skipped_cap`, as they would had it not failed), and every verdict case evidence or an earlier "
         "web check decided stands. None (left out) when it did not fail, or was not asked.",
     )
     web_replayed: bool = Field(
@@ -7998,6 +8023,19 @@ class ClaimJudgeCounts(CoreShapeModel):
         "stored web check to read (`GradedClaim.web_unstored`): no budget skipped them, and only a new run, which "
         "searches live, checks them. 0 (left out) when none was, and on a tally stored before the count.",
     )
+    web_skipped_criterion: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description="Of `web_skipped`, less `web_unstored`, the claims the criterion nominated (`GradedClaim."
+        "nominated_by` `criterion`, a web budget that nominates uncited claims) that its budget, the cost cap or the "
+        "deadline left unchecked: the opt-in's designed reach, which a rerun skips again, so the skipped-claims caveat "
+        "counts only the judge's. In no reading. 0 (left out) when none was, and on a tally stored before the count: true "
+        "of one stored before core minor 15.39, when no criterion nominated a claim; one a 15.39 build stored under "
+        "`uncited` may have left the criterion's nominations unchecked, which it reads as 0 and the caveat counts as "
+        "the judge's until its cell's claims are counted again (a re-judge, a re-grade, or a re-measure that re-cuts "
+        "the cell).",
+    )
 
     @model_validator(mode="after")
     def _counts_nest(self) -> Self:
@@ -8039,6 +8077,7 @@ class ClaimJudgeCounts(CoreShapeModel):
             ("evidence_conflicts", self.evidence_conflicts, supported + self.unverifiable),
             ("web_checked + web_skipped", self.web_checked + self.web_skipped, self.claims),
             ("web_unstored", self.web_unstored, self.web_skipped),
+            ("web_skipped_criterion", self.web_skipped_criterion, self.web_skipped - self.web_unstored),
             ("true_ungrounded", self.true_ungrounded, self.web_checked),
             ("web_decided", self.web_decided, min(self.asserted, self.web_checked)),
         )
@@ -8084,7 +8123,7 @@ class ClaimCut(CoreShapeModel):
 
 
 class ClaimUnitWeb(CoreShapeModel):
-    """How a cell's web budget reached one of its units: the claims there the judge nominated for the web check, and
+    """How a cell's web budget reached one of its units: the claims there nominated for the web check, and
     how many of them were checked (:attr:`ClaimTally.web_units`). What a per-unit reading's web sampling is read from."""
 
     model_config = _CLAIM_RECORD
@@ -8093,7 +8132,8 @@ class ClaimUnitWeb(CoreShapeModel):
         ge=0, description="The unit, under the cut the tally counts under; None for the claims outside every unit."
     )
     nominated: int = Field(
-        ge=1, description="Its world claims that restate nothing the judge nominated for the web check."
+        ge=1,
+        description="Its world claims that restate nothing nominated for the web check, by the judge or the criterion.",
     )
     checked: int = Field(ge=0, description="Of them, those checked on the web (`GradedClaim.web` `checked`).")
 
@@ -8105,6 +8145,42 @@ class ClaimUnitWeb(CoreShapeModel):
                 f"unit {self.unit}: {self.checked} claims checked on the web, of {self.nominated} nominated"
             )
         return self
+
+
+class UndeterminedCauses(CoreShapeModel):
+    """Why a cell's undetermined claims are undetermined: its asserted world claims that read ``unverifiable``, each
+    counted under one cause, the first of these that holds for it (:attr:`ClaimTally.undetermined_causes`). The five
+    add up to the asserted claims neither true nor false, and say how much of them more search would reach."""
+
+    model_config = _CLAIM_RECORD
+
+    conflict: int = Field(
+        ge=0,
+        description="Case evidence both supports and contradicts it (`GradedClaim.evidence_conflict`). It cites case "
+        "evidence, so it is never nominated, and no web check reaches it.",
+    )
+    unsettled: int = Field(
+        ge=0,
+        description="Checked on the web, which did not settle it (`GradedClaim.web` `checked`). More budget does not "
+        "reach it.",
+    )
+    skipped: int = Field(
+        ge=0,
+        description="Nominated and not checked (`web` `skipped_cap`): past the cell's web budget (whether or not its "
+        "web step failed), refused by the cost cap, cut by the cell's deadline, or, graded again from what the cell stored, with no stored web check to read "
+        "(`GradedClaim.web_unstored`). More budget, or a new live run, reaches it.",
+    )
+    lost: int = Field(
+        ge=0,
+        description="Nominated within the cell's web budget and left undecided by a web step that failed (`web` "
+        "`lost`, the grade's `web_loss`). "
+        "A re-judge that finishes the web step reaches it.",
+    )
+    unsearched: int = Field(
+        ge=0,
+        description="Never sent to the web (`web` `none`): nobody nominated it, or the criterion has no web budget. "
+        "Opting the criterion in to uncited claims (`WebBudget.nominate` `uncited`) reaches the ones nobody nominated.",
+    )
 
 
 class ClaimTally(CoreShapeModel):
@@ -8209,6 +8285,15 @@ class ClaimTally(CoreShapeModel):
         "judge. None (left out) for a tally stored before the count, which no other count gives, so the readings that "
         "need it are absent.",
     )
+    undetermined_causes: UndeterminedCauses | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Its asserted world claims neither true nor false, over every judge, each counted under why: case "
+        "evidence in conflict, checked on the web and unsettled, nominated and not checked, left by a failed web step, "
+        "or never sent to the web. The parts add up to the asserted claims less the true and the contradicted, so it "
+        "needs `asserted_true`. None (left out) for a tally stored before the split, which no other count gives, so "
+        "its five readings are absent, never 0.",
+    )
     web_units: tuple[ClaimUnitWeb, ...] = Field(
         default=(),
         exclude_if=lambda value: not value,
@@ -8257,7 +8342,8 @@ class ClaimTally(CoreShapeModel):
             step that was asked and not lost; a lost ground step where it asks none;
             a ground step lost to undeclared documents where documents were declared; more dropped asserted specific
             world items than dropped items; a silent cell counting a unit, a claim, a dropped item, a loss or a
-            derived reading; or two entries for one judge.
+            derived reading; undetermined causes beside no true count, whose parts do not add up to the asserted claims
+            neither true nor false, or a cause above its judges' count of that state; or two entries for one judge.
         """
         if self.silent and (
             self.units
@@ -8314,6 +8400,27 @@ class ClaimTally(CoreShapeModel):
                     f"a tally counts {self.asserted_true} asserted claims true, and its judges count {asserted} "
                     f"asserted, {false} of them false, {decided_true} claims true and {unverifiable} unverifiable"
                 )
+        if (causes := self.undetermined_causes) is not None:
+            if self.asserted_true is None:
+                raise ValueError(
+                    "a tally splits its undetermined claims by cause, and counts no true claims: the undetermined "
+                    "claims are the asserted ones less the true and the false, so the split needs asserted_true"
+                )
+            undetermined = sum(entry.asserted for entry in self.by_judge) - self.asserted_true - false
+            parts = causes.conflict + causes.unsettled + causes.skipped + causes.lost + causes.unsearched
+            if parts != undetermined:
+                raise ValueError(
+                    f"a tally splits {parts} undetermined claims by cause, and counts {undetermined} asserted claims "
+                    "neither true nor false"
+                )
+            # Each cause is a part of the claims of every tag its judges count under the same state.
+            nested = (
+                ("conflict", causes.conflict, sum(entry.evidence_conflicts for entry in self.by_judge)),
+                ("unsettled", causes.unsettled, sum(entry.web_checked for entry in self.by_judge)),
+                ("skipped", causes.skipped, sum(entry.web_skipped for entry in self.by_judge)),
+            )
+            if over := [name for name, part, whole in nested if part > whole]:
+                raise ValueError(f"a tally's undetermined causes do not nest in its judges' counts: {', '.join(over)}")
         if not self.documents_declared and any(entry.grounded_specific for entry in self.by_judge):
             raise ValueError("a tally counts grounded claims, and the cell declared no documents to ground them")
         if not self.grounded and (self.ground_loss is not None or any(e.grounded_specific for e in self.by_judge)):

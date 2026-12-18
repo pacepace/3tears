@@ -27,6 +27,7 @@ from collections.abc import Sequence
 from typing import Final, Literal
 
 from threetears.evals.kernel.claims.extraction import ExtractedClaim
+from threetears.evals.kernel.claims.verification import Nominator
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.kernel.claims.web import Search, WebCheck, WebChecker
@@ -140,7 +141,10 @@ async def recheck_cell(checker: WebChecker, grade: ClaimGrade, positions: Sequen
     """
     fields = set(ExtractedClaim.model_fields)
     claims = tuple(ExtractedClaim.model_validate(claim.model_dump(include=fields)) for claim in grade.claims)
-    return await checker.check(claims, positions, search=search, ledger=RoleUsageLedger(role="judge"), calls_before=0)
+    # The re-check asks every claim it names alike, as one tier spread across the units: no claim goes first for who
+    # nominated it in the grade.
+    asked: dict[int, Nominator] = dict.fromkeys(positions, "judge")
+    return await checker.check(claims, asked, search=search, ledger=RoleUsageLedger(role="judge"), calls_before=0)
 
 
 def recheck_outcome(check: WebCheck, position: int) -> RecheckOutcome:

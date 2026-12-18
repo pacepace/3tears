@@ -141,6 +141,10 @@ counts toward neither.
   brother" stands in "Ann Lee moved to York". An item citing evidence replaces the batch's answer: a cited
   contradiction reads ``contradicted`` and a cited support ``supported``, graded against the case, so the web never
   checks it. **One citing nothing leaves the batch's answer standing**, and the claim goes on to the web as before.
+  Under a criterion that nominates every uncited claim for the web (``WebBudget.nominate`` ``uncited``), this kind is
+  every world claim answered with no citation, doubted or not, that names a key entity: each goes to the web, and a
+  page must not confirm a claim a key fact the batch did not cite contradicts. Under the default only a doubted one
+  is, since an undoubted claim with no citation is never searched there.
 - *A conflict, with the evidence it cited.* A world claim whose citations that stand once precedence is read both
   support and contradict it is listed with the refs of exactly the evidence it cited on both sides, key facts and case
   passages, and never its entities' other facts. Its item replaces the batch's citations whatever it cites: only
@@ -324,6 +328,14 @@ _REASK_RULE: Final = (
     "unverifiable, with evidence_conflict"
 )
 
+#: The re-ask's widening under a criterion that nominates every uncited claim for the web (``WebBudget.nominate``
+#: ``uncited``): in the identity only there, so a default verifier's identity is the one it had before.
+_REASK_UNCITED_RULE: Final = (
+    "reask-uncited-v1: the doubted kind is every original world claim whose answer cites nothing, suspect or not, "
+    "and whose proposition or a restatement's names a key entity; it is listed, checked and read as a doubted claim, "
+    "so one whose re-ask cites nothing goes on to the web as the criterion's nomination"
+)
+
 #: What a claim is, for a check: the same fact about the same subject. Shared by every verify prompt.
 _CITING_RULES: Final = (
     # one line: no placeholder; every rule's line is written here in full
@@ -439,7 +451,8 @@ _FACT_TEMPLATE: Final = "{ref}.\n{fact}"
 _REASK_TEMPLATE: Final = "# Case evidence\n\n{evidence}\n\n# Claims\n\n{claims}"
 
 #: Beneath a claim the re-ask lists: the refs of its evidence, the only pieces it is read against (a doubted claim's,
-#: the key facts about the entities it names; a conflict's, what it cited on both sides).
+#: or under ``uncited`` any claim's citing nothing, the key facts about the entities it names; a conflict's, what it
+#: cited on both sides).
 _REASK_REFS: Final = "Its evidence: {refs}"
 
 #: A key fact's line: the text its ids number.
@@ -746,13 +759,14 @@ class TruthVerdict:
     :ivar graded_against: ``case`` or ``web``, what decided it; None for ``unverifiable``.
     :ivar evidence_conflict: Case evidence both supports and contradicts it, and no override settles which stands: it
         reads ``unverifiable``.
-    :ivar nominated_by: ``judge`` when no case evidence bears on it and the model doubts it; else None.
+    :ivar nominated_by: ``judge`` when no case evidence bears on it and the model doubts it; ``criterion`` when no case
+        evidence bears on it, the model does not doubt it, and the criterion nominates ``uncited`` claims; else None.
     """
 
     verdict: Verdict
     graded_against: Literal["case", "web"] | None
     evidence_conflict: bool
-    nominated_by: Literal["judge"] | None
+    nominated_by: Literal["judge", "criterion"] | None
 
 
 def truth_verdict(
@@ -761,10 +775,11 @@ def truth_verdict(
     suspect: bool,
     web: WebOutcome | None = None,
     outranks: Mapping[str, frozenset[str]] | None = None,
+    nominate: Literal["doubted", "uncited"] = "doubted",
 ) -> TruthVerdict:
     """The verdict table: case support alone reads supported, case contradiction alone contradicted, both
     unverifiable with ``evidence_conflict``, and the web decides only a claim no case evidence bears on that the
-    model doubts.
+    model doubts or, where the criterion nominates ``uncited`` claims, that it does not.
 
     Precedence comes first (:func:`_standing`): the table reads the citations that stand. So support from an
     overridden document that an overriding one contradicts reads contradicted, the overriding document's support
@@ -778,18 +793,27 @@ def truth_verdict(
     :param web: What the web check found for it; None when it was not checked (web off, or not yet run).
     :param outranks: Each passage ref, and the refs of the passages whose documents its document overrides
         (:attr:`Verification.outranks`); None or empty where no document overrides another.
+    :param nominate: The criterion's nomination rule (``WebBudget.nominate``): ``doubted``, the judge's doubt alone
+        nominates; ``uncited``, every claim no case evidence cites is nominated, by the judge where it doubts it and by
+        the criterion where it does not.
     :return: The verdict, what decided it, whether case evidence conflicts, and who nominated it.
-    :raises ValueError: A web outcome is given for a claim nobody nominated: the web never overrules case evidence and
-        never checks a claim the model did not doubt.
+    :raises ValueError: A web outcome is given for a claim nobody nominated: the web never overrules case evidence, and
+        checks a claim the model did not doubt only where the criterion nominates ``uncited`` claims.
     """
     standing = _standing(citations, outranks)
     supports = any(citation.stance == "supports" for citation in standing)
     contradicts = any(citation.stance == "contradicts" for citation in standing)
-    nominated = not citations and suspect
-    if web is not None and not nominated:
+    # Any case citation, for or against and before precedence, keeps a claim from the web.
+    nominated_by: Literal["judge", "criterion"] | None = None
+    if not citations and suspect:
+        nominated_by = "judge"
+    elif not citations and nominate == "uncited":
+        nominated_by = "criterion"
+    if web is not None and nominated_by is None:
         raise ValueError(
             "a web outcome was given for a claim nobody nominated: the web checks only a claim no case evidence bears "
-            "on that the judge doubts, and never overrules case evidence"
+            "on that the judge doubts, or that it does not where the criterion nominates uncited claims, and never "
+            "overrules case evidence"
         )
     if supports and contradicts:
         return TruthVerdict("unverifiable", None, True, None)
@@ -797,13 +821,13 @@ def truth_verdict(
         return TruthVerdict("supported", "case", False, None)
     if contradicts:
         return TruthVerdict("contradicted", "case", False, None)
-    if not nominated:
+    if nominated_by is None:
         return TruthVerdict("unverifiable", None, False, None)
     if web == "true":
-        return TruthVerdict("true_ungrounded", "web", False, "judge")
+        return TruthVerdict("true_ungrounded", "web", False, nominated_by)
     if web == "false":
-        return TruthVerdict("contradicted", "web", False, "judge")
-    return TruthVerdict("unverifiable", None, False, "judge")
+        return TruthVerdict("contradicted", "web", False, nominated_by)
+    return TruthVerdict("unverifiable", None, False, nominated_by)
 
 
 def _standing(citations: Sequence[ClaimCitation], outranks: Mapping[str, frozenset[str]] | None) -> list[ClaimCitation]:
@@ -823,6 +847,32 @@ def _in_conflict(citations: Sequence[ClaimCitation], outranks: Mapping[str, froz
     """Whether the citations that stand both support and contradict: a conflict, which the re-ask asks again."""
     stances = {citation.stance for citation in _standing(citations, outranks)}
     return stances == {"supports", "contradicts"}
+
+
+#: Who nominated a claim for the web check: the judge, which doubts it, or the criterion, whose web budget nominates
+#: every claim no case evidence cites (``GradedClaim.nominated_by``).
+Nominator = Literal["judge", "criterion"]
+
+
+def nominations(
+    claims: Sequence[ExtractedClaim], verification: Verification, *, nominate: Literal["doubted", "uncited"]
+) -> dict[int, Nominator]:
+    """The claims the truth step nominates for the web check under the criterion's rule, each a world claim that
+    restates nothing, with who nominated it (:func:`truth_verdict`): what a grade, a re-grade and a repeat check.
+
+    :param claims: The cell's claims, as listed.
+    :param verification: What the verify step found for them.
+    :param nominate: The criterion's nomination rule (``WebBudget.nominate``).
+    :return: claim position -> ``judge`` or ``criterion``, in claim order.
+    """
+    nominated: dict[int, Nominator] = {}
+    for position, (claim, finding) in enumerate(zip(claims, verification.findings, strict=True)):
+        if finding is None or claim.restates is not None:
+            continue
+        by = truth_verdict(finding.truth_citations, suspect=finding.suspect, nominate=nominate).nominated_by
+        if by is not None:
+            nominated[position] = by
+    return nominated
 
 
 @dataclass(frozen=True)
@@ -847,9 +897,10 @@ def graded_claims(
     *,
     calls_before: int,
     web: Mapping[int, WebGraded] | None = None,
+    nominate: Literal["doubted", "uncited"] = "doubted",
 ) -> tuple[GradedClaim, ...]:
     """Each claim as the grade stores it, its verdict read from its case citations, its suspicion and, for a
-    nominated claim, what the web check found (:func:`truth_verdict`).
+    nominated claim, what the web check found (:func:`truth_verdict`), under the criterion's nomination rule.
 
     A restatement takes its original's web outcome, as it takes its citations: it states the same fact, and the web
     check is made once, for the original. With no web outcome (web off), a nominated claim reads ``unverifiable``.
@@ -860,6 +911,7 @@ def graded_claims(
         ``decided_by`` is a place in the grade's calls.
     :param web: What the web check left, by the position of each nominated claim that restates nothing; None or
         empty when the criterion checks nothing on the web.
+    :param nominate: The criterion's nomination rule (``WebBudget.nominate``; ``doubted`` with no web budget).
     :return: One graded claim per claim, in order.
     :raises ValueError: The verification holds a finding for another number of claims; or a web outcome is given for
         a session claim, a restatement, or a claim nobody nominated.
@@ -891,6 +943,7 @@ def graded_claims(
             suspect=finding.suspect,
             web=None if checked is None else checked.outcome,
             outranks=verification.outranks,
+            nominate=nominate,
         )
         decided = calls_before + finding.truth_call if checked is None or checked.call is None else checked.call
         graded.append(
@@ -916,14 +969,18 @@ def graded_claims(
     return tuple(graded)
 
 
-def redecided_claims(claims: Sequence[GradedClaim], web: Mapping[int, WebGraded]) -> tuple[GradedClaim, ...]:
+def redecided_claims(
+    claims: Sequence[GradedClaim], web: Mapping[int, WebGraded], *, nominate: Literal["doubted", "uncited"] = "doubted"
+) -> tuple[GradedClaim, ...]:
     """A stored grade's claims with the web outcomes of a web step finished again: each claim in ``web``, and each
     restatement of it, decided anew by the verdict table (:func:`truth_verdict`) from its stored case citations and
-    suspicion. Every other claim, and everything else about these, stands as stored.
+    suspicion, under the criterion's nomination rule. Every other claim, and everything else about these, stands as
+    stored.
 
     :param claims: The grade's claims, as stored.
     :param web: What the web step left, by the position of each claim it checked again; each one the grade left
         ``lost``, nominated, of the world and restating nothing.
+    :param nominate: The criterion's nomination rule (``WebBudget.nominate``), which the grade was made under.
     :return: One graded claim per claim, in order.
     :raises ValueError: A web outcome is given for a claim the stored grade did not leave lost, or one that restates.
     """
@@ -942,7 +999,7 @@ def redecided_claims(claims: Sequence[GradedClaim], web: Mapping[int, WebGraded]
         if checked is None:
             redone.append(claim)
             continue
-        verdict = truth_verdict(claim.truth_citations, suspect=claim.suspect, web=checked.outcome)
+        verdict = truth_verdict(claim.truth_citations, suspect=claim.suspect, web=checked.outcome, nominate=nominate)
         redone.append(
             GradedClaim.model_validate(
                 {
@@ -1297,6 +1354,10 @@ class ClaimVerifier:
     :ivar grounded_in: The provenances of the documents the candidate itself was given, whose support grounds a claim;
         None asks no ground step.
     :ivar guidance: The host's own notes on reading claims in its domain, appended to every prompt. Empty by default.
+    :ivar nominate: The criterion's nomination rule (``WebBudget.nominate``), which says which claims citing nothing
+        the re-ask asks again: ``doubted`` (the default, and a criterion with no web budget), those the model doubts;
+        ``uncited``, every one, since every one goes on to the web, where a page could otherwise confirm what a key fact
+        contradicts.
     :ivar sink: Where each call is also written as it returns, with its step and the failure it named to the model,
         for a caller that keeps the calls of a grade lost before it returns
         (:class:`~threetears.evals.kernel.claims.call_sink.ClaimCallSink`); None writes none.
@@ -1307,6 +1368,7 @@ class ClaimVerifier:
     repairs: RepairBudget
     grounded_in: tuple[EvidenceProvenance, ...] | None = None
     guidance: str = ""
+    nominate: Literal["doubted", "uncited"] = "doubted"
     sink: ClaimCallSink | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -1383,54 +1445,56 @@ class ClaimVerifier:
     def definition(self) -> str:
         """A digest of everything but the model that shapes a verdict: the prompts (with the host's guidance), the
         reply schemas, the failures a repair is told, the sentence-break rule, the page budget and selection rule, the
-        batch rule, the re-ask rule, the unresolved rule, the repair budget, ``grounded_in``, the citation rule, the
-        attempts and the verbatim fold's identity.
+        batch rule, the re-ask rule (widened under ``uncited``), the unresolved rule, the repair budget,
+        ``grounded_in``, the citation rule, the attempts and the verbatim fold's identity.
         What a criterion's fingerprint reads, since which model checked the claims is recorded on each call."""
-        return canonical_digest(
-            {
-                "truth_system": self._system("truth"),
-                "ground_system": self._system("ground"),
-                "truth_repair_system": self._repair_system("truth"),
-                "reask_system": self._reask_system(),
-                "ground_repair_system": self._repair_system("ground"),
-                "templates": [
-                    _USER_TEMPLATE,
-                    _FACT_TEMPLATE,
-                    _FACT_LINE,
-                    _REASK_TEMPLATE,
-                    _REASK_REFS,
-                    _PASSAGE_TEMPLATE,
-                    _SENTENCE_LINE,
-                    _NO_EVIDENCE,
-                    _PRECEDENCE_HEADING,
-                    _PRECEDENCE_LINE,
-                    _PRECEDENCE_DOCUMENT,
-                    _CLAIM_TEMPLATE,
-                    _RESTATED_TEMPLATE,
-                    _AGAIN_TEMPLATE,
-                    _REPAIR_TEMPLATE,
-                ],
-                "schemas": [
-                    self.truth_response_format,
-                    self.ground_response_format,
-                    self.truth_repair_response_format,
-                    self.ground_repair_response_format,
-                    self._reask_response_format(),
-                ],
-                "pages": self.pages.model_dump(mode="json"),
-                "faults": dict(_FAULTS),
-                "sentence_break": _sentence_break_definition(),
-                "selection": [_SELECTION_RULE, _ANCHOR_MIN_CHARS, _WORD.pattern],
-                "batches": _BATCH_RULE,
-                "reask": _REASK_RULE,
-                "unresolved": [_UNRESOLVED_RULE, str(CLAIM_UNRESOLVED_SHARE), CLAIM_UNRESOLVED_FLOOR],
-                "repairs": self.repairs.model_dump(mode="json"),
-                "grounded_in": None if self.grounded_in is None else sorted(set(self.grounded_in)),
-                "citation": _CITATION_RULE,
-                "attempts": _ATTEMPTS,
-                "fold": VERBATIM_FOLD.identity,
-            }
-        )
+        parts: dict[str, object] = {
+            "truth_system": self._system("truth"),
+            "ground_system": self._system("ground"),
+            "truth_repair_system": self._repair_system("truth"),
+            "reask_system": self._reask_system(),
+            "ground_repair_system": self._repair_system("ground"),
+            "templates": [
+                _USER_TEMPLATE,
+                _FACT_TEMPLATE,
+                _FACT_LINE,
+                _REASK_TEMPLATE,
+                _REASK_REFS,
+                _PASSAGE_TEMPLATE,
+                _SENTENCE_LINE,
+                _NO_EVIDENCE,
+                _PRECEDENCE_HEADING,
+                _PRECEDENCE_LINE,
+                _PRECEDENCE_DOCUMENT,
+                _CLAIM_TEMPLATE,
+                _RESTATED_TEMPLATE,
+                _AGAIN_TEMPLATE,
+                _REPAIR_TEMPLATE,
+            ],
+            "schemas": [
+                self.truth_response_format,
+                self.ground_response_format,
+                self.truth_repair_response_format,
+                self.ground_repair_response_format,
+                self._reask_response_format(),
+            ],
+            "pages": self.pages.model_dump(mode="json"),
+            "faults": dict(_FAULTS),
+            "sentence_break": _sentence_break_definition(),
+            "selection": [_SELECTION_RULE, _ANCHOR_MIN_CHARS, _WORD.pattern],
+            "batches": _BATCH_RULE,
+            "reask": _REASK_RULE,
+            "unresolved": [_UNRESOLVED_RULE, str(CLAIM_UNRESOLVED_SHARE), CLAIM_UNRESOLVED_FLOOR],
+            "repairs": self.repairs.model_dump(mode="json"),
+            "grounded_in": None if self.grounded_in is None else sorted(set(self.grounded_in)),
+            "citation": _CITATION_RULE,
+            "attempts": _ATTEMPTS,
+            "fold": VERBATIM_FOLD.identity,
+        }
+        if self.nominate == "uncited":
+            # Only where it is asked, so a verifier under the default keeps the definition it had before the widening.
+            parts["reask_uncited"] = _REASK_UNCITED_RULE
+        return canonical_digest(parts)
 
     def price_ceiling(
         self,
@@ -1791,7 +1855,8 @@ class ClaimVerifier:
         evidence and checked against those alone; repair its failing items within what the truth step's repairs left;
         and read each answer by its kind's rule.
 
-        A doubted claim's standing answer cites nothing and is suspect, and it names a key entity
+        A doubted claim's standing answer cites nothing and is suspect (or, where :attr:`nominate` is ``uncited``,
+        suspect or not), and it names a key entity
         (:func:`_names_subject`, over its proposition and its restatements'): it is listed with its own entities'
         facts, and an answer citing evidence replaces the batch's, while one citing nothing leaves the batch's
         standing. A conflict's citations that stand after precedence (:func:`_in_conflict`) both support and
@@ -1819,7 +1884,7 @@ class ClaimVerifier:
                 )
                 conflicts.add(item)
                 continue
-            if found.citations or not found.answer.suspect:
+            if found.citations or not (found.answer.suspect or self.nominate == "uncited"):
                 continue
             said = [_words(claim.claim) for at, claim in enumerate(cell) if item[1] in (at, claim.restates)]
             if facts := tuple(

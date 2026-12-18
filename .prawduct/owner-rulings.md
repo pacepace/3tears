@@ -930,3 +930,72 @@ with `--force` while `test_api_growth_requires_a_minor_bump` is red, and the bra
 It covers that one failure, the only one in the recorded run of the fixes (74,704 passed); any other red still stops the
 push, and a blocking finding is fixed first. The 0.98.0 bump stays the maintainer's (2026-10-19), and the owner tells them
 that #1447's required check waits on it.
+
+**2026-12-18 (#1587: a new nominated_by value ships as a minor).** `GradedClaim.nominated_by` is a closed vocabulary, and
+the versioning rule makes a new member a major; a core major is a baseline reset that refuses and deletes every stored core
+document, Discodon's included. Asked whether `nominated_by="criterion"` (a claim a criterion opted in with
+`WebBudget.nominate = "uncited"` sent to the web check) ships as core minor 15.39, a bounded exception under which a 15.38
+build refuses, by name, only a trace graded under the opt-in, or as a core major, the owner: "Minor 15.39". The exception
+covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say which read it is false for.
+
+**2026-12-18 (#1587: ask 1 before item 3).** Asked whether item 3 (an uncited claim the judge did not doubt is re-asked
+against its entity's key facts before the web decides it) is built before ask 1 (the undetermined share split by cause),
+the owner: "Yes" to keeping the order, ask 1 first. Item 3 bites only a keyed arm that opts in to `"uncited"`; Discodon's
+no-key arm is unblocked by ask 2, and its keyed arm stays on `"doubted"` until item 3 lands.
+
+**2026-12-18 (#1587's verify-resolutions review runs past the version checks).** Asked whether the verify-resolutions
+review of the final review's fixes (rev-20261218T130639Z-0fb6afd4) may run with `--force` while
+`test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` fail, both
+failing on merge-base a70ca5345 too because the evals line has not taken develop's v0.98.0, the owner: "1 yes". It
+covers those two failures only (whole run 14:05Z, 74,741 passed); any other red still stops the commit, and the whole
+suite runs again at the PR.
+
+**2026-12-18 (#1587 Chunk 03 runs past the version checks).** Asked whether Chunk 03's review (final
+rev-20261218T150019Z-d080a328, blocking R-1 on the saved test evidence) and the Discodon tag `.31` after it may go ahead
+while `test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` fail,
+both failing on the merge-base because the evals line has not taken develop's v0.98.0, the owner: "Yes those fails are
+normal... please continue". It covers those two failures only, until the evals line takes v0.98.0; any other red still
+stops the commit and the tag.
+
+**2026-12-18 (the report writer's paid check is a judgment call, not a file list).** Discodon asked 3tears-evals to
+declare the report writer's file set, so its Stage 5 would buy the paid analysis-gen check only when those files change
+between pins. The writer's static import closure is 493 of the 509 `.py` files in evals, and it also reads the analyst
+skill's `.md` files, so no narrower list is a fact. Asked whether the trigger should instead be a runbook step (the
+release agent reads the evals diff between pins and judges whether it changes what the writer sees or how it writes,
+records the call and a one-line reason in the release notes, and the check also runs on a fixed backstop schedule),
+the owner: "Yeah, I think that's right. Let's try it. The cost of being wrong is low." 3tears-evals declares no
+writer file set; the step and its backstop live in Discodon's runbook.
+
+**2026-12-18 (the report writer's paid check has no backstop).** Amends the ruling above. Told by Discodon that the
+check's ~20-30 recorded runs caught no writer regression (five failures: infrastructure, a flake, a harness API break),
+the owner confirmed to the Discodon session, which relayed it, that the paid analysis-gen check is a release-time
+judgment step with no scheduled backstop: "too much complexity for little benefit".
+
+**2026-12-18 (release velocity: four answers).** An audit of recent releases (develop-to-tag latency up from under half
+a day to 13-17 days; 8 of 11 release runs since 11-30 failed the pool unit gate on a tree byte-identical to a develop
+commit CI had passed; 9 of 30 sampled red CI runs were the API-growth gate between releases) put four questions. The
+owner:
+(1) At tag time, reuse a passing pool verdict for a commit with the identical tree (pool verdicts only, never the
+GitHub-shard fallback), and run only the checks a tag changes: "Yes". This amends the 11-30 release-gate design.
+(2) `test_the_workspace_declares_an_honest_version` stops failing PRs into develop between releases; it stays a hard
+gate in the version-bump PR and in `release.yml`, where a version is chosen, so API growth still cannot ship without a
+minor: "Yes". The 2026-10-19 ruling (the maintainer sets versions at release) stands.
+(3) Delegating merges of mechanical release PRs, or a fixed release cadence: "Leave these alone".
+(4) Landing the evals line (#1447) into develop in slices: "Slicing makes sense if there are parts we're confident are
+stable, and other parts still in flux". Slice only what is shown to be stable; what is still moving stays on evals/main.
+
+**2026-12-18 (#1522: the 22 engine claims re-certify when their code changes).** Since 12-01, 201 of the 223
+certificate claims gave identical counts on every run and 22 (the engine drain and cut claims) changed on every run,
+so #1522's exact-output fingerprint cannot cover those 22. Asked whether they (a) re-certify only when a file on the
+engine/drain path they exercise changes, or (b) certify once per family release, the owner: "a makes sense".
+
+**2026-12-18 (the back-merge PR without a release token).** A PR opened by a workflow with `GITHUB_TOKEN` runs no CI,
+and the Actions setting that lets a workflow open PRs could not be read. Asked whether the owner would create a scoped
+`RELEASE_PR_TOKEN` secret, the owner: "I can't do that, we need to work around for now". So `release.yml` checks that
+the tag and the GitHub Release exist and prints the next step; the releaser opens the `main` -> `develop` PR from
+their own checkout with `scripts/release-followup.sh <tag>`, so the PR is theirs and its CI runs.
+
+**2026-12-18 (slice 2 of the evals line lands without #1555).** The core and search fixes that exist only on evals/main
+go to develop the way #1558 does (one branch, a PR into develop, the same branch merged into evals/main). Asked whether
+#1555's fix (1.79x on its one run against a 2.0x bound) rides in it, the owner accepted the recommendation: land #1559,
+the #1509 keyset test and the #1463 held-cap tests now, and #1555 once it passes its bound.
