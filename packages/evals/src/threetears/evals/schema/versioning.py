@@ -774,7 +774,8 @@ CORE_SCHEMA_VERSION: int = 15
 #:   ``asserted_true``. Five diagnostic readings read it; a tally without it carries none of them. Beside it,
 #:   ``ClaimJudgeCounts.web_skipped_criterion`` (default 0, left out while 0) counts, of ``web_skipped`` less
 #:   ``web_unstored``, the claims the criterion nominated, so the skipped-claims caveat counts only the judge's; a tally
-#:   stored before it reads 0, which is true, since no criterion nominated a claim before v15.39. Neither is in any
+#:   stored before it reads 0, true before v15.39, when no criterion nominated a claim, but not of a v15.39 tally under
+#:   ``uncited``, whose unchecked nominations read 0 until its cell is counted again. Neither is in any
 #:   identity, key, label key or digest; a bundle's tally fingerprint leaves each out while unset. An older build reads
 #:   such a result under its newer-minor tolerance and keeps the fields.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.

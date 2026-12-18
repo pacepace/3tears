@@ -2479,6 +2479,10 @@ def test_a_criterion_that_does_not_opt_in_keeps_the_fingerprint_it_had_and_one_t
     assert _fingerprint(opted) != _FINGERPRINT_BEFORE_NOMINATE, "its cells never pool with the default's"
     # Pinned when the opt-in was built: its definition states the two-tier order as well as the budget's field.
     assert web_definition(_UNCITED, opted.repairs, opted.guidance) == _WEB_DEFINITION_UNCITED
+    judge = cast(CompletionClient, _FakeWebJudge())
+    assert criterion_steps(opted, judge)[1].definition != criterion_steps(default, judge)[1].definition, (
+        "its verifier asks every claim citing nothing again, so a key fact can decide it before the web does"
+    )
 
 
 def test_opting_in_reserves_the_same_worst_case_for_a_cell() -> None:

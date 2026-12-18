@@ -1973,9 +1973,10 @@ class WebBudget(EvalDocumentModel, CoreShapeModel):
         description="Which world claims go to the web check. `doubted` (the default, left out of the document): only "
         "a claim no case evidence cites that the judge doubts. `uncited`: those first, then every other claim no case "
         "evidence cites, the judge's doubt or not, up to `max_checked_per_cell` in all; more searches per cell, and a "
-        "criterion fingerprint of its own. A claim case evidence cites, for or against, is never searched. Unlike a "
-        "doubted claim, an undoubted one is not asked again against its entity's key facts before the web decides it, "
-        "so a web page can confirm a claim that a key fact the judge did not cite contradicts.",
+        "criterion fingerprint of its own. A claim case evidence cites, for or against, is never searched. Before the "
+        "web decides it, an undoubted claim naming a key entity is asked again against that entity's key facts, as a "
+        "doubted one is, so a key fact the re-ask cites decides it from the case before any web page can; one it cites "
+        "nothing for goes on to the web.",
     )
 
     @model_validator(mode="after")
@@ -8029,8 +8030,11 @@ class ClaimJudgeCounts(CoreShapeModel):
         description="Of `web_skipped`, less `web_unstored`, the claims the criterion nominated (`GradedClaim."
         "nominated_by` `criterion`, a web budget that nominates uncited claims) that its budget, the cost cap or the "
         "deadline left unchecked: the opt-in's designed reach, which a rerun skips again, so the skipped-claims caveat "
-        "counts only the judge's. In no reading. 0 (left out) when none was, and on a tally stored before the count, "
-        "which is true of it: no criterion nominated a claim before core minor 15.39.",
+        "counts only the judge's. In no reading. 0 (left out) when none was, and on a tally stored before the count: true "
+        "of one stored before core minor 15.39, when no criterion nominated a claim; one a 15.39 build stored under "
+        "`uncited` may have left the criterion's nominations unchecked, which it reads as 0 and the caveat counts as "
+        "the judge's until its cell's claims are counted again (a re-judge, a re-grade, or a re-measure that re-cuts "
+        "the cell).",
     )
 
     @model_validator(mode="after")

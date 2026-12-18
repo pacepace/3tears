@@ -949,3 +949,10 @@ review of the final review's fixes (rev-20261218T130639Z-0fb6afd4) may run with 
 failing on merge-base a70ca5345 too because the evals line has not taken develop's v0.98.0, the owner: "1 yes". It
 covers those two failures only (whole run 14:05Z, 74,741 passed); any other red still stops the commit, and the whole
 suite runs again at the PR.
+
+**2026-12-18 (#1587 Chunk 03 runs past the version checks).** Asked whether Chunk 03's review (final
+rev-20261218T150019Z-d080a328, blocking R-1 on the saved test evidence) and the Discodon tag `.31` after it may go ahead
+while `test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` fail,
+both failing on the merge-base because the evals line has not taken develop's v0.98.0, the owner: "Yes those fails are
+normal... please continue". It covers those two failures only, until the evals line takes v0.98.0; any other red still
+stops the commit and the tag.

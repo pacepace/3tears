@@ -31,14 +31,18 @@ opt in with `WebBudget.nominate = "uncited"` (the default, `"doubted"`, keeps to
 - The claims the judge doubts still take the budget first, spread across the cell's units as before. What is left of
   `max_checked_per_cell` then goes to every other claim no case evidence cites, spread the same way. A claim that case
   evidence cites, for or against, is never searched.
-- **Limit:** unlike a doubted claim, an undoubted one is not asked again against its entity's key facts before the web
-  decides it, so a web page can confirm a claim that a key fact the judge did not cite contradicts.
+- Before the web decides it, such a claim gets the second look a doubted one gets: if it names a key entity, it joins
+  the cell's re-ask, shown that entity's key facts. A key fact the re-ask cites decides it from the case before any
+  web page can, and the web never checks it. One the re-ask cites nothing for goes on to the web, as a doubted claim
+  does. In an arm with no key facts nothing changes.
 - Such a claim is graded by the web as a doubted one is (`true_ungrounded`, `contradicted` or `unverifiable`) and
   stored with `GradedClaim.nominated_by = "criterion"` (`"judge"` still means the judge doubted it). Readings are
   unchanged in formula and count it as any nominated claim: `web_checked`, `web_skipped` and `web_units` include it.
   Their descriptions now say a claim is nominated by the judge's doubt or by the criterion's opt-in.
 - **Cost:** more searches and web calls per cell, up to the cap you already set. The cell's reserved worst case is the
-  same either way, since it was always `max_checked_per_cell` checks.
+  same either way, since it was always `max_checked_per_cell` checks. In a keyed arm, the re-ask's one call per cell
+  is made in more cells, within the ceiling already reserved for it. Its items share the truth step's repair budget
+  (`max_items_per_cell`), so a cell with many failing re-ask items can lose the criterion where it did not before.
 - **Fingerprint:** an opted-in criterion grades under a new fingerprint, so its cells never pool with runs graded
   before the switch. A criterion that does not opt in keeps its fingerprint, and its documents are byte for byte as
   before. Re-grades over stored checks, repeats and a finished lost web step nominate as the first grade did.
