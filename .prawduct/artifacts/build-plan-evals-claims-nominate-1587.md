@@ -107,8 +107,14 @@ that.)
    before it, so the five readings are absent there, never 0. The tally's validator holds that it needs
    `asserted_true` and that its parts sum to the asserted claims neither true nor contradicted. A restatement counts
    as `asserted_true` already counts it (by its own stored verdict and web state, which are its original's).
-3. **No new calls, no re-grade:** a stored run gains the split by re-measuring, which recomputes tallies from stored
-   grades. Nothing in a grade, a criterion's definition or its fingerprint moves.
+3. **No new calls; filled where a tally is counted.** A new run, a re-judge, a re-grade, or a re-measure that re-cuts
+   the cell counts it. A plain re-measure keeps the stored tally (`run/remeasure.py` re-reads only what a moved
+   definition touches), so a stored run does not gain the split from it. [DECISION 2026-12-18, correcting the first
+   draft, which assumed re-measure recounts: no backfill step. Discodon's opted-in arm takes a new fingerprint and
+   never pools with stored runs, and Discodon computed the split for its stored passes itself. A re-measure step that
+   recounts a tally lacking the record is the follow-up if a host asks; MIGRATIONS and the CHANGELOG say which actions
+   fill it.] Nothing in a grade or a criterion's definition or fingerprint moves; a newly counted tally's bundle
+   evidence fingerprint does, as it did when `asserted_true` arrived.
 4. **Core minor 15.40, additive**: a 15.39 build reads a tally carrying it under its newer-minor tolerance, keeps it
    and writes it back. MIGRATIONS.toml, the versioning ledger, schema pins, `api/surface.json`, generated docs, the
    root CHANGELOG's evals entry.
