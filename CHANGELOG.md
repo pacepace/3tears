@@ -6,6 +6,12 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.98.0 -- 2026-12-17
+
+### tests: the timing guard refuses a seconds-scale bound tighter than the timeout on the work it timed
+
+**Fixed.** Nothing for a caller to change.
+
 - tests: the timing guard (`tests/speed_budgets.py`) also refuses an unmarked test that holds a measured time under a
   seconds-scale bound tighter than a timeout it set on the same work (`asyncio.wait_for`, `asyncio.timeout`): the
   timeout already catches a hang, so the bound only measures speed (2026-12-17: `took < 2.0` inside a 5 s `wait_for`
@@ -13,12 +19,14 @@ packages (bumped in lock-step).
   found (copy follower reset from volume, copy follower no noted-keys door, lost writes stop, epoch table-follow stop,
   NATS backpressured ping) keep their checks in the default suite and move only the bound to a `loop_timing` sibling.
 
+### agent-tools: web_fetch's default transport fingerprints and inflates bodies in the page worker
+
+**Changed.** `build_fetch_transport(workers=...)` and `WebFetchTool(workers=...)` are new optional arguments.
+
 - agent-tools: `web_fetch`'s default fetch transport now fingerprints and inflates each received body in the tool's
   page worker, the one it gives Extract, not on the event loop: `build_fetch_transport` takes `workers=` and passes it
   to `StandaloneTransport`, and `WebFetchTool(workers=...)` names the pool both use (default: the module's one page
   worker). A host that builds its own fetch transport passes the pool it gives `extract(..., workers=...)`.
-
-## v0.98.0 -- 2026-12-17
 
 ### core: the older writers' whole-table record is refused, and its rolling_upgrade reads are gone (0.98.0 contract)
 
