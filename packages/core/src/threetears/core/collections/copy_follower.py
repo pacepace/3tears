@@ -186,6 +186,9 @@ from threetears.core.collections.copy_key_work import (
     past_floor_of,
     past_states_job,
     record_since,
+    restaged_answer,
+    restaged_job,
+    restaged_of,
     row_scope_counts,
     scopes_by_epoch,
     stage_cut,
@@ -1976,6 +1979,39 @@ class _Keeping:
     scope_set: frozenset[str | None]
     carry: int
     copies: tuple[tuple[str, str], ...]
+
+
+def _stage_rows(scope_rows: Sequence[Any]) -> int:
+    """the rows a keyed stage holds: its keys with their scopes (:attr:`CopyFollower._staged_scope_rows`), each key
+    once a scope (:meth:`CopyFollower._restaged`), as the rows stage holds each key once. Never its keys at their
+    epochs: a key staged from two loads' files is two of those and one row (the held-cap test's backlog, 2026-12-18:
+    1,320,010 keys at epochs, 1,100,010 rows, counted as the former against :data:`KEPT_STAGE_ROWS`).
+
+    :param scope_rows: the stage's batches of keys with their scopes
+    :ptype scope_rows: Sequence[pyarrow.Table]
+    :return: the rows
+    :rtype: int
+    """
+    return sum(batch.num_rows for batch in scope_rows)
+
+
+def _rows_of_scopes(scope_rows: Sequence[Any], scopes: frozenset[str]) -> int:
+    """how many of a stage's rows are of ``scopes``: counted over the stage's own scope column (its keys with the scope
+    of each row, :attr:`CopyFollower._staged_scope_rows`), Arrow, never a row at a time. Blocking: run it on a thread.
+
+    :param scope_rows: the stage's batches of keys with their scopes
+    :ptype scope_rows: Sequence[pyarrow.Table]
+    :param scopes: the scopes
+    :ptype scopes: frozenset[str]
+    :return: the rows
+    :rtype: int
+    """
+    wanted = pa.array(sorted(scopes), pa.string())
+    return sum(
+        int(pc.sum(pc.is_in(batch.column(_SCOPE), value_set=wanted)).as_py() or 0)
+        for batch in scope_rows
+        if batch.num_rows
+    )
 
 
 def _prefix_keys(columns: Sequence[str], lead: Sequence[str], last: Sequence[str]) -> Any:
@@ -12921,8 +12957,8 @@ class CopyFollower:
             if change is None:
                 continue
             pairs = self._staged_heard.get(name, ())
-            carry = self._kept_carry.get(name, 0) + sum(batch.num_rows for batch in pairs)
-            if carry > KEPT_STAGE_ROWS and self._part_past_keep(name, carry):
+            carry = self._kept_carry.get(name, 0) + _stage_rows(self._staged_scope_rows.get(name, ()))
+            if carry > KEPT_STAGE_ROWS and await self._part_past_keep(name, carry):
                 returned[name] = sum(batch.num_rows for batch in pairs)
                 continue
             if carry > KEPT_STAGE_ROWS and not self._staged_scopes.get(name, frozenset()) & self._part_staged:
@@ -12947,8 +12983,8 @@ class CopyFollower:
             change = self._staged.get(name)
             if change is None:
                 continue
-            carry = self._kept_carry.get(name, 0) + sum(batch.num_rows for batch in self._staged_heard.get(name, ()))
-            if carry > KEPT_STAGE_ROWS and self._part_past_keep(name, carry):
+            carry = self._kept_carry.get(name, 0) + _stage_rows(self._staged_scope_rows.get(name, ()))
+            if carry > KEPT_STAGE_ROWS and await self._part_past_keep(name, carry):
                 returned[name] = returned.get(name, 0) + keys.num_rows
                 continue
             if carry > KEPT_STAGE_ROWS and not self._staged_scopes.get(name, frozenset()) & self._part_staged:
@@ -12972,7 +13008,7 @@ class CopyFollower:
                 pairs=kept.back,
                 scopes=kept.back_scopes,
                 scope_set=kept.back_scope_set,
-                carry=carry - kept.back.num_rows,
+                carry=carry - kept.back_scopes.num_rows,
                 copies=copies,
             )
             self._staged_heard = with_entry(self._staged_heard, name, (kept.pairs,))
@@ -12990,6 +13026,7 @@ class CopyFollower:
                         },
                         "kept_whole": sorted(name for name in every if name in keeping),
                         "kept_keys": {name: held.pairs.num_rows for name, held in sorted(keeping.items())},
+                        "kept_rows": {name: held.scopes.num_rows for name, held in sorted(keeping.items())},
                         "kept_carry": {name: held.carry for name, held in sorted(keeping.items())},
                         "put_back_keys": dict(sorted(returned.items())),
                         "left_scopes": len(self._left_scopes),
@@ -12997,8 +13034,8 @@ class CopyFollower:
                 },
             )
 
-    def _part_past_keep(self, name: str, carry: int) -> bool:
-        """``name``'s stage, holding a state staged in slices (:attr:`_part_staged`), carries past
+    async def _part_past_keep(self, name: str, carry: int) -> bool:
+        """``name``'s stage holds a state staged in slices (:attr:`_part_staged`) whose own staged rows pass
         :data:`KEPT_STAGE_ROWS`: the state is too large to stage beside the copy, a slice a pass, and apply whole. With
         fulls for the table it waits for the writer's full of the states its keys name instead, as a table waiting for
         a delta file past :data:`HELD_WHILE_WAITING_CAP` does (``held_past_cap``, :meth:`_wait_for_reload`, the writer
@@ -13011,16 +13048,27 @@ class CopyFollower:
         night's loads (~175k rows each) behind; the writer folds them into the state's part once, and the copy loads
         it, cheaper than replaying them a slice a pass.
 
+        The bound is the sliced state's own rows, never the stage's carry summed over every state (the owner's ruling:
+        one state past the bound waits for its full). Why: a stage of many states each under the bound carries past it
+        together, and judged by the whole carry a load's 1,100,000-key backlog over ten states of ~110,000 keys each
+        (one of them sliced) waited for a full it never needed, the writer asked for every state
+        (``test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it`` with records of
+        the writer's bound, 2026-12-18). Counted from the stage's own scope column (:func:`_rows_of_scopes`), Arrow,
+        on a thread, nothing read.
+
         :param name: the table
         :ptype name: str
-        :param carry: the rows its stage carries
+        :param carry: the rows its stage carries (said in the log)
         :ptype carry: int
         :return: whether it now waits for the full (its stage forgotten); False when it does not hold a state staged in
-            slices, or keeps it past the bound
+            slices, when that state's own rows are within the bound, or when it keeps it past the bound
         :rtype: bool
         """
         part = frozenset(scope for scope in self._staged_scopes.get(name, frozenset()) if scope in self._part_staged)
         if not part:
+            return False
+        sliced = await asyncio.to_thread(_rows_of_scopes, self._staged_scope_rows.get(name, ()), part)
+        if sliced <= KEPT_STAGE_ROWS:
             return False
         if self._fulls is None or name not in self._fulls.tables:
             log.warning(
@@ -13030,6 +13078,7 @@ class CopyFollower:
                     "extra_data": {
                         "table": name,
                         "carry": carry,
+                        "sliced_rows": sliced,
                         "bound": KEPT_STAGE_ROWS,
                         "cut": sorted(self._part_staged),
                     }
@@ -13043,6 +13092,7 @@ class CopyFollower:
                 "extra_data": {
                     "table": name,
                     "carry": carry,
+                    "sliced_rows": sliced,
                     "bound": KEPT_STAGE_ROWS,
                     "cut": sorted(self._part_staged),
                 }
@@ -13623,7 +13673,8 @@ class CopyFollower:
                 # the table keeps its stage, earlier passes' and the pages this one finished; every key taken goes back
                 # pending (_unstaged), and the next pass reads only those not staged (_taken). The pass fails as it did
                 if part.staged is not None and part.staged.pairs.num_rows:
-                    self._staged_more(table, part.staged, keys_stage, rows_stage)
+                    once = await self._restaged(table, part.staged)
+                    self._staged_more(table, part.staged, keys_stage, rows_stage, once=once)
                 self._reading = None
                 raise part.cause from part.cause.__cause__  # as it was raised, its own cause kept
             except _FileWaitError as wait:
@@ -13653,9 +13704,44 @@ class CopyFollower:
                 )
                 self._park_behind_write(name, park, put)
             if staged.pairs.num_rows:
-                self._staged_more(table, staged, keys_stage, rows_stage, finished)
+                once = await self._restaged(table, staged)
+                self._staged_more(table, staged, keys_stage, rows_stage, finished, once=once)
             del pending[name]
             self._reading = None
+
+    async def _restaged(self, table: FollowedTable, staged: _Staged) -> tuple[Any, Any] | None:
+        """the table's stage's keys at their epochs and its keys with their scopes once ``staged`` joins them, each
+        held once (:func:`~threetears.core.collections.copy_key_work.restaged_of`): a pass topping up a stage stages a
+        key heard again anew, merged from every epoch it was staged from (:func:`_taken`), its row replacing the
+        earlier one, so its earlier epochs and its scope would otherwise be held again beside the ones already there,
+        and the kept stage's carry counts its keys (:data:`KEPT_STAGE_ROWS`). In the copy's worker past
+        :data:`INLINE_KEYS` rows, on the loop under it (:meth:`_without_keys`' measure).
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param staged: what this pass staged of it
+        :ptype staged: _Staged
+        :return: the keys at their epochs and the keys with their scopes, each once; None when the table holds no
+            earlier stage, or its stage changed while this was worked out (this pass's then added as they are)
+        :rtype: tuple[pyarrow.Table, pyarrow.Table] | None
+        """
+        name = table.name
+        pairs, scopes = self._staged_heard.get(name, ()), self._staged_scope_rows.get(name, ())
+        heard = tuple(batch for batch in (*pairs, staged.pairs) if batch.num_rows)
+        scoped = tuple(batch for batch in (*scopes, staged.scopes) if batch.num_rows)
+        if len(heard) < 2 or not scoped:
+            return None
+        schema = _heard_schema(table.key)
+        if sum(batch.num_rows for batch in (*heard, *scoped)) < INLINE_KEYS:
+            once = restaged_of(table.key, _joined(heard, schema), pa.concat_tables(scoped))
+        else:
+            heard_ipc, scopes_ipc = await asyncio.to_thread(
+                lambda: (joined_ipc(heard, schema), ipc_bytes(pa.concat_tables(scoped)))
+            )
+            once = restaged_answer(await self._workers.run(restaged_job, tuple(table.key), heard_ipc, scopes_ipc))
+        if self._staged_heard.get(name, ()) is not pairs or self._staged_scope_rows.get(name, ()) is not scopes:
+            return None
+        return once
 
     def _staged_more(
         self,
@@ -13664,9 +13750,12 @@ class CopyFollower:
         keys_stage: str,
         rows_stage: str,
         finished: frozenset[str] | None = None,
+        *,
+        once: tuple[Any, Any] | None = None,
     ) -> None:
         """a table's keyed stage this pass, added to what earlier passes staged of it: its change, its keys at their
-        epochs and their scopes (the owner's, on the loop).
+        epochs and their scopes (the owner's, on the loop). With ``once`` (:meth:`_restaged`), the stage's keys at
+        their epochs and its keys with their scopes are those, earlier passes' and this one's held once.
 
         With ``finished``, the keys were staged from the files of finished loads alone (order B5 of design "the copy
         applies finished loads under a write", :meth:`_catch_up`): the states of them in ``finished`` carry the mark
@@ -13684,6 +13773,9 @@ class CopyFollower:
         :ptype rows_stage: str
         :param finished: the states staged from finished loads' files alone; None for a stage of any other source
         :ptype finished: frozenset[str] | None
+        :param once: the stage's keys at their epochs and its keys with their scopes, each once, this pass's among
+            them; None to add this pass's to the earlier passes' as they are
+        :ptype once: tuple[pyarrow.Table, pyarrow.Table] | None
         :return: nothing
         :rtype: None
         """
@@ -13701,10 +13793,14 @@ class CopyFollower:
                 whole_kind=None if was is None else was.whole_kind,
             ),
         )
-        self._staged_heard = with_entry(self._staged_heard, name, (*self._staged_heard.get(name, ()), staged.pairs))
-        self._staged_scope_rows = with_entry(
-            self._staged_scope_rows, name, (*self._staged_scope_rows.get(name, ()), staged.scopes)
-        )
+        if once is None:
+            self._staged_heard = with_entry(self._staged_heard, name, (*self._staged_heard.get(name, ()), staged.pairs))
+            self._staged_scope_rows = with_entry(
+                self._staged_scope_rows, name, (*self._staged_scope_rows.get(name, ()), staged.scopes)
+            )
+        else:
+            self._staged_heard = with_entry(self._staged_heard, name, (once[0],))
+            self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (once[1],))
         self._staged_scopes = with_entry(
             self._staged_scopes, name, self._staged_scopes.get(name, frozenset()) | frozenset(staged.scope_set)
         )

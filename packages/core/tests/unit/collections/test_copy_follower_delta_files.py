@@ -53,7 +53,7 @@ pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
 from prometheus_client import REGISTRY  # noqa: E402
-from threetears.core.cache.duckdb import DuckDBBackend  # noqa: E402
+from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
@@ -776,6 +776,101 @@ async def test_a_key_left_out_of_a_change_is_staged_again_from_its_files_next_pa
         ).fetchone() == (40, "late")
     assert l3.statements == 0
     assert follower.stamp.epochs == lock.epochs
+
+
+def _kept_said(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
+    """what each pass's line on the stages it kept beside the copy said (:meth:`CopyFollower._leave_out`)."""
+    return [
+        getattr(record, "extra_data", {})
+        for record in caplog.records
+        if record.getMessage().startswith("copy follower left scopes out of a change")
+    ]
+
+
+def _stage_rows_and_keys(backend: DuckDBBackend) -> tuple[int, int]:
+    """the rows the table's rows stage holds, and its distinct keys."""
+    stage = f"{STAGE_PREFIX}{_TABLE}__rows"
+    with backend.read_snapshot() as cursor:
+        held = cursor.execute(
+            f'SELECT count(*), count(DISTINCT (state, geo_id)) FROM "{stage}"'  # noqa: S608
+        ).fetchone()
+    assert held is not None
+    return int(held[0]), int(held[1])
+
+
+def _va_load(volume: Path, l3: _L3, log: _Log, lock: _Scopes, write: str, keys: int) -> None:
+    """a load setting the note of VA's ``keys`` keys from 100: its own file, one record, L3 as it merged it."""
+    rows = [_row("VA", 100 + i, 40, write, _LATER) for i in range(keys)]
+    name = _save(volume, write, ("rows", rows, ["state", "geo_id", "note"]))
+    l3.insert(rows)
+    log.commit([("VA", 100 + i) for i in range(keys)], delta_file=name)
+    lock.commit("state:VA")
+
+
+@pytest.mark.parametrize("keys", [6, 3_000])
+async def test_a_kept_stage_topped_up_pass_after_pass_holds_each_key_once_and_each_epoch_of_it_once(
+    _volume: Path, caplog: pytest.LogCaptureFixture, keys: int
+) -> None:
+    """Flips if a stage kept beside the copy (its scope moved while a pass read) holds a key again each time a pass tops
+    it up: each top-up merges a key heard again from every epoch staged (:func:`taken_of`), and its keys were added to
+    the stage's keys and scopes beside the ones already there, so three passes of one moving state held 3,000 keys as
+    9,000 scope rows and 18,000 keys at epochs (2026-12-18), counted against :data:`KEPT_STAGE_ROWS` as if they were
+    that many keys. Here VA's keys are loaded again while each of three passes reads, so each pass keeps VA's stage and
+    tops it up with the epoch before: after each, the kept stage holds each key once (its rows, its scope rows) and each
+    key at each epoch it was staged from once; then the copy is L3's, with no L3 read. Two sizes: one on the loop, one
+    past ``INLINE_KEYS`` in the copy's worker."""
+    world = _world(page_size=5_000)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+    _va_load(_volume, l3, log, lock, "w1", keys)
+    loads = iter(range(2, 5))
+
+    def moves() -> None:
+        _va_load(_volume, l3, log, lock, f"w{next(loads)}", keys)
+
+    for done in range(1, 4):
+        caplog.clear()
+        lock.on_read = (lock.reads + 2, moves)
+        # nothing applies: VA's every key is left out
+        await follower.catch_up()
+        (said,) = _kept_said(caplog)
+        assert said["kept_whole"] == [_TABLE], said
+        assert said["kept_keys"] == {_TABLE: keys * done}, (
+            f"pass {done}: each key at each of {done} epochs once: {said}"
+        )
+        assert said["kept_rows"] == {_TABLE: keys}, f"pass {done}: each key once: {said}"
+        assert _stage_rows_and_keys(backend) == (keys, keys), f"pass {done}"
+    lock.on_read = None
+    assert await follower.catch_up()
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+    assert follower.stamp.epochs == lock.epochs
+
+
+async def test_a_kept_stage_of_keys_changed_at_two_epochs_carries_its_keys_not_its_epochs(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a kept stage's carry counts each key once an epoch it was staged from: ``KEPT_STAGE_ROWS`` is the keys
+    staged since the stage last applied whole, and a backlog's keys each changed by two loads counted twice (the
+    held-cap test's 1,320,010 for 1,100,010 keys, 2026-12-18), so a stage under the bound was put back. Six keys of VA,
+    each changed by two loads, stay moving under a bound of 8: twelve keys at epochs, six keys, kept."""
+    monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", 8)
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+    _va_load(_volume, l3, log, lock, "w1", 6)
+    _va_load(_volume, l3, log, lock, "w2", 6)
+    lock.on_read = (lock.reads + 2, lambda: _va_load(_volume, l3, log, lock, "w3", 6))
+    await follower.catch_up()
+    (said,) = _kept_said(caplog)
+    assert said["kept_whole"] == [_TABLE] and said["put_back_keys"] == {}, said
+    assert (said["kept_rows"], said["kept_keys"]) == ({_TABLE: 6}, {_TABLE: 12}), said
+    lock.on_read = None
+    assert await follower.catch_up()
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
 
 
 async def test_a_commit_too_big_to_list_is_applied_whole_from_its_file_reading_neither_l3_nor_the_notes(

@@ -135,6 +135,9 @@ __all__ = [
     "past_floor_job",
     "past_floor_of",
     "past_states_job",
+    "restaged_answer",
+    "restaged_job",
+    "restaged_of",
     "row_scope_counts",
     "stage_cut",
     "staged_of",
@@ -2896,6 +2899,56 @@ def without_keys_answer(
     """
     back, kept, scopes, scope_set, back_scopes, back_set = answer
     return from_ipc(back), from_ipc(kept), _table_or_none(scopes), scope_set, _table_or_none(back_scopes), back_set
+
+
+def restaged_of(key: Sequence[str], heard: Any, scopes: Any) -> tuple[Any, Any]:
+    """a keyed stage's bookkeeping, earlier passes' and this one's joined, holding each key at each epoch once and each
+    key with each scope once: a pass that tops a kept stage up stages a key heard again anew, merged from every epoch
+    it was staged from (:func:`taken_of`), so its earlier epochs and its scope come again beside the ones the stage
+    already held; its row in the rows stage replaces the earlier one. Joined as they were, three passes of one moving
+    state held 3,000 keys as 9,000 scope rows and 18,000 keys at epochs (2026-12-18), counted against the kept stage's
+    bound as that many keys.
+
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param heard: the stage's keys at their epochs, joined (key columns as text, ``__epoch``)
+    :ptype heard: pyarrow.Table
+    :param scopes: the stage's keys with their scopes, joined (key columns as text, ``__scope``)
+    :ptype scopes: pyarrow.Table
+    :return: each key at each epoch once, and each key with each scope once
+    :rtype: tuple[pyarrow.Table, pyarrow.Table]
+    """
+    key = list(key)
+    return distinct_keys(heard, [*key, _EPOCH]), distinct_keys(scopes, [*key, _SCOPE])
+
+
+def restaged_job(key: tuple[str, ...], heard: bytes, scopes: bytes) -> tuple[bytes, bytes]:
+    """:func:`restaged_of`: the worker's job.
+
+    :param key: the table's key columns
+    :ptype key: tuple[str, ...]
+    :param heard: the stage's keys at their epochs, IPC
+    :ptype heard: bytes
+    :param scopes: the stage's keys with their scopes, IPC
+    :ptype scopes: bytes
+    :return: each key at each epoch once, and each key with each scope once, IPC
+    :rtype: tuple[bytes, bytes]
+    """
+    _one_cpu()
+    pairs, scoped = restaged_of(key, from_ipc(heard), from_ipc(scopes))
+    return ipc_bytes(pairs), ipc_bytes(scoped)
+
+
+def restaged_answer(answer: tuple[bytes, bytes]) -> tuple[Any, Any]:
+    """:func:`restaged_job`'s answer read back.
+
+    :param answer: the answer
+    :ptype answer: tuple[bytes, bytes]
+    :return: as :func:`restaged_of`
+    :rtype: tuple[pyarrow.Table, pyarrow.Table]
+    """
+    pairs, scoped = answer
+    return from_ipc(pairs), from_ipc(scoped)
 
 
 def newest_by_scope_of(key: Sequence[str], pairs: Any, scopes: Any, unknown: str) -> tuple[tuple[str | None, str], ...]:
