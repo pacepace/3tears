@@ -8,6 +8,7 @@ context, and an alias of the MCP one must still be found.
 
 from __future__ import annotations
 
+import functools
 import typing as t
 from typing import TYPE_CHECKING, Annotated, Literal, Optional
 
@@ -92,3 +93,13 @@ async def module_qualified_optional_context(*, ctx: t.Optional[McpCallContext] =
 async def module_qualified_literal_naming_it(*, mode: t.Literal["CallContext", "other"] = "other") -> str:
     """a Literal reached through a module's name whose value happens to be the class's name."""
     return "ok"
+
+
+class MethodHandlers:
+    """handlers reached through an instance: a bound method, and a ``partialmethod`` over one."""
+
+    async def bound(self, *, ctx: McpCallContext | None = None) -> str:
+        """the MCP CallContext under an alias, on a bound method."""
+        return "ok"
+
+    through_partialmethod = functools.partialmethod(bound)

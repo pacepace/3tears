@@ -16,6 +16,7 @@ from typing import Annotated, Any, get_args
 from pydantic import Field, ValidationError
 
 from threetears.evals.actions import render
+from threetears.evals.actions.blind_reads import Rater
 from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage, HappyPathNotApplicable
 from threetears.evals.actions.params import CampaignId, ReadAspect
 from threetears.evals.kernel.claims.cuts import cut_of
@@ -99,10 +100,7 @@ class ClaimReadSheetParams(EvalBaseModel):
     """``claim_read_sheet``."""
 
     claim_read_id: ClaimReadId
-    rater: Annotated[
-        str | None,
-        Field(min_length=1, description="Whose progress to show (answered, next), as the host names them."),
-    ] = None
+    rater: Rater = None
 
 
 class ClaimReadAnswerParams(EvalBaseModel):

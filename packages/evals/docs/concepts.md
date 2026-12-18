@@ -70,7 +70,7 @@ against people.
 | stratum | a case's kind, so each reading is split by kind | [rung 1](ladder.md#rung-1-your-own-function) |
 | labels, κ, evidence tier | a person's ratings of judged answers, the judge's agreement with them, and how far its scores can be leaned on | [rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) |
 | arm, control, verdict | one version; the version the others are tested against; what the evidence supports | [rung 3a](ladder.md#rung-3a-two-prompts-compared) |
-| margin, guardrail, gate | the difference too small to matter; a reading no arm may get worse on; the CI check over the verdicts | rungs [3b](ladder.md#rung-3b-a-margin-so-a-reading-can-be-equivalent), [3c](ladder.md#rung-3c-a-guardrail-decided-on-its-own) and [3d](ladder.md#rung-3d-the-gate-in-ci) |
+| margin, guardrail, gate | the difference too small to matter; a reading no arm may get worse on; the CI check over the verdicts | rungs [3b](ladder.md#rung-3b-a-margin-on-a-reading-the-question-does-not-decide), [3c](ladder.md#rung-3c-a-guardrail-decided-on-its-own) and [3d](ladder.md#rung-3d-the-gate-in-ci) |
 | factor | one lever of a grid, its arms named as `k=v` pairs | [rung 3e](ladder.md#rung-3e-two-levers-at-once) |
 | world, goal check, did-nothing control | the state an agent acts on; a check of the state it left; the proof that a check can fail | [rung 4a](ladder.md#rung-4a-an-agent-graded-on-the-world-it-leaves) |
 | store, scope, host | where runs are kept; the name they are found by; the value that serves them | [serving](serving.md#keep-your-runs-and-read-them-back) |

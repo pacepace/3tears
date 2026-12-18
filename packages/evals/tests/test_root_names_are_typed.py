@@ -6,6 +6,7 @@ and fail only at run time in the host. The root keeps the function out of the ch
 to it instead, ``__version__`` as a ``str``.
 
 Each public root that serves its names this way is held the same: the package root,
+:mod:`~threetears.evals.schema`, :mod:`~threetears.evals.kernel`, :mod:`~threetears.evals.kernel.host`,
 :mod:`~threetears.evals.providers` and :mod:`~threetears.evals.testing`. The list of them is kept by hand, so a second
 test holds it to every public root that has a module ``__getattr__`` at run time: a new lazy root cannot be left out.
 
@@ -26,7 +27,10 @@ import pytest
 from mypy import api
 
 import threetears.evals
+import threetears.evals.kernel
+import threetears.evals.kernel.host
 import threetears.evals.providers
+import threetears.evals.schema
 import threetears.evals.testing
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -38,6 +42,9 @@ _ERROR = re.compile(r"^[^:]+:(\d+): error: .*\[([a-z-]+)\]$", re.MULTILINE)
 #: Each root whose exports a module ``__getattr__`` serves, and a misspelling of one of its names.
 _LAZY_ROOTS = (
     (threetears.evals, "Evall"),
+    (threetears.evals.schema, "EvalRunn"),
+    (threetears.evals.kernel, "EvalServiceErrorr"),
+    (threetears.evals.kernel.host, "ApparatusErrorr"),
     (threetears.evals.providers, "ProviderErrorr"),
     (threetears.evals.testing, "Modell"),
 )

@@ -384,7 +384,56 @@ def test_check_reads_both_routes() -> None:
         "TIMING": "${{ needs.loop-timing.outputs.outcome }}",
         "TIMING_WHY": "${{ needs.loop-timing.outputs.why }}",
         "TIMING_FALLBACK": "${{ needs.loop-timing.outputs.fallback }}",
+        "DRAFT": "${{ github.event.pull_request.draft }}",
     }
+
+
+#: a draft pull request runs nothing; one run when it is marked ready (owner ruling 2026-12-04)
+_NOT_A_DRAFT = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
+
+
+def test_a_draft_runs_no_suite_and_ready_for_review_runs_it() -> None:
+    """every job that does not need ``route`` skips a draft itself; ``ready_for_review`` is a trigger, so marking it ready runs once.
+
+    Skipping ``route`` skips ``unit-pool`` and ``unit`` through their own conditions; ``check`` keeps
+    ``always()`` (pinned above), so the required context is reported on a draft rather than skipped.
+    """
+    workflow = yaml.safe_load((_WORKFLOWS / "ci.yml").read_text())
+    trigger = workflow.get("on", workflow.get(True))["pull_request"]
+    assert set(trigger["types"]) >= {"opened", "synchronize", "reopened", "ready_for_review"}, trigger
+    assert trigger["branches"] == ["develop", "main"], trigger
+    jobs = _jobs("ci.yml")
+    # a job that needs `route` is skipped with it; every other one carries the gate itself, but `check`, red on a draft
+    own_gate = {name for name, job in jobs.items() if name != "check" and "route" not in _needs(job)}
+    assert own_gate >= {"route", "static", "integration"}, own_gate
+    assert {name: jobs[name].get("if") for name in own_gate} == dict.fromkeys(own_gate, _NOT_A_DRAFT)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the workflow step is bash; none on this host")
+@pytest.mark.parametrize("draft", ["true", "false", ""])
+def test_check_is_red_on_a_draft_never_skipped_or_green(draft: str, tmp_path: Path) -> None:
+    """on a draft ``route`` is skipped, so ``check`` sees no route: red, and it says how to get a run.
+
+    Red rather than skipped: a skipped job reads as success to a required context, and after "ready
+    for review" that success would stand on the head commit until the new run's ``check`` starts.
+    Not a draft (a PR whose route broke, or a push), the same inputs keep the old error.
+
+    :param draft: ``github.event.pull_request.draft`` as the step sees it ('' on a push)
+    :ptype draft: str
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :return: nothing
+    :rtype: None
+    """
+    result, _ = _run_verdict(
+        {"ROUTE": "", "UNIT_RESULT": "skipped", "POOL_RESULT": "skipped", "DRAFT": draft},
+        tmp_path,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    if draft == "true":
+        assert "::error title=draft::a draft pull request runs no CI; mark it ready for review" in result.stdout
+    else:
+        assert "::error::the route job chose no unit route" in result.stdout
 
 
 #: (route's pool output, unit-pool's outcome, unit-pool's result, the shards' result) -> check green?
@@ -615,7 +664,7 @@ def test_static_runs_beside_the_unit_route_and_check_reads_it() -> None:
     jobs = _jobs("ci.yml")
     static = jobs["static"]
     assert _needs(static) == [], "static must not wait for the unit route"
-    assert "if" not in static, "static runs for every event, so check always has its result"
+    assert static.get("if") == _NOT_A_DRAFT, "static runs for every event but a draft's, on which check is red already"
     static_steps = static["steps"]
     assert isinstance(static_steps, list)
     runs = [str(step.get("run", "")) for step in static_steps]

@@ -105,14 +105,22 @@ class BlindReadSittingCreateParams(EvalBaseModel):
     reviewer: DeclaredReviewer = None
 
 
+#: How an action names the person whose progress it serves: one wording, on a read's sheet and on the label queue.
+Rater = Annotated[
+    str | None,
+    Field(
+        min_length=1,
+        description="Whose progress to serve, as the host names them: on a sheet, what they answered and what is next; "
+        "on the label queue, a blind read's items they have not answered.",
+    ),
+]
+
+
 class BlindReadSheetParams(EvalBaseModel):
     """``blind_read_sheet``."""
 
     read_id: ReadId
-    rater: Annotated[
-        str | None,
-        Field(min_length=1, description="Whose progress to show (answered, next), as the host names them."),
-    ] = None
+    rater: Rater = None
 
 
 #: How an action names the reads sat together.
@@ -132,10 +140,7 @@ class BlindReadSittingParams(EvalBaseModel):
     """``blind_read_sitting``."""
 
     read_ids: SittingReadIds
-    rater: Annotated[
-        str | None,
-        Field(min_length=1, description="Whose progress to show (answered, next), as the host names them."),
-    ] = None
+    rater: Rater = None
 
 
 #: What a person's answer to one item carries, on a read's sheet or a sitting's: one meaning per field, which both

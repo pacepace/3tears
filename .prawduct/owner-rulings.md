@@ -900,3 +900,40 @@ share it leaves worktrees unable to resolve their branch; cleanup is then run by
 suites (its `exclusive` label, set on that host). (3) The next Discodon tag leaves out the second-judge lens on unit
 dimensions and re-judging a unit whose call failed. (4) The test-caching sweep is done after #1558 lands, measured before
 and after.
+
+**2026-12-16 (.28 past the two timing reds; #1447 brought up to evals/main).** Told that Discodon confirmed
+`integrate/discodon-search-extract` at 0daa55f05 and that everything on it is green but two `integration_timing` tests,
+both run on brooks-nuc: #1555 (1.05x there of the 2.0x asked; 1.79x on markpace-mbp with the fix, one run) and #1549
+(2.6x over its 2.0x bound, in code `.28` does not change). The owner: "yes tag the next release, and bring 1447 up to
+date with evals/main". (1) `discodon-search-extract.28` is tagged at that commit past those two reds, on this tag only;
+both issues stay open. The tag's message lost the line with these figures (git drops a message line that starts with
+`#`), so they are kept here; the tag is not moved. (2) `evals/main`'s tip, with `.28`'s work merged, is pushed to
+#1447's branch. Not granted: merging #1447.
+
+**2026-12-17 (develop merged back into #1447, then #1558).** Told that develop moved overnight (#1507, v0.97.0 and two
+hotfixes) and that #1447 and #1558 now conflict with it, the owner: "Yes to all. We cannot merge into develop, but we can
+merge develop back to our work". (1) develop is merged into `evals/main` (#1447) first, then into
+`chore/test-speed-develop` (#1558), each gated and pushed. (2) The owner asks for a reviewer on #1447. (3) The owner drops
+brooks-nuc's `exclusive` label on that host. Not granted: merging anything into develop.
+
+**2026-11-15** (recorded 2026-12-17). A `3tears-evals` host-contract name moves in a single cut-over: no shim is exported
+beside the new name, and its record in `packages/evals/MIGRATIONS.toml` names what replaces it. Landed in that file's
+header and in `api-contract.md`, "Deprecation & Compatibility".
+
+**2026-12-16 (testament's caching advice folds into the test-speed PR).** The owner: "there should be a new gh issue from
+testament with advice on test caching that we can fold in to the existing test PR". The issue is #1567 (lazy package
+roots for `threetears.evals.schema` and `threetears.evals.kernel.host`); the PR is #1558. The wider test-caching sweep
+still follows #1558's landing (owner, the same day).
+
+**2026-12-17 (#1447's last review runs past the version check).** Asked whether #1447's verify-resolutions review may run
+with `--force` while `test_api_growth_requires_a_minor_bump` is red, and the branch then be pushed, the owner: "yes to 1".
+It covers that one failure, the only one in the recorded run of the fixes (74,704 passed); any other red still stops the
+push, and a blocking finding is fixed first. The 0.98.0 bump stays the maintainer's (2026-10-19), and the owner tells them
+that #1447's required check waits on it.
+
+**2026-12-18 (#1587: a new nominated_by value ships as a minor).** `GradedClaim.nominated_by` is a closed vocabulary, and
+the versioning rule makes a new member a major; a core major is a baseline reset that refuses and deletes every stored core
+document, Discodon's included. Asked whether `nominated_by="criterion"` (a claim a criterion opted in with
+`WebBudget.nominate = "uncited"` sent to the web check) ships as core minor 15.39, a bounded exception under which a 15.38
+build refuses, by name, only a trace graded under the opt-in, or as a core major, the owner: "Minor 15.39". The exception
+covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say which read it is false for.

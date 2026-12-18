@@ -48,7 +48,7 @@ from threetears.core.backends.arrow_reply import (
 )
 from threetears.core.backends.protocol import L3AnswerCutError
 from threetears.core.keyed.binding import binder_for, key_chunks_off_loop
-from threetears.core.keyed.page import newest_listing
+from threetears.core.keyed.page import copy_text, newest_listing
 from threetears.core.keyed._filters import (
     Derived,
     Fragment,
@@ -769,15 +769,12 @@ async def copy_keyed_batch(
     # asked only where it changes the statement (a batch of several key columns: its bounds, PostgreSQL's alone)
     yugabyte = len(keys.columns) > 1 and not keys.as_list and await reads_yugabyte(conn)
     texts: list[bytes] = []
-
-    async def sink(text: bytes) -> None:
-        texts.append(text)
-
     options: dict[str, Any] = {"force_quote": list(force_quote)} if force_quote else {}
     asked = key_batch_for(conn) if batch is None else batch
     for chunk in await key_chunks_off_loop(keys, asked, binder):
         sql, params = statement.render(chunk, natively, yugabyte)
-        await conn.copy_from_query(sql, *params, output=sink, format="csv", **options)
+        # each statement's own read, run again whole on a YugabyteDB restart (copy_text): the ones already read stay
+        texts.append(await copy_text(conn, sql, params, options))
     return b"".join(texts)
 
 

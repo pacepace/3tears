@@ -237,6 +237,26 @@ bundle_keeps_local() {
     done
     return 1
 }
+# the run's options as a suite after the first takes them, into SUITE_OPTIONS: a JUnit report path gets the
+# suite's name, so that suite's report does not replace the one before it
+SUITE_OPTIONS=()
+options_for_suite() {
+    local suite="$1" arg path_next=""
+    shift
+    SUITE_OPTIONS=()
+    for arg in "$@"; do
+        if [ -n "$path_next" ]; then
+            path_next=""
+            arg="${arg%.xml}.${suite}.xml"
+        else
+            case "$arg" in
+                --junit-xml=* | --junitxml=*) arg="${arg%.xml}.${suite}.xml" ;;
+                --junit-xml | --junitxml) path_next=1 ;;
+            esac
+        fi
+        SUITE_OPTIONS+=("$arg")
+    done
+}
 needs_local_process=""
 capture_value=""
 for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
@@ -302,6 +322,13 @@ if [ -z "$route_off" ]; then
     fi
     # each suite the run reaches records "<suite>:<status>"; suite_verdict (above) answers once from the statuses
     RAN=()
+    # asked before any suite is sent: a run of part of the tree reads its files' marks below, and refusing after a suite
+    # passed would read as red. A whole run reads none
+    if [ "$SUITE" = "default" ] && { [ -n "$PACKAGE" ] || [ ${#TEST_PATHS[@]} -gt 0 ] || [ ${#AREA_CUT_ARGS[@]} -gt 0 ]; } &&
+        ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+        echo "test.sh: no python3 of 3.11 or later first on PATH, and scripts/integration_marks.py needs one to find the release suite's tests; put one there" >&2
+        exit 2
+    fi
     status=0
     if [ -n "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; then
         testament run --suite "$SUITE" ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} ||
@@ -315,7 +342,8 @@ if [ -z "$route_off" ]; then
         # a package's loop_timing tests run in their own suite (.testament.toml), alone on a quiet runner; a pool
         # with none quiet ends it 75, not measured
         status=0
-        testament run --suite loop_timing ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} ||
+        options_for_suite loop_timing ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+        testament run --suite loop_timing ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" ${SUITE_OPTIONS+"${SUITE_OPTIONS[@]}"} ||
             status=$?
         RAN+=("loop_timing:${status}")
     fi
@@ -383,8 +411,9 @@ if [ -z "$route_off" ]; then
         done
         if [ ${#release_paths[@]} -gt 0 ] || [ -n "$release_own_selection" ]; then
             status=0
+            options_for_suite release ${release_options+"${release_options[@]}"}
             testament run --suite release -- ${release_paths+"${release_paths[@]}"} \
-                ${release_options+"${release_options[@]}"} || status=$?
+                ${SUITE_OPTIONS+"${SUITE_OPTIONS[@]}"} || status=$?
             RAN+=("release:${status}")
         fi
     fi
@@ -433,7 +462,12 @@ if [ ${#TEST_PATHS[@]} -gt 0 ]; then
     # the caller named its tests: run exactly those, serially, as a single-package run does
     uv run pytest ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
 elif [ -n "$PACKAGE" ]; then
-    uv run pytest "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+    if [ -n "$user_marks" ]; then
+        uv run pytest "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+    else
+        # less the statistics certification's shards, hours of them in evals, which only its own command counts
+        uv run pytest "$TEST_PATH" -m "not long_simulation" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+    fi
 else
     # Mirror the CI workflow's invocation (`packages/ tests/` with
     # ``-m "not integration"``, less the statistics certification's ``long_simulation`` shards, as the pool's unit
@@ -453,19 +487,13 @@ else
         # them: beside four busy workers the kernel preempts the thread holding the interpreter lock,
         # and a bound on the code becomes a bound on the machine. a --junit-xml report path gets a
         # second file for the serial run, so the parallel run's report is not overwritten.
-        TIMING_ARGS=()
-        for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
-            case "$arg" in
-                --junit-xml=*) TIMING_ARGS+=("${arg%.xml}.loop_timing.xml") ;;
-                *) TIMING_ARGS+=("$arg") ;;
-            esac
-        done
+        options_for_suite loop_timing ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
         status=0
         uv run pytest packages/ tests/ -m "not integration and not loop_timing and not long_simulation" -n 4 --dist loadgroup \
             ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || status=$?
         timing=0
         uv run pytest packages/ tests/ -m "loop_timing and not integration" -n 0 \
-            ${TIMING_ARGS+"${TIMING_ARGS[@]}"} || timing=$?
+            ${SUITE_OPTIONS+"${SUITE_OPTIONS[@]}"} || timing=$?
         # 5 = nothing collected
         [ "$timing" -eq 5 ] && timing=0
         if [ "$status" -ne 0 ] || [ "$timing" -ne 0 ]; then

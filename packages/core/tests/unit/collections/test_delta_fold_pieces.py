@@ -31,6 +31,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 pytest.importorskip("duckdb")
 
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 import numpy as np  # noqa: E402
 
 from threetears.core.collections import delta_fold, full_pieces, run_pieces  # noqa: E402
@@ -164,8 +165,21 @@ def _delta(
 def _asked(root: Path, file: str, token: str) -> tuple[Any, ...]:
     """a fold round with one share of the state, asked by a copy (folded whatever its share of its part)."""
     share = (_TABLE, _SCOPE, file, token, (root / file).stat().st_size)
-    answer = fold_round(
-        str(root), 1, (_FOLDED.plain(),), (), (share,), (), (), (), (), "keep", None, (), forced=((_TABLE, (_SCOPE,)),)
+    answer: tuple[Any, ...] = as_the_pool(
+        fold_round,
+        str(root),
+        1,
+        (_FOLDED.plain(),),
+        (),
+        (share,),
+        (),
+        (),
+        (),
+        (),
+        "keep",
+        None,
+        (),
+        ((_TABLE, (_SCOPE,)),),
     )
     assert answer[3] == "folded", answer
     return answer
@@ -442,7 +456,7 @@ def test_a_recovery_that_cannot_publish_unlinks_only_the_files_it_wrote(
 
     monkeypatch.setattr(delta_fold, "publish_full_manifest", refused)
 
-    answer = recovery_round(str(tmp_path), 1, _FOLDED.plain(), file, "inc:2", (), (), "keep", None, ())
+    answer = as_the_pool(recovery_round, str(tmp_path), 1, _FOLDED.plain(), file, "inc:2", (), (), "keep", None, ())
 
     assert answer[0] == "stale"
     missing = [name for name in before.own_files() if not (tmp_path / name).exists()]
@@ -457,7 +471,8 @@ def test_a_copy_s_ask_to_cut_a_pieces_2_part_by_run_is_answered_cut_already(
     _caps(monkeypatch, _CAP)
     before = _seed(tmp_path, range(1, 41))
 
-    answer = fold_round(
+    answer = as_the_pool(
+        fold_round,
         str(tmp_path),
         1,
         (_FOLDED.plain(),),
@@ -470,8 +485,61 @@ def test_a_copy_s_ask_to_cut_a_pieces_2_part_by_run_is_answered_cut_already(
         "keep",
         None,
         (),
-        ranging=((_TABLE, (_SCOPE,)),),
+        (),
+        (),
+        ((_TABLE, (_SCOPE,)),),
     )
 
     assert list(answer[4]) == [(_TABLE, _SCOPE, "cut", before.rows)]
     assert _current(tmp_path) == before
+
+
+def test_a_reset_on_a_state_stored_as_pieces_reads_no_piece_and_publishes_exactly_its_own_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reset folded into a state stored as pieces reads a piece, the newest index or any old part (the
+    reset's cut, ``cleared_at``, runs before the fold by pieces: nothing of the state before a reset is kept), or
+    publishes any row but the reset's own: a delta before it (a new run) and the 40 seeded runs are dropped unread
+    (fold of 0.96.6, hunk 15, owner's decision 2026-12-08: keep both, reset first)."""
+    _caps(monkeypatch, _CAP)
+    before = _seed(tmp_path, range(1, 41))
+    assert before.layout == PIECES_2_LAYOUT and len(before.pieces) == 4
+    earlier = _delta(tmp_path, 1, _rows([41]))
+    reset_rows = _rows([100, 101], votes=3)
+    reset = TableDelta(name=_TABLE, types={field.name: field.type for field in _SCHEMA}, key=_KEY)
+    reset.clears_table()
+    reset.arrow(reset_rows, ["run_at", "votes"])
+    reset_file = write_delta_file(tmp_path, reset, versioned_write_id(5, "w0002"))
+    shares = (
+        (_TABLE, _SCOPE, earlier, "inc:2", (tmp_path / earlier).stat().st_size),
+        (_TABLE, _SCOPE, reset_file, "inc:3", (tmp_path / reset_file).stat().st_size),
+    )
+    volume = _Volume(monkeypatch, tmp_path)
+
+    answer = as_the_pool(
+        fold_round,
+        str(tmp_path),
+        1,
+        (_FOLDED.plain(),),
+        (),
+        shares,
+        (),
+        (),
+        (),
+        (),
+        "keep",
+        None,
+        (),
+        ((_TABLE, (_SCOPE,)),),
+    )
+
+    assert answer[3] == "folded", answer
+    assert volume.reads == [], "a reset reads no piece, no newest index and no old part"
+    after = _current(tmp_path)
+    assert after.version == "inc:3" and after.rows == reset_rows.num_rows
+    held = pa.concat_tables(
+        [read_volume_file(tmp_path / name).select(list(_SCHEMA.names)) for name in after.fold_files()]
+    )
+    assert sorted(held.to_pylist(), key=lambda row: (row["race"], row["run_id"])) == sorted(
+        reset_rows.to_pylist(), key=lambda row: (row["race"], row["run_id"])
+    ), "exactly the reset's rows"

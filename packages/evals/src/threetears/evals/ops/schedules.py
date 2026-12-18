@@ -59,9 +59,10 @@ not a slot, counts toward no day cap and no suspension, and its runs record the 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
+from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol
 from zoneinfo import ZoneInfo
 
@@ -498,7 +499,7 @@ async def _changed(
 async def schedule_update(
     host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, version: int
 ) -> EvalSchedule:
-    """Edit a schedule: its declaration replaced, at the next version.
+    """Edit a schedule: its declaration replaced, at the next version. A new cadence is active from now.
 
     :param host: The host.
     :param declaration: The schedule's declaration in full; its name names the schedule edited.
@@ -518,7 +519,11 @@ async def schedule_update(
                 f"schedule {declaration.name!r} is at version {stored.version}, not {version}",
                 remedy="read the schedule again and edit the version it is at",
             )
-        return stored.model_copy(update={"version": stored.version + 1, "declaration": declaration})
+        edited: dict[str, Any] = {"version": stored.version + 1, "declaration": declaration}
+        if stored.declaration.cadence != declaration.cadence:
+            # It was due at no time of the new cadence before this edit, so none of those is missed, or launched late.
+            edited["active_since"] = now
+        return stored.model_copy(update=edited)
 
     return await _changed(host, declaration.name, scope_id, edit)
 
@@ -727,6 +732,11 @@ class ScheduleTicker:
     claim_timeout_s: float = _CLAIM_TIMEOUT_S
     launcher: RunLauncher = run_launch
     _serial: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    #: The deploys a failed tick left undecided, by (scope, schedule id), and by (scope, None) for a scope whose
+    #: schedules could not be read: each is ticked again until it is decided, or a later deploy takes its place.
+    _owed: Mapping[tuple[str, str | None], str] = field(
+        default_factory=lambda: MappingProxyType({}), init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         """Refuse a ticker over no scope, or a blank environment.
@@ -743,7 +753,8 @@ class ScheduleTicker:
         """Settle, suspend, record and launch whatever is due, in every scope of the environment.
 
         :param deploy: The build now serving, when the host calls this because a new one is: each ``deploy`` schedule
-            is due once for each distinct value. ``None`` ticks only ``daily`` schedules (and settles every schedule).
+            is due once for each distinct value. ``None`` ticks the ``daily`` schedules, settles every schedule, and
+            ticks again a deploy whose own tick failed before its slot was decided, so a host names each deploy once.
         :return: What the tick did. A scope whose schedules could not be read is in its ``unread``, and handed to
             the outcome sink, and the other scopes are still ticked; a schedule whose tick failed is logged, and the
             others are still ticked. Neither reaches the caller, so a host's trigger loop never stops on one.
@@ -754,6 +765,7 @@ class ScheduleTicker:
         report = ScheduleTick()
         async with self._serial:
             for scope_id in self.scope_ids:
+                due = deploy if deploy is not None else self._owed.get((scope_id, None))
                 try:
                     schedules = await _off(self.host, self.host.eval_host.storage.query_schedules, scope_id)
                 except Exception as unread:  # prawduct:ok-broad-except — one scope failing must not stop the rest
@@ -765,6 +777,7 @@ class ScheduleTicker:
                         level="error",
                     )
                     report.unread.append(scope_id)
+                    self._owe(scope_id, None, due)
                     await self._deliver(
                         ScheduleOutcome(
                             scope_id=scope_id,
@@ -775,11 +788,13 @@ class ScheduleTicker:
                         )
                     )
                     continue
+                self._owe(scope_id, None, None)
                 for schedule in schedules:
                     if schedule.declaration.environment != self.environment:
                         continue
+                    deployed = due if due is not None else self._owed.get((scope_id, schedule.id))
                     try:
-                        await self._tick_schedule(schedule, scope_id, deploy, report)
+                        await self._tick_schedule(schedule, scope_id, deployed, report)
                     except (
                         Exception
                     ) as failed:  # prawduct:ok-broad-except — one schedule's failure must not stop the rest
@@ -790,7 +805,19 @@ class ScheduleTicker:
                             "schedule is still ticked, and this one again at the next tick",
                             level="error",
                         )
+                        self._owe(scope_id, schedule.id, deployed)
+                    else:
+                        self._owe(scope_id, schedule.id, None)
         return report
+
+    def _owe(self, scope_id: str, schedule_id: str | None, deploy: str | None) -> None:
+        """Hold ``deploy`` for the next tick of a schedule (of every schedule in the scope, for None), or let go of the
+        one held, for None."""
+        key = (scope_id, schedule_id)
+        if self._owed.get(key) == deploy:
+            return
+        held = {owed: build for owed, build in self._owed.items() if owed != key}
+        self._owed = MappingProxyType(held if deploy is None else {**held, key: deploy})
 
     # --- one schedule ---------------------------------------------------------------------------------------------
 

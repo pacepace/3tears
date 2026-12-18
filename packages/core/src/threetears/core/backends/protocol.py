@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 from uuid import UUID
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     from threetears.core.collections.schema_backed import TableSchema
@@ -144,7 +145,7 @@ class L3Page:
     reply_cap: int | None = None
 
 
-class L3AnswerCutError(RuntimeError):
+class L3AnswerCutError(PicklesWhole, RuntimeError):
     """the L3 rail answered a statement with fewer rows than it matched: the broker cut the answer at its row cap
     (:data:`L3_RAIL_ROW_CAP`) and said so (``truncated``).
 
@@ -742,10 +743,13 @@ class LoadResult:
 class LoadOutcome:
     """Exactly what of a stopped load request is in the table, what is not, and what is unknown: the broker's one cut.
 
-    A load runs its files in order, each file's rows in key order in transactions, and stops at the first failure, so
-    files ``0 .. whole_files - 1`` landed whole; of ``stopped_file``, its first ``stopped_file_rows`` rows landed, the
-    next ``rows_in_doubt`` were in the one transaction whose COMMIT was sent and failed (in the table or not, unknown),
-    and the rest did not; from ``not_started_from`` on, no file was begun. Only ``rows_in_doubt`` is unknown.
+    A load runs its files in order, in transactions, and stops at the first failure: consecutive whole files whose rows
+    fit one transaction share it, and a larger file is alone, its rows in key order in transactions. So files
+    ``0 .. whole_files - 1`` landed whole; of ``stopped_file``, its first ``stopped_file_rows`` rows landed, the next
+    ``rows_in_doubt`` were in the one transaction whose COMMIT was sent and failed (in the table or not, unknown), and
+    the rest did not; from ``not_started_from`` on, no file was begun. When that transaction held several whole files,
+    ``stopped_file`` is the first of them and ``rows_in_doubt`` counts all their rows, up to ``not_started_from``. Only
+    ``rows_in_doubt`` is unknown.
 
     The hub's ``L3LoadOutcome``, field for field: its stopped load's reply carries it (``outcome``), and its epoch record
     beside the unconfirmed file (``EpochChange.unconfirmed_outcome``). Both are added fields: a reply or record without
@@ -756,7 +760,7 @@ class LoadOutcome:
     :ivar whole_files: the leading files that landed whole
     :ivar stopped_file: the file the load stopped in, begun and not landed whole; None when it stopped before one
     :ivar stopped_file_rows: of ``stopped_file``, its leading rows in key order known in the table
-    :ivar rows_in_doubt: of ``stopped_file``, the rows of the transaction whose COMMIT failed: unknown
+    :ivar rows_in_doubt: the rows of the transaction whose COMMIT failed, from ``stopped_file`` on: unknown
     :ivar not_started_from: the first file never begun
     """
 
@@ -1096,6 +1100,7 @@ class PrefixDeletingStore(Protocol):
         *,
         conn: Any,
         epoch: int | None = None,
+        source_version: int | None = None,
     ) -> int:
         """Delete every row of ``table`` whose key leads with one of ``prefixes``; return how many rows went. A
         versioned table (``TableSchema.versioned``) is never deleted from: each prefix is ONE run marker at ``epoch``
@@ -1110,6 +1115,9 @@ class PrefixDeletingStore(Protocol):
         :ptype conn: Any
         :param epoch: a versioned table's delete epoch, required for one and refused for any other table
         :ptype epoch: int | None
+        :param source_version: the write's version, stamped on each run marker and on a reset marker; None leaves it
+            NULL (an older writer's)
+        :ptype source_version: int | None
         :return: the rows deleted, or the run markers written
         :rtype: int
         """

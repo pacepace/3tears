@@ -22,6 +22,7 @@ from threetears.core.process_workers import ProcessWorkers
 from threetears.scrape.driver import RenderedPage, ScrapeDriver
 from threetears.scrape.drivers import multi_document
 from threetears.scrape.drivers.multi_document import MultiDocumentDriver, MultiDocumentDriverError, discover_links
+from packages.core.tests.copy_workers_support import as_the_pool
 
 #: links in the large listing: 1.2 MB of HTML, which the walk took 0.375 s over on a laptop (2026-12-04), past the
 #: loop-stall guard's 250 ms -- run on the loop, this listing fails the guard on its own
@@ -106,7 +107,7 @@ class TestTheWorkerJobAnswersAsTheWalk:
 
     @pytest.mark.parametrize(("html", "base_url", "selector", "attribute"), _FIXTURES)
     def test_the_table_holds_the_walk_s_links(self, html: str, base_url: str, selector: str, attribute: str) -> None:
-        stream = labeled_links_ipc(html.encode(), "utf-8", base_url, selector, attribute)
+        stream = as_the_pool(labeled_links_ipc, html.encode(), "utf-8", base_url, selector, attribute)
 
         table = links_table(stream)
 
@@ -119,12 +120,12 @@ class TestTheWorkerJobAnswersAsTheWalk:
 
     def test_the_body_is_decoded_with_the_codec_given_never_strictly(self) -> None:
         body = '<a class="doc" href="/café.pdf">Café notice</a>'.encode("iso-8859-1") + b"\xff"
-        table = links_table(labeled_links_ipc(body, "iso-8859-1", "https://h", "a.doc", "href"))
+        table = links_table(as_the_pool(labeled_links_ipc, body, "iso-8859-1", "https://h", "a.doc", "href"))
         assert table.column("label").to_pylist() == ["Café notice"]
 
         # bytes the codec cannot read are replaced, as httpx.Response.text replaces them, never raised
         bad = b'<a class="doc" href="/x.pdf">x\xff\xfey</a>'
-        table = links_table(labeled_links_ipc(bad, "utf-8", "https://h", "a.doc", "href"))
+        table = links_table(as_the_pool(labeled_links_ipc, bad, "utf-8", "https://h", "a.doc", "href"))
         assert table.column("label").to_pylist() == ["x\ufffd\ufffdy"]
 
     def test_a_stream_of_another_schema_is_refused(self) -> None:

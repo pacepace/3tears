@@ -175,12 +175,13 @@ from threetears.core.sql_fragments import FilterValue
 from threetears.core.declared import whole_read
 from threetears.core.fingerprint import fingerprint_sql, relation_key_expression
 from threetears.datasources.config import RedshiftConnectionConfig
-from threetears.datasources.drivers._redshift_connector_internals import connection_socket
+from threetears.datasources.drivers._redshift_connector_internals import connection_socket, result_type_modifiers
 from threetears.datasources.bounded_rows import DEFAULT_PAGE_ROWS, BoundedRows, RowBudget, start_budget
 from threetears.datasources.reply_arrow import ArrowBudget, BoundedArrow, rows_table, start_arrow_budget
 from threetears.datasources.drivers.sync_bridge import AsyncSyncBridge, to_thread
 from threetears.datasources.drivers.statement_rows import LAST_QUERY_INSERTED_SQL
 from threetears.datasources.drivers.statement_rows import writes_rows
+from threetears.datasources.drivers.statement_columns import StatementColumn, redshift_statement_columns
 from threetears.datasources.drivers.sql_fragments import (
     translate_placeholders,
     build_filter,
@@ -2369,6 +2370,39 @@ class RedshiftDriver(Driver):
             cursor.close()
         return rows_table(names, rows, schema)
 
+    def _statement_columns_sync(
+        self,
+        conn: RedshiftConnection,
+        sql: str,
+        params: tuple[Any, ...],
+        timeout_seconds: int | _StatementDeadline | None,
+    ) -> tuple[StatementColumn, ...]:
+        """run one statement on ``conn`` and answer its result's columns (sync), taking no row off the cursor.
+
+        :param conn: connection to run on
+        :ptype conn: RedshiftConnection
+        :param sql: already-translated SQL text
+        :ptype sql: str
+        :param params: positional bind values
+        :ptype params: tuple[Any, ...]
+        :param timeout_seconds: per-statement override, or None
+        :ptype timeout_seconds: int | _StatementDeadline | None
+        :return: the columns, in the statement's order
+        :rtype: tuple[StatementColumn, ...]
+        """
+        cursor = conn.cursor()
+        try:
+            _label_sync(cursor, QUERY_GROUP_READ)
+            self._apply_statement_timeout_sync(cursor, timeout_seconds)
+            if params:
+                cursor.execute(sql, params)
+            else:
+                cursor.execute(sql)
+            columns = redshift_statement_columns(cursor.description or (), result_type_modifiers(cursor))
+        finally:
+            cursor.close()
+        return columns
+
     def _declare_within_sync(
         self,
         conn: RedshiftConnection,
@@ -2497,6 +2531,46 @@ class RedshiftDriver(Driver):
             _op,
             timeout_seconds=timeout_seconds,
         )
+        return result
+
+    @traced
+    @observed(driver_type="redshift")
+    async def statement_columns(
+        self, sql: str, *params: Any, timeout_seconds: int | None = None
+    ) -> tuple[StatementColumn, ...]:
+        """a statement's columns, from the description the warehouse sends with its result: each column's name, its
+        type as the catalogue names it, and a ``numeric``'s precision and scale or a character type's length.
+
+        For a relation's columns, send a statement of no rows (``SELECT * FROM <relation> WHERE 1 = 0``): the result's
+        description is the relation's columns in their order, and no catalogue is read
+        (:mod:`~threetears.datasources.drivers.statement_columns` says why). ``redshift_connector`` receives a
+        statement's whole result inside ``execute``, so a statement that returns rows sends them all and this drops
+        them: the caller bounds the statement, never this.
+
+        :param sql: SQL text with ``$1``-style placeholders
+        :ptype sql: str
+        :param params: positional placeholder values
+        :ptype params: Any
+        :param timeout_seconds: per-statement timeout override, as :meth:`fetch` takes it
+        :ptype timeout_seconds: int | None
+        :return: the columns, in the statement's order
+        :rtype: tuple[StatementColumn, ...]
+        :raises RuntimeError: if the driver was previously closed
+        :raises ValueError: if ``timeout_seconds`` is not a positive int
+        """
+        if self._closed:
+            raise RuntimeError("RedshiftDriver is closed")
+        if timeout_seconds is not None:
+            build_set_local_statement_timeout_sql(timeout_seconds)
+        translated = translate_placeholders(sql, "pyformat")
+
+        async def _op(conn: RedshiftConnection, left: _StatementDeadline | None) -> Any:
+            return await self._bridge.to_thread_with_cancel(
+                functools.partial(self._statement_columns_sync, conn, translated, params, left),
+                cancel_cb=_left_to_the_checkout,
+            )
+
+        result: tuple[StatementColumn, ...] = await self._acquire_and_run(_op, timeout_seconds=timeout_seconds)
         return result
 
     @property

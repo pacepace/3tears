@@ -305,14 +305,11 @@ stand-in's text, and its test checks the recording still covers its prompts ([th
 
 ### Freezing the clock in your suite
 
-**Resolve the names you use before you freeze, or import them from their modules first.** `threetears.evals`
-serves its ladder (`Eval`, `Model`, `World`, ...) lazily, so `import threetears.evals` loads none of it.
-freezegun's `start()` swaps in its fake `date` and `datetime`, then reads every attribute of every loaded module,
-and that read imports each lazy name's module under the fakes. A pydantic model there with a `date` field cannot
-build on freezegun's `FakeDate`, so `start()` raises after it has frozen the clock and before your `with` block
-entered, and nothing stops it: every later test in the process reads a frozen clock, and each import of that model
-fails the same way. Read `threetears.evals.Model` (and any other name you freeze around) once, on the real clock,
-in a session fixture or at the top of the test module, and a freeze afterwards imports nothing.
+**Import the names a test uses before it freezes the clock.** `threetears.evals` and its `schema`, `kernel` and
+`kernel.host` roots load the module behind a name when the name is first read. Starting a freeze reads none of them, but
+a name your test reads first inside the freeze has its module imported under freezegun's fake `date` and `datetime`,
+and a pydantic model there with a `date` or `datetime` field cannot build on them. An import at the top of the test
+module (`from threetears.evals.schema import EvalRun`), or one read in a session fixture, settles it.
 
 ## Bringing a provider
 
@@ -2222,7 +2219,7 @@ package supplies the order, the blinding and the rules on who may label.
 
 | Action | Who | What |
 |---|---|---|
-| `label_queue_list` | a reader | A page of items from one source: `campaign_id` or `run_ids` (judged outputs, ranked by judge disagreement), or `read_id` (an open blind read, in its drawn order). Paged with `limit` and `offset`; `criteria` narrows judged outputs |
+| `label_queue_list` | a reader | A page of items from one source: `campaign_id` or `run_ids` (judged outputs, ranked by judge disagreement), or `read_id` (an open blind read, in its drawn order; name each person as `rater` when several answer one read). Paged with `limit` and `offset`; `criteria` narrows judged outputs |
 | `label_queue_rate` | a writer you attest | One person's label of one item, by the item's `handle`, naming the same source: `verdicts` keyed `<slot>/<criterion>`, and on a pair `prefer` (or `skip`). `draft_by` names the model whose draft the person confirmed. Refused (403) unless your `attests_person` vouches for the caller relaying that person, before anything is read |
 
 **An item is one output on one criterion**, or a blind read's item: a single output, or a pair in slots A and B that
@@ -2236,9 +2233,14 @@ no judge score and nothing that names an arm, run, result or case. Hand the hand
 every pair of judge readings the store holds of it: a second judge against the first, a judge's repeat against its
 first score, and two results' scores of a byte-identical output. On a 1-5 criterion a 4 against a 5 costs 1/16 and a 1
 against a 5 costs 1; on pass/fail a disagreement costs 1; "can't tell" costs 1. An output read once has no pair, so it
-comes after every output read twice or more, and `measured` says how many were. A blind read keeps its drawn order,
-whose every prefix is a random sample. An item a person labelled leaves the queue, so read the first page again after
-each label rather than walking offsets; `labelled` counts what left and who labelled it.
+comes after every output read twice or more, and `measured` says how many were. An item a person labelled leaves the
+queue, so read the first page again after each label rather than walking offsets; `labelled` counts what left and who
+labelled it.
+
+**A blind read keeps its drawn order.** Whoever answers it from the top answers a random sample of it, so serve each
+person their own queue: `rater` leaves out only the items that person answered, named as your `attests_person` records
+them. Without `rater`, an item anyone answered is left out, which shares one read between several people and leaves
+only the first one's answers a random sample.
 
 **Three kinds of label, kept apart.** A person's own label is a rating of `person` kind and counts in the judge's
 agreement with people. A model's drafted label the person confirmed (`draft_by`) is a `confirmed_draft`: stored as an
@@ -2266,7 +2268,9 @@ def _source(params) -> dict[str, str]:  # the page's source, which the page hand
 
 async def label_page(request) -> LabelQueue:
     host = ops_host.eval_host
-    list_page = partial(label_queue_list, limit=12, **_source(request.query))
+    source = _source(request.query)
+    mine = {"rater": request.user.login} if "read_id" in source else {}  # a blind read: this person's own queue
+    list_page = partial(label_queue_list, limit=12, **source, **mine)
     return await run_blocking(host.blocking_executor, list_page, host, request.scope_id)
 
 

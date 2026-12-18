@@ -32,6 +32,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal, NoReturn
 
 from threetears.observe import get_logger
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "PathSandbox",
@@ -76,7 +77,7 @@ class SandboxDecision(StrEnum):
     DENY = "deny"
 
 
-class SandboxDenied(PermissionError):
+class SandboxDenied(PicklesWhole, PermissionError):
     """raised by :meth:`Sandbox.enforce` when policy denies requested action.
 
     inherits :class:`PermissionError` so callers may catch at that level or

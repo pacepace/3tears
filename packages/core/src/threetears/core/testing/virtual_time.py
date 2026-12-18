@@ -1,4 +1,8 @@
-"""a virtual-time event loop for the coordination unit tests: idle waits cost no wall-clock time.
+"""a virtual-time event loop for tests of code timed on the event loop's clock: idle waits cost no wall-clock time.
+
+**Why it is public.** The lease tests here use it, and consumers testing their own lease-driven code (the reports
+pod's ``tests/pod/test_cut_claims.py``, over ``pod/cut_claims.py``) need the same loop; they copied it while it was
+a private test module. One copy, here, under :mod:`threetears.core.testing`, so a fix reaches every suite.
 
 :class:`VirtualTimeLoop` is a stock selector loop whose clock stands still while work is ready and
 jumps straight to the next timer when nothing is: the production code runs unchanged, and every
@@ -14,6 +18,8 @@ import functools
 import selectors
 from collections.abc import Callable, Coroutine
 from typing import Any
+
+__all__ = ["VirtualTimeLoop", "in_virtual_time"]
 
 #: how long, on the REAL clock, the virtual loop waits for I/O when nothing at all is scheduled
 #: before calling the test deadlocked -- rather than hanging the run.
@@ -41,15 +47,19 @@ class _AdvancingSelector(selectors.BaseSelector):
         self._clock = clock
 
     def register(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
+        """register a file object with the real selector."""
         return self._inner.register(fileobj, events, data)
 
     def unregister(self, fileobj: Any) -> selectors.SelectorKey:
+        """unregister a file object from the real selector."""
         return self._inner.unregister(fileobj)
 
     def modify(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
+        """change a registered file object's events or data on the real selector."""
         return self._inner.modify(fileobj, events, data)
 
     def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+        """what is ready now, never waiting: with nothing ready, the clock moves ``timeout`` ahead instead."""
         ready = self._inner.select(0)
         if not ready and timeout is not None and timeout > 0:
             self._clock.now += timeout
@@ -61,12 +71,15 @@ class _AdvancingSelector(selectors.BaseSelector):
         return ready
 
     def close(self) -> None:
+        """close the real selector."""
         self._inner.close()
 
     def get_key(self, fileobj: Any) -> selectors.SelectorKey:
+        """a registered file object's key, from the real selector."""
         return self._inner.get_key(fileobj)
 
     def get_map(self) -> Any:
+        """the real selector's map of file objects to keys."""
         return self._inner.get_map()
 
 
@@ -78,6 +91,7 @@ class VirtualTimeLoop(asyncio.SelectorEventLoop):
         super().__init__(selector=_AdvancingSelector(self.virtual_clock))
 
     def time(self) -> float:
+        """the virtual clock's time."""
         return self.virtual_clock.now
 
 

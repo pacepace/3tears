@@ -48,6 +48,7 @@ from threetears.observe import get_logger
 
 from .._private_hosts import refuse_private_hosts
 from ..driver import NavStep, RenderedPage, ScrapeDriver, egress_name
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = ["ApiDriver", "ApiDriverError"]
 
@@ -63,7 +64,7 @@ _DEFAULT_USER_AGENT = (
 )
 
 
-class ApiDriverError(Exception):
+class ApiDriverError(PicklesWhole, Exception):
     """Raised when a JSON API fetch or response-shape resolution fails.
 
     Mirrors ``DocumentDriverError``/``NodriverSidecarError``'s ``code``/``message`` shape.

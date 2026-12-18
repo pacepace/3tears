@@ -312,8 +312,8 @@ class EvalSchedule(DurableDocumentModel):
     )
     active_since: str = Field(
         min_length=1,
-        description="When it last began to launch: its creation, or its last resume. A slot due before it is never "
-        "missed, and an outcome before it never counts toward a suspension.",
+        description="When it last began to launch: its creation, its last resume, or its last change of "
+        "cadence. A slot due before it is never missed, and an outcome before it never counts toward a suspension.",
     )
     created_by: str = Field(min_length=1)
     created_at: str = Field(min_length=1)

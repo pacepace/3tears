@@ -18,6 +18,7 @@ import pytest
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow, EpochChange
 from threetears.core.collections.generation import GenerationMarks
 from threetears.core.collections.log_keeper import LogKeeper
+from threetears.core.collections.table_restore import RestoredTable
 from threetears.core.ddl.row_epoch import epoch_wall_ms, restore_floor
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
 from threetears.core.testing.kv import FakeNatsClient
@@ -125,6 +126,32 @@ async def test_a_table_with_100k_changed_keys_comes_back_as_one_keys_unknown_rec
     assert until >= now, "the bracket ends at the restore's read, or later"
     [body] = await _stored(bus, _TABLE)
     assert len(body) < 1024, len(body)
+
+
+async def test_the_restored_record_names_no_owed_file_for_an_owner_that_writes_owed_files() -> None:
+    """Flips if the restore's one keys-unknown record of a table is offered to an owner that declared it writes owed
+    files (owner's ruling 2026-12-08): the record is restored, names no file at all, and no owner is asked of it; that
+    owner's copies take the writer's full once after the log loss (``EpochChange.restored``)."""
+    asked: list[RestoredTable] = []
+
+    async def every_owner_writes_owed(relation: RestoredTable) -> bool:
+        asked.append(relation)
+        return True
+
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, owners_write_owed=every_owner_writes_owed)
+    lost = await source.start_log()
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    now = datetime.now(UTC)
+    pool, floor = _marked(lost, now)
+    pool.scopes = [("state:CA", floor + 2000)]
+    pool.versions = _versions(10, floor)
+
+    [record] = [record for record in await _restore(pool, source) if record.table == _TABLE]
+
+    assert record.restored and record.keys_unknown, record
+    assert record.delta_file is None and record.delta_file_owed is None and not record.delta_file_unconfirmed, record
+    assert asked == [], "no owner is asked of the restored record"
 
 
 async def test_a_table_with_no_change_since_x_gets_no_record() -> None:

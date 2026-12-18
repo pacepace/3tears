@@ -26,7 +26,7 @@ import pytest
 from threetears.core.collections.change_notes import NotedChange
 from threetears.agent.knowledge.collections import ConceptCollection
 from threetears.core.tenancy import PodTenants, value_tenant
-from threetears.core.collections.epoch_change import ChangedRow
+from threetears.core.collections.epoch_change import ChangedRow, LogRestoring
 from threetears.core.exceptions import RestoreTooLargeError, GenerationUnavailableError, L2LostError
 from threetears.epoch import (
     EPOCH_CHANGES_BUCKET,
@@ -121,6 +121,25 @@ async def test_a_walk_skips_other_tables_records(nats_container: str) -> None:
         assert [change.token for change in walk.changes] == mine
 
 
+async def test_the_oldest_held_record_from_a_gone_sequence_is_the_next_one_the_stream_holds(
+    nats_container: str,
+) -> None:
+    """Flips if the read of the window's oldest record reads only the sequence asked: the front ages out between the
+    state read and this read (the owner's ruling 2026-12-15: the next record held answers, named by its own sequence)."""
+    async with _client(nats_container) as nc:
+        source = EpochGenerationSource(nc)
+        await source.start_log()
+        await source.raise_bound(rollups=True)
+        gone = await source.advance_with_change(_TABLE, [ChangedRow(ids=["h0"])], tenant="s-gone")
+        kept = await source.advance_with_change(_OTHER, [ChangedRow(ids=["h1"])])
+        # a reset of that key alone rolls its record up (the log denies a message delete): its sequence is a hole
+        head = await source.advance_with_change(_TABLE, None, reason="reset", tenant="s-gone")
+        assert await source.epoch_at(_seq(gone)) is None
+        held = await source.oldest_held(_seq(gone))
+        assert held is not None and held.token == kept
+        assert await source.oldest_held(_seq(head) + 1) is None, "none held from past the head on"
+
+
 async def test_a_lost_log_is_put_back_from_notes_under_a_new_incarnation_continuing_the_lost_one(
     nats_container: str,
 ) -> None:
@@ -167,7 +186,9 @@ async def test_a_restoring_log_continues_nothing_until_its_last_append_and_is_si
         assert restoring is not None
         state = await reader.log_state()
         assert state is not None and state.restoring == lost and state.continues is None
-        assert await reader.continues(restoring) is None, "a follower is not carried over to it yet"
+        assert await reader.continues(restoring) == LogRestoring(lost=lost), (
+            "a follower is not carried over to it yet: the log says it is being restored, a wait"
+        )
         # a write meanwhile appends to the declared log at once
         await source.advance_with_change(_TABLE, [ChangedRow(ids=["meanwhile"])])
 

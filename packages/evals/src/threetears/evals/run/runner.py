@@ -1774,8 +1774,13 @@ async def _flush_cell_cassettes(host: EvalHost, cell: CassetteCell) -> None:
     """
     cell.close()
     flushing = asyncio.ensure_future(run_blocking(host.blocking_executor, cell.flush))
-    cancelled = await wait_through_cancellation(flushing)
-    flushing.result()
+    try:
+        cancelled = await wait_through_cancellation(flushing)
+        flushing.result()
+    finally:
+        # it holds the flush's error, which raises through this frame: let go, or error -> traceback -> this frame ->
+        # future -> error is a cycle only a full collection frees, with every local of every frame in it
+        del flushing
     if cancelled:
         raise asyncio.CancelledError
 
@@ -2814,7 +2819,7 @@ async def _run_claims_phase(
     it (``cost_cap``) with every criterion after it, since spend only grows: the dims' scores stand. Each criterion's
     outcome lands on ``phase`` as it is decided, so a deadline striking inside one keeps the rest.
 
-    A criterion with a web budget checks the claims its judge nominated on ``web``, each search billed to the cell's
+    A criterion with a web budget checks the claims nominated for it on ``web``, each search billed to the cell's
     judge role at :func:`_query_price` and held to the criterion's hold like a call.
 
     **Every way a criterion fails is its own loss, never a judge error**: a step's reply cut short, unreadable or past

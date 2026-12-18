@@ -171,7 +171,6 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "analysis/kinds.py:CampaignKind",
         "analysis/answer.py:ReportKind",
         "kernel/authored.py:Reading",
-        "kernel/campaign.py:ReadingKind",
         "kernel/cassettes.py:CassetteMode",
         "kernel/declaration.py:ArmRole",
         "kernel/host/bars.py:PassCriterion",

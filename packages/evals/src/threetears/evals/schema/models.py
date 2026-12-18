@@ -1967,6 +1967,16 @@ class WebBudget(EvalDocumentModel, CoreShapeModel):
     results_per_query: int = Field(ge=1, description="The most pages read of one search's results.")
     page_chars: int = Field(ge=1, description="The most characters of one page read and stored, in windows.")
     window_chars: int = Field(ge=1, description="The length of one window cut from a page around what a claim names.")
+    nominate: Literal["doubted", "uncited"] = Field(
+        default="doubted",
+        exclude_if=lambda value: value == "doubted",
+        description="Which world claims go to the web check. `doubted` (the default, left out of the document): only "
+        "a claim no case evidence cites that the judge doubts. `uncited`: those first, then every other claim no case "
+        "evidence cites, the judge's doubt or not, up to `max_checked_per_cell` in all; more searches per cell, and a "
+        "criterion fingerprint of its own. A claim case evidence cites, for or against, is never searched. Unlike a "
+        "doubted claim, an undoubted one is not asked again against its entity's key facts before the web decides it, "
+        "so a web page can confirm a claim that a key fact the judge did not cite contradicts.",
+    )
 
     @model_validator(mode="after")
     def _windows_fit_the_trace(self) -> Self:
@@ -6521,7 +6531,8 @@ class JudgeEvidence(CoreShapeModel):
 #: :mod:`~threetears.evals.schema.versioning`: a claim's ``scope`` (``world``, graded for truth, or ``session``, about
 #: the output or session itself), its ``verdict`` (``supported``, ``contradicted``, ``unverifiable``,
 #: ``true_ungrounded``), what decided it (``graded_against``: ``case`` or ``web``), who nominated it for the web check
-#: (``nominated_by``: only ``judge``, never the arm's pages), whether the web checked it (``web``: ``checked``,
+#: (``nominated_by``: ``judge``, for a claim it doubts, or ``criterion``, for one it does not that a web budget
+#: nominating ``uncited`` claims sent; never the arm's pages), whether the web checked it (``web``: ``checked``,
 #: ``skipped_cap``, ``lost``, ``none``), what a web check found (``true``, ``false``, ``inconclusive``), a citation's
 #: ``stance`` (``supports``, ``contradicts``) and a call's ``role`` (``extract``, ``truth``, ``ground``, ``repair``,
 #: ``web``).
@@ -7448,7 +7459,12 @@ class GradedClaim(CoreShapeModel):
     truth_citations: tuple[ClaimCitation, ...] = ()
     ground_citations: tuple[ClaimCitation, ...] = ()
     suspect: bool = Field(default=False, description="No evidence covers it, and the judge doubts it.")
-    nominated_by: Literal["judge"] | None = Field(default=None, description="Who nominated it for the web check.")
+    nominated_by: Literal["judge", "criterion"] | None = Field(
+        default=None,
+        description="Who nominated it for the web check: `judge`, which doubts it, no case evidence citing it; or "
+        "`criterion`, whose web budget nominates every claim no case evidence cites (`WebBudget.nominate` `uncited`), "
+        "for one the judge does not doubt. None where nobody did.",
+    )
     verdict: Literal["supported", "contradicted", "unverifiable", "true_ungrounded"] | None = Field(
         default=None, description="Its truth verdict; None for a session claim."
     )
@@ -7514,7 +7530,8 @@ class GradedClaim(CoreShapeModel):
 
         :raises ValueError: The excerpt's offsets are not its length; a session claim carries a truth or web grade; a
             world claim has no verdict or no deciding call; the verdict and what decided it disagree; a web check
-            nobody nominated; a claim with no stored web check to read whose web check does not read ``skipped_cap``;
+            nobody nominated; a judge's nomination of a claim it does not doubt, or a criterion's of one the judge
+            doubts or case evidence cites; a claim with no stored web check to read whose web check does not read ``skipped_cap``;
             a ground citation that contradicts; or an unresolved claim that is grounded, keeps a ground citation, or
             lacks its failure or its reply, or a failure or a reply on a claim that is not.
         """
@@ -7569,8 +7586,13 @@ class GradedClaim(CoreShapeModel):
                 f"claim {self.claim!r} has no stored web check to read, and its web check reads {self.web!r}, not "
                 "'skipped_cap'"
             )
-        if self.nominated_by is not None and not self.suspect:
+        if self.nominated_by == "judge" and not self.suspect:
             raise ValueError(f"claim {self.claim!r} was nominated by the judge, which did not suspect it")
+        if self.nominated_by == "criterion" and (self.suspect or self.truth_citations):
+            raise ValueError(
+                f"claim {self.claim!r} was nominated by the criterion, which nominates only a claim the judge does not "
+                "doubt and no case evidence cites"
+            )
         if any(citation.stance != "supports" for citation in self.ground_citations):
             raise ValueError(f"claim {self.claim!r}: a ground citation only supports")
         if self.grounded and not self.ground_citations:
@@ -8084,7 +8106,7 @@ class ClaimCut(CoreShapeModel):
 
 
 class ClaimUnitWeb(CoreShapeModel):
-    """How a cell's web budget reached one of its units: the claims there the judge nominated for the web check, and
+    """How a cell's web budget reached one of its units: the claims there nominated for the web check, and
     how many of them were checked (:attr:`ClaimTally.web_units`). What a per-unit reading's web sampling is read from."""
 
     model_config = _CLAIM_RECORD
@@ -8093,7 +8115,8 @@ class ClaimUnitWeb(CoreShapeModel):
         ge=0, description="The unit, under the cut the tally counts under; None for the claims outside every unit."
     )
     nominated: int = Field(
-        ge=1, description="Its world claims that restate nothing the judge nominated for the web check."
+        ge=1,
+        description="Its world claims that restate nothing nominated for the web check, by the judge or the criterion.",
     )
     checked: int = Field(ge=0, description="Of them, those checked on the web (`GradedClaim.web` `checked`).")
 

@@ -40,12 +40,13 @@ from threetears.core.collections import volume_fulls  # noqa: E402
 from threetears.core.collections.delta_fold import FoldedTable, fold_round  # noqa: E402
 from threetears.core.collections.delta_recreate import DeltaRecreateRequester, DeltaRecreator  # noqa: E402
 from threetears.nats.forward import ForwardedHandlerError  # noqa: E402
-from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS, as_the_pool  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
+from threetears.core.collections.generation import HeldMarks  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
     DATETIMETZ_TYPE,
@@ -469,6 +470,61 @@ async def test_a_start_from_the_volume_derives_nothing_until_the_one_whole_settl
         assert hows == {"whole"}
 
 
+def _derived_held(world: _World, version: str) -> int:
+    """the derived table's rows a version holds (none when it holds no part of it). Blocking: on a thread."""
+    with read_version(world.shared.store.root, version) as mapped:
+        table = mapped.tables.get(copy_hooks.TABLE_ROWS)
+        return 0 if table is None else int(table.num_rows)
+
+
+async def test_a_pin_says_its_derived_tables_are_not_filled_from_the_start_until_the_whole_settle_publishes(
+    _volume: Path,
+) -> None:
+    """Flips if a pin of the copy (``CopyFollower.current``) after a start from the volume says its derived tables are
+    filled (``HeldMarks.derived_whole``) before the whole settle publishes them, or says not filled after; or if the
+    listener told once the settle published (``_settled_whole``) pins anything but the filled state. Why (cobalt dev
+    2026-12-16): the follower published the full as c-21, reached ``current`` and told its listeners, and published the
+    filled derived tables as c-22 ~0.7 s later; a reports move told at ``current`` pinned c-21 and wrote cuts with the
+    derived tables empty (443 derived rows missing), the pin saying nothing of it."""
+    said = _volume / "hooks-said"
+    shared = SharedCopy(
+        list(_TABLES),
+        derived={copy_hooks.TABLE_ROWS: (copy_hooks.TABLE_ROWS_SCHEMA, PartRule(copy_hooks.TABLE_ROWS, ("state",)))},
+        hooks=copy_hooks.CountedTableRows(path=str(said), sources=tuple(table.name for table in _TABLES)),
+        preload=(copy_hooks.__name__,),
+    )
+    async with _World(_volume, shared=shared) as world:
+        backend, follower = shared.copy.backend, world.follower
+        # each pin: whether the settle was due when it was asked, what it said, the derived rows its version holds
+        pins: list[tuple[bool, bool, int]] = []
+        asked: list[asyncio.Task[None]] = []
+
+        async def pin(due: bool) -> None:
+            async with follower.current() as (state, _stamp, marks):
+                assert isinstance(marks, HeldMarks), marks
+                version = str(getattr(state, "version"))  # noqa: B009 -- the shared copy's pinned state names it
+                held = await asyncio.to_thread(_derived_held, world, version)
+                pins.append((due, marks.derived_whole, held))
+
+        # a consumer as reports' move is: told, it pins the copy (the settle's due flag read as it is told)
+        follower.on_change(lambda _label: asked.append(asyncio.create_task(pin(backend.whole_settle_due))))
+        await pin(backend.whole_settle_due)
+        assert pins == [(True, False, 0)], "between the full's publish and the fill: a pin says not filled"
+        for _ in range(200):
+            caught = await follower.catch_up()
+            if world.caught_up(caught) and not backend.whole_settle_due:
+                break
+        await asyncio.gather(*asked)
+        filled = len(shared.rows(copy_hooks.TABLE_ROWS))
+        assert filled > 0
+        assert [p for p in pins if p[0] and p[1]] == [], f"a pin said filled while the settle was due: {pins}"
+        assert all(held == filled for _due, whole, held in pins if whole), f"a pin said filled, short: {pins}"
+        told_after = [p for p in pins[1:] if not p[0]]
+        assert told_after == [(False, True, filled)], f"the listener told after the fill pinned: {pins}"
+        await pin(backend.whole_settle_due)
+        assert pins[-1] == (False, True, filled)
+
+
 def _swept_lsf(volume: Path, order: tuple[str, ...] = _LSF.key) -> None:
     """a newer full that wrote ``lsf``'s parts again (the same rows, new files, sorted by ``order``), and the sweep of
     the old ones: what a fold and the cleanup after it leave while a copy is still back filling from the old parts.
@@ -682,8 +738,23 @@ class _Cutter:
             delta_files=True,
         )
         plain = FoldedTable.of(schema, scope=_SCOPE, runs=_LSF.runs).plain()
-        answer = fold_round(
-            str(self.volume), 1, (plain,), (), (), (), (), (), (), "keep", None, (), (), (), ((table, (scope,)),)
+        answer = as_the_pool(
+            fold_round,
+            str(self.volume),
+            1,
+            (plain,),
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            "keep",
+            None,
+            (),
+            (),
+            (),
+            ((table, (scope,)),),
         )
         assert answer[3] == "folded" and [how for _, _, how, _ in answer[4]] == ["ranged"], answer[3:5]
 

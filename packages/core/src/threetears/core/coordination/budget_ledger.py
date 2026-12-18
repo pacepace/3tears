@@ -65,6 +65,7 @@ from threetears.core.coordination.ledger_tables import (
     CoordinationLedgerAccountsCollection,
 )
 from threetears.core.coordination.tables import coordination_collection
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = ["BudgetLedger"]
 
@@ -76,7 +77,7 @@ _MAX_CAS_ATTEMPTS: Final = 30
 _Action = Literal["upsert", "delete", "noop"]
 
 
-class LedgerReservationNotFound(LookupError):
+class LedgerReservationNotFound(PicklesWhole, LookupError):
     """A settle or release named a reservation the account doesn't hold, open or orphaned.
 
     :param account: the account named
@@ -91,7 +92,7 @@ class LedgerReservationNotFound(LookupError):
         super().__init__(f"account {account!r} holds no reservation {reservation_id!r}; it is unknown or closed")
 
 
-class LedgerReservationAlreadyOpen(ValueError):
+class LedgerReservationAlreadyOpen(PicklesWhole, ValueError):
     """A reserve reused an id the account still holds, open or orphaned and not yet settled late.
 
     :param account: the account named

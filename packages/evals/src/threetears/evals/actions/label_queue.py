@@ -13,7 +13,7 @@ from typing import Annotated, Literal, get_args
 from pydantic import Field
 
 from threetears.evals.actions import render
-from threetears.evals.actions.blind_reads import ReadId
+from threetears.evals.actions.blind_reads import Rater, ReadId
 from threetears.evals.actions.catalogue import Action, Caller
 from threetears.evals.actions.params import CampaignId, Limit, Offset
 from threetears.evals.kernel.offload import run_blocking
@@ -46,6 +46,7 @@ class _Source(EvalBaseModel):
 class LabelQueueListParams(_Source):
     """``label_queue_list``."""
 
+    rater: Rater = None
     criteria: Annotated[
         list[str] | None,
         Field(description="Criteria, by dimension name; omitted takes every dimension a result was judged on."),
@@ -99,6 +100,7 @@ async def _list(host: OpsHost, caller: Caller, params: LabelQueueListParams) -> 
             campaign_id=params.campaign_id,
             run_ids=params.run_ids,
             read_id=params.read_id,
+            rater=params.rater,
             criteria=params.criteria,
             limit=params.limit,
             offset=params.offset,
@@ -153,7 +155,8 @@ def label_queue_actions(workflow: str) -> tuple[Action, ...]:
                 "Over a campaign's or runs' judged outputs (one item per output and criterion, and on a unit dimension "
                 "one per unit, shown as its judge read it; most disagreement "
                 "between the judges' readings first, an output read once after every one read more), or over an open "
-                "blind read (its items in the drawn order, a pair asking which is better). An item shows the case, "
+                "blind read (its items in the drawn order, a pair asking which is better; with several people "
+                "answering one read, name each as rater, so each answers the whole order). An item shows the case, "
                 "the output(s) and the criteria as worded, and nothing that says which arm wrote it or how anyone "
                 "scored it. An item a person has labelled has left the queue: read the first page again after each "
                 "label. Answer an item with label_queue_rate, naming the same source and the item's handle."

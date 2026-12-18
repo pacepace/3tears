@@ -38,7 +38,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import Final, Literal
 
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.cuts import counted_evidence
@@ -52,9 +52,9 @@ from threetears.evals.kernel.claims.verification import (
     Verification,
     WebGraded,
     graded_claims,
+    nominations,
     redecided_claims,
     text_sha256,
-    truth_verdict,
 )
 from threetears.evals.kernel.claims.web import (
     QUERY_UNIT,
@@ -590,17 +590,20 @@ async def grade_criterion(
     claims = extraction.claims
     fingerprint = criterion_fingerprint(criterion, extractor, verifier)
 
+    nominate: Literal["doubted", "uncited"] = "doubted" if criterion.web is None else criterion.web.nominate
+
     def nominated(verification: Verification) -> list[int]:
         """The claims the truth step nominated for the web check, each one that restates nothing, in claim order."""
         if checker is None:
             return []
-        return [
-            position
-            for position, (claim, finding) in enumerate(zip(claims, verification.findings, strict=True))
-            if finding is not None
-            and claim.restates is None
-            and truth_verdict(finding.truth_citations, suspect=finding.suspect).nominated_by is not None
-        ]
+        return list(nominations(claims, verification, nominate=nominate))
+
+    def by_criterion(verification: Verification) -> list[int]:
+        """Of :func:`nominated`, the claims the criterion nominated rather than the judge."""
+        if checker is None:
+            return []
+        found = nominations(claims, verification, nominate=nominate)
+        return [position for position, by in found.items() if by == "criterion"]
 
     def unchecked(verification: Verification) -> WebCheck:
         """The web step as a cell keeps it when it never ran: every nominated claim unchecked."""
@@ -618,7 +621,7 @@ async def grade_criterion(
                 documents=verification.documents,
                 segment_sha256=tuple(text_sha256(segment.text) for segment in evidence.segments),
                 documents_truncated=verification.documents_truncated,
-                claims=graded_claims(claims, verification, calls_before=len(calls), web=outcomes),
+                claims=graded_claims(claims, verification, calls_before=len(calls), web=outcomes, nominate=nominate),
                 dropped=extraction.dropped,
                 web=records,
                 ground_loss=verification.ground_loss,
@@ -664,7 +667,12 @@ async def grade_criterion(
     if stored_web is not None:
         fallback(verification)
         web = await checker.recheck(
-            claims, to_check, stored_web, ledger=ledger, calls_before=len(calls) + len(verification.calls)
+            claims,
+            to_check,
+            stored_web,
+            ledger=ledger,
+            calls_before=len(calls) + len(verification.calls),
+            by_criterion=by_criterion(verification),
         )
         return kept(verification, web)
     if search is None:
@@ -679,6 +687,7 @@ async def grade_criterion(
         search=search,
         ledger=ledger,
         calls_before=len(calls) + len(verification.calls),
+        by_criterion=by_criterion(verification),
     )
     return kept(verification, web)
 
@@ -854,6 +863,8 @@ async def finish_web_step(
         calls_before=len(grade.calls),
         checked=tuple(record.claim for record in grade.web),
         repairs_spent=_web_repairs(grade.calls),
+        # The judge's lost nominations go on first, then the criterion's, as the step that lost them ordered them.
+        by_criterion=[position for position in lost if grade.claims[position].nominated_by == "criterion"],
     )
 
     def built(
@@ -864,7 +875,7 @@ async def finish_web_step(
             **{
                 **stored,
                 "calls": (*grade.calls, *web.calls),
-                "claims": redecided_claims(grade.claims, outcomes),
+                "claims": redecided_claims(grade.claims, outcomes, nominate=checker.budget.nominate),
                 "web": records,
                 "web_loss": loss,
                 "web_replayed": grade.web_replayed or (web.replayed and len(records) > len(grade.web)),

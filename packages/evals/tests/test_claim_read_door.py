@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 import pytest
 from typing import Any, cast
 
+from threetears.evals.analysis.claim_read import read_claim_repeats
 from threetears.evals.actions import Caller, MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis.claim_read import read_claim_calibration, report_checks
 from threetears.evals.kernel.claims.grading import criterion_fingerprint, criterion_steps, grade_tally
@@ -615,6 +616,31 @@ async def test_a_provider_failing_a_call_loses_that_cell_alone_as_provider_error
 
     assert tripped == {"provider_error"}
     assert others == {"unverifiable"}
+
+
+async def test_an_item_whose_repeat_was_lost_is_asked_again_and_read_by_its_latest_repeat() -> None:
+    """Flips if a repeat lost to the provider counts as made (its claims could never be repeated on that judge), or if
+    an item recovered since is still counted lost."""
+    trip = _Trip("raise")
+    host, fixture, _ = _world(trip=trip)
+    read = _stored(host, (await _drawn(host, fixture, per_stratum={"contradicted": 3, "supported": 3}))["read_id"])
+    trip.text = read.items[0].view.claim
+    first = await _call(host, "claim_read_repeat", claim_read_id=read.id)
+    await settled(host, first.structured["jobs"][0]["job_id"])
+    lost = [repeat.item for repeat in _stored(host, read.id).repeats if repeat.loss is not None]
+    assert lost, "the control: the provider cost a cell its repeat"
+
+    trip.text = "no claim of this read says this"
+    again = await _call(host, "claim_read_repeat", claim_read_id=read.id)
+    assert not again.is_error, again.text
+    await settled(host, again.structured["jobs"][0]["job_id"])
+
+    stored = _stored(host, read.id)
+    assert [repeat.item for repeat in stored.repeats[len(read.items) :]] == lost, "only the lost items are asked again"
+    (itself,) = read_claim_repeats(stored)
+    assert (itself.repeats, dict(itself.lost)) == (len(read.items), {})
+    done = await _call(host, "claim_read_repeat", claim_read_id=read.id)
+    assert done.is_error and "already" in done.text
 
 
 @pytest.mark.expect_contained(

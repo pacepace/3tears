@@ -9,6 +9,7 @@ reloads of lsf_feed_why failed on ``FileNotFoundError`` of a part swept under th
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -204,3 +205,23 @@ def test_the_sweep_keeps_the_piece_files_of_a_pinned_pieced_manifest_not_only_th
     _swept(tmp_path, pinned=())
     left = [file for file in files if (tmp_path / file).exists()]
     assert not left, f"the pin dropped and the sweep kept its part's files: {left}"
+
+
+async def test_a_stopped_copys_and_a_gone_copys_beats_leave_nothing_in_the_leases_bucket() -> None:
+    """Flips if a copy's beat key outlives the copy in the shared, bounded leases bucket: a clean stop or the recovery
+    that removes a gone copy's beat leaving a delete marker that is never written over (the key names a copy that never
+    beats again), kept until the hub's next start swept it and listed by every recovery pass meanwhile."""
+    now = [1_000_000.0]
+    nats = FakeNatsClient()
+    stopping = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-a", clock=lambda: now[0])
+    dying = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-b", clock=lambda: now[0])
+    await stopping.beat({_TABLE: "inc:1"})
+    await dying.beat({_TABLE: "inc:1"})
+    now[0] += 3_600.0  # copy-b died: no beat for an hour
+    await stopping.beat({_TABLE: "inc:2"})
+    assert await stopping.recover_pass() == ("copy-b",)
+    await stopping.stop()
+
+    bucket = await nats.kv_bucket(name="leases")
+    bucket.advance_clock(timedelta(seconds=6))  # past a removal marker's lifetime (lease.RELEASED_MARKER_TTL)
+    assert bucket.stored_messages == 0, "a removed beat's marker stays in the bucket"

@@ -37,6 +37,7 @@ pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
 pytest.importorskip("duckdb")
 
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 import numpy as np  # noqa: E402
 
 from threetears.core.collections import delta_fold, full_pieces, run_pieces  # noqa: E402
@@ -209,7 +210,8 @@ def _asked(
     file = write_delta_file(root, delta, versioned_write_id(5, f"w{count:04d}"))
     size = (root / file).stat().st_size
     shares = tuple((_TABLE, f"state:{state}", file, token, size) for state in states)
-    answer = fold_round(
+    answer = as_the_pool(
+        fold_round,
         str(root),
         1,
         ((folded or _folded()).plain(),),
@@ -222,7 +224,7 @@ def _asked(
         "keep",
         None,
         (),
-        forced=((_TABLE, tuple(f"state:{state}" for state in states)),),
+        ((_TABLE, tuple(f"state:{state}" for state in states)),),
     )
     assert answer[3] == "folded", answer
 
@@ -584,7 +586,8 @@ def test_a_prefix_clearing_the_state_reaches_a_piece_whose_range_starts_on_a_run
     delta.deletes([["VA", 1, race] for race in _RACES])
     file = write_delta_file(tmp_path, delta, versioned_write_id(5, "w0003"))
     share = (_TABLE, "state:VA", file, "inc:3", (tmp_path / file).stat().st_size)
-    answer = fold_round(
+    answer = as_the_pool(
+        fold_round,
         str(tmp_path),
         1,
         (folded.plain(),),
@@ -597,7 +600,7 @@ def test_a_prefix_clearing_the_state_reaches_a_piece_whose_range_starts_on_a_run
         "keep",
         None,
         (),
-        forced=((_TABLE, ("state:VA",)),),
+        ((_TABLE, ("state:VA",)),),
     )
     assert answer[3] == "folded", answer
     wide = next(piece for piece in pieces_of(_current(tmp_path, "VA"), tmp_path) if piece.first == 1)

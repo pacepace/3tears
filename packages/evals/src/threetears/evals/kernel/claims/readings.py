@@ -95,9 +95,15 @@ class _ClaimReadingSpec:
     evidence: str
 
 
+#: Which claims the web check is spent on, under either nomination rule (``WebBudget.nominate``).
+_NOMINATED = (
+    "no case evidence covers and that was nominated for the web check (by the judge's doubt or, where the criterion's "
+    "web budget nominates uncited claims, by the criterion)"
+)
+
 _TRUTH = (
     "a claim is false when the case's own evidence (its key facts and case documents, the same for every arm) "
-    "contradicts it, or, for a claim no case evidence covers that the judge doubts, when a quote from a web page does; "
+    f"contradicts it, or, for a claim {_NOMINATED}, when a quote from a web page does; "
     "the candidate's own documents never decide truth; an item the extraction dropped has no verdict, so with drops "
     "the reading is over the claims kept (the dropped reading counts them)"
 )
@@ -305,8 +311,7 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             share=False,
             formula="world claims a web quote confirmed and no case evidence covered",
             population=_TALLIED,
-            evidence="world claims of every tag the judge doubted, that no case evidence covered, and that a quote "
-            "from a web page showed true",
+            evidence=f"world claims of every tag that {_NOMINATED}, and that a quote from a web page showed true",
         ),
         "web_settled_share": _ClaimReadingSpec(
             "Web-settled share of asserted claims",
@@ -314,8 +319,9 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             share=True,
             formula="asserted world claims the web decided / asserted world claims",
             population=_WITH_ASSERTED,
-            evidence="a web check runs only on a claim no case evidence covers that the judge doubts, so this moves "
-            f"with the judge's suspicion and the case's coverage as much as with the arm; {_ASSERTED}",
+            evidence=f"a web check runs only on a claim that {_NOMINATED}, so this moves with the judge's suspicion "
+            "(or, where the criterion nominates uncited claims, with how many claims case evidence leaves uncited), "
+            f"the case's coverage and the cell's web budget as much as with the arm; {_ASSERTED}",
         ),
         "evidence_conflicts": _ClaimReadingSpec(
             "Claims case evidence both supports and contradicts",
@@ -333,7 +339,7 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             share=False,
             formula="world claims checked on the web",
             population=_TALLIED,
-            evidence="world claims of every tag the judge doubted, no case evidence covered, and the web budget reached",
+            evidence=f"world claims of every tag that {_NOMINATED}, and that the web budget reached",
         ),
         "web_skipped": _ClaimReadingSpec(
             "Claims the web did not check",
@@ -342,8 +348,8 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             formula="world claims nominated for the web check and not checked: past the cell's budget, refused by the "
             "cost cap, or cut by the cell's deadline",
             population=_TALLIED,
-            evidence="world claims of every tag the judge doubted and no case evidence covered, that the web did not "
-            "check; each reads unverifiable, never false. A grade made again under today's definition from what its "
+            evidence=f"world claims of every tag that {_NOMINATED}, and that the web did not check; each reads "
+            "unverifiable, never false. A grade made again under today's definition from what its "
             "cell stored searches nothing, and counts here each claim it nominated that no stored web check was of "
             "(its web_unstored)",
         ),

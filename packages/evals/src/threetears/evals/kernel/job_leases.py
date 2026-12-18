@@ -1222,6 +1222,7 @@ class JobLeases:
             hung = False
             pool: ThreadPoolExecutor | None = None
             call: Future[tuple[float, _RenewalVerdict, _CancelAsked | None]] | None = None
+            waiting: asyncio.Future[tuple[float, _RenewalVerdict, _CancelAsked | None]] | None = None
             left = held.renewed_at + self._lease_s - self._clock()
             try:
                 if (
@@ -1271,6 +1272,10 @@ class JobLeases:
                     ),
                     level="error",
                 )
+                # the error's traceback holds this frame, which holds it (``failed``) and the futures that hold it:
+                # let go, or the two are a cycle only a full collection frees, with every local of every frame in it
+                del failed
+                call = waiting = None
             if self._held.get(record_id) is not held:
                 return  # released while the renewal ran: its job wrote its own ending
             if verdict in ("renewed", "cancel"):
@@ -1402,13 +1407,18 @@ class JobLeases:
         # (_pending_after), and cancelled at the bound as a timeout cancels it.
         writing = asyncio.ensure_future(run_blocking(self._pool(), call, *args))
         try:
-            late = await _pending_after(self._sleep, [writing], bound)
+            try:
+                late = await _pending_after(self._sleep, [writing], bound)
+            finally:
+                if not writing.done():
+                    writing.cancel()
+            if late:
+                raise TimeoutError
+            return writing.result()
         finally:
-            if not writing.done():
-                writing.cancel()
-        if late:
-            raise TimeoutError
-        return writing.result()
+            # it holds the write's error, which raises through this frame: let go, or error -> traceback -> this
+            # frame -> future -> error is a cycle only a full collection frees, with every local of every frame in it
+            del writing
 
     async def _expire(self, held: _Held) -> None:
         """Stop a job whose renewals have failed for a whole lease: its lease has lapsed by this process's own count.

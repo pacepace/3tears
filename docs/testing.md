@@ -38,9 +38,11 @@ package run stays a path, which also works locally.
 Run everything at the gates: before you open a PR (`./scripts/check-all.sh`, which runs
 `./scripts/test.sh` and the suites below that it does not), and on the integration branch before it
 merges into `develop` (`./scripts/check-all.sh --boundary`, which adds the YugabyteDB suites whatever
-changed). CI runs everything on every PR as well. check-all sends the unit and integration suites to
-the pool first and runs lint, typecheck and the local suites while they run: they wait on the pool's
-runners, not this machine, so one after another only adds their waits up. A red ends it with its
+changed). CI runs everything on every PR as well, except a draft: a draft PR runs no suite, so push to it
+freely, and marking it ready for review runs CI once. On a draft the required `check` is red, saying so
+(never skipped, which would read as a pass), until that run. check-all sends the unit and integration
+suites to the pool first and runs lint, typecheck and the local suites while they run: they wait on the
+pool's runners, not this machine, so one after another only adds their waits up. A red ends it with its
 status and stops what is still running: a local red at once, a pool red when the local step running
 as it arrives ends. Off the pool route (no testament, CI, `TESTAMENT=off`, or one of `test.sh`'s
 environment gates set) `test.sh` runs the unit suite on this machine, so check-all runs it first and
@@ -92,16 +94,16 @@ where `testament status --json` names the pool's `coordinator_version`), and non
 there leaves out the integration and `loop_timing` tests, the `docker` and `secrets` ones, and the
 `long_simulation` shards (`.testament.toml` selects `-m "not integration and not loop_timing and not
 docker and not secrets and not long_simulation and not release_tags"`; the `loop_timing` tests have their own suite,
-one batch a runner, which `test.sh` runs after a whole package's unit run, and CI runs them serially on its own runner;
+one batch a runner, which `test.sh` runs after a whole package's unit run;
 the `release_tags` tests have theirs too, below).
 A `long_simulation` test is one shard of the statistics certification
 (`packages/evals/tests/test_certified_simulations.py`), which only the certification command runs, as the
-manifest's `simulation` suite ("Statistical simulations" below). CI's GitHub shards still collect them. `docker` marks a test that drives a
+manifest's `simulation` suite ("Statistical simulations" below). `docker` marks a test that drives a
 Docker daemon itself, which the pool's image has none of, and `secrets` one that reads a
 credential, which never ships to a runner; both run on this machine
 (`tests/enforcement/test_docker_marker.py` and `test_secrets_marker.py` hold them to it). A
 `-m` given to `test.sh` narrows that selection: testament sends `-m "(<manifest's>) and
-(<yours>)"`. The manifest is `fallback = "pool-only"` (testament 0.45.1 or later): when the pool
+(<yours>)"`. The manifest is `fallback = "pool-only"`: when the pool
 can't take a run, it exits 2 naming the key instead of running the suite on your machine.
 
 `-x`, `--maxfail`, `--lf`, `--ff`, `--sw` and `-n` need one local pytest process, and `-s`,
@@ -156,7 +158,7 @@ pool. Testament names the cause:
   the pool;
 - `machine_not_set_up`: this machine has no key; `unauthorized` or `revoked`: its key was revoked;
 - `bad_manifest` with "a key it doesn't know may need a newer one": this machine's testament is
-  older than 0.45.1.
+  older than this manifest needs (above); upgrade it.
 
 `testament run --probe` and `testament status` say whether the pool answers.
 
@@ -198,7 +200,7 @@ to the shards or a GitHub runner: with the pool down a release waits for it (`do
   `TESTAMENT_OFF_REASON="no pool here" ./scripts/ci-unit-tests.sh`, and the rest of `check-all.sh`'s
   steps by hand (`lint.sh`, `typecheck.sh`, `test-mcp-floor.sh -q`, `test-otel-floor.sh -q`,
   `test-sidecar.sh`).
-- With testament installed but not enrolled, holding a revoked key, or older than 0.45.1, every
+- With testament installed but not enrolled, holding a revoked key, or older than this manifest needs, every
   run exits 2. Run named files with `TESTAMENT=off TESTAMENT_OFF_REASON="..."`, or upgrade (above)
   and enrol (`testament login --console <the pool's console address>`).
 
@@ -312,7 +314,7 @@ serving an earlier passing result on the same tree. Every difference from the sh
   `loop-timing`'s. It is a shared runner, so a bound can miss there for the runner's sake. `check` is red
   unless the suite passed on the pool or its fallback passed; a suite that never ran is red, never a
   pass.
-- **`long_simulation`** tests are left out of the pool's unit suite, and the shards collect them. Each is one shard
+- **`long_simulation`** tests are left out of the unit suite, on the pool and on CI's shards. Each is one shard
   of the statistics certification, which its command sends to the pool as the manifest's `simulation` suite and
   reads back ("Statistical simulations" below); a `default` run never starts it, and a shard run alone certifies
   nothing.
@@ -378,10 +380,10 @@ verdict, since GitHub's runners have no YugabyteDB to stand in when the pool can
 
 Each runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
 `run integration_yugabyte_timing` whatever the first ended: `testament run --suite <suite> --fresh
---no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
-`test-integration.sh`'s paths do, every area of it (no `--changed-since`). Two differences from the unit route: the cache stays on, so a ref
-that has not moved since the last night is served its tree's result rather than spending the
-suite's whole cost again; and a run the pool gives no verdict (lost, or `runners_loaded` for the
+--no-cache --no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
+`test-integration.sh`'s paths do, every area of it (no `--changed-since`). Each run is the suites'
+whole cost, whether or not the ref moved: the manifest declares them uncacheable, since their services are outside the
+tree. Unlike the unit route, a run the pool gives no verdict (lost, or `runners_loaded` for the
 timing suite) is red, not measured, never a pass, since nothing falls back.
 
 ### The pinned clock
@@ -437,7 +439,8 @@ The unit suite is two testament suites, `default` and `loop_timing` (the event l
 tests, one batch a runner: `testament run --suite loop_timing`); the areas divide both.
 A test belongs in `loop_timing` when its verdict rests on this host's time: a `HostTicker`, a loop turn bound by
 `turn_holds()`, a loop hold bound by `cpu_gaps_while()`, a best-of-N by `best_seconds()`, a CPU bound by `best_cpu_seconds()` on a real clock, the process tree's CPU by
-`best_tree_cpu_interleaved()` on a real clock, a loop-lateness baseline by `bare_loop_lateness_beside()`, or a hand-timed ratio. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
+`best_tree_cpu_interleaved()` on a real clock, a loop-lateness baseline by `bare_loop_lateness_beside()`, or a hand-timed
+ratio. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
 of the same work 1.4-3x (2026-11-26). Each of those helpers refuses to start in a test not marked `loop_timing`
 (`tests/timing_suite.py`).
 

@@ -63,7 +63,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol, TypeGuard
 
 from threetears.interfaces.keyed.rows import DeclaredKey, KeyColumn
 from threetears.observe import cancel_and_wait, contain, get_logger, slow_path
@@ -76,6 +76,7 @@ from threetears.core.keyed import InlineDuckDB, WholeReads, run_inline
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, fetch_arrow_sized
 from threetears.core.cache.duckdb_binds import KEYS, run_joined
 from threetears.core.frozen_state import frozen, with_entries, with_entry, without_entries, without_entry
+from threetears.core.collections.generation import HeldMarks
 from threetears.core.sql_fragments import quote_identifier, unnest_key_join
 
 if TYPE_CHECKING:
@@ -131,6 +132,15 @@ SCHEMA_CHANGE: Final = "schema_change"
 #: change or an older writer's whole record, ``copy_follower_whole_reads_total``)
 _WHOLE_TOUCH: Final = "whole_touch"
 
+#: why a write read a table whole from the copy: a table kept across scopes now declared a part per scope, whose
+#: checkpoint entry an older code version wrote as its one part (:func:`_first_shape`). Read once from the copy, at
+#: most the table's declared bound of rows (``FollowedTable.across_scopes``: reports' model finish 312 at the night,
+#: bound 1,000), and written a part per scope; every later write rewrites its touched scopes' parts alone
+_RESHAPED: Final = "reshaped"
+
+#: what a table kept across scopes in a part per scope adds to its schema digest (:func:`_shape_digest`)
+_PER_SCOPE_SHAPE: Final = "across_scopes:per_scope:"
+
 #: the situation each why the follower reads a table whole for is (``copy_follower._stage``): what a checkpoint
 #: writing that table whole again declares its read as
 _FOLLOWER_KINDS: Final[Mapping[str, str]] = {
@@ -150,6 +160,8 @@ _WHOLE_WRITES: Final = WholeReads(
         SCHEMA_CHANGE: "every checkpoint holding the table wrote it with another schema digest",
         _WHOLE_TOUCH: "the follower read the table whole from L3 (a cold start, reset, schema change or an older "
         "writer's whole record)",
+        _RESHAPED: "a table kept across scopes, now a part per scope, was held in the one part an older code version "
+        "wrote: read once from the copy (at most its declared bound of rows) and written a part per scope",
     },
     expected={COLD_START},
 )
@@ -178,6 +190,52 @@ def _writes() -> Any:
         "again) and outcome (written; failed; skipped: another replica holds the lock, the copy has no stamp yet, "
         "or a later checkpoint moved the pointer first)",
         label_names=("kind", "outcome"),
+    )
+
+
+def _shape_digest(table: Any, digest: str) -> str:
+    """the digest a checkpoint records for a table: its schema digest, and for a table kept across scopes in a part
+    per scope (a scope declared beside ``across_scopes``) that shape too.
+
+    WHY the shape is in the digest (rolling upgrade, owner's ruling 2026-12-11 19:45Z): an older code version holds
+    such a table as one part with no scope and patches that one part by key; handed a part per scope it would refuse
+    every write ("cannot be patched by key"). Its digest check (an entry under another digest is never loaded, the
+    table derived again by its owner) keeps it off the new shape with no new message and no flag. The new code accepts
+    the older one-part entry under the plain digest (:func:`_first_shape`): no flag day either way.
+
+    :param table: the table (``FollowedTable``)
+    :ptype table: FollowedTable
+    :param digest: its schema digest (``schema_digest``)
+    :ptype digest: str
+    :return: the digest recorded
+    :rtype: str
+    """
+    shaped = digest
+    if table.across_scopes is not None and table.scope is not None:
+        text = f"{digest}\n{_PER_SCOPE_SHAPE}{table.scope[0]}"
+        shaped = hashlib.sha256(text.encode("utf-8")).hexdigest()[: len(digest)]
+    return shaped
+
+
+def _first_shape(table: Any, entry: CheckpointTable, plain: str) -> bool:
+    """whether ``entry`` holds a table kept across scopes, now declared a part per scope, in the first shape an older
+    code version wrote: one part with no scope, under the plain schema digest. Such an entry is loaded (its rows are
+    the table's), and the first write after it writes the table a part per scope (:data:`_RESHAPED`).
+
+    :param table: the table as declared now (``FollowedTable``)
+    :ptype table: FollowedTable
+    :param entry: the checkpoint's entry of it
+    :ptype entry: CheckpointTable
+    :param plain: its plain schema digest
+    :ptype plain: str
+    :return: whether it is the first shape
+    :rtype: bool
+    """
+    return (
+        table.across_scopes is not None
+        and table.scope is not None
+        and entry.digest == plain
+        and all(scope is None for _, scope, _ in entry.parts)
     )
 
 
@@ -262,6 +320,20 @@ class _CheckpointCopy(Protocol):
     def drop_stage(self, *stages: str) -> None:
         """drop these stages."""
         ...
+
+
+class _StagesStoredRows(Protocol):
+    """a copy whose stage tells rows read back from the pod's own files from rows newly written
+    (``copy_stages.SharedCopyStages``): a checkpoint's parts are staged so, applied with their text as stored."""
+
+    def stage_stored_rows(self, stage: str, table: str, rows: Any, key: Annotated[Sequence[str], DeclaredKey]) -> int:
+        """stage rows of ``table`` the pod's own files hold under ``stage``; the rows staged."""
+        ...
+
+
+def _stages_stored_rows(backend: object) -> TypeGuard[_StagesStoredRows]:
+    """whether a copy stages stored rows apart (:class:`_StagesStoredRows`), asked afresh at each call."""
+    return callable(getattr(backend, "stage_stored_rows", None))
 
 
 @dataclass(frozen=True, slots=True)
@@ -529,6 +601,23 @@ def _with_keys(held: Mapping[str, tuple[Any, ...]], table: str, keys: Iterable[A
     return with_entry(held, table, (*held.get(table, ()), *batches))
 
 
+def _key_scopes(batches: Sequence[Any], scope: tuple[str, str]) -> frozenset[str]:
+    """the scopes some derived keys name, by the table's scope column (a key column), as the table names its scopes.
+
+    :param batches: the key batches counted (Arrow, the key columns as text)
+    :ptype batches: Sequence[pyarrow.Table]
+    :param scope: the table's scope, ``(column, prefix)``
+    :ptype scope: tuple[str, str]
+    :return: the scopes, one a distinct value (a state, for reports: 52 at most)
+    :rtype: frozenset[str]
+    """
+    column, prefix = scope
+    values = [pc.unique(batch.column(column).cast(pa.string())).drop_null() for batch in batches]
+    distinct = pc.unique(pa.chunked_array(values, pa.string())) if values else pa.array([], pa.string())
+    # one Python string a distinct scope value, never one a key
+    return frozenset(prefix + str(value) for value in distinct.to_pylist())
+
+
 def _touched_keys(batches: Sequence[Any], key: Sequence[str]) -> Any:
     """a table's touched keys as one Arrow table of its key columns, a key perhaps more than once (the patch's semi
     and anti steps each take a key once however often it is named); None when none was touched.
@@ -593,7 +682,9 @@ class CopyCheckpoints:
         if not name or not owner or any(c in token for token in (name, owner) for c in "./"):
             raise ValueError("a checkpoint's name and owner are tokens with no '.' or '/'")
         self._tables = tuple(tables)
-        self._digests = {t.name: backend.schema_digest(t.name) for t in self._tables}
+        #: each table's schema digest as the backend gives it; :attr:`_digests` adds a table's shape where it has one
+        self._plain = {t.name: backend.schema_digest(t.name) for t in self._tables}
+        self._digests = {t.name: _shape_digest(t, self._plain[t.name]) for t in self._tables}
         self.base: Final = f"{name}-ckpt"
         self._backend = backend
         self._store = store
@@ -654,20 +745,68 @@ class CopyCheckpoints:
         beside a derived one: a change of a followed table with no scope may reach every scope derived from it, and
         nothing finer than a whole read of the derived tables (a steady-state whole read) would answer it.
 
+        **Kept across scopes** (Pace 2026-12-03, ruling B: "3tears gains calculated (derived) tables kept across
+        states"). A derived table that declares :attr:`FollowedTable.across_scopes` (no scope, at most that many rows)
+        is taken: its rows are replaced by key, and the backend names the keys each publish derived rows of
+        (``Applied.derived_keys``), which the follower counts here (:meth:`applied`). A write patches its one part by
+        those keys alone, as a followed table with no scope is patched (:meth:`_patch`): the copy's rows of the keys
+        read by key, the part's other rows kept. Its bound must fit one part (``part_rows``), so it is never cut.
+
+        What a change of one row in such a table of N rows costs (N at most its bound):
+
+        - apply: the copy's one part of it rewritten (N rows, ``shared_copy``: a one-part table is rewritten whole
+          by a change to it); refused when the change leaves more than the bound (``PartRule.across_scopes``);
+        - checkpoint: the old part read back from the Object Store (N rows, one object), the copy's rows of the one
+          key read by key (one row), and the part written again (N rows, one object); no other table's part touched
+          by it, no whole read of the copy, no L3 read;
+        - restart: its one part loaded with the followed tables' (N rows, one object), when every followed table
+          loaded from the same checkpoint (as every derived table);
+        - another pod's follower: derives its own from the followed tables' change it applies; nothing crosses pods.
+
+        Why the whole part on each stage, and not a part per key: the declared bound (refused past it at the apply and
+        here) holds the part to N rows, so every stage costs the declaration, never the copy (a 1,000,000-row copy
+        beside it costs it nothing: ``test_copy_checkpoint.py::
+        test_a_table_kept_across_scopes_costs_its_part_not_the_copy``), and one object a table keeps a start's
+        object count where it is (file count bounds the copy's start).
+
+        **A part per scope** (owner's ruling 2026-12-11 19:45Z). A table kept across scopes that also declares a
+        scope (a key column: reports' model finish by its state) is written as any scoped derived table: a part per
+        scope, a write rewriting the scopes the followed tables' changes touched and those its derived keys name
+        (:meth:`_plan_derived`), every other part named again. One state's change of reports' model finish (6 rows of
+        the night's 312, 52 states) puts one part of 6 rows, never the 312. Its digest carries the shape
+        (:func:`_shape_digest`), so an older code version never loads it; this one loads the older one-part entry
+        (:func:`_first_shape`) and writes it a part per scope once (:data:`_RESHAPED`).
+
         :param names: the followed tables
         :ptype names: Iterable[str]
         :return: nothing
         :rtype: None
-        :raises ValueError: when a derived table declares no scope, or a followed table declares none while a table
-            is derived
+        :raises ValueError: when a derived table declares no scope and is not kept across scopes, a followed table
+            declares none while a table is derived, a followed table declares itself kept across scopes, or a table
+            kept across scopes is bounded past one part
         """
         followed = frozenset(names)
         derived = sorted(t.name for t in self._tables if t.name not in followed)
-        unscoped = sorted(t.name for t in self._tables if t.name not in followed and t.scope is None)
+        unscoped = sorted(
+            t.name for t in self._tables if t.name not in followed and t.scope is None and t.across_scopes is None
+        )
         if unscoped:
             raise ValueError(
                 f"derived tables {unscoped} declare no scope: a checkpoint could rewrite them only whole; give each "
-                "the scope its rows are derived by (FollowedTable.scope)"
+                "the scope its rows are derived by (FollowedTable.scope), or keep it across scopes with its row bound "
+                "(FollowedTable.across_scopes)"
+            )
+        kept_followed = sorted(t.name for t in self._tables if t.name in followed and t.across_scopes is not None)
+        if kept_followed:
+            raise ValueError(
+                f"followed tables {kept_followed} declare across_scopes: only a derived table is kept across scopes "
+                "(its keys named by the copy's own publishes); a followed table's are named by its epochs"
+            )
+        over = sorted(t.name for t in self._tables if t.across_scopes is not None and t.across_scopes > self._part_rows)
+        if over:
+            raise ValueError(
+                f"tables {over} are kept across scopes past the {self._part_rows} rows one checkpoint part holds: "
+                "a table kept across scopes is one part, patched by key; lower its bound or give it a scope"
             )
         unscoped_followed = sorted(t.name for t in self._tables if t.name in followed and t.scope is None)
         if derived and unscoped_followed:
@@ -759,8 +898,13 @@ class CopyCheckpoints:
             if entry is None or not whole_newest:
                 missing[table.name] = COLD_START
                 continue
-            if entry.digest != self._digests[table.name]:
+            if entry.digest != self._digests[table.name] and not _first_shape(table, entry, self._plain[table.name]):
                 missing[table.name] = SCHEMA_CHANGE
+                continue
+            if table.across_scopes is not None and entry.rows > table.across_scopes:
+                # written under a larger bound (another code version's): never loaded past this one's; its owner
+                # derives it again, as any derived table no checkpoint gives
+                missing[table.name] = COLD_START
                 continue
             stage = f"{STAGE_PREFIX}{table.name}__rows"
             if await self._stage_table(table, newest, stage):
@@ -840,7 +984,12 @@ class CopyCheckpoints:
         # against 0.125 s bare (decode 0.010 s, copy-in 0.115 s), the pass alone 0.087 s. The real-size budget
         # (test_copy_follower_whole_reads_live.py::test_checkpoint_stage_speed_at_real_size, 2x the bare decode and
         # copy-in) ran at 1.99x with it; without it 1.21x locally and 1.06x on YugabyteDB lane 1 (0.10 s against 0.10 s)
-        self._backend.stage_rows(stage, table.name, part, table.key, unique_keys=True)
+        if _stages_stored_rows(self._backend):
+            # rows the pod wrote itself: applied with their text as stored, no column respelled (owner's ruling,
+            # 2026-12-14: only rows newly written take an instant's one spelling; a start pays no pass for it)
+            self._backend.stage_stored_rows(stage, table.name, part, table.key)
+        else:
+            self._backend.stage_rows(stage, table.name, part, table.key, unique_keys=True)
 
     # --- writing ---------------------------------------------------------------------------------
 
@@ -919,7 +1068,8 @@ class CopyCheckpoints:
 
         :param read: pins the state the checkpoint writes: an async context manager giving ``(state, stamp, marks)``,
             the state a :class:`~threetears.core.collections.copy_reads.PinnedCopy` its parts are read through in jobs
-            (:meth:`~threetears.core.collections.copy_follower.CopyFollower.current`)
+            (:meth:`~threetears.core.collections.copy_follower.CopyFollower.current`); marks given as a
+            :class:`~threetears.core.collections.generation.HeldMarks` are recorded as its ``resume``, the walk's
         :ptype read: Callable[[], AbstractAsyncContextManager[tuple[PinnedCopy, Any, Mapping[str, str | None]]]]
         :return: the checkpoint written; None when another replica holds the lock, the copy has no stamp yet, a later
             checkpoint got there first, or this replica could only rewrite whole what the newest holds
@@ -984,6 +1134,10 @@ class CopyCheckpoints:
             held = newest.tables.get(name) if newest is not None else None
             if newest is None or held is None or (newest.seq, name) in self._broken:
                 return _Plan(table, None, why=COLD_START, kind=COLD_START)
+            if _first_shape(table, held, self._plain[name]):
+                # an older code version's one part of a table now kept a part per scope: written a part per scope
+                # once, from the copy's rows of it (at most its declared bound)
+                return _Plan(table, None, why=_RESHAPED, kind="rolling_upgrade")
             if held.digest != self._digests[name]:
                 return _Plan(table, None, why=SCHEMA_CHANGE, kind=SCHEMA_CHANGE)
             return None
@@ -1011,6 +1165,10 @@ class CopyCheckpoints:
             kinds = {taken.kinds[name] for name in whole}
             kind = next(k for k in ("cold_start", "schema_change", "rolling_upgrade") if k in kinds)
             return _Plan(table, None, why=_WHOLE_TOUCH, kind=kind)
+        if table.across_scopes is not None and table.scope is None:
+            # kept across scopes in one part: patched by the keys the copy's publishes derived rows of since (follow's
+            # why), named again when none
+            return _Plan(table, prior, keys=_touched_keys(taken.keys.get(table.name, ()), table.key))
         # each touched scope named as the derived table names it: a followed table may name the same value with its
         # own prefix (an LSF table's ``lsf:state:IL`` beside a panel's ``state:IL``), and a scope kept in the followed
         # table's naming never matched a derived part, so the checkpoint kept that part stale
@@ -1021,6 +1179,11 @@ class CopyCheckpoints:
             for name, touched in followed.items()
             for s in touched or ()
         )
+        if table.across_scopes is not None and table.scope is not None:
+            # kept across scopes in a part per scope: the scopes of the keys the copy's publishes derived rows of
+            # since too (its scope column is a key column), so a part is rewritten for every scope a derived row
+            # landed in, whichever followed scope the change touched
+            scopes = scopes | _key_scopes(taken.keys.get(table.name, ()), table.scope)
         return _Plan(table, prior, scopes=scopes)
 
     async def _write_locked(
@@ -1037,7 +1200,10 @@ class CopyCheckpoints:
         taken: _Taken | None = None
         kind = "incremental" if self._incremental() else "full"
         try:
-            async with read() as (state, stamp, marks):
+            async with read() as (state, stamp, pinned):
+                # the walk's marks, never the data's: a restart walks the log from them, and a quiet table's is kept
+                # inside the log's retention where its newest record may have left it (HeldMarks' why, 2026-12-15)
+                marks = pinned.resume if isinstance(pinned, HeldMarks) else pinned
                 if stamp is None:
                     _writes().labels(kind=kind, outcome="skipped").inc()
                     return None
@@ -1200,7 +1366,7 @@ class CopyCheckpoints:
         return tuple(part for scope in order for part in [*kept, *fresh] if (part[1] or "") == scope)
 
     def _refuse_unscoped(self, table: FollowedTable, parts: Sequence[tuple[str, str | None, int]]) -> None:
-        """a table with no scope must fit one part, which a write patches by key.
+        """a table with no scope must fit one part, which a write patches by key; one kept across scopes its bound too.
 
         :raises ValueError: when it does not
         """
@@ -1208,6 +1374,12 @@ class CopyCheckpoints:
             raise ValueError(
                 f"{table.name} holds {sum(p[2] for p in parts)} rows, over the {self._part_rows} one part holds, and "
                 "declares no scope: give it the scope its rows belong to (FollowedTable.scope)"
+            )
+        rows = sum(p[2] for p in parts)
+        if table.across_scopes is not None and rows > table.across_scopes:
+            raise ValueError(
+                f"{table.name} holds {rows} rows, over the {table.across_scopes} it is kept across scopes at "
+                "(FollowedTable.across_scopes): raise its bound, or give it a scope"
             )
 
     async def _patch(

@@ -6,11 +6,16 @@ from typing import TYPE_CHECKING, Any
 
 from threetears.nats.errors import KvError
 
+# re-exported: a package whose dependency pin names core but not interfaces (3tears-scrape) mixes it in from here
+from threetears.interfaces.errors import PicklesWhole
+
 if TYPE_CHECKING:
     from threetears.core.utils.write_ledger import LostAdvance
 
 __all__ = [
+    "PicklesWhole",
     "ChangeLogKeyRefusedError",
+    "ChangeRecordTooLargeError",
     "CommittedEpochHeldError",
     "ConcurrentModificationError",
     "RestoreTooLargeError",
@@ -18,6 +23,7 @@ __all__ = [
     "DataLayerUnavailableError",
     "DataVersionNotReadyError",
     "DataVersionSupersededError",
+    "FilelessResetError",
     "GenerationNotCommittedError",
     "L2LostError",
     "GenerationUnavailableError",
@@ -26,9 +32,11 @@ __all__ = [
     "L2WriteRefusedError",
     "LoadCountMismatchError",
     "LoadFilesBusyError",
+    "LoadPrefixesTooLargeError",
     "L2ScopeError",
     "L2ScopeNotConfiguredError",
     "SchemaTenantUnknownError",
+    "SplitTenancyError",
 ]
 
 
@@ -41,7 +49,7 @@ class GenerationUnavailableError(Exception):
     """
 
 
-class ChangeLogKeyRefusedError(GenerationUnavailableError):
+class ChangeLogKeyRefusedError(PicklesWhole, GenerationUnavailableError):
     """Raised when a pod's tenants cannot read a table's change-log keys: a wiring error, not an outage.
 
     The pod's reader names no key for the table (a pod of no schema asked for a schema table), or the broker
@@ -75,7 +83,48 @@ class ChangeLogKeyRefusedError(GenerationUnavailableError):
         self.tenants = tenants
 
 
-class CommittedEpochHeldError(GenerationUnavailableError):
+class ChangeRecordTooLargeError(PicklesWhole, GenerationUnavailableError):
+    """Raised when a change-log record would be past the record bound even after the writer's splitting, or the log
+    refused it for its size.
+
+    A commit's rows and a whole-table change's prefixes are split into records that each fit
+    (``epoch_change.changed_row_runs``, ``changed_prefix_runs``); what is left past the bound (one row or one prefix
+    alone too large, or a built record past it) no record can hold. It is refused before anything of the commit is
+    appended, and counted (``threetears_change_log_records_refused_total``, by table): never cut short, never recorded
+    as a whole-table change instead. A :class:`GenerationUnavailableError`, as the refusal always was, so every caller
+    catching that still catches it.
+
+    A record whose rows carry their values (an L2-first commit) is not held to the record bound: it is the commit
+    itself, stored whole. The log's own size refusal of it (``KvValueTooLargeError`` at the append) is this error
+    too, counted on the same counter, with the log's limit as :attr:`limit`.
+
+    :ivar table: the table
+    :ivar size: the bytes the record (or the row or prefix alone) would take
+    :ivar limit: the bytes it may take; ``None`` when the log refused it without saying its limit (a stream's
+        ``max_msg_size``)
+    """
+
+    def __init__(self, message: str, *, table: str, size: int, limit: int | None) -> None:
+        """record what was refused.
+
+        :param message: what was refused, with its size and the limit
+        :ptype message: str
+        :param table: the table
+        :ptype table: str
+        :param size: the bytes it would take
+        :ptype size: int
+        :param limit: the bytes it may take; ``None`` when the log did not say
+        :ptype limit: int | None
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.table = table
+        self.size = size
+        self.limit = limit
+
+
+class CommittedEpochHeldError(PicklesWhole, GenerationUnavailableError):
     """Raised when a write committed to L3 and its epoch advance failed, and the process's writer ledger now holds
     that advance (:meth:`~threetears.core.utils.write_ledger.WriteLedger.lost_advance`) and retries it until it lands.
 
@@ -140,6 +189,48 @@ class SchemaTenantUnknownError(GenerationUnavailableError):
     """
 
 
+class SplitTenancyError(TypeError):
+    """Raised at class definition when a collection class's tenancy and its ``TableSchema``'s would key one table's
+    changes two ways.
+
+    The class's tenancy is what its pod's reader picks the table's keys by (``PodTenants.keys_for``) and what its live
+    writes are keyed by. The schema's is what its DDL writes into the table's restore declaration, which the log
+    restore and lost-write recovery key the table's changes by (``table_restore``). The class takes the schema's when
+    it declares none; a class that declares one the schema contradicts, or that declares one alone over a table
+    carrying an epoch whose restored records its own reader would never read (``TENANT_BY_SCHEMA`` over a schema
+    declaring none: restored on ``_all``, read under ``s-<schema>``), is refused here, before anything is keyed.
+    """
+
+
+class FilelessResetError(PicklesWhole, Exception):
+    """Raised when a writer folding a table's delta files meets a whole-table reset record that names no file.
+
+    Every reset names its file since this release: a writer's own reset its change file (the clear, then its rows), the
+    hub's an owed file its owner writes. A record naming neither cannot be folded, and the old answer (rebuild the
+    table from L3 at the writer's start) is deleted (owner, 2026-12-03): the writer's start fails with this error,
+    counted (``delta_fold_fileless_resets_total``), nothing folded past the record and nothing read from L3.
+
+    :ivar table: the table
+    :ivar position: the record's generation token, its position in the epoch log
+    """
+
+    def __init__(self, message: str, *, table: str, position: str) -> None:
+        """record what was met.
+
+        :param message: what was met and why it is refused
+        :ptype message: str
+        :param table: the table
+        :ptype table: str
+        :param position: the record's generation token
+        :ptype position: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.table = table
+        self.position = position
+
+
 class GenerationNotCommittedError(GenerationUnavailableError):
     """Raised when a generation is asked for a commit that did not land.
 
@@ -159,7 +250,7 @@ class L2WriteRefusedError(KvError):
     """
 
 
-class ConcurrentModificationError(Exception):
+class ConcurrentModificationError(PicklesWhole, Exception):
     """Raised when optimistic locking detects a concurrent modification."""
 
     def __init__(self, table_name: str, entity_id: Any, expected_timestamp: Any) -> None:
@@ -189,7 +280,7 @@ class LoadFilesBusyError(DataLayerUnavailableError):
     """
 
 
-class LoadCountMismatchError(DataLayerUnavailableError):
+class LoadCountMismatchError(PicklesWhole, DataLayerUnavailableError):
     """Raised when the broker answers a load request a success whose rows are not its files' rows.
 
     Carries each file's count, the declared and the committed, so a caller can tell the files that landed whole from
@@ -224,6 +315,46 @@ class LoadCountMismatchError(DataLayerUnavailableError):
         )
 
 
+class LoadPrefixesTooLargeError(PicklesWhole, ValueError):
+    """Raised when a load of a table that opts in to delta files names key prefixes past what one change record of it
+    holds (``epoch_change.LOAD_KEY_PREFIXES_MAX_BYTES``): NOTHING WAS SENT.
+
+    The hub's broker records a load naming more by its constants, dropping its prefixes, and checks the bound with the
+    copy prefixes only on the load's last request, after the others committed. For a table whose copies read each
+    change from its delta file, a stopped load recorded that way names no file: a hole no copy can fill. So the pod
+    refuses the load before its first request, and the caller names fewer, wider prefixes. A :class:`ValueError`, as
+    every other refusal of a load's arguments is.
+
+    :ivar table: the table
+    :ivar size: the bytes the load's prefixes take, measured as the broker measures them
+        (``epoch_change.key_prefixes_bytes``)
+    :ivar limit: the bytes they may take
+    :ivar prefixes: how many prefixes the load named, each once
+    """
+
+    def __init__(self, message: str, *, table: str, size: int, limit: int, prefixes: int) -> None:
+        """record what was refused.
+
+        :param message: what was refused, its size, the bound and what to do
+        :ptype message: str
+        :param table: the table
+        :ptype table: str
+        :param size: the bytes the prefixes take
+        :ptype size: int
+        :param limit: the bytes they may take
+        :ptype limit: int
+        :param prefixes: how many prefixes the load named
+        :ptype prefixes: int
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.table = table
+        self.size = size
+        self.limit = limit
+        self.prefixes = prefixes
+
+
 class DataVersionSupersededError(DataLayerUnavailableError):
     """Raised when the broker refuses a pod whose data version is older than its space's target.
 
@@ -253,7 +384,7 @@ class DataVersionNotReadyError(DataLayerUnavailableError):
     """
 
 
-class L2EpochRegressedError(RuntimeError):
+class L2EpochRegressedError(PicklesWhole, RuntimeError):
     """Raised when L3 holds a row ordered after anything the current L2 bucket can write.
 
     A compare-and-swap write is stored in L3 with the creation time of the L2 stream it won in,
@@ -316,7 +447,7 @@ class InvalidL2ScopeError(L2ScopeError):
     """
 
 
-class CorruptCacheEntry(Exception):
+class CorruptCacheEntry(PicklesWhole, Exception):
     """Raised when an L2 value cannot be decoded back into the types it claims to hold.
 
     Deliberately NOT a data-layer outage and not a caller error. L2 is a cache: an entry that

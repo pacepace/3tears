@@ -22,6 +22,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from prometheus_client import REGISTRY
 
 from packages.core.tests.unit.collections import copy_query_jobs
 from threetears.core.collections.copy_queries import (
@@ -32,7 +33,9 @@ from threetears.core.collections.copy_queries import (
     QueryWorkerDied,
     query_workers,
 )
+from threetears.core.collections.copy_parts import PartRule
 from threetears.core.shared_arrow import SharedArrowStore, read_version
+from threetears.core.testing.published_copy import publish_in_parts
 
 _STATES = pa.array(["AZ", "GA", "NC", "PA", "VA"], pa.string())
 
@@ -63,9 +66,14 @@ def _rows(count: int, seed: int) -> pa.Table:
     )
 
 
+#: the copy's rule for ``results``: a part a state, keyed by its three key columns, as the copy's backend cuts it
+_RULES = {"results": PartRule("results", ("state", "office_key", "candidate_id"), scope_column="state")}
+
+
 async def _publish(store: SharedArrowStore, version: str, rows: pa.Table) -> None:
+    """``rows`` published as the copy's backend holds them: cut by state, each part in key order and saying so."""
     located = pa.table({"office_key": rows["office_key"], "state": rows["state"]})
-    await asyncio.to_thread(store.publish, version, {"results": rows, f"{_LOCATED}results": located})
+    await asyncio.to_thread(publish_in_parts, store, version, {"results": rows, f"{_LOCATED}results": located}, _RULES)
 
 
 def _in_process(store: SharedArrowStore, version: str, sql: str, binds: list[Any], **tables: pa.Table) -> pa.Table:
@@ -196,6 +204,22 @@ class TestAQueryRunsInAWorker:
             await queries.run(f'SELECT * FROM "{_LOCATED}results"')
         with pytest.raises(KeyError):
             await queries.run_named("not declared")
+
+    async def test_a_record_of_recent_deletes_is_no_view(self, tmp_path: Path) -> None:
+        """a delta-file table's record of recent deletes (``SharedCopyBackend(records=)``) is 3tears' own, beside the
+        table like its locator: product SQL never sees it."""
+        store = SharedArrowStore(tmp_path / "shm-record", max_bytes=1 << 28)
+        rows = _rows(100, 3)
+        record = pa.table({"_3tears_bucket": pa.array([1], pa.int64()), "_3tears_stamp": pa.array([5], pa.int64())})
+        await asyncio.to_thread(publish_in_parts, store, "c-0", {"results": rows, "__record__results": record}, _RULES)
+        pool = CopyQueries(store, workers=1)
+        try:
+            answer = await pool.run("SELECT count(*) AS n FROM results")
+            assert (await _answer(answer)).column("n").to_pylist() == [100]
+            with pytest.raises(duckdb.CatalogException):
+                await pool.run('SELECT * FROM "__record__results"')
+        finally:
+            await pool.close()
 
     async def test_rows_go_as_a_table_never_as_binds(self, queries: CopyQueries) -> None:
         with pytest.raises(ValueError, match="hand rows as a table"):
@@ -451,6 +475,16 @@ class TestKeyedLookups:
             await queries.lookup("absent", _keys(count), _KEY, **_WHOLE)
         with pytest.raises(KeyError):
             await queries.lookup("results", _keys(count).select(["state"]), _KEY, **_WHOLE)
+
+    async def test_a_refused_lookup_is_counted_once_by_why(self, queries: CopyQueries) -> None:
+        """Flips if a lookup the worker refuses is not counted in ``copy_lookup_failures_total`` by its why, is counted
+        more than once, or a lookup refused before it reaches a worker (its keys lacking a key column) is counted."""
+        before = REGISTRY.get_sample_value("copy_lookup_failures_total", {"why": "lookup"}) or 0.0
+        with pytest.raises(LookupError, match="no table"):
+            await queries.lookup("absent", _keys(1), _KEY)
+        with pytest.raises(KeyError):
+            await queries.lookup("results", _keys(1).select(["state"]), _KEY)
+        assert (REGISTRY.get_sample_value("copy_lookup_failures_total", {"why": "lookup"}) or 0.0) - before == 1
 
     async def test_a_lookup_in_a_worker_crosses_as_arrow(self, queries: CopyQueries) -> None:
         await _worker_pid(queries)

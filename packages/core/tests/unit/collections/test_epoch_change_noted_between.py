@@ -15,12 +15,15 @@ import pytest
 from pydantic import BaseModel
 
 from threetears.core.collections.epoch_change import (
+    OWED_KEYS,
     ChangedRow,
     EpochChange,
     advance_recording,
     epoch_change_body,
+    owed_delta_file_name,
     read_epoch_change_body,
 )
+from threetears.core.collections.epoch_reads import epoch_range
 
 _SINCE = datetime(2026, 11, 3, 20, 0, tzinfo=UTC)
 _BRACKET = (_SINCE, _SINCE + timedelta(seconds=3))
@@ -164,3 +167,43 @@ class TestARestoredRecordSaysSo:
         stored = body[:-1] + b',"restored":true}'
         record = read_epoch_change_body(stored, "lsf_runs", "inc:7")
         assert not record.restored and record.delta_file == "lsf_runs/w1.arrow"
+
+    @pytest.mark.parametrize("kind", ["keys-only", "owed"])
+    def test_restored_stored_beside_a_keys_only_or_owed_file_is_read_as_not_restored(self, kind: str) -> None:
+        """Flips if ``restored`` stored beside a keys-only or an owed file (a restored record names no file, and is
+        never offered to an owner) makes the record malformed (every reader then stops on it) or reads as restored:
+        it reads as not restored, its file kept, as beside a load's own file."""
+        named: dict[str, Any] = (
+            {"keys_delta_file": "lsf_runs/w1.arrow"}
+            if kind == "keys-only"
+            else {"owed_delta_file": owed_delta_file_name("lsf_runs"), "owed_kind": OWED_KEYS}
+        )
+        s_min, s_max = epoch_range(_BRACKET)
+        body = epoch_change_body(
+            "lsf_runs", None, keys_unknown=True, noted_between=_BRACKET, s_min=s_min, s_max=s_max, **named
+        )
+        stored = body[:-1] + b',"restored":true}'
+        record = read_epoch_change_body(stored, "lsf_runs", "inc:7")
+        assert not record.restored and record.keys_unknown
+        assert record.delta_file == named.get("keys_delta_file", named.get("owed_delta_file"))
+
+    def test_restored_beside_an_owed_or_keys_only_file_is_refused_at_the_write(self) -> None:
+        """Flips if a restored record is written naming an owed or a keys-only file: a restored record is never
+        offered to an owner (owner's ruling 2026-12-08), so the write refuses it as the record refuses it."""
+        s_min, s_max = epoch_range(_BRACKET)
+        forms: list[dict[str, Any]] = [
+            {"owed_delta_file": owed_delta_file_name("lsf_runs"), "owed_kind": OWED_KEYS},
+            {"keys_delta_file": "lsf_runs/w1.arrow"},
+        ]
+        for named in forms:
+            with pytest.raises(ValueError, match="restored record"):
+                epoch_change_body(
+                    "lsf_runs",
+                    None,
+                    keys_unknown=True,
+                    noted_between=_BRACKET,
+                    s_min=s_min,
+                    s_max=s_max,
+                    restored=True,
+                    **named,
+                )

@@ -150,7 +150,7 @@ config = {"recursion_limit": recursion_limit_for(middleware=middleware)}
 
 The offload / catalog contracts (`ToolResultOffloader`, `ObjectCataloger`) are pure structural `Protocol`s exported from `threetears.langgraph.offload` / `threetears.langgraph.catalog`; a consumer injects a concrete implementation on `config["configurable"]` (e.g. `tool_result_offloader`, `object_cataloger`) without the package taking any dependency on the consumer's context store.
 
-See [`3tears/docs/prompt-caching.md`](../../docs/prompt-caching.md) for the full caching contract, summarization interaction, downstream wiring checklist, and a worked example.
+See [`3tears/docs/prompt-caching.md`](../../docs/prompt-caching.md) for what is cached, what is not, and which models it applies to.
 
 ## Streaming
 

@@ -414,10 +414,11 @@ def test_each_module_root_extras_lists_is_one_its_root_cannot_import_without(roo
 
 
 def test_the_probe_reports_a_root_that_fails_without_a_blocked_root() -> None:
-    """Non-vacuity: blocking pydantic, the base install's one dependency, fails every public root."""
+    """Non-vacuity: blocking pydantic fails every public root but ``storage``, whose stores hold plain mappings and
+    read only the schema modules that define no model."""
     from threetears.evals import PUBLIC_ROOTS
 
-    assert _failing_roots(["pydantic"]) == set(PUBLIC_ROOTS)
+    assert _failing_roots(["pydantic"]) == set(PUBLIC_ROOTS) - {"threetears.evals.storage"}
 
 
 def test_no_engine_module_names_the_first_host() -> None:

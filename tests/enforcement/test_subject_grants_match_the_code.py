@@ -289,6 +289,10 @@ def _receivers() -> dict[str, str | dict[Principal, tuple[str, ...]]]:
         "packages/core/src/threetears/core/collections/base.py::BaseCollection.watch_l2_write_generation": _ON_THE_INBOX,
         # the parked-writes doorbell is followed through the KV key watch, on the inbox
         "packages/core/src/threetears/core/coordination/parked_writes.py::ParkedWrites._watch": _ON_THE_INBOX,
+        # a cut's landed notes and claims are followed through the KV prefix watch, on the inbox
+        "packages/core/src/threetears/core/collections/landed_cuts.py::LandedFollow._follow": _ON_THE_INBOX,
+        # a set's hand-asked rewrite request is followed through the KV prefix watch, on the inbox
+        "packages/core/src/threetears/core/collections/rewrite_requests.py::RewriteFollow.run": _ON_THE_INBOX,
         "packages/epoch/src/threetears/epoch/listener.py::EpochListener.subscribe": {
             # hub gateway/service.py:660, the catalog epoch; the hub's mcp.rbac listener is ungated
             Principal.GATEWAY: (str(Subjects.gateway_catalog_epoch()),),
@@ -543,6 +547,18 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
                 "packages/nats/src/threetears/nats/cache_index_requests.py",
                 "Subjects.hub_cache_index_moved()",
                 str(Subjects.hub_cache_index_moved()),
+            ),
+            # a pod tells the hub it wrote an owed file of a bracket, so the hub lifts the file's cleanup hold
+            _here(
+                "packages/nats/src/threetears/nats/owed_file_requests.py",
+                "Subjects.hub_owed_file_written()",
+                str(Subjects.hub_owed_file_written()),
+            ),
+            # a pod asks the hub to remove from the change log the records its durable list of delta files holds
+            _here(
+                "packages/nats/src/threetears/nats/listed_record_requests.py",
+                "Subjects.hub_listed_records_remove()",
+                str(Subjects.hub_listed_records_remove()),
             ),
             _here(
                 "packages/agent/tools/src/threetears/agent/tools/object_resolver.py",

@@ -11,8 +11,8 @@ name: YugabyteDB nightly
 # integration) unless each grew a guard. A schedule runs this file as the default branch holds it, against the
 # default branch, so each matrix entry checks out its ref by name.
 #
-# The pool's cache stays on for these suites (scripts/ci-unit-pool.sh, THE YUGABYTEDB RUNS): a ref that has not
-# moved since the last night is served the result its tree already earned rather than run again.
+# Each night runs both suites whole for each ref, moved or not: .testament.toml declares them uncacheable, since their
+# services are outside the tree, so no result is ever served again.
 
 on:
   schedule:

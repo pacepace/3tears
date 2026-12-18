@@ -279,7 +279,12 @@ def merged_wait(waiting: FullWait | None, new: FullWait, *, keep: bool) -> FullW
     A wait that keeps what was heard (``keep``: a lost or covered file's, a refused partition's: the table was not
     replaced) waits for a full covering both: the states of each, or the whole table once either's are not known; the
     keys a wait past the held cap forgot still to be named while the union is known; the lost log's incarnation, which a
-    full must be under; and the higher bar of the two, never lowered (a full past it is past the other's). A wait that
+    full must be under; and the higher bar of the two, never lowered (a full past it is past the other's). Bars under
+    two incarnations are compared through the incarnation the joined wait keeps: a standing bar under it (a token of
+    the new log) stays the bar when the wait heard has a bar under another (a token of the lost log), since any full of
+    the new log meets the lost log's token, while the standing one still needs a full past it. Why (2026-12-05): taking
+    the heard bar there dropped the bar to one any full of the new log meets, so a full from before the standing bar was
+    taken, whichever of the two waits was merged later. A wait that
     forgets what was heard (a reset, a schema change, a wait past the held cap) waits for its own bar, as it did: what
     the copy waited for before was of what it forgot. Its states join those of the wait standing (the whole table when
     either's are not known), and the keys either still has to name are named together.
@@ -312,6 +317,26 @@ def merged_wait(waiting: FullWait | None, new: FullWait, *, keep: bool) -> FullW
             # the full it waits for already holds the newer epoch: the bar is never lowered. Its why is the newest
             # heard (a lost file the writer then answered covered waits as ``file_covered``), said in the status
             return replace(waiting, why=new.why, scopes=reach, judge=judge, reasons=reasons)
+        if (
+            have is not None
+            and now is not None
+            and incarnation is not None
+            and have[0] == incarnation
+            and now[0] != incarnation
+        ):
+            # the standing bar is of the new log, the heard one of the lost log: any full of the new log meets the lost
+            # log's token, so the standing bar stays, never lowered to one any full meets (2026-12-05)
+            return replace(
+                new,
+                token=waiting.token,
+                inclusive=waiting.inclusive,
+                scopes=reach,
+                judge=judge,
+                incarnation=incarnation,
+                reasons=reasons,
+                reloaded=waiting.reloaded,
+                reloaded_floor=waiting.reloaded_floor,
+            )
     # the groups the standing wait already swapped in stay swapped in: the table was not replaced, so their parts still
     # hold what they held, and a file wait spanning them and the states left still ends once the last group lands. A
     # forgetting wait (above) drops them: it ends every file wait itself

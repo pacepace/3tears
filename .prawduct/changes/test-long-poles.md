@@ -20,7 +20,7 @@ child, its start and its unix socket are never cacheable.
 
 ### The copy follower and its held-cap tests (evals line)
 On the evals line, where that code lives until the evals merge into develop: a take's listed keys and an older
-writer's large record are made into Arrow off the event loop (a small record stays on the loop); the copy follower's
+writer's large record are made into Arrow off the event loop; the copy follower's
 100,000-key tests page as the copy does by default; the held-cap tests run at a twentieth of the copy's cap, scale the
 heard-inline bound with it, and stop their kept followers.
 

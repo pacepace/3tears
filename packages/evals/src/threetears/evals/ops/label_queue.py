@@ -43,7 +43,7 @@ from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
 from threetears.evals.kernel.unit_rubric import unit_score
-from threetears.evals.ops.blind_reads import FIND_BLIND_READ, blind_read_answer
+from threetears.evals.ops.blind_reads import FIND_BLIND_READ, record_blind_answer
 from threetears.evals.ops.runs import attested_person
 from threetears.evals.run.blind_review import answer_score
 from threetears.evals.run.ratings import rate_result, rate_unit
@@ -123,8 +123,8 @@ class LabelQueue(EvalBaseModel):
     )
     order: Literal["judge_disagreement", "drawn_order"] = Field(
         description="judge_disagreement: the outputs the judges' readings disagree on most come first (an output "
-        "read once comes after every one read twice or more). drawn_order: a blind read's own random order, whose "
-        "every prefix is a random sample."
+        "read once comes after every one read twice or more). drawn_order: a blind read's own random order, of "
+        "which a person who answers from the top of their own queue (rater) answers a random sample."
     )
     instructions: str = Field(description="What the page tells the person, in one paragraph.")
     items: list[LabelItem]
@@ -158,6 +158,10 @@ class LabelRecorded(EvalBaseModel):
     recorded: Literal["rating", "blind_read_answer"] = Field(
         description="rating: written now as a rating of the output. blind_read_answer: kept on the blind read, and "
         "written as ratings when the read closes."
+    )
+    rater: str = Field(
+        description="Whose label it is, by the host's own name for them: what a blind read's answers hold, and what "
+        "label_queue_list takes as rater for this person's queue."
     )
     replaced: bool | None = Field(
         description="rating: whether it replaced the same person's earlier label of the same output, of the same "
@@ -298,6 +302,7 @@ def label_queue_list(
     campaign_id: str | None = None,
     run_ids: Sequence[str] | None = None,
     read_id: str | None = None,
+    rater: str | None = None,
     criteria: Sequence[str] | None = None,
     limit: int = 20,
     offset: int = 0,
@@ -309,12 +314,17 @@ def label_queue_list(
     :param campaign_id: A campaign, whose runs' judged outputs are queued; or None.
     :param run_ids: Runs, whose judged outputs are queued; or None.
     :param read_id: A blind read, whose items are queued in its drawn order; or None.
+    :param rater: Of a blind read, whose queue to serve, as their answers name them (``LabelRecorded.rater``): only the items they answered have
+        left it, so each person works down the whole drawn order and their answers are a random sample of it. None
+        leaves out what anyone answered: with one person labelling it is their own queue, and with several it shares the
+        items out, so only the first person's answers are a random sample.
     :param criteria: Of judged outputs, only these criteria, by name; None for every criterion they were judged on.
     :param limit: The most items the page holds.
     :param offset: The first item it holds. A labelled item leaves the queue, so a session reads the first page again
         after each label rather than walking offsets.
     :return: The page.
-    :raises ValidationFailedError: Not exactly one source; criteria named of a blind read, or worded for no run.
+    :raises ValidationFailedError: Not exactly one source; criteria named of a blind read, or worded for no run; a
+        rater named of judged outputs.
     :raises NotFoundError: The campaign, a run or the read is not stored.
     :raises ConflictError: The read is closed.
     """
@@ -325,7 +335,9 @@ def label_queue_list(
                 "a blind read asks the criteria it was drawn with", remedy="leave criteria out of a blind read's queue"
             )
         read = _read(host, read_id, scope_id)
-        answered = {answer.item for answer in read.answers if answer.made_by == "person"}
+        answered = {
+            answer.item for answer in read.answers if answer.made_by == "person" and rater in (None, answer.rater)
+        }
         sheet = blind_sheet(read, label_keys=False)
         items = [
             LabelItem(
@@ -349,6 +361,11 @@ def label_queue_list(
             measured=None,
             labelled={"person": len(answered)} if answered else {},
             excluded={},
+        )
+    if rater is not None:
+        raise ValidationFailedError(
+            "a judged output takes one person's label, and then leaves the queue for everyone",
+            remedy="leave rater out of a judged queue; it names whose queue of a blind read to serve",
         )
     population = _judged_population(host, scope_id, campaign_id, run_ids, criteria)
     return _page(
@@ -515,7 +532,7 @@ def label_queue_rate(
                 "a blind read's answers are a person's or its declared model's, so it takes no confirmed draft",
                 remedy="give the person's own answer, or label the output on a judged queue (campaign_id, run_ids)",
             )
-        blind_read_answer(
+        canonical, _ = record_blind_answer(
             host,
             read_id,
             scope_id,
@@ -529,7 +546,9 @@ def label_queue_rate(
             operation=LABEL_QUEUE_RATE_ACTION,
         )
         log.info("eval.label_queue_rate read=%s item=%s collected_by=%s", read_id, handle, collected_by)
-        return LabelRecorded(handle=handle, labelled_by="person", recorded="blind_read_answer", replaced=None)
+        return LabelRecorded(
+            handle=handle, labelled_by="person", recorded="blind_read_answer", rater=canonical, replaced=None
+        )
     canonical = attested_person(
         host,
         scope_id=scope_id,
@@ -577,7 +596,9 @@ def label_queue_rate(
             for held in host.storage.query_unit_ratings(scope_id, result_id=result.id)
         )
         rating = rate_unit(host.storage, unit=unit, **label)
-    return LabelRecorded(handle=handle, labelled_by=rating.labelled_by, recorded="rating", replaced=prior)
+    return LabelRecorded(
+        handle=handle, labelled_by=rating.labelled_by, recorded="rating", rater=canonical, replaced=prior
+    )
 
 
 __all__ = [

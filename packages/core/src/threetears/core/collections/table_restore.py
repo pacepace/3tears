@@ -64,7 +64,7 @@ from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
 from threetears.core.ddl.tenant_moves import key_text_sql
 from threetears.core.keyed import AnyOf, Fragment, Sort, keyset_page, keyset_rows
 from threetears.core.sql_fragments import quote_identifier
-from threetears.core.tenancy import Tenancy, column_tenant_sql, schema_tenant, value_tenant
+from threetears.core.tenancy import Tenancy, column_tenant_sql, record_tenant
 from threetears.observe import get_logger
 
 __all__ = [
@@ -315,11 +315,11 @@ def tenant_value_sql(table: RestoredTable) -> str:
     :rtype: str
     """
     tenancy = table.tenancy
-    if tenancy.kind == "schema":
-        return f"{_literal(schema_tenant(table.schema))}::text"
-    if tenancy.kind != "column":
-        return "NULL::text"
-    return column_tenant_sql(str(tenancy.column))
+    if tenancy.kind == "column":
+        # record_tenant's column branch, row by row: its SQL twin
+        return column_tenant_sql(str(tenancy.column))
+    tenant = record_tenant(table.schema, tenancy)
+    return "NULL::text" if tenant is None else f"{_literal(tenant)}::text"
 
 
 def moved_tenant_sql(table: StampedTable) -> str:
@@ -351,14 +351,15 @@ def moves_relation(table: StampedTable) -> str:
 
 def _whole_tenant(table: RestoredTable) -> str | None:
     """the tenant a change of all of ``table`` is heard under: its schema's, or ``_all`` (``None``) for a column tenancy
-    (every tenant's) and an undeclared one.
+    (every tenant's) and an undeclared one. The one rule (:func:`~threetears.core.tenancy.record_tenant`), for a change
+    of no one row, so the key is the one its owner's reader reads.
 
     :param table: the table
     :ptype table: RestoredTable
     :return: the tenant token
     :rtype: str | None
     """
-    return schema_tenant(table.schema) if table.tenancy.kind == "schema" else None
+    return record_tenant(table.schema, table.tenancy)
 
 
 async def _newest_reset(pool: Any, table: RestoredTable, floor: int, ceiling: int | None = None) -> int | None:
@@ -407,7 +408,12 @@ def _reset_change(table: RestoredTable, floor: int) -> NotedChange:
     :rtype: NotedChange
     """
     return NotedChange(
-        table=table.table, tenant=_whole_tenant(table), whole_table=True, reason=RESET_REASON, s_min=floor
+        table=table.table,
+        tenant=_whole_tenant(table),
+        whole_table=True,
+        reason=RESET_REASON,
+        s_min=floor,
+        declared=table,
     )
 
 
@@ -471,12 +477,8 @@ async def run_marker_changes(
     for row in rows:
         parts = str(row["prefix"]).split(_PREFIX_SEPARATOR)
         named = dict(zip(table.keys, parts, strict=False))
-        if tenancy.kind == "schema":
-            tenant: str | None = schema_tenant(table.schema)
-        elif tenancy.kind == "column" and str(tenancy.column) in named:
-            tenant = value_tenant(named[str(tenancy.column)])
-        else:
-            tenant = None
+        # a column table's run names its tenant when its prefix holds the tenant column; else it is no one row's
+        tenant = record_tenant(table.schema, tenancy, named.get(str(tenancy.column)) if tenancy.column else None)
         held = prefixes.setdefault(tenant, {})
         key = tuple(named.items())
         held[key] = max(held.get(key, 0), int(row["epoch"]))
@@ -487,6 +489,7 @@ async def run_marker_changes(
             whole_table=True,
             prefixes=tuple(dict(prefix) for prefix in held),
             s_min=floor,
+            declared=table,
             prefix_epochs=tuple(held.values()),
         )
         for tenant, held in prefixes.items()

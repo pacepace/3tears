@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import ctypes
 import faulthandler
+import gc
 import multiprocessing
 import multiprocessing.context
 import os
@@ -223,6 +224,36 @@ def start_pool_worker(
             "process worker keeps its priority: it cannot be lowered further",
             extra={"extra_data": {"niceness": os.getpriority(os.PRIO_PROCESS, 0), "error": str(error)}},
         )
+
+
+def freeze_start_heap() -> None:
+    """leave what a pool worker holds at the end of its start out of the collector: its young generation collected,
+    then the rest frozen (``gc.freeze``), so a full collection walks only what its jobs made. The last step of every
+    pool worker's start, after its pool's initializer (``shared_arrow._worker_start``,
+    ``process_workers._worker_start``).
+
+    Why (2026-12-13): a shared Arrow worker runs a full collection after a job that grew it past its last release, before
+    the job's value goes back (``shared_arrow._release_private``, run inside the job's call: a worker past its bound is
+    judged by what it holds after it, which goes back with the value, and the executor has no step after the answer).
+    A hub broker worker held ~755,000 tracked objects from the preloaded fork server, none frozen: that collection took
+    115-146 ms on an M4 laptop where the job's own work took 35-45 ms, so a 12 MB copy came back in 165-225 ms
+    (3.3-6.1x its bare copy, against a 2x bar); frozen, 1.5-1.8x. In ``test_shared_arrow_worker_start_heap`` (a worker
+    holding 755,000 objects from its initializer, M4 laptop) the same job with a release answered in 114-116 ms against
+    14-16 ms without (7.5-7.9x); frozen, 13.8-14.9 ms against 13.9-15.4 ms (1.0x). The young collection first lets the
+    start's short-lived cycles go rather than keep them, and walks only that generation, as the SDK's
+    ``settle_before_serving`` settles a pod before it serves.
+
+    Never unfrozen, and safe so: what a worker's start made is held for its life (modules, its initializer's state),
+    and a cycle of it that is garbage stays until the worker ends, once per worker. Every pool's worker is forked by
+    the fork server and ends by ``os._exit`` (``shared_arrow._say_goodbye``'s why), so no interpreter shutdown runs
+    the collector over the frozen heap: a test session's shutdown with a frozen heap aborted where DuckDB was loaded
+    (``threetears.core.testing.loop_stall``'s "Unfrozen before the interpreter exits"), which a worker never runs.
+
+    :return: nothing
+    :rtype: None
+    """
+    gc.collect(0)
+    gc.freeze()
 
 
 def name_process(name: str) -> bool:
