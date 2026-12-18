@@ -2564,7 +2564,7 @@ class StandaloneTransport:
         here when the transport was given none). The cap counts both the
         received bytes (here, as they arrive) and the decoded ones (in the job,
         every coding handing on at most
-        :data:`~threetears.search.received.DECODE_PIECE` bytes at a time, counted
+        64 KiB (``received._DECODE_PIECE``) at a time, counted
         as each piece leaves the chain): that is what bounds a decompression
         bomb, stacked codings included. Bytes that do not decode are still read
         to their end, under the cap, and answered as what was received.

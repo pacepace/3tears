@@ -8,7 +8,7 @@ received chunks and plain values and answering plain values, which the transport
 (:class:`~threetears.search.workers.PageWorkers`), and the read itself stays on the loop. :func:`body_sha256` is the
 decoded body's fingerprint (:attr:`~threetears.search.contracts.FetchRecord.body_sha256`), for the same reason.
 
-**The cap still bounds a decompression bomb.** Every coding hands on at most :data:`DECODE_PIECE` bytes at a time, and
+**The cap still bounds a decompression bomb.** Every coding hands on at most :data:`_DECODE_PIECE` bytes at a time, and
 the decoded total is counted as each piece leaves the chain: past the cap, decoding stops and the answer says so,
 holding little more than the cap (stacked codings, ``gzip, gzip``, included).
 
@@ -23,7 +23,7 @@ import zlib
 from collections.abc import Iterator
 from typing import Final
 
-__all__ = ["DECODABLE_CODINGS", "DECODE_PIECE", "body_sha256", "received_body"]
+__all__ = ["DECODABLE_CODINGS", "body_sha256", "received_body"]
 
 #: The content codings the standalone transport decodes itself, and so the only ones it asks for
 #: (``Accept-Encoding``). ``br`` and ``zstd`` need codecs this package does not depend on; a server that sends one
@@ -38,7 +38,7 @@ class _Undecodable(Exception):
 #: The most bytes one coding step hands on at a time. A step never decodes a received chunk in one call: a few KiB
 #: of stacked codings (``gzip, gzip``) expand to gigabytes, so every step yields pieces of at most this size and the
 #: cap is counted after each piece that leaves the chain (SR-G5).
-DECODE_PIECE: Final[int] = 64 * 1024
+_DECODE_PIECE: Final[int] = 64 * 1024
 
 
 def _wbits(coding: str) -> int:
@@ -62,7 +62,7 @@ class _Inflater:
         self._inflate = zlib.decompressobj(_wbits(coding))
 
     def decode(self, chunk: bytes) -> Iterator[bytes]:
-        """Decode one chunk of the stream, in pieces of at most :data:`DECODE_PIECE` bytes.
+        """Decode one chunk of the stream, in pieces of at most :data:`_DECODE_PIECE` bytes.
 
         :param chunk: the next coded bytes
         :ptype chunk: bytes
@@ -77,7 +77,7 @@ class _Inflater:
                 if not data:
                     return
             try:
-                out = self._inflate.decompress(data, DECODE_PIECE)
+                out = self._inflate.decompress(data, _DECODE_PIECE)
             except zlib.error as exc:
                 if self._raw_fallback and not self._started:
                     # a "deflate" body sent without its zlib wrapper, as some servers do: read it as raw deflate
@@ -145,7 +145,7 @@ class _ContentDecoder:
 
         :param chunk: the received bytes
         :ptype chunk: bytes
-        :return: the decoded bytes, in pieces of at most :data:`DECODE_PIECE` (the received chunk itself when the
+        :return: the decoded bytes, in pieces of at most :data:`_DECODE_PIECE` (the received chunk itself when the
             response names no coding)
         :rtype: Iterator[bytes]
         :raises _Undecodable: when a coding does not decode
