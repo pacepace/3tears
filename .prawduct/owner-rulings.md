@@ -937,3 +937,8 @@ document, Discodon's included. Asked whether `nominated_by="criterion"` (a claim
 `WebBudget.nominate = "uncited"` sent to the web check) ships as core minor 15.39, a bounded exception under which a 15.38
 build refuses, by name, only a trace graded under the opt-in, or as a core major, the owner: "Minor 15.39". The exception
 covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say which read it is false for.
+
+**2026-12-18 (#1587: ask 1 before item 3).** Asked whether item 3 (an uncited claim the judge did not doubt is re-asked
+against its entity's key facts before the web decides it) is built before ask 1 (the undetermined share split by cause),
+the owner: "Yes" to keeping the order, ask 1 first. Item 3 bites only a keyed arm that opts in to `"uncited"`; Discodon's
+no-key arm is unblocked by ask 2, and its keyed arm stays on `"doubted"` until item 3 lands.
