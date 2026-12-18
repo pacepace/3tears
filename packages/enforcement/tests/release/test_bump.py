@@ -224,6 +224,109 @@ class TestRefusals:
         _refused(root, "release", "v0.1.0 is already tagged")
 
 
+#: a scratch repository's API-growth gate, named by ``growth-config = "gate.py:GATE"``.
+_GATE_FILE = """from pathlib import Path
+
+from threetears.enforcement.release import ApiGrowthConfig
+
+GATE = ApiGrowthConfig(
+    repo_root=Path(__file__).resolve().parent,
+    source_roots=("src/pkg",),
+    first_release=(0, 1, 0),
+    known_exports=(("src/pkg/api.py", "kept"),),
+    fail_between_releases=False,
+)
+"""
+
+
+def _gated_repo(make_repo: Callable[..., Path], exported_after_release: list[str]) -> Path:
+    """a repository with a growth gate, released at v0.1.0 exporting ``kept``, then *exported_after_release*.
+
+    :param make_repo: scratch repository factory
+    :ptype make_repo: Callable[..., Path]
+    :param exported_after_release: ``src/pkg/api.py``'s ``__all__`` committed after the tag
+    :ptype exported_after_release: list[str]
+    :return: the repository
+    :rtype: Path
+    """
+    root = make_repo()
+    with (root / "pyproject.toml").open("a") as pyproject:
+        pyproject.write('\n[tool.threetears-release]\ngrowth-config = "gate.py:GATE"\n')
+    (root / "gate.py").write_text(_GATE_FILE)
+    (root / ".gitignore").write_text("__pycache__/\n")
+    (root / "src/pkg").mkdir(parents=True)
+    (root / "src/pkg/api.py").write_text('__all__ = ["kept"]\nkept = 1\n')
+    commit_all(root, "release 0.1.0")
+    git(root, "tag", "-a", "v0.1.0", "-m", "v0.1.0")
+    (root / "src/pkg/api.py").write_text(
+        f"__all__ = {exported_after_release!r}\n" + "".join(f"{name} = 1\n" for name in exported_after_release)
+    )
+    commit_all(root, "work after the release")
+    # load the gate once, so the bytecode its import writes is in place before any snapshot is taken
+    assert main(["--root", str(root), "growth"]) == 0
+    return root
+
+
+class TestTheGrowthGateInTheBump:
+    """``patch`` consults the gate ``growth-config`` names; the other bumps do not need to."""
+
+    def test_a_patch_over_api_growth_is_refused(self, make_repo: Callable[..., Path]) -> None:
+        """
+        growth since the release that work PRs were not failed for must go out as a minor.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :return: nothing
+        :rtype: None
+        """
+        root = _gated_repo(make_repo, ["kept", "added"])
+        err = _refused(root, "patch", "the public API grew since v0.1.0")
+        assert "src/pkg/api.py: added" in err and "./scripts/bump-version.sh minor" in err
+
+    def test_a_minor_over_api_growth_proceeds(self, make_repo: Callable[..., Path]) -> None:
+        """
+        the remedy the refusal names works.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :return: nothing
+        :rtype: None
+        """
+        root = _gated_repo(make_repo, ["kept", "added"])
+        status, _, err = release(root, "minor")
+        assert status == 0, err
+        assert 'version = "0.2.0"' in (root / "pyproject.toml").read_text()
+
+    def test_a_patch_with_no_growth_proceeds(self, make_repo: Callable[..., Path]) -> None:
+        """
+        the gate refuses growth, not patches.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :return: nothing
+        :rtype: None
+        """
+        root = _gated_repo(make_repo, ["kept"])
+        status, _, err = release(root, "patch")
+        assert status == 0, err
+        assert 'version = "0.1.1"' in (root / "pyproject.toml").read_text()
+
+    def test_a_patch_while_the_gate_fails_is_refused(self, make_repo: Callable[..., Path]) -> None:
+        """
+        a gate that has stopped matching cannot vouch for a patch.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :return: nothing
+        :rtype: None
+        """
+        root = _gated_repo(make_repo, ["kept"])
+        (root / "gate.py").write_text(_GATE_FILE.replace('"kept"),)', '"missing"),)'))
+        commit_all(root, "an anchor the reader cannot see")
+        main(["--root", str(root), "growth"])
+        _refused(root, "patch", "no longer sees 'missing'")
+
+
 class TestBumps:
     """what a successful run writes."""
 

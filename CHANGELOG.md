@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### enforcement: the API-growth gate fails where a version is chosen, including at the tag
+
+**Fixed:** in a tag's own run the gate compared the release with its own tag, the highest one, so it could never
+find growth there. It now works out its state from git alone: `chosen` (the declared version is not the newest tag's:
+the bump PR, every PR after it until the tag), `release` (the tag `v<declared>` exists, its tree is `HEAD`'s and no
+source root differs: the tag's run, held against the newest tag below it) or `between` (the declared version is the
+newest tag's and the tree has moved on).
+
+**Added:** `api_growth_report(config)` returns an `ApiGrowthReport` (`state`, `baseline`, `findings`, `pending`);
+`api_growth_findings` is its `findings`. `ApiGrowthConfig(fail_between_releases=...)` (default `True`): `False` lists
+growth between releases as `pending` instead of failing on it. `[tool.threetears-release] growth-config =
+"<file>:<name>"` names the repository's gate configuration, loaded by `load_growth_config`;
+`threetears-release growth [--expect release]` runs it, and `patch` refuses pending growth or a failing gate.
+
+**Consumers:** a repository that sets nothing keeps today's gate, except that a tag's own run is now held against
+the release before it, so growth a patch release shipped fails there. 3tears sets `fail_between_releases=False`
+(owner ruling 2026-12-18): a work PR into develop no longer fails on API growth between releases, and the next bump
+must be a minor.
+
 ## v0.98.0 -- 2026-12-18
 
 ### tests: the timing guard refuses a seconds-scale bound tighter than the timeout on the work it timed

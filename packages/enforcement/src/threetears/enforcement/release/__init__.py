@@ -8,6 +8,8 @@ it. Those copies drifted and were re-synced by hand. They live here now:
 - :func:`api_growth_findings`, called from each repository's enforcement test
   with an :class:`ApiGrowthConfig` naming its source roots, first release,
   anchors and any extra surface extractors (:func:`http_routes`, or the repo's own);
+  :func:`api_growth_report` adds the state the gate worked out from git (a version
+  chosen, the release itself, or between releases) and the growth still pending;
 - :func:`untagged_checkout_findings`, which binds every CI job that runs the
   gate to a checkout that can see the release tags;
 - ``threetears-release`` (:func:`main`), which each repository's
@@ -19,8 +21,13 @@ from __future__ import annotations
 from threetears.enforcement.release.checkouts import untagged_checkout_findings
 from threetears.enforcement.release.bump import BUMP_KINDS, Refusal, next_version, run_release
 from threetears.enforcement.release.cli import main
-from threetears.enforcement.release.config import ConfigError, ReleaseConfig, load_release_config
-from threetears.enforcement.release.growth import ApiGrowthConfig, api_growth_findings
+from threetears.enforcement.release.config import ConfigError, ReleaseConfig, load_growth_config, load_release_config
+from threetears.enforcement.release.growth import (
+    ApiGrowthConfig,
+    ApiGrowthReport,
+    api_growth_findings,
+    api_growth_report,
+)
 from threetears.enforcement.release.lockstep import lockstep_mismatches, rewrite_lockstep_file, write_project_version
 from threetears.enforcement.release.notes import (
     KEEPACHANGELOG,
@@ -54,6 +61,7 @@ __all__ = [
     "KEEPACHANGELOG",
     "THREETEARS",
     "ApiGrowthConfig",
+    "ApiGrowthReport",
     "BaselineUnreadableError",
     "ChangelogStyle",
     "ConfigError",
@@ -65,9 +73,11 @@ __all__ = [
     "TreeSurface",
     "Version",
     "api_growth_findings",
+    "api_growth_report",
     "format_version",
     "http_routes",
     "is_private_module",
+    "load_growth_config",
     "load_release_config",
     "lockstep_mismatches",
     "main",

@@ -14,7 +14,7 @@ A bare `"3tears-observe"` in a `dependencies` list is a bug, not a shorthand.
 
 **This is a hard rule, not a style preference.** Unbounded siblings let pip resolve a mixed family: an install that builds clean and breaks at runtime, or a resolution failure that names the wrong package. Both real incidents are in [docs/releasing.md](docs/releasing.md).
 
-An intra-family API addition ships in a MINOR bump (`tests/enforcement/test_api_growth_requires_a_minor_bump.py`).
+An intra-family API addition ships in a MINOR bump (`tests/enforcement/test_api_growth_requires_a_minor_bump.py`). The gate fails wherever a version is chosen: the version-bump PR, every PR after the bump until the tag, and `release.yml`. Between releases it does not fail a work PR, and a work PR never picks a version (owner rulings 2026-10-19, 2026-12-18).
 
 **Consumers pin the whole family to one exact version too.** See the matching warning in `14-eng-ai-bot/CLAUDE.md`.
 

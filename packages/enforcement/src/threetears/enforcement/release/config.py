@@ -13,6 +13,12 @@ versions many members in lockstep -- 3tears -- names them::
     npm-lockstep-files = ["web/packages/*/package.json", "web/package-lock.json"]  # @3tears/* too
     notes = "CHANGELOG.md"
     notes-style = "3tears"                           # keepachangelog | 3tears | prawduct
+    growth-config = "tests/enforcement/test_api_growth_requires_a_minor_bump.py:API_GROWTH"
+
+``growth-config`` names the :class:`~threetears.enforcement.release.growth.ApiGrowthConfig`
+the repository's own API-growth test holds, as ``<repo-relative .py file>:<name>``, so
+``threetears-release growth`` and ``patch`` read the gate exactly as the test does, from
+one reviewed copy. Without it, ``growth`` cannot run and ``patch`` does not consult the gate.
 
 Every glob is matched with :meth:`pathlib.Path.glob`, so ``packages/*`` is one
 level deep and a nested deployable with its own version is not swept in.
@@ -20,11 +26,15 @@ level deep and a nested deployable with its own version is not swept in.
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-__all__ = ["NOTES_STYLES", "ConfigError", "ReleaseConfig", "load_release_config"]
+from threetears.enforcement.release.growth import ApiGrowthConfig
+
+__all__ = ["NOTES_STYLES", "ConfigError", "ReleaseConfig", "load_growth_config", "load_release_config"]
 
 #: every notes style a repository may name.
 NOTES_STYLES = frozenset({"keepachangelog", "3tears", "prawduct"})
@@ -40,6 +50,7 @@ _KEYS = frozenset(
         "notes",
         "notes-style",
         "command",
+        "growth-config",
     }
 )
 
@@ -74,6 +85,9 @@ class ReleaseConfig:
     :param npm_files: npm ``package.json`` and ``package-lock.json`` files whose own version (and
         the versions of the workspace packages a lock lists) carry the same version
     :ptype npm_files: tuple[str, ...]
+    :param growth_config: ``<repo-relative .py file>:<name>`` of the repository's API-growth
+        gate configuration, if it names one
+    :ptype growth_config: str | None
     """
 
     root: Path
@@ -86,6 +100,7 @@ class ReleaseConfig:
     notes_style: str
     command: str
     npm_files: tuple[str, ...] = ()
+    growth_config: str | None = None
 
     @property
     def version_files(self) -> tuple[str, ...]:
@@ -205,4 +220,45 @@ def load_release_config(root: Path) -> ReleaseConfig:
         notes_style=notes_style,
         command=_optional_string(table, "command") or "./scripts/bump-version.sh",
         npm_files=_globbed(root, _string_list(table, "npm-lockstep-files")),
+        growth_config=_optional_string(table, "growth-config"),
     )
+
+
+#: the module name a growth-config file is loaded under (a dataclass reads its module's namespace).
+_GROWTH_MODULE = "threetears_release_growth_config"
+
+
+def load_growth_config(config: ReleaseConfig) -> ApiGrowthConfig:
+    """the API-growth gate configuration ``growth-config`` names, loaded from its file.
+
+    The file is executed as a module: it is the repository's own reviewed test code, the one
+    copy of the gate's configuration. An error it raises while loading reaches the caller.
+
+    :param config: the repository's release configuration
+    :ptype config: ReleaseConfig
+    :return: the gate's configuration
+    :rtype: ApiGrowthConfig
+    :raises ConfigError: if no ``growth-config`` is set, its file is missing, it names no
+        :class:`ApiGrowthConfig`, or that configuration is for another repository
+    """
+    if config.growth_config is None:
+        raise ConfigError("[tool.threetears-release] growth-config is not set, so there is no API-growth gate to run")
+    file_part, separator, name = config.growth_config.rpartition(":")
+    path = config.root / file_part
+    if not separator or not name or not path.is_file():
+        raise ConfigError(
+            f"[tool.threetears-release] growth-config {config.growth_config!r} must be "
+            f"'<repo-relative .py file>:<name>' naming a file that exists"
+        )
+    spec = importlib.util.spec_from_file_location(_GROWTH_MODULE, path)
+    if spec is None or spec.loader is None:
+        raise ConfigError(f"growth-config: {file_part} cannot be loaded as a Python module")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[_GROWTH_MODULE] = module
+    spec.loader.exec_module(module)
+    loaded = getattr(module, name, None)
+    if not isinstance(loaded, ApiGrowthConfig):
+        raise ConfigError(f"growth-config: {file_part} has no ApiGrowthConfig named {name}")
+    if loaded.repo_root.resolve() != config.root.resolve():
+        raise ConfigError(f"growth-config: {file_part}:{name} is the gate of {loaded.repo_root}, not of {config.root}")
+    return loaded

@@ -30,7 +30,21 @@ version is bumped, that test names every bound to move. Consumers pin the whole 
 exact version too -- see the matching warning in `14-eng-ai-bot/CLAUDE.md`.
 
 An intra-family API addition ships in a MINOR bump
-(`tests/enforcement/test_api_growth_requires_a_minor_bump.py`).
+(`tests/enforcement/test_api_growth_requires_a_minor_bump.py`). The gate fails wherever a version is
+chosen, and works out where it stands from git alone:
+
+- **A version is chosen** (the declared version is not the newest tag's): the version-bump PR, every
+  PR after the bump until the tag, and a hotfix. Growth since the newest tag on the same minor line
+  fails.
+- **The release itself** (the tag `v<declared>` exists and its tree is `HEAD`'s): the tag's own run
+  in `release.yml`, held against the newest tag *below* it, since comparing a release with its own
+  tag could never find anything.
+- **Between releases** (the declared version is the newest tag's and the tree has moved on): work
+  PRs into `develop`. Growth here does not fail: no version is chosen, and a work PR never picks one
+  (owner rulings 2026-10-19 and 2026-12-18). It is listed instead, and the next bump answers for it.
+
+`./scripts/bump-version.sh growth` prints the state, the baseline tag and any growth still pending,
+and exits 1 on a finding; `growth --expect release` also exits 1 unless the state is the release.
 
 ## Cutting a release
 
@@ -38,7 +52,8 @@ An intra-family API addition ships in a MINOR bump
    everything else. It moves every lockstep location listed in the root pyproject's
    `[tool.threetears-release]`, moves `## Unreleased` in `CHANGELOG.md` under
    `## vX.Y.Z -- <today>`, and relocks. It refuses a bump from an untagged version, a version
-   whose tag exists, and a release with no notes. The logic is `threetears-release`, in
+   whose tag exists, a release with no notes, and a `patch` over public API added since the
+   release (the growth the gate lists between releases) or while the gate fails: run `minor`. The logic is `threetears-release`, in
    `threetears.enforcement.release`, the one copy every aibots repo runs too.
    - **The CHANGELOG check on the release PRs:** `scripts/check_changelog.py` (CI, every pull
      request) reads the notes not yet released: `## Unreleased` plus every `## vX.Y.Z -- <date>`

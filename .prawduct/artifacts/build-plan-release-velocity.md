@@ -45,7 +45,15 @@ delegation (owner: "leave these alone"); R6-R8 from the audit.
 scoped `RELEASE_PR_TOKEN` secret, with a fallback to `GITHUB_TOKEN` plus an annotation until it exists.
 
 **Decisions made mid-build:**
-- (none yet)
+- Chunk 01: the CLI and `bump` find the gate's configuration through a new `[tool.threetears-release] growth-config =
+  "<repo-relative .py file>:<name>"`, which 3tears points at `API_GROWTH` in its enforcement test (renamed from
+  `_CONFIG`), so the gate stays one reviewed copy. A repository without the key: `growth` exits 1 saying so, and
+  `patch` does not consult the gate (other aibots repos unaffected).
+- Chunk 01: the plan's `pending_api_growth()` is `ApiGrowthReport.pending`, returned by the new
+  `api_growth_report()` with `state`, `baseline` and `findings`; one new function, not two.
+- Chunk 01: `release` also requires the source roots to match `HEAD` (no edited or untracked file): the gate reads
+  the working tree, so a tag's checkout with uncommitted new API is `between`, not the release.
+- Chunk 01: `patch` refuses pending growth, and also any gate finding (a gate that fails cannot vouch for a patch).
 
 ## Build Chunks
 

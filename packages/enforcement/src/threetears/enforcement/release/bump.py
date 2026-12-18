@@ -36,7 +36,8 @@ them, so a refused or failed run can simply be re-run. It refuses:
 - staged changes to any file it touches, or uncommitted edits to any of them other
   than the root ``pyproject.toml`` / ``uv.lock`` (local mode);
 - a ``patch`` while the declared version is untagged -- release it, or tag it if it
-  shipped. A ``minor``/``major`` from an untagged version proceeds when that
+  shipped -- and, where ``growth-config`` names the repository's API-growth gate, a
+  ``patch`` over public API added since the release, or while that gate fails. A ``minor``/``major`` from an untagged version proceeds when that
   version's minor line has a tag: the API gate's remedy for growth after a
   declared patch. The untagged version's notes move to the new one;
 - a version whose tag or notes section already exists, and a release with no notes.
@@ -51,7 +52,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
-from threetears.enforcement.release.config import ReleaseConfig
+from threetears.enforcement.release.config import ConfigError, ReleaseConfig, load_growth_config
+from threetears.enforcement.release.growth import api_growth_report
 from threetears.enforcement.release.lockstep import lockstep_mismatches, rewrite_lockstep_file
 from threetears.enforcement.release.notes import (
     CHANGELOG_STYLES,
@@ -311,6 +313,30 @@ class _Run:
             raise Refusal(f"v{new} is already tagged; versions only move forward")
         return new, absorb
 
+    def _check_growth(self) -> None:
+        """refuses a patch over API growth, when the repository names its growth gate.
+
+        :return: nothing
+        :rtype: None
+        :raises Refusal: if the gate cannot be loaded, has findings, or lists growth a patch would carry
+        """
+        if self.config.growth_config is None:
+            return
+        try:
+            report = api_growth_report(load_growth_config(self.config))
+        except ConfigError as exc:
+            raise Refusal(str(exc)) from None
+        if report.pending:
+            raise Refusal(
+                f"the public API grew since {report.baseline}, and a patch may not carry new API:\n"
+                + "\n".join(report.pending)
+                + f"\nRun `{self.config.command} minor` instead."
+            )
+        if report.findings:
+            raise Refusal(
+                "the API-growth gate fails, so it cannot vouch for a patch:\n\n" + "\n\n".join(report.findings)
+            )
+
     def _released_notes(self, new: str, absorb: str | None) -> str:
         """the release notes as they will be written.
 
@@ -347,6 +373,8 @@ class _Run:
             raise Refusal("uvx is not on PATH (the relock is `uvx uv@latest lock`)")
         current = self._check_versions()
         new, absorb = self._target(action, current)
+        if action == "patch":
+            self._check_growth()
         result = _Plan(action=action, current=current, new=new, absorb=absorb)
         if action != "release":
             result.touched += list(self.config.edited_files)

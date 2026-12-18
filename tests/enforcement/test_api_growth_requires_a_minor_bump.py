@@ -20,7 +20,17 @@ did exactly that, with every gate green.
 **The gate itself lives in** :mod:`threetears.enforcement.release.growth`, the one
 copy every aibots repository calls too; this file is 3tears' configuration of it.
 What it counts, what it refuses to read as empty, and what it cannot see are
-recorded there.
+recorded there. ``threetears-release growth`` and ``patch`` load :data:`API_GROWTH`
+from here (the root pyproject's ``growth-config``), so there is one copy of it.
+
+**Where it fails.** Wherever a version is chosen: the version-bump PR, every PR
+after the bump until the tag, and ``release.yml``'s run of the tag itself, which
+is held against the release before it. Between releases -- the declared version
+is the newest tag's and the tree has moved on -- growth does not fail a work PR
+(``fail_between_releases=False``): no version is chosen there, and a work PR never
+picks one (owner rulings 2026-10-19 and 2026-12-18). That growth is still listed by
+``threetears-release growth``, and ``./scripts/bump-version.sh patch`` refuses it,
+so the next bump has to be a minor.
 """
 
 from __future__ import annotations
@@ -41,7 +51,8 @@ _SOURCE_ROOTS = tuple(
     )
 )
 
-_CONFIG = ApiGrowthConfig(
+#: 3tears' API-growth gate; ``threetears-release`` loads it by name (``growth-config``).
+API_GROWTH = ApiGrowthConfig(
     repo_root=_REPO_ROOT,
     source_roots=_SOURCE_ROOTS,
     first_release=(0, 1, 0),
@@ -50,6 +61,7 @@ _CONFIG = ApiGrowthConfig(
         ("packages/enforcement/src/threetears/enforcement/release/__init__.py", "api_growth_findings"),
     ),
     version_file="packages/core/pyproject.toml",
+    fail_between_releases=False,
 )
 
 
@@ -58,13 +70,13 @@ class TestApiGrowthRequiresAMinorBump:
 
     def test_the_workspace_declares_an_honest_version(self) -> None:
         """
-        no growth on the latest release's minor line, and every module's surface readable.
+        no growth where a version is chosen, and every module's surface readable.
 
         :return: nothing
         :rtype: None
         """
         assert len(_SOURCE_ROOTS) > 20, f"the workspace globs found only {_SOURCE_ROOTS}"
-        findings = api_growth_findings(_CONFIG)
+        findings = api_growth_findings(API_GROWTH)
         assert not findings, "\n\n".join(findings)
 
     def test_every_ci_job_running_this_gate_sees_the_tags(self) -> None:
