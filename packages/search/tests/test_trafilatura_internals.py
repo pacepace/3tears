@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import trafilatura
@@ -29,7 +29,7 @@ def _named(owner: Any, name: str) -> Callable[..., Any]:
     found = getattr(owner, name, None)
     where = getattr(owner, "__name__", type(owner).__qualname__)
     assert callable(found), f"{where}.{name} is gone or no longer callable: page_read._page_facts calls it"
-    return found
+    return cast("Callable[..., Any]", found)
 
 
 @pytest.mark.parametrize(
