@@ -13,6 +13,11 @@ packages (bumped in lock-step).
   found (copy follower reset from volume, copy follower no noted-keys door, lost writes stop, epoch table-follow stop,
   NATS backpressured ping) keep their checks in the default suite and move only the bound to a `loop_timing` sibling.
 
+- agent-tools: `web_fetch`'s default fetch transport now fingerprints and inflates each received body in the tool's
+  page worker, the one it gives Extract, not on the event loop: `build_fetch_transport` takes `workers=` and passes it
+  to `StandaloneTransport`, and `WebFetchTool(workers=...)` names the pool both use (default: the module's one page
+  worker). A host that builds its own fetch transport passes the pool it gives `extract(..., workers=...)`.
+
 ## v0.98.0 -- 2026-12-17
 
 ### core: the older writers' whole-table record is refused, and its rolling_upgrade reads are gone (0.98.0 contract)
