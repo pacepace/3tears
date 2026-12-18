@@ -204,7 +204,7 @@ async def announce_unheard_writes(
     follower of 0.95.0 on reads as that table's cold start: a copy reads it again from L3 once (one that loads the
     table from the volume waits for its writer's full, which the writer rebuilds from L3), and a registry drops it.
     WHY (Pace, 2026-12-02): the whole-table record naming no reach was the form of writers older than 0.95.0, whose
-    read path (``legacy_whole_record``) is to be deleted; this was its last writer. No reset marker is written: a
+    read path (``legacy_whole_record``) is deleted in 0.98.0; this was its last writer. No reset marker is written: a
     marker says the table was emptied (``run_markers.record_table_reset``), and a migration's table keeps its rows.
 
     Every table is attempted even when one fails, and the failures are raised together after,

@@ -6,6 +6,87 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.98.0 -- 2026-12-17
+
+### core: the older writers' whole-table record is refused, and its rolling_upgrade reads are gone (0.98.0 contract)
+
+**Breaking (contract step of the 2026-11-12 rolling-upgrade ruling; the reads stayed until 0.98.0 by the 2026-12-03
+ruling).** No writer of 0.97.0 or later records an epoch record naming the whole table with no key prefix, partition or
+reason (a migration's announcement records a reset from 0.96.4), nor a partition on columns no key leads (every load
+names key prefixes from 0.95.0). From 0.98.0:
+
+- `CollectionRegistry.apply_epoch_change` refuses a whole-table record naming no reach, counted
+  (`collection_epoch_whole_records_refused_total{table}`) and logged at ERROR; nothing is dropped. The
+  `collection_whole_table_drops_total` why `whole_record` is gone.
+- A copy follower refuses a partition no key leads, counted (`copy_follower_unkeyed_partition_refused_total{table}`)
+  and logged at ERROR; it reads nothing. The `copy_follower_whole_reads_total` why `legacy_whole_record` is gone, with
+  `CopyFollower._stage_legacy_whole_record`, the follower's and the shared copy's `rolling_upgrade` applies
+  (`DuckDBBackend.apply_staged`, `SharedCopyStages.apply_staged`; `WholeKind` loses `rolling_upgrade`) and the
+  checkpoint's `_batches_rolling_upgrade`.
+- A whole drop a copy hears is its own process's (a migration here), read again as a schema change.
+- A checkpoint's one-part entry of a table now kept a part per scope (`reshaped`) is written whole again under the
+  `schema_change` read (its declared shape, which its digest carries, changed), no longer `rolling_upgrade`.
+
+**Consumers:** nothing to change for a 0.97.x peer. A replay or dashboard reading the removed `whole_record` /
+`legacy_whole_record` labels reads the two new refusal counters instead; any non-zero is a writer older than 0.97.0.
+
+### search: a fetched body's fingerprints and content decoding run in the host's workers, not on the loop
+
+**Changed:** Extract made each decoded body's SHA-256 on the caller's event loop (a 20 MB PDF is ~9 ms of it), and
+`StandaloneTransport` made the received bytes' SHA-1 and inflated them chunk by chunk on the loop. Now a page's or a
+text carrier's digest is made by the job that reads it to text (`page_article` and `page_written` each answer one more
+value: the body's SHA-256 in hex), and every other carrier's (a failed status, a body past its cap, a carrier a host's
+reader reads) by one `threetears.search.received.body_sha256` job in the host's workers. `StandaloneTransport` takes
+`workers=` (the same pool a host passes Extract) and its read loop only counts and keeps the received chunks; one
+`threetears.search.received.received_body` job fingerprints and decodes them, under the same cap and piece bound as
+before (a decompression bomb is still refused at the cap, holding little more). A redirect's body is read to its end
+under the cap and counted, no longer fingerprinted or decoded. `PageWorkers` moved to `threetears.search.workers`
+(still importable from `threetears.search.extract`). A host that passes no workers runs all of this on its own
+thread, as before.
+
+**Consumers:** pass the pool you give `extract(..., workers=...)` to `StandaloneTransport(..., workers=...)` too. A
+host that calls `page_article` or `page_written` directly unpacks one more value (the digest).
+
+### search, agent-tools: each fetch records what it received, and what made it text (#1469)
+
+**Added:** `threetears.search.contracts.FetchRecord`, one per carrier whose response Extract received: when it
+arrived, its status, the URL that answered, how the bytes were got (`served`, `rendered`, `provider-supplied`,
+`revalidated`), the decoded body's `body_sha256` (hex), `body_length` and `body_complete` (taken after content decoding,
+before charset decoding: the body's identity), the bytes as received with content coding kept, as `received_sha1_base32`
+(RFC 4648 base32: the key a web archive indexes a capture by, WARC 1.1 §5.9), `received_length` and `content_encoding`
+(the header's codings, in order, `identity` dropped), and what made the text: a `Converter` (name, version, every output-changing setting), a `Decoding` (the charset, and
+whether the carrier declared it or it was detected) and a `TextCoverage` (characters, and pages for a paged carrier).
+`ContentSlot.fetch` is the record of the slot's own text; `Candidate.fetches` holds every carrier the latest read
+received, a followed frame or `citation_pdf_url` linked to its page, and a carrier whose bytes made no text, with why.
+A revalidation carries the reused fetch's facts forward beside its own time, and text a frame or `citation_pdf_url`
+supplied is revalidated at that carrier with its own validators (it was sent to the page); when that carrier answers
+neither 304 nor with text, the page is read afresh and followed again. The Tavily adapter records
+its text as provider-supplied. `TransportResponse` gains `body_complete` (default True; False when a read stopped before
+either stream ended) and the optional received facts (`received_sha1_base32`, `received_length`, `content_encoding`)
+with `content_undecodable`: a transport that cannot see the wire leaves them None, and the record then carries no
+archive key. `StandaloneTransport` states them: it reads the body raw (`aiter_raw`) and decodes gzip and deflate itself,
+asks for only those codings, and answers a body it cannot decode (an unknown coding, corrupt gzip) as what was
+received, with why, from `fetch` (`request` raises `TransportFailed`); its cap counts both the received and the decoded
+bytes. Each coding decodes in pieces of at most 64 KiB, counted against the cap as they leave, so stacked codings
+(`gzip, gzip`) are refused at the cap without holding what they expand to; every member of a gzip body is decoded, and
+bytes after a deflate stream's end make the body undecodable. `TransportResponse` refuses, where it is built, received
+facts no wire could produce: stated apart, malformed, an undecodable body that is not empty, or a length that disagrees
+with a body that has no content coding. `sha256_hex` and `sha1_base32` compute the two digest forms; the test vectors are in
+`packages/search/tests/test_fetch_record.py`.
+The existing facets are unchanged.
+
+**Changed:** `CarrierReader` takes a required `converter` with a version, and `CarrierText` a required keyword
+`whole` (plus `pages_read`/`pages_total` for a paged carrier): only the reader knows whether it read all of its carrier.
+A `CarrierText` whose counts contradict `whole` raises `ValueError` where it is made; through Extract, that carrier is
+recorded failed, naming the reader, and no other carrier is affected.
+`threetears.search.page_read`'s `page_article` and `page_written` also answer where the charset came from.
+
+**Consumers:** a host that builds a `CarrierReader` passes `converter=Converter(name=..., version=...)`, and its reader
+returns `CarrierText(..., whole=...)`; agent-tools' PDF reader already does. A host that calls `page_article` or
+`page_written` directly unpacks one more value. A host reading a page's source reads `candidate.content.fetch`, and
+every carrier received in `candidate.fetches`. A reader on 0.96 rejects a candidate carrying the new fields, as with
+any additive contract field (the skew stance in `search/contracts/_base.py`).
+
 ### tooling: `scripts/typecheck.sh` keeps mypy's cache on the machine's own disk, one per checkout
 
 **Changed** (#1472). Nothing for a caller to change.

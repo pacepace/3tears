@@ -1057,11 +1057,14 @@ async def test_a_change_of_a_table_kept_across_scopes_a_part_per_state_rewrites_
     assert loaded.held(_NEEDLES) == copy.held(_NEEDLES) == sorted(derived)
 
 
-async def test_a_one_part_entry_of_a_table_now_kept_a_part_per_state_loads_and_old_code_never_loads_the_new() -> None:
+async def test_a_one_part_entry_of_a_table_now_kept_a_part_per_state_loads_and_old_code_never_loads_the_new(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Flips if the rolling upgrade to a part per state breaks either way: a start on the new code must load the one
     part an older code version wrote (no derive again), its first write must write it a part per state (once, from the
-    copy, counted as ``reshaped``), and a start on the older code must refuse the new entry by its digest, never load
-    a shape whose every patch it would refuse."""
+    copy, counted as ``reshaped``, read by the schema change's declared read: its declared shape changed, and the
+    rolling_upgrade read is gone from 0.98.0), and a start on the older code must refuse the new entry by its digest,
+    never load a shape whose every patch it would refuse."""
     store, pointers = _Store(), _Pointers()
     copy = _Copy()
     copy.put(_VOTES, _votes(_state("VA", 5) + _state("IL", 5)), "v1", 1)
@@ -1076,9 +1079,18 @@ async def test_a_one_part_entry_of_a_table_now_kept_a_part_per_state_loads_and_o
     new_copy.load(staged)
     assert new_copy.held(_NEEDLES) == copy.held(_NEEDLES)
     before = _whole_writes(_NEEDLES, "reshaped")
+    reached: list[str] = []
+    for kind, read in list(copy_checkpoint.WHOLE_WRITE_READS.items()):
+
+        def recorded(cursor: Any, table: str, rows: int, *, kind: str = kind, read: Any = read) -> Any:
+            reached.append(kind)
+            return read(cursor, table, rows)
+
+        monkeypatch.setitem(copy_checkpoint.WHOLE_WRITE_READS, kind, recorded)
     new.applied(1, {_VOTES: frozenset({"state:VA"})})
     written = await new.write(new_copy.read)
     assert written is not None
+    assert reached == [copy_checkpoint.SCHEMA_CHANGE]
     assert sorted(part[1] for part in written.tables[_NEEDLES].parts) == ["state:IL", "state:VA"]
     assert _whole_writes(_NEEDLES, "reshaped") == before + 1
     # a pod on the older code starting now is not handed the new shape: its digest differs, the table is left out
@@ -1183,9 +1195,9 @@ async def test_a_table_with_no_scope_over_one_part_is_refused_by_name() -> None:
 
 
 async def test_a_whole_write_is_reached_only_at_a_cold_start_a_schema_change_or_a_whole_read() -> None:
-    """the proof of _batches_cold_start's, _batches_schema_change's and _batches_rolling_upgrade's declarations: a
-    write reads a table whole from the copy only when no checkpoint
-    holds it (the first write), its schema changed, or the follower read it whole from L3; every steady-state write
+    """the proof of _batches_cold_start's and _batches_schema_change's declarations: a write reads a table whole from
+    the copy only when no checkpoint holds it (the first write), its schema or declared shape changed, or the follower
+    read it whole from L3; every steady-state write
     (scopes, a patch by key, a replica writing on the previous checkpoint's parts, a stale replica, a derived table's
     scopes) reads none. A whole read is a statement on the read's cursor reading a table with no filter, the one
     each of them runs."""
@@ -1245,8 +1257,9 @@ async def test_a_table_read_whole_names_why_and_is_written_by_that_situations_re
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Flips if a table read whole with no why is taken, or a checkpoint writing it whole again reads it by another
-    situation's declared read than the follower's why (a reset is a cold start, a migration a schema change, an older
-    writer's whole record a rolling upgrade)."""
+    situation's declared read than the follower's why (a reset is a cold start, a migration a schema change). From
+    0.98.0 no older writer's whole record is read (legacy_whole_record and its rolling_upgrade read are gone), so a
+    why the follower no longer reads for is refused."""
     copy, checkpoints, _, _ = await _written_world()
     with pytest.raises(ValueError, match="read whole"):
         checkpoints.applied(1, {_VOTES: None})
@@ -1258,15 +1271,14 @@ async def test_a_table_read_whole_names_why_and_is_written_by_that_situations_re
             return read(cursor, table, rows)
 
         monkeypatch.setitem(copy_checkpoint.WHOLE_WRITE_READS, kind, recorded)
-    for why, kind in (
-        ("reset", "cold_start"),
-        ("schema_change", "schema_change"),
-        ("legacy_whole_record", "rolling_upgrade"),
-    ):
+    for why, kind in (("reset", "cold_start"), ("schema_change", "schema_change")):
         reached.clear()
         checkpoints.applied(1, {_VOTES: None}, whys={_VOTES: why})
         assert await checkpoints.write(copy.read) is not None
         assert reached == [kind], (why, reached)
+    assert "rolling_upgrade" not in copy_checkpoint.WHOLE_WRITE_READS
+    with pytest.raises(ValueError, match="read whole"):
+        checkpoints.applied(1, {_VOTES: None}, whys={_VOTES: "legacy_whole_record"})
 
 
 # --- a patched part: keyed.anti answers what the hand-written ANTI JOIN answered -----------------------------------

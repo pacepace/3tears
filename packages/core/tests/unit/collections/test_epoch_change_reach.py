@@ -36,6 +36,10 @@ def _drops(why: str) -> float:
     return REGISTRY.get_sample_value("collection_whole_table_drops_total", {"table": _TABLE, "why": why}) or 0.0
 
 
+def _refused() -> float:
+    return REGISTRY.get_sample_value("collection_epoch_whole_records_refused_total", {"table": _TABLE}) or 0.0
+
+
 def test_a_reach_is_named_only_on_a_whole_table_record() -> None:
     with pytest.raises(ValueError, match="whole-table"):
         EpochChange(table=_TABLE, token="i:1", rows=[ChangedRow(ids=["a"])], prefixes=[{"office_key": "a"}])
@@ -134,7 +138,10 @@ async def test_a_source_built_before_the_reach_is_handed_none_of_it() -> None:
     assert source.asked == [{"partition": None}, {"partition": None}]
 
 
-async def test_a_registry_tells_each_prefix_and_a_reset_and_counts_only_whole_drops() -> None:
+async def test_a_registry_tells_each_prefix_and_a_reset_and_refuses_a_whole_record_naming_no_reach() -> None:
+    """Flips if a record naming the whole table with no prefix, partition or reason (only a hub older than 0.96.4
+    records one) drops anything or tells a copy to read the table again: from 0.98.0 it is refused, counted
+    (``collection_epoch_whole_records_refused_total``), and nothing is dropped."""
     registry = CollectionRegistry()
     heard: list[Any] = []
     registry.register_derived_cache(
@@ -144,14 +151,14 @@ async def test_a_registry_tells_each_prefix_and_a_reset_and_counts_only_whole_dr
         on_partition=lambda prefix: heard.append(dict(prefix)),
         on_table_reset=lambda _token: heard.append("reset"),
     )
-    resets, records = _drops("reset"), _drops("whole_record")
+    resets, refused = _drops("reset"), _refused()
     await registry.apply_epoch_change(
         EpochChange(table=_TABLE, token="i:1", whole_table=True, prefixes=[{"office_key": "a"}, {"office_key": "b"}])
     )
     await registry.apply_epoch_change(EpochChange(table=_TABLE, token="i:2", whole_table=True, reason=RESET_REASON))
     await registry.apply_epoch_change(EpochChange(table=_TABLE, token="i:3", whole_table=True))
-    assert heard == [{"office_key": "a"}, {"office_key": "b"}, "reset", "dropped"]
-    assert (_drops("reset"), _drops("whole_record")) == (resets + 1, records + 1)
+    assert heard == [{"office_key": "a"}, {"office_key": "b"}, "reset"]
+    assert (_drops("reset"), _refused()) == (resets + 1, refused + 1)
 
 
 async def test_a_slice_reaches_a_row_handler_as_the_row_its_prefix_makes_and_nothing_is_dropped_whole() -> None:

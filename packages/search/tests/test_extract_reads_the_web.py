@@ -20,7 +20,7 @@ from threetears.interfaces.media import (
     EXTRACTION_STATUS_FAILED,
     EXTRACTION_STATUS_REFUSED,
 )
-from threetears.search.contracts import EGRESS_DIRECT, Spend, TimedOut, TransportFailed, TransportResponse
+from threetears.search.contracts import EGRESS_DIRECT, Converter, Spend, TimedOut, TransportFailed, TransportResponse
 from threetears.search.contracts.candidate import Candidate, Locator
 from threetears.search.extract import (
     EXTRACTION_CHARSET_FACET,
@@ -329,9 +329,22 @@ def _reader(*, max_bytes: int = 10_000, fails: CarrierUnreadable | None = None) 
     async def read(body: bytes) -> CarrierText:
         if fails is not None:
             raise fails
-        return CarrierText(text=body.decode(), title="A report", notes=("A PDF of 1 page(s), all read.",))
+        return CarrierText(
+            text=body.decode(),
+            title="A report",
+            notes=("A PDF of 1 page(s), all read.",),
+            whole=True,
+            pages_read=1,
+            pages_total=1,
+        )
 
-    return CarrierReader(kind="PDF", media_types=("application/pdf",), max_bytes=max_bytes, read=read)
+    return CarrierReader(
+        kind="PDF",
+        media_types=("application/pdf",),
+        max_bytes=max_bytes,
+        converter=Converter(name="a-test-pdf-reader", version="1.0"),
+        read=read,
+    )
 
 
 async def test_a_reader_s_carrier_is_fetched_under_its_own_cap_and_read_by_it() -> None:
