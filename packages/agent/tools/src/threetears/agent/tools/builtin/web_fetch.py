@@ -135,8 +135,9 @@ __all__ = [
 #: the worker a fetched page is read to text in (:mod:`threetears.search.page_read`: decoding, the article, its title
 #: and date, a thin page's frames), the fetch staying on the loop. On the loop the read held it 0.334 s for a small
 #: fixture page, most of it trafilatura's first read loading its stoplists (the loop-stall guard, 2026-11-26), and it
-#: grows with the page up to the 2 MiB cap. One worker: a read takes milliseconds to a few hundred, beside fetches of
-#: seconds, so pages queue behind one another for far less than the fetch they follow
+#: grows with the page up to the 2 MiB cap. The default fetch transport fingerprints and content-decodes each received
+#: body here too (:func:`~threetears.search.received.received_body`). One worker: a read takes milliseconds to a few
+#: hundred, beside fetches of seconds, so pages queue behind one another for far less than the fetch they follow
 _PAGE_WORKERS: Final[PageWorkers] = ProcessWorkers(workers=1, name="web fetch page reads", process_name="3t-page-read")
 
 #: how much extracted text reaches the caller. A context bound, not a
@@ -420,6 +421,7 @@ class WebFetchTool(TearsTool):
         pdf_parse_timeout_seconds: float = DEFAULT_PDF_PARSE_TIMEOUT_SECONDS,
         thin_page_chars: int | None = DEFAULT_THIN_PAGE_CHARS,
         zone: str | None = None,
+        workers: PageWorkers | None = None,
     ) -> None:
         """initialize web fetch tool.
 
@@ -455,12 +457,16 @@ class WebFetchTool(TearsTool):
         :ptype thin_page_chars: int | None
         :param zone: the IANA zone a time of day is shown in
         :ptype zone: str | None
+        :param workers: where each fetched body is fingerprinted, content-decoded and read to text, off the loop:
+            Extract's pool, and the default transport's. None is this module's one page worker
+        :ptype workers: PageWorkers | None
         :return: nothing
         :rtype: None
         :raises ValueError: when ``robots_unreadable`` is neither ``deny`` nor ``allow``
         """
         if robots_unreadable not in ("deny", "allow"):
             raise ValueError(f"robots_unreadable must be 'deny' or 'allow', got {robots_unreadable!r}")
+        self._workers = workers if workers is not None else _PAGE_WORKERS
         if transport is None:
             # The transport's own ceiling is the largest carrier this tool reads, so the cap that
             # refuses is always one this tool names in its message: a page's, or a PDF's.
@@ -468,6 +474,8 @@ class WebFetchTool(TearsTool):
                 timeout_seconds=timeout_seconds,
                 user_agent=user_agent,
                 max_response_bytes=max(max_bytes or DEFAULT_MAX_BYTES, pdf_max_bytes),
+                # The received bytes' SHA-1 and inflate run in the same worker the page is read in, off the loop.
+                workers=self._workers,
             )
         self._transport = transport
         self._max_chars = max_chars
@@ -531,7 +539,7 @@ class WebFetchTool(TearsTool):
                 readers=(self._pdf,),
                 thin_page_chars=self._thin_page_chars,
                 source=kwargs.get("source") is True,
-                workers=_PAGE_WORKERS,
+                workers=self._workers,
                 **extra,
             )
         except SearchFailure as failure:
