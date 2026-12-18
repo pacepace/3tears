@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import gc
 import itertools
 import json
 import math
@@ -316,14 +317,28 @@ class _UnitClock:
     ``array``, never a Python object a unit: a list of tuples here was itself enough tracked objects for the collector
     to run inside the build.
 
+    Every collection the collector starts on the build's thread is kept as the unit it ran in (``collected``): the
+    build's own garbage is its own work, and a unit holding a collection is judged at its cost in that build, never
+    its floor over the builds (:func:`_own_holds`).
+
     :param slow_unit: a red case's unit (by position) that spends :data:`_SLOW_UNIT_SECONDS` more of the build's CPU
+    :param collect_unit: a red case's unit (by position) that runs a whole collection, as a build making enough
+        garbage would set one off
     """
 
-    def __init__(self, slow_unit: int | None = None) -> None:
+    def __init__(self, slow_unit: int | None = None, collect_unit: int | None = None) -> None:
         self.units = array.array("d")
+        self.collected = array.array("q")
         self.slow_unit = slow_unit
+        self.collect_unit = collect_unit
         self.handing = False
+        self.thread = threading.get_ident()
         self.began = time.thread_time()
+
+    def collection(self, phase: str, info: dict[str, int]) -> None:
+        """a :data:`gc.callbacks` entry: a collection starting on the build's thread is kept as the unit it ran in."""
+        if phase == "start" and threading.get_ident() == self.thread:
+            self.collected.append(len(self.units))
 
     def install(self, monkeypatch: pytest.MonkeyPatch, looked: Any, handed: Any) -> None:
         """time every build's turns on this clock from here on: :class:`~threetears.core.loop_turns.LoopTurns`'s
@@ -333,6 +348,8 @@ class _UnitClock:
         def take(turns: LoopTurns) -> None:
             if len(clock.units) == clock.slow_unit:
                 _spin(_SLOW_UNIT_SECONDS)
+            if len(clock.units) == clock.collect_unit:
+                gc.collect()
             clock.units.append(time.thread_time() - clock.began)
             clock.handing = True
             try:
@@ -349,6 +366,7 @@ class _UnitClock:
 
         monkeypatch.setattr(LoopTurns, "take", take)
         monkeypatch.setattr(LoopTurns, "hand", hand)
+        self.thread = threading.get_ident()
         self.began = time.thread_time()
 
 
@@ -397,14 +415,21 @@ def _spin(seconds: float) -> None:
 
 
 def _own_holds(
-    records: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch, *, slow_in: frozenset[int] = frozenset()
+    records: list[tuple[Any, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    slow_in: frozenset[int] = frozenset(),
+    collect_in: frozenset[int] = frozenset(),
 ) -> list[list[tuple[float, str]]]:
     """each of :data:`_BUILDS` builds of ``records``' stretches but the IPC write's, each as the build's own work: the
-    sum of its units, each unit's cost its least over the builds (:class:`_UnitClock`), sorted. Judged only when a
-    spin on one thread ran at the host's best around the builds.
+    sum of its units, each unit's cost its least over the builds (:class:`_UnitClock`), sorted. A unit a collection
+    ran in, on the build's thread, is that build's own garbage work: in that build it costs what it cost there, never
+    the floor, so a collection the build sets off is judged whichever build it lands in. Judged only when a spin on
+    one thread ran at the host's best around the builds.
 
     :param slow_in: the builds (by index) that spend :data:`_SLOW_UNIT_SECONDS` more in one unit
         (:data:`_SLOW_UNIT`): a red case
+    :param collect_in: the builds (by index) that run a whole collection in one unit (:data:`_SLOW_UNIT`): a red case
     """
 
     looked, handed = LoopTurns.take, LoopTurns.hand
@@ -412,10 +437,14 @@ def _own_holds(
     def measure() -> list[_TimedLoop]:
         builds = []
         for index in range(_BUILDS):
-            clock = _UnitClock(_SLOW_UNIT if index in slow_in else None)
+            clock = _UnitClock(_SLOW_UNIT if index in slow_in else None, _SLOW_UNIT if index in collect_in else None)
             clock.install(monkeypatch, looked, handed)
             loop = _TimedLoop(clock)
-            rows = copy_rows_arrow([f"c{n}" for n in range(42)], records, loop=loop)  # type: ignore[arg-type]
+            gc.callbacks.append(clock.collection)
+            try:
+                rows = copy_rows_arrow([f"c{n}" for n in range(42)], records, loop=loop)  # type: ignore[arg-type]
+            finally:
+                gc.callbacks.remove(clock.collection)
             assert len(rows.ipc) > 10_000_000
             builds.append(loop)
         return builds
@@ -425,9 +454,13 @@ def _own_holds(
     builds = quietly(measure, host_may_be_late=0.020, threads=1)
     units = [loop.clock.units for loop in builds]
     assert len(units) == _BUILDS and len({len(each) for each in units}) == 1, "the builds' units differ"
-    own = array.array("d", map(min, *units))
+    floor = array.array("d", map(min, *units))
     judged = []
     for loop in builds:
+        own = array.array("d", floor)
+        for unit in loop.clock.collected:
+            if unit < len(own):  # a collection after the last look is in no stretch the loop waits on
+                own[unit] = loop.clock.units[unit]
         written = [step for _, _, step in loop.stretches if step == "_ipc_stream"]
         holds = sorted(
             (math.fsum(own[first:ended]), step) for first, ended, step in loop.stretches if step != "_ipc_stream"
@@ -446,7 +479,8 @@ def test_the_build_holds_the_lock_under_1_ms_between_turns(monkeypatch: pytest.M
     (it hands a turn the moment it returns), and is not a hold.
 
     A stretch is judged by the build's own work: the sum of its units, each unit's cost its least over three
-    builds of the same rows (:func:`_own_holds`). WHY: the build thread's CPU clock is not the build's work alone.
+    builds of the same rows (:func:`_own_holds`), but a unit a collection ran in on the build's thread at its cost in
+    that build: the build's garbage is its own work. WHY: the build thread's CPU clock is not the build's work alone.
     On brooks-nas (Linux, 12 CPUs, quiet by every probe), 100 builds: a unit converting 128 values took 0.029 ms
     at the median, 0.097 ms at p999, and once 1.100 ms, with no garbage collection and no page fault in it: the
     host's time charged to the thread, not the code's (2026-12-17; CI run 50182324992 failed this test on three
@@ -463,6 +497,22 @@ def test_a_unit_slow_in_every_build_is_caught(monkeypatch: pytest.MonkeyPatch) -
     past 1 ms in every build."""
     judged = _own_holds(_wide_records(16_000), monkeypatch, slow_in=frozenset(range(_BUILDS)))
     assert all(holds[-1][0] >= _SLOW_UNIT_SECONDS for holds in judged), [holds[-1] for holds in judged]
+
+
+#: tracked objects a red case keeps alive so its whole collection costs well past 1 ms (600,000 empty lists: ~6 ms
+#: on an M-series Mac, 2026-12-17)
+_BALLAST = 600_000
+
+
+@pytest.mark.loop_timing
+def test_a_collection_the_build_sets_off_in_one_build_is_caught(monkeypatch: pytest.MonkeyPatch) -> None:
+    """the red case for the floor: a collection on the build's thread lands in one build's unit, as the build's own
+    garbage sets one off wherever the collector's count runs out, and the other builds' floor must not excuse it. The
+    collection's unit is judged at its cost in that build, a stretch past 1 ms."""
+    ballast: list[list[int]] = [[] for _ in range(_BALLAST)]
+    judged = _own_holds(_wide_records(16_000), monkeypatch, collect_in=frozenset({1}))
+    assert len(ballast) == _BALLAST
+    assert judged[1][-1][0] >= 0.001, judged[1][-5:]
 
 
 @pytest.mark.loop_timing

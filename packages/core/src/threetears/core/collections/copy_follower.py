@@ -241,6 +241,8 @@ from threetears.core.collections.generation import HeldMarks, split_generation_t
 from threetears.core.collections.recreate_answers import RecreateOutcome, recreate_answer
 from threetears.core.collections.registry import (
     UNCONFIRMED_FILE_WAIT,
+    UNKEYED_PARTITION_REFUSED,
+    WHOLE_RECORD_REFUSED,
     CacheInvalidationMessage,
     ListCatchUp,
     WantedFile,
@@ -353,6 +355,11 @@ GATED_WHOLE_READ_WHYS: Final = _WHOLE_READS.gated
 
 #: behind reasons the change notes have already failed to answer this pass: asking them again would only wait again
 _NOTES_CANNOT: Final = frozenset({"notes_unavailable", "notes_not_covered", "notes_whole"})
+
+#: behind reasons for a change the copy refused to apply (a record no supported writer makes): never resolved from the
+#: change notes, which would call the table current past a change it never applied; the copy says it behind and
+#: serves what it holds (late, never wrong), and nothing is read whole or reloaded for it
+_REFUSED_CHANGES: Final = frozenset({WHOLE_RECORD_REFUSED, UNKEYED_PARTITION_REFUSED})
 
 #: the registry's behind reasons that mean the copy can no longer walk a table's epoch log from its mark: the log was
 #: replaced under a new incarnation (every NATS replica lost), it moved under the walk (``record_missing``), a record of
@@ -4219,6 +4226,10 @@ class CopyFollower:
         #: falls behind on is resolved from the change notes since then (:meth:`CollectionRegistry
         #: .resolve_behind_from_notes`), never by a warm
         self._current_at: Mapping[str, datetime] = frozen()
+        #: the tables told a partition on columns no key leads, which the copy refused (:meth:`_partition_heard`):
+        #: each is said behind (``unkeyed_partition_refused``) until a whole read of it covers the change
+        #: (:meth:`_read_whole`) or the process restarts. Replaced whole, never changed in place
+        self._refused_partitions: frozenset[str] = frozenset()
         #: the task looking for each such table's full (it reads the volume, then hands the owner what it found)
         self._reloads: Mapping[str, asyncio.Task[None]] = frozen()
         self._recreate = recreate
@@ -5235,6 +5246,8 @@ class CopyFollower:
         :rtype: None
         """
         self._put(table, self._states[table].covered_by_whole(why))
+        # the whole read covers a partition the copy refused: no longer behind for it
+        self._refused_partitions = self._refused_partitions - {table}
         self._poked.set()
 
     def _partition_heard(self, table: str, partition: Mapping[str, str]) -> None:
@@ -5283,6 +5296,8 @@ class CopyFollower:
             # a load into the table a reset left: read once its full is reloaded (no pass takes it meanwhile)
             self._queue_partition(table, partition)
             return
+        if self._states[table].whole is not None:
+            return  # the whole read to come covers it, a partition on any columns
         if not _key_prefix(self._tables[table], partition):
             # a partition on columns no key leads: only a writer older than 0.95.0 recorded one, and from 0.98.0 none is
             # left in a roll (a release reads what the release before it writes; every 0.97.x load names key
@@ -5295,12 +5310,13 @@ class CopyFollower:
             ).labels(table=table).inc()
             log.error(
                 "a copy refused a partition on columns no key leads: only a writer older than 3tears 0.95.0 records "
-                "one, and none is supported from 0.98.0; nothing is read",
+                "one, and none is supported from 0.98.0; nothing is read, and the table is behind until a whole read "
+                "of it (a reset) or a restart",
                 extra={"extra_data": {"table": table, "partition": dict(partition)}},
             )
+            # never current past a change it did not apply: the pass says the table behind and holds the stamp
+            self._refused_partitions = self._refused_partitions | {table}
             return
-        if self._states[table].whole is not None:
-            return  # the whole read to come covers it
         self._queue_partition(table, partition)
 
     def _clear_heard(self, table: str, epoch: str, prefixes: Sequence[Mapping[str, str]]) -> None:
@@ -10854,6 +10870,7 @@ class CopyFollower:
                     not from_list
                     and reason is not None
                     and reason not in _NOTES_CANNOT
+                    and reason not in _REFUSED_CHANGES
                     and token is not None
                     and name in self._current_at
                 ):
@@ -10868,6 +10885,9 @@ class CopyFollower:
                         # a whole-table note: the table waits for a full at or past the generation read, and holds no
                         # other table back
                         continue
+                if reason is None and name in self._refused_partitions:
+                    # a change the copy refused (BEHIND_REASONS): behind, never current past it
+                    reason = UNKEYED_PARTITION_REFUSED
                 if reason is not None:
                     # the registry's reason (BEHIND_REASONS): the status and collection_epoch_behind_total say the same
                     behind[name] = reason

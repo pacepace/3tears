@@ -1330,7 +1330,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'standalone'", specifier = ">=0.27" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pydantic-core" },
-    { name = "trafilatura", marker = "extra == 'extract'", specifier = ">=2.0.0" },
+    { name = "trafilatura", marker = "extra == 'extract'", specifier = ">=2.0.0,<3" },
 ]
 provides-extras = ["standalone", "extract"]
 
