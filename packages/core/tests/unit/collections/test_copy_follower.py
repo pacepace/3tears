@@ -1139,10 +1139,9 @@ def _silent_hub(error: Exception | None) -> NatsProxyL3Backend:
     )
 
 
-@pytest.mark.parametrize("error", [NoRespondersError("no responders"), None], ids=["no-responders", "no-reply"])
-async def test_a_hub_with_no_noted_keys_door_leaves_the_follower_behind_never_hung(
-    noted_world: Any, error: Exception | None
-) -> None:
+async def _a_hub_with_no_noted_keys_door(noted_world: Any, error: Exception | None) -> float:
+    """a pass whose hub has no ``l3.noted_keys`` door (none listens, or none replies) ends within the test's 10 s
+    cap, leaves the copy as it was and the table behind: the seconds the pass took."""
     world, registry = noted_world
     l3, log, lock, backend, follower = world
     await _warmed(world, 10)
@@ -1154,9 +1153,32 @@ async def test_a_hub_with_no_noted_keys_door_leaves_the_follower_behind_never_hu
     began = time.monotonic()
     async with asyncio.timeout(10):
         assert not await follower.catch_up()
-    assert time.monotonic() - began < 5, "bounded by the backend's own timeout, attempts included"
+    took = time.monotonic() - began
     assert _copy(backend) == before
     assert follower.status().behind == {_TABLE: "notes_not_covered"}
+    return took
+
+
+@pytest.mark.parametrize("error", [NoRespondersError("no responders"), None], ids=["no-responders", "no-reply"])
+async def test_a_hub_with_no_noted_keys_door_leaves_the_follower_behind_never_hung(
+    noted_world: Any, error: Exception | None
+) -> None:
+    """Flips if a hub with no noted-keys door hangs the pass or changes the copy: it ends (within the 10 s cap) with
+    the table behind. How fast it ends is bounded apart, in
+    ``test_a_hub_with_no_noted_keys_door_ends_the_pass_within_five_seconds``."""
+    await _a_hub_with_no_noted_keys_door(noted_world, error)
+
+
+@pytest.mark.loop_timing
+@pytest.mark.parametrize("error", [NoRespondersError("no responders"), None], ids=["no-responders", "no-reply"])
+async def test_a_hub_with_no_noted_keys_door_ends_the_pass_within_five_seconds(
+    noted_world: Any, error: Exception | None
+) -> None:
+    """the speed bound of the test above: the backend's own timeout (50 ms an attempt, attempts included) ends the
+    pass within 5 s, well before the 10 s cap. A timing, so it runs apart; that the pass ends at all is the test
+    above, which every suite runs."""
+    took = await _a_hub_with_no_noted_keys_door(noted_world, error)
+    assert took < 5, "bounded by the backend's own timeout, attempts included"
 
 
 async def test_the_door_answers_a_page_the_client_reads_back_whole() -> None:

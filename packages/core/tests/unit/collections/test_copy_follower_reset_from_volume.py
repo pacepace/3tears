@@ -1866,12 +1866,15 @@ class _SlowFull:
     def __init__(self, world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
         self.entered = threading.Event()
         self.release = threading.Event()
+        #: set once a held staging has left its hold: until then the reset table's full is still staging
+        self.left = threading.Event()
         stage_rows = world.backend.stage_rows
 
         def staged(stage: str, table: str, rows: Any, key: Any, **kwargs: Any) -> int:
             if table == _RESET and rows.num_rows:
                 self.entered.set()
                 self.release.wait(timeout=30)
+                self.left.set()
             return int(stage_rows(stage, table, rows, key, **kwargs))
 
         monkeypatch.setattr(world.backend, "stage_rows", staged)
@@ -1883,6 +1886,7 @@ class _SlowFull:
                 if table == _RESET and kwargs.get("rows"):
                     self.entered.set()
                     self.release.wait(timeout=30)
+                    self.left.set()
                 return int(stage_part_file(stage, table, path, **kwargs))
 
             monkeypatch.setattr(world.backend, "stage_part_file", staged_file)
@@ -1918,13 +1922,12 @@ async def _publish_reset_full(world: _World, term: int) -> None:
     )
 
 
-async def test_another_tables_change_applies_while_a_reset_table_stages_its_full(
+async def _another_tables_change_while_a_reset_table_stages_its_full(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Flips if a reload holds the pass lock while it stages its table's full (decision 52): the old reload staged
-    and applied under the lock, so every other table's ready change waited for the whole reload (a local burst
-    replay: commit to publish a median 9.4 s, up to 45 s, behind one). Now the full stages outside the lock: while it
-    stages, another table's change is applied and published within the bound, and the reload then swaps in alone."""
+) -> float:
+    """``results`` reset and its full held staging; another table's change applied and published meanwhile, the
+    reset table unchanged until its full swaps in, then the copy equal to L3 with no L3 read of ``results``: the
+    seconds the other table's pass took."""
     world = _World(_volume)
     await world.started()
     old = await _waiting_for_full(world)
@@ -1940,7 +1943,7 @@ async def test_another_tables_change_applies_while_a_reset_table_stages_its_full
         applied = await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
         took = time.monotonic() - began
         assert applied, "the other table's pass did not apply while the reset table's full staged"
-        assert took < 2.0, f"the other table's change waited {took:.2f} s for the reload"
+        assert not slow.left.is_set(), "the other table's pass waited for the reset table's full to stage"
         assert world.same(_OTHER), "the other table's change was not applied while the full staged"
         assert published, "the other table's change was not published while the full staged"
         assert world.copy(_RESET) == old, "the reset table changed before its full swapped in"
@@ -1951,6 +1954,30 @@ async def test_another_tables_change_applies_while_a_reset_table_stages_its_full
     assert await world.follower.catch_up()
     assert world.same()
     assert world.l3.statements[_RESET] == 0
+    return took
+
+
+async def test_another_tables_change_applies_while_a_reset_table_stages_its_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reload holds the pass lock while it stages its table's full (decision 52): the old reload staged
+    and applied under the lock, so every other table's ready change waited for the whole reload (a local burst
+    replay: commit to publish a median 9.4 s, up to 45 s, behind one). Now the full stages outside the lock: while it
+    is still held staging, another table's change is applied and published, and the reload then swaps in alone. How
+    fast the change applies is bounded apart, in
+    ``test_another_tables_change_applies_within_two_seconds_while_a_reset_table_stages_its_full``."""
+    await _another_tables_change_while_a_reset_table_stages_its_full(_volume, monkeypatch)
+
+
+@pytest.mark.loop_timing
+async def test_another_tables_change_applies_within_two_seconds_while_a_reset_table_stages_its_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """the speed bound of the test above: while a reset table's full stages, another table's change applies within
+    2 s. A timing, so it runs apart (2026-12-17: 2.72 s beside a 44 s test on brooks-5950x, ~1.3 s alone); that the
+    change applies while the full stages at all is the test above, which every suite runs."""
+    took = await _another_tables_change_while_a_reset_table_stages_its_full(_volume, monkeypatch)
+    assert took < 2.0, f"the other table's change waited {took:.2f} s for the reload"
 
 
 @pytest.mark.parametrize("shared", [False, True], ids=["duckdb", "worker_backend"])

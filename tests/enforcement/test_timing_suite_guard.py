@@ -581,3 +581,130 @@ def test_the_guard_judges_assertions_on_the_time_a_test_holds_and_the_unit_it_is
         "test_a_value_from_a_helper_that_only_stamps_a_clock",
     ]
     assert [report.nodeid.rsplit("::", 1)[-1] for report in skipped] == ["test_a_skipped_budget"]
+
+
+_TIMEOUT_BUDGET_TESTS = """
+import asyncio
+import time
+
+import pytest
+
+HANG_S = 5.0
+
+
+async def _nothing():
+    return None
+
+
+def in_virtual_time(test):
+    return test
+
+
+class _VirtualLoop:
+    def time(self):
+        return 0.0
+
+
+def test_a_seconds_budget_under_its_own_wait_for():
+    began = time.monotonic()
+    asyncio.run(asyncio.wait_for(_nothing(), timeout=HANG_S))
+    took = time.monotonic() - began
+    assert took < 2.0
+
+
+def test_a_seconds_budget_under_its_own_wait_for_by_position():
+    began = time.perf_counter()
+    asyncio.run(asyncio.wait_for(_nothing(), 10))
+    assert time.perf_counter() - began < 5
+
+
+async def test_a_seconds_budget_under_its_own_asyncio_timeout():
+    began = time.monotonic()
+    async with asyncio.timeout(10):
+        await _nothing()
+    assert time.monotonic() - began < 5
+
+
+@in_virtual_time
+def test_a_wall_clock_budget_in_virtual_time():
+    began = time.monotonic()
+    assert time.monotonic() - began < 0.5
+
+
+def test_a_hang_cap_over_the_code_s_own_timeout():
+    began = time.monotonic()
+    asyncio.run(asyncio.wait_for(_nothing(), timeout=0.2))
+    took = time.monotonic() - began
+    assert took < 2.0
+
+
+def test_a_hang_cap_with_a_timeout_before_the_timed_span():
+    asyncio.run(asyncio.wait_for(_nothing(), timeout=HANG_S))
+    began = time.monotonic()
+    took = time.monotonic() - began
+    assert took < 2.0
+
+
+def test_a_hang_cap_on_a_later_span_of_a_reused_name():
+    began = time.monotonic()
+    asyncio.run(asyncio.wait_for(_nothing(), timeout=HANG_S))
+    began = time.monotonic()
+    took = time.monotonic() - began
+    assert took < 2.0
+
+
+@pytest.mark.loop_timing
+def test_a_marked_seconds_budget_under_its_own_wait_for():
+    began = time.monotonic()
+    asyncio.run(asyncio.wait_for(_nothing(), timeout=HANG_S))
+    assert time.monotonic() - began < 2.0
+
+
+@in_virtual_time
+def test_a_loop_clock_budget_in_virtual_time():
+    loop = _VirtualLoop()
+    began = loop.time()
+    asyncio.run(asyncio.wait_for(_nothing(), timeout=600))
+    held_for = loop.time() - began
+    assert held_for < 0.5
+    assert held_for <= 71
+"""
+
+
+def test_the_guard_refuses_a_seconds_budget_tighter_than_the_timeout_on_the_work_it_timed(
+    pytester: pytest.Pytester,
+) -> None:
+    """Flips if an unmarked test may hold a measured time under a seconds-scale bound smaller than a timeout it set on
+    the very work it timed (``asyncio.wait_for``'s ``timeout=`` or second argument, ``asyncio.timeout``): the timeout
+    already catches a hang, so the bound only says how fast the work was (2026-12-17: ``took < 2.0`` inside a
+    ``wait_for(..., timeout=5.0)`` took 2.72 s on brooks-5950x beside a 44 s test, ~1.3 s alone), or a wall clock read
+    in a virtual-time test may go unjudged; or if a cap over the code's own timeout, a timeout outside the timed span
+    (a reused start name included), a marked test or a loop clock under ``in_virtual_time`` is refused."""
+    pytester.makeconftest('pytest_plugins = ["tests.timing_suite"]')
+    pytester.makeini("[pytest]\nmarkers =\n    loop_timing: times apart\n")
+    pytester.makepyfile(test_timeouts=_TIMEOUT_BUDGET_TESTS)
+    recorded = pytester.inline_run("-p", "no:cacheprovider", "-p", "no:asyncio")
+    refused = {
+        report.nodeid.rsplit("::", 1)[-1]: str(report.longrepr)
+        for report in recorded.getreports("pytest_runtest_logreport")
+        if report.failed
+    }
+    assert set(refused) == {
+        "test_a_seconds_budget_under_its_own_wait_for",
+        "test_a_seconds_budget_under_its_own_wait_for_by_position",
+        "test_a_seconds_budget_under_its_own_asyncio_timeout",
+        "test_a_wall_clock_budget_in_virtual_time",
+    }, refused
+    for test, message in refused.items():
+        assert "mark it @pytest.mark.loop_timing" in message, (test, message)
+    assert (
+        "tighter than the timeout set on the work it timed" in refused["test_a_seconds_budget_under_its_own_wait_for"]
+    )
+    passed, _, _ = recorded.listoutcomes()
+    assert sorted(report.nodeid.rsplit("::", 1)[-1] for report in passed) == [
+        "test_a_hang_cap_on_a_later_span_of_a_reused_name",
+        "test_a_hang_cap_over_the_code_s_own_timeout",
+        "test_a_hang_cap_with_a_timeout_before_the_timed_span",
+        "test_a_loop_clock_budget_in_virtual_time",
+        "test_a_marked_seconds_budget_under_its_own_wait_for",
+    ]

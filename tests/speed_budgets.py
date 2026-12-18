@@ -14,10 +14,17 @@ sub-millisecond medians). This reads the test, and finds the shapes that fail by
   (``budget = 0.05``), and the time's unit followed (``*_ns`` clocks are nanoseconds, ``elapsed * 1000`` is
   milliseconds, through any number of derived names).
 
-A seconds-scale cap is left alone (``time.monotonic() - started < 2.0`` on a timeout path says it finished well before
-a hang: a loaded host misses it by seconds, never by a fraction), as is a lower bound (``elapsed >= 0.4``), a poll
+* a budget under the work's own timeout: a measured time under any number (seconds-scale too) smaller than a
+  ``timeout`` the test set on the very work it timed (``took < 2.0`` on a span inside ``asyncio.wait_for(..., timeout=
+  5.0)``). The timeout already catches a hang, so the tighter bound only says how fast the work was, which a loaded
+  host breaks: 2026-12-17, ``took < 2.0`` on a pass that takes 1.3 s alone took 2.72 s beside a 44 s test on
+  brooks-5950x.
+
+A seconds-scale cap is otherwise left alone (``time.monotonic() - started < 2.0`` on a timeout path with no tighter
+timeout of its own says it finished well before a hang), as is a lower bound (``elapsed >= 0.4``), a poll
 loop's deadline (a ``while`` or ``if`` condition is never judged: only an ``assert``), and a name that holds no time (an
-error rate under 0.01).
+error rate under 0.01), and a loop clock in a test run ``in_virtual_time`` (its ``loop.time()`` is scripted: a wall clock
+there is still read as one).
 
 A name holds a time when it is assigned from a clock, from a function that *returns* one (a helper that merely reads a
 clock to stamp something does not), or from a value made of one by arithmetic, ``min``/``max``/``sum`` and the like.
@@ -73,8 +80,9 @@ _FOLDS: dict[type[ast.operator], Callable[[float, float], float]] = {
 _ORDERS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
 
 
-def _is_clock_call(node: ast.AST) -> bool:
-    """whether ``node`` reads a clock: ``time.monotonic()``, a bare ``monotonic()``, ``loop.time()``, a repo timer."""
+def _is_clock_call(node: ast.AST, virtual: bool = False) -> bool:
+    """whether ``node`` reads a clock: ``time.monotonic()``, a bare ``monotonic()``, ``loop.time()``, a repo timer;
+    ``loop.time()`` not when ``virtual`` (the test runs ``in_virtual_time``, whose loop clock is scripted)."""
     if not isinstance(node, ast.Call):
         return False
     function = node.func
@@ -86,6 +94,8 @@ def _is_clock_call(node: ast.AST) -> bool:
     if isinstance(receiver, ast.Name) and receiver.id == "time" and function.attr in _CLOCKS:
         return True
     if function.attr == "time" and not node.args:
+        if virtual:
+            return False
         if isinstance(receiver, ast.Call):
             return _called_name(receiver) in ("get_running_loop", "get_event_loop")
         named = receiver.id if isinstance(receiver, ast.Name) else getattr(receiver, "attr", "")
@@ -186,6 +196,13 @@ class _Scope:
     def __init__(self, node: ast.FunctionDef | ast.AsyncFunctionDef, module: _Module) -> None:
         self.module = module
         self.node = node
+        #: whether the test runs on a virtual-time loop (``in_virtual_time``): its loop clock measures no host
+        self.virtual = any(
+            isinstance(name, ast.Name | ast.Attribute)
+            and getattr(name, "id", getattr(name, "attr", "")) == "in_virtual_time"
+            for decorator in node.decorator_list
+            for name in ast.walk(decorator)
+        )
         #: each name holding a time, with the seconds one unit of it is
         self.clocked: dict[str, float] = {}
         #: the names holding a quotient of two times
@@ -194,6 +211,8 @@ class _Scope:
         self.constants: dict[str, float] = {}
         assignments: list[tuple[list[str], ast.AST]] = []
         counts: dict[str, int] = {}
+        #: each name's assignments: the line and the value
+        self.assigned: dict[str, list[tuple[int, ast.AST]]] = {}
         for inner in ast.walk(node):
             targets: list[ast.AST] = []
             value: ast.AST | None = None
@@ -203,11 +222,12 @@ class _Scope:
                 targets, value = [inner.target], inner.value
             elif isinstance(inner, ast.NamedExpr):
                 targets, value = [inner.target], inner.value
-            if value is not None:
+            if value is not None and isinstance(inner, ast.stmt | ast.expr):
                 names = [name.id for target in targets for name in ast.walk(target) if isinstance(name, ast.Name)]
                 assignments.append((names, value))
                 for name in names:
                     counts[name] = counts.get(name, 0) + 1
+                    self.assigned.setdefault(name, []).append((inner.lineno, value))
         arguments = {argument.arg for argument in ast.walk(node.args) if isinstance(argument, ast.arg)}
         for names, value in assignments:
             number = module.fold(value, self.constants)
@@ -229,7 +249,7 @@ class _Scope:
         if isinstance(node, ast.Name):
             return node.id in self.clocked
         if isinstance(node, ast.Call):
-            if _is_clock_call(node) or _called_name(node) in self.module.timers:
+            if _is_clock_call(node, self.virtual) or _called_name(node) in self.module.timers:
                 return True
             return _called_name(node) in _PASSES and any(self.carries(argument) for argument in node.args)
         if isinstance(node, ast.BinOp):
@@ -256,7 +276,7 @@ class _Scope:
         if isinstance(node, ast.Name):
             return self.clocked.get(node.id, 1.0)
         if isinstance(node, ast.Call):
-            if _is_clock_call(node):
+            if _is_clock_call(node, self.virtual):
                 return 1e-9 if _called_name(node).endswith("_ns") else 1.0
             return min((self.scale_of(a) for a in node.args if self.carries(a)), default=1.0)
         if isinstance(node, ast.BinOp):
@@ -300,6 +320,52 @@ class _Scope:
                     found.extend(self._compared(node))
         return found
 
+    def _span_start(self, node: ast.AST, before: int) -> int | None:
+        """the first line of the clock reads ``node``'s time is made of, through the names it is assigned to, each
+        name by its last assignment before line ``before`` (a name reused for a later span starts that span); None
+        when it reads none there."""
+        starts: list[int] = []
+        seen: set[str] = set()
+        pending = [name.id for name in ast.walk(node) if isinstance(name, ast.Name)]
+        if any(_is_clock_call(inner, self.virtual) for inner in ast.walk(node)):
+            starts.append(before)
+        while pending:
+            name = pending.pop()
+            if name in seen or name not in self.clocked:
+                continue
+            seen.add(name)
+            earlier = [(line, value) for line, value in self.assigned.get(name, []) if line < before]
+            if not earlier:
+                continue
+            line, value = max(earlier, key=lambda assigned: assigned[0])
+            if any(_is_clock_call(inner, self.virtual) for inner in ast.walk(value)):
+                starts.append(line)
+            pending.extend(inner.id for inner in ast.walk(value) if isinstance(inner, ast.Name))
+        return min(starts) if starts else None
+
+    def _timeout_over(self, lesser: ast.AST, line: int) -> float:
+        """the largest ``timeout`` (in seconds) the test set on the work ``lesser`` timed: a call between the first
+        clock read of the time and the assert at ``line`` that takes ``timeout=``, or ``asyncio.wait_for``'s second
+        argument or ``asyncio.timeout``'s first; 0 when there is none."""
+        start = self._span_start(lesser, line)
+        if start is None:
+            return 0.0
+        found = 0.0
+        for inner in _own_nodes(self.node):
+            if not isinstance(inner, ast.Call) or not start <= inner.lineno <= line:
+                continue
+            given = [keyword.value for keyword in inner.keywords if keyword.arg == "timeout"]
+            called = _called_name(inner)
+            if called == "wait_for" and len(inner.args) > 1:
+                given.append(inner.args[1])
+            elif called == "timeout" and inner.args:
+                given.append(inner.args[0])
+            for value in given:
+                number = self.module.fold(value, self.constants)
+                if number is not None:
+                    found = max(found, number)
+        return found
+
     def _compared(self, node: ast.Compare) -> list[str]:
         """what one comparison holds under a bound that a busy host breaks."""
         found: list[str] = []
@@ -313,8 +379,14 @@ class _Scope:
             elif self.carries(lesser):
                 limit = self.module.fold(greater, self.constants)
                 if limit is not None:
-                    if limit * self.scale_of(lesser) < SUB_SECOND:
+                    seconds = limit * self.scale_of(lesser)
+                    if seconds < SUB_SECOND:
                         found.append(f"line {node.lineno}: a measured time held under a sub-second budget")
+                    elif seconds < self._timeout_over(lesser, node.lineno):
+                        found.append(
+                            f"line {node.lineno}: a measured time held under a budget tighter than the timeout set on"
+                            " the work it timed"
+                        )
                 elif self.multiplies_a_time(greater):
                     found.append(f"line {node.lineno}: a measured time held under a multiple of another")
         return found

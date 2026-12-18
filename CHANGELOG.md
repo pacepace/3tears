@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+- tests: the timing guard (`tests/speed_budgets.py`) also refuses an unmarked test that holds a measured time under a
+  seconds-scale bound tighter than a timeout it set on the same work (`asyncio.wait_for`, `asyncio.timeout`): the
+  timeout already catches a hang, so the bound only measures speed (2026-12-17: `took < 2.0` inside a 5 s `wait_for`
+  took 2.72 s on brooks-5950x, ~1.3 s alone). A loop clock under `in_virtual_time` is not judged. The five tests it
+  found (copy follower reset from volume, copy follower no noted-keys door, lost writes stop, epoch table-follow stop,
+  NATS backpressured ping) keep their checks in the default suite and move only the bound to a `loop_timing` sibling.
+
 ## v0.98.0 -- 2026-12-17
 
 ### core: the older writers' whole-table record is refused, and its rolling_upgrade reads are gone (0.98.0 contract)
