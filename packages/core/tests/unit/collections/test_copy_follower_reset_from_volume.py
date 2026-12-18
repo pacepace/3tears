@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import errno
+import functools
 import json
 import math
 import os
@@ -63,7 +64,7 @@ from threetears.core.collections.change_notes import NotedKeysCursor, NotedKeysP
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
-from packages.core.tests.collector_support import collected_where_built  # noqa: E402
+from packages.core.tests.collector_support import collected_where_built, thawed_where_called  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS, as_the_pool  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS, heard_scopes_job  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
@@ -4882,7 +4883,7 @@ async def _backlog_then_a_load(world: _World) -> str:
     await world.started()
     for n, state in enumerate(_LOAD_STATES):
         # the writer's side, off the loop: a commit of 100,000 rows built and recorded is the test's, not the copy's
-        await asyncio.to_thread(_backlog_written, world, [(state, geo, n) for geo in range(100_000)])
+        await asyncio.to_thread(_backlog_written, world, functools.partial(_state_rows, state, n))
     world.writes += 1
     delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
     delta.clears([{"state": state} for state in _LOAD_STATES])
@@ -4896,28 +4897,42 @@ async def _backlog_then_a_load(world: _World) -> str:
     return file
 
 
-def _backlog_written(world: _World, rows: list[tuple[str, int, int]]) -> None:
-    """a commit of night-sized rows (:meth:`_World.write`) on the caller's thread (a test's own: never the loop's), the
-    collector's walk of the records it leaves paid there too (:func:`collected_where_built`): the log keeps each
-    record a ``ChangedRow`` a key, 3.6 million tracked objects at this test's 1,100,000 keys, and a full walk of them
-    that ran on the loop held a pass's turn 0.310 s (``text_key_batch``, PR 1583's CI) and 0.290 s (``_take_files_of``,
-    an earlier run) of loop-thread CPU, the pass's own longest turn 20 ms."""
-    with collected_where_built():
-        world.write(_RESET, rows)
+def _backlog_written(world: _World, rows: Callable[[], list[tuple[str, int, int]]]) -> None:
+    """a commit of night-sized rows (:meth:`_World.write`), built and written on the caller's thread (a test's own:
+    never the loop's), the collector's walk of the records it leaves paid there and never again
+    (:func:`collected_where_built`, ``frozen``): the log keeps each record a ``ChangedRow`` a key, 3.6 million tracked
+    objects at this test's 1,100,000 keys, and a full walk of them that ran on the loop held a pass's turn 0.310 s and
+    0.351 s (``text_key_batch``, PR 1583's and PR 1596's CI, the second with the walk already paid here, unfrozen) and
+    0.290 s (``_take_files_of``, an earlier run) of loop-thread CPU, the pass's own longest turn 20 ms. Frozen, a
+    collection walks only what the test made since; :func:`_released` puts it back."""
+    with collected_where_built(frozen=True):
+        world.write(_RESET, rows())
 
 
 async def _released(held: list[_World]) -> None:
     """the million-key world (its follower's state, its copy, its L3) let go on a thread, never as the test's frame
-    ends on the loop. Why: dropped there it was freed in one turn of the test's own task, no frame of ours on the
-    stack: 0.33-1.16 s of loop-thread CPU, past the loop gate's 0.25 s (faulthandler at the stall, 2026-12-09)."""
+    ends on the loop, and what :func:`_backlog_written` froze put back and walked there (:func:`thawed_where_called`),
+    so its cycles go with the test. Why: dropped there it was freed in one turn of the test's own task, no frame of
+    ours on the stack: 0.33-1.16 s of loop-thread CPU, past the loop gate's 0.25 s (faulthandler at the stall,
+    2026-12-09)."""
     await emptied_off_loop([held])
+    await asyncio.to_thread(thawed_where_called)
 
 
 async def _heard_while_waiting(world: _World, keys: int) -> None:
     for start in range(0, keys, 100_000):
-        rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
-        await asyncio.to_thread(_backlog_written, world, rows)
+        await asyncio.to_thread(_backlog_written, world, functools.partial(_heard_rows, start))
         await world.follower.catch_up()
+
+
+def _state_rows(state: str, n: int) -> list[tuple[str, int, int]]:
+    """one state's 100,000 keys of the backlog, its ``n``-th commit: built on the test's thread."""
+    return [(state, geo, n) for geo in range(100_000)]
+
+
+def _heard_rows(start: int) -> list[tuple[str, int, int]]:
+    """100,000 keys heard during the load's wait, from ``start``, over the load's states: built on the test's thread."""
+    return [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
 
 
 async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it(
