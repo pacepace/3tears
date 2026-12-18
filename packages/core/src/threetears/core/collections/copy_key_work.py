@@ -17,7 +17,7 @@ and the flags as numpy ``bool`` bytes. Each ``*_job`` is the worker's entry; its
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,6 +135,9 @@ __all__ = [
     "past_floor_job",
     "past_floor_of",
     "past_states_job",
+    "HEAR_NONE",
+    "HEAR_OWN",
+    "HEAR_WHOLE",
     "restaged_answer",
     "restaged_job",
     "restaged_of",
@@ -3185,6 +3188,7 @@ def _left_in_file(
     leave: Collection[str],
     scope: tuple[str, str | None, str] | None,
     only: Collection[str] | None = None,
+    file_scopes: Callable[[], Any] | None = None,
 ) -> tuple[Any, tuple[str, ...], int]:
     """one file's keys read for a pass, less those of a state the pass leaves in the file (a write in progress holds
     it, a load's wait holds it, or an older change of it is not read yet): those stay held by the file's name, never as
@@ -3212,6 +3216,9 @@ def _left_in_file(
     :ptype scope: tuple[str, str | None, str] | None
     :param only: the states taken, every other left; None to leave ``leave``
     :ptype only: Collection[str] | None
+    :param file_scopes: for a key that does not name its state, the file's keys with each one's state as read once
+        for every record of its commit (:func:`_file_key_scopes`, None when unreadable); None to read them here
+    :ptype file_scopes: Callable[[], pyarrow.Table | None] | None
     :return: the keys taken, the states left (one a state, never one a key) and how many keys were left
     :rtype: tuple[pyarrow.Table, tuple[str, ...], int]
     """
@@ -3220,6 +3227,8 @@ def _left_in_file(
     column, at, prefix = scope
     if at is not None:
         scopes = _scope_texts(prefix, batch.column(at))
+    elif file_scopes is not None:
+        scopes = _scopes_of_rows(key, instants, column, prefix, file_scopes(), batch)
     else:
         scopes = heard_row_scopes_of(table, key, instants, (column, prefix), batch, ((epoch, file),), root)
     if only is not None:
@@ -3245,7 +3254,7 @@ def _held_files_of(
     incarnation: str | None,
     states: tuple[str, str | None, str] | None = None,
     listed: Sequence[bytes | None] = (),
-    shared: Sequence[bool] = (),
+    shared: Sequence[int] = (),
 ) -> tuple[Any, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]:
     """the keys of some delta files a copy holds by name (decision 58 of ``docs/design-pod-delta-files.md``, every
     change heard of a table on delta files since its 2026-12-07 amendment), as the batch heard: each file's keys read
@@ -3291,10 +3300,11 @@ def _held_files_of(
         .collections.delta_files.text_key_batch`'s shape), or None for a record that lists none; a file past its end
         is judged by nothing
     :ptype listed: Sequence[bytes | None]
-    :param shared: by position with ``files``, whether its record is one of several of its commit naming the one file
-        (:attr:`~threetears.core.collections.epoch_change.EpochChange.part`, a count above 1): such a record hears only
-        its own listed keys from the file, at its epoch (:func:`_own_keys`); a file past its end is heard whole
-    :ptype shared: Sequence[bool]
+    :param shared: by position with ``files``, how its record hears its file (:data:`HEAR_WHOLE`, :data:`HEAR_OWN`,
+        :data:`HEAR_NONE`): one of several records of a split commit of rows hears only its own listed keys, at its
+        epoch (:func:`_own_keys`); a split change's prefix run before its last hears nothing, the last the whole file
+        once (the write's epoch); any other record, and one past its end, the whole file
+    :ptype shared: Sequence[int]
     :return: the keys heard, how many files were read (a prefix of ``files``), why the next could not be
         (``file_missing``, ``file_unreadable``, ``key_not_in_file``) or None when every one was, and each file read's
         states left in it and their keys (one entry a file)
@@ -3305,12 +3315,21 @@ def _held_files_of(
     spoiled: set[str] = set()  # function-local: the states a rewritten file stopped, one a state
     stopped = False  # a table of no scope taken alone: a file not its write's stops every later one
     why: str | None = None
-    # function-local: each file read once, however many of its commit's records this read takes (a commit past one
-    # record names its file in each, the writer's changed_row_runs)
-    reads: dict[str, DeltaKeys] = {}
+    # function-local: the last file read, kept for the next record of its commit (a commit past one record names its
+    # file in each, the writer's changed_row_runs, and its records are adjacent): read once a commit, one file's keys
+    # held at a time, never every file's of the read
+    last: tuple[str, DeltaKeys, _FileScopes] | None = None
     for at, (file, epoch, leave, only) in enumerate(files):
-        reach = reads.get(file)
-        if reach is None:
+        hear = shared[at] if at < len(shared) else HEAR_WHOLE
+        if hear == HEAR_NONE:
+            # a prefix run before its change's last: the last hears the file, once, at the write's epoch
+            batches.append(heard_schema(key).empty_table())
+            left.append(((), 0))
+            continue
+        if last is not None and last[0] == file:
+            reach, file_scopes = last[1], last[2]
+        else:
+            last = None
             try:
                 reach = read_delta_file_keys(Path(root) / file, table=table)
             except FileNotFoundError:
@@ -3321,7 +3340,8 @@ def _held_files_of(
                     "file_unreadable"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
                 )
                 break
-            reads[file] = reach
+            file_scopes = _FileScopes(table, key, root, file, states[0] if states is not None else None)
+            last = (file, reach, file_scopes)
         record = listed[at] if at < len(listed) else None
         if record is not None and _short_of_record(key, instants, reach, from_ipc(record)):
             # the keys come from the file now, not from the record: a file that lost a key its record names would
@@ -3330,7 +3350,7 @@ def _held_files_of(
             why = "key_not_in_file"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
             break
         keys = heard_of(key, instants, reach.keys, epoch)
-        if record is not None and at < len(shared) and shared[at]:
+        if record is not None and hear == HEAR_OWN:
             keys = _own_keys(key, instants, keys, from_ipc(record))
         taken: Collection[str] | None = None
         if only is not None and not only:
@@ -3343,13 +3363,88 @@ def _held_files_of(
             if reach.origin != "write":
                 spoiled.update(only)
             taken = frozenset(only) - spoiled
-        batch, named, count = _left_in_file(table, key, instants, root, file, epoch, keys, leave, states, taken)
+        batch, named, count = _left_in_file(
+            table, key, instants, root, file, epoch, keys, leave, states, taken, file_scopes
+        )
         batches.append(batch)
         left.append((named, count))
     heard = joined(batches, heard_schema(key))
     if scope is not None and versions is not None and heard.num_rows:
         heard = _past_states_of(key, scope, heard, versions, incarnation)
     return heard, len(batches), why, tuple(left)
+
+
+#: how a record hears its delta file (:func:`_held_files_of`'s ``shared``): every key of it
+HEAR_WHOLE: Final = 0
+#: only the keys the record lists (one of several records of a split commit of rows, :func:`_own_keys`)
+HEAR_OWN: Final = 1
+#: nothing: a prefix run of a split whole-table change before its last, which hears the file once
+HEAR_NONE: Final = 2
+
+
+class _FileScopes:
+    """a delta file's keys with each one's state (its last row of the key there), read off the volume once for every
+    record of its commit that asks (:func:`_left_in_file`), never once a record; None once read when the file cannot be
+    read (its keys' states are then not known, and they are taken, as :func:`heard_row_scopes_of` does). Function-local
+    to one read of :func:`_held_files_of`.
+    """
+
+    __slots__ = ("_column", "_file", "_key", "_read", "_root", "_rows", "_table")
+
+    def __init__(self, table: str, key: Sequence[str], root: str, file: str, column: str | None) -> None:
+        self._table, self._key, self._root, self._file, self._column = table, key, root, file, column
+        self._read = False
+        self._rows: Any = None
+
+    def __call__(self) -> Any:
+        """the file's keys with their states, read on the first call.
+
+        :return: the rows (key columns and the state column), each key once; None when the file cannot be read
+        :rtype: pyarrow.Table | None
+        """
+        if not self._read:
+            self._read = True
+            if self._column is not None:
+                try:
+                    rows = read_delta_file_key_scopes(
+                        Path(self._root) / self._file, table=self._table, column=self._column
+                    )
+                except FileNotFoundError, DeltaFileUnreadableError:
+                    # NOSILENT: its keys' states are not known, so they are taken; the pass's own read of the file
+                    # waits for it, counted and logged at WARNING (copy_follower._merge_from_files)
+                    rows = None
+                self._rows = None if rows is None else rows.take(pa.array(last_rows(rows, self._key)))
+        return self._rows
+
+
+def _scopes_of_rows(
+    key: Sequence[str], instants: Collection[str], column: str, prefix: str, rows: Any, heard: Any
+) -> Any:
+    """each key heard's scope from its file's keys with their states (:class:`_FileScopes`): ``prefix`` and the
+    state, null where not known (the file unreadable, a key it lacks, a row that left the state out). Arrow and numpy,
+    never a Python object a key: the same lookup as :func:`heard_row_scopes_of`'s, of a file read once.
+
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param column: the state column
+    :ptype column: str
+    :param prefix: the scope's prefix
+    :ptype prefix: str
+    :param rows: the file's keys with their states, each key once; None when not known
+    :ptype rows: pyarrow.Table | None
+    :param heard: the keys heard, key columns as text
+    :ptype heard: pyarrow.Table
+    :return: each key heard's scope, in order
+    :rtype: pyarrow.Array
+    """
+    if rows is None or not heard.num_rows:
+        return pa.nulls(heard.num_rows, pa.string())
+    file_codes, heard_codes = key_codes([key_text_table(rows, key, instants), heard], key)
+    places = pc.index_in(pa.array(heard_codes), value_set=pa.array(file_codes))
+    values = rows.column(column).combine_chunks().take(places)
+    return pc.if_else(pc.is_valid(values), _scope_texts(prefix, values), pa.scalar(None, pa.string()))
 
 
 def _own_keys(key: Sequence[str], instants: Collection[str], heard: Any, record: Any) -> Any:
@@ -3410,7 +3505,7 @@ def held_files_job(
     incarnation: str | None,
     states: tuple[str, str | None, str] | None = None,
     listed: tuple[bytes | None, ...] = (),
-    shared: tuple[bool, ...] = (),
+    shared: tuple[int, ...] = (),
 ) -> tuple[bytes, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]:
     """:func:`_held_files_of`: the worker's job, the keys handed back as IPC.
 
@@ -3435,9 +3530,9 @@ def held_files_job(
     :ptype states: tuple[str, str | None, str] | None
     :param listed: by position with ``files``, the keys its record names (IPC) or None (:func:`_held_files_of`)
     :ptype listed: tuple[bytes | None, ...]
-    :param shared: by position with ``files``, whether its record is one of several of its commit naming the one file
-        (:func:`_held_files_of`)
-    :ptype shared: tuple[bool, ...]
+    :param shared: by position with ``files``, how its record hears its file (:data:`HEAR_WHOLE`, :data:`HEAR_OWN`,
+        :data:`HEAR_NONE`, :func:`_held_files_of`)
+    :ptype shared: tuple[int, ...]
     :return: the keys heard (IPC), the files read, why the next could not be, and each file's states left and keys
     :rtype: tuple[bytes, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]
     """

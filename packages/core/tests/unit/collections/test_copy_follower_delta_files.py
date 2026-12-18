@@ -1263,6 +1263,131 @@ def _resets_from_file() -> float:
     return REGISTRY.get_sample_value("copy_follower_resets_from_file_total", {"table": _TABLE}) or 0.0
 
 
+def _held_files(
+    volume: Path,
+    files: Sequence[tuple[str, str, tuple[str, ...], tuple[str, ...] | None]],
+    listed: Sequence[bytes | None],
+    shared: Sequence[int],
+    states: tuple[str, str | None, str] | None = None,
+) -> tuple[Any, int, str | None, Any]:
+    """the worker's read of ``files`` (each a file, its epoch, the states left in it, those taken alone), as the pool
+    runs it."""
+    blob, read, why, left = as_the_pool(
+        copy_key_work.held_files_job,
+        _TABLE,
+        _KEY,
+        frozenset(),
+        str(volume),
+        tuple(files),
+        None,
+        None,
+        None,
+        states,
+        tuple(listed),
+        tuple(shared),
+    )
+    return copy_key_work.from_ipc(blob), read, why, left
+
+
+def test_a_read_of_several_files_holds_one_files_keys_at_a_time(_volume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if the worker's read keeps every file's keys it read until the read ends (a take of many files held them
+    all at once): only the last file read is kept, for the next record of its commit (a commit's records are adjacent).
+    A, A, B reads A once and B once; A, B, A reads A again, since B's read let A go."""
+    one = _save(_volume, "one", ("rows", [_row("VA", 1, 1)], ["state", "geo_id", "votes"]))
+    two = _save(_volume, "two", ("rows", [_row("VA", 2, 2)], ["state", "geo_id", "votes"]))
+    reads: list[str] = []
+    read = read_delta_file_keys
+
+    def counted(path: Path, **checks: Any) -> Any:
+        reads.append(path.name)
+        return read(path, **checks)
+
+    monkeypatch.setattr(copy_key_work, "read_delta_file_keys", counted)
+    for order in ((one, one, two), (one, two, one)):
+        reads.clear()
+        files = [(name, f"inc:{at + 1}", (), None) for at, name in enumerate(order)]
+        _, read_count, why, _ = _held_files(_volume, files, [None] * 3, [0] * 3)
+        assert (read_count, why) == (3, None)
+        held_one_at_a_time = [Path(name).name for at, name in enumerate(order) if not at or order[at - 1] != name]
+        assert reads == held_one_at_a_time, (order, reads)
+
+
+def test_a_split_commits_file_is_read_for_its_states_once_for_all_its_records(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a commit split into records, read for a table whose state is judged from its rows with a state left in
+    the file (a write holds IL), has its file's states read once a record: three records read it three times. Read once,
+    each record keeps its own VA keys and leaves IL's in the file."""
+    rows = [_row("VA", geo, geo) for geo in range(3)] + [_row("IL", geo, geo) for geo in range(3)]
+    name = _save(_volume, "split", ("rows", rows, ["state", "geo_id", "votes"]))
+    runs = [[("VA", 0), ("IL", 0)], [("VA", 1), ("IL", 1)], [("VA", 2), ("IL", 2)]]
+    reads: list[Path] = []
+    read = delta_files.read_delta_file_key_scopes
+
+    def counted(path: Path, **checks: Any) -> Any:
+        reads.append(path)
+        return read(path, **checks)
+
+    monkeypatch.setattr(copy_key_work, "read_delta_file_key_scopes", counted)
+    files = [(name, f"inc:{at + 1}", ("state:IL",), None) for at in range(3)]
+    heard, read_count, why, left = _held_files(
+        _volume, files, [_listed(run) for run in runs], [1] * 3, ("state", None, "state:")
+    )
+    assert (read_count, why) == (3, None)
+    assert len(reads) == 1, f"the file's states read {len(reads)} times"
+    assert _keys_and_epochs(heard) == [("VA", str(at), f"inc:{at + 1}") for at in range(3)]
+    assert list(left) == [(("state:IL",), 1)] * 3
+
+
+@pytest.mark.parametrize("keys", [6, 9_000])
+async def test_a_split_prefix_runs_file_is_heard_once_at_its_last_records_epoch(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, keys: int
+) -> None:
+    """Flips if each record of a whole-table change split into prefix runs (each naming the commit's one file, ``part``
+    of several, listing no key) hears every key of the file at its own epoch: a load replacing VA in three runs was
+    heard three times, staged three times over (as a split commit of rows was, 2026-12-18). The file is heard once, at
+    the last record's epoch (the write's), and the copy ends equal to L3 with no L3 read."""
+    world = _world(page_size=5_000, workers=_HereWorkers())
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    rows = [_row("VA", 100 + geo, geo, "load", _LATER) for geo in range(keys)]
+    name = _save(_volume, "load", ("rows", rows, list(_NAMES)))
+    l3.insert(rows)
+    runs = 3
+    first: int | None = None
+    for index in range(runs):
+        token = await log.advance(_TABLE)
+        log.records[token] = EpochChange(
+            table=_TABLE,
+            token=token,
+            whole_table=True,
+            prefixes=[{"state": "VA", "geo_id": str(100 + index)}],
+            delta_file=name,
+            part=(index, runs),
+            part_from=first,
+        )
+        first = first if first is not None else log.count
+    lock.commit("state:VA")
+    heard: list[list[tuple[str, str, str]]] = []
+    held = copy_key_work.held_files_job
+
+    @functools.wraps(held)
+    def counted_held(*args: Any) -> Any:
+        answer = held(*args)
+        heard.append(_keys_and_epochs(copy_key_work.from_ipc(answer[0])))
+        return answer
+
+    monkeypatch.setattr(copy_follower, "held_files_job", counted_held)
+
+    assert await follower.catch_up()
+
+    every = [key for batch in heard for key in batch]
+    assert len(every) == keys, f"{len(every)} keys heard of a file of {keys}"
+    assert {epoch for _, _, epoch in every} == {f"inc:{log.count}"}
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
 async def test_a_reset_naming_its_file_is_applied_from_it_with_no_reload_and_no_l3_statement(_volume: Path) -> None:
     """Flips if a copy meets a reset whose record names its delta file (the clear, the one empty prefix, then the three
     rows the reset's transaction wrote) and reloads the table whole, reads L3, keeps a row of the old table, keeps a

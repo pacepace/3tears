@@ -133,6 +133,9 @@ from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.copy_key_work import (
     StagedFullParts,
     HEARD_INLINE_TEXT_KEYS,
+    HEAR_NONE,
+    HEAR_OWN,
+    HEAR_WHOLE,
     INLINE_KEYS,
     RecordSpec,
     cleared_reach_job,
@@ -1412,6 +1415,27 @@ def _scope_at(table: FollowedTable) -> tuple[str, int] | None:
     """
     at = table.scope_in_key
     return None if table.scope is None or at is None else (table.scope[1], at)
+
+
+def _hears(record: EpochChange) -> int:
+    """how a record hears its delta file (:func:`~threetears.core.collections.copy_key_work.held_files_job`): one of
+    several records of a split commit of rows (``part`` of a count above 1, each naming the commit's one file) its own
+    listed keys alone (``HEAR_OWN``); a split whole-table change's prefix run (no keys listed) before its last, nothing
+    (``HEAR_NONE``), the last the whole file once, at the write's epoch; any other record the whole file. Why
+    (2026-12-18): each record of such a commit heard every key of the file at its own epoch, so a commit in R records
+    was staged R times over.
+
+    :param record: the record
+    :ptype record: EpochChange
+    :return: how it hears its file
+    :rtype: int
+    """
+    part = record.part
+    if part is None or part[1] <= 1:
+        return HEAR_WHOLE
+    if record.rows and not record.keys_unknown:
+        return HEAR_OWN
+    return HEAR_NONE if part[0] < part[1] - 1 else HEAR_WHOLE
 
 
 def _write_parked(state: _TableState, held: frozenset[str] | None) -> Any:
@@ -7999,7 +8023,8 @@ class CopyFollower:
         # a thread, _records_keys), None for one that lists none: as the writer does, since the keys heard are the
         # file's now
         listing: list[EpochChange | None] = []
-        shared: list[bool] = []  # function-local: by position with ``files``, the record one of its commit's several
+        # function-local: by position with ``files``, how its record hears its file (copy_key_work.HEAR_*)
+        shared: list[int] = []
         named: dict[str, _HeldFile] = {}  # function-local: an epoch's states, its record's
         # function-local: each epoch's write version, as its entry holds it or its record's file names it (the record
         # read here for the take, option A's one read: no other). One an epoch taken, never one a key
@@ -8050,9 +8075,7 @@ class CopyFollower:
             # the record's own keys, already decoded as the log answered it; bounded by a record's size cap (a commit
             # too big to list names none, keys_unknown), one batch a record, never kept past this read
             listing.append(record if record.rows and not record.keys_unknown else None)
-            # one of several records of its commit naming the commit's one file: it hears its own keys alone from it
-            # (copy_key_work._own_keys), never every key of the file once a record
-            shared.append(record.part is not None and record.part[1] > 1)
+            shared.append(_hears(record))
             # a wait names the states its record names (a commit too big to list, decision 31), never its keys'
             stop = (epoch, record.delta_file, "file_missing", None if record.scopes is None else states)
         taken: list[str] = []  # function-local: the epochs heard as keys, every state of them
