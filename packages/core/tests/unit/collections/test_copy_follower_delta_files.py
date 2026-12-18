@@ -123,7 +123,7 @@ from threetears.core.collections.registry import WantedFile  # noqa: E402
 from threetears.core.collections.invalidation_rows import invalidation_batches  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.config import DefaultCoreConfig  # noqa: E402
-from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS, as_the_pool  # noqa: E402
 from packages.core.tests.unit.collections.keys_only_files import keys_only_file  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.process_memory import MemoryReporter  # noqa: E402
@@ -1052,7 +1052,8 @@ def _heard_of_runs(
 ) -> tuple[Any, int, str | None]:
     """the worker's read of one file named by ``runs``' records (epochs inc:1, inc:2, ...), each listing its run."""
     files = tuple((name, f"inc:{at + 1}", (), None) for at in range(len(runs)))
-    blob, read, why, _ = copy_key_work.held_files_job(
+    blob, read, why, _ = as_the_pool(
+        copy_key_work.held_files_job,
         _TABLE,
         _KEY,
         frozenset(),
@@ -1123,8 +1124,19 @@ def test_a_single_record_commit_and_a_keys_unknown_record_hear_their_whole_file(
     name = _save(_volume, "one", ("rows", [_row("VA", geo, geo) for geo in range(4)], ["state", "geo_id", "votes"]))
     heard, read, why = _heard_of_runs(_volume, name, [[("VA", geo) for geo in range(4)]], shared=False)
     assert (read, why, heard.num_rows) == (1, None, 4)
-    blob, read, why, _ = copy_key_work.held_files_job(
-        _TABLE, _KEY, frozenset(), str(_volume), ((name, "inc:1", (), None),), None, None, None, None, (None,), (False,)
+    blob, read, why, _ = as_the_pool(
+        copy_key_work.held_files_job,
+        _TABLE,
+        _KEY,
+        frozenset(),
+        str(_volume),
+        ((name, "inc:1", (), None),),
+        None,
+        None,
+        None,
+        None,
+        (None,),
+        (False,),
     )
     unknown = copy_key_work.from_ipc(blob)
     assert (read, why, unknown.num_rows) == (1, None, 4)
