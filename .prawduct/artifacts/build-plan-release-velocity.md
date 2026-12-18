@@ -41,8 +41,9 @@ steps:
 **Out of scope:** the evals certificate (#1522 and #1576, on the evals line); the release cadence and merge
 delegation (owner: "leave these alone"); R6-R8 from the audit.
 
-**Open (owner):** the token that opens the back-merge PR. A PR opened with `GITHUB_TOKEN` runs no CI. Recommended: a
-scoped `RELEASE_PR_TOKEN` secret, with a fallback to `GITHUB_TOKEN` plus an annotation until it exists.
+**Decided (owner, 2026-12-18, "the back-merge PR without a release token"):** there is no `RELEASE_PR_TOKEN`, and the
+workflow does not open the back-merge PR. `release.yml` verifies the tag and the Release and names the next command;
+the releaser opens the PR with `scripts/release-followup.sh <tag>` from their own checkout, so its CI runs.
 
 **Decisions made mid-build:**
 - Chunk 01: the CLI and `bump` find the gate's configuration through a new `[tool.threetears-release] growth-config =
@@ -64,6 +65,15 @@ scoped `RELEASE_PR_TOKEN` secret, with a fallback to `GITHUB_TOKEN` plus an anno
   release before from git; on the shallow checkout it would refuse every release. Not in the plan's file list.
 - Chunk 02: `judge_table_in` and `PINS_PATH` move from the pins test into `scripts/public_surface.py`, so the hook and
   the test read a released table through one reader.
+- Chunk 03 (owner ruling 2026-12-18, replacing the design's token): `release-followup` runs the script with
+  `--verify-only` and holds `contents: read` plus `pull-requests: read` (to say whether a back-merge PR is open
+  already; read-only, so the enforcement test holds every permission to `read`). The releaser runs the script bare to
+  open the PR, or comment on the open one. C3-c/C3-d test that bare run; C3-f asserts no workflow
+  line calls `gh pr create` or `gh pr merge`. The workflow enforcement is a new `tests/enforcement/test_release_followup.py`,
+  not `test_ci_unit_shards.py`, which #1558 rewrites.
+- Chunk 03: per the coordinator, `docs/releasing.md` gains step 6 and the `CLAUDE.md` Releasing paragraph names the
+  script now, though #1558 rewrites the same paragraph and adds its own step 6: the merge with #1558 resolves them into
+  one. `operational-spec.md`'s release steps wait for chunk 05, with the other `release.yml` job changes.
 
 ## Build Chunks
 
@@ -94,10 +104,10 @@ scoped `RELEASE_PR_TOKEN` secret, with a fallback to `GITHUB_TOKEN` plus an anno
 
 ### Chunk 03: R4b, after publishing, release.yml confirms the Release and opens the back-merge PR
 
-- **Description:** a `release-followup` job runs `scripts/release-followup.sh <tag>`: tag on the remote, GitHub
-  Release present, then open the `main` -> `develop` PR or comment on the open one. It never merges. It uses
-  `RELEASE_PR_TOKEN` when set, else `GITHUB_TOKEN` with a warning annotation that CI will not run until the PR is
-  closed and reopened.
+- **Description:** a `release-followup` job runs `scripts/release-followup.sh <tag> --verify-only`: tag on the
+  remote, GitHub Release present, then the next command on the summary and as a notice. The releaser runs the script
+  bare from their own checkout to open the `main` -> `develop` PR, or comment on the open one, so its CI runs. Nothing
+  merges. (Owner ruling 2026-12-18: no `RELEASE_PR_TOKEN`; the design below predates it.)
 - **Depends on:** none
 - **Acceptance criteria:** C3-a..C3-f in "Detailed design" below
 - **Done when:**

@@ -540,6 +540,31 @@ jobs:
             --title "$TAG" \
             --generate-notes
 
+  # After publishing: the tag is on the remote and its GitHub Release exists with its assets, and the
+  # job says the next step, `scripts/release-followup.sh <tag>`, on its summary and as a notice. The
+  # releaser runs that from their own checkout to open the PR from main into develop: a PR opened
+  # here with GITHUB_TOKEN runs no CI, so its required `check` would never report, and there is no
+  # other token (owner ruling 2026-12-18). So this job only reads, and opens and merges nothing.
+  #
+  # Tag pushes only, as `github-release`. It runs when `github-release` failed or skipped, and goes
+  # red then: a published release with no GitHub Release is the state this job exists to catch.
+  release-followup:
+    needs: [pypi-publish, github-release]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.pypi-publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read  # whether a PR from main into develop is open already
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The tag and its GitHub Release exist; say how to open the back-merge PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/release-followup.sh "${GITHUB_REF#refs/tags/}" --verify-only
+
   # The nodriver sidecar's container image.
   #
   # It had NO publish path at all: `docker-bake.hcl` defines the target, the release

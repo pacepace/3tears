@@ -125,6 +125,15 @@ and exits 1 on a finding; `growth --expect release` also exits 1 unless the stat
    To run it before tagging, for instance to check a fix: `CLAUDE_CODE_OAUTH_TOKEN=<token>
    ./scripts/test-live-claude-cli.sh` on a clean checkout of the commit.
 5. Tag from `main`.
+6. **Open the back-merge PR, and merge it at once.** Once the tag's run has published, run
+   `scripts/release-followup.sh vX.Y.Z` from your own checkout. It checks that the tag is on the
+   remote and its GitHub Release exists with its assets, then opens the PR from `main` into
+   `develop` under your account, so its CI runs (or, when one is open, notes the tag on it). It never
+   merges: merge it with a merge commit like any other. `--dry-run` checks and prints the `gh` call
+   without making it. `release.yml`'s `release-followup` job runs the same checks after publishing
+   (`--verify-only`), goes red when the Release is missing, and names this command on its summary.
+   The workflow does not open the PR itself: one opened with its `GITHUB_TOKEN` runs no CI, and there
+   is no other token (owner ruling 2026-12-18).
 
 **The release's unit gate runs on the testament pool.** `release.yml`'s `unit (testament pool)` job
 runs `./scripts/ci-unit-pool.sh run` and then `./scripts/ci-unit-pool.sh run loop_timing` on the

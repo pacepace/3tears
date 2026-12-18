@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### release: after publishing, the release is confirmed and the back-merge PR is one command
+
+**Added** (tooling; nothing for a caller to change). `scripts/release-followup.sh vX.Y.Z` checks that the tag is on
+the remote and its GitHub Release exists with its assets, then opens the PR from `main` into `develop` under the
+releaser's account, so its CI runs, or notes the tag on the one already open; `--dry-run` makes no call. It never
+merges. `release.yml`'s new `release-followup` job runs the same checks after PyPI publishes (`--verify-only`, a
+read-only token), goes red when the Release is missing, and names the command on its summary.
+
 ### enforcement, evals: the version bump rolls the release records, and `verify` refuses inconsistent ones
 
 **Added:** `[tool.threetears-release] records-hook = "<script>"` and `records-files = [...]`. A bump and `release` run

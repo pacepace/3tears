@@ -246,3 +246,9 @@ minor: "Yes". The 2026-10-19 ruling (the maintainer sets versions at release) st
 (3) Delegating merges of mechanical release PRs, or a fixed release cadence: "Leave these alone".
 (4) Landing the evals line (#1447) into develop in slices: "Slicing makes sense if there are parts we're confident are
 stable, and other parts still in flux". Slice only what is shown to be stable; what is still moving stays on evals/main.
+
+**2026-12-18 (the back-merge PR without a release token).** A PR opened by a workflow with `GITHUB_TOKEN` runs no CI,
+and the Actions setting that lets a workflow open PRs could not be read. Asked whether the owner would create a scoped
+`RELEASE_PR_TOKEN` secret, the owner: "I can't do that, we need to work around for now". So `release.yml` checks that
+the tag and the GitHub Release exist and prints the next step; the releaser opens the `main` -> `develop` PR from
+their own checkout with `scripts/release-followup.sh <tag>`, so the PR is theirs and its CI runs.
