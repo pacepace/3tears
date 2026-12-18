@@ -141,6 +141,10 @@ counts toward neither.
   brother" stands in "Ann Lee moved to York". An item citing evidence replaces the batch's answer: a cited
   contradiction reads ``contradicted`` and a cited support ``supported``, graded against the case, so the web never
   checks it. **One citing nothing leaves the batch's answer standing**, and the claim goes on to the web as before.
+  Under a criterion that nominates every uncited claim for the web (``WebBudget.nominate`` ``uncited``), this kind is
+  every world claim answered with no citation, doubted or not, that names a key entity: each goes to the web, and a
+  page must not confirm a claim a key fact the batch did not cite contradicts. Under the default only a doubted one
+  is, since an undoubted claim with no citation is never searched there.
 - *A conflict, with the evidence it cited.* A world claim whose citations that stand once precedence is read both
   support and contradict it is listed with the refs of exactly the evidence it cited on both sides, key facts and case
   passages, and never its entities' other facts. Its item replaces the batch's citations whatever it cites: only
@@ -324,6 +328,14 @@ _REASK_RULE: Final = (
     "unverifiable, with evidence_conflict"
 )
 
+#: The re-ask's widening under a criterion that nominates every uncited claim for the web (``WebBudget.nominate``
+#: ``uncited``): in the identity only there, so a default verifier's identity is the one it had before.
+_REASK_UNCITED_RULE: Final = (
+    "reask-uncited-v1: the doubted kind is every original world claim whose answer cites nothing, suspect or not, "
+    "and whose proposition or a restatement's names a key entity; it is listed, checked and read as a doubted claim, "
+    "so one whose re-ask cites nothing goes on to the web as the criterion's nomination"
+)
+
 #: What a claim is, for a check: the same fact about the same subject. Shared by every verify prompt.
 _CITING_RULES: Final = (
     # one line: no placeholder; every rule's line is written here in full
@@ -439,7 +451,8 @@ _FACT_TEMPLATE: Final = "{ref}.\n{fact}"
 _REASK_TEMPLATE: Final = "# Case evidence\n\n{evidence}\n\n# Claims\n\n{claims}"
 
 #: Beneath a claim the re-ask lists: the refs of its evidence, the only pieces it is read against (a doubted claim's,
-#: the key facts about the entities it names; a conflict's, what it cited on both sides).
+#: or under ``uncited`` any claim's citing nothing, the key facts about the entities it names; a conflict's, what it
+#: cited on both sides).
 _REASK_REFS: Final = "Its evidence: {refs}"
 
 #: A key fact's line: the text its ids number.
@@ -1341,6 +1354,10 @@ class ClaimVerifier:
     :ivar grounded_in: The provenances of the documents the candidate itself was given, whose support grounds a claim;
         None asks no ground step.
     :ivar guidance: The host's own notes on reading claims in its domain, appended to every prompt. Empty by default.
+    :ivar nominate: The criterion's nomination rule (``WebBudget.nominate``), which says which claims citing nothing
+        the re-ask asks again: ``doubted`` (the default, and a criterion with no web budget), those the model doubts;
+        ``uncited``, every one, since every one goes on to the web, where a page could otherwise confirm what a key fact
+        contradicts.
     :ivar sink: Where each call is also written as it returns, with its step and the failure it named to the model,
         for a caller that keeps the calls of a grade lost before it returns
         (:class:`~threetears.evals.kernel.claims.call_sink.ClaimCallSink`); None writes none.
@@ -1351,6 +1368,7 @@ class ClaimVerifier:
     repairs: RepairBudget
     grounded_in: tuple[EvidenceProvenance, ...] | None = None
     guidance: str = ""
+    nominate: Literal["doubted", "uncited"] = "doubted"
     sink: ClaimCallSink | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -1427,54 +1445,56 @@ class ClaimVerifier:
     def definition(self) -> str:
         """A digest of everything but the model that shapes a verdict: the prompts (with the host's guidance), the
         reply schemas, the failures a repair is told, the sentence-break rule, the page budget and selection rule, the
-        batch rule, the re-ask rule, the unresolved rule, the repair budget, ``grounded_in``, the citation rule, the
-        attempts and the verbatim fold's identity.
+        batch rule, the re-ask rule (widened under ``uncited``), the unresolved rule, the repair budget,
+        ``grounded_in``, the citation rule, the attempts and the verbatim fold's identity.
         What a criterion's fingerprint reads, since which model checked the claims is recorded on each call."""
-        return canonical_digest(
-            {
-                "truth_system": self._system("truth"),
-                "ground_system": self._system("ground"),
-                "truth_repair_system": self._repair_system("truth"),
-                "reask_system": self._reask_system(),
-                "ground_repair_system": self._repair_system("ground"),
-                "templates": [
-                    _USER_TEMPLATE,
-                    _FACT_TEMPLATE,
-                    _FACT_LINE,
-                    _REASK_TEMPLATE,
-                    _REASK_REFS,
-                    _PASSAGE_TEMPLATE,
-                    _SENTENCE_LINE,
-                    _NO_EVIDENCE,
-                    _PRECEDENCE_HEADING,
-                    _PRECEDENCE_LINE,
-                    _PRECEDENCE_DOCUMENT,
-                    _CLAIM_TEMPLATE,
-                    _RESTATED_TEMPLATE,
-                    _AGAIN_TEMPLATE,
-                    _REPAIR_TEMPLATE,
-                ],
-                "schemas": [
-                    self.truth_response_format,
-                    self.ground_response_format,
-                    self.truth_repair_response_format,
-                    self.ground_repair_response_format,
-                    self._reask_response_format(),
-                ],
-                "pages": self.pages.model_dump(mode="json"),
-                "faults": dict(_FAULTS),
-                "sentence_break": _sentence_break_definition(),
-                "selection": [_SELECTION_RULE, _ANCHOR_MIN_CHARS, _WORD.pattern],
-                "batches": _BATCH_RULE,
-                "reask": _REASK_RULE,
-                "unresolved": [_UNRESOLVED_RULE, str(CLAIM_UNRESOLVED_SHARE), CLAIM_UNRESOLVED_FLOOR],
-                "repairs": self.repairs.model_dump(mode="json"),
-                "grounded_in": None if self.grounded_in is None else sorted(set(self.grounded_in)),
-                "citation": _CITATION_RULE,
-                "attempts": _ATTEMPTS,
-                "fold": VERBATIM_FOLD.identity,
-            }
-        )
+        parts: dict[str, object] = {
+            "truth_system": self._system("truth"),
+            "ground_system": self._system("ground"),
+            "truth_repair_system": self._repair_system("truth"),
+            "reask_system": self._reask_system(),
+            "ground_repair_system": self._repair_system("ground"),
+            "templates": [
+                _USER_TEMPLATE,
+                _FACT_TEMPLATE,
+                _FACT_LINE,
+                _REASK_TEMPLATE,
+                _REASK_REFS,
+                _PASSAGE_TEMPLATE,
+                _SENTENCE_LINE,
+                _NO_EVIDENCE,
+                _PRECEDENCE_HEADING,
+                _PRECEDENCE_LINE,
+                _PRECEDENCE_DOCUMENT,
+                _CLAIM_TEMPLATE,
+                _RESTATED_TEMPLATE,
+                _AGAIN_TEMPLATE,
+                _REPAIR_TEMPLATE,
+            ],
+            "schemas": [
+                self.truth_response_format,
+                self.ground_response_format,
+                self.truth_repair_response_format,
+                self.ground_repair_response_format,
+                self._reask_response_format(),
+            ],
+            "pages": self.pages.model_dump(mode="json"),
+            "faults": dict(_FAULTS),
+            "sentence_break": _sentence_break_definition(),
+            "selection": [_SELECTION_RULE, _ANCHOR_MIN_CHARS, _WORD.pattern],
+            "batches": _BATCH_RULE,
+            "reask": _REASK_RULE,
+            "unresolved": [_UNRESOLVED_RULE, str(CLAIM_UNRESOLVED_SHARE), CLAIM_UNRESOLVED_FLOOR],
+            "repairs": self.repairs.model_dump(mode="json"),
+            "grounded_in": None if self.grounded_in is None else sorted(set(self.grounded_in)),
+            "citation": _CITATION_RULE,
+            "attempts": _ATTEMPTS,
+            "fold": VERBATIM_FOLD.identity,
+        }
+        if self.nominate == "uncited":
+            # Only where it is asked, so a verifier under the default keeps the definition it had before the widening.
+            parts["reask_uncited"] = _REASK_UNCITED_RULE
+        return canonical_digest(parts)
 
     def price_ceiling(
         self,
@@ -1835,7 +1855,8 @@ class ClaimVerifier:
         evidence and checked against those alone; repair its failing items within what the truth step's repairs left;
         and read each answer by its kind's rule.
 
-        A doubted claim's standing answer cites nothing and is suspect, and it names a key entity
+        A doubted claim's standing answer cites nothing and is suspect (or, where :attr:`nominate` is ``uncited``,
+        suspect or not), and it names a key entity
         (:func:`_names_subject`, over its proposition and its restatements'): it is listed with its own entities'
         facts, and an answer citing evidence replaces the batch's, while one citing nothing leaves the batch's
         standing. A conflict's citations that stand after precedence (:func:`_in_conflict`) both support and
@@ -1863,7 +1884,7 @@ class ClaimVerifier:
                 )
                 conflicts.add(item)
                 continue
-            if found.citations or not found.answer.suspect:
+            if found.citations or not (found.answer.suspect or self.nominate == "uncited"):
                 continue
             said = [_words(claim.claim) for at, claim in enumerate(cell) if item[1] in (at, claim.restates)]
             if facts := tuple(

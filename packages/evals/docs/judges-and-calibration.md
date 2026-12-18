@@ -1408,7 +1408,10 @@ reaches).
   unit of its own, in order) or a `Segment` for a piece outside every unit, a unit spanning several pieces, or your own
   tags. `unit="entry"` names the unit on the page.
 - **The web**: with `search=`, a `WebSearch` port (a `RecordedWebSearch` replays one offline), a claim no case evidence
-  covers that the grader doubts is checked on the web, within `web=`, a `WebBudget`.
+  covers that the grader doubts is checked on the web, within `web=`, a `WebBudget`. With
+  `WebBudget(nominate="uncited")`, every claim no case evidence covers is checked, the doubted ones first; one naming a
+  key entity is first asked again against that entity's key facts, and a key fact it then cites decides it before any
+  page can.
 
 A `Claims` with nothing to check a claim against (no `case_documents`, no `search`, no `grounded_in`) is refused,
 since its every reading would read 0. With `grounded_in="run"` alone, nothing decides truth, and the result says its

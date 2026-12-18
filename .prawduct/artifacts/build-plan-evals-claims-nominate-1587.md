@@ -128,7 +128,57 @@ that.)
 - Tests: one cell holding one claim of each cause reads each count 1 and `undetermined` 5; a tally without the record
   reads none of the five and still reads `undetermined`; the validator refuses parts that do not sum, and the record
   without `asserted_true`; a hedged or attributed unverifiable claim counts in no part; a tally stored at 15.39 loads.
-- Critic: `final` (the plan's last chunk).
+- Critic: `final` (the plan's last chunk then).
+
+## Chunk 03: re-ask an uncited, undoubted claim against its key facts under `uncited` (#1587 item 3)
+
+Ordered after ask 1 by the owner (2026-12-18, `.prawduct/owner-rulings.md`).
+
+**The problem.** The re-ask gives a doubted claim (no citation, suspect) that names a key entity a second look against
+that entity's key facts before the web decides it. Under `nominate = "uncited"`, a claim with no citation that the judge
+did not doubt goes to the web with no such look, so a web page can confirm a claim that a key fact the judge did not
+cite contradicts. It cannot arise in an arm with no key facts, so Discodon's keyed arm stays on `"doubted"` until this
+lands.
+
+**Design (mine, flagged for the boundary review):**
+
+1. **Under `uncited`, the re-ask's doubted kind widens to every truth answer citing nothing that names a key entity**,
+   the judge's doubt or not. The selection (`_names_subject` over the proposition and its restatements'), what it is
+   shown, and how its answer is read are the doubted claim's: an answer citing evidence replaces the batch's and is
+   graded from the case (so the web never checks it); one citing nothing leaves the batch's answer standing and the
+   claim goes on to the web as `nominated_by="criterion"`. Under `doubted` nothing moves.
+2. **The verifier takes the criterion's rule**: `ClaimVerifier(nominate=...)`, from `criterion.web.nominate` in
+   `criterion_steps` (`doubted` where the criterion has no web budget, where an undoubted claim is never searched and
+   so never confirmed by a page).
+3. **Identity.** `verifier.definition` gains one entry naming the widened selection only under `uncited`, so a default
+   criterion's verifier definition and fingerprint do not move (a pinned digest proves it). An opted-in criterion's
+   fingerprint moves again: its cells graded at `.29`/`.30` never pool with this build's. No schema change, so no core
+   or durable minor.
+4. **Cost.** The re-ask stays one call per cell; its ceiling already prices every claim of the cell (`claims` at twice
+   the cell's echo allowance) at the truth step's whole evidence, so the price ceiling does not move, contrary to the
+   issue comment's expectation. What moves is the call's frequency (a keyed `uncited` cell now makes it far more
+   often) and its share of the truth step's repair budget (`max_items_per_cell`): more items asked can exhaust it and
+   lose the cell as `ClaimGradingFailed` where it did not before. The CHANGELOG says both.
+5. **The prompt is unchanged**: `_REASK_SYSTEM`, `_REASK_RULES` and `_REASK_TEMPLATE` say nothing of doubt. Only
+   `_REASK_RULE`'s identity text and the docstrings name the doubted kind.
+6. **Docs drop the limit**: `WebBudget.nominate`'s description and the CHANGELOG's `Limit:` line are replaced by the
+   behaviour; the module docstring's re-ask section names the widened kind.
+
+**Owed, rides this commit** (Chunk 02's verify review, observation on rev 95613e0c): MIGRATIONS 15.40, the versioning
+ledger and `web_skipped_criterion`'s description say a tally stored before 15.40 reads 0 "which is true: no criterion
+nominated before 15.39"; a tally a 15.39 build stored under `uncited` may hold criterion nominations left unchecked,
+which it reads as 0 and its skipped-claims caveat counts as doubted. Bound the statement to what is true.
+
+- Files: `packages/evals/src/threetears/evals/kernel/claims/verification.py` (`ClaimVerifier`, `_reask`, the module
+  docstring, a new rule constant), `packages/evals/src/threetears/evals/kernel/claims/grading.py` (`criterion_steps`),
+  `packages/evals/src/threetears/evals/schema/models.py` (`WebBudget.nominate` and `web_skipped_criterion`
+  descriptions), `packages/evals/MIGRATIONS.toml`, `packages/evals/src/threetears/evals/schema/versioning.py`,
+  generated docs, `CHANGELOG.md`.
+- Tests: under `uncited`, an uncited undoubted claim naming a key entity whose re-ask cites a contradicting fact reads
+  `contradicted` from the case and is never searched; one whose re-ask cites nothing is searched as `criterion`; under
+  `doubted` the same claim is not re-asked (no re-ask call in a cell with no doubted claim or conflict); a default
+  criterion's verifier definition equals today's pinned digest; an `uncited` one's differs.
+- Critic: `final` (the plan's last chunk), then integrated for the Discodon pin.
 
 ## Verification
 

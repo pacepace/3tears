@@ -144,6 +144,7 @@ def criterion_steps(
         repairs=criterion.repairs,
         grounded_in=criterion.grounded_in,
         guidance=criterion.guidance,
+        nominate="doubted" if criterion.web is None else criterion.web.nominate,
         sink=sink,
     )
     return extractor, verifier
