@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from packages.enforcement.tests.release.scratch_repos import TODAY, commit_all, git, release, snapshot
-from threetears.enforcement.release import main
+from threetears.enforcement.release import ConfigError, load_release_config, main
 
 _ADDED_SECTION = "## [0.1.0] - unreleased\n\nThe first release.\n\n### Added\n\n- the first thing\n"
 
@@ -325,6 +325,249 @@ class TestTheGrowthGateInTheBump:
         commit_all(root, "an anchor the reader cannot see")
         main(["--root", str(root), "growth"])
         _refused(root, "patch", "no longer sees 'missing'")
+
+
+#: a records hook for a scratch repository: logs its argv, rolls ``RECORDS.txt``, and checks it.
+_RECORDS_HOOK = """import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with open(os.environ["RECORDS_HOOK_LOG"], "a") as log:
+    log.write(" ".join(args) + "\\n")
+root = Path(args[args.index("--root") + 1])
+version = args[args.index("--version") + 1]
+records = root / "RECORDS.txt"
+if args[0] == "roll":
+    records.write_text(f"rolled for {version}\\n")
+    if os.environ.get("RECORDS_HOOK_FAIL"):
+        sys.stderr.write("the stub hook refused after writing\\n")
+        sys.exit(1)
+    print(f"  rolled RECORDS.txt for {version}")
+elif f"rolled for {version}" not in records.read_text():
+    sys.stderr.write(f"RECORDS.txt is not rolled for {version}\\n")
+    sys.exit(1)
+"""
+
+
+@pytest.fixture
+def hook_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], list[str]]:
+    """the argv of each records-hook call, in order.
+
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :param monkeypatch: pytest's environment patcher
+    :ptype monkeypatch: pytest.MonkeyPatch
+    :return: reader
+    :rtype: Callable[[], list[str]]
+    """
+    log = tmp_path / "records-hook.log"
+    monkeypatch.setenv("RECORDS_HOOK_LOG", str(log))
+    monkeypatch.delenv("RECORDS_HOOK_FAIL", raising=False)
+    return lambda: log.read_text().splitlines() if log.exists() else []
+
+
+def _recorded_repo(make_repo: Callable[..., Path], named: bool = True) -> Path:
+    """a repository released at v0.1.0 with a records hook and its one records file.
+
+    :param make_repo: scratch repository factory
+    :ptype make_repo: Callable[..., Path]
+    :param named: whether ``[tool.threetears-release]`` names the hook
+    :ptype named: bool
+    :return: the repository
+    :rtype: Path
+    """
+    root = make_repo()
+    (root / "hook.py").write_text(_RECORDS_HOOK)
+    (root / "RECORDS.txt").write_text("rolled for 0.1.0\n")
+    if named:
+        with (root / "pyproject.toml").open("a") as pyproject:
+            pyproject.write('\n[tool.threetears-release]\nrecords-hook = "hook.py"\nrecords-files = ["RECORDS.txt"]\n')
+    commit_all(root, "release 0.1.0")
+    git(root, "tag", "-a", "v0.1.0", "-m", "v0.1.0")
+    return root
+
+
+class TestTheRecordsHook:
+    """a bump rolls the records a ``records-hook`` names inside its transaction, and ``verify`` checks them."""
+
+    def test_a_bump_rolls_with_the_newest_tag_and_the_new_version(
+        self, make_repo: Callable[..., Path], hook_log: Callable[[], list[str]]
+    ) -> None:
+        """
+        ``roll --version 0.2.0 --root <tree> --since v0.1.0``, and the records join the commit.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :param hook_log: the hook's calls
+        :ptype hook_log: Callable[[], list[str]]
+        :return: nothing
+        :rtype: None
+        """
+        root = _recorded_repo(make_repo)
+        status, out, err = release(root, "minor")
+        assert status == 0, err
+        assert hook_log() == [f"roll --version 0.2.0 --root {root} --since v0.1.0"]
+        assert (root / "RECORDS.txt").read_text() == "rolled for 0.2.0\n"
+        assert "rolled RECORDS.txt for 0.2.0" in out
+        assert "-- pyproject.toml uv.lock CHANGELOG.md RECORDS.txt" in out
+
+    def test_release_rolls_for_the_declared_version(
+        self, make_repo: Callable[..., Path], hook_log: Callable[[], list[str]]
+    ) -> None:
+        """
+        ``release`` releases the version already declared, after the newest tag below it.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :param hook_log: the hook's calls
+        :ptype hook_log: Callable[[], list[str]]
+        :return: nothing
+        :rtype: None
+        """
+        root = _recorded_repo(make_repo)
+        (root / "pyproject.toml").write_text((root / "pyproject.toml").read_text().replace("0.1.0", "0.1.1"))
+        commit_all(root, "declare 0.1.1")
+        status, out, err = release(root, "release")
+        assert status == 0, err
+        assert hook_log() == [f"roll --version 0.1.1 --root {root} --since v0.1.0"]
+        assert "-- CHANGELOG.md RECORDS.txt" in out
+
+    def test_a_failing_hook_restores_everything(
+        self, make_repo: Callable[..., Path], hook_log: Callable[[], list[str]], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        the hook's refusal is the run's, with its stderr, and every file -- the hook's own included -- is restored.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :param hook_log: the hook's calls
+        :ptype hook_log: Callable[[], list[str]]
+        :param monkeypatch: pytest's environment patcher
+        :ptype monkeypatch: pytest.MonkeyPatch
+        :return: nothing
+        :rtype: None
+        """
+        root = _recorded_repo(make_repo)
+        monkeypatch.setenv("RECORDS_HOOK_FAIL", "1")
+        err = _refused(root, "minor", "the stub hook refused after writing")
+        assert "the records hook hook.py refused `roll` for 0.2.0" in err
+        assert len(hook_log()) == 1
+
+    def test_uncommitted_records_are_refused(
+        self, make_repo: Callable[..., Path], hook_log: Callable[[], list[str]]
+    ) -> None:
+        """
+        the records files are the bump's to write, as its other files are.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :param hook_log: the hook's calls
+        :ptype hook_log: Callable[[], list[str]]
+        :return: nothing
+        :rtype: None
+        """
+        root = _recorded_repo(make_repo)
+        (root / "RECORDS.txt").write_text("edited by hand\n")
+        _refused(root, "minor", "RECORDS.txt has uncommitted edits")
+        assert hook_log() == []
+
+    def test_local_mode_stages_the_records_rolled_from_head(
+        self, make_repo: Callable[..., Path], scratch: Path, hook_log: Callable[[], list[str]]
+    ) -> None:
+        """
+        the scratch worktree's records are staged, and the working tree is rolled too.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :param scratch: the scratch parent
+        :ptype scratch: Path
+        :param hook_log: the hook's calls
+        :ptype hook_log: Callable[[], list[str]]
+        :return: nothing
+        :rtype: None
+        """
+        (scratch / "sibling").mkdir()
+        root = _recorded_repo(make_repo)
+        (root / "uv.lock").write_text((root / "uv.lock").read_text() + "# local resolution\n")
+        status, _, err = release(root, "patch")
+        assert status == 0, err
+        in_worktree, in_root = hook_log()
+        assert in_worktree.startswith("roll --version 0.1.1 --root ") and in_worktree != in_root
+        assert in_root == f"roll --version 0.1.1 --root {root} --since v0.1.0"
+        assert "RECORDS.txt" in git(root, "diff", "--cached", "--name-only").split()
+        assert git(root, "show", ":RECORDS.txt") == "rolled for 0.1.1"
+        assert (root / "RECORDS.txt").read_text() == "rolled for 0.1.1\n"
+
+    def test_verify_runs_the_hooks_check(
+        self, make_repo: Callable[..., Path], hook_log: Callable[[], list[str]]
+    ) -> None:
+        """
+        records that do not match the version fail ``verify`` with the hook's message; matching ones pass.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :param hook_log: the hook's calls
+        :ptype hook_log: Callable[[], list[str]]
+        :return: nothing
+        :rtype: None
+        """
+        root = _recorded_repo(make_repo)
+        status, out, err = release(root, "verify", "0.1.0")
+        assert status == 0, err
+        assert "All version locations at 0.1.0." in out
+        (root / "RECORDS.txt").write_text("rolled for 0.0.9\n")
+        status, _, err = release(root, "verify", "0.1.0")
+        assert status == 1
+        assert "RECORDS.txt is not rolled for 0.1.0" in err
+        assert hook_log() == [f"check --version 0.1.0 --root {root}"] * 2
+
+    def test_no_hook_named_means_no_hook_call(
+        self, make_repo: Callable[..., Path], hook_log: Callable[[], list[str]]
+    ) -> None:
+        """
+        a repository whose release table names no hook bumps and verifies as before.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :param hook_log: the hook's calls
+        :ptype hook_log: Callable[[], list[str]]
+        :return: nothing
+        :rtype: None
+        """
+        root = _recorded_repo(make_repo, named=False)
+        assert release(root, "minor")[0] == 0
+        assert release(root, "verify", "0.2.0")[0] == 0
+        assert hook_log() == []
+
+    @pytest.mark.parametrize(
+        ("table", "refusal"),
+        [
+            ('records-hook = "hook.py"\n', "go together"),
+            ('records-files = ["RECORDS.txt"]\n', "go together"),
+            ('records-hook = "missing.py"\nrecords-files = ["RECORDS.txt"]\n', "missing.py, which does not exist"),
+        ],
+    )
+    def test_a_half_or_missing_hook_config_is_refused(
+        self, make_repo: Callable[..., Path], table: str, refusal: str
+    ) -> None:
+        """
+        the hook writes only files the bump can restore, so it is named with them, and both must exist.
+
+        :param make_repo: scratch repository factory
+        :ptype make_repo: Callable[..., Path]
+        :param table: the ``[tool.threetears-release]`` body
+        :ptype table: str
+        :param refusal: text the error must contain
+        :ptype refusal: str
+        :return: nothing
+        :rtype: None
+        """
+        root = _recorded_repo(make_repo, named=False)
+        with (root / "pyproject.toml").open("a") as pyproject:
+            pyproject.write("\n[tool.threetears-release]\n" + table)
+        with pytest.raises(ConfigError, match=refusal):
+            load_release_config(root)
 
 
 class TestBumps:

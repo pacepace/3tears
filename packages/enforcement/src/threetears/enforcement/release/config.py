@@ -15,6 +15,19 @@ versions many members in lockstep -- 3tears -- names them::
     notes-style = "3tears"                           # keepachangelog | 3tears | prawduct
     growth-config = "tests/enforcement/test_api_growth_requires_a_minor_bump.py:API_GROWTH"
 
+A repository whose release also carries records of its own (3tears: an API migrations file and a
+test's released pins) names a hook that rolls them, and every file it may write::
+
+    records-hook = "packages/evals/scripts/release_records.py"
+    records-files = ["packages/evals/MIGRATIONS.toml", "packages/evals/tests/test_judge_identity_pins.py"]
+
+The hook is a Python script, run with the release tool's own interpreter as
+``<hook> roll|check --version Y --root DIR [--since vX]``: ``roll`` writes the records for
+releasing ``Y`` after the release tag ``vX`` (the newest below ``Y``; omitted when there is
+none) into the tree at ``DIR``; ``check`` writes nothing and exits non-zero, saying why on
+stderr, when the records there are not what ``roll`` would leave. A bump runs ``roll`` inside
+its all-or-nothing transaction, and ``verify`` runs ``check``.
+
 ``growth-config`` names the :class:`~threetears.enforcement.release.growth.ApiGrowthConfig`
 the repository's own API-growth test holds, as ``<repo-relative .py file>:<name>``, so
 ``threetears-release growth`` and ``patch`` read the gate exactly as the test does, from
@@ -51,6 +64,8 @@ _KEYS = frozenset(
         "notes-style",
         "command",
         "growth-config",
+        "records-hook",
+        "records-files",
     }
 )
 
@@ -88,6 +103,11 @@ class ReleaseConfig:
     :param growth_config: ``<repo-relative .py file>:<name>`` of the repository's API-growth
         gate configuration, if it names one
     :ptype growth_config: str | None
+    :param records_hook: repo-relative Python script that rolls and checks the release's own
+        records, if the repository has any
+    :ptype records_hook: str | None
+    :param records_files: repo-relative files the records hook may write
+    :ptype records_files: tuple[str, ...]
     """
 
     root: Path
@@ -101,6 +121,8 @@ class ReleaseConfig:
     command: str
     npm_files: tuple[str, ...] = ()
     growth_config: str | None = None
+    records_hook: str | None = None
+    records_files: tuple[str, ...] = ()
 
     @property
     def version_files(self) -> tuple[str, ...]:
@@ -206,6 +228,16 @@ def load_release_config(root: Path) -> ReleaseConfig:
         raise ConfigError(f"[tool.threetears-release] notes-style {notes_style!r} is not one of {sorted(NOTES_STYLES)}")
     if not (root / notes_file).is_file():
         raise ConfigError(f"the release notes {notes_file} do not exist")
+    records_hook = _optional_string(table, "records-hook")
+    records_files = _string_list(table, "records-files")
+    if (records_hook is None) != (not records_files):
+        raise ConfigError(
+            "[tool.threetears-release] records-hook and records-files go together: the hook may write only the "
+            "files listed, so a bump can restore them"
+        )
+    for path in (*((records_hook,) if records_hook else ()), *records_files):
+        if not (root / path).is_file():
+            raise ConfigError(f"[tool.threetears-release] names {path}, which does not exist")
     version_file = _optional_string(table, "version-file") or "pyproject.toml"
     if not (root / version_file).is_file():
         raise ConfigError(f"the version file {version_file} does not exist")
@@ -221,6 +253,8 @@ def load_release_config(root: Path) -> ReleaseConfig:
         command=_optional_string(table, "command") or "./scripts/bump-version.sh",
         npm_files=_globbed(root, _string_list(table, "npm-lockstep-files")),
         growth_config=_optional_string(table, "growth-config"),
+        records_hook=records_hook,
+        records_files=tuple(records_files),
     )
 
 

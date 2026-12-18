@@ -25,6 +25,10 @@ notes-style = "3tears"
 # The API-growth gate's one configuration, in its enforcement test: `threetears-release growth`
 # runs it, and `patch` refuses growth since the release.
 growth-config = "tests/enforcement/test_api_growth_requires_a_minor_bump.py:API_GROWTH"
+# The release records 3tears-evals carries: the bump rolls them for the new version, and `verify` (release.yml's
+# build) refuses them when they disagree with it. The hook writes only the files listed.
+records-hook = "packages/evals/scripts/release_records.py"
+records-files = ["packages/evals/MIGRATIONS.toml", "packages/evals/tests/test_judge_identity_pins.py"]
 
 [tool.uv]
 # Supply-chain cooldown: refuse any PyPI release younger than 14 days, so a version

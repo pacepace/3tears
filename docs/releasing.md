@@ -82,8 +82,11 @@ and exits 1 on a finding; `growth --expect release` also exits 1 unless the stat
         organisation `pacepace`, repository `3tears`, workflow `release.yml`.
      5. Delete the secret (`gh secret delete NPM_TOKEN`) and revoke the token. Later releases
         publish by OIDC with no secret.
-   - **`packages/evals/MIGRATIONS.toml`:** in the same PR, rename its `version = "unreleased"`
-     section to the version being tagged (keep its `since`). The tag must ship with its section named
+   - **`packages/evals/MIGRATIONS.toml`:** the bump names the section since the last release for the
+     version being tagged (keeping its `since`), or inserts an empty one when nothing was recorded
+     since; it refuses an `unreleased` section, or one for the version, written against another
+     release, naming both (the hook: `packages/evals/scripts/release_records.py`, named by
+     `records-hook`; `verify` runs its `check`). The tag must ship with its section named
      for it: `release_notes.py v<version>` reads it by that name, and the next release starts a new
      `unreleased` section `since` this tag. `packages/evals/tests/test_api_surface.py` fails once the tree
      follows a tag with no section of its own (the next release's records would pile into the last
@@ -94,10 +97,10 @@ and exits 1 on a finding; `growth --expect release` also exits 1 unless the stat
      recorded: a name added and dropped between two releases needs no entry. 0.70.0 is the package's
      first release, so its section is `since = "v0.69.0"` (a release with no `packages/evals`, which needs
      no section of its own) and records no names.
-   - **`packages/evals/tests/test_judge_identity_pins.py`:** in the same PR, roll the released judge
-     table forward to the section's `since`: set `RELEASED_AT` to that tag (the previous release) and
-     copy `JUDGE_IDENTITIES` as that tag shipped them (`git show <tag>:packages/evals/tests/test_judge_identity_pins.py`)
-     into `RELEASED_JUDGE_IDENTITIES`. `test_the_released_pins_are_the_unreleased_sections_baseline`
+   - **`packages/evals/tests/test_judge_identity_pins.py`:** the bump rolls the released judge table
+     forward to the section's `since`: it sets `RELEASED_AT` to that tag (the previous release) and
+     copies `JUDGE_IDENTITIES` as that tag shipped them into `RELEASED_JUDGE_IDENTITIES`, editing only
+     those two assignments. `test_the_released_pins_are_the_unreleased_sections_baseline`
      fails while `RELEASED_AT` lags the section's `since`, and
      `test_the_released_table_is_the_one_the_release_shipped` fails while the table differs from the
      tag's.

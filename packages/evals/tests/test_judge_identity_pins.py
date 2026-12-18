@@ -17,8 +17,9 @@ it today, and as the newest final release shipped it.
   ``JUDGE_WORDING_CHANGE_SENTENCE`` verbatim and says which wording moved. The note stays required for as long as
   the section is unreleased: the rule compares today's pins with the released ones, not with the previous commit.
 - **The unreleased section moved to a new ``since`` tag.** A release was cut, and its pins are now the ones a
-  later wording change is measured from. Copy ``JUDGE_IDENTITIES`` as that tag shipped them into
-  ``RELEASED_JUDGE_IDENTITIES`` and set ``RELEASED_AT`` to the tag.
+  later wording change is measured from. The version bump rolls them (``scripts/release_records.py roll``): it
+  copies ``JUDGE_IDENTITIES`` as that tag shipped them into ``RELEASED_JUDGE_IDENTITIES`` and sets ``RELEASED_AT``
+  to the tag.
 - **The released table is not the one the release shipped.** The baseline is read from the tree at ``RELEASED_AT``
   (this file's ``JUDGE_IDENTITIES`` as the release carried it, which its own pin held to what it computed), never
   taken on trust from the typed copy: re-pin ``RELEASED_JUDGE_IDENTITIES`` to the values the failure prints. Until
@@ -29,7 +30,6 @@ it today, and as the newest final release shipped it.
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 from typing import Any, get_args
 
@@ -68,8 +68,9 @@ JUDGE_IDENTITIES: dict[str, str] = {
 RELEASED_AT = "v0.97.1"
 
 #: Every judge fingerprint as :data:`RELEASED_AT` shipped it, the baseline a wording change is announced against.
-#: v0.71.0 through v0.97.1 shipped the judges v0.70.0 did, unchanged. A copy for the reader: what a wording change is
-#: measured from is read from the release's tree (:func:`released_judge_identities`), and this table is held to it.
+#: A copy for the reader: what a wording change is measured from is read from the release's tree
+#: (:func:`released_judge_identities`), and this table is held to it. ``./scripts/bump-version.sh`` rolls this table
+#: and :data:`RELEASED_AT` (``scripts/release_records.py``), editing only those two assignments.
 RELEASED_JUDGE_IDENTITIES: dict[str, str] = {
     "builtin:transcript-axis": "fdfa47da36a8",
     "builtin:outcome-axis": "576896bef534",
@@ -82,9 +83,6 @@ RELEASED_JUDGE_IDENTITIES: dict[str, str] = {
     "suffix:ordinal:document": "31a65e926680",
     "suffix:pass_fail:document": "469f6f5d4bdb",
 }
-
-#: This file, as a path inside the repository: where a released tree's pins are read.
-PINS_PATH = "packages/evals/tests/test_judge_identity_pins.py"
 
 #: A configured judge's id, which the suffix fingerprints are read off.
 _CONFIG = "pinned-config"
@@ -131,24 +129,6 @@ def moved_without_a_note(released: dict[str, str], today: dict[str, str], notes:
     return moved
 
 
-def judge_table_in(source: str) -> dict[str, str] | None:
-    """The ``JUDGE_IDENTITIES`` literal a copy of this file assigns, read as written rather than imported.
-
-    The released tree's own pin held that literal equal to what the tree computed, so reading it is reading the
-    fingerprints the release wrote, without installing the release.
-
-    :param source: A copy of this file.
-    :ptype source: str
-    :return: The table, or None when the copy assigns no ``JUDGE_IDENTITIES`` literal.
-    :rtype: dict[str, str] | None
-    """
-    for node in ast.parse(source).body:
-        if "JUDGE_IDENTITIES" in surface.assigned_names(node) and isinstance(node, ast.AnnAssign) and node.value:
-            table = ast.literal_eval(node.value)
-            return table if isinstance(table, dict) else None
-    return None
-
-
 def released_judge_identities(tag: str) -> dict[str, str] | None:
     """Every judge fingerprint the release ``tag`` shipped, computed from its tree, never typed.
 
@@ -165,10 +145,10 @@ def released_judge_identities(tag: str) -> dict[str, str] | None:
     )
     if not surface.package_at(tag):
         return None
-    source = surface.source_at(tag, PINS_PATH)
-    table = judge_table_in(source) if source is not None else None
+    source = surface.source_at(tag, surface.PINS_PATH)
+    table: dict[str, str] | None = surface.judge_table_in(source) if source is not None else None
     assert table is not None, (
-        f"{tag} shipped 3tears-evals, and its tree holds no JUDGE_IDENTITIES literal at {PINS_PATH}, so the "
+        f"{tag} shipped 3tears-evals, and its tree holds no JUDGE_IDENTITIES literal at {surface.PINS_PATH}, so the "
         "fingerprints it wrote cannot be read from it. Every release since this file was added carries it: check "
         "that RELEASED_AT names the final release MIGRATIONS.toml's `unreleased` section follows."
     )
@@ -312,5 +292,5 @@ def test_a_typed_table_that_disagrees_with_a_released_tree_is_named() -> None:
 
 def test_a_released_copy_of_this_file_gives_back_its_pinned_table() -> None:
     """The reader a released tree goes through, run over this tree's copy: it reads the table as typed."""
-    assert judge_table_in(Path(__file__).read_text(encoding="utf-8")) == JUDGE_IDENTITIES
-    assert judge_table_in("RELEASED_AT = 'v0.65.0'\n") is None
+    assert surface.judge_table_in(Path(__file__).read_text(encoding="utf-8")) == JUDGE_IDENTITIES
+    assert surface.judge_table_in("RELEASED_AT = 'v0.65.0'\n") is None

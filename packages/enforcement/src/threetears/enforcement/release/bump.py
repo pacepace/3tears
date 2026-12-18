@@ -18,8 +18,10 @@ owner's word.
 
 **What a bump touches** -- the whole list: every version file (the canonical one
 and any lockstep members), smoke-test assertions, a bake file, intra-family
-bounds, the release notes, and ``uv.lock``, relocked with ``uvx uv@latest lock``
-(not the local uv: an older uv writes an absolute exclude-newer into the lock).
+bounds, the release notes, the files a ``records-hook`` rolls (a bump and a
+``release`` run it on every tree they write; ``verify`` runs its ``check``), and
+``uv.lock``, relocked with ``uvx uv@latest lock`` (not the local uv: an older uv
+writes an absolute exclude-newer into the lock).
 
 **Local 3tears mode.** When the root ``pyproject.toml`` or ``uv.lock`` differs
 from ``HEAD`` -- a sources block and a local resolution that must never be
@@ -47,6 +49,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -337,6 +340,23 @@ class _Run:
                 "the API-growth gate fails, so it cannot vouch for a patch:\n\n" + "\n\n".join(report.findings)
             )
 
+    def _roll_records(self, tree: Path, plan: _Plan) -> None:
+        """runs the records hook's ``roll`` for the plan's version in *tree*, when the repository names one.
+
+        :param tree: the working tree, or a scratch worktree of ``HEAD``
+        :ptype tree: Path
+        :param plan: the plan
+        :ptype plan: _Plan
+        :return: nothing
+        :rtype: None
+        :raises Refusal: if the hook exits non-zero; its stderr is the message
+        """
+        if self.config.records_hook is None or plan.action == "sync":
+            return
+        output = _records_hook(self.config, "roll", plan.new, tree)
+        if output:
+            self.say(output)
+
     def _released_notes(self, new: str, absorb: str | None) -> str:
         """the release notes as they will be written.
 
@@ -382,6 +402,7 @@ class _Run:
                 result.touched.append("uv.lock")
         if action != "sync":
             result.touched.append(self.config.notes_file)
+            result.touched += [path for path in self.config.records_files if path not in result.touched]
         self._check_touched(result.touched)
         if absorb is not None and absorb != new:
             self.say(
@@ -492,9 +513,12 @@ class _Run:
         try:
             if plan.action == "release":
                 self._apply(self.root, plan)
-                hint = f'git commit -m "release: v{plan.new}" -- {self.config.notes_file}'
+                self._roll_records(self.root, plan)
+                changed = [path for path in plan.touched if (self.root / path).read_bytes() != backups.get(path)]
+                hint = f'git commit -m "release: v{plan.new}" -- {" ".join(changed)}'
             elif not plan.local_mode:
                 self._apply(self.root, plan)
+                self._roll_records(self.root, plan)
                 if not self._relock(self.root):
                     raise Refusal("uvx uv@latest lock failed; see above")
                 changed = [path for path in plan.touched if (self.root / path).read_bytes() != backups.get(path)]
@@ -504,9 +528,11 @@ class _Run:
                 self.say("  local mode: building the committable bump from HEAD in a scratch worktree")
                 worktree = self._scratch_worktree(scratch)
                 self._apply(worktree, plan)
+                self._roll_records(worktree, plan)
                 if not self._relock(worktree):
                     raise Refusal("uvx uv@latest lock failed in the scratch worktree; see above")
                 self._apply(self.root, plan)
+                self._roll_records(self.root, plan)
                 if not self._relock(self.root):
                     self.err.write(
                         "warning: the working tree's LOCAL lock did not relock; run `uvx uv@latest lock` here once "
@@ -565,8 +591,39 @@ class _Run:
             self.say(f"  git push origin v{plan.new}")
 
 
+def _records_hook(config: ReleaseConfig, command: str, version: str, tree: Path) -> str:
+    """runs the repository's records hook once: ``roll`` or ``check`` for *version* in *tree*.
+
+    The hook is given the newest release tag below *version* as ``--since``, and no
+    ``--since`` when this clone sees none: the hook decides whether that is a first release
+    or a clone without tags.
+
+    :param config: the repository's release configuration; its ``records_hook`` is set
+    :ptype config: ReleaseConfig
+    :param command: ``roll`` or ``check``
+    :ptype command: str
+    :param version: ``X.Y.Z`` being released
+    :ptype version: str
+    :param tree: the tree whose records the hook reads and writes
+    :ptype tree: Path
+    :return: what the hook printed on stdout, stripped
+    :rtype: str
+    :raises Refusal: if the hook exits non-zero; its stderr is the message
+    """
+    target = parse_version(version)
+    below = {name: tagged for name, tagged in release_tags(config.root).items() if tagged < target}
+    since = ["--since", max(below, key=below.__getitem__)] if below else []
+    argv = [sys.executable, str(config.root / str(config.records_hook)), command, "--version", version]
+    try:
+        done = subprocess.run([*argv, "--root", str(tree), *since], capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as exc:
+        said = (exc.stderr or exc.stdout or "").strip() or f"exit status {exc.returncode}, and nothing on stderr"
+        raise Refusal(f"the records hook {config.records_hook} refused `{command}` for {version}:\n{said}") from None
+    return done.stdout.strip()
+
+
 def _verify(config: ReleaseConfig, version: str, out: TextIO, err: TextIO) -> int:
-    """checks every lockstep location says *version*.
+    """checks every lockstep location says *version*, and the release's records agree, when a hook checks them.
 
     :param config: the repository's release configuration
     :ptype config: ReleaseConfig
@@ -586,7 +643,16 @@ def _verify(config: ReleaseConfig, version: str, out: TextIO, err: TextIO) -> in
         err.write(f"\nerror: lockstep verification failed for version {version}.\n")
     else:
         out.write(f"All version locations at {version}.\n")
-    return 1 if mismatches else 0
+    records_ok = True
+    if config.records_hook is not None:
+        try:
+            said = _records_hook(config, "check", version, config.root)
+        except Refusal as exc:
+            err.write(f"\nerror: {exc}\n")
+            records_ok = False
+        else:
+            out.write(f"{said or 'The release records agree with ' + version + '.'}\n")
+    return 1 if mismatches or not records_ok else 0
 
 
 def run_release(

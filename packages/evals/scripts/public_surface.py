@@ -1781,6 +1781,29 @@ def source_at(ref: str | None, path: str) -> str | None:
     return shown.stdout if shown.returncode == 0 else None
 
 
+#: The judge pins test, as a path inside the repository: where a released tree's judge fingerprints are read, and the
+#: file the release's records hook rolls (``scripts/release_records.py``).
+PINS_PATH = "packages/evals/tests/test_judge_identity_pins.py"
+
+
+def judge_table_in(source: str) -> dict[str, str] | None:
+    """The ``JUDGE_IDENTITIES`` literal a copy of the judge pins test assigns, read as written rather than imported.
+
+    The released tree's own pin held that literal equal to what the tree computed, so reading it is reading the
+    fingerprints the release wrote, without installing the release.
+
+    :param source: A copy of :data:`PINS_PATH`.
+    :ptype source: str
+    :return: The table, or None when the copy assigns no ``JUDGE_IDENTITIES`` literal.
+    :rtype: dict[str, str] | None
+    """
+    for node in ast.parse(source).body:
+        if "JUDGE_IDENTITIES" in assigned_names(node) and isinstance(node, ast.AnnAssign) and node.value:
+            table = ast.literal_eval(node.value)
+            return table if isinstance(table, dict) else None
+    return None
+
+
 def _literal_assignment(source: str, name: str) -> Any:
     for node in ast.parse(source).body:
         if name in assigned_names(node) and isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:

@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### enforcement, evals: the version bump rolls the release records, and `verify` refuses inconsistent ones
+
+**Added:** `[tool.threetears-release] records-hook = "<script>"` and `records-files = [...]`. A bump and `release` run
+the hook's `roll --version Y --root <tree> [--since vX]` (vX the newest release tag below Y) on every tree they write,
+inside their all-or-nothing transaction: the listed files join the files the bump refuses to find edited and restores
+on failure, and a hook that exits non-zero is the bump's refusal, carrying its stderr. `verify Y` runs the hook's
+`check` and fails with its message. A repository that names no hook is unaffected.
+
+**Changed (3tears' own release):** `packages/evals/scripts/release_records.py` is 3tears' hook. It names
+`MIGRATIONS.toml`'s section since the last release for the version (or inserts an empty one), and rolls
+`test_judge_identity_pins.py`'s `RELEASED_AT` and `RELEASED_JUDGE_IDENTITIES` to that release, refusing a section written
+against another release. `release.yml`'s `build` checks out the full history so `verify` can read the release before.
+`judge_table_in` and `PINS_PATH` move from the pins test to `scripts/public_surface.py`, which both read.
+
 ### enforcement: the API-growth gate fails where a version is chosen, including at the tag
 
 **Fixed:** in a tag's own run the gate compared the release with its own tag, the highest one, so it could never

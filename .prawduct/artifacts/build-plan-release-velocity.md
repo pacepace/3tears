@@ -54,6 +54,16 @@ scoped `RELEASE_PR_TOKEN` secret, with a fallback to `GITHUB_TOKEN` plus an anno
 - Chunk 01: `release` also requires the source roots to match `HEAD` (no edited or untracked file): the gate reads
   the working tree, so a tag's checkout with uncommitted new API is `between`, not the release.
 - Chunk 01: `patch` refuses pending growth, and also any gate finding (a gate that fails cannot vouch for a patch).
+- Chunk 02: the records hook is a Python script run with the release tool's own interpreter:
+  `<hook> roll|check --version Y --root <tree> [--since vX]`, vX the newest release tag below Y, omitted when the
+  clone sees none (3tears' hook then refuses: "fetch the tags"). `check` reports whatever `roll` would refuse or
+  change, plus `RELEASED_AT` against the first section's `since`.
+- Chunk 02: a first section since vX is renamed whatever its name (`unreleased`, or an untagged version a `minor`
+  takes over, as the CHANGELOG notes are); the plan's cases did not cover that take-over.
+- Chunk 02: `release.yml`'s `build` checkout gets `fetch-depth: 0`. `verify` now runs `check`, which reads the
+  release before from git; on the shallow checkout it would refuse every release. Not in the plan's file list.
+- Chunk 02: `judge_table_in` and `PINS_PATH` move from the pins test into `scripts/public_surface.py`, so the hook and
+  the test read a released table through one reader.
 
 ## Build Chunks
 

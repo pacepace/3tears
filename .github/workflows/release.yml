@@ -322,8 +322,11 @@ jobs:
     if: ${{ !cancelled() && needs.check.result == 'success' && needs.live-claude-cli.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
+      # fetch-depth 0: `verify` also checks the release records (records-hook), which follow the release
+      # tag before this one, read from git.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -356,6 +359,8 @@ jobs:
           # bounds, the smoke-test assertions, docker-bake.hcl VERSION + image
           # tags), as listed in [tool.threetears-release]. A bump writes the same
           # list, so extending coverage is one edit there; this step inherits it.
+          # It also runs the records hook's `check`: MIGRATIONS.toml's section and
+          # the judge pins must be rolled for this version.
           ./scripts/bump-version.sh verify "$TAG"
 
       - name: Build all workspace packages

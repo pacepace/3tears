@@ -32,8 +32,9 @@
 # 0.68.0, and the v0.69.0-evaladopt.N tags while it was planned for 0.69.0; each of those releases shipped without
 # it.)
 #
-# Before tagging a release, rename the first section from "unreleased" to its version; after the tag, the next
-# release's work goes in a new "unreleased" section since that tag. tests/test_api_surface.py fails once the tree
+# The version bump names the first section for the release (./scripts/bump-version.sh runs
+# scripts/release_records.py roll: "unreleased" since the last tag becomes the version, or an empty section is
+# inserted); after the tag, the next release's work goes in a new "unreleased" section since that tag. tests/test_api_surface.py fails once the tree
 # follows a tag with no section of its own, or while the unreleased section starts at an older tag. The tree follows
 # the newest final release tag at or below its pyproject version, on any ref (a release is tagged on main, which
 # develop never merges back). A release from before the package existed needs no section.
