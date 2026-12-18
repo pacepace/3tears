@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 from urllib.parse import urljoin, urlsplit
 
 from threetears.observe import contain, get_logger
+from threetears.search.received import body_sha256
 
 try:
     import htmldate
@@ -116,8 +117,11 @@ JSON_INDENT: Final[int] = 2
 SEARCH_VERSION: Final[str] = version("3tears-search")
 
 
-def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, str, CharsetSource, bool]:
+def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, str, CharsetSource, bool, str]:
     """A textual carrier, or a page's markup, as it came: decoded, and JSON that parses shown indented.
+
+    It also answers the body's digest, made here from the bytes this job was handed, so it is never made on the
+    caller's loop and the body crosses to a worker once.
 
     :param body: the carrier's bytes
     :ptype body: bytes
@@ -125,24 +129,25 @@ def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, st
     :ptype content_type: str
     :param as_json: whether it says it is JSON, so it is shown indented when it parses
     :ptype as_json: bool
-    :return: the text, the charset it was decoded with, where that charset came from (a ``CharsetSource``), and
-        whether it is JSON that does not parse
-    :rtype: tuple[str, str, CharsetSource, bool]
+    :return: the text, the charset it was decoded with, where that charset came from (a ``CharsetSource``),
+        whether it is JSON that does not parse, and the body's SHA-256 in hex
+    :rtype: tuple[str, str, CharsetSource, bool, str]
     """
+    digest = body_sha256(body)
     decoded, charset, source = _decode(body, content_type)
     if not as_json:
-        return decoded, charset, source, False
+        return decoded, charset, source, False, digest
     try:
-        return json.dumps(json.loads(decoded), indent=JSON_INDENT, ensure_ascii=False), charset, source, False
+        return json.dumps(json.loads(decoded), indent=JSON_INDENT, ensure_ascii=False), charset, source, False, digest
     except ValueError:
         # NOSILENT: JSON that does not parse is still the text the site sent, and is shown as sent (the caller notes it)
-        return decoded, charset, source, True
+        return decoded, charset, source, True, digest
 
 
 def page_article(
     body: bytes, content_type: str, url: str
-) -> tuple[str, str, CharsetSource, str | None, str | None, str | None, tuple[_Absorbed, ...], tuple[str, int]]:
-    """A page's article, title and publication day, from one parse of its markup.
+) -> tuple[str, str, CharsetSource, str | None, str | None, str | None, tuple[_Absorbed, ...], tuple[str, int], str]:
+    """A page's article, title and publication day, from one parse of its markup, and the body's digest.
 
     The title and day are read only when there is text, since a page with none is not read at all. A failure reading
     them is absorbed: the page is still read, and the answer says it was read without them (the failure's type name,
@@ -158,22 +163,24 @@ def page_article(
         where that charset came from (a ``CharsetSource``); the title and the day (``YYYY-MM-DD``, midnight UTC,
         ISO), each None when the page does not say; the type name of the failure that kept the title and day from
         being read, or None; every failure absorbed reading them (each a failure's record, its type's module and
-        qualified name, its message and its traceback); and the host name and process id this ran in
-    :rtype: tuple[str, str, CharsetSource, str | None, str | None, str | None, tuple[_Absorbed, ...], tuple[str, int]]
+        qualified name, its message and its traceback); the host name and process id this ran in; and the body's
+        SHA-256 in hex, made here from the bytes this job was handed so it is never made on the caller's loop
+    :rtype: tuple[str, str, CharsetSource, str | None, str | None, str | None, tuple[_Absorbed, ...], tuple[str, int], str]
     """
+    digest = body_sha256(body)
     markup, charset, source = _decode(body, content_type)
     tree = trafilatura.load_html(markup)
     # trafilatura extracts from a copy of a tree it is handed, so the tree is still whole for the title and day
     text = (trafilatura.extract(tree, **ARTICLE_OPTIONS) or "") if tree is not None else ""
     if not text or tree is None:
-        return text, charset, source, None, None, None, (), _this_process()
+        return text, charset, source, None, None, None, (), _this_process(), digest
     absorbed: list[_Absorbed] = []
     try:
         title, day = _page_facts(tree, url, absorbed)
     except Exception as exc:  # noqa: BLE001 -- metadata is extra: the page is still read, and says it was read without it
         contain(exc, log=_logger, what=_METADATA_UNREAD)
         absorbed.append(_carried(exc, _METADATA_UNREAD))
-        return text, charset, source, None, None, type(exc).__name__, tuple(absorbed), _this_process()
+        return text, charset, source, None, None, type(exc).__name__, tuple(absorbed), _this_process(), digest
     return (
         text,
         charset,
@@ -183,6 +190,7 @@ def page_article(
         None,
         tuple(absorbed),
         _this_process(),
+        digest,
     )
 
 

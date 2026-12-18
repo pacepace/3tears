@@ -128,8 +128,6 @@ matches, so the two agree on vocabulary where they cannot share code.
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import ipaddress
 import socket
 import ssl
@@ -137,7 +135,6 @@ import threading
 import time
 import warnings
 import urllib.request
-import zlib
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -164,6 +161,8 @@ from threetears.search.contracts import (
     media_type_accepted,
 )
 from threetears.interfaces.errors import PicklesWhole
+from threetears.search.received import DECODABLE_CODINGS, received_body
+from threetears.search.workers import PageWorkers, run_job
 
 __all__ = [
     "CONTENT_TYPE_SCOPE",
@@ -825,13 +824,6 @@ class _GuardedRoutes(httpx.AsyncBaseTransport):
                 await proxy.aclose()
 
 
-#: The content codings this transport decodes itself, and so the only ones it asks for (``Accept-Encoding``). The body
-#: is read raw (``httpx.Response.aiter_raw``: transfer coding removed, content coding kept) so the bytes as received
-#: can be fingerprinted, and decoded here, with the standard library's zlib. ``br`` and ``zstd`` need codecs this
-#: package does not depend on; a server that sends one unasked is answered with what it sent, and why.
-_DECODABLE_CODINGS: Final[tuple[str, ...]] = ("gzip", "deflate")
-
-
 def _content_codings(header: str | None) -> tuple[str, ...]:
     """A ``Content-Encoding`` header's codings, in its order, lower-cased and trimmed, ``identity`` dropped.
 
@@ -842,156 +834,6 @@ def _content_codings(header: str | None) -> tuple[str, ...]:
     """
     codings = (part.strip().lower() for part in (header or "").split(","))
     return tuple(coding for coding in codings if coding and coding != "identity")
-
-
-class _Undecodable(Exception):
-    """The received bytes do not decode by the codings their header names."""
-
-
-#: The most bytes one coding step hands on at a time. A step never decodes a received chunk in one call: a few KiB
-#: of stacked codings (``gzip, gzip``) expand to gigabytes, so every step yields pieces of at most this size and the
-#: cap is counted after each piece that leaves the chain (SR-G5).
-_DECODE_PIECE: Final[int] = 64 * 1024
-
-
-def _wbits(coding: str) -> int:
-    """The zlib window setting that reads ``coding``'s wrapper: gzip's, or zlib's for ``deflate``.
-
-    :param coding: ``gzip`` or ``deflate``
-    :ptype coding: str
-    :return: the ``wbits`` argument
-    :rtype: int
-    """
-    return zlib.MAX_WBITS | 16 if coding == "gzip" else zlib.MAX_WBITS
-
-
-class _Inflater:
-    """One zlib-family coding: ``gzip`` (every member), or ``deflate`` (zlib-wrapped, or raw as some servers send it)."""
-
-    def __init__(self, coding: str) -> None:
-        self._coding = coding
-        self._raw_fallback = coding == "deflate"
-        self._started = False
-        self._inflate = zlib.decompressobj(_wbits(coding))
-
-    def decode(self, chunk: bytes) -> Iterator[bytes]:
-        """Decode one chunk of the stream, in pieces of at most :data:`_DECODE_PIECE` bytes.
-
-        :param chunk: the next coded bytes
-        :ptype chunk: bytes
-        :return: the bytes they decode to, piece by piece
-        :rtype: Iterator[bytes]
-        :raises _Undecodable: when the bytes are not this coding
-        """
-        data = chunk
-        while data:
-            if self._inflate.eof:
-                data = self._next_member(data)
-                if not data:
-                    return
-            try:
-                out = self._inflate.decompress(data, _DECODE_PIECE)
-            except zlib.error as exc:
-                if self._raw_fallback and not self._started:
-                    # a "deflate" body sent without its zlib wrapper, as some servers do: read it as raw deflate
-                    self._raw_fallback = False
-                    self._inflate = zlib.decompressobj(-zlib.MAX_WBITS)
-                    continue
-                raise _Undecodable(f"the {self._coding} stream is corrupt ({exc})") from exc
-            self._started = True
-            data = self._inflate.unconsumed_tail or (self._inflate.unused_data if self._inflate.eof else b"")
-            if out:
-                yield out
-
-    def _next_member(self, data: bytes) -> bytes:
-        """What follows a finished stream: a gzip body's next member, or bytes that refuse the body.
-
-        :param data: the bytes after the finished stream
-        :ptype data: bytes
-        :return: the bytes left to decode with a fresh decompressor; empty for gzip's zero padding
-        :rtype: bytes
-        :raises _Undecodable: for bytes after a deflate stream's end
-        """
-        if self._coding != "gzip":
-            raise _Undecodable(f"the {self._coding} stream has bytes after its end")
-        # RFC 1952 lets a gzip file hold several members, each decoded in turn; zero bytes after one are padding
-        rest = data.lstrip(b"\x00")
-        if rest:
-            self._inflate = zlib.decompressobj(_wbits(self._coding))
-        return rest
-
-    def flush(self) -> bytes:
-        """The stream's last bytes, refusing one that ended before its coding did.
-
-        Every byte received has been decoded by :meth:`decode`, so what is left is at most zlib's own small buffer.
-
-        :return: what was left
-        :rtype: bytes
-        :raises _Undecodable: when the stream stopped short of its end
-        """
-        out = self._inflate.flush()
-        if self._started and not self._inflate.eof:
-            raise _Undecodable(f"the {self._coding} stream ended before its end")
-        return out
-
-
-class _ContentDecoder:
-    """The codings a response names, undone in the reverse of the order they were applied."""
-
-    def __init__(self, codings: tuple[str, ...]) -> None:
-        """Build the chain, refusing a coding this transport does not decode.
-
-        :param codings: the response's codings, in the order applied
-        :ptype codings: tuple[str, ...]
-        :raises _Undecodable: for a coding not in :data:`_DECODABLE_CODINGS`
-        """
-        unknown = [coding for coding in codings if coding not in _DECODABLE_CODINGS]
-        if unknown:
-            raise _Undecodable(
-                f"it is coded {', '.join(unknown)}, which this transport does not decode "
-                f"(it decodes {', '.join(_DECODABLE_CODINGS)})"
-            )
-        self._chain = [_Inflater(coding) for coding in reversed(codings)]
-
-    def decode(self, chunk: bytes) -> Iterator[bytes]:
-        """Decode one received chunk through every coding, a bounded piece at a time.
-
-        :param chunk: the received bytes
-        :ptype chunk: bytes
-        :return: the decoded bytes, in pieces of at most :data:`_DECODE_PIECE` (the received chunk itself when the
-            response names no coding)
-        :rtype: Iterator[bytes]
-        :raises _Undecodable: when a coding does not decode
-        """
-        return self._through(0, chunk)
-
-    def _through(self, step: int, data: bytes) -> Iterator[bytes]:
-        """``data`` decoded by the steps from ``step`` on, piece by piece, so no step holds more than one piece.
-
-        :param step: the first step to apply
-        :ptype step: int
-        :param data: that step's input
-        :ptype data: bytes
-        :return: the chain's output
-        :rtype: Iterator[bytes]
-        :raises _Undecodable: when a coding does not decode
-        """
-        if step == len(self._chain):
-            if data:
-                yield data
-            return
-        for piece in self._chain[step].decode(data):
-            yield from self._through(step + 1, piece)
-
-    def flush(self) -> Iterator[bytes]:
-        """Drain every coding at the end of the stream, each step's remainder through the steps after it.
-
-        :return: the last decoded bytes, piece by piece
-        :rtype: Iterator[bytes]
-        :raises _Undecodable: when a coding stopped short of its end
-        """
-        for step, inflater in enumerate(self._chain):
-            yield from self._through(step + 1, inflater.flush())
 
 
 @dataclass(frozen=True, slots=True)
@@ -1618,6 +1460,7 @@ class StandaloneTransport:
         resolve: Callable[[str], Awaitable[tuple[str, ...]]] = _resolve,
         breaker_failure_threshold: int = _DEFAULT_BREAKER_FAILURE_THRESHOLD,
         breaker_cooldown_seconds: float = _DEFAULT_BREAKER_COOLDOWN_SECONDS,
+        workers: PageWorkers | None = None,
     ) -> None:
         """Configure the transport from deployment facts.
 
@@ -1686,6 +1529,10 @@ class StandaloneTransport:
             to its upstream before admitting one probe call, whose outcome
             closes or reopens it
         :ptype breaker_cooldown_seconds: float
+        :param workers: where a received body is fingerprinted and content-decoded
+            (:func:`~threetears.search.received.received_body`), off the event loop: the host's pool, the one it
+            passes Extract. None runs that work on the caller's thread, as an embedded host with no pool does
+        :ptype workers: PageWorkers | None
         :raises ValueError: when ``max_attempts`` or ``breaker_failure_threshold``
             is below 1, or ``max_response_bytes`` or ``breaker_cooldown_seconds``
             is not positive
@@ -1716,6 +1563,7 @@ class StandaloneTransport:
         self._breakers = _Breakers(
             failure_threshold=breaker_failure_threshold, cooldown_seconds=breaker_cooldown_seconds, clock=clock
         )
+        self._workers = workers
 
     @property
     def egress_name(self) -> str:
@@ -2149,7 +1997,7 @@ class StandaloneTransport:
         # the body is decoded here, not by httpx, so it asks only for the codings it decodes; a caller's own ask
         # stands, and what it brings back that is not decodable is answered as received
         if not any(name.lower() == "accept-encoding" for name in sent):
-            sent["Accept-Encoding"] = ", ".join(_DECODABLE_CODINGS)
+            sent["Accept-Encoding"] = ", ".join(DECODABLE_CODINGS)
         return sent
 
     async def _retrying[T](
@@ -2682,6 +2530,7 @@ class StandaloneTransport:
                     max_bytes=max_bytes,
                     elapsed=elapsed_so_far,
                     bytes_seen=bytes_so_far + read_total,
+                    discard=True,
                 )
             read_total += discarded.received_length
             target = self._guarded_redirect(target, location or "")
@@ -2700,20 +2549,24 @@ class StandaloneTransport:
         max_bytes: int,
         elapsed: float,
         bytes_seen: int,
+        discard: bool = False,
     ) -> _ReadBody:
-        """Read a streamed body against the byte cap (SR-G5), raw, decoding it here.
+        """Read a streamed body against the byte cap (SR-G5), raw, then fingerprint and decode it in the workers.
 
         A declared ``Content-Length`` past the cap is refused before a byte
         is read; an undeclared or lying one is caught chunk by chunk. Either
         way nothing unbounded is ever held, which is the whole requirement.
 
         The body is read as received (``aiter_raw``: transfer coding removed,
-        content coding kept) so it can be fingerprinted before it is decoded,
-        and decoded here (:class:`_ContentDecoder`). The cap counts both the
-        received bytes and the decoded ones, the ones held, and every coding
-        hands on at most :data:`_DECODE_PIECE` bytes at a time, counted as each
-        piece leaves the chain: that is what bounds a decompression bomb, stacked
-        codings included. Bytes that do not decode are still read
+        content coding kept), and the loop only counts and keeps the chunks.
+        Fingerprinting and decoding them is CPU that grows with the body, so it
+        is one job in the host's workers (:func:`~threetears.search.received.received_body`,
+        here when the transport was given none). The cap counts both the
+        received bytes (here, as they arrive) and the decoded ones (in the job,
+        every coding handing on at most
+        :data:`~threetears.search.received.DECODE_PIECE` bytes at a time, counted
+        as each piece leaves the chain): that is what bounds a decompression
+        bomb, stacked codings included. Bytes that do not decode are still read
         to their end, under the cap, and answered as what was received.
 
         :param response: the open streaming response
@@ -2726,6 +2579,9 @@ class StandaloneTransport:
         :ptype elapsed: float
         :param bytes_seen: bytes already read, for failure spend
         :ptype bytes_seen: int
+        :param discard: a redirect's body, read only to its end under the cap and counted: nothing is kept,
+            fingerprinted or decoded
+        :ptype discard: bool
         :return: the decoded body, and the received bytes' length, fingerprint and codings
         :rtype: _ReadBody
         :raises threetears.search.contracts.errors.LocalCapExceeded: when
@@ -2733,45 +2589,27 @@ class StandaloneTransport:
         """
         self._refuse_declared_overrun(response, url, max_bytes=max_bytes, elapsed=elapsed, bytes_seen=bytes_seen)
         codings = _content_codings(response.headers.get("content-encoding"))
-        received = hashlib.sha1(usedforsecurity=False)  # the identifier archives index captures by
         chunks: list[bytes] = []
-        total = decoded_total = 0
-        undecodable: str | None = None
-        try:
-            decoder: _ContentDecoder | None = _ContentDecoder(codings)
-        except _Undecodable as exc:
-            decoder, undecodable = None, str(exc)
-
-        def keep(decoded: bytes) -> None:
-            nonlocal decoded_total
-            decoded_total += len(decoded)
-            if decoded_total > max_bytes:
-                raise self._over_cap(url, decoded_total, cap=max_bytes, elapsed=elapsed, bytes_seen=bytes_seen + total)
-            chunks.append(decoded)
-
+        total = 0
         async for chunk in response.aiter_raw():
             total += len(chunk)
             if total > max_bytes:
                 raise self._over_cap(url, total, cap=max_bytes, elapsed=elapsed, bytes_seen=bytes_seen + total)
-            received.update(chunk)
-            if decoder is None:
-                continue
-            try:
-                for piece in decoder.decode(chunk):
-                    keep(piece)
-            except _Undecodable as exc:
-                decoder, undecodable = None, str(exc)
-                chunks.clear()
-        if decoder is not None:
-            try:
-                for piece in decoder.flush():
-                    keep(piece)
-            except _Undecodable as exc:
-                undecodable = str(exc)
+            if not discard:
+                chunks.append(chunk)
+        if discard:
+            return _ReadBody(
+                body=b"", received_length=total, received_sha1_base32="", content_encoding=codings, undecodable=None
+            )
+        body, fingerprint, undecodable, decoded_past_cap = await run_job(
+            self._workers, received_body, tuple(chunks), codings, max_bytes
+        )
+        if decoded_past_cap is not None:
+            raise self._over_cap(url, decoded_past_cap, cap=max_bytes, elapsed=elapsed, bytes_seen=bytes_seen + total)
         return _ReadBody(
-            body=b"" if undecodable is not None else b"".join(chunks),
+            body=body,
             received_length=total,
-            received_sha1_base32=base64.b32encode(received.digest()).decode("ascii"),
+            received_sha1_base32=fingerprint,
             content_encoding=codings,
             undecodable=undecodable,
         )

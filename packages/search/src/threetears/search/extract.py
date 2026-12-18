@@ -89,7 +89,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any, Final, Literal, Protocol
+from typing import Final, Literal
 from urllib.parse import quote, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
@@ -110,7 +110,6 @@ from threetears.search.contracts.fetch_record import (
     FetchRecord,
     ReachedBy,
     TextCoverage,
-    sha256_hex,
 )
 from threetears.search.contracts.fidelity import FIDELITY_CONTENT
 from threetears.search.contracts.spend import Spend
@@ -120,6 +119,8 @@ from threetears.search.contracts.transport import (
     TransportResponse,
     media_type_accepted,
 )
+from threetears.search.received import body_sha256
+from threetears.search.workers import PageWorkers, run_job
 from threetears.search.page_read import (
     ARTICLE_OPTIONS,
     JSON_INDENT,
@@ -309,48 +310,6 @@ _READER_DIED_REASON: Final[str] = "the page could not be read: the process readi
 _READER_DIED_NEXT_STEP: Final[str] = "try again"
 
 
-class PageWorkers(Protocol):
-    """Where Extract reads a fetched carrier's bytes to text: the CPU half, off the caller's event loop.
-
-    A host passes its worker pool (3tears-core's ``ProcessWorkers`` is one): each job is a module function of
-    :mod:`threetears.search.page_read`, the body's bytes and plain values in, plain values out. The fetch stays on
-    the caller's loop. Without one, the same functions run on the caller's thread, as an embedded host with no pool
-    reads.
-    """
-
-    async def run(self, job: Callable[..., Any], *args: Any) -> Any:
-        """``job(*args)`` in a worker; the caller's loop only waits.
-
-        :param job: a module function, importable by name in a fresh process
-        :ptype job: Callable[..., Any]
-        :param args: its arguments: plain data
-        :ptype args: Any
-        :return: its answer: plain data
-        :rtype: Any
-        :raises concurrent.futures.process.BrokenProcessPool: when its worker died; Extract records the read failed,
-            "try again"
-        :raises Exception: what the job raised, as the job raised it
-        """
-        ...
-
-
-async def _cpu(workers: PageWorkers | None, job: Callable[..., Any], *args: Any) -> Any:
-    """``job(*args)`` in ``workers``, or here when there are none.
-
-    :param workers: the host's pool, or None
-    :ptype workers: PageWorkers | None
-    :param job: a :mod:`threetears.search.page_read` function
-    :ptype job: Callable[..., Any]
-    :param args: its arguments
-    :ptype args: Any
-    :return: its answer
-    :rtype: Any
-    """
-    if workers is None:
-        return job(*args)
-    return await workers.run(job, *args)
-
-
 @dataclass(frozen=True, slots=True)
 class CarrierText:
     """What a :class:`CarrierReader` made of one carrier, and how much of it.
@@ -492,6 +451,9 @@ class _Arrival:
     at: datetime
     reached_by: ReachedBy
     reached_from: str | None
+    #: the decoded body's SHA-256 in hex, made in the host's workers (never on the loop: a 20 MB PDF is ~9 ms of it);
+    #: None until it is made, and for a body the transport could not decode
+    body_sha256: str | None = None
 
     def record(
         self,
@@ -517,6 +479,8 @@ class _Arrival:
         response = self.response
         # the body facts are of a decoded body: none when the transport could not decode one
         decoded = response.content_undecodable is None
+        if decoded and self.body_sha256 is None:
+            raise RuntimeError("a decoded body's record was asked for before its digest was made (_digested)")
         body = response.body
         # the received facts are the transport's, never re-derived here, and only for bytes that crossed the wire
         wire = self.acquisition == "served"
@@ -529,7 +493,7 @@ class _Arrival:
             status_code=self.response.status_code,
             final_url=self.response.final_url or self.url,
             media_type=_declared_type(self.response),
-            body_sha256=sha256_hex(body) if decoded else None,
+            body_sha256=self.body_sha256 if decoded else None,
             body_length=len(body) if decoded else None,
             body_complete=response.body_complete if decoded else None,
             received_sha1_base32=response.received_sha1_base32 if wire else None,
@@ -987,18 +951,31 @@ async def _read_carrier(
         reason, next_step = _status_reason(response)
         # an undecodable body the transport did not say it received leaves no fact to keep, as for a 2xx (_undecodable)
         unrecordable = response.content_undecodable is not None and response.received_sha1_base32 is None
-        records = () if unrecordable else (arrival.record(reason=reason),)
-        return _Unread(EXTRACTION_STATUS_FAILED, reason, next_step, response=response, records=records)
+        if unrecordable:
+            return _Unread(EXTRACTION_STATUS_FAILED, reason, next_step, response=response)
+        digested = await _digested(arrival, workers)
+        if isinstance(digested, _Unread):
+            return digested
+        return _Unread(
+            EXTRACTION_STATUS_FAILED, reason, next_step, response=response, records=(digested.record(reason=reason),)
+        )
     if response.content_undecodable is not None:
         return _undecodable(arrival)
 
     declared = _declared_type(response)
     reader = next((each for each in readers if each.reads(declared)), None)
     if reader is not None:
-        return await _read_with(reader, arrival)
+        digested = await _digested(arrival, workers)
+        if isinstance(digested, _Unread):
+            return digested
+        return await _read_with(reader, digested)
 
     if len(response.body) > max_bytes:
         reason = f"the page is {_size(len(response.body))}, past the {_size(max_bytes)} a page may be"
+        digested = await _digested(arrival, workers)
+        if isinstance(digested, _Unread):
+            return digested
+        arrival = digested
         return _Unread(
             EXTRACTION_STATUS_REFUSED,
             reason,
@@ -1011,11 +988,12 @@ async def _read_carrier(
     if (source and is_page) or (not is_page and media_type_accepted(declared, _TEXT_CONTENT_TYPES)):
         as_json = media_type_accepted(declared, ("application/json", "application/*+json"))
         try:
-            written, charset, charset_source, unparsed = await _cpu(
+            written, charset, charset_source, unparsed, digest = await run_job(
                 workers, page_written, response.body, content_type, as_json
             )
         except BrokenProcessPool as exc:
-            return _reader_died(exc, arrival)
+            return await _reader_died(exc, arrival, workers)
+        arrival = replace(arrival, body_sha256=digest)
         return _as_written(
             written,
             unparsed_json=unparsed,
@@ -1029,11 +1007,12 @@ async def _read_carrier(
             rendered=heavy_fetcher is not None,
         )
     try:
-        text, charset, charset_source, title, day, unread_facts, absorbed, read_in = await _cpu(
+        text, charset, charset_source, title, day, unread_facts, absorbed, read_in, digest = await run_job(
             workers, page_article, response.body, content_type, response.final_url or url
         )
     except BrokenProcessPool as exc:
-        return _reader_died(exc, arrival)
+        return await _reader_died(exc, arrival, workers)
+    arrival = replace(arrival, body_sha256=digest)
     _record_from_elsewhere(absorbed, read_in)
     converter = Converter(name=_METHOD_TRAFILATURA, version=TRAFILATURA_VERSION, settings=dict(ARTICLE_OPTIONS))
     decoding = Decoding(charset=charset, source=charset_source)
@@ -1181,24 +1160,56 @@ def _rebuilt(module: str, name: str, message: str) -> Exception:
     return RuntimeError(f"{module}.{name}: {message}")
 
 
-def _reader_died(exc: BrokenProcessPool, arrival: _Arrival) -> _Unread:
+async def _reader_died(exc: BrokenProcessPool, arrival: _Arrival, workers: PageWorkers | None) -> _Unread:
     """The record for a carrier whose worker process died reading it: failed, "try again" (the pool is replaced).
+
+    The body's digest went down with the job that was to make it, so it is made again, in the replaced pool.
 
     :param exc: the pool's error
     :ptype exc: BrokenProcessPool
     :param arrival: the fetched carrier
     :ptype arrival: _Arrival
+    :param workers: where the body's digest is made; None for here
+    :ptype workers: PageWorkers | None
     :return: the failure
     :rtype: _Unread
     """
     contain(exc, log=_logger, what="a fetched page's reading process died; the read is recorded failed")
+    digested = await _digested(arrival, workers)
+    if isinstance(digested, _Unread):
+        return digested
     return _Unread(
         EXTRACTION_STATUS_FAILED,
         _READER_DIED_REASON,
         _READER_DIED_NEXT_STEP,
         response=arrival.response,
-        records=(arrival.record(reason=_READER_DIED_REASON),),
+        records=(digested.record(reason=_READER_DIED_REASON),),
     )
+
+
+async def _digested(arrival: _Arrival, workers: PageWorkers | None) -> _Arrival | _Unread:
+    """``arrival`` with its decoded body's digest, made in the host's workers (here when there are none).
+
+    A carrier read to text has its digest made by the job that reads it, from the bytes that job was handed; this is
+    for the rest (a failed status, a body past its cap, a carrier a host's reader reads, a reader that died), so the
+    digest is never made on the caller's loop when the host has workers.
+
+    :param arrival: the fetched carrier, its body decoded
+    :ptype arrival: _Arrival
+    :param workers: the host's pool, or None
+    :ptype workers: PageWorkers | None
+    :return: the carrier with its digest; or, when the worker making it died too, the read failed, "try again", with
+        no record (a record without the body's digest would not be one)
+    :rtype: _Arrival | _Unread
+    """
+    if arrival.body_sha256 is not None or arrival.response.content_undecodable is not None:
+        return arrival
+    try:
+        digest = await run_job(workers, body_sha256, arrival.response.body)
+    except BrokenProcessPool as exc:
+        contain(exc, log=_logger, what="a fetched body's digest lost its worker process; the read is recorded failed")
+        return _Unread(EXTRACTION_STATUS_FAILED, _READER_DIED_REASON, _READER_DIED_NEXT_STEP, response=arrival.response)
+    return replace(arrival, body_sha256=digest)
 
 
 def _as_written(
@@ -1664,7 +1675,7 @@ async def _follow_a_thin_page(
 
     page = response.final_url or page_url
     try:
-        pointed, frames, outright = await _cpu(
+        pointed, frames, outright = await run_job(
             workers, page_pointer, response.body, response.headers.get("content-type", ""), page
         )
     except BrokenProcessPool as exc:  # the page's own read stands, and says its frames were not looked for

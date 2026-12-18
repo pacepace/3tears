@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### search: a fetched body's fingerprints and content decoding run in the host's workers, not on the loop
+
+**Changed:** Extract made each decoded body's SHA-256 on the caller's event loop (a 20 MB PDF is ~9 ms of it), and
+`StandaloneTransport` made the received bytes' SHA-1 and inflated them chunk by chunk on the loop. Now a page's or a
+text carrier's digest is made by the job that reads it to text (`page_article` and `page_written` each answer one more
+value: the body's SHA-256 in hex), and every other carrier's (a failed status, a body past its cap, a carrier a host's
+reader reads) by one `threetears.search.received.body_sha256` job in the host's workers. `StandaloneTransport` takes
+`workers=` (the same pool a host passes Extract) and its read loop only counts and keeps the received chunks; one
+`threetears.search.received.received_body` job fingerprints and decodes them, under the same cap and piece bound as
+before (a decompression bomb is still refused at the cap, holding little more). A redirect's body is read to its end
+under the cap and counted, no longer fingerprinted or decoded. `PageWorkers` moved to `threetears.search.workers`
+(still importable from `threetears.search.extract`). A host that passes no workers runs all of this on its own
+thread, as before.
+
+**Consumers:** pass the pool you give `extract(..., workers=...)` to `StandaloneTransport(..., workers=...)` too. A
+host that calls `page_article` or `page_written` directly unpacks one more value (the digest).
+
 ### search, agent-tools: each fetch records what it received, and what made it text (#1469)
 
 **Added:** `threetears.search.contracts.FetchRecord`, one per carrier whose response Extract received: when it
