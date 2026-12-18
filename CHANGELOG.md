@@ -17,6 +17,11 @@ packages (bumped in lock-step).
   waits; it measures the cores, so its answer is the same. The longest loop turn in
   `test_a_spin_planted_on_the_path_s_threads_makes_the_window_untrusted_and_a_quiet_one_is_trusted` went from
   1.2-1.5 s of wall (17-22 ms CPU) on an M-series laptop to 1 ms.
+- `test_the_loop_is_never_late_while_the_workers_anonymize` made its 200 real-sized checkpoints and timed one bare
+  decode+encode of them on its own loop: one turn of 0.26-0.29 s of the loop's CPU on the pool's slower hosts, past
+  the guard's 0.25 s. Both, and its sibling speed test's setup, snapshot and restores, now run on a thread (the test
+  database allows any one thread at a time). Its longest loop turn went from 84-89 ms of CPU on an M-series laptop to
+  3-4 ms; the bounds it asserts are unchanged.
 ## v0.97.1 -- 2026-12-17
 
 ### core: the L1 ledger's fold and evictions take turns with the event loop
