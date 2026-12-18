@@ -538,6 +538,18 @@ def _counted(value: str, touches: _Touches) -> _Counted:
 _TOUCHES_A_TURN = 300_000
 
 
+def _cold_rows(size: int, touches: _Touches) -> list[dict[str, Any]]:
+    """``size`` cold rows of counted key values, in no order, as a table answers: the sort is the build's to do.
+    Made in a thread by the async test: making and shuffling 30,000 rows took 0.6 s of the loop thread on a pool
+    runner at load 21 of 18 CPUs (2026-12-17), past the loop-stall limit."""
+    cold_rows = [
+        {"a": _counted(f"c{n % 97:03d}", touches), "b": _counted(f"r{n:06d}", touches), "keep": True}
+        for n in range(size)
+    ]
+    random.Random(size).shuffle(cold_rows)
+    return cold_rows
+
+
 @pytest.mark.parametrize("found_by", [(), ("b",)])
 async def test_no_turn_of_the_cold_build_touches_more_than_a_bounded_slice_of_rows(found_by: tuple[str, ...]) -> None:
     """Flips if one turn of the event loop judges, hashes or compares more than a step's worth of the cold read's rows:
@@ -559,12 +571,7 @@ async def test_no_turn_of_the_cold_build_touches_more_than_a_bounded_slice_of_ro
         found_by=found_by,
         found_by_types=("text",) * len(found_by),
     )
-    cold_rows = [
-        {"a": _counted(f"c{n % 97:03d}", touches), "b": _counted(f"r{n:06d}", touches), "keep": True}
-        for n in range(size)
-    ]
-    # read in no order, as a table answers: the sort is the build's to do
-    random.Random(size).shuffle(cold_rows)
+    cold_rows = await asyncio.to_thread(_cold_rows, size, touches)
     rows = _held_from(standing, cold_rows)
     per_turn: list[int] = []
 

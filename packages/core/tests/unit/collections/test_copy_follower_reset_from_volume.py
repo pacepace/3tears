@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import errno
+import functools
 import json
 import math
 import os
@@ -63,7 +64,7 @@ from threetears.core.collections.change_notes import NotedKeysCursor, NotedKeysP
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
-from packages.core.tests.collector_support import collected_where_built  # noqa: E402
+from packages.core.tests.collector_support import collected_where_built, thawed_where_called  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS, as_the_pool  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS, heard_scopes_job  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
@@ -1866,12 +1867,15 @@ class _SlowFull:
     def __init__(self, world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
         self.entered = threading.Event()
         self.release = threading.Event()
+        #: set once a held staging has left its hold: until then the reset table's full is still staging
+        self.left = threading.Event()
         stage_rows = world.backend.stage_rows
 
         def staged(stage: str, table: str, rows: Any, key: Any, **kwargs: Any) -> int:
             if table == _RESET and rows.num_rows:
                 self.entered.set()
                 self.release.wait(timeout=30)
+                self.left.set()
             return int(stage_rows(stage, table, rows, key, **kwargs))
 
         monkeypatch.setattr(world.backend, "stage_rows", staged)
@@ -1883,6 +1887,7 @@ class _SlowFull:
                 if table == _RESET and kwargs.get("rows"):
                     self.entered.set()
                     self.release.wait(timeout=30)
+                    self.left.set()
                 return int(stage_part_file(stage, table, path, **kwargs))
 
             monkeypatch.setattr(world.backend, "stage_part_file", staged_file)
@@ -1918,13 +1923,12 @@ async def _publish_reset_full(world: _World, term: int) -> None:
     )
 
 
-async def test_another_tables_change_applies_while_a_reset_table_stages_its_full(
+async def _another_tables_change_while_a_reset_table_stages_its_full(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Flips if a reload holds the pass lock while it stages its table's full (decision 52): the old reload staged
-    and applied under the lock, so every other table's ready change waited for the whole reload (a local burst
-    replay: commit to publish a median 9.4 s, up to 45 s, behind one). Now the full stages outside the lock: while it
-    stages, another table's change is applied and published within the bound, and the reload then swaps in alone."""
+) -> float:
+    """``results`` reset and its full held staging; another table's change applied and published meanwhile, the
+    reset table unchanged until its full swaps in, then the copy equal to L3 with no L3 read of ``results``: the
+    seconds the other table's pass took."""
     world = _World(_volume)
     await world.started()
     old = await _waiting_for_full(world)
@@ -1940,7 +1944,7 @@ async def test_another_tables_change_applies_while_a_reset_table_stages_its_full
         applied = await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
         took = time.monotonic() - began
         assert applied, "the other table's pass did not apply while the reset table's full staged"
-        assert took < 2.0, f"the other table's change waited {took:.2f} s for the reload"
+        assert not slow.left.is_set(), "the other table's pass waited for the reset table's full to stage"
         assert world.same(_OTHER), "the other table's change was not applied while the full staged"
         assert published, "the other table's change was not published while the full staged"
         assert world.copy(_RESET) == old, "the reset table changed before its full swapped in"
@@ -1951,6 +1955,30 @@ async def test_another_tables_change_applies_while_a_reset_table_stages_its_full
     assert await world.follower.catch_up()
     assert world.same()
     assert world.l3.statements[_RESET] == 0
+    return took
+
+
+async def test_another_tables_change_applies_while_a_reset_table_stages_its_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reload holds the pass lock while it stages its table's full (decision 52): the old reload staged
+    and applied under the lock, so every other table's ready change waited for the whole reload (a local burst
+    replay: commit to publish a median 9.4 s, up to 45 s, behind one). Now the full stages outside the lock: while it
+    is still held staging, another table's change is applied and published, and the reload then swaps in alone. How
+    fast the change applies is bounded apart, in
+    ``test_another_tables_change_applies_within_two_seconds_while_a_reset_table_stages_its_full``."""
+    await _another_tables_change_while_a_reset_table_stages_its_full(_volume, monkeypatch)
+
+
+@pytest.mark.loop_timing
+async def test_another_tables_change_applies_within_two_seconds_while_a_reset_table_stages_its_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """the speed bound of the test above: while a reset table's full stages, another table's change applies within
+    2 s. A timing, so it runs apart (2026-12-17: 2.72 s beside a 44 s test on brooks-5950x, ~1.3 s alone); that the
+    change applies while the full stages at all is the test above, which every suite runs."""
+    took = await _another_tables_change_while_a_reset_table_stages_its_full(_volume, monkeypatch)
+    assert took < 2.0, f"the other table's change waited {took:.2f} s for the reload"
 
 
 @pytest.mark.parametrize("shared", [False, True], ids=["duckdb", "worker_backend"])
@@ -4855,7 +4883,7 @@ async def _backlog_then_a_load(world: _World) -> str:
     await world.started()
     for n, state in enumerate(_LOAD_STATES):
         # the writer's side, off the loop: a commit of 100,000 rows built and recorded is the test's, not the copy's
-        await asyncio.to_thread(_backlog_written, world, [(state, geo, n) for geo in range(100_000)])
+        await asyncio.to_thread(_backlog_written, world, functools.partial(_state_rows, state, n))
     world.writes += 1
     delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
     delta.clears([{"state": state} for state in _LOAD_STATES])
@@ -4869,28 +4897,42 @@ async def _backlog_then_a_load(world: _World) -> str:
     return file
 
 
-def _backlog_written(world: _World, rows: list[tuple[str, int, int]]) -> None:
-    """a commit of night-sized rows (:meth:`_World.write`) on the caller's thread (a test's own: never the loop's), the
-    collector's walk of the records it leaves paid there too (:func:`collected_where_built`): the log keeps each
-    record a ``ChangedRow`` a key, 3.6 million tracked objects at this test's 1,100,000 keys, and a full walk of them
-    that ran on the loop held a pass's turn 0.310 s (``text_key_batch``, PR 1583's CI) and 0.290 s (``_take_files_of``,
-    an earlier run) of loop-thread CPU, the pass's own longest turn 20 ms."""
-    with collected_where_built():
-        world.write(_RESET, rows)
+def _backlog_written(world: _World, rows: Callable[[], list[tuple[str, int, int]]]) -> None:
+    """a commit of night-sized rows (:meth:`_World.write`), built and written on the caller's thread (a test's own:
+    never the loop's), the collector's walk of the records it leaves paid there and never again
+    (:func:`collected_where_built`, ``frozen``): the log keeps each record a ``ChangedRow`` a key, 3.6 million tracked
+    objects at this test's 1,100,000 keys, and a full walk of them that ran on the loop held a pass's turn 0.310 s and
+    0.351 s (``text_key_batch``, PR 1583's and PR 1596's CI, the second with the walk already paid here, unfrozen) and
+    0.290 s (``_take_files_of``, an earlier run) of loop-thread CPU, the pass's own longest turn 20 ms. Frozen, a
+    collection walks only what the test made since; :func:`_released` puts it back."""
+    with collected_where_built(frozen=True):
+        world.write(_RESET, rows())
 
 
 async def _released(held: list[_World]) -> None:
     """the million-key world (its follower's state, its copy, its L3) let go on a thread, never as the test's frame
-    ends on the loop. Why: dropped there it was freed in one turn of the test's own task, no frame of ours on the
-    stack: 0.33-1.16 s of loop-thread CPU, past the loop gate's 0.25 s (faulthandler at the stall, 2026-12-09)."""
+    ends on the loop, and what :func:`_backlog_written` froze put back and walked there (:func:`thawed_where_called`),
+    so its cycles go with the test. Why: dropped there it was freed in one turn of the test's own task, no frame of
+    ours on the stack: 0.33-1.16 s of loop-thread CPU, past the loop gate's 0.25 s (faulthandler at the stall,
+    2026-12-09)."""
     await emptied_off_loop([held])
+    await asyncio.to_thread(thawed_where_called)
 
 
 async def _heard_while_waiting(world: _World, keys: int) -> None:
     for start in range(0, keys, 100_000):
-        rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
-        await asyncio.to_thread(_backlog_written, world, rows)
+        await asyncio.to_thread(_backlog_written, world, functools.partial(_heard_rows, start))
         await world.follower.catch_up()
+
+
+def _state_rows(state: str, n: int) -> list[tuple[str, int, int]]:
+    """one state's 100,000 keys of the backlog, its ``n``-th commit: built on the test's thread."""
+    return [(state, geo, n) for geo in range(100_000)]
+
+
+def _heard_rows(start: int) -> list[tuple[str, int, int]]:
+    """100,000 keys heard during the load's wait, from ``start``, over the load's states: built on the test's thread."""
+    return [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
 
 
 async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it(

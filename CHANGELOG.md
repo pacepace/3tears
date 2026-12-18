@@ -6,7 +6,237 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.98.0 -- 2026-12-17
+
+### tests: the timing guard refuses a seconds-scale bound tighter than the timeout on the work it timed
+
+**Fixed.** Nothing for a caller to change.
+
+- tests: the timing guard (`tests/speed_budgets.py`) also refuses an unmarked test that holds a measured time under a
+  seconds-scale bound tighter than a timeout it set on the same work (`asyncio.wait_for`, `asyncio.timeout`): the
+  timeout already catches a hang, so the bound only measures speed (2026-12-17: `took < 2.0` inside a 5 s `wait_for`
+  took 2.72 s on brooks-5950x, ~1.3 s alone). A loop clock under `in_virtual_time` is not judged. The five tests it
+  found (copy follower reset from volume, copy follower no noted-keys door, lost writes stop, epoch table-follow stop,
+  NATS backpressured ping) keep their checks in the default suite and move only the bound to a `loop_timing` sibling.
+
+### agent-tools: web_fetch's default transport fingerprints and inflates bodies in the page worker
+
+**Changed.** `build_fetch_transport(workers=...)` and `WebFetchTool(workers=...)` are new optional arguments.
+
+- agent-tools: `web_fetch`'s default fetch transport now fingerprints and inflates each received body in the tool's
+  page worker, the one it gives Extract, not on the event loop: `build_fetch_transport` takes `workers=` and passes it
+  to `StandaloneTransport`, and `WebFetchTool(workers=...)` names the pool both use (default: the module's one page
+  worker). A host that builds its own fetch transport passes the pool it gives `extract(..., workers=...)`.
+
+### core: the older writers' whole-table record is refused, and its rolling_upgrade reads are gone (0.98.0 contract)
+
+**Breaking (contract step of the 2026-11-12 rolling-upgrade ruling; the reads stayed until 0.98.0 by the 2026-12-03
+ruling).** No writer of 0.97.0 or later records an epoch record naming the whole table with no key prefix, partition or
+reason (a migration's announcement records a reset from 0.96.4), nor a partition on columns no key leads (every load
+names key prefixes from 0.95.0). From 0.98.0:
+
+- `CollectionRegistry.apply_epoch_change` refuses a whole-table record naming no reach, counted
+  (`collection_epoch_whole_records_refused_total{table}`) and logged at ERROR; nothing is dropped. The
+  `collection_whole_table_drops_total` why `whole_record` is gone. The table is left behind, never current past a
+  change it did not apply: the catch-up holds the mark before the record and the registry is behind on it
+  (`whole_record_refused`, a new `BEHIND_REASONS` key; `collection_epoch_behind_total`), so a copy follower says
+  BEHIND and keeps its stamp (its as-of). It ends at a restart that takes the mark at the head.
+- A copy follower refuses a partition no key leads, counted (`copy_follower_unkeyed_partition_refused_total{table}`)
+  and logged at ERROR; it reads nothing. The follower then says the table behind (`unkeyed_partition_refused`) and
+  keeps its stamp until a whole read of the table (an operator's reset) covers the change, or a restart. The `copy_follower_whole_reads_total` why `legacy_whole_record` is gone, with
+  `CopyFollower._stage_legacy_whole_record`, the follower's and the shared copy's `rolling_upgrade` applies
+  (`DuckDBBackend.apply_staged`, `SharedCopyStages.apply_staged`; `WholeKind` loses `rolling_upgrade`) and the
+  checkpoint's `_batches_rolling_upgrade`.
+- A whole drop a copy hears is its own process's (a migration here), read again as a schema change.
+- A checkpoint's one-part entry of a table now kept a part per scope (`reshaped`) is written whole again under the
+  `schema_change` read (its declared shape, which its digest carries, changed), no longer `rolling_upgrade`.
+
+**Consumers:** nothing to change for a 0.97.x peer. A replay or dashboard reading the removed `whole_record` /
+`legacy_whole_record` labels reads the two new refusal counters instead; any non-zero is a writer older than 0.97.0, and
+the follower stays behind (late, never wrong) until it is answered as above.
+
+### search: a fetched body's fingerprints and content decoding run in the host's workers, not on the loop
+
+**Changed:** Extract made each decoded body's SHA-256 on the caller's event loop (a 20 MB PDF is ~9 ms of it), and
+`StandaloneTransport` made the received bytes' SHA-1 and inflated them chunk by chunk on the loop. Now a page's or a
+text carrier's digest is made by the job that reads it to text (`page_article` and `page_written` each answer one more
+value: the body's SHA-256 in hex), and every other carrier's (a failed status, a body past its cap, a carrier a host's
+reader reads) by one `threetears.search.received.body_sha256` job in the host's workers. `StandaloneTransport` takes
+`workers=` (the same pool a host passes Extract) and its read loop only counts and keeps the received chunks; one
+`threetears.search.received.received_body` job fingerprints and decodes them, under the same cap and piece bound as
+before (a decompression bomb is still refused at the cap, holding little more). A redirect's body is read to its end
+under the cap and counted, no longer fingerprinted or decoded. `PageWorkers` moved to `threetears.search.workers`
+(still importable from `threetears.search.extract`). A host that passes no workers runs all of this on the event loop's
+thread, in the call itself. Still on the loop whatever the workers: `web_answer` builds a bare `StandaloneTransport()`
+and reads only `.stream()`, whose chunks httpx content-decodes on the loop (nothing is fingerprinted there); and the
+provider adapters parse their answers' JSON on the loop (`decode_results_payload`, Brave Answers' stream events), as
+does a search adapter's `request()` through a transport given no workers, whose body is fingerprinted and inflated on
+the loop too.
+
+**Consumers:** pass the pool you give `extract(..., workers=...)` to `StandaloneTransport(..., workers=...)` too. A
+host that calls `page_article` or `page_written` directly unpacks one more value (the digest).
+
+### search: the extract extra bounds trafilatura below 3, and `page_read.ARTICLE_OPTIONS` is read-only
+
+**Changed.** `page_read` reads a page's title through `trafilatura.metadata`'s `examine_meta`, `extract_meta_json`,
+`extract_title`, `extract_url` and `Document.clean_and_trim`, none in trafilatura's `__all__`: the `extract` extra now
+asks `trafilatura>=2.0.0,<3`, and `packages/search/tests/test_trafilatura_internals.py` fails by name when a release
+within it drops or reshapes one. `page_read.ARTICLE_OPTIONS` is a `types.MappingProxyType` (was a `dict`): a host that
+read it changes nothing; one that changed it in place gets a `TypeError`.
+
+### search, agent-tools: each fetch records what it received, and what made it text (#1469)
+
+**Added:** `threetears.search.contracts.FetchRecord`, one per carrier whose response Extract received: when it
+arrived, its status, the URL that answered, how the bytes were got (`served`, `rendered`, `provider-supplied`,
+`revalidated`), the decoded body's `body_sha256` (hex), `body_length` and `body_complete` (taken after content decoding,
+before charset decoding: the body's identity), the bytes as received with content coding kept, as `received_sha1_base32`
+(RFC 4648 base32: the key a web archive indexes a capture by, WARC 1.1 §5.9), `received_length` and `content_encoding`
+(the header's codings, in order, `identity` dropped), and what made the text: a `Converter` (name, version, every output-changing setting), a `Decoding` (the charset, and
+whether the carrier declared it or it was detected) and a `TextCoverage` (characters, and pages for a paged carrier).
+`ContentSlot.fetch` is the record of the slot's own text; `Candidate.fetches` holds every carrier the latest read
+received, a followed frame or `citation_pdf_url` linked to its page, and a carrier whose bytes made no text, with why.
+A revalidation carries the reused fetch's facts forward beside its own time, and text a frame or `citation_pdf_url`
+supplied is revalidated at that carrier with its own validators (it was sent to the page); when that carrier answers
+neither 304 nor with text, the page is read afresh and followed again. The Tavily adapter records
+its text as provider-supplied. `TransportResponse` gains `body_complete` (default True; False when a read stopped before
+either stream ended) and the optional received facts (`received_sha1_base32`, `received_length`, `content_encoding`)
+with `content_undecodable`: a transport that cannot see the wire leaves them None, and the record then carries no
+archive key. `StandaloneTransport` states them: it reads the body raw (`aiter_raw`) and decodes gzip and deflate itself,
+asks for only those codings, and answers a body it cannot decode (an unknown coding, corrupt gzip) as what was
+received, with why, from `fetch` (`request` raises `TransportFailed`); its cap counts both the received and the decoded
+bytes. Each coding decodes in pieces of at most 64 KiB, counted against the cap as they leave, so stacked codings
+(`gzip, gzip`) are refused at the cap without holding what they expand to; every member of a gzip body is decoded, and
+bytes after a deflate stream's end make the body undecodable. `TransportResponse` refuses, where it is built, received
+facts no wire could produce: stated apart, malformed, an undecodable body that is not empty, or a length that disagrees
+with a body that has no content coding. `sha256_hex` and `sha1_base32` compute the two digest forms; the test vectors are in
+`packages/search/tests/test_fetch_record.py`.
+The existing facets are unchanged.
+
+**Changed:** `CarrierReader` takes a required `converter` with a version, and `CarrierText` a required keyword
+`whole` (plus `pages_read`/`pages_total` for a paged carrier): only the reader knows whether it read all of its carrier.
+A `CarrierText` whose counts contradict `whole` raises `ValueError` where it is made; through Extract, that carrier is
+recorded failed, naming the reader, and no other carrier is affected.
+`threetears.search.page_read`'s `page_article` and `page_written` also answer where the charset came from.
+
+**Consumers:** a host that builds a `CarrierReader` passes `converter=Converter(name=..., version=...)`, and its reader
+returns `CarrierText(..., whole=...)`; agent-tools' PDF reader already does. A host that calls `page_article` or
+`page_written` directly unpacks one more value. A host reading a page's source reads `candidate.content.fetch`, and
+every carrier received in `candidate.fetches`. A reader on 0.96 rejects a candidate carrying the new fields, as with
+any additive contract field (the skew stance in `search/contracts/_base.py`).
+
+### tooling: `scripts/typecheck.sh` keeps mypy's cache on the machine's own disk, one per checkout
+
+**Changed** (#1472). Nothing for a caller to change.
+
+- mypy's cache moves out of the checkout (a host bind mount, where its sqlite cache was slow and each worktree's
+  230 MB landed on the host's disk) to `${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<8 hex of the
+  sha1 of its resolved path>`. An explicit `--cache-dir` or `MYPY_CACHE_DIR` wins.
+- A new checkout's cache is seeded once by copy: a linked worktree from the main worktree's, anything else from its
+  own old `.mypy_cache`. Caches whose checkout is gone are removed when a new one is seeded. A failed seed runs cold
+  with a warning; a base that cannot be created or written keeps mypy's default. CI has nothing to seed and runs as
+  before. Old in-checkout `.mypy_cache` directories stay; `docs/dev-workflow.md` gives the command to delete them.
+
+### testing: speed budgets and speed ratios run on a quiet host, and the timing guard holds them there
+
+**Changed** (#1488). Nothing for a caller to change.
+
+- A unit test held one sub-millisecond median under twice another and failed on a loaded runner with no defect. The
+  speed-budget and speed-ratio tests that timed themselves on a bare clock are marked `loop_timing` now, so they run
+  apart on a quiet host, every limit as it was: core, iam, nats, langgraph and evals.
+- Where an integration test also checked correctness, it is split, since CI's integration job runs `not loop_timing`:
+  the correctness assertions stay in the unmarked test and only the bound moves to a marked sibling
+  (`test_scope_epochs_live.py` twice, `test_connection_kick_live.py`, `test_derived_cross_pod.py`).
+- `tests/speed_budgets.py` reads each test's source, and `tests/timing_suite.py` fails an unmarked test at setup when
+  it asserts a measured time under a multiple of another, a quotient of two measured times, or a budget under a
+  second. Seconds-scale hang caps, lower bounds and poll-loop deadlines are left alone.
+
+### search: Extract reads a page in one job, from one parse, and dates it by its address
+
+**Breaking:** `threetears.search.page_read.page_facts` is gone, and `page_read.page_article` takes the address that
+answered as a third argument and answers seven values: the text, the charset, the title, the day, the type name of a
+failure that kept the title and day from being read, every failure the read absorbed, and the host and process it ran
+in. A host that only passes `extract(..., workers=...)` changes nothing; one that calls `page_read` itself moves to
+the new `page_article`.
+
+**Changed:** `extract(..., workers=...)` hands a page to the host's workers as one job, not two. The title and the
+date are read from the tree the text was extracted from. Before, a second job ran a full
+`trafilatura.metadata.extract_metadata` parse that also read an author, a site name, categories, tags and a licence
+that nothing records. Over 24 real pages, warm, this halves Extract's CPU (3.3 s to 1.6 s), with identical text and
+titles.
+
+**Changed:** a page's date comes from htmldate's ordinary search, given the address that answered unless the page
+names its own address (a canonical link, `og:url`). htmldate's *extensive* search is no longer used. On those 24
+pages the extensive search was the only source of a date on 3 pages, and all 3 were wrong: a citation's date in the
+body, a year in running text, and a year that appears nowhere as a date. Passing the address also corrects pages
+whose address carries the day: one dated 2010-01-01 before now reads 2020-03-25, the day in its URL. A page that
+states no date of its own now has `published_at` None.
+
+**Fixed:** a page whose JSON-LD could not be read, in a worker process, is recorded in the host's process. Before,
+trafilatura logged it only inside the worker, which no operator reads. A failure absorbed in a worker is recorded in
+the host with the worker's host name, pid and traceback (`stage_host`, `stage_pid`, `stage_traceback`); a built-in
+failure type keeps its type, and any other is recorded as a `RuntimeError` naming it. A read run in the host's own
+process records each failure once.
+
+**Unchanged, and now pinned:** a read whose worker process died is recorded `failed` with the reason "the page could
+not be read: the process reading it stopped before it finished" and "try again"; a page with no readable text is
+recorded `failed` with "the page has no readable text". The two reasons stay distinct.
+
+**Dependencies:** the `[extract]` extra names `htmldate`, which trafilatura already installs.
+
+### core, langgraph: loop-timing tests keep their own work off the event loop
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- `threetears.core.testing.loop_lateness.trusted` took its CPU-crowding probe (spin threads started and joined, the
+  host's record read and written, a session's first take beside a host ticker) on the test's own event loop, before
+  and after every measurement: the loop-stall guard caught 0.17-0.22 s of the loop thread's CPU in it, past its
+  0.25 s with the rest of the turn, on the pool's slowest timing host. The probe now runs on a thread while the loop
+  waits; it measures the cores, so its answer is the same. The longest loop turn in
+  `test_a_spin_planted_on_the_path_s_threads_makes_the_window_untrusted_and_a_quiet_one_is_trusted` went from
+  1.2-1.5 s of wall (17-22 ms CPU) on an M-series laptop to 1 ms.
+- `test_the_loop_is_never_late_while_the_workers_anonymize` made its 200 real-sized checkpoints and timed one bare
+  decode+encode of them on its own loop: one turn of 0.26-0.29 s of the loop's CPU on the pool's slower hosts, past
+  the guard's 0.25 s. Both, and its sibling speed test's setup, snapshot and restores, now run on a thread (the test
+  database allows any one thread at a time). Its longest loop turn went from 84-89 ms of CPU on an M-series laptop to
+  3-4 ms; the bounds it asserts are unchanged.
+
+### tests: the Arrow copy's lock test judges the build's own work, not the host's time charged to it
+
+**Fixed** (CI, main into develop, 2026-12-17). Nothing for a caller to change.
+
+- `test_the_build_holds_the_lock_under_1_ms_between_turns` failed once in 87 runs on brooks-nas: three stretches of
+  1.2-1.8 ms in one build. The build was not slow. On that runner, 100 builds: a step converting 128 values took
+  0.029 ms at the median and 0.097 ms at p999, and once 1.1 ms with no garbage collection and no page fault in it.
+  That was the host's time, counted on the build thread's CPU clock.
+- The test now builds the same rows three times and counts each step at its lowest of the three. Code that is slow is
+  slow every time and still fails, as a new red case shows; a one-off interruption on one build does not. The 1 ms
+  bound is unchanged.
+
 ## v0.97.1 -- 2026-12-17
+
+### nats: a change log read cut before its consumer answers says it ended early
+
+**Fixed** (CI, 2026-12-17). Nothing for a caller to change.
+
+- `NatsChangeLog.records_after` documents one error for a read it cannot finish, "ended early", naming how far it read
+  and why. A read whose connection the server cut before the create's answer arrived raised "could not be read"
+  instead. It raised either way; it now says the same thing.
+
+### tests: the HTTP libraries' first-use imports are paid at the session's start
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- The first `httpx2.AsyncClient` of a process, and uvicorn's first start, each import ~40 modules; they did so in one
+  turn of whichever test's event loop came first, which held it 0.37 s on an overloaded runner. The root conftest now
+  imports them before the first test, with the other costs paid once a process.
+
+### tests: two async tests make their large test data in a thread, not on their event loop
+
+**Fixed** (the 0.97.1 release run, 2026-12-17). Nothing for a caller to change.
+
+- The standing-rows cold-build test made and shuffled 30,000 rows, and the copy-queries Arrow test made a 400,000-row
+  table, in one turn of their own event loop; on a pool runner at load 21-22 of 18 CPUs that held it 0.57-0.61 s, past
+  the loop-stall limit. Both now make their data with `asyncio.to_thread`, as do the copy-queries tests' smaller tables.
 
 ### core: the L1 ledger's fold and evictions take turns with the event loop
 

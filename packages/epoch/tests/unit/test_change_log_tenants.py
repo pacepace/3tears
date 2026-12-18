@@ -28,7 +28,7 @@ import pytest
 from threetears.agent.acl.collections import GroupMemberCollection
 from threetears.core.collections import BaseCollection, announce_unheard_writes
 from threetears.core.collections.change_notes import NotedChange
-from threetears.core.collections.epoch_change import ChangedRow
+from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
 from threetears.core.collections.generation import advance_for_write
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import SchemaBackedCollection, collection_for_schema
@@ -164,7 +164,9 @@ class TestAFollowerReadsOnlyItsTenants:
         for tenant, registry in followers.items():
             registry.follow_generation(_TABLE)
             await registry.catch_up_generation(_TABLE, await readers[tenant].read(_TABLE), changes=readers[tenant])
-        whole = await source.advance_with_change(_TABLE, None)
+        # the whole-table record every writer makes from 3tears 0.96.4 is a reset (generation.announce_change); the
+        # form naming no reach and no reason is refused from 0.98.0 and holds the table behind (WHOLE_RECORD_REFUSED)
+        whole = await source.advance_with_change(_TABLE, None, reason=RESET_REASON)
         for tenant, registry in followers.items():
             token = await readers[tenant].read(_TABLE)
             assert token == whole, f"{tenant} sees the whole-table record as its newest"

@@ -54,6 +54,8 @@ _DECLARED = {
 
 
 def _rows(count: int, seed: int) -> pa.Table:
+    """``count`` result rows. Async tests make them with ``asyncio.to_thread``: 400,000 rows took 0.54 s of the
+    loop thread on a pool runner at load 22 of 18 CPUs (2026-12-17), past the loop-stall limit."""
     rng = np.random.default_rng(seed)
     race = rng.integers(0, max(count // 4, 1), count)
     return pa.table(
@@ -107,7 +109,7 @@ async def _until(check: Any, seconds: float = 30) -> None:
 @pytest.fixture
 async def store(tmp_path: Path) -> SharedArrowStore:
     store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
-    await _publish(store, "c-0", _rows(20_000, 1))
+    await _publish(store, "c-0", await asyncio.to_thread(_rows, 20_000, 1))
     return store
 
 
@@ -240,7 +242,7 @@ class TestAQueryReadsItsVersion:
         await _until(lambda: one_worker.status().admitted == 1)
         waiting = asyncio.create_task(one_worker.run(sql))
         await _until(lambda: one_worker.status().admitted == 2)
-        await _publish(store, "c-1", _rows(30_000, 2))
+        await _publish(store, "c-1", await asyncio.to_thread(_rows, 30_000, 2))
         gate.touch()
         for task in (running, waiting):
             answer = await task
@@ -254,7 +256,7 @@ class TestAQueryReadsItsVersion:
     async def test_a_query_names_the_version_it_reads(self, one_worker: CopyQueries, store: SharedArrowStore) -> None:
         lease = await asyncio.to_thread(store.lease, "c-0")
         try:
-            await _publish(store, "c-1", _rows(30_000, 2))
+            await _publish(store, "c-1", await asyncio.to_thread(_rows, 30_000, 2))
             answer = await one_worker.run("SELECT count(*) AS n FROM results", version="c-0")
             assert answer.version == "c-0"
             assert (await _answer(answer))["n"].to_pylist() == [20_000]
@@ -369,7 +371,7 @@ class TestArrowEndToEnd:
     async def test_an_answer_crosses_as_arrow_never_python_objects_a_row(
         self, store: SharedArrowStore, queries: CopyQueries
     ) -> None:
-        await _publish(store, "c-1", _rows(400_000, 3))
+        await _publish(store, "c-1", await asyncio.to_thread(_rows, 400_000, 3))
         await _worker_pid(queries)
         allocated = pa.total_allocated_bytes()
         tracemalloc.start()

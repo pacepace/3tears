@@ -71,6 +71,7 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import UTC, datetime, timedelta, timezone
+from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any, Final
 
 from langchain_core.tools import StructuredTool
@@ -89,6 +90,7 @@ from threetears.search.contracts import (
     Candidate,
     CandidateSet,
     ContentSlot,
+    Converter,
     FailureRecord,
     Locator,
     Provenance,
@@ -133,8 +135,9 @@ __all__ = [
 #: the worker a fetched page is read to text in (:mod:`threetears.search.page_read`: decoding, the article, its title
 #: and date, a thin page's frames), the fetch staying on the loop. On the loop the read held it 0.334 s for a small
 #: fixture page, most of it trafilatura's first read loading its stoplists (the loop-stall guard, 2026-11-26), and it
-#: grows with the page up to the 2 MiB cap. One worker: a read takes milliseconds to a few hundred, beside fetches of
-#: seconds, so pages queue behind one another for far less than the fetch they follow
+#: grows with the page up to the 2 MiB cap. The default fetch transport fingerprints and content-decodes each received
+#: body here too (:func:`~threetears.search.received.received_body`). One worker: a read takes milliseconds to a few
+#: hundred, beside fetches of seconds, so pages queue behind one another for far less than the fetch they follow
 _PAGE_WORKERS: Final[PageWorkers] = ProcessWorkers(workers=1, name="web fetch page reads", process_name="3t-page-read")
 
 #: how much extracted text reaches the caller. A context bound, not a
@@ -214,7 +217,17 @@ def pdf_reader(
     :rtype: CarrierReader
     """
 
+    ocr = OcrConfig(enabled=False)
+
     async def read(body: bytes) -> CarrierText:
+        """The PDF's text, and how many of its pages it covers.
+
+        :param body: the fetched PDF
+        :ptype body: bytes
+        :return: its text, title, date, notes and coverage
+        :rtype: CarrierText
+        :raises CarrierUnreadable: when it is not a PDF, will not parse, or takes too long
+        """
         if b"%PDF-" not in body[:_PDF_SIGNATURE_WINDOW]:
             raise CarrierUnreadable(
                 "the file says it is a PDF but is not one",
@@ -222,7 +235,7 @@ def pdf_reader(
             )
         try:
             parsed = await asyncio.wait_for(
-                parse_document(body, "application/pdf", ocr_config=OcrConfig(enabled=False), max_pages=max_pages),
+                parse_document(body, "application/pdf", ocr_config=ocr, max_pages=max_pages),
                 timeout=parse_timeout_seconds,
             )
         except TimeoutError as exc:
@@ -236,8 +249,12 @@ def pdf_reader(
                 next_step="find the document another way",
             ) from exc
         total = parsed.page_count or 0
-        pages_read = int(parsed.metadata.get("pages_read") or total)
-        if total and pages_read < total:
+        # 0 pages read is an answer, not an absence: only a missing count means every page was read
+        stated = parsed.metadata.get("pages_read")
+        pages_read = total if stated is None else int(stated)
+        if total and pages_read == 0:
+            note = f"A PDF of {total} pages: none of its pages was read (this reader reads none)."
+        elif total and pages_read < total:
             note = (
                 f"A PDF of {total} pages: pages 1-{pages_read} were read, the most read from one PDF. "
                 "The rest was not read."
@@ -250,14 +267,47 @@ def pdf_reader(
             # read would otherwise look like one the PDF does not have
             notes.append("Parts of the PDF could not be read: " + "; ".join(parsed.page_faults) + ".")
         title = (parsed.metadata.get("title") or parsed.title or "").strip() or None
+        paged = total > 0
         return CarrierText(
             text=parsed.text,
             title=title,
             published_at=_pdf_date(parsed.metadata.get("creationDate")),
             notes=tuple(notes),
+            # a part the parser could not read is text the PDF has and this does not
+            whole=pages_read >= total and not parsed.page_faults,
+            pages_read=pages_read if paged else None,
+            pages_total=total if paged else None,
         )
 
-    return CarrierReader(kind="PDF", media_types=PDF_MEDIA_TYPES, max_bytes=max_bytes, read=read)
+    return CarrierReader(
+        kind="PDF",
+        media_types=PDF_MEDIA_TYPES,
+        max_bytes=max_bytes,
+        converter=Converter(
+            name=_PDF_CONVERTER,
+            version=version("3tears-agent-tools"),
+            settings={"max_pages": max_pages, "ocr": ocr.enabled, "pymupdf": _pymupdf_version()},
+        ),
+        read=read,
+    )
+
+
+#: what reads a fetched PDF to text, as the record of each PDF's text names it: read off the function, so a move
+#: renames the record with it.
+_PDF_CONVERTER: Final[str] = f"{parse_document.__module__}.{parse_document.__qualname__}"
+
+
+def _pymupdf_version() -> str | None:
+    """The installed PyMuPDF's version, which the PDF's text depends on; None when the ``[pdf]`` extra is missing.
+
+    :return: the version, or None
+    :rtype: str | None
+    """
+    try:
+        return version("pymupdf")
+    except PackageNotFoundError:
+        # NOSILENT: without the [pdf] extra no PDF is parsed (parse_document raises naming it), so no text cites a version
+        return None
 
 
 def create_web_fetch_tool(config: dict[str, Any], description: str) -> StructuredTool:
@@ -371,6 +421,7 @@ class WebFetchTool(TearsTool):
         pdf_parse_timeout_seconds: float = DEFAULT_PDF_PARSE_TIMEOUT_SECONDS,
         thin_page_chars: int | None = DEFAULT_THIN_PAGE_CHARS,
         zone: str | None = None,
+        workers: PageWorkers | None = None,
     ) -> None:
         """initialize web fetch tool.
 
@@ -406,12 +457,16 @@ class WebFetchTool(TearsTool):
         :ptype thin_page_chars: int | None
         :param zone: the IANA zone a time of day is shown in
         :ptype zone: str | None
+        :param workers: where each fetched body is fingerprinted, content-decoded and read to text, off the loop:
+            Extract's pool, and the default transport's. None is this module's one page worker
+        :ptype workers: PageWorkers | None
         :return: nothing
         :rtype: None
         :raises ValueError: when ``robots_unreadable`` is neither ``deny`` nor ``allow``
         """
         if robots_unreadable not in ("deny", "allow"):
             raise ValueError(f"robots_unreadable must be 'deny' or 'allow', got {robots_unreadable!r}")
+        self._workers = workers if workers is not None else _PAGE_WORKERS
         if transport is None:
             # The transport's own ceiling is the largest carrier this tool reads, so the cap that
             # refuses is always one this tool names in its message: a page's, or a PDF's.
@@ -419,6 +474,8 @@ class WebFetchTool(TearsTool):
                 timeout_seconds=timeout_seconds,
                 user_agent=user_agent,
                 max_response_bytes=max(max_bytes or DEFAULT_MAX_BYTES, pdf_max_bytes),
+                # The received bytes' SHA-1 and inflate run in the same worker the page is read in, off the loop.
+                workers=self._workers,
             )
         self._transport = transport
         self._max_chars = max_chars
@@ -482,7 +539,7 @@ class WebFetchTool(TearsTool):
                 readers=(self._pdf,),
                 thin_page_chars=self._thin_page_chars,
                 source=kwargs.get("source") is True,
-                workers=_PAGE_WORKERS,
+                workers=self._workers,
                 **extra,
             )
         except SearchFailure as failure:

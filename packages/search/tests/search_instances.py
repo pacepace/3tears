@@ -30,11 +30,14 @@ from threetears.search.contracts import (
     Candidate,
     CandidateSet,
     ContentSlot,
+    Converter,
     Corpus,
     CorpusEntry,
     Criterion,
     CriterionDisposition,
+    Decoding,
     FailureRecord,
+    FetchRecord,
     GroundedAnswer,
     Locator,
     Provenance,
@@ -44,6 +47,7 @@ from threetears.search.contracts import (
     SearchResultsMetadata,
     Shortlist,
     Spend,
+    TextCoverage,
 )
 
 RETRIEVED_AT = datetime(2026, 8, 10, 12, 30, 0, tzinfo=UTC)
@@ -86,11 +90,47 @@ DISPOSITION = CriterionDisposition(
 
 LOCATOR = Locator(url="https://example.org/capybaras", rel="canonical")
 
+#: what a provider's text records: the provider, and no bytes.
+PROVIDER_RECORD = FetchRecord(
+    url="https://example.org/capybaras",
+    acquisition="provider-supplied",
+    fetched_at=RETRIEVED_AT,
+    media_type="text/html",
+    converter=Converter(name="tavily", settings={"include_raw_content": "text"}),
+)
+
+CONVERTER = Converter(name="a-pdf-reader", version="2.1.0", settings={"max_pages": 100, "ocr": False})
+DECODING = Decoding(charset="utf-8", source="header")
+COVERAGE = TextCoverage(characters=48213, whole=False, pages_read=100, pages_total=240)
+
+#: a fetch with every fact a fetch can hold: the frame a thin page held, read after a redirect.
+FETCH_RECORD = FetchRecord(
+    url="https://example.org/viewer/capybaras.html",
+    reached_by="frame",
+    reached_from="https://example.org/capybaras",
+    acquisition="served",
+    fetched_at=RETRIEVED_AT,
+    status_code=200,
+    final_url="https://cdn.example.org/viewer/capybaras.html",
+    media_type="text/html",
+    body_sha256="853ff93762a06ddbf722c4ebe9ddd66d8f63ddaea97f521c3ecc20da7c976020",
+    body_length=13,
+    body_complete=True,
+    received_sha1_base32="4PO6JKZOG3BZWZGFLKSE2WROYITZK6HF",
+    received_length=33,
+    content_encoding=("gzip",),
+    converter=CONVERTER,
+    decoding=DECODING,
+    coverage=TextCoverage(characters=48213, whole=True),
+    reason=None,
+)
+
 CONTENT = ContentSlot(
     text="Capybaras range across most of South America...",
     origin="provider-response",
     mime_type="text/html",
     size_bytes=18231,
+    fetch=PROVIDER_RECORD,
 )
 
 CANDIDATE = Candidate(
@@ -113,6 +153,7 @@ CANDIDATE = Candidate(
         FACET_WIDTH: 1920,
         FACET_HEIGHT: 1080,
     },
+    fetches=(PROVIDER_RECORD,),
 )
 
 CANDIDATE_SET = CandidateSet(
@@ -266,6 +307,11 @@ ALL_INSTANCES = [
     CRITERION,
     DISPOSITION,
     LOCATOR,
+    PROVIDER_RECORD,
+    CONVERTER,
+    DECODING,
+    COVERAGE,
+    FETCH_RECORD,
     CONTENT,
     CANDIDATE,
     CANDIDATE_SET,
