@@ -6,6 +6,75 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy stages a split commit's keys once
+
+**Fixed.** Nothing for a consumer to change.
+
+- core: a commit the writer splits into several records (each naming the commit's one delta file, `part` of
+  several) was heard by a copy follower's held-file read once per record, every key of the file at each record's
+  epoch: a 175,000-row load in ~44 records staged ~44 times its keys, its stage carried past `KEPT_STAGE_ROWS`, and
+  the table waited for (and asked the writer to fold) a full it never needed. Each record now hears only the keys it
+  lists, at its own epoch, and the file is read once a read, however many of its commit's records it takes. A commit
+  of one record and a commit too big to list (keys unknown) are heard from their whole file, as before; a record
+  listing a key its file lacks still waits for the writer (`key_not_in_file`).
+
+### core: a copy's kept stage holds each key once, and judges a sliced state by its own rows
+
+**Fixed.** Nothing for a consumer to change. The copy follower's line on stages kept beside the copy says
+`kept_rows` beside `kept_keys`; its WARNINGs on a sliced state past the bound say `sliced_rows`.
+
+- core: a stage kept beside the copy (its scope moved while a pass read) that a later pass topped up held each key it
+  staged again twice more: its scope row again, and its earlier epochs again beside the new one (each top-up merges a
+  key from every epoch staged). Three passes of one moving state held 3,000 keys as 9,000 scope rows and 18,000 keys
+  at epochs. A pass now adds to the stage only the keys at epochs and the scope rows it lacks (the take already looks
+  the stage up), so a top-up costs the change: 5,000 rows a pass, whether the stage holds 100,000 keys or 1,000,000.
+- core: `KEPT_STAGE_ROWS` counted a stage's keys at their epochs, so a key changed by two loads counted twice (a
+  backlog of 1,100,010 keys counted as 1,320,010) and a stage under the bound was put back. It now counts the
+  stage's rows, each key once.
+- core: a stage holding a state staged in slices waited for the writer's full when the whole stage passed
+  `KEPT_STAGE_ROWS`, though no state of it did alone: a load's backlog over ten states, one of them sliced, asked the
+  writer for a full of every state. Only the sliced state's own rows are judged now, read off a count of each
+  state's rows kept with the stage (no row of the stage read). Past the bound the other states' kept keys still go
+  back pending while the sliced state keeps its slices, so the stage stays bounded while a state is sliced. One sliced
+  state past the bound alone still waits for its full (a table with fulls), or keeps its stage and says so at WARNING
+  (one without).
+- core: a copy's read of delta files held every file's keys until the read ended; it holds the last file's alone.
+  For a table whose state is in its rows, a split commit's file had its states read once a record; once a commit
+  now. A whole-table change split into prefix runs heard its file once a record, staged once a record; it is heard
+  once, at the write's (last record's) epoch.
+
+### core: settle hooks hand named counts back to the serving process
+
+**Added.** `DerivedPages.counts` is new; nothing for an existing hook to change, nor in how `apply_job` is run (its
+outcome now also carries the counts).
+
+- core: an `ApplyHooks.derive` (or `WholeHooks.derive_whole`) may return `DerivedPages(counts={"name": n, ...})`:
+  named non-negative ints for the hook's own work on that change (rows settled, keys remade). They cross back with
+  the apply job's outcome and the serving process adds them to `shared_copy_hook_counts_total{name="..."}` as soon
+  as the change (or whole settle) is published, before its let-go, so a later failure cannot lose them. The hooks run
+  in the apply worker, whose own metrics no scrape reads, so this is the way a settle's work reaches a dashboard.
+- At most 32 names a job, each a non-empty name (a metric label: keep the set fixed), each value a non-negative int.
+  A count never blocks data: a bad one drops that job's counts, and a name past the first 64 a copy has counted is
+  dropped; each is logged at ERROR and counted in `shared_copy_hook_counts_refused_total`, and the change applies.
+- A hook that sets no counts (a plain `DerivedPages`, or a plain sequence of pages) adds nothing.
+
+### core: settle hooks see the rows a change wrote over (`AppliedTables.replaced_rows`)
+
+**Added.** `AppliedTables.replaced_rows` is new; nothing for an existing hook to change.
+
+- core: `AppliedTables.replaced_rows` maps each changed table to the held rows the change's writes replaced, every
+  column as the copy held them before the change: one row for each key the change wrote that the copy held, the row
+  of a located key the change moved to another scope's part included. It never names a key the change deleted
+  (`deleted_rows` does: a key written then deleted in one change is deleted, one deleted then written is written over),
+  a written row turned away as older (`apply(keep_newer=True)`), or a row `LeaveOutHooks` left out of the write. A
+  new key, a whole replace, a start and a full loaded from part files as they are name none, and so does a scope a
+  `publish_reload` reloads (its rows there are the reload's; read a reloaded scope whole, as `reloaded` says).
+- They come from the rows the apply already found to write the change, a take of those rows alone: no part is read
+  for them, so a five-row change hands back five rows at any held size (`Applied.replaced` counts the rows taken).
+  They are taken only for a change's own pages when the hooks derive: never for the hooks' derived pages, a whole
+  settle, or a copy without hooks. `derive` sees them; `ColumnHooks.compute` and `LeaveOutHooks.leave_out`, which run
+  before the write, see an empty mapping.
+
 ## v0.98.0 -- 2026-12-17
 
 ### tests: the timing guard refuses a seconds-scale bound tighter than the timeout on the work it timed

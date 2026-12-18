@@ -26,6 +26,7 @@ import dataclasses
 import errno
 import functools
 import json
+import logging
 import math
 import os
 import threading
@@ -100,6 +101,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     ChangedRow,
     EpochChange,
     EpochWalk,
+    changed_row_runs,
     owed_delta_file_name,
     walk_by_count,
 )
@@ -278,10 +280,28 @@ class _Log:
         return f"{incarnation}:1"
 
     def commit(self, table: str, keys: list[tuple[str, int]], delta_file: str | None = None) -> str:
-        token = self._next(table)
-        self.records[(table, token)] = EpochChange(
-            table=table, token=token, rows=[ChangedRow(ids=[s, str(g)]) for s, g in keys], delta_file=delta_file
-        )
+        """a commit's records as the writer appends them: one a run of rows that fits the record bound
+        (``changed_row_runs``: 256 KiB, about 4,000 keys), each naming the commit's file and its place among them
+        (``part``), the last one's epoch the commit's. Never one record of more keys than a writer can record: a
+        stand-in record of 100,000 keys made one turn of the registry's apply 25 times prod's largest
+        (``text_key_batch``: 0.256-0.342 s of loop-thread CPU at 100,000 keys on a loaded runner, PR 1596's and
+        PR 1599's CI)."""
+        rows = [ChangedRow(ids=[s, str(g)]) for s, g in keys]
+        runs = changed_row_runs(table, rows) if rows else [rows]
+        token = ""
+        first = 0
+        for index, run in enumerate(runs):
+            token = self._next(table)
+            first = first or self.count[table]
+            named = delta_file is not None
+            self.records[(table, token)] = EpochChange(
+                table=table,
+                token=token,
+                rows=run,
+                delta_file=delta_file,
+                part=(index, len(runs)) if named else None,
+                part_from=first if named and index else None,
+            )
         return token
 
     def clear(self, table: str, prefixes: list[dict[str, str]], delta_file: str) -> str:
@@ -7359,3 +7379,155 @@ async def test_files_held_past_the_full_are_read_a_pass_bound_at_a_time_in_epoch
     assert await asyncio.to_thread(world.same, _RESET)
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
+
+
+#: what the copy says when a stage holding a state staged in slices passes the kept stage's bound
+#: (``CopyFollower._part_past_keep``): waiting for the writer's full, or keeping the stage for want of one
+_PAST_KEEP_WAITS = "a copy follower's stage of a state staged in slices carries past its bound: it waits"
+_PAST_KEEP_KEPT = "a copy follower's stage of a state staged in slices carries past its bound and has no full"
+
+
+def _past_keep_said(caplog: pytest.LogCaptureFixture) -> list[tuple[str, int, dict[str, Any]]]:
+    """the copy's lines on a sliced state's stage past the kept bound: which, at what level, and what they held."""
+    return [
+        (message[: len(_PAST_KEEP_WAITS)], record.levelno, getattr(record, "extra_data", {}))
+        for record in caplog.records
+        for message in (record.getMessage(),)
+        if message.startswith((_PAST_KEEP_WAITS, _PAST_KEEP_KEPT))
+    ]
+
+
+async def _sliced_va(world: _World, passes: int) -> None:
+    """VA's twelve keys written in one load, past a pass's bound of five alone: staged a slice a pass, ``passes``
+    passes."""
+    world.write(_RESET, [("VA", 100 + i, 1) for i in range(12)])
+    for _ in range(passes):
+        await world.follower.catch_up()
+
+
+async def test_a_stage_of_states_each_under_the_kept_bound_whose_sum_passes_it_waits_for_no_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a stage holding a state staged in slices waits for the writer's full because the stage's rows summed
+    over every state pass ``KEPT_STAGE_ROWS``, none of them past it alone: a load's 1,100,000-key backlog over ten
+    states of ~110,000 keys each waited for a full it never needed and asked the writer for every state (the held-cap
+    test with records of the writer's bound, 2026-12-18). Only the sliced state's own rows are judged. IL's and TX's
+    four keys each stay staged beside the copy (their scopes move while each pass reads), then VA's twelve keys are
+    staged a slice of five a pass: thirteen rows against a bound of ten, VA's five. The stage is kept, VA applies whole
+    once staged, and nothing waits for a full."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", 10)
+    world = _World(_volume)
+    await world.started()
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+
+    def moves() -> None:
+        world.lock.commit("state:IL", "state:TX")
+
+    for state in ("IL", "TX"):
+        world.write(_RESET, [(state, 100 + i, 1) for i in range(4)])
+        world.lock.on_read = (world.lock.reads + 2, moves)
+        await world.follower.catch_up()
+    world.lock.on_read = (world.lock.reads + 2, moves)
+    await _sliced_va(world, 1)
+    world.lock.on_read = None
+
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert _past_keep_said(caplog) == []
+    for _ in range(4):
+        await world.follower.catch_up()
+    assert world.same()
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert world.l3.statements[_RESET] == 0
+
+
+async def _il_tx_kept_then_va_sliced(world: _World) -> None:
+    """IL's and TX's four keys each staged and kept beside the copy (their scopes move while each pass reads), then
+    VA's twelve keys staged a slice of five, IL and TX still moving: thirteen rows on the stage, VA's five."""
+
+    def moves() -> None:
+        world.lock.commit("state:IL", "state:TX")
+
+    for state in ("IL", "TX"):
+        world.write(_RESET, [(state, 100 + i, 1) for i in range(4)])
+        world.lock.on_read = (world.lock.reads + 2, moves)
+        await world.follower.catch_up()
+    world.lock.on_read = (world.lock.reads + 2, moves)
+    await _sliced_va(world, 1)
+    world.lock.on_read = None
+
+
+async def test_a_stage_past_the_kept_bound_puts_back_its_other_states_and_keeps_the_sliced_states_slices(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a stage past ``KEPT_STAGE_ROWS`` that holds a state staged in slices within its own bound keeps every
+    state's kept keys: the stage then grows past the bound with no limit while the state is sliced. As for any stage
+    past the bound, the other states' kept keys go back pending (staged again from their files by key) and the sliced
+    state keeps its slices. Thirteen rows against ten: IL's and TX's eight go back, VA's five stay; then every state
+    applies, with no full and no L3 read."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", 10)
+    world = _World(_volume)
+    await world.started()
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+    await _il_tx_kept_then_va_sliced(world)
+
+    said = [
+        getattr(record, "extra_data", {})
+        for record in caplog.records
+        if record.getMessage().startswith("copy follower left scopes out of a change")
+    ][-1]
+    assert (said["kept_rows"], said["put_back_keys"]) == ({_RESET: 5}, {_RESET: 8}), said
+    for _ in range(4):
+        await world.follower.catch_up()
+    assert world.same()
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert world.l3.statements[_RESET] == 0
+
+
+async def test_one_sliced_state_past_the_kept_bound_alone_waits_for_the_writers_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a table holding a state staged in slices whose own rows pass ``KEPT_STAGE_ROWS`` keeps staging it (its
+    slices put back would start again from the first, never applied): with fulls for the table it waits for the
+    writer's full of the states it holds, as before, reading nothing from L3, and says so at WARNING with the sliced
+    state's rows. VA's first slice of five against a bound of four."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", 4)
+    world = _World(_volume)
+    await world.started()
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+
+    await _sliced_va(world, 1)
+
+    assert _RESET in world.follower.status().waiting_for_full
+    ((said, level, extra),) = _past_keep_said(caplog)
+    assert (said, level) == (_PAST_KEEP_WAITS, logging.WARNING)
+    assert (extra["table"], extra["sliced_rows"], extra["bound"]) == (_RESET, 5, 4), extra
+    assert world.l3.statements[_RESET] == 0
+
+
+async def test_one_sliced_state_past_the_kept_bound_of_a_table_without_fulls_is_kept_and_applied_whole(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a table with no fulls, holding a state staged in slices past ``KEPT_STAGE_ROWS`` alone, waits for a
+    full that never comes, or puts the slices back (never applied): it keeps the stage past the bound, says so at
+    WARNING each pass, and applies the state whole once staged. VA's twelve keys in slices of five against a bound of
+    four, ``results`` absent from the volume's fulls."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", 4)
+    world = _World(_volume, fulls=VolumeFulls(_volume, [_followed(_OTHER)], poll_seconds=0.01))
+    await world.started()
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+
+    await _sliced_va(world, 3)
+
+    said = _past_keep_said(caplog)
+    assert said and all(
+        (text, level) == (_PAST_KEEP_KEPT[: len(_PAST_KEEP_WAITS)], logging.WARNING) for text, level, _ in said
+    ), said
+    assert all(extra["sliced_rows"] > 4 for _, _, extra in said), said
+    assert _RESET not in world.follower.status().waiting_for_full
+    await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
