@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.98.0 -- 2026-12-17
+
 ### core: the older writers' whole-table record is refused, and its rolling_upgrade reads are gone (0.98.0 contract)
 
 **Breaking (contract step of the 2026-11-12 rolling-upgrade ruling; the reads stayed until 0.98.0 by the 2026-12-03
