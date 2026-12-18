@@ -254,20 +254,28 @@ class TestHookCounts:
         self, store: SharedArrowStore, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Flips if the counts are added after the let-go's publish (or anything later), so a raise or a cancel
-        there loses a published change's counts."""
+        there loses a published change's counts: the change writes item 3 again, its hooks let it go, and the let-go's
+        own publish (the store's second publish of the apply) raises out of the apply."""
         backend = await _backend(store, hooks=copy_hooks.CountsOnly((("published_changes", 1),), let_go=(("P00", 3),)))
+        publish = store.publish
+        published: list[str] = []
 
-        async def failing(*args: Any, **kwargs: Any) -> Any:
-            raise RuntimeError("the let-go failed")
+        def failing_second(version: str, tables: Any, *, base: str | None = None) -> Any:
+            published.append(version)
+            if len(published) == 2:
+                raise RuntimeError("the let-go's publish failed")
+            return publish(version, tables, base=base)
 
         try:
             await backend.apply([ChangePage(ROWS, "items", _held_rows())])
             before = _count("published_changes")
-            monkeypatch.setattr(backend, "_let_go_after", failing)
-            with pytest.raises(RuntimeError, match="the let-go failed"):
-                await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1], [-1]))])
+            monkeypatch.setattr(store, "publish", failing_second)
+            with pytest.raises(RuntimeError, match="the let-go's publish failed"):
+                await backend.apply([ChangePage(ROWS, "items", _rows("P00", [3], [-3]))])
+            assert len(published) == 2
             assert _count("published_changes") - before == 1.0
         finally:
+            monkeypatch.undo()
             await backend.close()
 
 
