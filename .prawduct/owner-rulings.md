@@ -965,3 +965,8 @@ release agent reads the evals diff between pins and judges whether it changes wh
 records the call and a one-line reason in the release notes, and the check also runs on a fixed backstop schedule),
 the owner: "Yeah, I think that's right. Let's try it. The cost of being wrong is low." 3tears-evals declares no
 writer file set; the step and its backstop live in Discodon's runbook.
+
+**2026-12-18 (the report writer's paid check has no backstop).** Amends the ruling above. Told by Discodon that the
+check's ~20-30 recorded runs caught no writer regression (five failures: infrastructure, a flake, a harness API break),
+the owner confirmed to the Discodon session, which relayed it, that the paid analysis-gen check is a release-time
+judgment step with no scheduled backstop: "too much complexity for little benefit".
