@@ -13,11 +13,12 @@ outcome now also carries the counts).
 
 - core: an `ApplyHooks.derive` (or `WholeHooks.derive_whole`) may return `DerivedPages(counts={"name": n, ...})`:
   named non-negative ints for the hook's own work on that change (rows settled, keys remade). They cross back with
-  the apply job's outcome and the serving process adds them to `shared_copy_hook_counts_total{name="..."}` once the
-  change (or whole settle) is published, as the job's cost reaches `threetears_worker_job_*`. The hooks run in the
-  apply worker, whose own metrics no scrape reads, so this is the way a settle's work reaches a dashboard.
-- At most 32 names a job, each a non-empty name (a metric label: keep the set fixed), each value a
-  non-negative int; anything else refuses the change in the worker with `ValueError`. Never a count a row or key.
+  the apply job's outcome and the serving process adds them to `shared_copy_hook_counts_total{name="..."}` as soon
+  as the change (or whole settle) is published, before its let-go, so a later failure cannot lose them. The hooks run
+  in the apply worker, whose own metrics no scrape reads, so this is the way a settle's work reaches a dashboard.
+- At most 32 names a job, each a non-empty name (a metric label: keep the set fixed), each value a non-negative int.
+  A count never blocks data: a bad one drops that job's counts, and a name past the first 64 a copy has counted is
+  dropped; each is logged at ERROR and counted in `shared_copy_hook_counts_refused_total`, and the change applies.
 - A hook that sets no counts (a plain `DerivedPages`, or a plain sequence of pages) adds nothing.
 
 ### core: settle hooks see the rows a change wrote over (`AppliedTables.replaced_rows`)
@@ -27,12 +28,15 @@ outcome now also carries the counts).
 - core: `AppliedTables.replaced_rows` maps each changed table to the held rows the change's writes replaced, every
   column as the copy held them before the change: one row for each key the change wrote that the copy held, the row
   of a located key the change moved to another scope's part included. It never names a key the change deleted
-  (`deleted_rows` does: a key written then deleted in one change is deleted, one deleted then written is written over)
-  or a written row turned away as older (`apply(keep_newer=True)`). A new key, a whole replace, a start and a full
-  loaded from part files as they are name none.
+  (`deleted_rows` does: a key written then deleted in one change is deleted, one deleted then written is written over),
+  a written row turned away as older (`apply(keep_newer=True)`), or a row `LeaveOutHooks` left out of the write. A
+  new key, a whole replace, a start and a full loaded from part files as they are name none, and so does a scope a
+  `publish_reload` reloads (its rows there are the reload's; read a reloaded scope whole, as `reloaded` says).
 - They come from the rows the apply already found to write the change, a take of those rows alone: no part is read
-  for them, so a five-row change hands back five rows at any held size. `derive` sees them; `ColumnHooks.compute` and
-  `LeaveOutHooks.leave_out`, which run before the write, see an empty mapping.
+  for them, so a five-row change hands back five rows at any held size (`Applied.replaced` counts the rows taken).
+  They are taken only for a change's own pages when the hooks derive: never for the hooks' derived pages, a whole
+  settle, or a copy without hooks. `derive` sees them; `ColumnHooks.compute` and `LeaveOutHooks.leave_out`, which run
+  before the write, see an empty mapping.
 
 ## v0.98.0 -- 2026-12-17
 

@@ -28,16 +28,20 @@ from threetears.core.collections.shared_copy import (
     KEYS,
     ROWS,
     ChangePage,
+    ReloadScope,
     SharedCopyBackend,
     held_parts,
 )
-from threetears.core.shared_arrow import Parts, SharedArrowStore, read_version
+from threetears.core.shared_arrow import Parts, SharedArrowPool, SharedArrowStore, read_version
 
 _SCHEMA = copy_hooks.HEARD_SCHEMA
 _PLAIN = pa.schema([pa.field("scope", pa.string()), pa.field("item", pa.int64()), pa.field("n", pa.int64())])
 _BY_SCOPE = PartRule("items", ("scope", "item"), scope_column="scope")
 _BY_ITEM = PartRule("items", ("item",), scope_column="scope", locator="item")
 _METRIC = "shared_copy_hook_counts_total"
+_REFUSED = "shared_copy_hook_counts_refused_total"
+#: the most distinct count names a copy adds (``shared_copy._MOST_HOOK_NAMES``)
+_MOST_NAMES = 64
 #: the most named counts a job hands back (``shared_copy._MOST_HOOK_COUNTS``)
 _MOST_COUNTS = 32
 
@@ -55,6 +59,7 @@ async def _backend(
         "items": (schema, rule),
         copy_hooks.HEARD_OVER: (_SCHEMA, PartRule(copy_hooks.HEARD_OVER, ("scope", "item"))),
         copy_hooks.HEARD_GONE: (copy_hooks.HEARD_GONE_SCHEMA, PartRule(copy_hooks.HEARD_GONE, ("scope", "item"))),
+        copy_hooks.ECHO: (_SCHEMA, PartRule(copy_hooks.ECHO, ("scope", "item"), scope_column="scope")),
     }
     kwargs.setdefault("hooks", copy_hooks.HeardReplaced())
     kwargs.setdefault("pack_below", 0)
@@ -117,6 +122,10 @@ def _held_of(items: Sequence[tuple[str, int]]) -> pa.Table:
 
 def _count(name: str) -> float:
     return REGISTRY.get_sample_value(_METRIC, {"name": name}) or 0.0
+
+
+def _refused() -> float:
+    return REGISTRY.get_sample_value(_REFUSED) or 0.0
 
 
 def _every_count() -> float:
@@ -191,25 +200,73 @@ class TestHookCounts:
             await heard.close()
 
     @pytest.mark.parametrize(
-        ("counts", "said"),
+        "counts",
         [
-            (tuple((f"c{at}", 1) for at in range(_MOST_COUNTS + 1)), "past"),
-            ((("rows", -1),), "non-negative"),
-            ((("", 1),), "non-empty"),
+            tuple((f"c{at}", 1) for at in range(_MOST_COUNTS + 1)),
+            (("rows", -1),),
+            (("", 1),),
         ],
         ids=["too-many", "negative", "no-name"],
     )
-    async def test_counts_past_the_bound_or_not_counts_are_refused(
-        self, store: SharedArrowStore, counts: tuple[tuple[str, int], ...], said: str
+    async def test_bad_counts_are_dropped_and_counted_and_never_block_the_change(
+        self, store: SharedArrowStore, counts: tuple[tuple[str, int], ...]
     ) -> None:
-        """Flips if a hook may hand back a count a row (past 32 names), a negative count or a
-        nameless one: the change is refused in the worker, loudly, and nothing is added."""
+        """Flips if a bad count (past 32 names, negative, nameless) blocks the data apply, or is added: the change
+        publishes its rows, that job's counts are dropped, and ``shared_copy_hook_counts_refused_total`` counts it
+        once."""
         backend = await _backend(store, hooks=copy_hooks.CountsOnly(counts))
         try:
-            before = _every_count()
-            with pytest.raises(ValueError, match=said):
-                await backend.apply([ChangePage(ROWS, "items", _held_rows())])
+            before, refused = _every_count(), _refused()
+            applied = await backend.apply([ChangePage(ROWS, "items", _held_rows())])
+            assert applied.rows == 15
+            assert _version_rows(store, "items", _SCHEMA).num_rows == 15
             assert _every_count() == before
+            assert _refused() - refused == 1.0
+        finally:
+            await backend.close()
+
+    async def test_names_past_the_copys_bound_are_refused_and_the_changes_still_apply(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a hook whose count names grow with what it sees can grow the metric's labels without limit: the
+        first 64 names a copy adds are counted, a job bringing a name past them has those names dropped (counted as
+        refused once), its known names still added, and every change applies."""
+        backend = await _backend(store, hooks=copy_hooks.CountsByItems())
+        try:
+            refused = _refused()
+            for at in range(3):
+                items = list(range(1000 + 32 * at, 1000 + 32 * (at + 1)))
+                applied = await backend.apply([ChangePage(ROWS, "items", _rows("P00", items, items))])
+                assert applied.rows == 32
+            assert _refused() - refused == 1.0
+            assert _count("c1000") == 1.0 and _count("c1063") == 1.0
+            assert REGISTRY.get_sample_value(_METRIC, {"name": "c1064"}) is None
+            # a name already counted is still added in a job that also brings new names past the bound
+            again = [1000, 2000]
+            await backend.apply([ChangePage(ROWS, "items", _rows("P00", again, again))])
+            assert _count("c1000") == 2.0
+            assert REGISTRY.get_sample_value(_METRIC, {"name": "c2000"}) is None
+            assert _refused() - refused == 2.0
+        finally:
+            await backend.close()
+
+    async def test_counts_are_added_when_the_change_publishes_even_if_its_let_go_then_fails(
+        self, store: SharedArrowStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if the counts are added after the let-go's publish (or anything later), so a raise or a cancel
+        there loses a published change's counts."""
+        backend = await _backend(store, hooks=copy_hooks.CountsOnly((("published_changes", 1),), let_go=(("P00", 3),)))
+
+        async def failing(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("the let-go failed")
+
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_rows())])
+            before = _count("published_changes")
+            monkeypatch.setattr(backend, "_let_go_after", failing)
+            with pytest.raises(RuntimeError, match="the let-go failed"):
+                await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1], [-1]))])
+            assert _count("published_changes") - before == 1.0
         finally:
             await backend.close()
 
@@ -338,6 +395,127 @@ class TestReplacedRows:
         finally:
             await backend.close()
 
+    async def test_keys_left_out_of_the_write_are_not_written_over(self, store: SharedArrowStore) -> None:
+        """Flips if a key ``LeaveOutHooks`` left out of the write (its held row goes, nothing is written) is handed back
+        as written over: item 2 is left out, item 1 written."""
+        backend = await _backend(store, hooks=copy_hooks.LeavesOutHeard((("P00", 2),)))
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
+            applied = await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1, 2], [-1, -2]))])
+            # item 2's held row goes as its write and let-go would leave it: never written, so never written over
+            held = _version_rows(store, "items", _SCHEMA)
+            assert held.filter(pc.equal(held["item"], 2)).num_rows == 0
+            assert _over(store).equals(_held_of([("P00", 1)]))
+            assert applied.replaced == 1
+        finally:
+            await backend.close()
+
+    async def test_a_reloaded_scope_names_none_and_the_others_still_do(self, store: SharedArrowStore) -> None:
+        """Flips if a change published with a per-scope reload hands back the reload's rows (not the version's) as
+        written over: P00 is reloaded and item 1 written over it; P01's item 101, not reloaded, is handed back."""
+        backend = await _backend(store)
+        pool = SharedArrowPool(store, workers=1, private_bytes=1 << 28, name="hand-back-reload")
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
+            staged = await backend.reload_run(
+                pool,
+                [ChangePage(ROWS, "items", _rows("P00", list(range(10)), [1000 + item for item in range(10)]))],
+                tables={"items"},
+                scopes={"items": ReloadScope("scope", frozenset({"P00"}))},
+            )
+            try:
+                pages = [
+                    ChangePage(ROWS, "items", pa.concat_tables([_rows("P00", [1], [-1]), _rows("P01", [101], [-101])]))
+                ]
+                await backend.publish_reload(staged, pages)
+            finally:
+                await staged.close()
+            assert _over(store).equals(_held_of([("P01", 101)]))
+        finally:
+            await pool.close()
+            await backend.close()
+
+    async def test_flagged_located_moves_hand_back_the_landed_ones_alone(self, store: SharedArrowStore) -> None:
+        """Flips if a located key moved between parts under ``keep_newer`` (its old part searched before any is
+        rewritten) is handed back when turned away, or missed when it lands: item 2 moves to P01 at 25 (lands), item 3
+        at 12 under the held 20 (turned away, stays)."""
+        backend = await _backend(store, rule=_BY_ITEM)
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
+            change = _rows("P01", [2, 3], [-2, -3], [25, 12])
+            applied = await backend.apply([ChangePage(ROWS, "items", change)], keep_newer=True)
+            assert applied.turned_away == 1
+            assert _over(store).equals(_held_of([("P00", 2)]))
+        finally:
+            await backend.close()
+
+    @pytest.mark.parametrize("flagged", [False, True], ids=["unflagged", "flagged"])
+    async def test_a_located_key_leaving_a_part_not_in_key_order_is_handed_back(
+        self, store: SharedArrowStore, flagged: bool
+    ) -> None:
+        """Flips if a located key moved out of a part rewritten by its join (a part not saying it is in key order) is
+        missed, unflagged (the join finds it) and flagged (found before the rewrite, handed to the join)."""
+        backend = await _backend(store, rule=_BY_ITEM)
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
+            current = store.current
+            assert current is not None
+            with pa.memory_map(str(held_parts(store.root, current.name, "items")["P00"])) as source:
+                part = pa.ipc.open_file(source).read_all()
+            order = np.random.default_rng(4).permutation(part.num_rows)
+            unordered = part.replace_schema_metadata(None).take(pa.array(order)).combine_chunks()
+            store.publish("old-1", {"items": Parts(_SCHEMA, {"P00": unordered})}, base=current.name)
+            change = _rows("P01", [2], [-2], [25])
+            await backend.apply([ChangePage(ROWS, "items", change)], keep_newer=flagged)
+            assert _over(store).equals(_held_of([("P00", 2)]))
+        finally:
+            await backend.close()
+
+
+class TestTakenOnlyWhenRead:
+    """the rows written over are taken only for a change's own pages, when hooks will read them (``Applied.replaced``,
+    the rows taken): never for a copy with no settle hooks, a hooks' derived pages, or a whole settle's."""
+
+    async def test_a_copy_with_no_hooks_takes_none(self, store: SharedArrowStore) -> None:
+        """Flips if a copy whose changes no hook reads takes the rows they wrote over."""
+        backend = await _backend(store, hooks=None)
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
+            applied = await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1, 2], [-1, -2]))])
+            assert applied.replaced == 0
+        finally:
+            await backend.close()
+
+    async def test_derived_pages_over_held_derived_rows_take_none(self, store: SharedArrowStore) -> None:
+        """Flips if the hooks' derived pages, applied after the hooks ran (nothing reads what they wrote over), take
+        rows: the echo table's held rows written again are not taken, the change's own two are."""
+        backend = await _backend(store, hooks=copy_hooks.HeardAndEchoed())
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
+            await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1, 2], [-1, -2]))])
+            applied = await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1, 2], [-11, -12]))])
+            # every change's rows echoed by key: this one's two over the two echo rows held for them
+            echo = _version_rows(store, copy_hooks.ECHO, _SCHEMA)
+            assert echo.num_rows == 15
+            assert sorted(echo.filter(pc.less(echo["n"], 0))["n"].to_pylist()) == [-12, -11]
+            assert applied.replaced == 2
+        finally:
+            await backend.close()
+
+    async def test_a_whole_settle_takes_none(self, store: SharedArrowStore) -> None:
+        """Flips if a whole settle's derived pages take the rows they write over."""
+        backend = await _backend(store, hooks=copy_hooks.HeardAndEchoed())
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
+            assert _version_rows(store, copy_hooks.ECHO, _SCHEMA).num_rows == 15
+            backend.defer_hooks_until_whole()
+            await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1], [-1]))])
+            settled = await backend.settle_whole()
+            # the settle's echo of every item writes over the 15 echo rows held
+            assert settled is not None and settled.replaced == 0
+        finally:
+            await backend.close()
+
 
 def _counted(count: int) -> pa.Table:
     """``count`` items over 51 scopes, item ``2 * i`` in scope ``i // per``, its ``n`` the item plus one."""
@@ -381,6 +559,7 @@ async def test_five_keys_written_over_hand_back_their_five_rows_at_the_changes_c
         assert _count("heard_over_rows") - before == 5.0
         # rows handed back = rows changed; parts mapped = the parts the five keys live in, the same at both sizes
         assert applied.mapped == 3, applied.mapped
+        assert applied.replaced == 5, applied.replaced
         assert applied.matched == 0, applied.matched
         assert 0 < applied.ordered <= 2 * change.num_rows * (math.ceil(math.log2(per + 1)) + 4) * 2, applied.ordered
     finally:

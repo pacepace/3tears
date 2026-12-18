@@ -904,21 +904,102 @@ class HeardReplaced:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class CountsOnly:
-    """derives nothing and hands back ``counts`` as given: a whole settle's too (``derive_whole``)."""
+#: the ``items`` rows each change upserted, written again by key into a derived table: a derived page over held rows
+ECHO = "echo"
 
-    counts: tuple[tuple[str, int], ...]
+
+@dataclass(frozen=True, slots=True)
+class HeardAndEchoed:
+    """:class:`HeardReplaced`, and the change's ``items`` rows written again by key into :data:`ECHO` (not whole): from
+    the second change on, a derived page that writes over the derived table's held rows."""
 
     def derive(self, applied: AppliedTables) -> DerivedPages:
-        """the counts alone.
+        """what :class:`HeardReplaced` derives, and the echo.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: the heard tables, whole, and the echo's rows page
+        :rtype: DerivedPages
+        """
+        heard = HeardReplaced().derive(applied)
+        upserted = _with_epoch(applied.rows.get("items", HEARD_SCHEMA.empty_table()))
+        return DerivedPages(pages=(*heard.pages, ChangePage(ROWS, ECHO, upserted)), whole=heard.whole)
+
+    def derive_whole(self, applied: AppliedTables) -> DerivedPages:
+        """every ``items`` row echoed by key, over the echo rows held.
+
+        :param applied: the current version, read whole
+        :ptype applied: AppliedTables
+        :return: the echo's rows page
+        :rtype: DerivedPages
+        """
+        return DerivedPages(pages=(ChangePage(ROWS, ECHO, _with_epoch(applied.table("items"))),))
+
+
+@dataclass(frozen=True, slots=True)
+class LeavesOutHeard:
+    """:class:`HeardReplaced`, leaving the change's own ``items`` rows of ``left`` ((scope, item) pairs) out of the
+    write (``LeaveOutHooks``) when written with a negative ``n`` (so a first load of them lands)."""
+
+    left: tuple[tuple[str, int], ...]
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """what :class:`HeardReplaced` derives.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: the heard tables, whole
+        :rtype: DerivedPages
+        """
+        return HeardReplaced().derive(applied)
+
+    def leave_out(self, change: AppliedTables) -> Sequence[LetGoRows]:
+        """the rows of ``left`` written with a negative ``n``, never written.
+
+        :param change: the change settled
+        :ptype change: AppliedTables
+        :return: ``items``' rows left out, by key
+        :rtype: Sequence[LetGoRows]
+        """
+        rows = change.rows.get("items")
+        if rows is None:
+            return []
+        keys = pa.table(
+            {
+                "scope": pa.array([scope for scope, _ in self.left], pa.string()),
+                "item": pa.array([item for _, item in self.left], pa.int64()),
+            }
+        )
+        negative = rows.filter(pc.less(rows["n"], 0)).select(["scope", "item"])
+        return [LetGoRows("items", negative.join(keys, keys=["scope", "item"], join_type="inner"))]
+
+
+@dataclass(frozen=True, slots=True)
+class CountsOnly:
+    """derives nothing and hands back ``counts`` as given (a whole settle's too, ``derive_whole``), letting go of the
+    ``items`` rows of ``let_go`` ((scope, item) pairs) after each change."""
+
+    counts: tuple[tuple[str, int], ...]
+    let_go: tuple[tuple[str, int], ...] = ()
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the counts, and the let-go.
 
         :param applied: what the change did
         :ptype applied: AppliedTables
         :return: no pages, the counts
         :rtype: DerivedPages
         """
-        return DerivedPages(counts=dict(self.counts))
+        gone = ()
+        if self.let_go:
+            keys = pa.table(
+                {
+                    "scope": pa.array([scope for scope, _ in self.let_go], pa.string()),
+                    "item": pa.array([item for _, item in self.let_go], pa.int64()),
+                }
+            )
+            gone = (LetGoRows("items", keys),)
+        return DerivedPages(counts=dict(self.counts), let_go=gone)
 
     def derive_whole(self, applied: AppliedTables) -> DerivedPages:
         """the counts alone, of a whole settle.
@@ -929,3 +1010,21 @@ class CountsOnly:
         :rtype: DerivedPages
         """
         return DerivedPages(counts=dict(self.counts))
+
+
+@dataclass(frozen=True, slots=True)
+class CountsByItems:
+    """derives nothing and hands back one count a written ``items`` item, named by it (``c<item>``): a hook whose
+    names grow with the rows it sees."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """a count named by each item written.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: no pages, the counts
+        :rtype: DerivedPages
+        """
+        rows = applied.rows.get("items")
+        items = [] if rows is None else rows["item"].to_pylist()
+        return DerivedPages(counts={f"c{item}": 1 for item in items})
