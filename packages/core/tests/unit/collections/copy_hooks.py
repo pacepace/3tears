@@ -990,7 +990,7 @@ class CountsOnly:
         :return: no pages, the counts
         :rtype: DerivedPages
         """
-        gone = ()
+        gone: tuple[LetGoRows, ...] = ()
         if self.let_go:
             keys = pa.table(
                 {
