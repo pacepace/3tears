@@ -13,6 +13,7 @@ What the pod sends is the contract the hub's broker implements (its ``test_copy_
 
 from __future__ import annotations
 
+import array
 import asyncio
 import itertools
 import json
@@ -44,6 +45,7 @@ from threetears.core.backends.arrow_copy import (
 from threetears.core.backends.broker_generation import STAMPS_EPOCH_FIELD
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.schema_sql import json_default, transport_param
+from threetears.core.loop_turns import LoopTurns
 from threetears.core.security import (
     PopKey,
     build_jwks,
@@ -307,56 +309,168 @@ async def test_a_build_hands_its_turns_to_the_callers_loop_and_waits_for_each() 
     assert loop.waited[0] >= 0.02, loop.waited
 
 
+class _UnitClock:
+    """times each unit of a build's work: what it runs between two looks at its turn (a slice of 128 values read or
+    converted, a column's join), on the build thread's own CPU clock, in order. The units are where the code looks, so
+    every build of the same rows has the same units in the same order, wherever its wall-clock turns fall. Kept in an
+    ``array``, never a Python object a unit: a list of tuples here was itself enough tracked objects for the collector
+    to run inside the build.
+
+    :param slow_unit: a red case's unit (by position) that spends :data:`_SLOW_UNIT_SECONDS` more of the build's CPU
+    """
+
+    def __init__(self, slow_unit: int | None = None) -> None:
+        self.units = array.array("d")
+        self.slow_unit = slow_unit
+        self.handing = False
+        self.began = time.thread_time()
+
+    def install(self, monkeypatch: pytest.MonkeyPatch, looked: Any, handed: Any) -> None:
+        """time every build's turns on this clock from here on: :class:`~threetears.core.loop_turns.LoopTurns`'s
+        ``take`` and ``hand`` (``looked``, ``handed``: the class's own, never an earlier clock's) wrapped."""
+        clock = self
+
+        def take(turns: LoopTurns) -> None:
+            if len(clock.units) == clock.slow_unit:
+                _spin(_SLOW_UNIT_SECONDS)
+            clock.units.append(time.thread_time() - clock.began)
+            clock.handing = True
+            try:
+                looked(turns)
+            finally:
+                clock.handing = False
+            clock.began = time.thread_time()
+
+        def hand(turns: LoopTurns) -> None:
+            if not clock.handing:  # a turn the build hands itself (after the IPC write) ends a unit of its own
+                clock.units.append(time.thread_time() - clock.began)
+            handed(turns)
+            clock.began = time.thread_time()
+
+        monkeypatch.setattr(LoopTurns, "take", take)
+        monkeypatch.setattr(LoopTurns, "hand", hand)
+        self.began = time.thread_time()
+
+
 class _TimedLoop:
     """the caller's loop as a build sees it: each handed turn runs after the lock is let go for a moment (the loop's
-    turn), and the stretch the build ran before handing it is timed on the build thread's own CPU clock, with the
-    build's step that handed it."""
+    turn), and the stretch the build ran before handing it is kept as the units of ``clock`` it spans, with the build's
+    step that handed it."""
 
-    def __init__(self) -> None:
-        self.stretches: list[tuple[float, str]] = []
-        self._since = time.thread_time()
+    def __init__(self, clock: _UnitClock) -> None:
+        self.stretches: list[tuple[int, int, str]] = []
+        self.clock = clock
+        self._first = 0
 
     def is_closed(self) -> bool:
         return False
 
     def call_soon_threadsafe(self, callback: Any) -> None:
-        held = time.thread_time() - self._since
+        ended = len(self.clock.units)
         step = next(
             frame.name for frame in reversed(traceback.extract_stack(limit=6)) if frame.name not in _TURN_FRAMES
         )
-        self.stretches.append((held, step))
+        self.stretches.append((self._first, ended, step))
+        self._first = ended
         time.sleep(0.0002)  # the loop's turn: the lock let go, as a real loop's turn lets it go
         callback()
-        self._since = time.thread_time()
 
 
 #: the frames of the turn itself and of the fake loop, not the build's step that took it
 _TURN_FRAMES = frozenset({"call_soon_threadsafe", "hand", "take"})
 
+#: the builds of the same rows whose units' floor is each unit's own cost (:func:`_own_holds`)
+_BUILDS = 3
 
-@pytest.mark.loop_timing
-def test_the_build_holds_the_lock_under_1_ms_between_turns() -> None:
-    """every stretch the build runs holding the interpreter lock, between two of its turns, costs its thread under
-    1 ms of CPU over a 12 MB copy. On a loaded host the OS can stop the build mid-stretch, and the caller's loop is late
-    by that stop only when its tick falls inside a stretch: 1 ms stretches left it 47.5 ms late at worst on a Linux
-    container with every CPU busy. The build thread's own CPU time is counted, never the wall clock, so a host's load
-    cannot stretch a stretch past its work. The one stretch ending in the IPC write is Arrow's, with the lock
-    released (it hands a turn the moment it returns), and is not a hold."""
-    records = _wide_records(16_000)
+#: the CPU a red case spends in one unit of a build, past the 1 ms a stretch may hold
+_SLOW_UNIT_SECONDS = 0.0015
 
-    def measure() -> _TimedLoop:
-        loop = _TimedLoop()
-        rows = copy_rows_arrow([f"c{n}" for n in range(42)], records, loop=loop)  # type: ignore[arg-type]
-        assert len(rows.ipc) > 10_000_000
-        return loop
+#: the unit a red case slows: one in the second column's read, well inside the build
+_SLOW_UNIT = 600
+
+
+def _spin(seconds: float) -> None:
+    """spend ``seconds`` of this thread's CPU holding the interpreter lock."""
+    until = time.thread_time() + seconds
+    while time.thread_time() < until:
+        pass
+
+
+def _own_holds(
+    records: list[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch, *, slow_in: frozenset[int] = frozenset()
+) -> list[list[tuple[float, str]]]:
+    """each of :data:`_BUILDS` builds of ``records``' stretches but the IPC write's, each as the build's own work: the
+    sum of its units, each unit's cost its least over the builds (:class:`_UnitClock`), sorted. Judged only when a
+    spin on one thread ran at the host's best around the builds.
+
+    :param slow_in: the builds (by index) that spend :data:`_SLOW_UNIT_SECONDS` more in one unit
+        (:data:`_SLOW_UNIT`): a red case
+    """
+
+    looked, handed = LoopTurns.take, LoopTurns.hand
+
+    def measure() -> list[_TimedLoop]:
+        builds = []
+        for index in range(_BUILDS):
+            clock = _UnitClock(_SLOW_UNIT if index in slow_in else None)
+            clock.install(monkeypatch, looked, handed)
+            loop = _TimedLoop(clock)
+            rows = copy_rows_arrow([f"c{n}" for n in range(42)], records, loop=loop)  # type: ignore[arg-type]
+            assert len(rows.ipc) > 10_000_000
+            builds.append(loop)
+        return builds
 
     # thread CPU time is still stretched by a busy sibling core or a throttled one: judged only when a spin on one
     # thread ran at the host's best around it
-    loop = quietly(measure, host_may_be_late=0.020, threads=1)
-    written = [held for held, step in loop.stretches if step == "_ipc_stream"]
-    holds = sorted((held, step) for held, step in loop.stretches if step != "_ipc_stream")
-    assert len(written) == 1 and len(holds) > 20
-    assert holds[-1][0] < 0.001, holds[-5:]
+    builds = quietly(measure, host_may_be_late=0.020, threads=1)
+    units = [loop.clock.units for loop in builds]
+    assert len(units) == _BUILDS and len({len(each) for each in units}) == 1, "the builds' units differ"
+    own = array.array("d", map(min, *units))
+    judged = []
+    for loop in builds:
+        written = [step for _, _, step in loop.stretches if step == "_ipc_stream"]
+        holds = sorted(
+            (math.fsum(own[first:ended]), step) for first, ended, step in loop.stretches if step != "_ipc_stream"
+        )
+        assert len(written) == 1 and len(holds) > 20
+        judged.append(holds)
+    return judged
+
+
+@pytest.mark.loop_timing
+def test_the_build_holds_the_lock_under_1_ms_between_turns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """every stretch the build runs holding the interpreter lock, between two of its turns, costs its thread under
+    1 ms of CPU over a 12 MB copy. On a loaded host the OS can stop the build mid-stretch, and the caller's loop is
+    late by that stop only when its tick falls inside a stretch: 1 ms stretches left it 47.5 ms late at worst on a
+    Linux container with every CPU busy. The one stretch ending in the IPC write is Arrow's, with the lock released
+    (it hands a turn the moment it returns), and is not a hold.
+
+    A stretch is judged by the build's own work: the sum of its units, each unit's cost its least over three
+    builds of the same rows (:func:`_own_holds`). WHY: the build thread's CPU clock is not the build's work alone.
+    On brooks-nas (Linux, 12 CPUs, quiet by every probe), 100 builds: a unit converting 128 values took 0.029 ms
+    at the median, 0.097 ms at p999, and once 1.100 ms, with no garbage collection and no page fault in it: the
+    host's time charged to the thread, not the code's (2026-12-17; CI run 50182324992 failed this test on three
+    such stretches of 1.2-1.8 ms in one build, 1 of 87 runs). The work is the same each build, so a unit the code
+    makes slow is slow in all three and its floor holds it (the red case below); an interruption lands on one
+    build's unit, and the others' floor leaves it out. Every stretch of every build is judged."""
+    for holds in _own_holds(_wide_records(16_000), monkeypatch):
+        assert holds[-1][0] < 0.001, holds[-5:]
+
+
+@pytest.mark.loop_timing
+def test_a_unit_slow_in_every_build_is_caught(monkeypatch: pytest.MonkeyPatch) -> None:
+    """the red case: one unit spending 1.5 ms of the build's CPU, as the code would in every build, is a stretch
+    past 1 ms in every build."""
+    judged = _own_holds(_wide_records(16_000), monkeypatch, slow_in=frozenset(range(_BUILDS)))
+    assert all(holds[-1][0] >= _SLOW_UNIT_SECONDS for holds in judged), [holds[-1] for holds in judged]
+
+
+@pytest.mark.loop_timing
+def test_one_builds_interruption_is_not_the_builds_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    """the host's case: 1.5 ms charged to one unit of one build only, as the host's interruption was on
+    brooks-nas, leaves every stretch of every build under 1 ms."""
+    for holds in _own_holds(_wide_records(16_000), monkeypatch, slow_in=frozenset({1})):
+        assert holds[-1][0] < 0.001, holds[-5:]
 
 
 def test_a_request_that_is_not_one_is_not_split() -> None:

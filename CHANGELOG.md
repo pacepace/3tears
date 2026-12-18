@@ -162,7 +162,44 @@ recorded `failed` with "the page has no readable text". The two reasons stay dis
   the guard's 0.25 s. Both, and its sibling speed test's setup, snapshot and restores, now run on a thread (the test
   database allows any one thread at a time). Its longest loop turn went from 84-89 ms of CPU on an M-series laptop to
   3-4 ms; the bounds it asserts are unchanged.
+
+### tests: the Arrow copy's lock test judges the build's own work, not the host's time charged to it
+
+**Fixed** (CI, main into develop, 2026-12-17). Nothing for a caller to change.
+
+- `test_the_build_holds_the_lock_under_1_ms_between_turns` failed once in 87 runs on brooks-nas: three stretches of
+  1.2-1.8 ms in one build. The build was not slow. On that runner, 100 builds: a step converting 128 values took
+  0.029 ms at the median and 0.097 ms at p999, and once 1.1 ms with no garbage collection and no page fault in it.
+  That was the host's time, counted on the build thread's CPU clock.
+- The test now builds the same rows three times and counts each step at its lowest of the three. Code that is slow is
+  slow every time and still fails, as a new red case shows; a one-off interruption on one build does not. The 1 ms
+  bound is unchanged.
+
 ## v0.97.1 -- 2026-12-17
+
+### nats: a change log read cut before its consumer answers says it ended early
+
+**Fixed** (CI, 2026-12-17). Nothing for a caller to change.
+
+- `NatsChangeLog.records_after` documents one error for a read it cannot finish, "ended early", naming how far it read
+  and why. A read whose connection the server cut before the create's answer arrived raised "could not be read"
+  instead. It raised either way; it now says the same thing.
+
+### tests: the HTTP libraries' first-use imports are paid at the session's start
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- The first `httpx2.AsyncClient` of a process, and uvicorn's first start, each import ~40 modules; they did so in one
+  turn of whichever test's event loop came first, which held it 0.37 s on an overloaded runner. The root conftest now
+  imports them before the first test, with the other costs paid once a process.
+
+### tests: two async tests make their large test data in a thread, not on their event loop
+
+**Fixed** (the 0.97.1 release run, 2026-12-17). Nothing for a caller to change.
+
+- The standing-rows cold-build test made and shuffled 30,000 rows, and the copy-queries Arrow test made a 400,000-row
+  table, in one turn of their own event loop; on a pool runner at load 21-22 of 18 CPUs that held it 0.57-0.61 s, past
+  the loop-stall limit. Both now make their data with `asyncio.to_thread`, as do the copy-queries tests' smaller tables.
 
 ### core: the L1 ledger's fold and evictions take turns with the event loop
 
