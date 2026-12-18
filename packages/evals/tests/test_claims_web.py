@@ -2642,3 +2642,29 @@ async def test_a_finished_lost_step_checks_the_judges_lost_nominations_before_th
         ("judge", "checked"),
     ]
     assert grade.web_loss is None and grade.claims[2].verdict == "true_ungrounded"
+
+
+async def test_a_regrade_of_an_opted_in_cell_over_its_cap_reads_the_doubted_claims_stored_check_first() -> None:
+    """No units, room for one, a stored check of each claim: the judge doubts claim 1 and not claim 0, so a re-grade
+    over the stored checks reads claim 1's, though claim order alone would reach claim 0 first."""
+    judge = _FakeWebJudge(
+        script={
+            "claim_listing": [_listing(_listed(0, _FIRST), _listed(1, _SECOND))],
+            "claim_truth": [_doubts((0, False), (1, True))],
+        }
+    )
+
+    graded = await grading_module.grade_criterion(
+        _criterion(web=_UNCITED.model_copy(update={"max_checked_per_cell": 1})),
+        _UNITLESS,
+        key=None,
+        client=cast(CompletionClient, judge),
+        graded={},
+        derivation=None,
+        cut=None,
+        stored_web=[_stored(0, _FIRST), _stored(1, _SECOND)],
+    )
+
+    claims = graded.grade.claims
+    assert [(claim.nominated_by, claim.web) for claim in claims] == [("criterion", "skipped_cap"), ("judge", "checked")]
+    assert [record.claim for record in graded.grade.web] == [1] and "claim_web_queries" not in judge.asked

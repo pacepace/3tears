@@ -1973,7 +1973,9 @@ class WebBudget(EvalDocumentModel, CoreShapeModel):
         description="Which world claims go to the web check. `doubted` (the default, left out of the document): only "
         "a claim no case evidence cites that the judge doubts. `uncited`: those first, then every other claim no case "
         "evidence cites, the judge's doubt or not, up to `max_checked_per_cell` in all; more searches per cell, and a "
-        "criterion fingerprint of its own. A claim case evidence cites, for or against, is never searched.",
+        "criterion fingerprint of its own. A claim case evidence cites, for or against, is never searched. Unlike a "
+        "doubted claim, an undoubted one is not asked again against its entity's key facts before the web decides it, "
+        "so a web page can confirm a claim that a key fact the judge did not cite contradicts.",
     )
 
     @model_validator(mode="after")
