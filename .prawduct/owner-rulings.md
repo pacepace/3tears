@@ -983,3 +983,8 @@ minor: "Yes". The 2026-10-19 ruling (the maintainer sets versions at release) st
 (3) Delegating merges of mechanical release PRs, or a fixed release cadence: "Leave these alone".
 (4) Landing the evals line (#1447) into develop in slices: "Slicing makes sense if there are parts we're confident are
 stable, and other parts still in flux". Slice only what is shown to be stable; what is still moving stays on evals/main.
+
+**2026-12-18 (#1522: the 22 engine claims re-certify when their code changes).** Since 12-01, 201 of the 223
+certificate claims gave identical counts on every run and 22 (the engine drain and cut claims) changed on every run,
+so #1522's exact-output fingerprint cannot cover those 22. Asked whether they (a) re-certify only when a file on the
+engine/drain path they exercise changes, or (b) certify once per family release, the owner: "a makes sense".
