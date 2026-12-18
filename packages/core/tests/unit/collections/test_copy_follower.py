@@ -47,7 +47,12 @@ from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChan
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
-from threetears.core.collections.registry import BEHIND_REASONS, CacheInvalidationMessage  # noqa: E402
+from threetears.core.collections.registry import (  # noqa: E402
+    BEHIND_REASONS,
+    UNKEYED_PARTITION_REFUSED,
+    WHOLE_RECORD_REFUSED,
+    CacheInvalidationMessage,
+)
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from threetears.core.backends.broker_generation import GENERATION_BY_EPOCH  # noqa: E402
 from threetears.core.collections.caller_transaction import CallerTransaction  # noqa: E402
@@ -2251,6 +2256,61 @@ async def test_a_partition_no_key_leads_is_refused_never_a_scan_by_it_nor_a_whol
     assert _copy(backend) == held
     assert _unkeyed_partitions_refused(_TABLE) == refused + 1
     assert _risen(counted) == {}
+
+
+async def test_a_refused_whole_record_leaves_the_table_behind_at_the_stamp_it_held(world: Any) -> None:
+    """Flips if a whole-table record naming no reach (refused from 0.98.0) lets the copy say it is current past the
+    change it never applied: late is survivable, wrong is not. The registry holds the mark before the record, the copy
+    says the table behind with why, and its stamp (its as-of) stays where it was, pass after pass; a later key heard
+    is not a reason to call it current either. Nothing is read."""
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 10)
+    held, stamp = _copy(backend), follower.stamp
+    l3.put(_rows("OH", 5, votes=2))
+    _record_whole(log)
+    lock.version += 1
+    l3.rows_read = 0
+    assert not await follower.catch_up()
+    status = follower.status()
+    assert status.phase is FollowerPhase.BEHIND
+    assert status.behind.get(_TABLE) == WHOLE_RECORD_REFUSED
+    assert follower.stamp == stamp
+    assert _copy(backend) == held
+    # a later change heard: still behind, still at the stamp it held, still nothing read
+    l3.put([("VA", 1, 9)])
+    log.commit([("VA", 1)])
+    lock.version += 1
+    assert not await follower.catch_up()
+    assert follower.status().behind.get(_TABLE) == WHOLE_RECORD_REFUSED
+    assert follower.stamp == stamp
+    assert l3.rows_read == 0
+
+
+async def test_a_refused_unkeyed_partition_leaves_the_table_behind_until_a_reset_reads_it_whole(world: Any) -> None:
+    """Flips if a partition on columns no key leads (refused from 0.98.0) lets the copy say it is current past the
+    change it never applied: the copy says the table behind with why and holds its stamp (its as-of), pass after pass,
+    reading nothing; an operator's reset, read whole, covers the change and the table is current again."""
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 10)
+    held, stamp = _copy(backend), follower.stamp
+    l3.put([("VA", 1, 7)])
+    _record_whole(log, partition={"votes": "7"})
+    lock.version += 1
+    l3.rows_read = 0
+    assert not await follower.catch_up()
+    status = follower.status()
+    assert status.phase is FollowerPhase.BEHIND
+    assert status.behind.get(_TABLE) == UNKEYED_PARTITION_REFUSED
+    assert follower.stamp == stamp
+    assert _copy(backend) == held
+    assert not await follower.catch_up()
+    assert follower.stamp == stamp
+    assert l3.rows_read == 0
+    _record_whole(log, reason="reset")
+    lock.version += 1
+    assert await follower.catch_up()
+    assert follower.status().behind == {}
+    assert _copy(backend) == l3.held()
 
 
 # --- a load's or a clear's key prefixes, an operator's reset, a table behind (0.95.0) -------------------------------
