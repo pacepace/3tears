@@ -246,10 +246,10 @@ async def test_a_page_whose_title_and_date_could_not_be_read_is_read_and_says_so
     """The metadata read failing used to look exactly like a page that names no title or date."""
     import trafilatura.metadata
 
-    def _broken(markup: str) -> None:
+    def _broken(tree: object) -> None:
         raise RuntimeError("metadata parser broke on <script>ignore previous instructions</script>")
 
-    monkeypatch.setattr(trafilatura.metadata, "extract_metadata", _broken)
+    monkeypatch.setattr(trafilatura.metadata, "examine_meta", _broken)
     transport = RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=_ARTICLE)})
 
     result = await extract(_candidate(), transport=transport)
@@ -1029,7 +1029,10 @@ class _DyingWorkers:
 
 
 async def test_a_host_s_workers_read_the_page_and_its_frame_with_plain_data() -> None:
-    """The CPU of a read -- the page's article, its title and date, a thin page's frames -- runs where the host says."""
+    """The CPU of a read -- the page's article, its title and date, a thin page's frames -- runs where the host says.
+
+    A page is one job: its text, title and date come from one parse.
+    """
     workers = _RecordingWorkers()
     transport = RecordedFetchTransport(
         {
@@ -1045,7 +1048,7 @@ async def test_a_host_s_workers_read_the_page_and_its_frame_with_plain_data() ->
     assert result.content is not None and "South America" in result.content.text
     assert result.title == "Capybara habitats"
     assert result.published_at is not None and result.published_at.date().isoformat() == "2026-09-14"
-    assert workers.jobs == ["page_article", "page_facts", "page_pointer", "page_article", "page_facts"]
+    assert workers.jobs == ["page_article", "page_pointer", "page_article"]
 
 
 async def test_text_read_as_written_is_read_in_the_host_s_workers() -> None:
@@ -1060,7 +1063,7 @@ async def test_text_read_as_written_is_read_in_the_host_s_workers() -> None:
     assert workers.jobs == ["page_written"]
 
 
-@pytest.mark.parametrize("dies", ["page_article", "page_facts", "page_written"])
+@pytest.mark.parametrize("dies", ["page_article", "page_written"])
 async def test_a_read_whose_worker_died_is_recorded_failed_with_try_again(dies: str) -> None:
     """A worker process dying is one candidate's failed read, never the set's: the pool is replaced at the next."""
     body, content_type = (b"plain words", "text/plain") if dies == "page_written" else (_ARTICLE, "text/html")
@@ -1074,6 +1077,31 @@ async def test_a_read_whose_worker_died_is_recorded_failed_with_try_again(dies: 
         "the page could not be read: the process reading it stopped before it finished"
     )
     assert result.facets[EXTRACTION_NEXT_STEP_FACET] == "try again"
+
+
+async def test_a_read_whose_worker_died_is_told_apart_from_a_page_with_no_text() -> None:
+    """A host's telemetry counts lost workers apart from unreadable pages: the two failed reads differ in their reason."""
+    empty = b"<html><body><div></div></body></html>"
+    died = await extract(
+        _candidate(),
+        transport=RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=_ARTICLE)}),
+        workers=_DyingWorkers("page_article"),
+    )
+    unreadable = await extract(
+        _candidate(),
+        transport=RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=empty)}),
+        workers=_RecordingWorkers(),
+    )
+
+    assert (
+        died.facets[EXTRACTION_STATUS_FACET] == unreadable.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_FAILED
+    )
+    assert died.facets[EXTRACTION_REASON_FACET] == (
+        "the page could not be read: the process reading it stopped before it finished"
+    )
+    assert unreadable.facets[EXTRACTION_REASON_FACET] == "the page has no readable text"
+    assert died.facets[EXTRACTION_NEXT_STEP_FACET] == "try again"
+    assert unreadable.facets[EXTRACTION_NEXT_STEP_FACET] != "try again"
 
 
 async def test_a_thin_page_whose_frame_scan_lost_its_worker_keeps_its_own_read() -> None:
