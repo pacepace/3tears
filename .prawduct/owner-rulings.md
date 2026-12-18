@@ -999,3 +999,7 @@ their own checkout with `scripts/release-followup.sh <tag>`, so the PR is theirs
 go to develop the way #1558 does (one branch, a PR into develop, the same branch merged into evals/main). Asked whether
 #1555's fix (1.79x on its one run against a 2.0x bound) rides in it, the owner accepted the recommendation: land #1559,
 the #1509 keyset test and the #1463 held-cap tests now, and #1555 once it passes its bound.
+
+**2026-12-18 (#1603 rides #1597).** The owner: "build 1603 as part of the 1597 PR". The confirmed-share-of-checked
+claims ask (#1603) is Chunk 04 of `build-plan-evals-claims-nominate-1587.md`, on `evals/claims-nominate-1587`, with no
+PR of its own.
