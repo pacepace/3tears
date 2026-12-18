@@ -220,7 +220,9 @@ class _IgnoresCancellation:
         raise asyncio.CancelledError
 
 
-async def test_stop_returns_within_its_bound_even_when_a_watch_will_not_end(monkeypatch: pytest.MonkeyPatch) -> None:
+async def _a_stop_beside_a_watch_that_will_not_end(monkeypatch: pytest.MonkeyPatch) -> float:
+    """``stop()`` (a 50 ms ``stop_timeout``) while a watch ignores its cancellation, under the test's 2 s cap: the
+    follower stopped; the seconds the stop took."""
     stubborn = _IgnoresCancellation()
     monkeypatch.setattr(table_follow, "follow_generation_key", stubborn)
     follower = TableFollower(
@@ -233,10 +235,25 @@ async def test_stop_returns_within_its_bound_even_when_a_watch_will_not_end(monk
     await asyncio.sleep(0.01)
     started = asyncio.get_running_loop().time()
     await asyncio.wait_for(follower.stop(), timeout=2)
-    assert asyncio.get_running_loop().time() - started < 1
+    took = asyncio.get_running_loop().time() - started
     assert not follower.running
     stubborn.released.set()
     await asyncio.sleep(0.01)
+    return took
+
+
+async def test_stop_returns_within_its_bound_even_when_a_watch_will_not_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if a watch that will not end holds ``stop()`` past the test's 2 s cap or leaves the follower running.
+    How soon the stop returns is bounded apart, in ``test_stop_beside_a_watch_that_will_not_end_takes_under_a_second``.
+    """
+    await _a_stop_beside_a_watch_that_will_not_end(monkeypatch)
+
+
+@pytest.mark.loop_timing
+async def test_stop_beside_a_watch_that_will_not_end_takes_under_a_second(monkeypatch: pytest.MonkeyPatch) -> None:
+    """the speed bound of the test above: a 50 ms ``stop_timeout`` ends the stop under 1 s. A timing, so it runs
+    apart; that the stop returns at all is the test above, which every suite runs."""
+    assert await _a_stop_beside_a_watch_that_will_not_end(monkeypatch) < 1
 
 
 async def test_the_epoch_reader_says_when_its_client_is_closed() -> None:

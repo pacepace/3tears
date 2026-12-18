@@ -829,6 +829,7 @@ module = [
     "packages.core.tests.unit.collections.test_copy_bounded_files",
     "packages.core.tests.unit.collections.test_copy_follower_reads",
     "packages.core.tests.unit.collections.test_copy_settle_hooks",
+    "packages.core.tests.unit.collections.test_copy_hand_back",
     "packages.core.tests.unit.collections.copy_computed",
     "packages.core.tests.unit.collections.test_copy_computed_columns",
     "packages.core.tests.unit.collections.test_delta_files",

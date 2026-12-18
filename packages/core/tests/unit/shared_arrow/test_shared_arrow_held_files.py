@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 import pyarrow as pa
+import pytest
 
 from threetears.core.held_files import HeldFiles, files_batch
 
@@ -132,6 +133,7 @@ def _publish_cost(files_per_directory: int) -> tuple[float, float]:
     return statistics.median(plain), statistics.median(linked)
 
 
+@pytest.mark.loop_timing
 def test_a_publish_costs_the_same_at_ten_times_the_files() -> None:
     small_plain, small_linked = _publish_cost(10)
     large_plain, large_linked = _publish_cost(100)

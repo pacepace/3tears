@@ -159,6 +159,14 @@ def _lazy_attributes_resolved_outside_any_freeze() -> None:
     _resolve_lazy_attributes()
 
 
+#: a page with a title, a heading and a short paragraph: enough for trafilatura's first read to take both of its paths
+#: (its extractor, and the baseline it falls back to on a short article), so neither is first paid in a test's loop
+_FIRST_PAGE = (
+    "<html><head><title>Example Domain</title></head><body><div><h1>Example Domain</h1>"
+    "<p>This domain is for use in illustrative examples in documents.</p></div></body></html>"
+)
+
+
 #: what a loaded library imports only at its first use, by that library: the HTTP clients' transports at the first client
 #: made, and the server's protocols at its first start
 _IMPORTED_AT_FIRST_USE: dict[str, tuple[str, ...]] = {
@@ -194,6 +202,10 @@ def pytest_collection_finish(session: pytest.Session) -> None:
       (2026-11-26; 17 ms on a laptop's second run, 575 ms cold off disk);
     - one in-memory DuckDB connection: its first open, ~5 ms, ~1 ms over a later one (2026-11-26, a laptop);
     - one pyarrow compute call: its kernel registry, 0.1-0.4 ms the first call, nothing after (2026-11-26, a laptop);
+    - one ``trafilatura.extract`` of a small page, in a process that imported trafilatura (a search or agent-tools
+      test module did): its first read loads justext's stoplists and lxml's text path, 0.334 s on a pool runner
+      (2026-11-26) and 1.07 s in a devcontainer whose venv is on the host's bind mount (2026-12-11), past the
+      guard's limit for whichever test read a page first. A process that never imported it pays nothing.
     - what the loaded HTTP client and server libraries import at first use (:func:`_import_what_first_use_would`): ~40
       modules for the first ``httpx2.AsyncClient``, as many for uvicorn's first start, ~35 ms each on a laptop. The
       client's held an mcp test's loop 0.37 s on a pool runner at load 124 of 18 CPUs (2026-12-17).
@@ -221,6 +233,9 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         duckdb.connect(":memory:").close()
     if pyarrow is not None:
         pyarrow.compute.sum(pyarrow.array([1]))
+    trafilatura = sys.modules.get("trafilatura")
+    if trafilatura is not None:
+        trafilatura.extract(_FIRST_PAGE)
 
 
 @pytest.fixture(autouse=True)
