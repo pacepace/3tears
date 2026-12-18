@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy stages a split commit's keys once
+
+**Fixed.** Nothing for a consumer to change.
+
+- core: a commit the writer splits into several records (each naming the commit's one delta file, `part` of
+  several) was heard by a copy follower's held-file read once per record, every key of the file at each record's
+  epoch: a 175,000-row load in ~44 records staged ~44 times its keys, its stage carried past `KEPT_STAGE_ROWS`, and
+  the table waited for (and asked the writer to fold) a full it never needed. Each record now hears only the keys it
+  lists, at its own epoch, and the file is read once a read, however many of its commit's records it takes. A commit
+  of one record and a commit too big to list (keys unknown) are heard from their whole file, as before; a record
+  listing a key its file lacks still waits for the writer (`key_not_in_file`).
+
 ### core: settle hooks hand named counts back to the serving process
 
 **Added.** `DerivedPages.counts` is new; nothing for an existing hook to change, nor in how `apply_job` is run (its

@@ -32,6 +32,7 @@ statement reached L3" are both checked. The contract this pins:
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import threading
 import tracemalloc
@@ -64,7 +65,12 @@ from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
-from threetears.core.collections.delta_files import TableDelta, read_delta_file_keys, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import (  # noqa: E402
+    TableDelta,
+    read_delta_file_keys,
+    text_key_batch,
+    write_delta_file,
+)
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 import threetears.core.collections.delta_recreate as delta_recreate  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
@@ -278,14 +284,28 @@ class _Log:
             hook()
         return f"inc:{self.count}"
 
-    def commit(self, keys: Sequence[tuple[str, int]], delta_file: str | None = None) -> str:
+    def commit(
+        self,
+        keys: Sequence[tuple[str, int]],
+        delta_file: str | None = None,
+        *,
+        part: tuple[int, int] | None = None,
+        part_from: int | None = None,
+    ) -> str:
+        """one record listing ``keys``; ``part`` and ``part_from`` as the writer names them on each record of a commit
+        it splits into runs naming the commit's one file (``generation``'s ``changed_row_runs``)."""
         if len(keys) > _RECORD_ROWS:
             # past the record cap the broker records the commit keys unknown, naming its file (decision 21)
             return self.too_large(delta_file)
         self.count += 1
         token = f"inc:{self.count}"
         self.records[token] = EpochChange(
-            table=_TABLE, token=token, rows=[ChangedRow(ids=[s, str(g)]) for s, g in keys], delta_file=delta_file
+            table=_TABLE,
+            token=token,
+            rows=[ChangedRow(ids=[s, str(g)]) for s, g in keys],
+            delta_file=delta_file,
+            part=part,
+            part_from=part_from,
         )
         return token
 
@@ -979,12 +999,22 @@ async def test_a_commit_of_several_records_naming_one_file_is_applied_once(
     )
     l3.update(("VA", 1), votes=51, note="again")
     l3.update(("VA", 2), votes=52)
-    # the commit's rows in two runs, each its own record naming the one file; VA 1 is in both
-    log.commit([("VA", 1)], delta_file=name)
-    log.commit([("VA", 1), ("VA", 2)], delta_file=name)
+    # the commit's rows in two runs, each its own record naming the one file, as the writer names them; VA 1 is in both
+    log.commit([("VA", 1)], delta_file=name, part=(0, 2))
+    log.commit([("VA", 1), ("VA", 2)], delta_file=name, part=(1, 2), part_from=log.count)
     lock.commit("state:VA")
     reads: list[Path] = []
     merges: list[Any] = []
+    heard: list[int] = []
+    held = copy_key_work.held_files_job
+
+    @functools.wraps(held)
+    def counted_held(*args: Any) -> Any:
+        answer = held(*args)
+        heard.append(copy_key_work.from_ipc(answer[0]).num_rows)
+        return answer
+
+    monkeypatch.setattr(copy_follower, "held_files_job", counted_held)
     read = delta_files.read_delta_table
 
     def counted_read(path: Path, **checks: Any) -> Any:
@@ -1007,6 +1037,106 @@ async def test_a_commit_of_several_records_naming_one_file_is_applied_once(
     assert l3.statements == 0
     assert len(reads) == 1
     assert sum(merge.applied for merge in merges) == 3, "VA 1's two changes and VA 2's one, each once"
+    # each record heard its own keys from the file at its epoch: VA 1 at both, VA 2 at the second; never the file's
+    # every key once a record (4)
+    assert sum(heard) == 3, heard
+
+
+def _listed(keys: Sequence[tuple[str, int]]) -> bytes:
+    """a record's listed keys as the copy hands them to its worker (``_records_keys``: text by position, IPC)."""
+    return copy_key_work.ipc_bytes(text_key_batch([[state, str(geo)] for state, geo in keys]))
+
+
+def _heard_of_runs(
+    volume: Path, name: str, runs: Sequence[Sequence[tuple[str, int]]], *, shared: bool = True
+) -> tuple[Any, int, str | None]:
+    """the worker's read of one file named by ``runs``' records (epochs inc:1, inc:2, ...), each listing its run."""
+    files = tuple((name, f"inc:{at + 1}", (), None) for at in range(len(runs)))
+    blob, read, why, _ = copy_key_work.held_files_job(
+        _TABLE,
+        _KEY,
+        frozenset(),
+        str(volume),
+        files,
+        None,
+        None,
+        None,
+        None,
+        tuple(_listed(run) for run in runs),
+        (shared,) * len(runs),
+    )
+    heard = copy_key_work.from_ipc(blob)
+    return heard, read, why
+
+
+def _keys_and_epochs(heard: Any) -> list[tuple[str, str, str]]:
+    return sorted(zip(*(heard.column(column).to_pylist() for column in (*_KEY, "__epoch")), strict=True))
+
+
+@pytest.mark.parametrize("keys", [6, 9_000])
+def test_a_split_commits_records_each_hear_only_their_own_keys_from_its_file(_volume: Path, keys: int) -> None:
+    """Flips if a record of a commit split into runs (each naming the commit's one file, ``part`` of several) hears
+    every key of the file at its epoch: a commit of N keys in R records was heard R x N times, staged that many rows
+    (a 100,000-key commit in ~25 records: 250,000, then 750,000 and 1,500,000 rows of 100,000 keys, 2026-12-18). Each
+    key is heard once, at the epoch of the record that lists it."""
+    rows = [_row("VA", geo, geo) for geo in range(keys)]
+    name = _save(_volume, "split", ("rows", rows, ["state", "geo_id", "votes"]))
+    every = [("VA", geo) for geo in range(keys)]
+    runs = [every[0 : keys // 3], every[keys // 3 : 2 * keys // 3], every[2 * keys // 3 :]]
+    heard, read, why = _heard_of_runs(_volume, name, runs)
+    assert (read, why) == (3, None)
+    assert heard.num_rows == keys, f"{heard.num_rows} keys heard of a commit of {keys}"
+    expected = sorted((state, str(geo), f"inc:{at + 1}") for at, run in enumerate(runs) for state, geo in run)
+    assert _keys_and_epochs(heard) == expected
+
+
+def test_a_split_commits_file_is_read_once_for_all_its_records(_volume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if the worker reads a file once a record of its commit rather than once a read: three records naming
+    the one file read it three times."""
+    name = _save(_volume, "split", ("rows", [_row("VA", geo, geo) for geo in range(6)], ["state", "geo_id", "votes"]))
+    reads: list[Path] = []
+    read = read_delta_file_keys
+
+    def counted(path: Path, **checks: Any) -> Any:
+        reads.append(path)
+        return read(path, **checks)
+
+    monkeypatch.setattr(copy_key_work, "read_delta_file_keys", counted)
+    _heard_of_runs(_volume, name, [[("VA", 0), ("VA", 1)], [("VA", 2), ("VA", 3)], [("VA", 4), ("VA", 5)]])
+    assert len(reads) == 1
+
+
+def test_a_split_commits_delete_is_heard_at_the_record_listing_it(_volume: Path) -> None:
+    """Flips if a delete inside a commit split into runs is heard at another record's epoch, or twice: VA 2's delete is
+    listed by the second record alone, VA 1's update by the first."""
+    name = _save(
+        _volume, "split", ("rows", [_row("VA", 1, 11)], ["state", "geo_id", "votes"]), ("deletes", [("VA", 2)], ())
+    )
+    heard, read, why = _heard_of_runs(_volume, name, [[("VA", 1)], [("VA", 2)]])
+    assert (read, why) == (2, None)
+    assert _keys_and_epochs(heard) == [("VA", "1", "inc:1"), ("VA", "2", "inc:2")]
+
+
+def test_a_single_record_commit_and_a_keys_unknown_record_hear_their_whole_file(_volume: Path) -> None:
+    """Flips if a commit of one record (``part`` (0, 1)) or a commit too big to list (keys unknown: no listed keys)
+    hears less than its file: their file is their keys' only full source, taken whole as before."""
+    name = _save(_volume, "one", ("rows", [_row("VA", geo, geo) for geo in range(4)], ["state", "geo_id", "votes"]))
+    heard, read, why = _heard_of_runs(_volume, name, [[("VA", geo) for geo in range(4)]], shared=False)
+    assert (read, why, heard.num_rows) == (1, None, 4)
+    blob, read, why, _ = copy_key_work.held_files_job(
+        _TABLE, _KEY, frozenset(), str(_volume), ((name, "inc:1", (), None),), None, None, None, None, (None,), (False,)
+    )
+    unknown = copy_key_work.from_ipc(blob)
+    assert (read, why, unknown.num_rows) == (1, None, 4)
+
+
+def test_a_split_commits_record_listing_a_key_its_file_lacks_still_waits(_volume: Path) -> None:
+    """Flips if hearing a split commit's own keys hides a file short of its record: the record lists VA 9, the file
+    holds no change of it, and the read stops there for the writer to recreate the file (``key_not_in_file``)."""
+    name = _save(_volume, "short", ("rows", [_row("VA", 1, 11)], ["state", "geo_id", "votes"]))
+    heard, read, why = _heard_of_runs(_volume, name, [[("VA", 1)], [("VA", 9)]])
+    assert (read, why) == (1, "key_not_in_file")
+    assert _keys_and_epochs(heard) == [("VA", "1", "inc:1")]
 
 
 def _whole_work(table: str = _TABLE) -> float:
