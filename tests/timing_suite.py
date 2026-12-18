@@ -35,11 +35,15 @@ its statement on brooks-nas, 1.41-1.99x alone), the same red the code did not ea
 from __future__ import annotations
 
 from collections.abc import Generator
+from functools import cache
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from threetears.core.testing.loop_lateness import HostTicker, TimesApart
+
+from tests.speed_budgets import speed_budgets_in
 
 #: the real ``HostTicker.__enter__``, put back after every test
 _REAL_ENTER = HostTicker.__enter__
@@ -57,6 +61,14 @@ REFUSED_TIMER = (
     "work: mark it @pytest.mark.loop_timing (tests/timing_suite.py)"
 )
 
+
+#: what a test outside the timing suite that asserts a speed budget on a bare clock is told, given where
+REFUSED_BUDGET = (
+    "this test holds its own measured time under a multiple of another's or under a sub-second budget ({where}), "
+    "which a busy host breaks without the code being wrong, so it runs apart from other work: mark it "
+    "@pytest.mark.loop_timing (tests/timing_suite.py), or split the bound out into a test that is"
+    " (the claim's correctness stays in one that is not)"
+)
 
 #: what a parallel session says at its end: its workers left every timing test out
 LEFT_OUT = (
@@ -122,6 +134,31 @@ def _refused_timer(what: str) -> None:
 def _times_apart(item: pytest.Item) -> bool:
     """whether ``item`` may start the host's idle loop: marked ``loop_timing``, a unit and an integration test alike."""
     return item.get_closest_marker("loop_timing") is not None
+
+
+@cache
+def _unmarked_budgets(path: Path) -> dict[str, list[str]]:
+    """the tests of a module that assert a speed ratio or sub-second budget on a clock, by name (see
+    tests/speed_budgets.py), read once."""
+    return speed_budgets_in(path)
+
+
+# no ``tryfirst``: pytest's skipping plugin runs first, so a skipped test is skipped, not refused
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """fail a test not marked ``loop_timing`` that holds its own measured time under a ratio or a sub-second budget.
+
+    :param item: the test
+    :ptype item: pytest.Item
+    :return: nothing
+    :rtype: None
+    """
+    if _times_apart(item) or not isinstance(item, pytest.Function):
+        return
+    name = f"{item.cls.__qualname__}.{item.originalname}" if item.cls is not None else item.originalname
+    found = _unmarked_budgets(Path(str(item.path))).get(name)
+    if not found:
+        return
+    pytest.fail(REFUSED_BUDGET.format(where="; ".join(found)), pytrace=False)
 
 
 @pytest.hookimpl(wrapper=True)

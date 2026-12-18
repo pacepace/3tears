@@ -18,6 +18,20 @@ packages (bumped in lock-step).
   with a warning; a base that cannot be created or written keeps mypy's default. CI has nothing to seed and runs as
   before. Old in-checkout `.mypy_cache` directories stay; `docs/dev-workflow.md` gives the command to delete them.
 
+### testing: speed budgets and speed ratios run on a quiet host, and the timing guard holds them there
+
+**Changed** (#1488). Nothing for a caller to change.
+
+- A unit test held one sub-millisecond median under twice another and failed on a loaded runner with no defect. The
+  speed-budget and speed-ratio tests that timed themselves on a bare clock are marked `loop_timing` now, so they run
+  apart on a quiet host, every limit as it was: core, iam, nats, langgraph and evals.
+- Where an integration test also checked correctness, it is split, since CI's integration job runs `not loop_timing`:
+  the correctness assertions stay in the unmarked test and only the bound moves to a marked sibling
+  (`test_scope_epochs_live.py` twice, `test_connection_kick_live.py`, `test_derived_cross_pod.py`).
+- `tests/speed_budgets.py` reads each test's source, and `tests/timing_suite.py` fails an unmarked test at setup when
+  it asserts a measured time under a multiple of another, a quotient of two measured times, or a budget under a
+  second. Seconds-scale hang caps, lower bounds and poll-loop deadlines are left alone.
+
 ## v0.97.1 -- 2026-12-17
 
 ### core: the L1 ledger's fold and evictions take turns with the event loop
