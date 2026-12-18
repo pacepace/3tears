@@ -35,7 +35,9 @@ import socket
 import traceback
 from datetime import UTC, datetime
 from html.parser import HTMLParser
+from collections.abc import Mapping
 from importlib.metadata import version
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
@@ -107,8 +109,9 @@ _META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?([A-Za-z0-9._:-]+)",
 _PRESCAN_BYTES: Final[int] = 4096
 
 #: The options :func:`page_article` passes trafilatura: none, so its defaults at :data:`TRAFILATURA_VERSION`. The
-#: record of what made a page's text names these, read from this one constant, so the two cannot drift.
-ARTICLE_OPTIONS: Final[dict[str, Any]] = {}
+#: record of what made a page's text names these, read from this one constant, so the two cannot drift. Read-only:
+#: module state every caller shares is never changed in place.
+ARTICLE_OPTIONS: Final[Mapping[str, Any]] = MappingProxyType({})
 
 #: The indent :func:`page_written` shows JSON that parses with, recorded as that converter's setting.
 JSON_INDENT: Final[int] = 2

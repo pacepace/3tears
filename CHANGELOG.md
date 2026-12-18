@@ -37,9 +37,13 @@ names key prefixes from 0.95.0). From 0.98.0:
 
 - `CollectionRegistry.apply_epoch_change` refuses a whole-table record naming no reach, counted
   (`collection_epoch_whole_records_refused_total{table}`) and logged at ERROR; nothing is dropped. The
-  `collection_whole_table_drops_total` why `whole_record` is gone.
+  `collection_whole_table_drops_total` why `whole_record` is gone. The table is left behind, never current past a
+  change it did not apply: the catch-up holds the mark before the record and the registry is behind on it
+  (`whole_record_refused`, a new `BEHIND_REASONS` key; `collection_epoch_behind_total`), so a copy follower says
+  BEHIND and keeps its stamp (its as-of). It ends at a restart that takes the mark at the head.
 - A copy follower refuses a partition no key leads, counted (`copy_follower_unkeyed_partition_refused_total{table}`)
-  and logged at ERROR; it reads nothing. The `copy_follower_whole_reads_total` why `legacy_whole_record` is gone, with
+  and logged at ERROR; it reads nothing. The follower then says the table behind (`unkeyed_partition_refused`) and
+  keeps its stamp until a whole read of the table (an operator's reset) covers the change, or a restart. The `copy_follower_whole_reads_total` why `legacy_whole_record` is gone, with
   `CopyFollower._stage_legacy_whole_record`, the follower's and the shared copy's `rolling_upgrade` applies
   (`DuckDBBackend.apply_staged`, `SharedCopyStages.apply_staged`; `WholeKind` loses `rolling_upgrade`) and the
   checkpoint's `_batches_rolling_upgrade`.
@@ -48,7 +52,8 @@ names key prefixes from 0.95.0). From 0.98.0:
   `schema_change` read (its declared shape, which its digest carries, changed), no longer `rolling_upgrade`.
 
 **Consumers:** nothing to change for a 0.97.x peer. A replay or dashboard reading the removed `whole_record` /
-`legacy_whole_record` labels reads the two new refusal counters instead; any non-zero is a writer older than 0.97.0.
+`legacy_whole_record` labels reads the two new refusal counters instead; any non-zero is a writer older than 0.97.0, and
+the follower stays behind (late, never wrong) until it is answered as above.
 
 ### search: a fetched body's fingerprints and content decoding run in the host's workers, not on the loop
 
@@ -61,11 +66,23 @@ reader reads) by one `threetears.search.received.body_sha256` job in the host's 
 `threetears.search.received.received_body` job fingerprints and decodes them, under the same cap and piece bound as
 before (a decompression bomb is still refused at the cap, holding little more). A redirect's body is read to its end
 under the cap and counted, no longer fingerprinted or decoded. `PageWorkers` moved to `threetears.search.workers`
-(still importable from `threetears.search.extract`). A host that passes no workers runs all of this on its own
-thread, as before.
+(still importable from `threetears.search.extract`). A host that passes no workers runs all of this on the event loop's
+thread, in the call itself. Still on the loop whatever the workers: `web_answer` builds a bare `StandaloneTransport()`
+and reads only `.stream()`, whose chunks httpx content-decodes on the loop (nothing is fingerprinted there); and the
+provider adapters parse their answers' JSON on the loop (`decode_results_payload`, Brave Answers' stream events), as
+does a search adapter's `request()` through a transport given no workers, whose body is fingerprinted and inflated on
+the loop too.
 
 **Consumers:** pass the pool you give `extract(..., workers=...)` to `StandaloneTransport(..., workers=...)` too. A
 host that calls `page_article` or `page_written` directly unpacks one more value (the digest).
+
+### search: the extract extra bounds trafilatura below 3, and `page_read.ARTICLE_OPTIONS` is read-only
+
+**Changed.** `page_read` reads a page's title through `trafilatura.metadata`'s `examine_meta`, `extract_meta_json`,
+`extract_title`, `extract_url` and `Document.clean_and_trim`, none in trafilatura's `__all__`: the `extract` extra now
+asks `trafilatura>=2.0.0,<3`, and `packages/search/tests/test_trafilatura_internals.py` fails by name when a release
+within it drops or reshapes one. `page_read.ARTICLE_OPTIONS` is a `types.MappingProxyType` (was a `dict`): a host that
+read it changes nothing; one that changed it in place gets a `TypeError`.
 
 ### search, agent-tools: each fetch records what it received, and what made it text (#1469)
 

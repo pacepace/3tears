@@ -437,9 +437,7 @@ def _own_holds(
     def measure() -> list[_TimedLoop]:
         builds = []
         for index in range(_BUILDS):
-            clock = _UnitClock(
-                _SLOW_UNIT if index in slow_in else None, _SLOW_UNIT if index in collect_in else None
-            )
+            clock = _UnitClock(_SLOW_UNIT if index in slow_in else None, _SLOW_UNIT if index in collect_in else None)
             clock.install(monkeypatch, looked, handed)
             loop = _TimedLoop(clock)
             gc.callbacks.append(clock.collection)
