@@ -956,3 +956,12 @@ while `test_the_workspace_declares_an_honest_version` and `test_the_check_reads_
 both failing on the merge-base because the evals line has not taken develop's v0.98.0, the owner: "Yes those fails are
 normal... please continue". It covers those two failures only, until the evals line takes v0.98.0; any other red still
 stops the commit and the tag.
+
+**2026-12-18 (the report writer's paid check is a judgment call, not a file list).** Discodon asked 3tears-evals to
+declare the report writer's file set, so its Stage 5 would buy the paid analysis-gen check only when those files change
+between pins. The writer's static import closure is 493 of the 509 `.py` files in evals, and it also reads the analyst
+skill's `.md` files, so no narrower list is a fact. Asked whether the trigger should instead be a runbook step (the
+release agent reads the evals diff between pins and judges whether it changes what the writer sees or how it writes,
+records the call and a one-line reason in the release notes, and the check also runs on a fixed backstop schedule),
+the owner: "Yeah, I think that's right. Let's try it. The cost of being wrong is low." 3tears-evals declares no
+writer file set; the step and its backstop live in Discodon's runbook.
