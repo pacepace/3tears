@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### tests: the Arrow copy's lock test judges the build's own work, not the host's time charged to it
+
+**Fixed** (CI, main into develop, 2026-12-17). Nothing for a caller to change.
+
+- `test_the_build_holds_the_lock_under_1_ms_between_turns` failed once in 87 runs on brooks-nas: three stretches of
+  1.2-1.8 ms in one build. The build was not slow. On that runner, 100 builds: a step converting 128 values took
+  0.029 ms at the median and 0.097 ms at p999, and once 1.1 ms with no garbage collection and no page fault in it.
+  That was the host's time, counted on the build thread's CPU clock.
+- The test now builds the same rows three times and counts each step at its lowest of the three. Code that is slow is
+  slow every time and still fails, as a new red case shows; a one-off interruption on one build does not. The 1 ms
+  bound is unchanged.
+
 ## v0.97.1 -- 2026-12-17
 
 ### nats: a change log read cut before its consumer answers says it ended early
