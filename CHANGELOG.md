@@ -22,6 +22,29 @@ for a caller to change.
   its table: those pages were counted twice (the same repro: 131.8 MB of overhead beside 10.2 MB of tables in 1 MB of
   database files). The overhead is now the store's files' bytes less its declared tables' pages.
 
+### evals: a claim criterion can send undoubted claims no case evidence cites to the web check (#1587)
+
+**Added**, opt-in. A world claim that no case evidence cites and that the judge did not doubt read `unverifiable`
+and was never searched, so a no-key arm stayed undecided on most of its true claims. A criterion's web budget can now
+opt in with `WebBudget.nominate = "uncited"` (the default, `"doubted"`, keeps today's behaviour):
+
+- The claims the judge doubts still take the budget first, spread across the cell's units as before. What is left of
+  `max_checked_per_cell` then goes to every other claim no case evidence cites, spread the same way. A claim that case
+  evidence cites, for or against, is never searched.
+- Such a claim is graded by the web as a doubted one is (`true_ungrounded`, `contradicted` or `unverifiable`) and
+  stored with `GradedClaim.nominated_by = "criterion"` (`"judge"` still means the judge doubted it). Readings are
+  unchanged in formula and count it as any nominated claim: `web_checked`, `web_skipped` and `web_units` include it.
+- **Cost:** more searches and web calls per cell, up to the cap you already set. The cell's reserved worst case is the
+  same either way, since it was always `max_checked_per_cell` checks.
+- **Fingerprint:** an opted-in criterion grades under a new fingerprint, so its cells never pool with runs graded
+  before the switch. A criterion that does not opt in keeps its fingerprint, and its documents are byte for byte as
+  before. Re-grades over stored checks, repeats and a finished lost web step nominate as the first grade did.
+
+**For hosts:** schema core 15.39 and durable 17.22. A build before them keeps the new template field and refuses to
+launch the criterion by name. It also refuses, by name (`nominated_by`), a trace graded under `"uncited"`, so deploy
+this build everywhere before you opt in, and do not roll back past it once you have. Traces from criteria that do not
+opt in read under older builds as before. If you match `nominated_by` exhaustively, add `"criterion"`.
+
 ### evals: seven faults that hung a save, lost paid answers or raised false alerts
 
 **Fixed.** Nothing a host must change.

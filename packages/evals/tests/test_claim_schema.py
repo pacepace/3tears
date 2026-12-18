@@ -647,6 +647,22 @@ def test_scope_is_world_or_session_and_a_session_claim_is_graded_by_no_truth_ste
         pytest.param({"nominated_by": "judge"}, "did not suspect", id="nominated-unsuspected"),
         pytest.param({"nominated_by": "run", "suspect": True}, "literal_error", id="run-pages-never-nominate"),
         pytest.param(
+            {"nominated_by": "criterion", "verdict": "unverifiable", "graded_against": None},
+            "nominated by the criterion",
+            id="criterion-nominates-a-cited-claim",
+        ),
+        pytest.param(
+            {
+                "nominated_by": "criterion",
+                "suspect": True,
+                "truth_citations": (),
+                "verdict": "unverifiable",
+                "graded_against": None,
+            },
+            "nominated by the criterion",
+            id="criterion-nominates-a-doubted-claim",
+        ),
+        pytest.param(
             {"ground_citations": (ClaimCitation(ref="S1", stance="contradicts"),)},
             "only supports",
             id="ground-contradicts",
@@ -659,6 +675,24 @@ def test_scope_is_world_or_session_and_a_session_claim_is_graded_by_no_truth_ste
 def test_a_world_claim_s_verdict_is_what_its_evidence_gives(changes: dict[str, Any], refusal: str) -> None:
     with pytest.raises(ValidationError, match=refusal):
         _world_claim(**changes)
+
+
+#: A claim no case evidence cites, checked true on the web: what both nominations store but ``suspect``.
+_WEB_DECIDED: dict[str, Any] = {
+    "truth_citations": (),
+    "verdict": "true_ungrounded",
+    "graded_against": "web",
+    "web": "checked",
+}
+
+
+def test_a_criterions_nomination_of_an_undoubted_uncited_claim_reads_and_a_judges_stored_one_still_does() -> None:
+    criterion = _world_claim(**_WEB_DECIDED, nominated_by="criterion")
+    assert (criterion.nominated_by, criterion.suspect, criterion.verdict) == ("criterion", False, "true_ungrounded")
+    stored = _world_claim(**_WEB_DECIDED, nominated_by="judge", suspect=True).model_dump(mode="json")
+    assert GradedClaim.model_validate(stored).nominated_by == "judge", "a grade stored before the value reads as it did"
+    with pytest.raises(ValidationError, match="did not suspect"):
+        _world_claim(**_WEB_DECIDED, nominated_by="judge")
 
 
 #: A claim the ground step left unresolved: what it stores beside reading not grounded.
