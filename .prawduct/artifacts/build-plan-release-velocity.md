@@ -95,7 +95,7 @@ the releaser opens the PR with `scripts/release-followup.sh <tag>` from their ow
 - **Description:** a generic `records-hook` in `threetears-release`, run inside the bump's all-or-nothing
   transaction. 3tears' hook (`packages/evals/scripts/release_records.py`) rolls `MIGRATIONS.toml` and the judge
   pins; `verify` runs its `check`.
-- **Depends on:** 01 (same files in `release/bump.py`)
+- **Depends on:** 01 (both change `packages/enforcement/src/threetears/enforcement/release/bump.py`)
 - **Acceptance criteria:** C2-a..C2-e in "Detailed design" below
 - **Done when:**
   1. Acceptance criteria met and the named tests pass on the pool
@@ -116,6 +116,15 @@ the releaser opens the PR with `scripts/release-followup.sh <tag>` from their ow
   3. Committed
 
 ### Chunk 04: R1a, CI records a reusable pool verdict (after #1558)
+
+- **Carried from the chunk 01-03 review (rev-20261218T192606Z-0b87a6fc observations), to land in chunk 04's commit:**
+  `release-followup.sh` names a network/auth failure of `git ls-remote` as such (not "not a tag on the remote") and
+  fails on a non-numeric asset count; test `load_growth_config` with a non-`ApiGrowthConfig` name and a foreign
+  `repo_root`, and `rolled_migrations` when the version's section is not first; drop the unchecked `growth` call in
+  `test_a_patch_while_the_gate_fails_is_refused`; wrap `bump.py`'s 144-character docstring line. Observation 1 (a
+  stray untracked source file at the tag makes the state `between`) is closed by chunk 05's `growth --expect
+  release`: no release runs from this branch before chunk 05. Observation 5 (`patch` reads the working tree) is
+  accepted: it only errs toward refusing.
 
 - **Description:** see "Detailed design". Waits for #1558 to merge; then develop merges into this branch and
   `./scripts/typecheck.sh` runs on the merged tree.
