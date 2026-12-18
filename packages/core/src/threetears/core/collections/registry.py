@@ -267,10 +267,6 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
     subject="tables a process dropped whole from its caches",
     whys={
         "reset": "an operator's reset (SchemaBackedCollection.reset), here or in an epoch record naming reason='reset'",
-        # TODO(3tears 0.98.0 contract step, dated 2026-11-09): zero once no hub older than 0.96.4 is left to record one;
-        # a 0.97.0 process still drops for it (a release reads what the release before it writes, during a roll)
-        "whole_record": "an epoch record naming the whole table with no key prefix and no reason: a migration a hub "
-        "older than 0.96.4 announced mid-roll (from 0.96.4 an announcement records a reset)",
         "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
         "restored": (
             "a restored change log's record of the table (EpochChange.restored): its keys are not paged, so the "
@@ -279,6 +275,17 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
     },
     expected={"reset", "local"},
 )
+
+
+def _whole_records_refused() -> Any:
+    return counter(
+        "collection_epoch_whole_records_refused_total",
+        description=(
+            "epoch records naming the whole table with no key prefix, no partition and no reason that this process "
+            "refused: only a hub older than 3tears 0.96.4 records one, none supported from 0.98.0; nothing is dropped"
+        ),
+        label_names=("table",),
+    )
 
 
 def _tables_behind() -> Any:
@@ -2025,8 +2032,15 @@ class CollectionRegistry:
                     change.table, change.partition, reason=f"epoch {change.token} loaded a partition"
                 )
             else:
-                self.drop_table(
-                    change.table, reason=f"epoch {change.token} changed the whole table", why="whole_record"
+                # the whole table with no key prefix, no partition and no reason: a migration a hub older than 0.96.4
+                # announced. No writer of 0.97.0 or later records one (from 0.96.4 an announcement records a reset), so
+                # from 0.98.0 it is refused, loudly: never a drop, which every copy read again whole (the
+                # rolling_upgrade read and this drop stayed until 0.98.0: owner ruling 2026-12-03)
+                _whole_records_refused().labels(table=change.table).inc()
+                log.error(
+                    "an epoch record names the whole table with no reach: only a hub older than 3tears 0.96.4 records "
+                    "one, and none is supported from 0.98.0; refused, nothing dropped",
+                    extra={"extra_data": {"table": change.table, "epoch": change.token}},
                 )
             return
         batched = self._key_batch_takers(change.table)

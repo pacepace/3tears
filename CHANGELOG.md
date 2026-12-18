@@ -6,6 +6,28 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the older writers' whole-table record is refused, and its rolling_upgrade reads are gone (0.98.0 contract)
+
+**Breaking (contract step of the 2026-11-12 rolling-upgrade ruling; the reads stayed until 0.98.0 by the 2026-12-03
+ruling).** No writer of 0.97.0 or later records an epoch record naming the whole table with no key prefix, partition or
+reason (a migration's announcement records a reset from 0.96.4), nor a partition on columns no key leads (every load
+names key prefixes from 0.95.0). From 0.98.0:
+
+- `CollectionRegistry.apply_epoch_change` refuses a whole-table record naming no reach, counted
+  (`collection_epoch_whole_records_refused_total{table}`) and logged at ERROR; nothing is dropped. The
+  `collection_whole_table_drops_total` why `whole_record` is gone.
+- A copy follower refuses a partition no key leads, counted (`copy_follower_unkeyed_partition_refused_total{table}`)
+  and logged at ERROR; it reads nothing. The `copy_follower_whole_reads_total` why `legacy_whole_record` is gone, with
+  `CopyFollower._stage_legacy_whole_record`, the follower's and the shared copy's `rolling_upgrade` applies
+  (`DuckDBBackend.apply_staged`, `SharedCopyStages.apply_staged`; `WholeKind` loses `rolling_upgrade`) and the
+  checkpoint's `_batches_rolling_upgrade`.
+- A whole drop a copy hears is its own process's (a migration here), read again as a schema change.
+- A checkpoint's one-part entry of a table now kept a part per scope (`reshaped`) is written whole again under the
+  `schema_change` read (its declared shape, which its digest carries, changed), no longer `rolling_upgrade`.
+
+**Consumers:** nothing to change for a 0.97.x peer. A replay or dashboard reading the removed `whole_record` /
+`legacy_whole_record` labels reads the two new refusal counters instead; any non-zero is a writer older than 0.97.0.
+
 ### search: a fetched body's fingerprints and content decoding run in the host's workers, not on the loop
 
 **Changed:** Extract made each decoded body's SHA-256 on the caller's event loop (a 20 MB PDF is ~9 ms of it), and
