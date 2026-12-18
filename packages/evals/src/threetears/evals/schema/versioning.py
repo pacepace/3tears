@@ -759,8 +759,9 @@ CORE_SCHEMA_VERSION: int = 15
 #:   citation. A grade of every criterion that does not opt in is stored, measured and digested byte for byte as
 #:   before, and every criterion that does not opt in keeps its fingerprint; one that does takes a fingerprint of its
 #:   own, so its cells never pool with the default's. **A recorded exception to the closed-vocabulary rule**:
-#:   ``nominated_by`` is closed, so a new value is a major by the rule above, and this ships as a minor pending the
-#:   owner's ruling. A v15.38 build refuses, by name (``nominated_by``), a trace holding a claim a criterion nominated:
+#:   ``nominated_by`` is closed, so a new value is a major by the rule above, and this ships as a minor by the
+#:   owner's ruling of 2026-12-18, since a core major is a baseline reset that deletes every stored core document. A
+#:   v15.38 build refuses, by name (``nominated_by``), a trace holding a claim a criterion nominated:
 #:   the sentence below is false for such a trace, and true for every other document of this minor. A host that has
 #:   graded under ``uncited`` does not roll back past this build.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.

@@ -930,3 +930,10 @@ with `--force` while `test_api_growth_requires_a_minor_bump` is red, and the bra
 It covers that one failure, the only one in the recorded run of the fixes (74,704 passed); any other red still stops the
 push, and a blocking finding is fixed first. The 0.98.0 bump stays the maintainer's (2026-10-19), and the owner tells them
 that #1447's required check waits on it.
+
+**2026-12-18 (#1587: a new nominated_by value ships as a minor).** `GradedClaim.nominated_by` is a closed vocabulary, and
+the versioning rule makes a new member a major; a core major is a baseline reset that refuses and deletes every stored core
+document, Discodon's included. Asked whether `nominated_by="criterion"` (a claim a criterion opted in with
+`WebBudget.nominate = "uncited"` sent to the web check) ships as core minor 15.39, a bounded exception under which a 15.38
+build refuses, by name, only a trace graded under the opt-in, or as a core major, the owner: "Minor 15.39". The exception
+covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say which read it is false for.
