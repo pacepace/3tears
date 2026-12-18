@@ -437,9 +437,9 @@ async def test_start_never_waits_on_the_leases_bucket_and_beats_once_it_is_decla
         await backstop.stop(drain_seconds=0)
 
 
-async def test_a_retry_that_hangs_never_holds_a_stop_past_its_drain() -> None:
-    """Flips if a lost advance whose retry never answers (an epoch bucket that hangs) holds stop() past drain_seconds:
-    the retry is bounded, stays held, and the stop beats once more so recovery announces it."""
+async def _a_stop_behind_a_retry_that_hangs() -> float:
+    """a lost advance whose retry never answers (an epoch bucket that hangs), then ``stop(drain_seconds=0.3)`` under
+    the test's 5 s cap: the retry stays held and the stop beats once more; the seconds the stop took."""
     nats, pool, source = FakeNatsClient(), _Pool(), _Source()
     clock = _Clock()
     ledger = WriteLedger(clock=clock)
@@ -453,9 +453,24 @@ async def test_a_retry_that_hangs_never_holds_a_stop_past_its_drain() -> None:
     ledger.lost_advance(_TABLE, hangs)
     started = asyncio.get_running_loop().time()
     left = await asyncio.wait_for(backstop.stop(drain_seconds=0.3), timeout=5)
+    took = asyncio.get_running_loop().time() - started
     assert left == 1
-    assert asyncio.get_running_loop().time() - started < 2
     assert await bucket.get(key=backstop.key) is not None
+    return took
+
+
+async def test_a_retry_that_hangs_never_holds_a_stop_past_its_drain() -> None:
+    """Flips if a lost advance whose retry never answers (an epoch bucket that hangs) holds stop() for good: the
+    retry is bounded, stays held, and the stop beats once more so recovery announces it. How soon the stop returns
+    is bounded apart, in ``test_a_stop_behind_a_retry_that_hangs_returns_within_two_seconds``."""
+    await _a_stop_behind_a_retry_that_hangs()
+
+
+@pytest.mark.loop_timing
+async def test_a_stop_behind_a_retry_that_hangs_returns_within_two_seconds() -> None:
+    """the speed bound of the test above: a 0.3 s drain holds the stop under 2 s, well before the 5 s cap. A timing,
+    so it runs apart; that the stop returns at all is the test above, which every suite runs."""
+    assert await _a_stop_behind_a_retry_that_hangs() < 2
 
 
 async def test_writer_beats_tell_a_writer_gone_only_once_its_key_is_deleted_never_by_its_beat_s_age() -> None:

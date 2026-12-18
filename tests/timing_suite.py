@@ -64,7 +64,8 @@ REFUSED_TIMER = (
 
 #: what a test outside the timing suite that asserts a speed budget on a bare clock is told, given where
 REFUSED_BUDGET = (
-    "this test holds its own measured time under a multiple of another's or under a sub-second budget ({where}), "
+    "this test holds its own measured time under a multiple of another's, under a sub-second budget or under a budget "
+    "tighter than the timeout it set on the work ({where}), "
     "which a busy host breaks without the code being wrong, so it runs apart from other work: mark it "
     "@pytest.mark.loop_timing (tests/timing_suite.py), or split the bound out into a test that is"
     " (the claim's correctness stays in one that is not)"
