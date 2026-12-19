@@ -19,9 +19,11 @@ of their pages (Arrow ``nbytes``), queued behind the one applying. A change past
 alone is taken into an empty queue, so it is never refused for good.
 
 **Merges.** A change landing in a per-run table's parts (``PartRule.run_column``) makes a merge due
-(:class:`~threetears.core.collections.shared_copy.MergePolicy`). The lane runs one merge, as its own publish, before
-the next change, and keeps merging while nothing is queued until none is due: a change waits for one merge at most,
-and no merge sits between a change and the version showing it (reports' ``_merge_soon``: one merge a lock turn). A
+(:class:`~threetears.core.collections.shared_copy.MergePolicy`). The lane runs one round of the merges due, as one
+publish (``SharedCopyBackend.merge_round``: every table and scope due, bounded by ``shared_copy.MERGE_ROUND_BYTES``),
+before the next change, and keeps running rounds while nothing is queued until none is due: a change waits for one
+bounded round at most, and no merge sits between a change and the version showing it (reports' ``_merge_soon``: one
+merge a lock turn, now one round). Why rounds (prod 2026-12-19): a version a merge made 355 versions in 24 minutes. A
 merge that fails is said and counted (:meth:`ApplyLane.status`); the copy is whole without it, and the next change to
 a per-run table makes it due again.
 
@@ -215,6 +217,7 @@ class LaneStatus:
     :ivar last_error: the last failure, as text; None for none
     :ivar reloads: reloads published (not counted in ``applied``)
     :ivar settles: whole settles published (not counted in ``applied``)
+    :ivar merge_rounds: merge rounds published, a version each (``merges`` counts the merges in them)
     """
 
     queued: int
@@ -227,6 +230,7 @@ class LaneStatus:
     last_error: str | None
     reloads: int = 0
     settles: int = 0
+    merge_rounds: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +291,7 @@ class ApplyLane:
         self._applied = 0
         self._failed = 0
         self._merges = 0
+        self._merge_rounds = 0
         self._restarts = 0
         self._waits = 0
         self._last_error: str | None = None
@@ -355,6 +360,7 @@ class ApplyLane:
             last_error=self._last_error,
             reloads=self._reloads,
             settles=self._settles,
+            merge_rounds=self._merge_rounds,
         )
 
     def _room(self, nbytes: int) -> bool:
@@ -778,7 +784,7 @@ class ApplyLane:
     async def _merge_once(self) -> None:
         self._merge_turn = False
         try:
-            merged = await self._backend.merge()
+            merged = await self._backend.merge_round()
         except Exception as exc:  # prawduct:allow prawduct/broad-except -- a merge is layout: the copy is whole without it, and the next per-run change makes it due again
             if isinstance(exc, BrokenProcessPool):
                 self._restarts += 1
@@ -789,7 +795,8 @@ class ApplyLane:
         if merged is None:
             self._merge_due = False
         else:
-            self._merges += 1
+            self._merges += merged.merged
+            self._merge_rounds += 1
 
     def _fail_queued(self, error: Callable[[], BaseException]) -> None:
         """fail every queued change with an ``error()`` each (under ``_changed``; the caller wakes the waiters)."""

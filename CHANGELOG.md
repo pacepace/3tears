@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy's merges publish a round at a time, one version for every merge due
+
+**Added.** `SharedCopyBackend.merge_round() -> MergeRound | None` (`version`, `merges`, `written_bytes`, `merged`),
+`MERGE_ROUND_BYTES` (64 MiB) and `SharedCopyBackend(merge_round_bytes=)`; `LaneStatus.merge_rounds`.
+
+- core: the apply lane published each tier merge as a version of its own: one table's one scope, 10 run parts into 1.
+  On prod (2026-12-19, reports) that made 355 shared versions in 24 minutes, 9 a second at peaks, and the store held
+  6.84 of its 8 GiB while the superseded versions waited to be let go. The lane's merge turn now runs
+  `merge_round`: every merge due (re-cuts, scopes over the tier bound, the policy's tier merges of every table and
+  scope, packings, in the order a lone merge took them) in one worker job, published as one version that writes only
+  the merged parts and links every other part from its base. A round takes its first merge whatever it reads, then
+  more only while the held parts they read stay within `merge_round_bytes`, so a change queued behind a round waits
+  for one bounded round. `merge()` is a round of one, as before. `LaneStatus.merges` counts the merges (groups
+  merged), `merge_rounds` the versions.
+
 ### core, epoch: a takeover judges its copy by the table's newest data record
 
 **Changed.** `LogHead` (``threetears.core.collections.writer_drops``) gains `current_data(table_name) -> str` and is

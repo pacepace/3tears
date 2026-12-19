@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from threetears.core.collections.copy_parts import PartRule
-from threetears.core.collections.shared_copy import ROWS, AppliedTables, ChangePage, DerivedPages, LetGoRows
+from threetears.core.collections.shared_copy import ROWS, AppliedTables, ByCount, ChangePage, DerivedPages, LetGoRows
 
 #: the derived table: each state's votes, from the results' parts a change leaves
 TOTALS = "totals"
@@ -1028,3 +1028,38 @@ class CountsByItems:
         rows = applied.rows.get("items")
         items = [] if rows is None else rows["item"].to_pylist()
         return DerivedPages(counts={f"c{item}": 1 for item in items})
+
+
+@dataclass(frozen=True, slots=True)
+class MergesWhile:
+    """a merge policy merging by count (``ByCount``) that, while a file exists, fails in the worker (``fail``) or holds
+    the merge there until the file is gone (60 s at most): a merge round failing, or running as long as a test wants.
+
+    :ivar path: the file
+    :ivar fail: fail, rather than hold
+    """
+
+    path: str
+    fail: bool = False
+
+    def due(
+        self, rule: PartRule, parts: Sequence[tuple[int, int, int, str]], runs: pa.Table | None
+    ) -> tuple[int, Sequence[str]] | None:
+        """``ByCount``'s merge due, failing or held while the file exists.
+
+        :param rule: the table's rule
+        :ptype rule: PartRule
+        :param parts: one scope's parts, by first run
+        :ptype parts: Sequence[tuple[int, int, int, str]]
+        :param runs: the scope's held runs (not read)
+        :ptype runs: pa.Table | None
+        :return: the level and the group, or None
+        :rtype: tuple[int, Sequence[str]] | None
+        :raises RuntimeError: while the file exists, with ``fail``
+        """
+        if self.fail and os.path.exists(self.path):
+            raise RuntimeError(f"a merge failing while {self.path} exists")
+        deadline = time.monotonic() + 60
+        while not self.fail and os.path.exists(self.path) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return ByCount().due(rule, parts, runs)
