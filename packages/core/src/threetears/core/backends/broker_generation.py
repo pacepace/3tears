@@ -1416,6 +1416,24 @@ class _VouchedGenerationReader(Protocol):
         ...
 
 
+@runtime_checkable
+class _DataGenerationReader(Protocol):
+    """a :class:`GenerationReader` that can also say a table's newest data record (a log holding quiet-time cleanup's
+    records). :class:`threetears.epoch.EpochGenerationReader` is the platform's.
+    """
+
+    async def read_data(self, table_name: str) -> str | None:
+        """the table's newest record that is not quiet-time cleanup's, or ``None`` when the store holds no log.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the token, or ``None``
+        :rtype: str | None
+        :raises GenerationUnavailableError: when the generation cannot be read
+        """
+        ...
+
+
 class BrokerGenerationSource:
     """a pod's generation source: the broker advances, the pod is told what it wrote.
 
@@ -1488,6 +1506,33 @@ class BrokerGenerationSource:
         if not isinstance(self._reader, _VouchedGenerationReader):
             return await self.current(table_name)
         token = await self._reader.read_vouched(table_name)
+        if token is None:
+            raise GenerationUnavailableError(
+                f"no write generation exists yet for {table_name!r}, and a pod cannot mint one"
+            )
+        return token
+
+    async def current_data(self, table_name: str) -> str:
+        """the table's newest record that is not quiet-time cleanup's, as the epoch bucket holds it: what a copy's data
+        mark is judged against (``threetears.core.collections.writer_drops.LogHead.current_data``; why there).
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the token
+        :rtype: str
+        :raises GenerationUnavailableError: as :meth:`current`, and when the reader cannot say a data record (never
+            the newest record of any kind in its place: a cleanup record past a copy's mark held it behind for ever)
+        """
+        if self._reader is None:
+            raise GenerationUnavailableError(
+                f"this pod reads no write generation for {table_name!r}: its generation source has no reader"
+            )
+        if not isinstance(self._reader, _DataGenerationReader):
+            raise GenerationUnavailableError(
+                f"this pod's generation reader ({type(self._reader).__name__}) cannot say {table_name!r}'s newest data "
+                "record (read_data): give the source a threetears.epoch.EpochGenerationReader"
+            )
+        token = await self._reader.read_data(table_name)
         if token is None:
             raise GenerationUnavailableError(
                 f"no write generation exists yet for {table_name!r}, and a pod cannot mint one"

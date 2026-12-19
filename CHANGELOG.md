@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: a takeover judges its copy by the table's newest data record
+
+**Changed.** `LogHead` (``threetears.core.collections.writer_drops``) gains `current_data(table_name) -> str` and is
+runtime-checkable; a head handed to `WriterDrops` must have it. `EpochGenerationSource.current_data`,
+`EpochGenerationSource.read_data` / `EpochGenerationReader.read_data` and `BrokerGenerationSource.current_data` are new.
+
+- core: `WriterDrops` read the takeover head as the table's newest record of any kind (`current`), but a copy's mark is
+  its newest data record (`GenerationMarks.held_at`), which quiet-time cleanup's records never move. Once a quiet
+  table's newest record was cleanup's, every writer taking the lease judged every state behind for ever (prod
+  2026-12-19, lsf_county_projections: a history load stalled 8 hours, 35 states behind). It now reads `current_data`:
+  the table's newest record that is not cleanup's, from the same one keyed get a key `current` makes. A consumer that
+  compares a copy's mark with the head itself (reports' `CountyDrops`) calls `current_data` the same way.
+- core: `BrokerGenerationSource.current_data` refuses (`GenerationUnavailableError`) a reader with no `read_data`,
+  never answering the newest record in its place.
+
 ## v0.98.0 -- 2026-12-18
 
 ### tests: the timing guard refuses a seconds-scale bound tighter than the timeout on the work it timed
