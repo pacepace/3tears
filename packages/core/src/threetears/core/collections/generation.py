@@ -604,7 +604,11 @@ class GenerationMarks:
         **Why every reader stays right.** Nothing of the table lies between this and :meth:`recorded` (each move
         past it either applied a record, which becomes this, or was vouched by the log as holding none of the table),
         so "the copy holds every change of the table up to token T" reads the same against either, for every T that
-        is a record of the table: a cut's listing, a noted commit, a takeover head.
+        is a DATA record of the table: a cut's listing, a noted commit, a takeover head read as the table's newest
+        data record (``LogHead.current_data``). Not for a quiet-time cleanup record: it only vouches, so this never
+        moves to it, and a head that is the table's newest record of any kind can sit past this for ever on a quiet
+        table (prod 2026-12-19: a takeover judged every state behind for 8 hours; the fold's run-27 precedent,
+        ``newest_data_epochs``).
 
         :param table_name: the table
         :ptype table_name: str

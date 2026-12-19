@@ -576,6 +576,23 @@ _MAX_VERSION_FILES: Final = 512
 #: the rows it maps, never a newer one. Moved from reports (``follower_parts.MARK_TABLE``)
 MARK_TABLE: Final = "__staged_mark__"
 
+#: the held parts' bytes one merge round reads, its first merge's included (:meth:`SharedCopyBackend.merge_round`): every
+#: merge due is published in one version (prod 2026-12-19: a version a merge made 355 versions in 24 minutes), and a
+#: change queued behind the round waits for it, so a round takes its first merge as a lone merge was taken, then more
+#: only while their parts stay within this. **Why 64 MiB**: a tier merge streams its mapped parts a batch at a time
+#: (:func:`_merged_in_order`), so the bound is on time, not memory; 89 merge jobs of ``lsf_projections`` tiers took
+#: 4.5 s on brooks-nas (2026-12-14, ``_sliced_batches``), about 50 ms a merge. A round's extra wait at night size is
+#: not yet measured: each round's ``seconds`` and ``written_bytes`` are on its ``copy merge`` log line, to judge it
+#: and this bound on dev (``SharedCopyBackend(merge_round_bytes=)`` sets it)
+_MERGE_ROUND_BYTES: Final = 64 << 20
+
+#: the merges one merge round takes at most, beside :data:`_MERGE_ROUND_BYTES` (boundary review of #1605): many tiny
+#: merges due (a state a table, each a few KiB) pass no byte bound, and a change queued behind the round waits for each
+#: of them. **Why 16** (a judgement, like the bytes): at the ~50 ms a merge measured above, a round of 16 is under a
+#: second, a small factor of the one merge a change waited for before rounds, and a night's 355 merges in 24 minutes
+#: become about 23 versions, not 355. Each round's ``merges`` and ``seconds`` are on its ``copy merge`` log line
+_MERGE_ROUND_MOST: Final = 16
+
 #: how many neighbouring parts of one level :class:`ByCount` merges into one of the next. Moved from reports
 #: (``follower_parts.FAN_OUT``): a scope of N runs holds about ``FAN_OUT * log10(N)`` parts and each row is rewritten
 #: once a level, ``copy_parts.TIER_LIMIT`` at most whatever the policy
@@ -1357,6 +1374,29 @@ class Merged:
     superseded: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _MergeRound:
+    """one round of the merges due, published as one version (:meth:`SharedCopyBackend.merge_round`).
+
+    :ivar version: the version published
+    :ivar merges: each merge in it (their ``version`` the round's): one a table and kind (a re-cut, a bound merge, the
+        policy's tier merges of its scopes, a packing)
+    :ivar written_bytes: the bytes the round wrote: its merged parts' files and packs indexes, nothing else
+    :ivar merged: the merges in it: each group of parts merged into one (a re-cut and a packing one each)
+    :ivar left: the (table, scope) pairs the next round looks at (:meth:`SharedCopyBackend.merge_round`'s ``scopes``):
+        those its bound left due, those it did not look at, and the scopes whose parts it rewrote
+    :ivar run_rows: the rows the runs' times read (:class:`RunTimes`): the parts of the scopes looked at alone.
+        Counted, never timed: a round's cost is asserted by it
+    """
+
+    version: str
+    merges: tuple[Merged, ...]
+    written_bytes: int
+    merged: int
+    left: frozenset[tuple[str, str]] = frozenset()
+    run_rows: int = 0
+
+
 class ReloadStale(LookupError):
     """a per-scope reload staged under a table's rule that is not its rule now (the table crossed the size floor).
     No longer raised: such a reload is re-cut under the rule now; kept for callers that name it."""
@@ -1545,6 +1585,14 @@ class _MergePlan:
     run_times: RunTimes | None = None
     #: tables never packed (:attr:`ApplyPlan.unpacked`): the packing pass leaves their parts as they are
     unpacked: frozenset[str] = frozenset()
+    #: the round's merges at most (:class:`_Round`); 0 for no count bound
+    most: int = 0
+    #: the held parts' bytes a round's merges read, its first merge taken whatever it reads (:data:`_MERGE_ROUND_BYTES`)
+    round_bytes: int = 0
+    #: the (table, part name) pairs the round looks at for the policy's tier merges (:meth:`SharedCopyBackend.
+    #: merge_scopes`: a per-run table's parts, or a :class:`RunTimes` table's, each a scope's or a pack's); None for
+    #: every scope of every per-run table (a cold start)
+    scopes: frozenset[tuple[str, str]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1587,6 +1635,10 @@ class _MergeOutcome:
     reordered: int = 0
     reordered_rows: int = 0
     superseded: int = 0
+    #: the bytes it wrote (its parts' files and its packs index's)
+    written_bytes: int = 0
+    #: the merges in it: each group of parts merged into one (a re-cut and a packing one each)
+    merged: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -7061,18 +7113,59 @@ def _with_computed(
 # -- the runs' times a merge policy sees ---------------------------------------------------------------------------
 
 
-def _run_times(files: Mapping[str, Any], spec: RunTimes | None) -> Mapping[str, pa.Table] | None:
-    """each scope's held runs as a version's :class:`RunTimes` table holds them, by the scope's part name; None for no
-    such table named. Its parts mapped, the columns read in Arrow."""
+def _run_times(
+    files: Mapping[str, Any], spec: RunTimes | None, rules: Mapping[str, PartRule], scopes: Collection[str] | None
+) -> tuple[Mapping[str, pa.Table] | None, int]:
+    """the held runs of each of ``scopes`` (scope part names; None for every scope, a cold start's) as a version's
+    :class:`RunTimes` table holds them, by the scope's part name, and the rows read; None for no such table named.
+
+    **By the scope key** (2026-12-19, the owner's ruling): a round looks only at the scopes a change touched since the
+    last round and those its bound left due (:meth:`SharedCopyBackend.merge_round`), so only their runs are read: a
+    table split by the runs' scope column holds a scope's rows in its own part, or in the pack its packs index names,
+    and only those parts are mapped, then cut to the scopes asked. Before, every part was mapped for each merge (reports'
+    ``lsf_held_runs``, ~31k rows by a night's end, for a change to one state). A table not split by the scope column
+    is one part, read as it is (no other key holds a scope's rows).
+
+    :param files: the version's files
+    :ptype files: Mapping[str, Any]
+    :param spec: where the runs' times are held; None for nowhere
+    :ptype spec: RunTimes | None
+    :param rules: the copy's rules
+    :ptype rules: Mapping[str, PartRule]
+    :param scopes: the scopes looked at; None for every one
+    :ptype scopes: Collection[str] | None
+    :return: each scope's runs (:data:`RUNS_SCHEMA`), and the rows of the parts mapped
+    :rtype: tuple[Mapping[str, pa.Table] | None, int]
+    """
     if spec is None:
-        return None
+        return None, 0
     held = _parts_of(files, spec.table)
-    if not held:
-        return EMPTY
+    if not held or (scopes is not None and not scopes):
+        return EMPTY, 0
+    rule = rules.get(spec.table)
+    keyed = scopes is not None and rule is not None and rule.split and rule.scope_column == spec.scope_column
+    if keyed:
+        assert scopes is not None
+        asked = frozenset(scopes)
+        index = _index_of(files, spec.table)
+        packed = index.filter(pc.is_in(index[_INDEX_SCOPE], value_set=pa.array(sorted(asked), pa.string())))
+        names = sorted(
+            {part for part in held if _scope_part(part) in asked}
+            | {str(pack) for pack in pc.unique(packed[_INDEX_PACK]).to_pylist()}
+        )
+        paths = [held[name] for name in names if name in held]
+    else:
+        paths = [path for _, path in sorted(held.items())]
     columns = [spec.scope_column, spec.run_column, spec.time_column]
     if spec.model_column is not None:
         columns.append(spec.model_column)
-    return _runs_by_scope(pa.concat_tables([_map(path).select(columns) for _, path in sorted(held.items())]), spec)
+    rows = pa.concat_tables([_map(path).select(columns) for path in paths]) if paths else None
+    if rows is None:
+        return EMPTY, 0
+    found = _runs_by_scope(rows, spec)
+    if scopes is not None:
+        found = frozen((scope, runs) for scope, runs in found.items() if scope in scopes)
+    return found, rows.num_rows
 
 
 def _runs_by_scope(rows: pa.Table, spec: RunTimes) -> Mapping[str, pa.Table]:
@@ -8386,48 +8479,112 @@ def _level(part: str) -> int:
     return 0 if tier_scope(part) is not None else -1
 
 
-def _recut(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -> _MergeOutcome | None:
-    """the first per-run table held in another shape than its rule names (it crossed ``copy_parts.TIER_FLOOR_BYTES``
-    as a reload or a publish landed, its rule tiered after), cut afresh in its rule's shape as a publish of its own,
-    so no change of the night pays for it (reports' change-cost night: the first LSF run after a start rewrote all
-    91,233 ``lsf_projections`` rows, 2026-11-28). Its rows mapped once and cut as a whole change's, into the parts the
-    shared planner cuts (:func:`_whole_tiers`); None when every table is in its shape. A table with packs or a locator
-    is left to its next change (none is per-run).
+@dataclass(slots=True)
+class _Round:
+    """one merge job's round: the job's one write step, the merges it took and the held parts' bytes they read, and
+    the names its results are written as. Made and dropped inside :func:`_merge_job` (a few ints, never shared).
 
-    :param context: the job's version and result slot
-    :ptype context: JobContext
+    **Why a round** (prod, 2026-12-19, reports' pod log): each merge published as a version of its own made 355
+    versions in 24 minutes, 9 a second at peaks (``lsf_projections`` 153, ``lsf_needle_rows`` 153, a merge a state and
+    a table), and the store held 6.84 of its 8 GiB while the superseded versions waited to be let go. A version shares
+    every part it did not write, so its cost is the count (manifests, pin and reader moves, the let-go backlog); a
+    round publishes every merge due in one.
+
+    **The bound** (:attr:`most`, :attr:`max_bytes`): a change queued behind a round waits for it whole, so a round
+    takes its first merge, as a merge did before, and then merges only while the held parts they read stay within
+    ``max_bytes`` (:data:`_MERGE_ROUND_BYTES`). Merges stream their mapped parts a batch at a time
+    (:func:`_merged_in_order`), so the worker's private memory is one merge's, whatever the round; the round's files
+    wait in its result until its publish, as each merge's would have waited in the version after it.
+
+    :ivar step: the job's write step
+    :ivar most: merges at most; 0 for no count bound (:meth:`SharedCopyBackend.merge` takes 1)
+    :ivar max_bytes: the held parts' bytes the round's merges may read, the first's included (the first is taken
+        whatever it reads)
+    :ivar taken: the held parts' bytes the merges taken read
+    :ivar merges: the merges taken
+    :ivar names: the result names given
+    :ivar full: no more merges are taken
+    """
+
+    step: WriteStep
+    most: int
+    max_bytes: int
+    taken: int = 0
+    merges: int = 0
+    names: int = 0
+    full: bool = False
+
+    def take(self, nbytes: int) -> bool:
+        """whether a merge reading ``nbytes`` of held parts is taken into the round; the first always is, and once
+        one is refused none is (a round never skips ahead to a smaller merge after a bigger due one).
+
+        :param nbytes: the held parts' bytes it reads
+        :ptype nbytes: int
+        :return: whether it is taken
+        :rtype: bool
+        """
+        if self.full:
+            return False
+        if self.merges and ((self.most and self.merges >= self.most) or self.taken + nbytes > self.max_bytes):
+            self.full = True
+            return False
+        self.taken += nbytes
+        self.merges += 1
+        return True
+
+    def name(self, prefix: str = "m") -> str:
+        """a result name not given before in this round."""
+        self.names += 1
+        return f"{prefix}{self.names - 1}"
+
+
+def _recut(budget: _Round, plan: _MergePlan, files: Mapping[str, Any], table: str) -> _MergeOutcome | None:
+    """a per-run table held in another shape than its rule names (it crossed ``copy_parts.TIER_FLOOR_BYTES`` as a
+    reload or a publish landed, its rule tiered after), cut afresh in its rule's shape, so no change of the night pays
+    for it (reports' change-cost night: the first LSF run after a start rewrote all 91,233 ``lsf_projections`` rows,
+    2026-11-28). Its rows mapped once and cut as a whole change's, into the parts the shared planner cuts
+    (:func:`_whole_tiers`); None when it is in its shape, or the round has no room for it. A table with packs or a
+    locator is left to its next change (none is per-run).
+
+    :param budget: the round
+    :ptype budget: _Round
     :param plan: the tables' rules and the merge policy
     :ptype plan: _MergePlan
     :param files: the version's files
     :ptype files: Mapping[str, Any]
-    :return: what it wrote; None when none is due
+    :param table: the table
+    :ptype table: str
+    :return: what it wrote; None when none is due or taken
     :rtype: _MergeOutcome | None
     """
-    if not isinstance(context.result, (PiecedSlot, SegmentSlot)):
-        raise ValueError("a re-cut writes into a result slot")
+    rule = frozen(plan.rules)[table]
+    held = _parts_of(files, table)
+    if rule.run_column is None or rule.locator is not None or any(is_pack(part) for part in held):
+        return None
+    if not _misshapen(rule, held):
+        return None
+    if not budget.take(sum(files[file_name(table, part)].nbytes for part in held)):
+        return None
     schemas = frozen(plan.schemas)
-    for table, rule in sorted(plan.rules):
-        held = _parts_of(files, table)
-        if rule.run_column is None or rule.locator is not None or any(is_pack(part) for part in held):
-            continue
-        if not _misshapen(rule, held):
-            continue
-        rows = pa.concat_tables([_map(path, schemas[table]) for _, path in sorted(held.items())])
-        cut = _cut(rule, rows, (), True)
-        written: list[tuple[str, str]] = []
-        superseded = 0
-        with context.result.writing() as step:
-            for at, (part, part_rows) in enumerate(cut.items()):
-                # each part's rows in the held parts' order (a part's rows a slice of them): a key named twice keeps
-                # its newest, a null is refused (_in_order_once); its run list in its footer (_with_runs)
-                ordered, gone = _in_order_once(part_rows, rule.key, table, part)
-                superseded += gone
-                step({f"m{at}": stamped(_with_runs(ordered, rule.run_column, None), None)})
-                written.append((part, f"m{at}"))
-        return _MergeOutcome(
-            table=table, written=tuple(written), dropped=tuple(sorted(set(held) - set(cut))), superseded=superseded
-        )
-    return None
+    rows = pa.concat_tables([_map(path, schemas[table]) for _, path in sorted(held.items())])
+    cut = _cut(rule, rows, (), True)
+    written: list[tuple[str, str]] = []
+    superseded = wrote = 0
+    for part, part_rows in cut.items():
+        # each part's rows in the held parts' order (a part's rows a slice of them): a key named twice keeps its
+        # newest, a null is refused (_in_order_once); its run list in its footer (_with_runs)
+        ordered, gone = _in_order_once(part_rows, rule.key, table, part)
+        superseded += gone
+        name = budget.name()
+        wrote += budget.step({name: stamped(_with_runs(ordered, rule.run_column, None), None)})
+        written.append((part, name))
+    return _MergeOutcome(
+        table=table,
+        written=tuple(written),
+        dropped=tuple(sorted(set(held) - set(cut))),
+        superseded=superseded,
+        written_bytes=wrote,
+    )
 
 
 def _bound_due(
@@ -8460,166 +8617,309 @@ def _bound_due(
     return group
 
 
-def _bound_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -> _MergeOutcome | None:
+def _bound_job(budget: _Round, plan: _MergePlan, files: Mapping[str, Any], table: str) -> _MergeOutcome | None:
     """the merge that brings a per-run table's scopes back under ``copy_parts.TIER_MERGE_AT`` tiers, whatever its
-    merge policy: every such scope of the first table holding one, each its group (:func:`_bound_due`) merged into one
-    tier one level above its highest, the group's rows copied once from their mapped files
-    in key order (:func:`_merged_in_order`), as one publish. None when no scope is over the mark.
+    merge policy: every such scope of the table, each its group (:func:`_bound_due`) merged into one tier one level
+    above its highest, the group's rows copied once from their mapped files in key order (:func:`_merged_in_order`),
+    as one merge of the round. None when no scope is over the mark, or the round has no room for it.
 
     **Why** (Pace, 2026-11-29): a policy merging none of a scope's runs (reports' merge by age, inside its window) left
     the copy a part a run; a change past ``copy_parts.TIER_LIMIT`` lands its runs in a held tier, and this merge, on
     the copy's own clock (the lane's turn after a change), is what keeps a scope under the limit, so no change pays it.
 
-    :param context: the job's version and result slot
-    :ptype context: JobContext
+    :param budget: the round
+    :ptype budget: _Round
     :param plan: the tables' rules
     :ptype plan: _MergePlan
     :param files: the version's files
     :ptype files: Mapping[str, Any]
-    :return: what it wrote; None when none is due
+    :param table: the table
+    :ptype table: str
+    :return: what it wrote; None when none is due or taken
     :rtype: _MergeOutcome | None
     """
-    if context.version is None or not isinstance(context.result, (PiecedSlot, SegmentSlot)):
-        raise ValueError("a merge reads a version and writes into a result slot")
-    for table, rule in sorted(plan.rules):
-        if rule.run_column is None or not rule.split:
-            continue
-        held = _parts_of(files, table)
-        sizes = frozen((part, files[file_name(table, part)].nbytes) for part in held)
-        by_scope = _tiers(table, held)
-        groups = [
-            group for scope, tiers in sorted(by_scope.items()) if (group := _bound_due(rule, scope, tiers, sizes))
-        ]
-        if not groups:
-            continue
-        written: list[tuple[str, str]] = []
-        compared = reordered = reordered_rows = superseded = 0
-        with context.result.writing() as step:
-            extents = frozen((name, (first, last)) for tiers in by_scope.values() for first, last, name in tiers)
-            for at, group in enumerate(groups):
-                level = min(max(_level(part) for part in group) + 1, _TOP_LEVEL)
-                into = tier_part(
-                    str(tier_scope(group[0])),
-                    level,
-                    min(extents[part][0] for part in group),
-                    max(extents[part][1] for part in group),
-                )
-                # in key order, stamped fresh as it streams (its rows are never held to compare), as a tier merge's;
-                # its run list the union of its parts' (_listed_merge)
-                merged = _merged_in_order(files, table, group, rule.key)
-                step({f"m{at}": stamped(_listed_merge(merged, table, group, files, rule.run_column), None)})
-                compared += merged.compared
-                reordered += merged.reordered
-                reordered_rows += merged.reordered_rows
-                superseded += merged.superseded
-                written.append((into, f"m{at}"))
-        return _MergeOutcome(
-            table=table,
-            written=tuple(written),
-            dropped=tuple(part for group in groups for part in group),
-            compared=compared,
-            reordered=reordered,
-            reordered_rows=reordered_rows,
-            superseded=superseded,
-        )
-    return None
-
-
-def _merge_job(context: JobContext, plan: _MergePlan) -> _MergeOutcome | None:
-    """one merge due, written into the job's result: a per-run table re-cut in its rule's shape (:func:`_recut`), else
-    the merge bringing a table's scopes back under the tier bound (:func:`_bound_job`), else a tier merge of the
-    policy's, the lowest level first (the group's rows merged in key order from their mapped files,
-    :func:`_merged_in_order`, as ``m``), else the packing of one table's small parts (:func:`_pack_job`). Nothing else is read.
-
-    :param context: the job's version and result slot
-    :ptype context: JobContext
-    :param plan: the tables' rules, the merge policy and the pack bounds
-    :ptype plan: _MergePlan
-    :return: what it wrote; None when none is due
-    :rtype: _MergeOutcome | None
-    """
-    if context.version is None or not isinstance(context.result, (PiecedSlot, SegmentSlot)):
-        raise ValueError("a merge reads a version and writes into a result slot")
-    version = context.version.name
-    files = version_files(plan.root, version)
-    best: tuple[int, str, tuple[str, ...]] | None = None
-    per_run = any(rule.run_column is not None and rule.split for _, rule in plan.rules)
-    merges = _Merges(plan.policy, _run_times(files, plan.run_times) if per_run else None)
-    recut = _recut(context, plan, files)
-    if recut is not None:
-        return recut
-    # a scope over the tier bound first: it is what keeps every change's new runs a part of their own
-    bound = _bound_job(context, plan, files)
-    if bound is not None:
-        return bound
-    for table, rule in sorted(plan.rules):
-        if rule.run_column is None or not rule.split:
-            continue
-        for scope, tiers in sorted(_tiers(table, _parts_of(files, table)).items()):
-            parts = [(first, last, _level(name), name) for first, last, name in tiers]
-            due = merges.due(rule, scope, parts)
-            if due is not None and (best is None or due[0] < best[0]):
-                best = (due[0], table, tuple(due[1]))
-    if best is None:
-        return _pack_job(context, plan, files)
-    level, table, group = best
-    extents = frozen(
-        (name, (first, last))
-        for tiers in _tiers(table, _parts_of(files, table)).values()
-        for first, last, name in tiers
-    )
-    into = tier_part(
-        str(tier_scope(group[0])),
-        level + 1,
-        min(extents[part][0] for part in group),
-        max(extents[part][1] for part in group),
-    )
-    # in key order, stamped fresh as it streams (its rows are never held to compare), so the next change to it keeps
-    # tokens; its run list the union of its parts' (_listed_merge)
     rule = frozen(plan.rules)[table]
-    merged = _merged_in_order(files, table, group, rule.key)
-    context.result.write({"m": stamped(_listed_merge(merged, table, group, files, str(rule.run_column)), None)})
+    if rule.run_column is None or not rule.split:
+        return None
+    held = _parts_of(files, table)
+    sizes = frozen((part, files[file_name(table, part)].nbytes) for part in held)
+    by_scope = _tiers(table, held)
+    groups = [group for scope, tiers in sorted(by_scope.items()) if (group := _bound_due(rule, scope, tiers, sizes))]
+    # a table's scopes over the mark are one merge, as they were one publish before rounds
+    if not groups or not budget.take(sum(sizes[part] for group in groups for part in group)):
+        return None
+    written: list[tuple[str, str]] = []
+    compared = reordered = reordered_rows = superseded = wrote = 0
+    extents = frozen((name, (first, last)) for tiers in by_scope.values() for first, last, name in tiers)
+    for group in groups:
+        level = min(max(_level(part) for part in group) + 1, _TOP_LEVEL)
+        into = tier_part(
+            str(tier_scope(group[0])),
+            level,
+            min(extents[part][0] for part in group),
+            max(extents[part][1] for part in group),
+        )
+        # in key order, stamped fresh as it streams (its rows are never held to compare), as a tier merge's; its run
+        # list the union of its parts' (_listed_merge)
+        merged = _merged_in_order(files, table, group, rule.key)
+        name = budget.name()
+        wrote += budget.step({name: stamped(_listed_merge(merged, table, group, files, rule.run_column), None)})
+        compared += merged.compared
+        reordered += merged.reordered
+        reordered_rows += merged.reordered_rows
+        superseded += merged.superseded
+        written.append((into, name))
     return _MergeOutcome(
         table=table,
-        written=((into, "m"),),
-        dropped=tuple(group),
-        compared=merged.compared,
-        reordered=merged.reordered,
-        reordered_rows=merged.reordered_rows,
-        superseded=merged.superseded,
+        written=tuple(written),
+        dropped=tuple(part for group in groups for part in group),
+        compared=compared,
+        reordered=reordered,
+        reordered_rows=reordered_rows,
+        superseded=superseded,
+        written_bytes=wrote,
+        merged=len(groups),
     )
 
 
-def _pack_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -> _MergeOutcome | None:
-    """the packing of the split table whose small parts it saves the most files of (:func:`_packing_due`): their rows
-    mapped, cut afresh with :func:`_packed_cut`, written as ``m<n>``, and the table's packs index rewritten as ``i``.
-    A version over ``plan.max_files`` packs every scope under ``plan.pack_target``, not only those under
-    ``plan.pack_below``. Only the small parts are read and written, never the table.
+def _tier_merges(
+    budget: _Round, plan: _MergePlan, files: Mapping[str, Any], tables: Collection[str]
+) -> tuple[list[_MergeOutcome], frozenset[tuple[str, str]], int]:
+    """the policy's tier merges due among ``tables``' scopes (:class:`MergePolicy`), taken into the round lowest level
+    first, then by table and scope, while it has room: each group's rows merged in key order from their mapped files
+    (:func:`_merged_in_order`) into one part of the next level; one outcome a table merged, its scopes' merges in it.
+
+    :param budget: the round
+    :ptype budget: _Round
+    :param plan: the tables' rules and the merge policy
+    :ptype plan: _MergePlan
+    :param files: the version's files
+    :ptype files: Mapping[str, Any]
+    :param tables: the tables this pass may merge
+    :ptype tables: Collection[str]
+    :return: what it wrote, a table at a time; the (table, scope) pairs left due past the round's bound; the rows
+        the runs' times read (:func:`_run_times`)
+    :rtype: tuple[list[_MergeOutcome], frozenset[tuple[str, str]], int]
+    """
+    rules = frozen(plan.rules)
+    looked = _looked_scopes(files, plan, tables)
+    asked = None if plan.scopes is None else frozenset(scope for scopes in looked.values() for scope in scopes)
+    times, read = _run_times(files, plan.run_times, rules, asked) if looked else (None, 0)
+    merges = _Merges(plan.policy, times)
+    due: list[tuple[int, str, str, tuple[str, ...]]] = []
+    for table, scopes in sorted(looked.items()):
+        rule = rules[table]
+        for scope, tiers in sorted(_tiers(table, _parts_of(files, table)).items()):
+            if scope not in scopes:
+                continue
+            found = merges.due(rule, scope, [(first, last, _level(name), name) for first, last, name in tiers])
+            if found is not None:
+                due.append((found[0], table, scope, tuple(found[1])))
+    # a table's merges gathered into its one outcome: function-local, dropped when this returns
+    taken: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+    left: list[tuple[str, str]] = []
+    for level, table, scope, group in sorted(due, key=lambda one: (one[0], one[1])):
+        if not budget.take(sum(files[file_name(table, part)].nbytes for part in group)):
+            left.append((table, scope))
+            continue
+        taken.setdefault(table, []).append((level, group))
+    outcomes: list[_MergeOutcome] = []
+    for table, groups in sorted(taken.items()):
+        rule = rules[table]
+        extents = frozen(
+            (name, (first, last))
+            for tiers in _tiers(table, _parts_of(files, table)).values()
+            for first, last, name in tiers
+        )
+        written: list[tuple[str, str]] = []
+        compared = reordered = reordered_rows = superseded = wrote = 0
+        for level, group in groups:
+            into = tier_part(
+                str(tier_scope(group[0])),
+                level + 1,
+                min(extents[part][0] for part in group),
+                max(extents[part][1] for part in group),
+            )
+            # in key order, stamped fresh as it streams (its rows are never held to compare), so the next change to
+            # it keeps tokens; its run list the union of its parts' (_listed_merge)
+            merged = _merged_in_order(files, table, group, rule.key)
+            name = budget.name()
+            wrote += budget.step(
+                {name: stamped(_listed_merge(merged, table, group, files, str(rule.run_column)), None)}
+            )
+            compared += merged.compared
+            reordered += merged.reordered
+            reordered_rows += merged.reordered_rows
+            superseded += merged.superseded
+            written.append((into, name))
+        outcomes.append(
+            _MergeOutcome(
+                table=table,
+                written=tuple(written),
+                dropped=tuple(part for _, group in groups for part in group),
+                compared=compared,
+                reordered=reordered,
+                reordered_rows=reordered_rows,
+                superseded=superseded,
+                written_bytes=wrote,
+                merged=len(groups),
+            )
+        )
+    return outcomes, frozenset(left), read
+
+
+def _looked_scopes(files: Mapping[str, Any], plan: _MergePlan, tables: Collection[str]) -> Mapping[str, frozenset[str]]:
+    """each per-run table among ``tables`` and the scopes (part names) a round's tier merges look at: every scope it
+    holds when the round names none (a cold start), else the scopes of the pairs handed (``plan.scopes``): a per-run
+    table's own, and a :class:`RunTimes` table's for every per-run table (a scope's runs moved, so its merges may be
+    due); a pair naming a pack stands for the scopes its table's packs index puts in it. Names only, no row read."""
+    rules = frozen(plan.rules)
+    per_run = [table for table in sorted(tables) if rules[table].run_column is not None and rules[table].split]
+    if plan.scopes is None:
+        return frozen((table, frozenset(_tiers(table, _parts_of(files, table)))) for table in per_run)
+    runs_table = None if plan.run_times is None else plan.run_times.table
+    # each table's packs index read at most once (function-local, dropped when this returns)
+    indexes: dict[str, pa.Table] = {}
+
+    def scopes_of(table: str, part: str) -> frozenset[str]:
+        if not is_pack(part):
+            return frozenset({_scope_part(part)})
+        if table not in indexes:
+            indexes[table] = _index_of(files, table)
+        index = indexes[table]
+        return frozenset(index.filter(pc.equal(index[_INDEX_PACK], part))[_INDEX_SCOPE].to_pylist())
+
+    runs_moved = frozenset(
+        scope
+        for table, part in plan.scopes
+        if table == runs_table and table not in per_run
+        for scope in scopes_of(table, part)
+    )
+    return frozen(
+        (
+            table,
+            runs_moved | frozenset(s for named, part in plan.scopes if named == table for s in scopes_of(table, part)),
+        )
+        for table in per_run
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RoundOutcome:
+    """what a merge round wrote (:func:`_merge_job`), and the pairs the next round looks at.
+
+    :ivar outcomes: one a table and pass
+    :ivar left: the (table, scope) pairs the next round looks at: those the round's bound left due, those its tier
+        pass never looked at (a table an earlier pass merged), and every scope whose parts it rewrote (a merge may
+        make the next level's due)
+    :ivar run_rows: the rows the runs' times read (:func:`_run_times`)
+    """
+
+    outcomes: tuple[_MergeOutcome, ...]
+    left: frozenset[tuple[str, str]]
+    run_rows: int = 0
+
+
+def _merge_job(context: JobContext, plan: _MergePlan) -> _RoundOutcome | None:
+    """a round of the merges due, written into the job's one result (:class:`_Round`, bounded by ``plan.most`` and
+    ``plan.round_bytes``), in the order a merge took them one at a time before rounds: per-run tables re-cut in their
+    rule's shape (:func:`_recut`), then each table's scopes brought back under the tier bound (:func:`_bound_job`),
+    then the policy's tier merges, the lowest level first (:func:`_tier_merges`), then the packing of tables' small
+    parts (:func:`_pack_job`). A table merged by one pass is left by the passes after it until the next round (its
+    parts as this round leaves them). The tier pass looks only at the scopes ``plan.scopes`` names
+    (:func:`_looked_scopes`), and reads only their runs' times. Only the merged parts are read; nothing else.
 
     :param context: the job's version and result slot
     :ptype context: JobContext
+    :param plan: the tables' rules, the merge policy, the pack bounds, the round's bound and the scopes looked at
+    :ptype plan: _MergePlan
+    :return: what it wrote and the pairs the next round looks at; None when none is due
+    :rtype: _RoundOutcome | None
+    """
+    if context.version is None or not isinstance(context.result, (PiecedSlot, SegmentSlot)):
+        raise ValueError("a merge reads a version and writes into a result slot")
+    files = version_files(plan.root, context.version.name)
+    tables = tuple(table for table, _ in sorted(plan.rules))
+    outcomes: list[_MergeOutcome] = []
+    with context.result.writing() as step:
+        budget = _Round(step=step, most=plan.most, max_bytes=plan.round_bytes)
+        for table in tables:
+            if (recut := _recut(budget, plan, files, table)) is not None:
+                outcomes.append(recut)
+        # a scope over the tier bound before the policy's merges: it is what keeps every change's new runs a part of
+        # their own
+        merged = frozenset(outcome.table for outcome in outcomes)
+        for table in tables:
+            if table not in merged and (bound := _bound_job(budget, plan, files, table)) is not None:
+                outcomes.append(bound)
+        before = frozenset(outcome.table for outcome in outcomes)
+        tiered, left_due, run_rows = _tier_merges(
+            budget, plan, files, [table for table in tables if table not in before]
+        )
+        outcomes.extend(tiered)
+        merged = frozenset(outcome.table for outcome in outcomes)
+        outcomes.extend(_pack_job(budget, plan, files, [table for table in tables if table not in merged]))
+    if not outcomes:
+        return None
+    # the pairs handed for a table an earlier pass merged were not looked at: kept for the next round
+    unlooked = _looked_scopes(files, plan, before)
+    rewritten = frozenset(
+        (outcome.table, scope)
+        for outcome in outcomes
+        for part in (*outcome.dropped, *(part for part, _ in outcome.written))
+        if (scope := tier_scope(part)) is not None
+    )
+    left = left_due | rewritten | frozenset((table, scope) for table, scopes in unlooked.items() for scope in scopes)
+    return _RoundOutcome(outcomes=tuple(outcomes), left=left, run_rows=run_rows)
+
+
+def _pack_job(
+    budget: _Round, plan: _MergePlan, files: Mapping[str, Any], tables: Collection[str]
+) -> list[_MergeOutcome]:
+    """the packing of the split tables among ``tables`` whose small parts packing saves files of
+    (:func:`_packing_due`), the most saved first, while the round has room: each one's small parts mapped, cut afresh
+    with :func:`_packed_cut`, written, and its packs index rewritten. A version over ``plan.max_files`` packs every
+    scope under ``plan.pack_target``, not only those under ``plan.pack_below``. Only the small parts are read and
+    written, never a table.
+
+    :param budget: the round
+    :ptype budget: _Round
     :param plan: the tables, the merge policy and the pack bounds
     :ptype plan: _MergePlan
     :param files: the version's files
     :ptype files: Mapping[str, Any]
-    :return: what it wrote; None when no packing saves a file
-    :rtype: _MergeOutcome | None
+    :param tables: the tables this pass may pack
+    :ptype tables: Collection[str]
+    :return: what it wrote, a table at a time
+    :rtype: list[_MergeOutcome]
     """
-    if plan.pack_below <= 0 or not isinstance(context.result, (PiecedSlot, SegmentSlot)):
-        return None
+    if plan.pack_below <= 0:
+        return []
     below = plan.pack_target if len(files) > plan.max_files else plan.pack_below
     rules = frozen(plan.rules)
-    best: tuple[int, str, tuple[str, ...]] | None = None
-    for table, rule in sorted(rules.items()):
+    due: list[tuple[int, str, tuple[str, ...], int]] = []
+    for table in sorted(tables):
+        rule = rules[table]
         if not rule.split or rule.across or table in plan.unpacked:
             continue
         sizes = frozen((part, files[file_name(table, part)].nbytes) for part in _parts_of(files, table))
         now, after, small = _packing_due(sizes, below, plan.pack_target)
-        if after < now and (best is None or now - after > best[0]):
-            best = (now - after, table, small)
-    if best is None:
-        return None
-    _, table, small = best
+        if after < now:
+            due.append((now - after, table, small, sum(sizes[part] for part in small)))
+    outcomes: list[_MergeOutcome] = []
+    for _, table, small, nbytes in sorted(due, key=lambda one: (-one[0], one[1])):
+        if not budget.take(nbytes):
+            break
+        if (packed := _pack_table(budget, plan, files, table, small, below)) is not None:
+            outcomes.append(packed)
+    return outcomes
+
+
+def _pack_table(
+    budget: _Round, plan: _MergePlan, files: Mapping[str, Any], table: str, small: tuple[str, ...], below: int
+) -> _MergeOutcome | None:
+    """one table's small parts packed (:func:`_pack_job`); None when the cut saves no file."""
+    rules = frozen(plan.rules)
     rule, schema = rules[table], frozen(plan.schemas)[table]
     held = _parts_of(files, table)
     rows = pa.concat_tables([_map(held[part], schema) for part in small])
@@ -8641,28 +8941,47 @@ def _pack_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -
     kept = index.filter(pc.invert(pc.is_in(index[_INDEX_PACK], value_set=dropped_packs)))
     fresh = pa.concat_tables([kept, cut_index]).combine_chunks()
     written: list[tuple[str, str]] = []
-    superseded = 0
-    with context.result.writing() as step:
-        for at, (part, part_rows) in enumerate(cut.items()):
-            held_file = files.get(file_name(table, part))
-            # the small parts' rows in their name order: a key named twice keeps its newest, a null is refused
-            ordered, gone = _in_order_once(part_rows, rule.key, table, part)
-            superseded += gone
-            if rule.run_column is not None and not is_pack(part):
-                # a per-run scope's own part carries its run list, as every per-run part written (_with_runs)
-                ordered = _with_runs(ordered, rule.run_column, None if held_file is None else held_file.path)
-            step({f"m{at}": stamped(ordered, None if held_file is None else held_file.path)})
-            written.append((part, f"m{at}"))
-        if fresh.num_rows:
-            step({"i": fresh})
+    superseded = wrote = 0
+    for part, part_rows in cut.items():
+        held_file = files.get(file_name(table, part))
+        # the small parts' rows in their name order: a key named twice keeps its newest, a null is refused
+        ordered, gone = _in_order_once(part_rows, rule.key, table, part)
+        superseded += gone
+        if rule.run_column is not None and not is_pack(part):
+            # a per-run scope's own part carries its run list, as every per-run part written (_with_runs)
+            ordered = _with_runs(ordered, rule.run_column, None if held_file is None else held_file.path)
+        name = budget.name()
+        wrote += budget.step({name: stamped(ordered, None if held_file is None else held_file.path)})
+        written.append((part, name))
+    index_name = None
+    if fresh.num_rows:
+        index_name = budget.name("i")
+        wrote += budget.step({index_name: fresh})
     held_index = WHOLE_PART in _parts_of(files, f"{_PACKED_PREFIX}{table}")
     return _MergeOutcome(
         table=table,
         written=tuple(written),
         dropped=tuple(part for part in small if part not in cut),
-        index="i" if fresh.num_rows else None,
+        index=index_name,
         index_dropped=not fresh.num_rows and held_index,
         superseded=superseded,
+        written_bytes=wrote,
+    )
+
+
+def _merged_of(version: str, outcome: _MergeOutcome) -> Merged:
+    """a round's merge as :class:`Merged`: published in ``version``."""
+    written = tuple(part for part, _ in outcome.written)
+    return Merged(
+        version=version,
+        table=outcome.table,
+        into=written[0] if written else "",
+        parts=outcome.dropped,
+        written=written,
+        compared=outcome.compared,
+        reordered=outcome.reordered,
+        reordered_rows=outcome.reordered_rows,
+        superseded=outcome.superseded,
     )
 
 
@@ -8846,6 +9165,11 @@ class SharedCopyBackend:
         table (:meth:`record_table`), its columns and its rule, a part a minute bucket, never packed, so a bucket is let
         go whole by scope reading none of its rows. Products never name a record table; none by default
     :ptype records: Collection[str]
+    :param merge_round_bytes: the held parts' bytes a merge round (:meth:`merge_round`) reads, its first merge's
+        included (the first is taken whatever it reads)
+    :ptype merge_round_bytes: int
+    :param merge_round_most: the merges a merge round takes at most (:data:`_MERGE_ROUND_MOST`)
+    :ptype merge_round_most: int
     :raises ValueError: for a rule of a table with no schema, a schema missing a rule's column, an instant or canonical
         column that is not a text key column of its table, a canonical type with no one spelling, a computed column
         that is not a non-key column of a table the copy holds, or a record of a table the copy does not hold, of one
@@ -8872,9 +9196,20 @@ class SharedCopyBackend:
         columns: ColumnHooks | None = None,
         keeps: Mapping[str, KeepNewestUnits] = EMPTY,
         records: Collection[str] = (),
+        merge_round_bytes: int = _MERGE_ROUND_BYTES,
+        merge_round_most: int = _MERGE_ROUND_MOST,
     ) -> None:
         if pack_below < 0 or pack_target <= 0 or max_files <= 0:
             raise ValueError(f"pack bounds and a file bound are positive: {pack_below}, {pack_target}, {max_files}")
+        if merge_round_bytes < 0 or merge_round_most < 1:
+            raise ValueError(
+                f"a merge round's bytes are 0 or more and its merges 1 or more, not {merge_round_bytes}, "
+                f"{merge_round_most}"
+            )
+        #: the held parts' bytes a merge round reads, its first merge's included (:data:`_MERGE_ROUND_BYTES`)
+        self._merge_round_bytes = merge_round_bytes
+        #: the merges a merge round takes at most (:data:`_MERGE_ROUND_MOST`)
+        self._merge_round_most = merge_round_most
         declared_records = _declared_records(schemas, rules, records)
         #: each record table's rule (:meth:`record_table`): kept through :meth:`use_rules`, whose rules a product gives
         self._record_rules: Mapping[str, PartRule] = frozen(
@@ -9208,7 +9543,7 @@ class SharedCopyBackend:
             run_times=self._run_times,
             columns=self._columns,
             # the version this plan's job publishes, read under the apply turn the job runs in: each job's publish
-            # takes ``c-<_next>`` and only then counts on
+            # takes ``c-<_next>`` as it publishes (:meth:`_name_taken`)
             publish=self._next,
         )
 
@@ -9384,14 +9719,13 @@ class SharedCopyBackend:
             )
             outcome: _Outcome = done.value
             worked = time.monotonic()
-            version = f"c-{self._next}"
+            version = self._name_taken()
             let_went = worked
             try:
                 files = await asyncio.to_thread(
                     self._publish_change, version, base, outcome, done.segment, mark, plan.rules
                 )
                 published = let_went = time.monotonic()
-                self._next += 1
                 # counted as soon as the change is published: a raise or a cancel after (its let-go) cannot lose them
                 self._count_hooks(version, outcome)
                 over = self._said_over(version, files)
@@ -9600,10 +9934,9 @@ class SharedCopyBackend:
             result_grow_to=APPLY_PIECE_BYTES,
         )
         outcome: _Outcome = done.value
-        version = f"c-{self._next}"
+        version = self._name_taken()
         try:
             await asyncio.to_thread(self._publish_change, version, base, outcome, done.segment, None, plan.rules)
-            self._next += 1
         finally:
             if done.segment is not None:
                 await asyncio.to_thread(done.segment.close)
@@ -9659,11 +9992,10 @@ class SharedCopyBackend:
         over = False
         try:
             if outcome.parts:
-                published = f"c-{self._next}"
+                published = self._name_taken()
                 count = await asyncio.to_thread(
                     self._publish_change, published, version, outcome, done.segment, None, plan.rules
                 )
-                self._next += 1
                 over = self._said_over(published, count)
         finally:
             if done.segment is not None:
@@ -9765,7 +10097,7 @@ class SharedCopyBackend:
                 result_grow_to=APPLY_PIECE_BYTES,
             )
             outcome: _Outcome = done.value
-            version = f"c-{self._next}"
+            version = self._name_taken()
             try:
                 files = await asyncio.to_thread(
                     self._publish_change, version, current.name, outcome, done.segment, None, plan.rules
@@ -9773,7 +10105,6 @@ class SharedCopyBackend:
             finally:
                 if done.segment is not None:
                     await asyncio.to_thread(done.segment.close)
-            self._next += 1
             self._count_hooks(version, outcome)
             self._whole_due = False
             over = self._said_over(version, files)
@@ -9903,6 +10234,22 @@ class SharedCopyBackend:
         )
         return _staged(running, rules, frozen(scopes))
 
+    def _name_taken(self) -> str:
+        """the next version's name, taken now, before its publish: a name is never given twice.
+
+        **Why** (boundary review of #1605, 2026-12-19): the count moved on only after the publish and the steps after
+        it (its files counted, its result closed). One of those raising, or a cancel landing while the publish's
+        thread ran, left the published name to the next change, whose publish then found the version there and made
+        it current as it was: that change's rows lost, saying nothing. A publish that fails leaves its name unused (a
+        gap in the numbers, harmless: versions are found by the store's current, never counted).
+
+        :return: the name
+        :rtype: str
+        """
+        version = f"c-{self._next}"
+        self._next += 1
+        return version
+
     def _publish_change(
         self,
         version: str,
@@ -9951,11 +10298,57 @@ class SharedCopyBackend:
         """one merge due, written in the apply worker and published as a version of its own, never between a change
         and the version showing it: a tier merge (:class:`MergePolicy`), the lowest level first, else the packing of
         one split table's small parts (a scope that came new and small, a pack a change emptied or a version over
-        the file bound: ``copy_parts.pack_name``).
+        the file bound: ``copy_parts.pack_name``). A round of one (:meth:`merge_round`); the apply lane takes rounds.
 
         :return: what it merged; None when none is due
         :rtype: Merged | None
         """
+        merged = await self._merged(most=1, scopes=None)
+        return None if merged is None else merged.merges[0]
+
+    def merge_scopes(self, applied: Applied) -> frozenset[tuple[str, str]]:
+        """the (table, part name) pairs a publish moved that a merge round looks at (:meth:`merge_round`'s
+        ``scopes``): each per-run table's parts it or its hooks' let-go wrote or dropped, and the :class:`RunTimes`
+        table's (its scope's runs moved). Names, never rows; on the event loop.
+
+        :param applied: what a change, a reload or a settle published
+        :ptype applied: Applied
+        :return: the pairs
+        :rtype: frozenset[tuple[str, str]]
+        """
+        runs_table = None if self._run_times is None else self._run_times.table
+        # the change's own publish and its hooks' let-go's, published right after it (:attr:`Applied.let_go`): a
+        # let-go rewriting a state's per-run or held-runs parts moves that state's merges as a change does
+        moved = (applied.parts, EMPTY if applied.let_go is None else applied.let_go.parts)
+        return frozenset(
+            (table, _scope_part(part))
+            for published in moved
+            for table, parts in published.items()
+            if table == runs_table
+            or (table in self._rules and self._rules[table].split and self._rules[table].run_column is not None)
+            for part in parts
+        )
+
+    async def merge_round(self, scopes: frozenset[tuple[str, str]] | None = None) -> _MergeRound | None:
+        """every merge due, as far as the round's bound (:data:`_MERGE_ROUND_BYTES`, the backend's
+        ``merge_round_bytes``), written in the apply worker as one job and published as one version, never between a
+        change and the version showing it: per-run tables re-cut, scopes over the tier bound, the policy's tier merges
+        of every table and scope (the lowest level first), the packing of small parts, in that order
+        (:func:`_merge_job`). Each merged part is written once; every other part is the base's own file.
+
+        The policy's tier merges look only at ``scopes``' pairs (:meth:`merge_scopes`: the apply lane hands the pairs
+        moved since its last round and the round's :attr:`_MergeRound.left`), and only their runs' times are read, by
+        the scope key; None looks at every scope once (a cold start).
+
+        :param scopes: the (table, part name) pairs looked at; None for every scope
+        :ptype scopes: frozenset[tuple[str, str]] | None
+        :return: what it merged; None when none is due
+        :rtype: _MergeRound | None
+        """
+        return await self._merged(most=self._merge_round_most, scopes=scopes)
+
+    async def _merged(self, *, most: int, scopes: frozenset[tuple[str, str]] | None) -> _MergeRound | None:
+        """a round of at most ``most`` merges, and the byte bound, published as one version."""
         if not any(rule.split for rule in self._rules.values()):
             return None
         began = time.monotonic()
@@ -9973,40 +10366,47 @@ class SharedCopyBackend:
                 max_files=self._max_files,
                 run_times=self._run_times,
                 unpacked=self._unpacked,
+                most=most,
+                round_bytes=self._merge_round_bytes,
+                scopes=scopes,
             )
             done = await self._pool.run(
                 _merge_job,
                 merge_plan,
                 read=current.name,
-                # which table merges is the worker's to find: a piece of the least, each merged file growing its own
-                # to its rows (a pack's target, a tier's parts), never a GiB held for the merge's whole run
+                # which tables merge is the worker's to find: a piece of the least, each merged file growing its own
+                # to its rows (a pack's target, a tier's parts), never a GiB held for the round's whole run
                 result_pieces=APPLY_PIECE_MINIMUM_BYTES,
                 result_minimum=APPLY_PIECE_MINIMUM_BYTES,
                 result_grow_to=APPLY_PIECE_BYTES,
             )
-            if done.value is None:
-                if done.segment is not None:
-                    await asyncio.to_thread(done.segment.close)
-                return None
-            outcome: _MergeOutcome = done.value
-            table = outcome.table
-            version = f"c-{self._next}"
             segment = done.segment
-            if segment is None:
-                raise RuntimeError(f"a merge of {table!r} wrote nothing")
+            if done.value is None:
+                if segment is not None:
+                    await asyncio.to_thread(segment.close)
+                return None
+            done_round: _RoundOutcome = done.value
+            outcomes = done_round.outcomes
+            version = self._name_taken()
             try:
-                parts: dict[str, Path | None] = {
-                    **dict.fromkeys(outcome.dropped),
-                    **{part: segment.files[name] for part, name in outcome.written},
-                }
-                # the merged parts are cut by the merge's plan's rule, recorded in the same publish
-                tables: dict[str, Parts] = {
-                    table: Parts(ruled_schema(self._schemas[table], dict(merge_plan.rules)[table]), parts)
-                }
-                if outcome.index is not None or outcome.index_dropped:
-                    index = None if outcome.index is None else segment.files[outcome.index]
-                    tables[f"{_PACKED_PREFIX}{table}"] = Parts(_INDEX, {WHOLE_PART: index})
-                # the one publish that holds its base's data exactly (a tier merge or a packing: parts rewritten, no
+                if segment is None:
+                    raise RuntimeError(f"a merge round of {[outcome.table for outcome in outcomes]} wrote nothing")
+                rules = frozen(merge_plan.rules)
+                tables: dict[str, Parts] = {}
+                for outcome in outcomes:
+                    table = outcome.table
+                    if table in tables:
+                        raise RuntimeError(f"a merge round merged {table!r} twice")
+                    parts: dict[str, Path | None] = {
+                        **dict.fromkeys(outcome.dropped),
+                        **{part: segment.files[name] for part, name in outcome.written},
+                    }
+                    # the merged parts are cut by the merge's plan's rule, recorded in the same publish
+                    tables[table] = Parts(ruled_schema(self._schemas[table], rules[table]), parts)
+                    if outcome.index is not None or outcome.index_dropped:
+                        index = None if outcome.index is None else segment.files[outcome.index]
+                        tables[f"{_PACKED_PREFIX}{table}"] = Parts(_INDEX, {WHOLE_PART: index})
+                # the one publish that holds its base's data exactly (tier merges and packings: parts rewritten, no
                 # row a read answers changed), so a pin on the base follows it (``shared_arrow.FollowingPin``). Every
                 # other publish here (a change, its let-go, a whole change landed a state at a time, a whole settle)
                 # changes rows while keeping its base's mark, and is never said to.
@@ -10015,42 +10415,46 @@ class SharedCopyBackend:
                 # base could see a row the new version no longer holds. A pin promises exactly its version's rows, so
                 # it stays where it is (a few files held longer) rather than follow onto other rows
                 base = current.name
-                same_data = not outcome.superseded
+                same_data = not any(outcome.superseded for outcome in outcomes)
                 await asyncio.to_thread(lambda: self._store.publish(version, tables, base=base, same_data=same_data))
                 files = await asyncio.to_thread(lambda: len(version_files(self._store.root, version)))
             finally:
-                await asyncio.to_thread(segment.close)
-            self._next += 1
+                if segment is not None:
+                    await asyncio.to_thread(segment.close)
             self._said_over(version, files)
-        written = tuple(part for part, _ in outcome.written)
-        _count_reordered("merge", outcome.reordered)
+        merges = tuple(_merged_of(version, outcome) for outcome in outcomes)
+        for outcome in outcomes:
+            _count_reordered("merge", outcome.reordered)
+        written_bytes = sum(outcome.written_bytes for outcome in outcomes)
         log.info(
             "copy merge",
             extra={
                 "extra_data": {
-                    "table": table,
-                    "written": len(written),
-                    "parts": len(outcome.dropped),
+                    "version": version,
+                    "merges": sum(outcome.merged for outcome in outcomes),
+                    "tables": [merged.table for merged in merges],
+                    "written": sum(len(merged.written) for merged in merges),
+                    "parts": sum(len(merged.parts) for merged in merges),
+                    "written_bytes": written_bytes,
                     "files": files,
-                    "compared": outcome.compared,
-                    "reordered": outcome.reordered,
+                    "compared": sum(merged.compared for merged in merges),
+                    "reordered": sum(merged.reordered for merged in merges),
                     # rows a later row of their key replaced: above 0 only when a key was held twice, and then the
                     # publish is not said to hold its base's data (a pin stays on the base)
-                    "superseded": outcome.superseded,
+                    "superseded": sum(merged.superseded for merged in merges),
+                    "run_rows": done_round.run_rows,
+                    "left": len(done_round.left),
                     "seconds": round(time.monotonic() - began, 3),
                 }
             },
         )
-        return Merged(
+        return _MergeRound(
             version=version,
-            table=table,
-            into=written[0],
-            parts=outcome.dropped,
-            written=written,
-            compared=outcome.compared,
-            reordered=outcome.reordered,
-            reordered_rows=outcome.reordered_rows,
-            superseded=outcome.superseded,
+            merges=merges,
+            written_bytes=written_bytes,
+            merged=sum(outcome.merged for outcome in outcomes),
+            left=done_round.left,
+            run_rows=done_round.run_rows,
         )
 
     async def close(self) -> None:

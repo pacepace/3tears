@@ -187,7 +187,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from threetears.core.collections.delta_keep import KeepNewestUnits
 from threetears.core.collections.generation import split_generation_token
@@ -283,12 +283,32 @@ def _require_arrow() -> None:
         raise ImportError("a writer names its drops in Arrow: install 3tears[arrow]")
 
 
+@runtime_checkable
 class LogHead(Protocol):
     """the change log's head for a table: the writer's generation source (``GenerationSource.current``), read from the
-    epoch log in NATS."""
+    epoch log in NATS. :class:`threetears.epoch.EpochGenerationSource` and a
+    :class:`~threetears.core.backends.BrokerGenerationSource` over an epoch reader are.
+
+    **Checked at start: ``reads_data``** (optional, not a member of this protocol, so a test's head needs none). Both
+    sources above say, as a ``reads_data`` property, whether :meth:`current_data` answers for real: a
+    ``BrokerGenerationSource`` only over a reader with ``read_data``, else every data head is refused and a takeover
+    judges nothing. A consumer reads it as it starts and refuses the start when it is ``False``
+    (``getattr(head, "reads_data", True)`` for a head that does not say)."""
 
     async def current(self, table_name: str) -> str:
         """the table's current generation, ``incarnation:sequence``: the sequence of its newest epoch in the log.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the token
+        :rtype: str
+        """
+        ...
+
+    async def current_data(self, table_name: str) -> str:
+        """the table's newest record that is not quiet-time cleanup's, ``incarnation:sequence`` (``:0`` for none): what
+        a copy's mark of the table (``GenerationMarks.held_at``, its newest data record) is compared against. The same
+        one keyed read a key as :meth:`current`.
 
         :param table_name: the table
         :ptype table_name: str
@@ -870,8 +890,14 @@ class WriterDrops:
         admitted: set[str] = set()
         if waiting:
             if self._takeover is None:
-                # the one read of the head (NATS): every commit this writer did not make is at or before it
-                self._takeover = await self._head.current(self._table)
+                # the one read of the head (NATS): every commit this writer did not make is at or before it. The
+                # table's newest DATA record, never its newest record of any kind. WHY (prod 2026-12-19,
+                # lsf_county_projections: a history load stalled 8 hours, 35 states behind, both followers current):
+                # the copy's mark is its newest data record (GenerationMarks.held_at), and quiet-time cleanup's records
+                # only vouch, never move it; once a quiet table's newest record was cleanup's, every writer taking the
+                # lease judged every state behind for ever, and no data write could land to move it. The fold made the
+                # same mistake and was fixed the same way (owner's ruling 2026-12-15, run 27: newest_data_epochs)
+                self._takeover = await self._head.current_data(self._table)
             behind = _behind(copy.applied, self._takeover)
             for scope in waiting:
                 caught_up = behind == 0 and copy.derived

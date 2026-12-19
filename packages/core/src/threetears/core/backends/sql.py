@@ -1264,22 +1264,28 @@ def _key_led_deletes(
     if not named:
         return []
     varying, groups = _key_led_groups(schema, named, turns)
-    grouped = sum(-(-len(values) // max_rows) for _, values in groups)
+    # the groups counted, and let go of once their statements are made, in turns: keys that share no value are a
+    # group each, and 33,786 of them counted then dropped on the thread with no turn between held the interpreter
+    # lock, and so the loop, 1.3 ms on a 10-core Apple host (2026-12-19)
+    grouped = sum(-(-len(values) // max_rows) for _, values in (groups if turns is None else stepped(groups, turns)))
     whole = -(-len(named) // max_rows)
+    statements: list[tuple[str, list[Any]]] = []
     if len(schema.pk_columns) > 1 and whole < grouped and _every_key_column_has_an_array(schema):
         sql = schema_sql.build_whole_key_delete_sql(schema)
-        statements: list[tuple[str, list[Any]]] = []
         for start in range(0, len(named), max_rows):
             statements.append((sql, [list(column) for column in zip(*named[start : start + max_rows], strict=True)]))
             if turns is not None:
                 turns.take()
-        return statements
-    sql = schema_sql.build_key_led_delete_sql(schema, varying=schema.pk_columns[varying])
-    return [
-        (sql, [values[start : start + max_rows], *fixed])
-        for fixed, values in (groups if turns is None else stepped(groups, turns))
-        for start in range(0, len(values), max_rows)
-    ]
+    else:
+        sql = schema_sql.build_key_led_delete_sql(schema, varying=schema.pk_columns[varying])
+        statements = [
+            (sql, [values[start : start + max_rows], *fixed])
+            for fixed, values in (groups if turns is None else stepped(groups, turns))
+            for start in range(0, len(values), max_rows)
+        ]
+    if turns is not None:
+        emptied_in_turns([groups], turns)
+    return statements
 
 
 def _callers_by_bound(
@@ -1334,6 +1340,58 @@ def _returned_rows(
         bound = tuple(schema_sql.normalize_write_value(column, read[column.name]) for column in key_columns)
         if bound in callers:
             found[callers[bound]] = schema_sql.coerce_row(schema, read)
+
+
+def _returned_rows_emptied(
+    schema: TableSchema,
+    rows: Sequence[Mapping[str, Any]],
+    callers: Mapping[tuple[Any, ...], tuple[Any, ...]],
+    found: dict[tuple[Any, ...], dict[str, Any]],
+    loop: asyncio.AbstractEventLoop,
+) -> None:
+    """:func:`_returned_rows` on a thread, then ``rows`` emptied there too when a list (:func:`emptied`): a statement's
+    1,000 returned rows of 49 columns, dropped on the loop as the next statement's replaced them, held it 0.4-0.6 ms a
+    statement (a 10-core Apple host, 2026-12-19). Their values read into ``found`` are copies, so nothing it holds
+    goes. Blocking: run it on a thread.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param rows: the returned rows, in the order returned; this delete's own, emptied when a list
+    :ptype rows: Sequence[Mapping[str, Any]]
+    :param callers: each key as the caller named it, under the key as bound (:func:`_callers_by_bound`)
+    :ptype callers: Mapping[tuple[Any, ...], tuple[Any, ...]]
+    :param found: the rows read so far, by the caller's key; added to in order
+    :ptype found: dict[tuple[Any, ...], dict[str, Any]]
+    :param loop: the caller's event loop, handed the thread's turns (:class:`LoopTurns`)
+    :ptype loop: asyncio.AbstractEventLoop
+    :return: nothing
+    :rtype: None
+    """
+    _returned_rows(schema, rows, callers, found, loop)
+    if isinstance(rows, list):
+        emptied([rows], loop)
+
+
+def _delete_plan_parts(
+    named: list[tuple[Any, ...]],
+    callers: dict[tuple[Any, ...], tuple[Any, ...]],
+    statements: list[tuple[str, list[Any]]],
+) -> list[list[Any] | dict[Any, Any]]:
+    """what a returning delete alone holds once its statements ran, for :func:`emptied`: its callers' keys by bound
+    key, its bound keys, each statement's key arrays, their argument lists and the statements; the caller's own keys,
+    and the rows read, are not among them.
+
+    :param named: the bound keys (:meth:`SqlL3Backend._planned_delete`)
+    :ptype named: list[tuple[Any, ...]]
+    :param callers: the callers' keys by bound key (:func:`_callers_by_bound`)
+    :ptype callers: dict[tuple[Any, ...], tuple[Any, ...]]
+    :param statements: the statements with their arguments
+    :ptype statements: list[tuple[str, list[Any]]]
+    :return: the lists and dicts, the innermost first
+    :rtype: list[list[Any] | dict[Any, Any]]
+    """
+    arrays: list[list[Any] | dict[Any, Any]] = [arg for _, args in statements for arg in args if isinstance(arg, list)]
+    return [callers, named, *arrays, *(args for _, args in statements), statements]
 
 
 def _key_led_groups(
@@ -2880,13 +2938,21 @@ class SqlL3Backend:
         for sql, args in statements:
             rows = await self._fetch(schema_sql.returning_rows_sql(schema, sql), *args, conn=conn)
             if len(rows) * len(schema.columns) > _STATEMENT_ON_THREAD_PARAMS:
-                await asyncio.to_thread(_returned_rows, schema, rows, callers, found, asyncio.get_running_loop())
+                await asyncio.to_thread(
+                    _returned_rows_emptied, schema, rows, callers, found, asyncio.get_running_loop()
+                )
             else:
                 _returned_rows(schema, rows, callers, found)
         _logger.debug(
             "key-led delete returning its rows",
             extra={"extra_data": {"table": table, "keys": len(named), "statements": len(statements)}},
         )
+        if loop is not None:
+            # the plan and the callers' keys are this call's alone: dropped as it returned, 33,786 keys' bound tuples,
+            # their callers' keys and 34 statements' key arrays held the loop 1.5 ms in one turn on a 10-core Apple
+            # host (2026-12-19; a CI runner's test timed 12.5 ms in one gap), so they are freed on a thread, taking
+            # turns with the loop
+            await asyncio.to_thread(emptied, _delete_plan_parts(named, callers, statements), loop)
         return found
 
     async def mark_gone(

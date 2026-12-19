@@ -819,6 +819,7 @@ module = [
     "packages.core.tests.unit.collections.test_copy_write_figures",
     "packages.core.tests.unit.collections.test_copy_column_tokens",
     "packages.core.tests.unit.collections.test_copy_lane",
+    "packages.core.tests.unit.collections.test_copy_merge_rounds",
     "packages.core.tests.unit.collections.test_copy_reload",
     "packages.core.tests.unit.collections.copy_query_jobs",
     "packages.core.tests.unit.collections.test_copy_queries",
