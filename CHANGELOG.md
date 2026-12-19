@@ -8,6 +8,18 @@ packages (bumped in lock-step).
 
 ## v0.99.0 -- 2026-12-19
 
+### core: a bulk delete returning its rows drops what it held off the loop
+
+**Added.** `CallerTransaction.restate_many(owned=)`: a dict the caller made for the call is kept, not copied.
+
+- core: a 33,786-key `delete_rows` on a collection whose messages carry columns dropped its plan (the bound keys,
+  the callers' keys under them, 34 statements' key arrays) on the loop as `delete_many_returning` returned, 1.5 ms in
+  one turn, then copied its restated rows and dropped its rows by key and enrollments in the next, 1.3 ms (a 10-core
+  Apple host); a CI runner timed 12.5 ms in one gap against its 8.8 ms bound. Each is now freed on a worker thread
+  taking turns with the loop (`emptied`), as are each statement's returned rows and the delete plan's groups; the
+  restated rows are handed to the transaction whole (`owned=True`). The longest loop turn after the last statement
+  is 0.2 ms, and the worst gap the process spent CPU in 1.5-1.7 ms (was 2.4-2.8 ms).
+
 ### core, epoch: the merge rounds' boundary review: a version name is never given twice, a count bound, let-go scopes, `reads_data`
 
 **Added.** `SharedCopyBackend(merge_round_most=)` (16 by default); `BrokerGenerationSource.reads_data` and
