@@ -10,7 +10,7 @@ packages (bumped in lock-step).
 
 ### core, epoch: the merge rounds' boundary review: a version name is never given twice, a count bound, let-go scopes, `reads_data`
 
-**Added.** `MERGE_ROUND_MOST` (16) and `SharedCopyBackend(merge_round_most=)`; `BrokerGenerationSource.reads_data` and
+**Added.** `SharedCopyBackend(merge_round_most=)` (16 by default); `BrokerGenerationSource.reads_data` and
 `EpochGenerationSource.reads_data`.
 
 - core: the copy's version count moved on only after a publish and the steps after it (its files counted, its result
@@ -30,7 +30,7 @@ packages (bumped in lock-step).
 ### core: a merge round reads the runs' times of the scopes a change touched alone
 
 **Added.** `SharedCopyBackend.merge_round(scopes=)`, `SharedCopyBackend.merge_scopes(applied)`, and
-`MergeRound.left` / `MergeRound.run_rows`.
+the round's `left` / `run_rows` (attributes of `merge_round()`'s result).
 
 - core: each merge mapped every part of the copy's `RunTimes` table (reports' `lsf_held_runs`, ~31k rows by a
   night's end) and asked the policy about every scope of every per-run table, for a change to one state. A policy's
@@ -43,8 +43,8 @@ packages (bumped in lock-step).
 
 ### core: a copy's merges publish a round at a time, one version for every merge due
 
-**Added.** `SharedCopyBackend.merge_round() -> MergeRound | None` (`version`, `merges`, `written_bytes`, `merged`),
-`MERGE_ROUND_BYTES` (64 MiB) and `SharedCopyBackend(merge_round_bytes=)`; `LaneStatus.merge_rounds`.
+**Added.** `SharedCopyBackend.merge_round()` (its result's `version`, `merges`, `written_bytes`, `merged`; the result
+type is private), `SharedCopyBackend(merge_round_bytes=)` (64 MiB by default) and `LaneStatus.merge_rounds`.
 
 - core: the apply lane published each tier merge as a version of its own: one table's one scope, 10 run parts into 1.
   On prod (2026-12-19, reports) that made 355 shared versions in 24 minutes, 9 a second at peaks, and the store held

@@ -318,10 +318,7 @@ __all__ = [
     "LeaveOutHooks",
     "LetGoRows",
     "LetGone",
-    "MERGE_ROUND_BYTES",
-    "MERGE_ROUND_MOST",
     "MergePolicy",
-    "MergeRound",
     "Merged",
     "PartitionedColumns",
     "ReloadScope",
@@ -587,14 +584,14 @@ MARK_TABLE: Final = "__staged_mark__"
 #: 4.5 s on brooks-nas (2026-12-14, ``_sliced_batches``), about 50 ms a merge. A round's extra wait at night size is
 #: not yet measured: each round's ``seconds`` and ``written_bytes`` are on its ``copy merge`` log line, to judge it
 #: and this bound on dev (``SharedCopyBackend(merge_round_bytes=)`` sets it)
-MERGE_ROUND_BYTES: Final = 64 << 20
+_MERGE_ROUND_BYTES: Final = 64 << 20
 
-#: the merges one merge round takes at most, beside :data:`MERGE_ROUND_BYTES` (boundary review of #1605): many tiny
+#: the merges one merge round takes at most, beside :data:`_MERGE_ROUND_BYTES` (boundary review of #1605): many tiny
 #: merges due (a state a table, each a few KiB) pass no byte bound, and a change queued behind the round waits for each
 #: of them. **Why 16** (a judgement, like the bytes): at the ~50 ms a merge measured above, a round of 16 is under a
 #: second, a small factor of the one merge a change waited for before rounds, and a night's 355 merges in 24 minutes
 #: become about 23 versions, not 355. Each round's ``merges`` and ``seconds`` are on its ``copy merge`` log line
-MERGE_ROUND_MOST: Final = 16
+_MERGE_ROUND_MOST: Final = 16
 
 #: how many neighbouring parts of one level :class:`ByCount` merges into one of the next. Moved from reports
 #: (``follower_parts.FAN_OUT``): a scope of N runs holds about ``FAN_OUT * log10(N)`` parts and each row is rewritten
@@ -1378,7 +1375,7 @@ class Merged:
 
 
 @dataclass(frozen=True, slots=True)
-class MergeRound:
+class _MergeRound:
     """one round of the merges due, published as one version (:meth:`SharedCopyBackend.merge_round`).
 
     :ivar version: the version published
@@ -1590,7 +1587,7 @@ class _MergePlan:
     unpacked: frozenset[str] = frozenset()
     #: the round's merges at most (:class:`_Round`); 0 for no count bound
     most: int = 0
-    #: the held parts' bytes a round's merges read, its first merge taken whatever it reads (:data:`MERGE_ROUND_BYTES`)
+    #: the held parts' bytes a round's merges read, its first merge taken whatever it reads (:data:`_MERGE_ROUND_BYTES`)
     round_bytes: int = 0
     #: the (table, part name) pairs the round looks at for the policy's tier merges (:meth:`SharedCopyBackend.
     #: merge_scopes`: a per-run table's parts, or a :class:`RunTimes` table's, each a scope's or a pack's); None for
@@ -8495,7 +8492,7 @@ class _Round:
 
     **The bound** (:attr:`most`, :attr:`max_bytes`): a change queued behind a round waits for it whole, so a round
     takes its first merge, as a merge did before, and then merges only while the held parts they read stay within
-    ``max_bytes`` (:data:`MERGE_ROUND_BYTES`). Merges stream their mapped parts a batch at a time
+    ``max_bytes`` (:data:`_MERGE_ROUND_BYTES`). Merges stream their mapped parts a batch at a time
     (:func:`_merged_in_order`), so the worker's private memory is one merge's, whatever the round; the round's files
     wait in its result until its publish, as each merge's would have waited in the version after it.
 
@@ -9171,7 +9168,7 @@ class SharedCopyBackend:
     :param merge_round_bytes: the held parts' bytes a merge round (:meth:`merge_round`) reads, its first merge's
         included (the first is taken whatever it reads)
     :ptype merge_round_bytes: int
-    :param merge_round_most: the merges a merge round takes at most (:data:`MERGE_ROUND_MOST`)
+    :param merge_round_most: the merges a merge round takes at most (:data:`_MERGE_ROUND_MOST`)
     :ptype merge_round_most: int
     :raises ValueError: for a rule of a table with no schema, a schema missing a rule's column, an instant or canonical
         column that is not a text key column of its table, a canonical type with no one spelling, a computed column
@@ -9199,8 +9196,8 @@ class SharedCopyBackend:
         columns: ColumnHooks | None = None,
         keeps: Mapping[str, KeepNewestUnits] = EMPTY,
         records: Collection[str] = (),
-        merge_round_bytes: int = MERGE_ROUND_BYTES,
-        merge_round_most: int = MERGE_ROUND_MOST,
+        merge_round_bytes: int = _MERGE_ROUND_BYTES,
+        merge_round_most: int = _MERGE_ROUND_MOST,
     ) -> None:
         if pack_below < 0 or pack_target <= 0 or max_files <= 0:
             raise ValueError(f"pack bounds and a file bound are positive: {pack_below}, {pack_target}, {max_files}")
@@ -9209,9 +9206,9 @@ class SharedCopyBackend:
                 f"a merge round's bytes are 0 or more and its merges 1 or more, not {merge_round_bytes}, "
                 f"{merge_round_most}"
             )
-        #: the held parts' bytes a merge round reads, its first merge's included (:data:`MERGE_ROUND_BYTES`)
+        #: the held parts' bytes a merge round reads, its first merge's included (:data:`_MERGE_ROUND_BYTES`)
         self._merge_round_bytes = merge_round_bytes
-        #: the merges a merge round takes at most (:data:`MERGE_ROUND_MOST`)
+        #: the merges a merge round takes at most (:data:`_MERGE_ROUND_MOST`)
         self._merge_round_most = merge_round_most
         declared_records = _declared_records(schemas, rules, records)
         #: each record table's rule (:meth:`record_table`): kept through :meth:`use_rules`, whose rules a product gives
@@ -10332,25 +10329,25 @@ class SharedCopyBackend:
             for part in parts
         )
 
-    async def merge_round(self, scopes: frozenset[tuple[str, str]] | None = None) -> MergeRound | None:
-        """every merge due, as far as the round's bound (:data:`MERGE_ROUND_BYTES`, the backend's
+    async def merge_round(self, scopes: frozenset[tuple[str, str]] | None = None) -> _MergeRound | None:
+        """every merge due, as far as the round's bound (:data:`_MERGE_ROUND_BYTES`, the backend's
         ``merge_round_bytes``), written in the apply worker as one job and published as one version, never between a
         change and the version showing it: per-run tables re-cut, scopes over the tier bound, the policy's tier merges
         of every table and scope (the lowest level first), the packing of small parts, in that order
         (:func:`_merge_job`). Each merged part is written once; every other part is the base's own file.
 
         The policy's tier merges look only at ``scopes``' pairs (:meth:`merge_scopes`: the apply lane hands the pairs
-        moved since its last round and the round's :attr:`MergeRound.left`), and only their runs' times are read, by
+        moved since its last round and the round's :attr:`_MergeRound.left`), and only their runs' times are read, by
         the scope key; None looks at every scope once (a cold start).
 
         :param scopes: the (table, part name) pairs looked at; None for every scope
         :ptype scopes: frozenset[tuple[str, str]] | None
         :return: what it merged; None when none is due
-        :rtype: MergeRound | None
+        :rtype: _MergeRound | None
         """
         return await self._merged(most=self._merge_round_most, scopes=scopes)
 
-    async def _merged(self, *, most: int, scopes: frozenset[tuple[str, str]] | None) -> MergeRound | None:
+    async def _merged(self, *, most: int, scopes: frozenset[tuple[str, str]] | None) -> _MergeRound | None:
         """a round of at most ``most`` merges, and the byte bound, published as one version."""
         if not any(rule.split for rule in self._rules.values()):
             return None
@@ -10451,7 +10448,7 @@ class SharedCopyBackend:
                 }
             },
         )
-        return MergeRound(
+        return _MergeRound(
             version=version,
             merges=merges,
             written_bytes=written_bytes,

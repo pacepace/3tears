@@ -20,7 +20,7 @@ alone is taken into an empty queue, so it is never refused for good.
 
 **Merges.** A change landing in a per-run table's parts (``PartRule.run_column``) makes a merge due
 (:class:`~threetears.core.collections.shared_copy.MergePolicy`). The lane runs one round of the merges due, as one
-publish (``SharedCopyBackend.merge_round``: every table and scope due, bounded by ``shared_copy.MERGE_ROUND_BYTES``),
+publish (``SharedCopyBackend.merge_round``: every table and scope due, bounded by ``shared_copy._MERGE_ROUND_BYTES``),
 before the next change, and keeps running rounds while nothing is queued until none is due: a change waits for one
 bounded round at most, and no merge sits between a change and the version showing it (reports' ``_merge_soon``: one
 merge a lock turn, now one round). Why rounds (prod 2026-12-19): a version a merge made 355 versions in 24 minutes. A

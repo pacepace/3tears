@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -20,14 +21,11 @@ from packages.core.tests.unit.collections import copy_hooks
 from threetears.core.collections.copy_lane import ApplyLane
 from threetears.core.collections.copy_parts import PartRule, tier_of, tier_part
 from threetears.core.collections.shared_copy import (
-    MERGE_ROUND_BYTES,
-    MERGE_ROUND_MOST,
     Applied,
     LetGone,
     ROWS,
     ChangePage,
     MergePolicy,
-    MergeRound,
     Merged,
     RunTimes,
     SharedCopyBackend,
@@ -35,6 +33,11 @@ from threetears.core.collections.shared_copy import (
     held_parts,
 )
 from threetears.core.shared_arrow import MappedSegment, SharedArrowStore, VersionFile, version_files
+
+#: the backend's default bounds, as its constructor states them (``SharedCopyBackend(merge_round_bytes=,
+#: merge_round_most=)``): 64 MiB of held parts and 16 merges a round
+_ROUND_BYTES = 64 << 20
+_ROUND_MOST = 16
 
 TABLES = ("runs_a", "runs_b", "runs_c")
 STATES = ("AK", "CA", "GA", "NC", "NY", "VA")
@@ -72,8 +75,8 @@ def _backend(
     store: SharedArrowStore,
     merges: MergePolicy | None = None,
     *,
-    merge_round_bytes: int = MERGE_ROUND_BYTES,
-    merge_round_most: int = MERGE_ROUND_MOST,
+    merge_round_bytes: int = _ROUND_BYTES,
+    merge_round_most: int = _ROUND_MOST,
 ) -> SharedCopyBackend:
     # tier merges themselves, the small scopes unpacked (packing: test_copy_bounded_files)
     return SharedCopyBackend(
@@ -185,10 +188,10 @@ class TestBounded:
     ) -> None:
         # a round of one merge (its first is taken whatever it reads): the change queued waits for that one, not 18
         backend = _backend(store, merge_round_bytes=0)
-        rounds: list[MergeRound] = []
+        rounds: list[Any] = []
         merge_round = backend.merge_round
 
-        async def kept_round(scopes: frozenset[tuple[str, str]] | None = None) -> MergeRound | None:
+        async def kept_round(scopes: frozenset[tuple[str, str]] | None = None) -> Any | None:
             merged = await merge_round(scopes)
             if merged is not None:
                 rounds.append(merged)
@@ -236,7 +239,7 @@ class TestBounded:
         finally:
             await probe.close()
         # alike to a few hundred bytes (their run lists' footers): four of the least pass three of the most
-        assert 0 < max(groups) < MERGE_ROUND_BYTES and 4 * min(groups) > 3 * max(groups)
+        assert 0 < max(groups) < _ROUND_BYTES and 4 * min(groups) > 3 * max(groups)
         group = max(groups)
         # room for three groups' parts: the first merge and two more, the fourth past the bound
         backend = _backend(store, merge_round_bytes=3 * group)
@@ -349,7 +352,7 @@ def _timed_run(run: int, states: Sequence[str], width: int = 20) -> list[ChangeP
 
 
 def _timed_backend(
-    store: SharedArrowStore, merges: MergePolicy, *, merge_round_bytes: int = MERGE_ROUND_BYTES
+    store: SharedArrowStore, merges: MergePolicy, *, merge_round_bytes: int = _ROUND_BYTES
 ) -> SharedCopyBackend:
     return SharedCopyBackend(
         store,
@@ -371,12 +374,12 @@ def _asked(path: Path) -> list[tuple[str, int]]:
     return [(lines[at], int(lines[at + 1])) for at in range(0, len(lines), 2)]
 
 
-def _kept(monkeypatch: pytest.MonkeyPatch, backend: SharedCopyBackend) -> list[MergeRound]:
+def _kept(monkeypatch: pytest.MonkeyPatch, backend: SharedCopyBackend) -> list[Any]:
     """every round the backend publishes, kept as the lane runs them."""
-    rounds: list[MergeRound] = []
+    rounds: list[Any] = []
     merge_round = backend.merge_round
 
-    async def kept_round(scopes: frozenset[tuple[str, str]] | None = None) -> MergeRound | None:
+    async def kept_round(scopes: frozenset[tuple[str, str]] | None = None) -> Any | None:
         # a cold start's round asked as merge_round() asks it
         merged = await (merge_round() if scopes is None else merge_round(scopes))
         if merged is not None:

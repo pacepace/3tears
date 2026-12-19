@@ -58,6 +58,15 @@
 # callers.
 
 [[release]]
+version = "0.99.0"
+since = "v0.98.0"
+summary = """
+Core's copy fixes only: a takeover judges its copy by the table's newest data record, and a copy's merges publish a
+round at a time. No public name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
 version = "0.98.0"
 since = "v0.97.1"
 summary = """
