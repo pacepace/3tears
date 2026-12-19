@@ -1063,3 +1063,32 @@ class MergesWhile:
         while not self.fail and os.path.exists(self.path) and time.monotonic() < deadline:
             time.sleep(0.01)
         return ByCount().due(rule, parts, runs)
+
+
+@dataclass(frozen=True, slots=True)
+class RecordsRuns:
+    """a merge policy merging by count (``ByCount``) that appends, a line a scope it is asked about, the held runs'
+    rows it was handed for that scope (0 for none): which scopes a round looked at, and the runs' times it saw.
+
+    :ivar path: the file appended to
+    """
+
+    path: str
+
+    def due(
+        self, rule: PartRule, parts: Sequence[tuple[int, int, int, str]], runs: pa.Table | None
+    ) -> tuple[int, Sequence[str]] | None:
+        """``ByCount``'s merge due, the scope's runs' rows recorded.
+
+        :param rule: the table's rule
+        :ptype rule: PartRule
+        :param parts: one scope's parts, by first run
+        :ptype parts: Sequence[tuple[int, int, int, str]]
+        :param runs: the scope's held runs
+        :ptype runs: pa.Table | None
+        :return: the level and the group, or None
+        :rtype: tuple[int, Sequence[str]] | None
+        """
+        with open(self.path, "a", encoding="utf-8") as recorded:
+            recorded.write(f"{rule.table} {0 if runs is None else runs.num_rows}\n")
+        return ByCount().due(rule, parts, runs)

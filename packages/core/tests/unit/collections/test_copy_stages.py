@@ -1229,9 +1229,9 @@ async def test_a_whole_settle_is_a_step_of_the_apply_lane_its_merge_run_and_a_ch
         order.append("apply")
         return await apply(*args, **kwargs)
 
-    async def spied_merge() -> Any:
+    async def spied_merge(*args: Any) -> Any:
         order.append("merge")
-        return await merge()
+        return await merge(*args)
 
     monkeypatch.setattr(backend, "settle_whole", gated_settle)
     monkeypatch.setattr(backend, "apply", spied_apply)

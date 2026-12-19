@@ -25,6 +25,8 @@ from threetears.core.collections.shared_copy import (
     ChangePage,
     MergePolicy,
     MergeRound,
+    Merged,
+    RunTimes,
     SharedCopyBackend,
     file_name,
     held_parts,
@@ -63,7 +65,9 @@ def _run(run: int, width: int) -> list[ChangePage]:
     return [ChangePage(ROWS, table, rows) for table in TABLES]
 
 
-def _backend(store: SharedArrowStore, merges: MergePolicy | None = None, **kwargs: int) -> SharedCopyBackend:
+def _backend(
+    store: SharedArrowStore, merges: MergePolicy | None = None, *, merge_round_bytes: int = MERGE_ROUND_BYTES
+) -> SharedCopyBackend:
     # tier merges themselves, the small scopes unpacked (packing: test_copy_bounded_files)
     return SharedCopyBackend(
         store,
@@ -72,7 +76,7 @@ def _backend(store: SharedArrowStore, merges: MergePolicy | None = None, **kwarg
         merges=merges,
         preload=(copy_hooks.__name__,),
         pack_below=0,
-        **kwargs,
+        merge_round_bytes=merge_round_bytes,
     )
 
 
@@ -174,8 +178,8 @@ class TestBounded:
         rounds: list[MergeRound] = []
         merge_round = backend.merge_round
 
-        async def kept_round() -> MergeRound | None:
-            merged = await merge_round()
+        async def kept_round(scopes: frozenset[tuple[str, str]] | None = None) -> MergeRound | None:
+            merged = await merge_round(scopes)
             if merged is not None:
                 rounds.append(merged)
             return merged
@@ -287,3 +291,212 @@ class TestFailedOrCancelled:
         finally:
             gate.unlink(missing_ok=True)
             await backend.close()
+
+
+# -- the runs' times a round reads: the scopes a change touched alone (the owner's ruling, 2026-12-19) -------------
+
+HELD = "held_runs"
+HELD_SCHEMA = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("run_id", pa.int64()),
+        pa.field("data_time", pa.timestamp("us", tz="UTC")),
+        pa.field("model", pa.string()),
+    ]
+)
+HELD_RULE = PartRule(HELD, ("state", "run_id"), scope_column="state")
+RUN_TIMES = RunTimes(
+    table=HELD, scope_column="state", run_column="run_id", time_column="data_time", model_column="model"
+)
+
+
+def _states(count: int) -> tuple[str, ...]:
+    return tuple(f"S{at:02d}" for at in range(count))
+
+
+def _timed_run(run: int, states: Sequence[str], width: int = 20) -> list[ChangePage]:
+    """one run's rows in every per-run table, and its held run (time and model) in each state."""
+    count = len(states)
+    rows = pa.table(
+        {
+            "state": pa.array(np.repeat(np.array(states), width), pa.string()),
+            "run_id": pa.array(np.full(count * width, run), pa.int64()),
+            "candidate_id": pa.array(np.tile(np.arange(width), count), pa.int64()),
+            "votes": pa.array(np.full(count * width, run), pa.int64()),
+        },
+        schema=SCHEMA,
+    )
+    held = pa.table(
+        {
+            "state": pa.array(list(states), pa.string()),
+            "run_id": pa.array([run] * count, pa.int64()),
+            "data_time": pa.array([run * 60_000_000] * count, pa.timestamp("us", tz="UTC")),
+            "model": pa.array(["m"] * count, pa.string()),
+        },
+        schema=HELD_SCHEMA,
+    )
+    return [*(ChangePage(ROWS, table, rows) for table in TABLES), ChangePage(ROWS, HELD, held)]
+
+
+def _timed_backend(
+    store: SharedArrowStore, merges: MergePolicy, *, merge_round_bytes: int = MERGE_ROUND_BYTES
+) -> SharedCopyBackend:
+    return SharedCopyBackend(
+        store,
+        {**dict.fromkeys(TABLES, SCHEMA), HELD: HELD_SCHEMA},
+        {**{table: _rule(table) for table in TABLES}, HELD: HELD_RULE},
+        merges=merges,
+        run_times=RUN_TIMES,
+        preload=(copy_hooks.__name__,),
+        pack_below=0,
+        merge_round_bytes=merge_round_bytes,
+    )
+
+
+def _asked(path: Path) -> list[tuple[str, int]]:
+    """the scopes the recording policy was asked about since the file was cleared: each one's table and runs' rows."""
+    if not path.exists():
+        return []
+    lines = path.read_text(encoding="utf-8").split()
+    return [(lines[at], int(lines[at + 1])) for at in range(0, len(lines), 2)]
+
+
+def _kept(monkeypatch: pytest.MonkeyPatch, backend: SharedCopyBackend) -> list[MergeRound]:
+    """every round the backend publishes, kept as the lane runs them."""
+    rounds: list[MergeRound] = []
+    merge_round = backend.merge_round
+
+    async def kept_round(scopes: frozenset[tuple[str, str]] | None = None) -> MergeRound | None:
+        # a cold start's round asked as merge_round() asks it
+        merged = await (merge_round() if scopes is None else merge_round(scopes))
+        if merged is not None:
+            rounds.append(merged)
+        return merged
+
+    monkeypatch.setattr(backend, "merge_round", kept_round)
+    return rounds
+
+
+class TestRunTimesByScope:
+    @pytest.mark.parametrize("states", [6, 50])
+    async def test_a_round_reads_the_runs_of_the_states_a_change_touched_alone(
+        self, store: SharedArrowStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, states: int
+    ) -> None:
+        asked = tmp_path / "asked"
+        backend = _timed_backend(store, copy_hooks.RecordsRuns(str(asked)))
+        rounds = _kept(monkeypatch, backend)
+        lane = ApplyLane(backend)
+        try:
+            names = _states(states)
+            # runs 1-10 in every state through the lane: its first round looks at every scope (a cold start)
+            for run in range(1, 11):
+                await lane.apply(_timed_run(run, names))
+            await lane.drained()
+            asked.unlink(missing_ok=True)
+            rounds.clear()
+            # run 11 in one state: its merges come due, every other state's runs and parts as they were
+            await lane.apply(_timed_run(11, names[:1]))
+            await lane.drained()
+            # the policy was asked about that state alone, a table each, and handed its 11 runs
+            # (the round after it looks at the state again, its parts rewritten, and finds nothing due)
+            first = _asked(asked)[: len(TABLES)]
+            assert sorted(first) == [(table, 11) for table in TABLES]
+            assert {table for table, _ in _asked(asked)} == set(TABLES)
+            assert len(_asked(asked)) == 2 * len(TABLES)
+            # the runs' times read: that state's held-runs part, 11 rows, whatever the states held (6 or 50)
+            assert rounds[0].run_rows == 11
+            assert rounds[0].merged == len(TABLES)
+        finally:
+            await lane.close()
+            await backend.close()
+
+    async def test_a_cold_start_looks_at_every_scope_once(
+        self, store: SharedArrowStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked = tmp_path / "asked"
+        names = _states(6)
+        made = _timed_backend(store, copy_hooks.RecordsRuns(str(asked)))
+        try:
+            for run in range(1, 6):
+                await made.apply(_timed_run(run, names))
+        finally:
+            await made.close()
+        # a fresh backend and lane over the store held: the first round looks at every state of every table
+        backend = _timed_backend(store, copy_hooks.RecordsRuns(str(asked)))
+        rounds = _kept(monkeypatch, backend)
+        lane = ApplyLane(backend)
+        try:
+            asked.unlink(missing_ok=True)
+            await lane.apply(_timed_run(6, names[:1]))
+            await lane.drained()
+            assert len(_asked(asked)) == len(TABLES) * len(names)
+            asked.unlink()
+            # the next change looks at its own state alone
+            await lane.apply(_timed_run(7, names[:1]))
+            await lane.drained()
+            assert sorted(_asked(asked)) == [(table, 7) for table in TABLES]
+            assert rounds == []  # nothing came due: no round published
+        finally:
+            await lane.close()
+            await backend.close()
+
+    async def test_scopes_left_due_by_the_bound_are_looked_at_next_round_with_no_new_change(
+        self, store: SharedArrowStore, tmp_path: Path
+    ) -> None:
+        asked = tmp_path / "asked"
+        names = _states(6)
+        backend = _timed_backend(store, copy_hooks.RecordsRuns(str(asked)), merge_round_bytes=0)
+        try:
+            for run in range(1, 12):
+                await backend.apply(_timed_run(run, names))
+            first = await backend.merge_round(None)
+            assert first is not None and first.merged == 1
+            merged = {(one.table, tier_scope_of(one)) for one in first.merges}
+            # every other (table, state) is still due: handed to the next round, which a change never named
+            due = {(table, state) for table in TABLES for state in names}
+            assert due - merged <= first.left
+            seen = set(merged)
+            left = first.left
+            while (done := await backend.merge_round(left)) is not None:
+                seen |= {(one.table, tier_scope_of(one)) for one in done.merges}
+                left = done.left
+            assert seen == due
+        finally:
+            await backend.close()
+
+    async def test_a_failed_rounds_scopes_carry_to_the_next_round(
+        self, store: SharedArrowStore, tmp_path: Path
+    ) -> None:
+        gate = tmp_path / "fail"
+        backend = _timed_backend(store, copy_hooks.MergesWhile(str(gate), fail=True))
+        lane = ApplyLane(backend)
+        try:
+            for run in range(1, 11):
+                await lane.apply(_timed_run(run, ("VA",)))
+            await lane.apply(_timed_run(1, ("NC",)))
+            await lane.drained()
+            gate.touch()
+            # VA's merge comes due; its round fails, the copy as it was
+            await lane.apply(_timed_run(11, ("VA",)))
+            await lane.drained()
+            error = lane.status().last_error
+            assert error is not None and "a merge failing" in error
+            gate.unlink()
+            # a change to NC alone: its round still looks at VA, handed before and never looked at
+            await lane.apply(_timed_run(2, ("NC",)))
+            await lane.drained()
+            current = store.current
+            assert current is not None
+            for table in TABLES:
+                assert tier_part("VA", 1, 1, 10) in held_parts(store.root, current.name, table)
+        finally:
+            gate.unlink(missing_ok=True)
+            await lane.close()
+            await backend.close()
+
+
+def tier_scope_of(merged: Merged) -> str:
+    """the state a round's merge of one table merged (one group in it)."""
+    found = tier_of(merged.written[0])
+    assert found is not None
+    return found[0]

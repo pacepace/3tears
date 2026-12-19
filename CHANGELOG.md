@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a merge round reads the runs' times of the scopes a change touched alone
+
+**Added.** `SharedCopyBackend.merge_round(scopes=)`, `SharedCopyBackend.merge_scopes(applied)`, and
+`MergeRound.left` / `MergeRound.run_rows`.
+
+- core: each merge mapped every part of the copy's `RunTimes` table (reports' `lsf_held_runs`, ~31k rows by a
+  night's end) and asked the policy about every scope of every per-run table, for a change to one state. A policy's
+  merge due is a function of one scope's parts and runs, so the apply lane now hands each round the (table, scope)
+  pairs moved since its last round (`merge_scopes`: per-run parts and held-runs parts written or dropped) and the
+  round's own `left` (scopes its bound left due, scopes it did not look at, scopes whose parts it rewrote). The
+  round asks the policy about those alone and maps only their held-runs parts (a scope's own part, or its pack), by
+  the scope key. The lane's set is a frozenset replaced whole once a round publishes: a failed or cancelled round
+  keeps the pairs it was handed. The lane's first round looks at every scope once (a cold start).
+
 ### core: a copy's merges publish a round at a time, one version for every merge due
 
 **Added.** `SharedCopyBackend.merge_round() -> MergeRound | None` (`version`, `merges`, `written_bytes`, `merged`),

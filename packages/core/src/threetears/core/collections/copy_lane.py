@@ -292,6 +292,9 @@ class ApplyLane:
         self._failed = 0
         self._merges = 0
         self._merge_rounds = 0
+        #: the (table, part name) pairs the next merge round looks at (``SharedCopyBackend.merge_scopes``): a read-only
+        #: snapshot replaced whole, on the loop; None until the first round, which looks at every scope (a cold start)
+        self._scopes: frozenset[tuple[str, str]] | None = None
         self._restarts = 0
         self._waits = 0
         self._last_error: str | None = None
@@ -657,6 +660,8 @@ class ApplyLane:
 
     def _merge_after(self, applied: Applied) -> None:
         rules = self._backend.rules
+        if self._scopes is not None:
+            self._scopes = self._scopes | self._backend.merge_scopes(applied)
         # a per-run table's change may make a tier merge due; the backend says when small parts are due a packing, or
         # the version holds more files than its bound (``SharedCopyBackend``'s ``max_files``)
         if applied.merge_due or any(
@@ -784,7 +789,8 @@ class ApplyLane:
     async def _merge_once(self) -> None:
         self._merge_turn = False
         try:
-            merged = await self._backend.merge_round()
+            # the pairs moved since the last round and those it left (None at a cold start: every scope once)
+            merged = await self._backend.merge_round(self._scopes)
         except Exception as exc:  # prawduct:allow prawduct/broad-except -- a merge is layout: the copy is whole without it, and the next per-run change makes it due again
             if isinstance(exc, BrokenProcessPool):
                 self._restarts += 1
@@ -792,9 +798,12 @@ class ApplyLane:
             self._last_error = f"a tier merge: {type(exc).__name__}: {exc}"
             contain(exc, log=log, what="a tier merge of the copy failed; the copy is as it was", level="error")
             return
+        # replaced whole, only once the round is published: a failed or cancelled round keeps the pairs it was handed
         if merged is None:
             self._merge_due = False
+            self._scopes = frozenset()
         else:
+            self._scopes = merged.left
             self._merges += merged.merged
             self._merge_rounds += 1
 
