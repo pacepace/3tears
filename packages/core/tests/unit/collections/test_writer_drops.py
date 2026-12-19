@@ -130,16 +130,24 @@ def _units(named: NamedDrops) -> list[tuple[Any, ...]]:
 
 
 class _Head:
-    """the change log's head for the table, as the writer's generation source answers it (NATS, here a value)."""
+    """the change log's head for the table, as the writer's generation source answers it (NATS, here a value):
+    ``token`` its newest record of any kind, ``data`` its newest record that is not quiet-time cleanup's (``token``
+    when none is given: the newest record is a data record)."""
 
-    def __init__(self, token: str) -> None:
+    def __init__(self, token: str, data: str | None = None) -> None:
         self.token = token
+        self.data = data
         self.reads = 0
 
     async def current(self, table_name: str) -> str:
         assert table_name == TABLE
         self.reads += 1
         return self.token
+
+    async def current_data(self, table_name: str) -> str:
+        assert table_name == TABLE
+        self.reads += 1
+        return self.token if self.data is None else self.data
 
 
 class _World:
@@ -570,6 +578,34 @@ async def test_a_takeover_with_its_copy_at_the_head_is_ready_and_names_the_copys
     writer = _writer(world, _Head("inc:12"))
     named = await _named(writer, world, _rows(("GA", 3, "r", "lsf a run 3", "2026-11-03T21:00:00Z")), "inc:12")
     assert _units(named) == [("GA", 1, "r")]
+
+
+async def test_a_takeover_whose_tables_newest_record_is_cleanups_is_ready_at_the_newest_data_record(
+    world: _World,
+) -> None:
+    """Flips if a writer that just took the lease judges its copy by the table's newest record of any kind: past a
+    copy's data mark, quiet-time cleanup's records (which no data write follows on a quiet table) kept every state
+    behind for ever (prod 2026-12-19, lsf_county_projections: a history load stalled 8 hours, 35 states behind, both
+    followers current). The copy's mark is its newest data record (``GenerationMarks.held_at``), so the head it is
+    judged against is the table's newest data record (``LogHead.current_data``)."""
+    await world.apply(_rows(("CA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:9", data="inc:7")
+    writer = _writer(world, head)
+    every = {"state:GA", "state:CA"}
+    with world.at("inc:7") as copy:
+        assert await writer.ready(copy, every) == every, "cleanup's records past the copy's data mark held it behind"
+    assert _gauge("threetears_keep_units_copy_behind", "state:CA") == 0
+    assert head.reads == 1, "the head read once"
+
+
+async def test_a_takeover_with_a_data_record_past_its_copys_mark_is_still_behind(world: _World) -> None:
+    """Flips if a data record past the copy's mark no longer holds a fresh writer back: the copy may not hold every
+    commit another writer made, so it names no drops until it does (cleanup's records past that changing nothing)."""
+    await world.apply(_rows(("CA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:9", data="inc:8"))
+    with world.at("inc:7") as copy:
+        assert await writer.ready(copy, {"state:CA"}) == frozenset()
+    assert _gauge("threetears_keep_units_copy_behind", "state:CA") == 1
 
 
 async def test_a_scope_a_dead_write_withheld_is_ready_for_a_load_replacing_what_it_left(world: _World) -> None:

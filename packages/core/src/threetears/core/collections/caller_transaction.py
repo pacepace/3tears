@@ -1636,7 +1636,12 @@ class CallerTransaction:
         )
 
     def restate_many(
-        self, collection: BaseCollection[Any], rows: Mapping[Any, dict[str, Any]], turns: LoopTurns | None = None
+        self,
+        collection: BaseCollection[Any],
+        rows: Mapping[Any, dict[str, Any]],
+        turns: LoopTurns | None = None,
+        *,
+        owned: bool = False,
     ) -> None:
         """:meth:`restate` each key of ``rows`` with its row, in one pass over the enrollments.
 
@@ -1653,10 +1658,18 @@ class CallerTransaction:
         :param turns: turns with the caller's loop while ``rows`` is copied (:func:`~threetears.core.loop_turns.stepped`);
             None to copy it in one call
         :ptype turns: LoopTurns | None
+        :param owned: ``rows`` is a dict the caller made for this call and hands over, kept as it is and never copied:
+            33,786 keys copied on the loop held it 0.8 ms of a bulk delete's 1.3 ms turn (a 10-core Apple host,
+            2026-12-19); the caller neither reads nor changes it after
+        :ptype owned: bool
         :return: nothing
         :rtype: None
         """
-        held = dict(rows.items() if turns is None else stepped(rows.items(), turns))
+        held = (
+            rows
+            if owned and type(rows) is dict
+            else dict(rows.items() if turns is None else stepped(rows.items(), turns))
+        )
         # the dict itself, never a proxy over it: the settle empties it off the loop once it is laid over the
         # enrollments (_released), and a proxy's dict cannot be emptied. Nothing reads it but _enrollments
         self._restated = with_chunk(self._restated, ((self._enrolled_count, collection, held),))

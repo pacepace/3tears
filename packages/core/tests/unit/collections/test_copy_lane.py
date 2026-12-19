@@ -271,9 +271,15 @@ class TestMerges:
                 assert tier_part(state, 1, 1, 10) in parts
                 assert {tier_of(name) for name in parts} == {(state, 1, 1, 10), (state, 0, 11, 11), (state, 0, 12, 12)}
             status = lane.status()
-            assert status.merges == 2
-            # the merges are versions of their own, after the changes: none between a change and its publish
-            assert _number(current.name) == _number(outcomes[-1].version) + 1
+            # both states' merges in one round, one version (``SharedCopyBackend.merge_round``; before rounds, a
+            # version each)
+            assert (status.merges, status.merge_rounds) == (2, 1)
+            # the round is a version of its own, after the changes making it due: none between a change and its
+            # publish, so the versions published are the 12 changes' and the one round's
+            numbers = {_number(applied.version) for applied in outcomes}
+            assert len(numbers) == 12
+            published = set(range(_number(outcomes[0].version), _number(current.name) + 1))
+            assert len(published - numbers) == status.merge_rounds
             held = _held(store, "runs")
             assert held.num_rows == 12 * 40
             assert pc.max(held["run_id"]).as_py() == 12

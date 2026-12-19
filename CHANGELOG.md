@@ -6,6 +6,83 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.99.0 -- 2026-12-19
+
+### core: a bulk delete returning its rows drops what it held off the loop
+
+**Added.** `CallerTransaction.restate_many(owned=)`: a dict the caller made for the call is kept, not copied.
+
+- core: a 33,786-key `delete_rows` on a collection whose messages carry columns dropped its plan (the bound keys,
+  the callers' keys under them, 34 statements' key arrays) on the loop as `delete_many_returning` returned, 1.5 ms in
+  one turn, then copied its restated rows and dropped its rows by key and enrollments in the next, 1.3 ms (a 10-core
+  Apple host); a CI runner timed 12.5 ms in one gap against its 8.8 ms bound. Each is now freed on a worker thread
+  taking turns with the loop (`emptied`), as are each statement's returned rows and the delete plan's groups; the
+  restated rows are handed to the transaction whole (`owned=True`). The longest loop turn after the last statement
+  is 0.2 ms, and the worst gap the process spent CPU in 1.5-1.7 ms (was 2.4-2.8 ms).
+
+### core, epoch: the merge rounds' boundary review: a version name is never given twice, a count bound, let-go scopes, `reads_data`
+
+**Added.** `SharedCopyBackend(merge_round_most=)` (16 by default); `BrokerGenerationSource.reads_data` and
+`EpochGenerationSource.reads_data`.
+
+- core: the copy's version count moved on only after a publish and the steps after it (its files counted, its result
+  closed). One of those raising, or a cancel landing during the publish's thread, gave the published name to the next
+  change, whose publish found that version there and kept it as it was: the change's rows lost, saying nothing. Every
+  publish of the copy (a change, its let-go, a landed part, a whole settle, a merge round) now takes its name before
+  it publishes (`_name_taken`); a publish that fails leaves a gap in the numbers, never a name used twice.
+- core: a merge round takes at most `merge_round_most` merges beside its byte bound, so many tiny merges due (a state
+  a table) never make one round, and a change queued behind it, wait for all of them. 16 is a judgement: about
+  0.8 s at the ~50 ms a merge measured.
+- core: `merge_scopes` takes the hooks' let-go publish's parts too (`Applied.let_go.parts`): a let-go rewriting a
+  state's per-run or held-runs parts makes that state looked at in the next round.
+- core, epoch: a generation source says whether it answers data heads for real (`reads_data`): a
+  `BrokerGenerationSource` only over a reader with `read_data`; an `EpochGenerationSource` always. A consumer checks
+  it as it starts (`LogHead`'s docstring: optional, not a protocol member).
+
+### core: a merge round reads the runs' times of the scopes a change touched alone
+
+**Added.** `SharedCopyBackend.merge_round(scopes=)`, `SharedCopyBackend.merge_scopes(applied)`, and
+the round's `left` / `run_rows` (attributes of `merge_round()`'s result).
+
+- core: each merge mapped every part of the copy's `RunTimes` table (reports' `lsf_held_runs`, ~31k rows by a
+  night's end) and asked the policy about every scope of every per-run table, for a change to one state. A policy's
+  merge due is a function of one scope's parts and runs, so the apply lane now hands each round the (table, scope)
+  pairs moved since its last round (`merge_scopes`: per-run parts and held-runs parts written or dropped) and the
+  round's own `left` (scopes its bound left due, scopes it did not look at, scopes whose parts it rewrote). The
+  round asks the policy about those alone and maps only their held-runs parts (a scope's own part, or its pack), by
+  the scope key. The lane's set is a frozenset replaced whole once a round publishes: a failed or cancelled round
+  keeps the pairs it was handed. The lane's first round looks at every scope once (a cold start).
+
+### core: a copy's merges publish a round at a time, one version for every merge due
+
+**Added.** `SharedCopyBackend.merge_round()` (its result's `version`, `merges`, `written_bytes`, `merged`; the result
+type is private), `SharedCopyBackend(merge_round_bytes=)` (64 MiB by default) and `LaneStatus.merge_rounds`.
+
+- core: the apply lane published each tier merge as a version of its own: one table's one scope, 10 run parts into 1.
+  On prod (2026-12-19, reports) that made 355 shared versions in 24 minutes, 9 a second at peaks, and the store held
+  6.84 of its 8 GiB while the superseded versions waited to be let go. The lane's merge turn now runs
+  `merge_round`: every merge due (re-cuts, scopes over the tier bound, the policy's tier merges of every table and
+  scope, packings, in the order a lone merge took them) in one worker job, published as one version that writes only
+  the merged parts and links every other part from its base. A round takes its first merge whatever it reads, then
+  more only while the held parts they read stay within `merge_round_bytes`, so a change queued behind a round waits
+  for one bounded round. `merge()` is a round of one, as before. `LaneStatus.merges` counts the merges (groups
+  merged), `merge_rounds` the versions.
+
+### core, epoch: a takeover judges its copy by the table's newest data record
+
+**Changed.** `LogHead` (``threetears.core.collections.writer_drops``) gains `current_data(table_name) -> str` and is
+runtime-checkable; a head handed to `WriterDrops` must have it. `EpochGenerationSource.current_data`,
+`EpochGenerationSource.read_data` / `EpochGenerationReader.read_data` and `BrokerGenerationSource.current_data` are new.
+
+- core: `WriterDrops` read the takeover head as the table's newest record of any kind (`current`), but a copy's mark is
+  its newest data record (`GenerationMarks.held_at`), which quiet-time cleanup's records never move. Once a quiet
+  table's newest record was cleanup's, every writer taking the lease judged every state behind for ever (prod
+  2026-12-19, lsf_county_projections: a history load stalled 8 hours, 35 states behind). It now reads `current_data`:
+  the table's newest record that is not cleanup's, from the same one keyed get a key `current` makes. A consumer that
+  compares a copy's mark with the head itself (reports' `CountyDrops`) calls `current_data` the same way.
+- core: `BrokerGenerationSource.current_data` refuses (`GenerationUnavailableError`) a reader with no `read_data`,
+  never answering the newest record in its place.
+
 ## v0.98.0 -- 2026-12-18
 
 ### tests: the timing guard refuses a seconds-scale bound tighter than the timeout on the work it timed
