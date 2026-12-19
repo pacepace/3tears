@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: the merge rounds' boundary review: a version name is never given twice, a count bound, let-go scopes, `reads_data`
+
+**Added.** `MERGE_ROUND_MOST` (16) and `SharedCopyBackend(merge_round_most=)`; `BrokerGenerationSource.reads_data` and
+`EpochGenerationSource.reads_data`.
+
+- core: the copy's version count moved on only after a publish and the steps after it (its files counted, its result
+  closed). One of those raising, or a cancel landing during the publish's thread, gave the published name to the next
+  change, whose publish found that version there and kept it as it was: the change's rows lost, saying nothing. Every
+  publish of the copy (a change, its let-go, a landed part, a whole settle, a merge round) now takes its name before
+  it publishes (`_name_taken`); a publish that fails leaves a gap in the numbers, never a name used twice.
+- core: a merge round takes at most `merge_round_most` merges beside its byte bound, so many tiny merges due (a state
+  a table) never make one round, and a change queued behind it, wait for all of them. 16 is a judgement: about
+  0.8 s at the ~50 ms a merge measured.
+- core: `merge_scopes` takes the hooks' let-go publish's parts too (`Applied.let_go.parts`): a let-go rewriting a
+  state's per-run or held-runs parts makes that state looked at in the next round.
+- core, epoch: a generation source says whether it answers data heads for real (`reads_data`): a
+  `BrokerGenerationSource` only over a reader with `read_data`; an `EpochGenerationSource` always. A consumer checks
+  it as it starts (`LogHead`'s docstring: optional, not a protocol member).
+
 ### core: a merge round reads the runs' times of the scopes a change touched alone
 
 **Added.** `SharedCopyBackend.merge_round(scopes=)`, `SharedCopyBackend.merge_scopes(applied)`, and

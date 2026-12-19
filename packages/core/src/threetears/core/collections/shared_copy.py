@@ -319,6 +319,7 @@ __all__ = [
     "LetGoRows",
     "LetGone",
     "MERGE_ROUND_BYTES",
+    "MERGE_ROUND_MOST",
     "MergePolicy",
     "MergeRound",
     "Merged",
@@ -578,7 +579,7 @@ _MAX_VERSION_FILES: Final = 512
 #: the rows it maps, never a newer one. Moved from reports (``follower_parts.MARK_TABLE``)
 MARK_TABLE: Final = "__staged_mark__"
 
-#: the held parts' bytes one merge round reads past its first merge (:meth:`SharedCopyBackend.merge_round`): every
+#: the held parts' bytes one merge round reads, its first merge's included (:meth:`SharedCopyBackend.merge_round`): every
 #: merge due is published in one version (prod 2026-12-19: a version a merge made 355 versions in 24 minutes), and a
 #: change queued behind the round waits for it, so a round takes its first merge as a lone merge was taken, then more
 #: only while their parts stay within this. **Why 64 MiB**: a tier merge streams its mapped parts a batch at a time
@@ -587,6 +588,13 @@ MARK_TABLE: Final = "__staged_mark__"
 #: not yet measured: each round's ``seconds`` and ``written_bytes`` are on its ``copy merge`` log line, to judge it
 #: and this bound on dev (``SharedCopyBackend(merge_round_bytes=)`` sets it)
 MERGE_ROUND_BYTES: Final = 64 << 20
+
+#: the merges one merge round takes at most, beside :data:`MERGE_ROUND_BYTES` (boundary review of #1605): many tiny
+#: merges due (a state a table, each a few KiB) pass no byte bound, and a change queued behind the round waits for each
+#: of them. **Why 16** (a judgement, like the bytes): at the ~50 ms a merge measured above, a round of 16 is under a
+#: second, a small factor of the one merge a change waited for before rounds, and a night's 355 merges in 24 minutes
+#: become about 23 versions, not 355. Each round's ``merges`` and ``seconds`` are on its ``copy merge`` log line
+MERGE_ROUND_MOST: Final = 16
 
 #: how many neighbouring parts of one level :class:`ByCount` merges into one of the next. Moved from reports
 #: (``follower_parts.FAN_OUT``): a scope of N runs holds about ``FAN_OUT * log10(N)`` parts and each row is rewritten
@@ -8493,7 +8501,8 @@ class _Round:
 
     :ivar step: the job's write step
     :ivar most: merges at most; 0 for no count bound (:meth:`SharedCopyBackend.merge` takes 1)
-    :ivar max_bytes: the held parts' bytes the merges after the first may read, the first's included
+    :ivar max_bytes: the held parts' bytes the round's merges may read, the first's included (the first is taken
+        whatever it reads)
     :ivar taken: the held parts' bytes the merges taken read
     :ivar merges: the merges taken
     :ivar names: the result names given
@@ -9159,8 +9168,11 @@ class SharedCopyBackend:
         table (:meth:`record_table`), its columns and its rule, a part a minute bucket, never packed, so a bucket is let
         go whole by scope reading none of its rows. Products never name a record table; none by default
     :ptype records: Collection[str]
-    :param merge_round_bytes: the held parts' bytes a merge round (:meth:`merge_round`) reads past its first merge
+    :param merge_round_bytes: the held parts' bytes a merge round (:meth:`merge_round`) reads, its first merge's
+        included (the first is taken whatever it reads)
     :ptype merge_round_bytes: int
+    :param merge_round_most: the merges a merge round takes at most (:data:`MERGE_ROUND_MOST`)
+    :ptype merge_round_most: int
     :raises ValueError: for a rule of a table with no schema, a schema missing a rule's column, an instant or canonical
         column that is not a text key column of its table, a canonical type with no one spelling, a computed column
         that is not a non-key column of a table the copy holds, or a record of a table the copy does not hold, of one
@@ -9188,13 +9200,19 @@ class SharedCopyBackend:
         keeps: Mapping[str, KeepNewestUnits] = EMPTY,
         records: Collection[str] = (),
         merge_round_bytes: int = MERGE_ROUND_BYTES,
+        merge_round_most: int = MERGE_ROUND_MOST,
     ) -> None:
         if pack_below < 0 or pack_target <= 0 or max_files <= 0:
             raise ValueError(f"pack bounds and a file bound are positive: {pack_below}, {pack_target}, {max_files}")
-        if merge_round_bytes < 0:
-            raise ValueError(f"a merge round's bytes are 0 or more, not {merge_round_bytes}")
-        #: the held parts' bytes a merge round reads past its first merge (:data:`MERGE_ROUND_BYTES`)
+        if merge_round_bytes < 0 or merge_round_most < 1:
+            raise ValueError(
+                f"a merge round's bytes are 0 or more and its merges 1 or more, not {merge_round_bytes}, "
+                f"{merge_round_most}"
+            )
+        #: the held parts' bytes a merge round reads, its first merge's included (:data:`MERGE_ROUND_BYTES`)
         self._merge_round_bytes = merge_round_bytes
+        #: the merges a merge round takes at most (:data:`MERGE_ROUND_MOST`)
+        self._merge_round_most = merge_round_most
         declared_records = _declared_records(schemas, rules, records)
         #: each record table's rule (:meth:`record_table`): kept through :meth:`use_rules`, whose rules a product gives
         self._record_rules: Mapping[str, PartRule] = frozen(
@@ -9528,7 +9546,7 @@ class SharedCopyBackend:
             run_times=self._run_times,
             columns=self._columns,
             # the version this plan's job publishes, read under the apply turn the job runs in: each job's publish
-            # takes ``c-<_next>`` and only then counts on
+            # takes ``c-<_next>`` as it publishes (:meth:`_name_taken`)
             publish=self._next,
         )
 
@@ -9704,14 +9722,13 @@ class SharedCopyBackend:
             )
             outcome: _Outcome = done.value
             worked = time.monotonic()
-            version = f"c-{self._next}"
+            version = self._name_taken()
             let_went = worked
             try:
                 files = await asyncio.to_thread(
                     self._publish_change, version, base, outcome, done.segment, mark, plan.rules
                 )
                 published = let_went = time.monotonic()
-                self._next += 1
                 # counted as soon as the change is published: a raise or a cancel after (its let-go) cannot lose them
                 self._count_hooks(version, outcome)
                 over = self._said_over(version, files)
@@ -9920,10 +9937,9 @@ class SharedCopyBackend:
             result_grow_to=APPLY_PIECE_BYTES,
         )
         outcome: _Outcome = done.value
-        version = f"c-{self._next}"
+        version = self._name_taken()
         try:
             await asyncio.to_thread(self._publish_change, version, base, outcome, done.segment, None, plan.rules)
-            self._next += 1
         finally:
             if done.segment is not None:
                 await asyncio.to_thread(done.segment.close)
@@ -9979,11 +9995,10 @@ class SharedCopyBackend:
         over = False
         try:
             if outcome.parts:
-                published = f"c-{self._next}"
+                published = self._name_taken()
                 count = await asyncio.to_thread(
                     self._publish_change, published, version, outcome, done.segment, None, plan.rules
                 )
-                self._next += 1
                 over = self._said_over(published, count)
         finally:
             if done.segment is not None:
@@ -10085,7 +10100,7 @@ class SharedCopyBackend:
                 result_grow_to=APPLY_PIECE_BYTES,
             )
             outcome: _Outcome = done.value
-            version = f"c-{self._next}"
+            version = self._name_taken()
             try:
                 files = await asyncio.to_thread(
                     self._publish_change, version, current.name, outcome, done.segment, None, plan.rules
@@ -10093,7 +10108,6 @@ class SharedCopyBackend:
             finally:
                 if done.segment is not None:
                     await asyncio.to_thread(done.segment.close)
-            self._next += 1
             self._count_hooks(version, outcome)
             self._whole_due = False
             over = self._said_over(version, files)
@@ -10223,6 +10237,22 @@ class SharedCopyBackend:
         )
         return _staged(running, rules, frozen(scopes))
 
+    def _name_taken(self) -> str:
+        """the next version's name, taken now, before its publish: a name is never given twice.
+
+        **Why** (boundary review of #1605, 2026-12-19): the count moved on only after the publish and the steps after
+        it (its files counted, its result closed). One of those raising, or a cancel landing while the publish's
+        thread ran, left the published name to the next change, whose publish then found the version there and made
+        it current as it was: that change's rows lost, saying nothing. A publish that fails leaves its name unused (a
+        gap in the numbers, harmless: versions are found by the store's current, never counted).
+
+        :return: the name
+        :rtype: str
+        """
+        version = f"c-{self._next}"
+        self._next += 1
+        return version
+
     def _publish_change(
         self,
         version: str,
@@ -10281,8 +10311,8 @@ class SharedCopyBackend:
 
     def merge_scopes(self, applied: Applied) -> frozenset[tuple[str, str]]:
         """the (table, part name) pairs a publish moved that a merge round looks at (:meth:`merge_round`'s
-        ``scopes``): each per-run table's parts it wrote or dropped, and the :class:`RunTimes` table's (its scope's
-        runs moved). Names, never rows; on the event loop.
+        ``scopes``): each per-run table's parts it or its hooks' let-go wrote or dropped, and the :class:`RunTimes`
+        table's (its scope's runs moved). Names, never rows; on the event loop.
 
         :param applied: what a change, a reload or a settle published
         :ptype applied: Applied
@@ -10290,9 +10320,13 @@ class SharedCopyBackend:
         :rtype: frozenset[tuple[str, str]]
         """
         runs_table = None if self._run_times is None else self._run_times.table
+        # the change's own publish and its hooks' let-go's, published right after it (:attr:`Applied.let_go`): a
+        # let-go rewriting a state's per-run or held-runs parts moves that state's merges as a change does
+        moved = (applied.parts, EMPTY if applied.let_go is None else applied.let_go.parts)
         return frozenset(
             (table, _scope_part(part))
-            for table, parts in applied.parts.items()
+            for published in moved
+            for table, parts in published.items()
             if table == runs_table
             or (table in self._rules and self._rules[table].split and self._rules[table].run_column is not None)
             for part in parts
@@ -10314,10 +10348,10 @@ class SharedCopyBackend:
         :return: what it merged; None when none is due
         :rtype: MergeRound | None
         """
-        return await self._merged(most=0, scopes=scopes)
+        return await self._merged(most=self._merge_round_most, scopes=scopes)
 
     async def _merged(self, *, most: int, scopes: frozenset[tuple[str, str]] | None) -> MergeRound | None:
-        """a round of at most ``most`` merges (0 for the byte bound alone), published as one version."""
+        """a round of at most ``most`` merges, and the byte bound, published as one version."""
         if not any(rule.split for rule in self._rules.values()):
             return None
         began = time.monotonic()
@@ -10356,7 +10390,7 @@ class SharedCopyBackend:
                 return None
             done_round: _RoundOutcome = done.value
             outcomes = done_round.outcomes
-            version = f"c-{self._next}"
+            version = self._name_taken()
             try:
                 if segment is None:
                     raise RuntimeError(f"a merge round of {[outcome.table for outcome in outcomes]} wrote nothing")
@@ -10390,7 +10424,6 @@ class SharedCopyBackend:
             finally:
                 if segment is not None:
                     await asyncio.to_thread(segment.close)
-            self._next += 1
             self._said_over(version, files)
         merges = tuple(_merged_of(version, outcome) for outcome in outcomes)
         for outcome in outcomes:

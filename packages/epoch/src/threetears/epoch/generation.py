@@ -1876,6 +1876,16 @@ class EpochGenerationSource(_ChangeLogReading):
         state = await self._declare_now()
         return _token(state.incarnation, 0)
 
+    @property
+    def reads_data(self) -> bool:
+        """whether :meth:`current_data` answers a table's newest data record: always, it reads the log itself
+        (``threetears.core.collections.writer_drops.LogHead``: a consumer checks it as it starts).
+
+        :return: ``True``
+        :rtype: bool
+        """
+        return True
+
     async def current_data(self, table_name: str) -> str:
         """the table's newest data record (:meth:`read_data`), declaring the log when there is none and this source may:
         what a copy's data mark is judged against (``threetears.core.collections.writer_drops.LogHead.current_data``).

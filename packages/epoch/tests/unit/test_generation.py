@@ -180,6 +180,21 @@ class TestTheDataHeadIsTheNewestRecordThatIsNotCleanups:
         with pytest.raises(GenerationUnavailableError, match="read_data"):
             await BrokerGenerationSource(_OnlyNewest()).current_data(_TABLE)
 
+    def test_a_source_says_at_start_whether_it_reads_data_heads(self) -> None:
+        """Flips if a source that would refuse every data head says it reads them, or one that reads them says it does
+        not: a consumer checks ``reads_data`` as it starts (``LogHead``'s docstring), so a pod whose reader cannot say
+        a data record refuses its start rather than every takeover after."""
+
+        class _OnlyNewest:
+            async def read(self, table_name: str) -> str | None:
+                return "inc:9"
+
+        client = FakeNatsClient()
+        assert EpochGenerationSource(client).reads_data
+        assert BrokerGenerationSource(EpochGenerationReader(client)).reads_data
+        assert not BrokerGenerationSource(_OnlyNewest()).reads_data
+        assert not BrokerGenerationSource().reads_data
+
 
 class TestAShortWalkSaysWhyItIsShort:
     """``changes_after`` stops short in three ways; only one is a record gone for good (owner's ruling 2026-12-04)."""

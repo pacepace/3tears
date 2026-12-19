@@ -1468,6 +1468,18 @@ class BrokerGenerationSource:
         """
         return self._reader is not None
 
+    @property
+    def reads_data(self) -> bool:
+        """whether :meth:`current_data` can answer: only with a reader that reads a table's newest data record
+        (``read_data``, a :class:`threetears.epoch.EpochGenerationReader`). A consumer checks it as it starts, so a
+        source that would refuse every data head (a takeover judging nothing) refuses the start instead
+        (``threetears.core.collections.writer_drops.LogHead``).
+
+        :return: ``True`` when the reader reads data records
+        :rtype: bool
+        """
+        return isinstance(self._reader, _DataGenerationReader)
+
     async def current(self, table_name: str) -> str:
         """the table's current generation, as the epoch bucket holds it.
 

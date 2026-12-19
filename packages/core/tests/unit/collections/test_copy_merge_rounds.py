@@ -21,6 +21,9 @@ from threetears.core.collections.copy_lane import ApplyLane
 from threetears.core.collections.copy_parts import PartRule, tier_of, tier_part
 from threetears.core.collections.shared_copy import (
     MERGE_ROUND_BYTES,
+    MERGE_ROUND_MOST,
+    Applied,
+    LetGone,
     ROWS,
     ChangePage,
     MergePolicy,
@@ -31,7 +34,7 @@ from threetears.core.collections.shared_copy import (
     file_name,
     held_parts,
 )
-from threetears.core.shared_arrow import SharedArrowStore, VersionFile, version_files
+from threetears.core.shared_arrow import MappedSegment, SharedArrowStore, VersionFile, version_files
 
 TABLES = ("runs_a", "runs_b", "runs_c")
 STATES = ("AK", "CA", "GA", "NC", "NY", "VA")
@@ -66,7 +69,11 @@ def _run(run: int, width: int) -> list[ChangePage]:
 
 
 def _backend(
-    store: SharedArrowStore, merges: MergePolicy | None = None, *, merge_round_bytes: int = MERGE_ROUND_BYTES
+    store: SharedArrowStore,
+    merges: MergePolicy | None = None,
+    *,
+    merge_round_bytes: int = MERGE_ROUND_BYTES,
+    merge_round_most: int = MERGE_ROUND_MOST,
 ) -> SharedCopyBackend:
     # tier merges themselves, the small scopes unpacked (packing: test_copy_bounded_files)
     return SharedCopyBackend(
@@ -77,6 +84,7 @@ def _backend(
         preload=(copy_hooks.__name__,),
         pack_below=0,
         merge_round_bytes=merge_round_bytes,
+        merge_round_most=merge_round_most,
     )
 
 
@@ -118,7 +126,8 @@ class TestOneVersionARound:
     async def test_a_change_making_merges_due_in_every_table_and_state_publishes_one_version_of_them(
         self, store: SharedArrowStore, width: int
     ) -> None:
-        backend = _backend(store)
+        # room for every merge due (the count bound: TestReviewed)
+        backend = _backend(store, merge_round_most=MERGES_DUE)
         lane = ApplyLane(backend)
         try:
             await _held_runs(backend, width, range(1, 11))
@@ -150,7 +159,8 @@ class TestOneVersionARound:
 
     @pytest.mark.parametrize("width", [20, 400])
     async def test_the_rounds_bytes_are_its_merged_parts_bytes(self, store: SharedArrowStore, width: int) -> None:
-        backend = _backend(store)
+        # room for every merge due (the count bound: TestReviewed)
+        backend = _backend(store, merge_round_most=MERGES_DUE)
         try:
             await _held_runs(backend, width, range(1, 12))
             merged = await backend.merge_round()
@@ -500,3 +510,78 @@ def tier_scope_of(merged: Merged) -> str:
     found = tier_of(merged.written[0])
     assert found is not None
     return found[0]
+
+
+# -- the boundary review of #1605 (2026-12-19) ----------------------------------------------------------------------
+
+
+class TestReviewed:
+    async def test_a_round_whose_close_fails_after_its_publish_never_gives_its_name_to_the_next_change(
+        self, store: SharedArrowStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the round's result let go raising once its publish landed: the next change took the round's name, its
+        # publish found that version made and kept it as it was, and the change's rows were lost saying nothing
+        backend = _backend(store)
+        try:
+            await _held_runs(backend, 20, range(1, 12))
+            close = MappedSegment.close
+            raised: list[bool] = []
+
+            def fails_once(self: MappedSegment, **kwargs: object) -> None:
+                close(self)
+                if not raised:
+                    raised.append(True)
+                    raise OSError("the round's result let go failing")
+
+            monkeypatch.setattr(MappedSegment, "close", fails_once)
+            with pytest.raises(OSError, match="let go failing"):
+                await backend.merge_round()
+            monkeypatch.setattr(MappedSegment, "close", close)
+            current = store.current
+            assert current is not None
+            merged = current.name
+            applied = await backend.apply(_run(12, 20))
+            assert applied.version != merged
+            current = store.current
+            assert current is not None and current.name == applied.version
+            for table in TABLES:
+                assert any(part.startswith("AK-r000000000012") for part in held_parts(store.root, current.name, table))
+        finally:
+            await backend.close()
+
+    async def test_a_hooks_let_go_moves_the_scopes_its_parts_are_of(self, store: SharedArrowStore) -> None:
+        backend = _timed_backend(store, copy_hooks.RecordsRuns(str(store.root / "unused")))
+        try:
+            part = tier_part("VA", 0, 3, 3)
+            applied = Applied(
+                version="c-1",
+                parts={},
+                rows=0,
+                written_bytes=0,
+                worker=0,
+                let_go=LetGone(version="c-2", parts={"runs_a": {part: False}, HELD: {"NC": True}}, rows={}),
+            )
+            assert backend.merge_scopes(applied) == {("runs_a", "VA"), (HELD, "NC")}
+        finally:
+            await backend.close()
+
+    async def test_a_round_takes_at_most_its_count_of_merges_and_a_queued_change_waits_for_one(
+        self, store: SharedArrowStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 18 tiny merges due, no byte bound reached: four a round
+        backend = _backend(store, merge_round_most=4)
+        rounds = _kept(monkeypatch, backend)
+        lane = ApplyLane(backend)
+        try:
+            await _held_runs(backend, 20, range(1, 11))
+            first = await lane.submit(_run(11, 20))
+            queued = await lane.submit(_run(12, 20))
+            made_due, behind = await first, await queued
+            await lane.drained()
+            assert _number(behind.version) == _number(made_due.version) + 2
+            assert rounds[0].merged == 4
+            assert all(one.merged <= 4 for one in rounds)
+            assert sum(one.merged for one in rounds) == MERGES_DUE
+        finally:
+            await lane.close()
+            await backend.close()

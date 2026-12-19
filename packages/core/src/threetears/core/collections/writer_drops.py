@@ -287,7 +287,13 @@ def _require_arrow() -> None:
 class LogHead(Protocol):
     """the change log's head for a table: the writer's generation source (``GenerationSource.current``), read from the
     epoch log in NATS. :class:`threetears.epoch.EpochGenerationSource` and a
-    :class:`~threetears.core.backends.BrokerGenerationSource` over an epoch reader are."""
+    :class:`~threetears.core.backends.BrokerGenerationSource` over an epoch reader are.
+
+    **Checked at start: ``reads_data``** (optional, not a member of this protocol, so a test's head needs none). Both
+    sources above say, as a ``reads_data`` property, whether :meth:`current_data` answers for real: a
+    ``BrokerGenerationSource`` only over a reader with ``read_data``, else every data head is refused and a takeover
+    judges nothing. A consumer reads it as it starts and refuses the start when it is ``False``
+    (``getattr(head, "reads_data", True)`` for a head that does not say)."""
 
     async def current(self, table_name: str) -> str:
         """the table's current generation, ``incarnation:sequence``: the sequence of its newest epoch in the log.
