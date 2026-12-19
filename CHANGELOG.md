@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.99.0 -- 2026-12-19
+
 ### core, epoch: the merge rounds' boundary review: a version name is never given twice, a count bound, let-go scopes, `reads_data`
 
 **Added.** `MERGE_ROUND_MOST` (16) and `SharedCopyBackend(merge_round_most=)`; `BrokerGenerationSource.reads_data` and
