@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from threetears.core.backends.broker_generation import StampedScopes, stamped_send
 from threetears.core.backends.schema_sql import build_bulk_insert_sql, build_cas_update_sql, build_insert_sql
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.epoch_change import ChangedRow, epoch_change_body, read_epoch_change_body
@@ -280,6 +281,29 @@ async def test_a_commit_folds_the_scopes_last_epochs_and_its_own_stamps_into_the
     assert (held, [WHOLE]) in conn.last_epochs()
     assert (own, [WHOLE]) in conn.last_epochs()
     assert (own, ["state:NC"]) in conn.last_epochs()
+
+
+async def test_a_draw_below_a_stamp_the_store_reported_keeps_the_reported_stamp_as_the_highest() -> None:
+    """a transaction's ``s_max`` is the highest stamp it holds, whatever order its stamps came in: a stamped write's
+    rows can carry a stamp above this process's clock (a stamped table's epoch rises in place, ``GREATEST``), and a
+    stamp drawn after it (``in_place_epoch``) sorts below it. Its scopes are touched, and its ``before_commit`` steps
+    told, with the reported stamp, never the later, lower draw (2026-12-05)."""
+    reported = next_epoch() + (2_000 << _LOGICAL)
+    told: list[int] = []
+
+    async def step(_conn: Any, s_max: int) -> None:
+        told.append(s_max)
+
+    conn = _Conn()
+    async with CallerTransaction(conn) as transaction:
+        transaction.before_commit(step)
+        with stamped_send(conn, None, StampedScopes("scope_epochs", ("state:NC",), reported - 1, reported)):
+            pass
+        drawn = transaction.in_place_epoch()
+        assert drawn < reported
+    assert told == [reported]
+    assert conn.last_epochs() == [(reported, ["state:NC"])]
+    assert conn.ended == [None]
 
 
 # -- s_min: every epoch record carries its commit's lowest stamp -------------------------------------------------------

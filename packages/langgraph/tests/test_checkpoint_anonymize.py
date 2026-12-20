@@ -55,6 +55,7 @@ from threetears.langgraph import (
 )
 from threetears.langgraph.anonymize_workers import ANONYMIZE_WORKERS, anonymize_blobs, close_anonymize_workers
 from threetears.langgraph.serde import UUIDSafeSerializer
+from packages.core.tests.copy_workers_support import as_the_pool
 
 _UNSCOPED = CheckpointScope.unscoped(reason="tests drive a single-tenant saver")
 _THREAD = "thread-erase"
@@ -96,7 +97,9 @@ class SqliteQueryExecutor(AsyncQueryExecutor):
         :return: nothing
         :rtype: None
         """
-        self.db = sqlite3.connect(":memory:")
+        # any thread may use it, one at a time: the real-sized tests fill it on a thread (their setup, off the loop
+        # the loop-stall guard watches), then the saver reads and writes it on the loop; never both at once
+        self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         for statement in _DDL:
             self.db.execute(statement)
@@ -967,7 +970,9 @@ class TestAFailedErasureCanBeFound:
         classification = metadata_key_classification()
 
         with pytest.raises(type(fault)) as raised:
-            anonymize_blobs(UUIDSafeSerializer, classification.identifying, classification.kept, [(*blob, False)])
+            as_the_pool(
+                anonymize_blobs, UUIDSafeSerializer, classification.identifying, classification.kept, [(*blob, False)]
+            )
 
         assert raised.value is fault
 
@@ -1292,6 +1297,37 @@ def _real_rows(executor: SqliteQueryExecutor) -> list[tuple[str, bytes, bool]]:
     return blobs
 
 
+def _bare_cpu(blobs: list[tuple[str, bytes, bool]]) -> float:
+    """one bare decode+encode of every blob, on the calling thread (a worker's, never the test's loop).
+
+    :param blobs: the stored blobs (:func:`_real_rows`)
+    :ptype blobs: list[tuple[str, bytes, bool]]
+    :return: the calling thread's CPU seconds for it
+    :rtype: float
+    """
+    serde = UUIDSafeSerializer()
+    began = time.thread_time()
+    for type_tag, blob, _is_metadata in blobs:
+        serde.dumps_typed(serde.loads_typed((type_tag, blob)))
+    return time.thread_time() - began
+
+
+def _snapshot(executor: SqliteQueryExecutor) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    """the stored blobs and their keys, as :func:`_restore` puts them back.
+
+    :param executor: the database
+    :ptype executor: SqliteQueryExecutor
+    :return: the checkpoint rows' and the pending writes' keys and blobs
+    :rtype: tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]
+    """
+    snapshot = [
+        tuple(row)
+        for row in executor.db.execute("SELECT checkpoint, metadata_, thread_id, checkpoint_id FROM checkpoints")
+    ]
+    writes = [tuple(row) for row in executor.db.execute("SELECT blob, thread_id, checkpoint_id FROM checkpoint_writes")]
+    return snapshot, writes
+
+
 def _restore(executor: SqliteQueryExecutor, snapshot: list[tuple[Any, ...]], writes: list[tuple[Any, ...]]) -> None:
     """put the stored blobs back as they were before a run.
 
@@ -1317,14 +1353,9 @@ class TestARealSizedErasure:
 
     async def test_the_workers_take_at_most_twice_the_bare_decode_and_encode(self) -> None:
         executor = _YieldingExecutor()
-        blobs = _real_rows(executor)
-        snapshot = [
-            tuple(row)
-            for row in executor.db.execute("SELECT checkpoint, metadata_, thread_id, checkpoint_id FROM checkpoints")
-        ]
-        writes = [
-            tuple(row) for row in executor.db.execute("SELECT blob, thread_id, checkpoint_id FROM checkpoint_writes")
-        ]
+        # the test's own setup, made and read back on a thread: on the loop it was one turn of the loop's CPU
+        blobs = await asyncio.to_thread(_real_rows, executor)
+        snapshot, writes = await asyncio.to_thread(_snapshot, executor)
         saver = ThreeTierCheckpointSaver(executor, scope=_UNSCOPED)
         threads = [f"thread-real-{thread}" for thread in range(_REAL_THREADS)]
         serde = UUIDSafeSerializer()
@@ -1336,7 +1367,7 @@ class TestARealSizedErasure:
         classification = metadata_key_classification()
 
         def anonymized_here() -> None:
-            anonymize_blobs(UUIDSafeSerializer, classification.identifying, classification.kept, blobs)
+            as_the_pool(anonymize_blobs, UUIDSafeSerializer, classification.identifying, classification.kept, blobs)
 
         # the in-process and bare passes are timed on a thread, one take a call: the test's own CPU work, three takes
         # in one turn held the loop 0.3-0.4 s (the loop-stall guard, 2026-11-30)
@@ -1354,7 +1385,7 @@ class TestARealSizedErasure:
                 first = time.perf_counter()
                 baseline = min([await asyncio.to_thread(_timed, bare) for _ in range(3)])
                 for _ in range(3):
-                    _restore(executor, snapshot, writes)
+                    await asyncio.to_thread(_restore, executor, snapshot, writes)
                     began = time.perf_counter()
                     await saver.aanonymize_threads(threads)
                     took = min(took, time.perf_counter() - began)
@@ -1381,14 +1412,14 @@ class TestARealSizedErasure:
         async def measure() -> tuple[Any, ...]:
             with HostTicker() as host:
                 executor = _YieldingExecutor()
-                blobs = _real_rows(executor)
+                # the test's own setup and its bare decode+encode, each on a thread: on the loop they were one turn of
+                # 0.26-0.29 s of the loop's CPU (making the rows 0.09-0.11 s, decoding and encoding them 0.15 s), past
+                # the loop-stall guard's 0.25 s on the pool's slower hosts (brooks-nuc 2026-12-15 and 12-16,
+                # brooks-nas 2026-12-17)
+                blobs = await asyncio.to_thread(_real_rows, executor)
                 saver = ThreeTierCheckpointSaver(executor, scope=_UNSCOPED)
                 threads = [f"thread-real-{thread}" for thread in range(_REAL_THREADS)]
-                serde = UUIDSafeSerializer()
-                began_cpu = time.thread_time()
-                for type_tag, blob, _is_metadata in blobs:
-                    serde.dumps_typed(serde.loads_typed((type_tag, blob)))
-                bare_cpu = time.thread_time() - began_cpu
+                bare_cpu = await asyncio.to_thread(_bare_cpu, blobs)
                 # warm: the workers spawn at the first run, on a thread; this measures the runs, not the spawn
                 await _graph(saver).ainvoke(_turn(), _config("thread-warm"))
                 await saver.aanonymize_threads(["thread-warm"])

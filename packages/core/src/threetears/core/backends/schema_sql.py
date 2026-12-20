@@ -108,6 +108,7 @@ __all__ = [
     "upsert_set_columns",
     "upsert_shape",
     "transport_params_bytes",
+    "versioned_write_set",
 ]
 
 #: the three statements a schema-registered upsert is written as (:func:`upsert_shape`)
@@ -411,16 +412,28 @@ def encode_jsonb(value: Any) -> Any:
     the codec; pre-encoded strings are decoded back into structures so the
     codec receives a single Python value to encode. anything else fails fast.
 
+    **one stored form at every depth.** a dict or list's platform values (bytes, datetimes,
+    UUIDs, Decimals, dates) are given the storage handler's form here (:func:`json_default`:
+    bytes base64, a datetime :func:`json_datetime`'s, a naive one refused), at every depth, before
+    any transport sees the value (:func:`_stored_json_forms`). WHY: on the L3 rail a statement
+    parameter crosses as :func:`transport_param`'s form, which recurses into lists: a jsonb LIST's
+    own elements went as ``\\x`` hex and ``isoformat()`` while the same values nested in a dict went
+    as base64 and ``json_datetime``, and a hub that stores a jsonb parameter exactly as sent (hub
+    0.6.0) stored both spellings. made safe here, the statement path, the Arrow write door
+    (``arrow_copy._encoded_jsonb_text``) and the direct pool's codec all store one text.
+
     :param value: dict, list, pre-encoded JSON string, or ``None``
     :ptype value: Any
-    :return: dict / list / ``None`` ready for asyncpg's jsonb codec
+    :return: dict / list / ``None`` ready for asyncpg's jsonb codec, holding JSON values only
     :rtype: Any
-    :raises TypeError: when ``value`` is not dict / list / str / None
+    :raises TypeError: when ``value`` is not dict / list / str / None, or holds a value
+        :func:`json_default` does not cover
+    :raises ValueError: when ``value`` holds a naive datetime (:func:`json_datetime`)
     """
     if value is None:
         result: Any = None
     elif isinstance(value, (dict, list)):
-        result = value
+        result = _stored_json_forms(value)
     elif isinstance(value, str):
         # legacy callers (e.g. test fixtures) handing a pre-encoded
         # JSON string; decode back to a structure so the codec applies
@@ -433,6 +446,57 @@ def encode_jsonb(value: Any) -> Any:
             f"JSONB column requires dict / list / str / None; got {type(value).__name__}",
         )
     return result
+
+
+def _stored_json_forms(value: Any) -> Any:
+    """``value`` with every platform value in it, at every depth, in the storage handler's form (:func:`json_default`),
+    a tuple as a list: what ``json.loads(json.dumps(value, default=json_default))`` gives, without the text. A dict or
+    list with nothing to convert is ``value`` itself, never copied; one that has is a new one, the caller's left as it
+    was. Dict keys are left as they are (``json.dumps`` spells them).
+
+    WHY a walk and not that round trip, measured (Apple M-series, CPython 3.14, 2026-12-03, per 1,000 values): plain
+    JSON values of ~200 bytes 1.1 ms (round trip 4.9 ms), values holding a datetime, a UUID and a Decimal each 3.5 ms
+    (7.0 ms); the final ``json.dumps`` of the same values costs 3.2 and 5.6 ms. A bulk write runs it on its build
+    thread (``_bulk_params``), never on the loop.
+
+    :param value: a jsonb value, or a part of one
+    :ptype value: Any
+    :return: the value holding JSON values only
+    :rtype: Any
+    :raises TypeError: for a value :func:`json_default` does not cover
+    :raises ValueError: for a naive datetime
+    """
+    kind = type(value)
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return value
+    if kind is dict:
+        copied: Any = None
+        for key, part in value.items():
+            stored = _stored_json_forms(part)
+            if stored is not part and copied is None:
+                copied = dict(value)
+            if copied is not None:
+                copied[key] = stored
+        return value if copied is None else copied
+    if kind is list:
+        copied = None
+        for at, part in enumerate(value):
+            stored = _stored_json_forms(part)
+            if stored is not part and copied is None:
+                copied = list(value)
+            if copied is not None:
+                copied[at] = stored
+        return value if copied is None else copied
+    if isinstance(value, tuple):
+        return [_stored_json_forms(part) for part in value]
+    if isinstance(value, dict):
+        return {key: _stored_json_forms(part) for key, part in value.items()}
+    if isinstance(value, list):
+        return [_stored_json_forms(part) for part in value]
+    if isinstance(value, (str, int, float)):
+        # a subclass json.dumps writes as its base (an enum of str or int, a bool)
+        return value
+    return json_default(value)
 
 
 def decode_jsonb(value: Any) -> Any:
@@ -956,10 +1020,12 @@ def _named_set(mutable: Sequence[Column], named: Collection[str] | None) -> list
 def upsert_set_columns(schema: TableSchema, data: Mapping[str, Any], *, fenced: bool = False) -> list[str]:
     """the columns a single-row write of ``data`` sets in a row L3 already holds: every other keeps its held value.
 
-    What a delta file records for each row (:mod:`~threetears.core.collections.delta_files`), so a copy applies the
-    write as L3 merged it. Read off the statements themselves: a single-row upsert's ``DO UPDATE SET``
-    (:func:`build_insert_sql`, :func:`build_cas_upsert_sql`, :func:`build_ordered_upsert_sql`: the mutable columns
-    the row names) and the fenced ``UPDATE`` (``fenced``: :func:`cas_mutable_columns_for_data`). A bulk statement's
+    What a delta file records for each row of a table that keeps no versions
+    (:mod:`~threetears.core.collections.delta_files`), so a copy applies the write as L3 merged it; a versioned table's
+    file records every column (:func:`versioned_write_set`). Read off the statements themselves: a single-row
+    upsert's ``DO UPDATE SET`` (:func:`build_insert_sql`, :func:`build_cas_upsert_sql`,
+    :func:`build_ordered_upsert_sql`: the mutable columns the row names) and the fenced ``UPDATE`` (``fenced``:
+    :func:`cas_mutable_columns_for_data`). A bulk statement's
     is :func:`bulk_update_columns` (every mutable column emitted, named by the row or not). A key or immutable column
     (``date_created``) is never set; a table that ignores conflicts, or raises on them, sets none in a held row.
 
@@ -979,6 +1045,41 @@ def upsert_set_columns(schema: TableSchema, data: Mapping[str, Any], *, fenced: 
         return [c.name for c in cas_mutable_columns_for_data(schema, row)]
     mutable = _mutable_emitted(schema, insert_columns_for_data(schema, row))
     return [c.name for c in _named_set(mutable, row)]
+
+
+def versioned_write_set(schema: TableSchema) -> list[str] | None:
+    """the columns a delta file records as written by any write of a versioned table (``TableSchema.versioned``): every
+    one of its columns, in declared order. None for any other table, whose file records what its statement sets
+    (:func:`upsert_set_columns`, :func:`bulk_update_columns`). The one rule every writer of a delta file asks: a single
+    row (``SchemaBackedCollection._record_one``), a bulk or copied write (``_bulk_written``), an Arrow write
+    (``save_arrow``) and a load from files (``_save_load_delta``).
+
+    Why (owner's ruling, 2026-12-05): every write of a versioned table is a plain ``INSERT`` of the key's whole new
+    version (:func:`_with_conflict_clause`: no conflict clause, never an update in place), so L3's newest row of the key
+    holds, in every column, what that ``INSERT`` stored: the value the write sent, NULL for a nullable column it left
+    out, the fixed default for a ``server_default`` column it left out (a default the database computes is refused
+    where the table opts in, ``TableSchema._refuse_undecided``), the ``date_created`` and ``epoch`` it was sent with,
+    the gone flag false. Nothing carries the earlier version's values forward. The file's row already holds those same
+    values (the row as sent; a column left out is its fixed default or null, ``delta_files._rows_table`` and
+    ``_typed``), so it records every column as written, and a copy or the fold applying it over a held row ends with
+    L3's row. A set read off ``mutable_columns()`` (as upserts record) left out the key, ``date_created``, ``epoch``,
+    the gone flag and, for a single row, every column the row did not name, so the copy kept the held row's values
+    there while L3 held NULL, the default or the new ``date_created`` (reports design-delta-save-overlaps-the-copy.md,
+    "Diagnosis: on a versioned table a write's file can say less than L3 stored").
+
+    **What it costs.** Nothing a row: a row names its set by an int32 index into the file's distinct sets, one set a
+    kind of write, listed once in the file's metadata. A versioned table's writes now share this one set, so a file
+    lists one set of every column's name where it listed one or more sets of most of them; a load's file lists it in
+    place of the empty set.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :return: every column's name, or None for a table that keeps no versions
+    :rtype: list[str] | None
+    """
+    if not getattr(schema, "versioned", False):
+        return None
+    return [column.name for column in schema.columns]
 
 
 def _mutable_emitted(schema: TableSchema, cols: Sequence[Column]) -> list[Column]:

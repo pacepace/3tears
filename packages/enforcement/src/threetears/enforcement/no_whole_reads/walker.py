@@ -204,6 +204,16 @@ _KEYED_FRAGMENT_TEXT: Final[str] = "__keyed_fragment__ = $9"
 #: being applied, never a data table
 TRANSIENT_PRODUCED: Final[str] = "__transient_produced__"
 
+#: what a declared bound key relation reads as (``NoWholeReadsConfig.bound_relations``): the relation a statement's
+#: own bound parameter unnests, as ``JOIN unnest($1) k`` is. The keys come with the statement, never from a table, so
+#: reading every row of it reads only the keys the caller bound (reports' ``KeyRelation.relation``, owner ruling
+#: 2026-12-11)
+BOUND_RELATION_TEXT: Final[str] = "unnest($1)"
+
+#: the two kinds a ``bound_relations`` entry declares: an attribute naming the bound relation, or a method of one
+#: argument answering that column's membership of it (``holds(col)`` -> ``col IN (SELECT unnest($1))``)
+BOUND_KINDS: Final[frozenset[str]] = frozenset({"relation", "membership"})
+
 #: the helpers whose ``order`` is the key they walk: a run-time order there is the declared key (``pk``) when it flows
 #: from a declared key source, as a batch's run-time columns are. The pure builders of a page's statement
 #: (``keyset_page_statement``, ``keyset_rows_statement``: what the two pagers send, for a caller that builds it once and
@@ -311,6 +321,10 @@ _RELATION_BUILDERS: Final[Mapping[str, str]] = {
     "newest_relation": "read_as",
     "newest_lateral": "read_as",
     "live_relation": "table",
+    # the prefix-bounded statements (threetears.interfaces.keyed.prefix_bounds): each prefix's seeks of the table
+    # it is handed, judged where their runners (read_prefix_heads_arrow, read_prefix_ranges_arrow) are called
+    "prefix_heads_statement": "read_as",
+    "prefix_ranges_statement": "read_as",
 }
 
 #: the module whose records name a row-epoch table as its restore declaration does (``VersionedTable``,
@@ -742,7 +756,7 @@ DECLARED_KINDS: Final[dict[str, frozenset[str]]] = {
     # cold_start, schema_change and rolling_upgrade): one bare DELETE of a relation no declared L3 table is
     # (DECLARED_L1_DELETE_KINDS guards it)
     "recovery": frozenset({"whole-call", "calls-whole-read", "marks-whole", "whole-delete"}),
-    # (Pace 2026-12-02, "declare it": the empty-table probe is declared a probe, its proof the live plan test on
+    # (Pace 2026-12-02: the empty-table probe is declared a probe, its proof the live plan test on
     # PostgreSQL and YugabyteDB) a statement asking at most one row that steps past gone or superseded rows to the first
     # live one: its predicate is no key the walk can tie (unknown-predicate), and a call into it. Never a whole select
     # or anything else. Valid only for a statement ending ``LIMIT 1`` whose proof is a live plan test under
@@ -1903,6 +1917,52 @@ def _lookup_functions(
     return found
 
 
+#: the methods that change a mapping in place: a mapping one is called on is no constant
+_MAPPING_WRITES: Final[frozenset[str]] = frozenset(
+    {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__", "__ior__"}
+)
+
+
+def _constant_mappings(tree: ast.Module) -> frozenset[str]:
+    """the module's constant mappings: a name its top level binds once, to a dict literal, that nothing in the module
+    binds again (an assignment, a loop, an import, a parameter or a ``del`` of the name, in any scope), writes an
+    entry of (``M[k] = ...``, ``del M[k]``) or changes by a method (:data:`_MAPPING_WRITES`). A pick from one by a
+    declared value (``declared_parameters``) is that value's entry alone (:meth:`_ModuleWalk._column_choices`).
+
+    :param tree: the module
+    :ptype tree: ast.Module
+    :return: the mappings' names
+    :rtype: frozenset[str]
+    """
+    literals = [
+        target.id
+        for statement in tree.body
+        if isinstance(statement, (ast.Assign, ast.AnnAssign)) and isinstance(statement.value, ast.Dict)
+        for target in (statement.targets if isinstance(statement, ast.Assign) else [statement.target])
+        if isinstance(target, ast.Name)
+    ]
+    bindings: dict[str, int] = {}
+    written: set[str] = set()
+    for node in walk_tree(tree):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            bindings[node.id] = bindings.get(node.id, 0) + 1
+        elif isinstance(node, ast.arg):
+            written.add(node.arg)
+        elif isinstance(node, ast.alias):
+            written.add(node.asname or node.name.split(".", 1)[0])
+        elif isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
+            if isinstance(node.value, ast.Name):
+                written.add(node.value.id)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _MAPPING_WRITES
+            and isinstance(node.func.value, ast.Name)
+        ):
+            written.add(node.func.value.id)
+    return frozenset(name for name in literals if bindings.get(name) == 1 and name not in written)
+
+
 def _relation_wrappers(tree: ast.Module) -> frozenset[str]:
     """the module's top-level functions of one parameter that hand a step that parameter as its relation: every
     ``return`` is ``Quoted(<the parameter>)`` or a ``Derived(...)`` over nothing but it (a snapshot's relation, or the
@@ -2379,7 +2439,9 @@ class _ModuleWalk(ast.NodeVisitor):
         view_producers: Mapping[str, tuple[tuple[str, ...], ...]] | None = None,
         tuples: dict[str, list[Passed]] | None = None,
         sort_orders: dict[str, ast.expr] | None = None,
+        pin_mappings: dict[str, ast.expr] | None = None,
         relation_producers: frozenset[str] = frozenset(),
+        bound_relations: Mapping[str, str] | None = None,
         match_builders: Mapping[str, MatchBuilder] | None = None,
         forwarders: RepoForwarders | None = None,
         builders: frozenset[str] = frozenset(),
@@ -2431,13 +2493,19 @@ class _ModuleWalk(ast.NodeVisitor):
             (:func:`_module_tuples`)
         :ptype tuples: dict[str, list[Passed]] | None
         :param sort_orders: the sort orders this module imports from the repo's other modules
-            (:func:`_imported_sort_orders`)
+            (:func:`_imported_constants`)
         :ptype sort_orders: dict[str, ast.expr] | None
+        :param pin_mappings: the mappings of pins this module imports from the repo's other modules
+            (:func:`_pin_mappings`, :func:`_imported_constants`)
+        :ptype pin_mappings: dict[str, ast.expr] | None
         :param view_producers: each function that builds a view under a name it is handed onto the keys its views
             declare
         :ptype view_producers: Mapping[str, tuple[tuple[str, ...], ...]] | None
         :param relation_producers: the declared relation producers (``NoWholeReadsConfig.relation_producers``)
         :ptype relation_producers: frozenset[str]
+        :param bound_relations: the declared bound key relations (``NoWholeReadsConfig.bound_relations``):
+            ``Class.member`` onto its kind (:data:`BOUND_KINDS`)
+        :ptype bound_relations: Mapping[str, str] | None
         :param match_builders: the repo's functions returning a step's ``Match`` list (:func:`_match_builders`)
         :ptype match_builders: Mapping[str, MatchBuilder] | None
         :param forwarders: the repo's public forwarders, followed across modules; None follows only each module's
@@ -2511,6 +2579,14 @@ class _ModuleWalk(ast.NodeVisitor):
             (owner.rsplit(".", 1)[-1], member, entry)
             for entry in sorted(relation_producers)
             for owner, _, member in (entry.rpartition("."),)
+        )
+        #: each declared bound key relation as ``(class, member, kind, entry)``: only a member of a named class, never
+        #: a bare name, so a ``relation`` or ``holds`` of any other object is judged as the interpolation it is
+        self._bound_relations: tuple[tuple[str, str, str, str], ...] = tuple(
+            (owner.rsplit(".", 1)[-1], member, kind, entry)
+            for entry, kind in sorted((bound_relations or {}).items())
+            for owner, _, member in (entry.rpartition("."),)
+            if owner and kind in BOUND_KINDS
         )
         self._producers: tuple[tuple[str, str], ...] = tuple(
             (owner.rsplit(".", 1)[-1], method)
@@ -2617,6 +2693,15 @@ class _ModuleWalk(ast.NodeVisitor):
         # a sort order another module of the repo declares and this one imports (``from x import OLDEST_FIRST``):
         # read as this module's own constant of that shape; one the module binds itself wins
         self._module_values = {**(sort_orders or {}), **self._module_values}
+        #: the module's mappings no statement writes after their one binding (:func:`_constant_mappings`): a pick from
+        #: one by a declared value is that value's entry alone
+        self._constant_mappings: frozenset[str] = _constant_mappings(tree)
+        # a mapping of pins another module of the repo declares and this one imports (``by=AGENT_CREDENTIAL_RULE``,
+        # ``from rules import AGENT_CREDENTIAL_RULE``), or one this module binds read-only
+        # (``RULE: Final = MappingProxyType({...})``): read as the dict literal it wraps, so a ``by=`` naming it is
+        # judged on its pins as a written ``by={...}`` is. One the module binds itself wins; a name bound more than
+        # once, or to anything but a literal mapping, stays what it was (unseen as a ``by``: a finding)
+        self._module_values = {**(pin_mappings or {}), **self._module_values, **_pin_mappings(tree)}
         #: in a module of :data:`_KEYED_HELPER_MODULES`, the parameters and fields that hold a keyed helper's relation
         #: parameter (:func:`_helper_relations`): a statement over one is judged at the helper's call sites
         self._helper_parameters, self._helper_fields = (
@@ -3826,6 +3911,43 @@ class _ModuleWalk(ast.NodeVisitor):
                 return produced_relation(entry)
         return None
 
+    def _bound_relation(self, value: ast.expr) -> str | None:
+        """what an expression reads as when it names a declared bound key relation (``bound_relations``): a declared
+        ``relation`` attribute read on a receiver known to be its class (:meth:`_receiver_is`) as
+        :data:`BOUND_RELATION_TEXT`; a declared ``membership`` method called with one argument on one as that
+        argument's text ``IN (SELECT unnest($1))``. A member of the same name on any other receiver, or called any
+        other way, is no bound relation.
+
+        :param value: the expression (an f-string placeholder's)
+        :ptype value: ast.expr
+        :return: the text, or None
+        :rtype: str | None
+        """
+        text: str | None = None
+        for owner, member, kind, entry in self._bound_relations:
+            if (
+                kind == "relation"
+                and isinstance(value, ast.Attribute)
+                and value.attr == member
+                and self._receiver_is(value.value, owner)
+            ):
+                text = BOUND_RELATION_TEXT
+            elif (
+                kind == "membership"
+                and isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Attribute)
+                and value.func.attr == member
+                and len(value.args) == 1
+                and not value.keywords
+                and self._receiver_is(value.func.value, owner)
+            ):
+                column = _placeholder(value.args[0], self._envs[-1], self._produced_by, self._key_expression)
+                text = f"{column} IN (SELECT {BOUND_RELATION_TEXT})"
+            if text is not None:
+                self.declarations_used.add(("bound_relations", entry))
+                break
+        return text
+
     def _receiver_is(self, receiver: ast.expr | None, owner: str) -> bool:
         """whether a receiver is known to be an instance (or the class) of ``owner``.
 
@@ -4633,7 +4755,7 @@ class _ModuleWalk(ast.NodeVisitor):
     def _match_calls(self, call: ast.Call) -> list[ast.Call]:
         """a ``delete_matching`` call once for each ``Match`` list its ``on=`` may be, where a repo function builds it
         (:class:`MatchBuilder`): called there (``on=_alike(SETTLE_KEYS.get(name, _PANEL_KEY))``, each of the module
-        mapping's values in turn), or bound once from one (``on, also = let_go_on(table)``); the call itself
+        mapping's values in turn; for a declared ``name``, its own entry alone, :meth:`_own_entry`), or bound once from one (``on, also = let_go_on(table)``); the call itself
         otherwise.
 
         :param call: the helper call, its known strings already literals
@@ -4719,7 +4841,8 @@ class _ModuleWalk(ast.NodeVisitor):
     def _column_choices(self, node: ast.expr) -> list[list[str | None]] | None:
         """the column lists an expression may be: a sequence of column names (a literal, a module constant), or a pick
         from a module mapping of them (``SETTLE_KEYS[name]``, ``SETTLE_KEYS.get(name, _PANEL_KEY)``: each value, and the
-        default); None when the walk cannot tell."""
+        default; a pick by a declared value from a constant mapping, :meth:`_own_entry`, that value's entry alone);
+        None when the walk cannot tell."""
         env = self._envs[-1]
 
         def columns(value: ast.expr | None) -> list[str | None] | None:
@@ -4731,19 +4854,53 @@ class _ModuleWalk(ast.NodeVisitor):
 
         picked: list[ast.expr] = []
         mapping: ast.expr | None = None
+        key: ast.expr | None = None
         if isinstance(node, ast.Subscript):
-            mapping = node.value
+            mapping, key = node.value, node.slice
         elif isinstance(node, ast.Call) and _final(node) == "get" and isinstance(node.func, ast.Attribute):
             mapping = node.func.value
+            key = node.args[0] if node.args and not node.keywords else None
             picked += node.args[1:2]
         if isinstance(mapping, ast.Name):
             held = self._module_values.get(mapping.id)
             if not isinstance(held, ast.Dict) or not held.values:
                 return None
-            choices = [columns(value) for value in [*held.values, *picked]]
+            own = self._own_entry(mapping.id, held, key, picked[0] if picked else None)
+            choices = [columns(value) for value in ([*held.values, *picked] if own is None else [own])]
             return None if any(choice is None for choice in choices) else [c for c in choices if c is not None]
         single = columns(node)
         return None if single is None else [single]
+
+    def _own_entry(self, name: str, held: ast.Dict, key: ast.expr | None, default: ast.expr | None) -> ast.expr | None:
+        """the one entry a pick from a module mapping is for a declared value (``declared_parameters``: the loop name or
+        parameter a declared call puts each value in place of, :meth:`_declared_calls`): the value's own entry, or the
+        ``.get`` default when the mapping names no such key. Only from a constant mapping (:func:`_constant_mappings`)
+        whose every key the walk reads as a string; None otherwise (a run-time key, a mapping the module writes, a key
+        it cannot read, a subscript of a missing key), and the pick may be any entry.
+
+        :param name: the mapping's module name
+        :ptype name: str
+        :param held: the dict literal the module binds it to
+        :ptype held: ast.Dict
+        :param key: the key picked by, or None
+        :ptype key: ast.expr | None
+        :param default: the ``.get`` default, or None for a subscript
+        :ptype default: ast.expr | None
+        :return: the entry, or None
+        :rtype: ast.expr | None
+        """
+        entry: ast.expr | None = None
+        if (
+            name in self._constant_mappings
+            and isinstance(key, ast.Constant)
+            and isinstance(key.value, str)
+            and key.value in self._declared_values
+        ):
+            keys = [None if each is None else _constant_text(each, self._envs[-1]) for each in held.keys]
+            own = [value for each, value in zip(keys, held.values, strict=True) if each == key.value]
+            if all(each is not None for each in keys):
+                entry = own[0] if len(own) == 1 else default if not own else None
+        return entry
 
     def _judge_statements(self, site: ast.Call, node: ast.Call) -> None:
         """judge each statement a keyed helper call sends, its findings recorded at ``site``.
@@ -6208,8 +6365,9 @@ class _ModuleWalk(ast.NodeVisitor):
         """the call once per value of each name in it bound to a declared family (``declared_parameters``): the
         declared parameter itself, a name a loop over it binds (``for table in tables``), and a name the function
         binds once from either (``held_in = f"main.{table}"``, ``column = quote_identifier(_state_column(table))``),
-        put in place, each value a literal, a lookup function over it read (:func:`_lookup_functions`). Every value
-        is judged, so a key the read binds must key every member; a call naming no such name is itself.
+        put in place, each value a literal, a lookup function over it read (:func:`_lookup_functions`) and a pick of a
+        constant mapping by it its own entry (:meth:`_own_entry`). Every value is judged, so a key the read binds must
+        key every member; a call naming no such name is itself.
 
         :param call: the helper call, as written
         :ptype call: ast.Call
@@ -7045,9 +7203,10 @@ class _ModuleWalk(ast.NodeVisitor):
             return TRANSIENT_PRODUCED
         if self._helper_relation(node):
             return HELPER_RELATION
+        # a declared bound key relation (``bound_relations``: the keys the statement binds, read as it reads them), or
         # a relation a declared producer yields (``self._relations.runs``) written into a statement: the name its
         # declaration is judged as, as when it is handed to a keyed helper
-        produced = self._relation_produced(node)
+        produced = self._bound_relation(node) or self._relation_produced(node)
         if produced is not None:
             return produced
         owner = self._class_nodes[-1] if self._class_nodes else None
@@ -9694,15 +9853,51 @@ def _sort_orders(tree: ast.Module) -> dict[str, ast.expr]:
     return found
 
 
-def _imported_sort_orders(tree: ast.Module, per_module: dict[str, dict[str, ast.expr]]) -> dict[str, ast.expr]:
-    """the sort orders a module imports from the repo's own modules (:func:`_sort_orders`), by the name it imports
-    each as.
+def _pin_mappings(tree: ast.Module) -> dict[str, ast.expr]:
+    """the module's top-level mappings of pins: each name bound exactly once at the top level, to a dict literal or to
+    one wrapped read-only or copied (``MappingProxyType({...})``, ``dict({...})``), onto that dict literal. A name bound
+    twice, or to any other expression, is left out: the walk never guesses which binding a call reads.
 
     :param tree: the module
     :ptype tree: ast.Module
-    :param per_module: every module's path onto its sort orders
+    :return: name onto the dict literal
+    :rtype: dict[str, ast.expr]
+    """
+    bound: dict[str, list[ast.expr | None]] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                for node in walk_tree(target):
+                    if isinstance(node, ast.Name):
+                        bound.setdefault(node.id, []).append(statement.value if target is node else None)
+        elif isinstance(statement, ast.AnnAssign | ast.AugAssign) and isinstance(statement.target, ast.Name):
+            value = statement.value if isinstance(statement, ast.AnnAssign) else None
+            bound.setdefault(statement.target.id, []).append(value)
+    found: dict[str, ast.expr] = {}
+    for name, values in bound.items():
+        value = values[0] if len(values) == 1 else None
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id in {"MappingProxyType", "dict"}
+            and len(value.args) == 1
+            and not value.keywords
+        ):
+            value = value.args[0]
+        if isinstance(value, ast.Dict):
+            found[name] = value
+    return found
+
+
+def _imported_constants(tree: ast.Module, per_module: dict[str, dict[str, ast.expr]]) -> dict[str, ast.expr]:
+    """the constants of one shape a module imports from the repo's own modules (its sort orders, :func:`_sort_orders`;
+    its mappings of pins, :func:`_pin_mappings`), by the name it imports each as.
+
+    :param tree: the module
+    :ptype tree: ast.Module
+    :param per_module: every module's path onto its constants of that shape
     :ptype per_module: dict[str, dict[str, ast.expr]]
-    :return: name onto the sequence
+    :return: name onto the constant's value
     :rtype: dict[str, ast.expr]
     """
     found: dict[str, ast.expr] = {}
@@ -10034,6 +10229,7 @@ def scan_whole_reads(
     public_forwarders: bool = False,
     declared_parameters: Mapping[str, tuple[str, ...]] | None = None,
     bounded_producers: Mapping[str, BoundBy] | None = None,
+    bound_relations: Mapping[str, str] | None = None,
 ) -> WholeReadScan:
     """walk every module under ``src_roots`` and record every whole read, write and call.
 
@@ -10080,6 +10276,9 @@ def scan_whole_reads(
     :param bounded_producers: the copy accessor onto its checked bounded producer: a read through it is judged as
         reading its relation cut by the producer's key (:mod:`~threetears.enforcement.no_whole_reads.bounded`)
     :ptype bounded_producers: Mapping[str, BoundBy] | None
+    :param bound_relations: ``Class.member`` onto its kind (:data:`BOUND_KINDS`): a relation of keys the statement
+        binds as its own parameter, read as :data:`BOUND_RELATION_TEXT` or its membership test
+    :ptype bound_relations: Mapping[str, str] | None
     :return: the walk
     :rtype: WholeReadScan
     """
@@ -10137,6 +10336,7 @@ def scan_whole_reads(
         key_sources = declared_key_sources(trees.values())
         scope_sources = declared_scope_sources(trees.values())
         sort_orders = ModulesByPath({relative: _sort_orders(trees[relative]) for relative, _ in modules})
+        pin_mappings = ModulesByPath({relative: _pin_mappings(trees[relative]) for relative, _ in modules})
         walked: list[tuple[str, Path]] = []
         for relative, path in modules:
             excluded = [prefix for prefix in excluded_prefixes if relative.startswith(prefix)]
@@ -10174,8 +10374,10 @@ def scan_whole_reads(
                 parameter_sites=parameter_sites,
                 view_producers=view_producers,
                 tuples=_imported_tuples(tree, relative, tuples),
-                sort_orders=_imported_sort_orders(tree, sort_orders),
+                sort_orders=_imported_constants(tree, sort_orders),
+                pin_mappings=_imported_constants(tree, pin_mappings),
                 relation_producers=relation_producers,
+                bound_relations=bound_relations,
                 match_builders=match_builders,
                 forwarders=forwarders,
                 builders=builders,

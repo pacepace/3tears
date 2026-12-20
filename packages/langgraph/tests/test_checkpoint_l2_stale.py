@@ -737,6 +737,7 @@ class TestAWriteBypassLiftsWhenTheKeyIsWrittenAgain:
                 assert saver.l2_write_bypass == tuple(expected)
         assert saver.l2_write_bypass == tuple(expected)
 
+    @pytest.mark.loop_timing
     async def test_failed_writes_and_checks_cost_the_same_with_a_full_bypass_as_with_an_empty_one(self) -> None:
         """the speed budget: 4096 keys through repeated failed writes, each a write and a read check.
 

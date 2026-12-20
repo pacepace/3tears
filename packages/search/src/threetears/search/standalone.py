@@ -130,6 +130,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import ssl
 import threading
 import time
 import warnings
@@ -159,6 +160,9 @@ from threetears.search.contracts import (
     TransportResponse,
     media_type_accepted,
 )
+from threetears.interfaces.errors import PicklesWhole
+from threetears.search.received import DECODABLE_CODINGS, received_body
+from threetears.search.workers import PageWorkers, run_job
 
 __all__ = [
     "CONTENT_TYPE_SCOPE",
@@ -707,6 +711,25 @@ class _CoreResponseStream(httpx.AsyncByteStream):
             await self._response.aclose()
 
 
+def _tls_context(verify: bool) -> ssl.SSLContext:
+    """The TLS context a client's routes verify with, the trust store read in.
+
+    Called on a worker thread (:meth:`StandaloneTransport._new_client`): it
+    reads and parses the CA bundle, file IO and OpenSSL work that lets the
+    interpreter lock go. On the event loop it held one turn 0.39-0.47 s on a
+    busy CI runner (measured 2026-12-15), and every call made outside a
+    connection scope builds a client, so every such call paid it on the loop.
+    trust_env is left on, as httpx's own transport leaves it: SSL_CERT_FILE
+    and SSL_CERT_DIR still choose the trust store.
+
+    :param verify: whether to verify TLS certificates
+    :ptype verify: bool
+    :return: the context
+    :rtype: ssl.SSLContext
+    """
+    return httpx.create_ssl_context(verify=verify)
+
+
 class _GuardedRoutes(httpx.AsyncBaseTransport):
     """The client's only transport: each request goes down the route its guard chose.
 
@@ -724,18 +747,17 @@ class _GuardedRoutes(httpx.AsyncBaseTransport):
     only ever reused for the name its certificate was checked against.
     """
 
-    def __init__(self, *, verify: bool, limits: httpx.Limits) -> None:
+    def __init__(self, *, ssl_context: ssl.SSLContext, limits: httpx.Limits) -> None:
         """Build the direct pool; proxy transports are built when first routed to.
 
-        :param verify: whether to verify TLS certificates
-        :ptype verify: bool
+        :param ssl_context: the TLS context every route verifies with
+            (:func:`_tls_context`, built off the event loop)
+        :ptype ssl_context: ssl.SSLContext
         :param limits: connection limits, applied to the direct pool and to
             each proxy transport
         :ptype limits: httpx.Limits
         """
-        # trust_env left on, as httpx's own transport leaves it: SSL_CERT_FILE
-        # and SSL_CERT_DIR still choose the trust store.
-        self._ssl_context = httpx.create_ssl_context(verify=verify)
+        self._ssl_context = ssl_context
         self._limits = limits
         self._direct = httpcore.AsyncConnectionPool(
             ssl_context=self._ssl_context,
@@ -800,6 +822,34 @@ class _GuardedRoutes(httpx.AsyncBaseTransport):
         finally:
             for proxy in self._proxied.values():
                 await proxy.aclose()
+
+
+def _content_codings(header: str | None) -> tuple[str, ...]:
+    """A ``Content-Encoding`` header's codings, in its order, lower-cased and trimmed, ``identity`` dropped.
+
+    :param header: the header's value, or None when the response sent none
+    :ptype header: str | None
+    :return: the codings; ``()`` for none
+    :rtype: tuple[str, ...]
+    """
+    codings = (part.strip().lower() for part in (header or "").split(","))
+    return tuple(coding for coding in codings if coding and coding != "identity")
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadBody:
+    """One body read raw under the cap: the decoded body, and what was received."""
+
+    #: the content-decoded body; empty when :attr:`undecodable` is set.
+    body: bytes
+    #: bytes as received (content coding kept).
+    received_length: int
+    #: SHA-1 of the received bytes, RFC 4648 base32 upper case.
+    received_sha1_base32: str
+    #: the response's content codings, ``identity`` dropped.
+    content_encoding: tuple[str, ...]
+    #: why the received bytes did not decode, or None.
+    undecodable: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1361,7 +1411,7 @@ def _upstream(url: str) -> str:
     return f"{host}:{parsed.port}" if parsed.port is not None else host
 
 
-class _Exhausted(Exception):
+class _Exhausted(PicklesWhole, Exception):
     """Carries an exhausted call's failure from the attempt loop to the breaker that judges it."""
 
     def __init__(self, failure: SearchFailure, *, attempts: int, upstream_fault: bool) -> None:
@@ -1410,6 +1460,7 @@ class StandaloneTransport:
         resolve: Callable[[str], Awaitable[tuple[str, ...]]] = _resolve,
         breaker_failure_threshold: int = _DEFAULT_BREAKER_FAILURE_THRESHOLD,
         breaker_cooldown_seconds: float = _DEFAULT_BREAKER_COOLDOWN_SECONDS,
+        workers: PageWorkers | None = None,
     ) -> None:
         """Configure the transport from deployment facts.
 
@@ -1478,6 +1529,10 @@ class StandaloneTransport:
             to its upstream before admitting one probe call, whose outcome
             closes or reopens it
         :ptype breaker_cooldown_seconds: float
+        :param workers: where a received body is fingerprinted and content-decoded
+            (:func:`~threetears.search.received.received_body`), off the event loop: the host's pool, the one it
+            passes Extract. None runs that work on the caller's thread, as an embedded host with no pool does
+        :ptype workers: PageWorkers | None
         :raises ValueError: when ``max_attempts`` or ``breaker_failure_threshold``
             is below 1, or ``max_response_bytes`` or ``breaker_cooldown_seconds``
             is not positive
@@ -1508,6 +1563,7 @@ class StandaloneTransport:
         self._breakers = _Breakers(
             failure_threshold=breaker_failure_threshold, cooldown_seconds=breaker_cooldown_seconds, clock=clock
         )
+        self._workers = workers
 
     @property
     def egress_name(self) -> str:
@@ -1555,7 +1611,7 @@ class StandaloneTransport:
         :return: an async context manager whose block shares one client
         :rtype: AsyncIterator[None]
         """
-        client = self._new_client(keepalive=self._max_connections)
+        client = await self._new_client(keepalive=self._max_connections)
         token = _SCOPED_CLIENTS.set({**_SCOPED_CLIENTS.get(), id(self): client})
         try:
             yield
@@ -1563,7 +1619,7 @@ class StandaloneTransport:
             _SCOPED_CLIENTS.reset(token)
             await client.aclose()
 
-    def _new_client(self, *, keepalive: int) -> httpx.AsyncClient:
+    async def _new_client(self, *, keepalive: int) -> httpx.AsyncClient:
         """Build a client carrying this transport's deployment configuration.
 
         No timeout is set here: a timeout belongs to a call, not to a client
@@ -1583,9 +1639,10 @@ class StandaloneTransport:
         :rtype: httpx.AsyncClient
         """
         limits = httpx.Limits(max_connections=self._max_connections, max_keepalive_connections=keepalive)
+        ssl_context = await asyncio.to_thread(_tls_context, self._verify_tls)
         return httpx.AsyncClient(
             follow_redirects=False,
-            transport=_GuardedRoutes(verify=self._verify_tls, limits=limits),
+            transport=_GuardedRoutes(ssl_context=ssl_context, limits=limits),
             trust_env=False,
         )
 
@@ -1605,7 +1662,7 @@ class StandaloneTransport:
             # call that closed it would break every later call in the block.
             yield shared
             return
-        async with self._new_client(keepalive=0) as client:
+        async with await self._new_client(keepalive=0) as client:
             yield client
 
     @traced(name="threetears.search.transport.request")
@@ -1707,7 +1764,10 @@ class StandaloneTransport:
             bounding the **whole call** including retries and backoff (SR-G2)
         :ptype timeout_seconds: float | None
         :return: the completed exchange; ``body`` never exceeds the effective
-            cap
+            cap. It carries the received facts (the bytes as received, before
+            content decoding: their SHA-1, length and codings), and a body that
+            does not decode comes back as those facts with
+            ``content_undecodable`` saying why and an empty ``body``
         :rtype: TransportResponse
         :raises ValueError: when ``max_bytes`` is not positive
         :raises threetears.search.contracts.errors.TimedOut: when the attempts
@@ -1729,6 +1789,7 @@ class StandaloneTransport:
             max_bytes=min(max_bytes, self._max_response_bytes),
             allowed_content_types=allowed_content_types,
             timeout_seconds=timeout_seconds,
+            undecodable_is_an_answer=True,
         )
 
     @traced(name="threetears.search.transport.stream")
@@ -1851,6 +1912,7 @@ class StandaloneTransport:
         max_bytes: int,
         allowed_content_types: tuple[str, ...] | None,
         timeout_seconds: float | None,
+        undecodable_is_an_answer: bool = False,
     ) -> TransportResponse:
         """Run the bounded, guarded, retrying, buffered exchange ``request`` and ``fetch`` share.
 
@@ -1871,6 +1933,10 @@ class StandaloneTransport:
         :ptype allowed_content_types: tuple[str, ...] | None
         :param timeout_seconds: per-call override of the configured timeout
         :ptype timeout_seconds: float | None
+        :param undecodable_is_an_answer: answer a body that does not decode
+            as what was received (``fetch``), rather than raise (``request``,
+            whose caller parses the body and has no use for its fingerprint)
+        :ptype undecodable_is_an_answer: bool
         :return: the completed exchange, with the attempt count on it
         :rtype: TransportResponse
         :raises threetears.search.contracts.errors.SearchFailure: the typed
@@ -1880,7 +1946,7 @@ class StandaloneTransport:
 
         async def attempt_once(
             timeout: httpx.Timeout, elapsed: float, bytes_so_far: int
-        ) -> tuple[int, tuple[bytes, str, dict[str, str]], int]:
+        ) -> tuple[int, tuple[_ReadBody, str, dict[str, str]], int]:
             async with self._client() as client:
                 status, body, final_url, read, response_headers = await self._exchange(
                     client,
@@ -1898,26 +1964,41 @@ class StandaloneTransport:
             return status, (body, final_url, response_headers), read
 
         outcome = await self._retrying(url, timeout_seconds=timeout_seconds, attempt_once=attempt_once)
-        body, final_url, response_headers = outcome.value
+        read, final_url, response_headers = outcome.value
+        elapsed = self._clock() - outcome.started
+        if read.undecodable is not None and not undecodable_is_an_answer:
+            raise TransportFailed(
+                f"the response from {final_url} could not be decoded: {read.undecodable}",
+                spend=Spend(wall_clock_seconds=elapsed, bytes_transferred=read.received_length),
+            )
         return TransportResponse(
             status_code=outcome.status_code,
-            body=body,
+            body=read.body,
             final_url=final_url,
             egress=self._egress_name,
-            elapsed_seconds=self._clock() - outcome.started,
+            elapsed_seconds=elapsed,
             attempts=outcome.attempts,
             headers=response_headers,
+            received_sha1_base32=read.received_sha1_base32,
+            received_length=read.received_length,
+            content_encoding=read.content_encoding,
+            content_undecodable=read.undecodable,
         )
 
     def _request_headers(self, headers: Mapping[str, str] | None) -> dict[str, str]:
-        """The headers every request sends: this transport's ``User-Agent``, then the caller's.
+        """The headers every request sends: this transport's ``User-Agent`` and ``Accept-Encoding``, then the caller's.
 
         :param headers: the caller's headers, if any
         :ptype headers: Mapping[str, str] | None
         :return: the headers to send
         :rtype: dict[str, str]
         """
-        return {"User-Agent": self._user_agent, **dict(headers or {})}
+        sent = {"User-Agent": self._user_agent, **dict(headers or {})}
+        # the body is decoded here, not by httpx, so it asks only for the codings it decodes; a caller's own ask
+        # stands, and what it brings back that is not decodable is answered as received
+        if not any(name.lower() == "accept-encoding" for name in sent):
+            sent["Accept-Encoding"] = ", ".join(DECODABLE_CODINGS)
+        return sent
 
     async def _retrying[T](
         self,
@@ -2281,7 +2362,7 @@ class StandaloneTransport:
         timeout: httpx.Timeout,
         elapsed_so_far: float,
         bytes_so_far: int,
-    ) -> tuple[int, bytes, str, int, dict[str, str]]:
+    ) -> tuple[int, _ReadBody, str, int, dict[str, str]]:
         """Send one request, following guarded redirects, reading the body under a cap.
 
         :param client: the per-request client
@@ -2308,9 +2389,10 @@ class StandaloneTransport:
         :ptype elapsed_so_far: float
         :param bytes_so_far: bytes already read, for failure spend
         :ptype bytes_so_far: int
-        :return: status, body bytes, the URL that answered, bytes read,
-            and the response headers with lower-cased keys
-        :rtype: tuple[int, bytes, str, int, dict[str, str]]
+        :return: status, the body read (decoded, and as received), the URL
+            that answered, bytes read, and the response headers with
+            lower-cased keys
+        :rtype: tuple[int, _ReadBody, str, int, dict[str, str]]
         :raises threetears.search.contracts.errors.TransportFailed: on a
             refused address or a refused redirect
         :raises threetears.search.contracts.errors.LocalCapExceeded: when
@@ -2331,14 +2413,20 @@ class StandaloneTransport:
                 elapsed_so_far=elapsed_so_far,
                 bytes_so_far=bytes_so_far,
             )
-            body, read = await self._read_capped(
+            body = await self._read_capped(
                 opened.response,
                 opened.final_url,
                 max_bytes=max_bytes,
                 elapsed=elapsed_so_far,
                 bytes_seen=bytes_so_far + opened.bytes_read,
             )
-        return opened.response.status_code, body, opened.final_url, opened.bytes_read + read, opened.headers
+        return (
+            opened.response.status_code,
+            body,
+            opened.final_url,
+            opened.bytes_read + body.received_length,
+            opened.headers,
+        )
 
     async def _open(
         self,
@@ -2436,14 +2524,15 @@ class StandaloneTransport:
                     # caller's stack, and leaving this block releases nothing.
                     stack.push_async_exit(hop_stack.pop_all())
                     return _Opened(response=response, final_url=target, bytes_read=read_total, headers=response_headers)
-                _, read = await self._read_capped(
+                discarded = await self._read_capped(
                     response,
                     target,
                     max_bytes=max_bytes,
                     elapsed=elapsed_so_far,
                     bytes_seen=bytes_so_far + read_total,
+                    discard=True,
                 )
-            read_total += read
+            read_total += discarded.received_length
             target = self._guarded_redirect(target, location or "")
         # unreachable: the loop returns or raises on its last iteration, and
         # ``range`` is non-empty because max_redirects is never negative.
@@ -2460,12 +2549,25 @@ class StandaloneTransport:
         max_bytes: int,
         elapsed: float,
         bytes_seen: int,
-    ) -> tuple[bytes, int]:
-        """Read a streamed body against the byte cap (SR-G5).
+        discard: bool = False,
+    ) -> _ReadBody:
+        """Read a streamed body against the byte cap (SR-G5), raw, then fingerprint and decode it in the workers.
 
         A declared ``Content-Length`` past the cap is refused before a byte
         is read; an undeclared or lying one is caught chunk by chunk. Either
         way nothing unbounded is ever held, which is the whole requirement.
+
+        The body is read as received (``aiter_raw``: transfer coding removed,
+        content coding kept), and the loop only counts and keeps the chunks.
+        Fingerprinting and decoding them is CPU that grows with the body, so it
+        is one job in the host's workers (:func:`~threetears.search.received.received_body`,
+        here when the transport was given none). The cap counts both the
+        received bytes (here, as they arrive) and the decoded ones (in the job,
+        every coding handing on at most
+        64 KiB (``received._DECODE_PIECE``) at a time, counted
+        as each piece leaves the chain): that is what bounds a decompression
+        bomb, stacked codings included. Bytes that do not decode are still read
+        to their end, under the cap, and answered as what was received.
 
         :param response: the open streaming response
         :ptype response: httpx.Response
@@ -2477,20 +2579,40 @@ class StandaloneTransport:
         :ptype elapsed: float
         :param bytes_seen: bytes already read, for failure spend
         :ptype bytes_seen: int
-        :return: the body bytes and how many were read
-        :rtype: tuple[bytes, int]
+        :param discard: a redirect's body, read only to its end under the cap and counted: nothing is kept,
+            fingerprinted or decoded
+        :ptype discard: bool
+        :return: the decoded body, and the received bytes' length, fingerprint and codings
+        :rtype: _ReadBody
         :raises threetears.search.contracts.errors.LocalCapExceeded: when
-            the body exceeds the cap
+            the received or the decoded body exceeds the cap
         """
         self._refuse_declared_overrun(response, url, max_bytes=max_bytes, elapsed=elapsed, bytes_seen=bytes_seen)
+        codings = _content_codings(response.headers.get("content-encoding"))
         chunks: list[bytes] = []
         total = 0
-        async for chunk in response.aiter_bytes():
+        async for chunk in response.aiter_raw():
             total += len(chunk)
             if total > max_bytes:
                 raise self._over_cap(url, total, cap=max_bytes, elapsed=elapsed, bytes_seen=bytes_seen + total)
-            chunks.append(chunk)
-        return b"".join(chunks), total
+            if not discard:
+                chunks.append(chunk)
+        if discard:
+            return _ReadBody(
+                body=b"", received_length=total, received_sha1_base32="", content_encoding=codings, undecodable=None
+            )
+        body, fingerprint, undecodable, decoded_past_cap = await run_job(
+            self._workers, received_body, tuple(chunks), codings, max_bytes
+        )
+        if decoded_past_cap is not None:
+            raise self._over_cap(url, decoded_past_cap, cap=max_bytes, elapsed=elapsed, bytes_seen=bytes_seen + total)
+        return _ReadBody(
+            body=body,
+            received_length=total,
+            received_sha1_base32=fingerprint,
+            content_encoding=codings,
+            undecodable=undecodable,
+        )
 
     def _refuse_declared_overrun(
         self, response: httpx.Response, url: str, *, max_bytes: int, elapsed: float, bytes_seen: int

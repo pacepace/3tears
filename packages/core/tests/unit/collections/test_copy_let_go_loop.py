@@ -170,7 +170,10 @@ async def _held(
     asked = [
         *(queries.run(sql, [_small(n * 11 % SMALL_SCOPES)]) for n in range(SCOPE_ANSWERS)),
         *(queries.run(sql, [_big(n % BIG_SCOPES)]) for n in range(BIG_ANSWERS)),
-        *(queries.lookup("results", _keys(n * 13), _KEY) for n in range(LOOKUPS)),
+        *(
+            queries.lookup("results", _keys(n * 13), _KEY, scope="state", run=None, locator=None)
+            for n in range(LOOKUPS)
+        ),
     ]
     answers: list[QueryAnswer | None] = list(await asyncio.gather(*asked))
     big = [answer for answer in answers if answer is not None and answer.table.num_rows == BIG_ROWS]

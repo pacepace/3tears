@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 
 import json
 import uuid
@@ -27,19 +28,25 @@ from threetears.nats import Subject
 
 from threetears.core.backends.broker_generation import DELTA_FILES_FIELD, naming_delta_files, record_reply_generations
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
-from threetears.core.backends.protocol import LoadFile
+from threetears.core.backends.protocol import LoadFile, LoadOutcome
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
 from threetears.core.collections.caller_transaction import CallerTransaction
-from threetears.core.collections.delta_files import DeltaFileRefusedError
+from threetears.core.collections.delta_files import DeltaFileRefusedError, write_delta_file
 from threetears.core.testing.delta_files import read_delta_file
 from threetears.core.collections.epoch_change import (
+    OWED_KEYS,
     ChangedRow,
+    EpochChange,
     advance_recording,
     changed_row_runs,
     check_delta_file,
+    epoch_body_from,
     epoch_change_body,
+    owed_delta_file_name,
     read_epoch_change_body,
 )
+from threetears.core.collections.generation import advance_for_write
+from threetears.core.tenancy import TENANCY_UNDECLARED
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
     INT_TYPE,
@@ -136,11 +143,67 @@ def test_a_full_run_of_rows_still_fits_its_record_with_the_longest_name() -> Non
         epoch_change_body(table, run, database="platform", delta_file=name)
 
 
+def test_a_record_names_its_place_among_its_commits_records_and_a_full_run_still_fits() -> None:
+    """Flips if a record's place among its commit's records naming its file (``part``), or a later one's first record's
+    sequence (``part_from``, added once that record is appended), is not stored and read back; if adding either pushes
+    a run ``changed_row_runs`` filled, with the longest file name, past the record bound; or if a reader built before
+    the fields cannot read the record."""
+    table = "t" * 63
+    rows = [ChangedRow(ids=[f"{i:06d}" + "k" * 200]) for i in range(3_000)]
+    runs = changed_row_runs(table, rows)
+    name = f"{table}/{'w' * 32}.arrow"
+    first = epoch_change_body(table, runs[0], database="platform", delta_file=name, part=(0, len(runs)))
+    later = epoch_body_from(
+        epoch_change_body(table, runs[-1], database="platform", delta_file=name, part=(len(runs) - 1, len(runs))),
+        (1 << 63) - 1,
+    )
+    read = read_epoch_change_body(later, table, "i:9")
+    assert (read.part, read.part_from) == ((len(runs) - 1, len(runs)), (1 << 63) - 1)
+    assert [row.ids for row in read.rows] == [row.ids for row in runs[-1]]
+    assert (
+        read_epoch_change_body(first, table, "i:1").part,
+        read_epoch_change_body(first, table, "i:1").part_from,
+    ) == (
+        (0, len(runs)),
+        None,
+    )
+    assert len(later) <= 256 * 1024
+    assert _OlderBody.model_validate_json(later).database == "platform"
+
+
+@pytest.mark.parametrize(
+    ("part", "part_from", "file"),
+    [((0, 1), None, None), ((1, 1), None, _FILE), ((-1, 2), None, _FILE), ((0, 2), 4, _FILE), (None, 4, _FILE)],
+    ids=["no-file", "index-past-count", "negative-index", "first-names-a-first", "no-part"],
+)
+def test_a_place_that_is_none_among_a_commits_records_is_refused(
+    part: tuple[int, int] | None, part_from: int | None, file: str | None
+) -> None:
+    """Flips if a record may name a place among its commit's records naming a file it does not name, an index outside
+    its count, or a first record's sequence on a record that is no later part: a rebuild trusting it would be told the
+    commit is whole when it is not."""
+    with pytest.raises(ValueError, match="part"):
+        EpochChange(
+            table="results", token="i:5", rows=[ChangedRow(ids=["a"])], delta_file=file, part=part, part_from=part_from
+        )
+
+
+def test_a_later_parts_first_sequence_is_added_once_and_only_as_a_sequence() -> None:
+    """Flips if the first record's sequence can be added twice, or as no sequence."""
+    body = epoch_change_body("results", [ChangedRow(ids=["a"])], delta_file=_FILE, part=(1, 2))
+    with pytest.raises(ValueError, match="part_from"):
+        epoch_body_from(body, 0)
+    with pytest.raises(ValueError, match="part_from"):
+        epoch_body_from(epoch_body_from(body, 3), 3)
+
+
 class _Source:
     """a generation source that records each advance's change, the delta file included."""
 
     def __init__(self) -> None:
         self.files: list[tuple[str, str | None]] = []
+        #: each advance's whole-table reason, in order (None for any other)
+        self.reasons: list[str | None] = []
 
     async def current(self, table_name: str) -> str:
         return f"inc:{len(self.files)}"
@@ -162,6 +225,7 @@ class _Source:
         delta_file: str | None = None,
     ) -> str:
         self.files.append((table_name, delta_file))
+        self.reasons.append(reason)
         return f"inc:{len(self.files)}"
 
 
@@ -703,3 +767,440 @@ async def test_a_trigger_advanced_tables_write_tells_the_copy_its_keys_at_the_co
     async with CallerTransaction(direct):
         await results.save_rows(_ROWS, conn=direct)
     assert told == [(1, None)], "a commit no broker reply named was told an epoch"
+
+
+# --- a reset names its file (study of unknown keys, 2026-12-02, cause 2) -------------------------------------------
+
+
+def _reset_file(root: Path, rows: Sequence[Mapping[str, Any]] = ()) -> str:
+    """a reset's delta file as its writer saves it: the clear (the one empty prefix), then ``rows``."""
+    delta = _collection(CollectionRegistry(), "results", opted_in=True).table_delta()
+    delta.clears_table()
+    delta.rows(list(rows), ["office_key", "geo_id", "votes"])
+    return write_delta_file(root, delta, f"reset{len(rows)}")
+
+
+async def test_a_reset_settled_with_its_file_names_it_on_its_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the record a reset of an opted-in table writes (``settle_reset``, on a direct pool) names no file while
+    its commit saved one, or stops being a reset: a reader following by key then meets keys unknown at every reset."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    source, registry = _Source(), CollectionRegistry()
+    registry.set_generation_source(source)
+    results = _collection(registry, "results", opted_in=True)
+    name = _reset_file(tmp_path, _ROWS)
+    with naming_delta_files({"results": name}):
+        await results.settle_reset()
+    assert source.files == [("results", name)] and source.reasons == ["reset"]
+
+
+def test_an_older_reader_reads_a_reset_naming_its_file_as_a_reset() -> None:
+    """Flips if a reset's record naming its file stops reading, to a reader built before it (0.96: it applies a reset
+    whatever file it names), as the whole table with the reset's reason and no key prefix: that reader would then take
+    the reset for a load or a keyed commit and keep the old table's rows. Expand only: nothing it reads changed."""
+
+    class _Reader096(BaseModel):
+        table: str
+        whole_table: bool = False
+        prefixes: list[dict[str, str]] | None = None
+        partition: dict[str, str] | None = None
+        reason: str | None = None
+        delta_file: str | None = None
+
+    body = epoch_change_body("results", None, reason="reset", delta_file=_FILE)
+    older = _Reader096.model_validate_json(body)
+    assert older.whole_table and older.reason == "reset" and older.prefixes is None and older.partition is None
+
+
+class _Told:
+    """a derived cache taking files (a copy), recording what the registry told it."""
+
+    def __init__(self, registry: CollectionRegistry, *, takes_files: bool = True) -> None:
+        self.said: list[tuple[str, Any]] = []
+        registry.register_derived_cache(
+            "results",
+            on_row=lambda message: self.said.append(("row", message.ids)),
+            on_table_dropped=lambda: self.said.append(("dropped", None)),
+            on_partition=lambda partition: self.said.append(("partition", dict(partition))),
+            on_table_reset=lambda token: self.said.append(("reset", token)),
+            on_file_prefixes=(
+                (lambda prefixes, epoch: self.said.append(("cleared", ([dict(p) for p in prefixes], epoch))))
+                if takes_files
+                else None
+            ),
+            on_keys=lambda keys, epoch: self.said.append(("keys", (keys.num_rows, epoch))),
+        )
+
+
+async def test_a_reader_applies_a_reset_naming_its_file_from_it_and_one_naming_none_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the registry, given a reset's record naming its file, tells a copy anything but the clear (the empty
+    prefix) and then the file's keys at the reset's epoch; or given a reset naming no file (an older writer's), or one
+    whose file cannot be had, anything but the reset as before (the copy reloads it, an allowed whole reload)."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    registry = CollectionRegistry()
+    copy = _Told(registry)
+    name = _reset_file(tmp_path, [*_ROWS, {"office_key": "sn_NC1", "geo_id": "00002", "votes": 2}])
+    await registry.apply_epoch_change(
+        EpochChange(table="results", token="inc:7", whole_table=True, reason="reset", delta_file=name)
+    )
+    assert copy.said == [("cleared", ([{}], "inc:7")), ("keys", (2, "inc:7"))]
+
+    copy.said.clear()
+    await registry.apply_epoch_change(EpochChange(table="results", token="inc:8", whole_table=True, reason="reset"))
+    assert copy.said == [("reset", "inc:8")], "a reset naming no file is read as before"
+
+    copy.said.clear()
+    await registry.apply_epoch_change(
+        EpochChange(table="results", token="inc:9", whole_table=True, reason="reset", delta_file="results/gone.arrow")
+    )
+    assert copy.said == [("reset", "inc:9")], "a lost reset file is the reset as before, never a wait"
+
+    copy.said.clear()
+    plain = _collection(CollectionRegistry(), "results", opted_in=True).table_delta()
+    plain.rows(list(_ROWS), ["office_key", "geo_id", "votes"])
+    unclear = write_delta_file(tmp_path, plain, "unclear")
+    await registry.apply_epoch_change(
+        EpochChange(table="results", token="inc:10", whole_table=True, reason="reset", delta_file=unclear)
+    )
+    assert copy.said == [("reset", "inc:10")], "a file that does not say the clear is never applied as the reset"
+
+
+async def test_a_cache_taking_no_file_hears_a_reset_naming_its_file_as_a_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a derived cache that takes no files (one built before delta files) is told only the reset's keys,
+    keeping every row of the old table."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    registry = CollectionRegistry()
+    older = _Told(registry, takes_files=False)
+    name = _reset_file(tmp_path, _ROWS)
+    await registry.apply_epoch_change(
+        EpochChange(table="results", token="inc:3", whole_table=True, reason="reset", delta_file=name)
+    )
+    assert older.said[0] == ("reset", "inc:3")
+
+
+async def test_a_pods_truncate_hands_the_broker_its_clear_only_file() -> None:
+    """Flips if a pod's ``l3.truncate`` of an opted-in table stops carrying the clear-only file its reset saved, for a
+    broker that knows the field to name in the reset's record, or a truncate naming none carries the field (a broker
+    that does not know it ignores it: its record names none, read as before)."""
+    broker = _Broker({"success": True})
+    await broker.proxy().truncate("results")
+    assert DELTA_FILES_FIELD not in broker.body("l3.truncate")
+
+    broker = _Broker({"success": True})
+    with naming_delta_files({"results": _FILE}):
+        await broker.proxy().truncate("results", reason="reset")
+    assert broker.body("l3.truncate")[DELTA_FILES_FIELD] == {"results": _FILE}
+
+
+# --- a stopped load's record says exactly what landed -------------------------------
+
+#: the hub's L3LoadOutcome of a load that stopped in its first file with nothing committed and no COMMIT in doubt
+_NOTHING_LANDED = {
+    "rows_committed": 0,
+    "whole_files": 0,
+    "stopped_file": 0,
+    "stopped_file_rows": 0,
+    "rows_in_doubt": 0,
+    "not_started_from": 1,
+}
+
+
+def test_a_stopped_loads_outcome_is_stored_beside_its_unconfirmed_file_and_read_back() -> None:
+    """Flips if the hub's outcome of a stopped load is not stored beside the unconfirmed file, or not read back: the
+    writer then confirms a load that committed nothing by reading every key of its request from L3."""
+    body = epoch_change_body(
+        "results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE, unconfirmed_outcome=_NOTHING_LANDED
+    )
+    assert json.loads(body)["unconfirmed_outcome"] == _NOTHING_LANDED
+    record = read_epoch_change_body(body, "results", "i:1")
+    assert record.unconfirmed_outcome == _NOTHING_LANDED
+    assert record.load_outcome == LoadOutcome(
+        rows_committed=0, whole_files=0, stopped_file=0, stopped_file_rows=0, rows_in_doubt=0, not_started_from=1
+    )
+    assert record.load_outcome.nothing_landed
+    plain = read_epoch_change_body(
+        epoch_change_body("results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE), "results", "i:2"
+    )
+    assert plain.unconfirmed_outcome is None and plain.load_outcome is None, "absent: today's reading"
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["nothing", 3, {"rows_committed": 0}, {**_NOTHING_LANDED, "rows_in_doubt": "none"}],
+    ids=["text", "number", "fields-missing", "doubt-not-a-count"],
+)
+def test_an_outcome_that_does_not_read_whole_is_read_as_none_never_a_malformed_record(outcome: Any) -> None:
+    """Flips if a record whose outcome a reader cannot trust is refused as malformed (every copy then stops on it) or
+    read as nothing landed (a row that landed would be missed): it reads as today's record."""
+    body = json.loads(epoch_change_body("results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE))
+    body["unconfirmed_outcome"] = outcome
+    record = read_epoch_change_body(json.dumps(body).encode(), "results", "i:1")
+    assert record.delta_file_unconfirmed and record.load_outcome is None
+
+
+def test_readers_before_the_outcome_read_the_record_as_before() -> None:
+    """Flips if the outcome changes what a reader built before it reads: a stopped load's unconfirmed file."""
+    body = epoch_change_body(
+        "results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE, unconfirmed_outcome=_NOTHING_LANDED
+    )
+    before = _ReaderBeforeIntent.model_validate_json(body)
+    assert (before.delta_file, before.unconfirmed_delta_file, before.prefixes) == (None, _FILE, _PREFIXES)
+
+
+def test_an_outcome_is_named_only_beside_an_unconfirmed_file() -> None:
+    """Flips if an outcome is accepted on a record naming no unconfirmed file: no reader would know what it is of."""
+    with pytest.raises(ValueError, match="outcome"):
+        epoch_change_body("results", None, prefixes=_PREFIXES, delta_file=_FILE, unconfirmed_outcome=_NOTHING_LANDED)
+
+
+class _OutcomeSource(_UnconfirmedSource):
+    """a source that records the outcome too."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.outcomes: list[Mapping[str, Any] | None] = []
+
+    async def advance_with_change(  # type: ignore[override]
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        prefixes: Sequence[Mapping[str, str]] | None = None,
+        delta_file: str | None = None,
+        unconfirmed_delta_file: str | None = None,
+        unconfirmed_outcome: Mapping[str, Any] | None = None,
+    ) -> str:
+        self.outcomes.append(unconfirmed_outcome)
+        return await super().advance_with_change(
+            table_name, rows, prefixes=prefixes, delta_file=delta_file, unconfirmed_delta_file=unconfirmed_delta_file
+        )
+
+
+async def test_the_hubs_advance_takes_the_outcome_and_hands_it_only_to_a_source_that_records_it() -> None:
+    """Flips if advance_for_write does not name the parameter (the hub reads its signature and passes the outcome only
+    when it is named), or the outcome is handed to a source built before it."""
+    assert "unconfirmed_outcome" in inspect.signature(advance_for_write).parameters
+    newer = _OutcomeSource()
+    await advance_for_write(
+        newer,
+        "results",
+        None,
+        schema=None,
+        tenancy=TENANCY_UNDECLARED,
+        prefixes=_PREFIXES,
+        unconfirmed_delta_file=_FILE,
+        unconfirmed_outcome=_NOTHING_LANDED,
+    )
+    assert (newer.unconfirmed, newer.outcomes) == ([_FILE], [_NOTHING_LANDED])
+    older = _UnconfirmedSource()
+    await advance_for_write(
+        older,
+        "results",
+        None,
+        schema=None,
+        tenancy=TENANCY_UNDECLARED,
+        prefixes=_PREFIXES,
+        unconfirmed_delta_file=_FILE,
+        unconfirmed_outcome=_NOTHING_LANDED,
+    )
+    assert older.unconfirmed == [_FILE]
+
+
+# --- a run deleted names each prefix's delete epoch -----------------------------------------
+
+_RUNS = [{"join_state_code": "CA", "run_id": "run9"}, {"join_state_code": "CA", "run_id": "run10"}]
+_DELETED_AT = [7 << 40, 9 << 40]
+
+
+def test_a_run_deleteds_epochs_are_stored_beside_its_prefixes_and_read_back() -> None:
+    """Flips if a run deleted's delete epochs are not stored beside its prefixes, or not read back: a copy of a table
+    that opts in to delta files then cannot tell the record from an older writer's load and reloads the table whole."""
+    body = epoch_change_body("results", None, prefixes=_RUNS, run_deleted_at=_DELETED_AT)
+    assert json.loads(body)["run_deleted_at"] == _DELETED_AT
+    record = read_epoch_change_body(body, "results", "i:1")
+    assert (record.prefixes, record.run_deleted_at, record.reason, record.delta_file) == (
+        _RUNS,
+        _DELETED_AT,
+        None,
+        None,
+    )
+    plain = read_epoch_change_body(epoch_change_body("results", None, prefixes=_RUNS), "results", "i:2")
+    assert plain.run_deleted_at is None, "absent: today's reading"
+
+
+@pytest.mark.parametrize(
+    "stored",
+    ["7", [7 << 40], [7 << 40, "9"], [7 << 40, True], [7 << 40, 0], {"a": 1}],
+    ids=["text", "one-short", "not-a-count", "a-bool", "zero", "mapping"],
+)
+def test_run_delete_epochs_that_do_not_read_whole_are_read_as_none_never_a_malformed_record(stored: Any) -> None:
+    """Flips if a record whose delete epochs a reader cannot trust is refused as malformed (every copy then stops on
+    it) or read with them (a copy would clear rows by an epoch it cannot trust): it reads as today's record."""
+    body = json.loads(epoch_change_body("results", None, prefixes=_RUNS))
+    body["run_deleted_at"] = stored
+    record = read_epoch_change_body(json.dumps(body).encode(), "results", "i:1")
+    assert record.prefixes == _RUNS and record.run_deleted_at is None
+
+
+def test_readers_before_the_run_delete_epochs_read_the_record_as_before() -> None:
+    """Flips if the delete epochs change what a reader built before them reads: a whole-table record of the prefixes,
+    naming no file (a copy of an opted-in table refuses it and reloads; any other follower drops the prefixes)."""
+    body = epoch_change_body("results", None, prefixes=_RUNS, run_deleted_at=_DELETED_AT)
+    before = _ReaderBeforeUnconfirmed.model_validate_json(body)
+    assert (before.whole_table, before.prefixes, before.delta_file) == (True, _RUNS, None)
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        {"prefixes": _RUNS, "run_deleted_at": _DELETED_AT[:1]},
+        {"prefixes": None, "run_deleted_at": _DELETED_AT},
+        {"prefixes": _RUNS, "run_deleted_at": _DELETED_AT, "delta_file": _FILE},
+        {"prefixes": _RUNS, "run_deleted_at": [0, 1]},
+    ],
+    ids=["one-short", "no-prefixes", "beside-a-file", "not-an-epoch"],
+)
+def test_run_delete_epochs_are_named_only_one_a_prefix_of_a_record_naming_no_file(named: dict[str, Any]) -> None:
+    """Flips if delete epochs are accepted where no reader could apply them: not one a prefix, with no prefix, beside a
+    delta file (a load's own), or not a row epoch."""
+    with pytest.raises(ValueError, match="delete epoch"):
+        epoch_change_body("results", None, **named)
+
+
+def test_a_run_deleted_naming_an_owed_file_and_its_dates_is_written_and_reads_back_whole_with_both() -> None:
+    """Flips if a dead writer's run deleted, for an owner that confirms owed files, cannot carry both its owed file and
+    its delete epochs (owner's ruling 2026-12-08): refused at the write, or read back as malformed (every reader then
+    stops on it and the table goes behind on every pod), or read back without either."""
+    owed = owed_delta_file_name("results")
+    body = epoch_change_body(
+        "results", None, prefixes=_RUNS, run_deleted_at=_DELETED_AT, owed_delta_file=owed, owed_kind=OWED_KEYS
+    )
+    stored = json.loads(body)
+    assert (stored["run_deleted_at"], stored["owed_delta_file"], stored["owed_kind"]) == (_DELETED_AT, owed, OWED_KEYS)
+    record = read_epoch_change_body(body, "results", "i:1")
+    assert (record.prefixes, record.run_deleted_at, record.reason) == (_RUNS, _DELETED_AT, None)
+    assert record.delta_file == owed and record.delta_file_owed == OWED_KEYS and record.delta_file_unconfirmed
+    assert record.delta_file_keys_only
+
+
+async def test_a_run_deleted_naming_an_owed_file_and_its_dates_passes_the_advance_s_checks() -> None:
+    """Flips if the advance's own check refuses a run deleted naming an owed file beside its delete epochs, before
+    anything is advanced: the dead writer's window is then never repaired."""
+    source = _DatedSource()
+    await advance_recording(
+        source,
+        "results",
+        None,
+        prefixes=_RUNS,
+        run_deleted_at=_DELETED_AT,
+        owed_delta_file=owed_delta_file_name("results"),
+        owed_kind=OWED_KEYS,
+    )
+    assert source.dated == [_DELETED_AT]
+
+
+async def test_run_delete_epochs_beside_a_keys_only_file_are_refused_at_the_write() -> None:
+    """Flips if delete epochs are accepted beside a keys-only file, which no reader applies them beside: the write
+    refuses them as the record refuses them, rather than store a record read back without them."""
+    with pytest.raises(ValueError, match="delete epoch"):
+        epoch_change_body("results", None, prefixes=_RUNS, run_deleted_at=_DELETED_AT, keys_delta_file=_FILE)
+    with pytest.raises(ValueError, match="delete epoch"):
+        await advance_recording(
+            _DatedSource(), "results", None, prefixes=_RUNS, run_deleted_at=_DELETED_AT, keys_delta_file=_FILE
+        )
+
+
+@pytest.mark.parametrize(
+    "named",
+    [{"delta_file": _FILE}, {"keys_delta_file": _FILE}],
+    ids=["a-load-s-own-file", "a-keys-only-file"],
+)
+def test_run_delete_epochs_stored_beside_a_file_they_are_not_named_beside_read_as_none_never_malformed(
+    named: dict[str, Any],
+) -> None:
+    """Flips if delete epochs stored beside a file they are never named beside (a load's own, or a keys-only file)
+    make the record malformed (every copy then stops on it) or are read with it: the record reads as today's, its file
+    kept."""
+    body = json.loads(epoch_change_body("results", None, prefixes=_RUNS, **named))
+    body["run_deleted_at"] = _DELETED_AT
+    record = read_epoch_change_body(json.dumps(body).encode(), "results", "i:1")
+    assert record.prefixes == _RUNS and record.run_deleted_at is None and record.delta_file == _FILE
+
+
+class _DatedSource(_Source):
+    """a source that records a run deleted's epochs too."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dated: list[list[int] | None] = []
+
+    async def advance_with_change(  # type: ignore[override]
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        prefixes: Sequence[Mapping[str, str]] | None = None,
+        run_deleted_at: Sequence[int] | None = None,
+    ) -> str:
+        self.dated.append(None if run_deleted_at is None else list(run_deleted_at))
+        return await super().advance_with_change(table_name, rows, prefixes=prefixes)
+
+
+async def test_run_delete_epochs_reach_a_source_that_takes_them_and_never_one_that_does_not() -> None:
+    """Flips if an advance naming a run deleted's epochs never hands them to a source that records them, or hands them
+    to one built before them (it records the prefixes as before)."""
+    newer = _DatedSource()
+    await advance_recording(newer, "results", None, prefixes=_RUNS, run_deleted_at=_DELETED_AT)
+    assert newer.dated == [_DELETED_AT]
+    older = _Source()
+    await advance_recording(older, "results", None, prefixes=_RUNS, run_deleted_at=_DELETED_AT)
+    assert older.files == [("results", None)]
+
+
+# --- the record's file told with its keys (order B3 of design-copy-applies-finished-loads-under-a-write) ---------------
+
+
+async def test_a_record_naming_its_file_tells_a_copy_the_file_with_its_keys_and_a_cache_built_before_as_before() -> (
+    None
+):
+    """Flips if a cache that takes the file with its keys (a copy, ``on_keys_with_file``) is not told the file the
+    epoch's record names, or if a cache registered as one built before it (``on_keys`` alone, two arguments) stops
+    being told the keys and the epoch as before: a newer writer's record (a file naming its write's version), an older
+    writer's (a file of the older name, and a record naming no file), and a local write's keys, which come with no
+    record. The record is the same record either way: nothing written changes."""
+    registry = CollectionRegistry()
+    older: list[tuple[int, str | None]] = []
+    newer: list[tuple[int, str | None, str | None]] = []
+    newer_plain: list[tuple[int, str | None]] = []
+    registry.register_derived_cache(
+        "results",
+        on_row=lambda message: None,
+        on_table_dropped=lambda: None,
+        on_partition=lambda partition: None,
+        on_keys=lambda keys, epoch: older.append((keys.num_rows, epoch)),
+    )
+    registry.register_derived_cache(
+        "results",
+        on_row=lambda message: None,
+        on_table_dropped=lambda: None,
+        on_partition=lambda partition: None,
+        on_keys=lambda keys, epoch: newer_plain.append((keys.num_rows, epoch)),
+        on_keys_with_file=lambda keys, epoch, file: newer.append((keys.num_rows, epoch, file)),
+    )
+    versioned = "results/v41-0123456789abcdef.arrow"
+    rows = [ChangedRow(ids=["a", "1"]), ChangedRow(ids=["a", "2"])]
+    await registry.apply_epoch_change(EpochChange(table="results", token="i:1", rows=rows, delta_file=versioned))
+    await registry.apply_epoch_change(EpochChange(table="results", token="i:2", rows=rows, delta_file=_FILE))
+    await registry.apply_epoch_change(EpochChange(table="results", token="i:3", rows=rows))
+    with registry.keys_told("results", pa.table({"k0": ["a"], "k1": ["3"]}), "i:4"):
+        pass
+    assert older == [(2, "i:1"), (2, "i:2"), (2, "i:3"), (1, "i:4")], "a cache built before was told otherwise"
+    assert newer == [(2, "i:1", versioned), (2, "i:2", _FILE), (2, "i:3", None), (1, "i:4", None)]
+    assert newer_plain == [], "a cache taking the file was told the keys twice"

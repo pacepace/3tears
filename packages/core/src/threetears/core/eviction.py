@@ -2,8 +2,8 @@
 
 **Why one.** Each tier holds what it may let go (a cache, refilled from the tier below) beside what it must keep
 whole (durable state, or what a reader treats as complete), under a budget. Named once here, the policy, the words
-and the metrics read the same in code, docs and panels for every tier (Pace, 2026-11-15: "use the same terms for L1
-and L2"); no tier invents its own.
+and the metrics read the same in code, docs and panels for every tier (Pace, 2026-11-15: one set of terms for L1
+and L2); no tier invents its own.
 
 **The policy** (:class:`Policy`), declared per table, entry kind or bucket with a one-line reason
 (:class:`Declared`) through :func:`policy_declare` as the tier's module is imported, and never defaulted: a kind set with an

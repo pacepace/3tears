@@ -1,4 +1,5 @@
-"""Two processes over one store, a store clock a test sets, and a launched run held mid-flight: lease test support.
+"""Two processes over one store, a store clock a test sets, a holder's clock a test drives, and a launched run held
+mid-flight: lease test support.
 
 Shared by ``test_job_leases.py``, ``test_run_resume.py`` and ``test_sweep_resume.py``. Two "processes" are two launching hosts over one store,
 each with its own job manager and its own leases, so its own holder id — which is what two processes sharing a
@@ -9,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from datetime import UTC, datetime
+import heapq
+from collections.abc import Awaitable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -34,6 +37,7 @@ __all__ = [
     "LIVE_HOLDER_LEASE_S",
     "T0",
     "ClockedStore",
+    "DrivenClock",
     "HeldGate",
     "held_extraction",
     "launched_arm",
@@ -66,6 +70,77 @@ class ClockedStore(InMemoryDocumentStore):
     def now(self) -> datetime:
         """The store's time, as the test set it."""
         return self.at
+
+
+class DrivenClock:
+    """A lease holder's own clock and sleep, moved only by the test, and a clocked store's time moved with it.
+
+    Handed to :class:`~threetears.evals.kernel.JobLeases` as ``clock=driven, sleep=driven.sleep``. Time stands still
+    until :meth:`advance_to` moves it, and a wait the holder makes — its renewal interval, a backoff, the bound on a
+    store call — ends only when time is moved to or past its end. So a lease lapses at the instant the test says and
+    no other: a loaded runner stalling the process (which lapsed 1-3 s real-time leases in CI) moves nothing, and an
+    assertion at a boundary (just before the expiry, at it) is exact. Real time is left only in :func:`until`'s
+    generous bound on how long the test waits for what the holder does next.
+
+    A store handed in reads ``T0 + now`` as its time (:class:`ClockedStore`), so the expiry every reader honours and
+    the holder's own count move together, as on one machine; a test that skews them sets the store's time itself.
+    """
+
+    def __init__(self, store: ClockedStore | None = None) -> None:
+        """Start at 0 s, ``store`` (if any) at :data:`T0`."""
+        self.now = 0.0
+        self.store = store
+        # (when it ends, order made, its future): this test's own waits, a heap, moved on the test's loop only.
+        self._waits: list[tuple[float, int, asyncio.Future[None]]] = []
+        self._made = 0
+        self._move_store()
+
+    def __call__(self) -> float:
+        """The holder's monotonic time, in seconds; safe from any thread (one float read)."""
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        """Wait until the test moves time ``seconds`` past now; a wait of none yields to the loop once."""
+        if seconds <= 0:
+            await asyncio.sleep(0)
+            return
+        woken: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._made += 1
+        heapq.heappush(self._waits, (self.now + seconds, self._made, woken))
+        await woken
+
+    def waiting(self) -> list[float]:
+        """When each wait still pending ends, earliest first."""
+        return sorted(end for end, _, woken in self._waits if not woken.done())
+
+    async def waits(self, count: int = 1) -> None:
+        """Wait until at least ``count`` waits are pending: the holder has reached them, so time can move."""
+        await until(lambda: len(self.waiting()) >= count)
+
+    def advance_to(self, at: float) -> None:
+        """Move time to ``at`` and end every wait ending at or before it, in the order they end."""
+        assert at >= self.now, f"time moves forward only: {at} < {self.now}"
+        self.now = at
+        self._move_store()
+        while self._waits and self._waits[0][0] <= at:
+            _, _, woken = heapq.heappop(self._waits)
+            if not woken.done():
+                woken.set_result(None)
+
+    async def run_out[T](self, awaitable: Awaitable[T]) -> T:
+        """Await ``awaitable``, moving time to each pending wait's end in turn until it is done: a shutdown at a
+        test's end, whose bounds would otherwise wait on a clock nothing moves."""
+        done = asyncio.ensure_future(awaitable)
+        async with asyncio.timeout(10):
+            while not done.done():
+                await asyncio.sleep(0.01)
+                if not done.done() and (pending := self.waiting()):
+                    self.advance_to(pending[0])
+        return await done
+
+    def _move_store(self) -> None:
+        if self.store is not None:
+            self.store.at = T0 + timedelta(seconds=self.now)
 
 
 def other_process(host: OpsHost) -> OpsHost:

@@ -26,9 +26,9 @@ from typing import Any
 
 import pytest
 from threetears.agent.acl.collections import GroupMemberCollection
-from threetears.core.collections import BaseCollection
+from threetears.core.collections import BaseCollection, announce_unheard_writes
 from threetears.core.collections.change_notes import NotedChange
-from threetears.core.collections.epoch_change import ChangedRow
+from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
 from threetears.core.collections.generation import advance_for_write
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import SchemaBackedCollection, collection_for_schema
@@ -164,7 +164,9 @@ class TestAFollowerReadsOnlyItsTenants:
         for tenant, registry in followers.items():
             registry.follow_generation(_TABLE)
             await registry.catch_up_generation(_TABLE, await readers[tenant].read(_TABLE), changes=readers[tenant])
-        whole = await source.advance_with_change(_TABLE, None)
+        # the whole-table record every writer makes from 3tears 0.96.4 is a reset (generation.announce_change); the
+        # form naming no reach and no reason is refused from 0.98.0 and holds the table behind (WHOLE_RECORD_REFUSED)
+        whole = await source.advance_with_change(_TABLE, None, reason=RESET_REASON)
         for tenant, registry in followers.items():
             token = await readers[tenant].read(_TABLE)
             assert token == whole, f"{tenant} sees the whole-table record as its newest"
@@ -228,6 +230,53 @@ class TestARestorePutsEachTenantBack:
         start = f"{restored}:0"
         assert await _ids_after_table(EpochGenerationReader(bus, tenants=_POD_A), _OWN_TABLE, start) == ["*"]
         assert await EpochGenerationReader(bus, tenants=_POD_B).read(_OWN_TABLE) == start
+
+
+class TestAnUnheardWriteOfATableTheWriterDoesNotDeclare:
+    """the hub rewrites a pod's table in SQL (``announce_unheard_writes``) and imports none of the pod's classes: the
+    table's declared tenancy is handed in (``tenancy=``), so the record goes under the key the owner reads."""
+
+    async def test_a_by_schema_tables_record_goes_under_its_schema_and_its_pod_sees_it(self) -> None:
+        table = "tenancy_test_rewritten_by_schema"
+        bus = FakeNatsClient()
+        source = EpochGenerationSource(bus)
+        await source.start_log()
+        tokens = await announce_unheard_writes(source, [table], schema="ns_owner", tenancy={table: TENANT_BY_SCHEMA})
+        log = bus.change_log(EPOCH_CHANGES_BUCKET)
+        keys = [entry.key for entry in await log.records_after(f"*.{table}.e", 0, 100)]
+        assert keys == [epoch_change_key(table, schema_tenant("ns_owner"))], "never _all, where its owner never reads"
+
+        class _Rewritten(BaseCollection[Any]):
+            """the owner's own class, defined only in the owner's process (after the writer announced)."""
+
+            tenancy = TENANT_BY_SCHEMA
+
+            @property
+            def table_name(self) -> str:
+                return table
+
+        reader = EpochGenerationReader(bus, tenants=PodTenants(schema="ns_owner"))
+        start = f"{(await source.log_state()).incarnation}:0"  # type: ignore[union-attr]
+        assert await reader.read(table) == tokens[table]
+        assert await _ids_after_table(reader, table, start) == ["*"]
+        assert _Rewritten.tenancy is TENANT_BY_SCHEMA
+
+    async def test_passing_nothing_keeps_the_imported_classes_answer(self) -> None:
+        """a table no class here names stays on ``_all``; one a class here declares by schema, under the schema."""
+        bus = FakeNatsClient()
+        source = EpochGenerationSource(bus)
+        await source.start_log()
+        undeclared = "tenancy_test_rewritten_undeclared"
+        await announce_unheard_writes(source, [undeclared, _OWN_TABLE], schema="agent_a")
+        await announce_unheard_writes(source, [undeclared], schema="agent_a", tenancy={})
+        log = bus.change_log(EPOCH_CHANGES_BUCKET)
+        assert [entry.key for entry in await log.records_after(f"*.{undeclared}.e", 0, 100)] == [
+            epoch_change_key(undeclared, None),
+            epoch_change_key(undeclared, None),
+        ]
+        assert [entry.key for entry in await log.records_after(f"*.{_OWN_TABLE}.e", 0, 100)] == [
+            epoch_change_key(_OWN_TABLE, schema_tenant("agent_a"))
+        ]
 
 
 @pytest.mark.parametrize("value", ["customer-a", "3f7c1c1e-0000-4000-8000-000000000001", "a b/c", "x" * 200])
@@ -333,6 +382,8 @@ class TestAPodReadsItsOwnSchemaTableUnderItsOwnKeyOnly:
         await source.start_log()
         token = await source.advance_with_change(_OWN_TABLE, [_row("n1", schema_tenant("agent_a"))])
         log = bus.change_log(EPOCH_CHANGES_BUCKET)
+        # the writer read the key's last record once, to name it (plan 2 T7b): the reads counted below are the reader's
+        log.read_keys.clear()
         log.granted_reads = ()
         reader = EpochGenerationReader(bus, tenants=_POD_A)
         own_key = epoch_change_key(_OWN_TABLE, schema_tenant("agent_a"))

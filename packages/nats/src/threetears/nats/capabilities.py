@@ -90,6 +90,7 @@ class Subscriber(Protocol):
         queue: str | None = None,
         max_in_flight: int | None = None,
         deadletter_on_failure: bool = True,
+        one_of_several_answerers: bool = False,
     ) -> Subscription: ...
 
     async def unsubscribe(self, sub: Subscription) -> None: ...
@@ -123,6 +124,7 @@ class TypedSubscriber(Protocol):
         queue: str | None = None,
         max_in_flight: int | None = None,
         deadletter_on_failure: bool = True,
+        one_of_several_answerers: bool = False,
     ) -> SubscriptionHandle: ...
 
     async def unsubscribe(self, sub: SubscriptionHandle) -> None: ...

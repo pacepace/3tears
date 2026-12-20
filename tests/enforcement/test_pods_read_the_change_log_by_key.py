@@ -7,9 +7,9 @@ its deadline on every try: the beside-keeper's scrub did (fixed 2026-11-24 by re
 writer's delta-file recreate through ``change`` (a local replay, 2026-11-24). A pod reads by key: ``records_after``
 (a named consumer whose filter rides in its create subject) or ``last`` (a direct get naming the key's subject).
 
-Every ``.at(`` on a change log (a receiver spelled with ``log``), every ``.next_after(`` and every ``.epoch_at(`` in a
-package's ``src`` must sit in a function :data:`_OWNER_ONLY` names, each with why only the log's owner (the hub)
-reaches it. Tests are not read (a test reads a fake log by sequence to look at what a write appended).
+Every ``.at(`` on a change log (a receiver spelled with ``log``), every ``.next_after(``, ``.epoch_at(``,
+``.first_held(`` and ``.oldest_held(`` in a package's ``src`` must sit in a function :data:`_OWNER_ONLY` names, each
+with why only the log's owner (the hub) reaches it. Tests are not read (a test reads a fake log by sequence to look at what a write appended).
 """
 
 from __future__ import annotations
@@ -28,6 +28,10 @@ _OWNER_ONLY: Final = {
         "EpochGenerationSource.epoch_at",
     ): "the owner's scrub read, called only from LogKeeper._epochs_between",
     (
+        "epoch/src/threetears/epoch/generation.py",
+        "EpochGenerationSource.oldest_held",
+    ): "the window's oldest record (first_held from the state's first_seq), called only from held_window_floor",
+    (
         "core/src/threetears/core/collections/log_keeper.py",
         "LogKeeper._epochs_between",
     ): "runs only under keeps_log=True, the hub's keeper; a keeper beside the log scrubs by changes_after",
@@ -40,7 +44,7 @@ _OWNER_ONLY: Final = {
 }
 
 #: methods that read the log by sequence whatever their receiver
-_BY_SEQUENCE: Final = frozenset({"next_after", "epoch_at"})
+_BY_SEQUENCE: Final = frozenset({"next_after", "epoch_at", "first_held", "oldest_held"})
 
 
 class _BySequence(ast.NodeVisitor):
@@ -93,6 +97,8 @@ def test_the_rule_sees_each_shape_the_code_had() -> None:
         "class K:\n    async def scrub(self):\n        return await self._log.epoch_at(3)",
         "class R:\n    async def _next(self, k, s):\n        return await log.next_after(k, s)",
         "async def f(bus):\n    return await bus.change_log('b').at(4)",
+        "class S:\n    async def oldest_held(self, s):\n        return await self._log().first_held(s)",
+        "async def floor(r, state):\n    return await r.oldest_held(state.first_seq)",
     )
     for source in seen:
         assert by_sequence_reads(source), source

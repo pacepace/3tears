@@ -220,7 +220,9 @@ class _IgnoresCancellation:
         raise asyncio.CancelledError
 
 
-async def test_stop_returns_within_its_bound_even_when_a_watch_will_not_end(monkeypatch: pytest.MonkeyPatch) -> None:
+async def _a_stop_beside_a_watch_that_will_not_end(monkeypatch: pytest.MonkeyPatch) -> float:
+    """``stop()`` (a 50 ms ``stop_timeout``) while a watch ignores its cancellation, under the test's 2 s cap: the
+    follower stopped; the seconds the stop took."""
     stubborn = _IgnoresCancellation()
     monkeypatch.setattr(table_follow, "follow_generation_key", stubborn)
     follower = TableFollower(
@@ -233,10 +235,25 @@ async def test_stop_returns_within_its_bound_even_when_a_watch_will_not_end(monk
     await asyncio.sleep(0.01)
     started = asyncio.get_running_loop().time()
     await asyncio.wait_for(follower.stop(), timeout=2)
-    assert asyncio.get_running_loop().time() - started < 1
+    took = asyncio.get_running_loop().time() - started
     assert not follower.running
     stubborn.released.set()
     await asyncio.sleep(0.01)
+    return took
+
+
+async def test_stop_returns_within_its_bound_even_when_a_watch_will_not_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if a watch that will not end holds ``stop()`` past the test's 2 s cap or leaves the follower running.
+    How soon the stop returns is bounded apart, in ``test_stop_beside_a_watch_that_will_not_end_takes_under_a_second``.
+    """
+    await _a_stop_beside_a_watch_that_will_not_end(monkeypatch)
+
+
+@pytest.mark.loop_timing
+async def test_stop_beside_a_watch_that_will_not_end_takes_under_a_second(monkeypatch: pytest.MonkeyPatch) -> None:
+    """the speed bound of the test above: a 50 ms ``stop_timeout`` ends the stop under 1 s. A timing, so it runs
+    apart; that the stop returns at all is the test above, which every suite runs."""
+    assert await _a_stop_beside_a_watch_that_will_not_end(monkeypatch) < 1
 
 
 async def test_the_epoch_reader_says_when_its_client_is_closed() -> None:
@@ -294,3 +311,36 @@ async def test_a_second_follower_of_a_table_neither_hides_nor_withdraws_the_firs
     finally:
         await first.stop()
     assert not registry.tables_trusted(("concepts",))
+
+
+async def test_why_not_watching_names_each_failing_table_and_is_none_while_watching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cobalt dev, 2026-12-16: a cache withheld for a watch not running must say which table's."""
+    follower = TableFollower(await _listening_registry(), _Silent(), _TABLES)
+    why = follower.why_not_watching()
+    assert why is not None and "not running" in why and all(table in why for table in _TABLES)
+    follower.start()
+    try:
+        await asyncio.sleep(0.02)
+        assert follower.watching
+        assert follower.why_not_watching() is None
+    finally:
+        await follower.stop()
+    watches = _FailingWatches()
+    monkeypatch.setattr(table_follow, "follow_generation_key", watches)
+    failing = TableFollower(
+        await _listening_registry(),
+        object(),  # type: ignore[arg-type]
+        ("groups",),
+        restart_delay=timedelta(milliseconds=10),
+    )
+    failing.start()
+    try:
+        while not watches.started:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.005)
+        why = failing.why_not_watching()
+        assert why is not None and why.startswith("watch of groups not running") and "no grant" in why
+    finally:
+        await failing.stop()

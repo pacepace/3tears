@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import gc
 import os
 import signal
 import subprocess
@@ -85,6 +87,29 @@ def _raises(message: str) -> None:
     raise ValueError(message)
 
 
+#: what :func:`_holds_from_start` made as its worker started, kept for the worker's life
+_START_HEAP: list[list[int]] = []
+
+
+def _holds_from_start(objects: int) -> None:
+    """a pool's initializer: make and keep ``objects`` tracked lists for the worker's life.
+
+    :param objects: how many
+    :ptype objects: int
+    :return: nothing
+    :rtype: None
+    """
+    _START_HEAP.extend([index] for index in range(objects))
+
+
+def _frozen_objects() -> int:
+    """
+    :return: what this worker's collector leaves out (``gc.get_freeze_count``)
+    :rtype: int
+    """
+    return gc.get_freeze_count()
+
+
 @pytest.fixture
 async def workers() -> AsyncIterator[ProcessWorkers]:
     """
@@ -96,6 +121,18 @@ async def workers() -> AsyncIterator[ProcessWorkers]:
         yield made
     finally:
         await made.close()
+
+
+async def test_a_worker_starts_with_its_start_heap_frozen_after_its_initializer() -> None:
+    """Flips if a worker's start leaves its heap to the collector, or freezes it before the pool's initializer ran:
+    every full collection in it then walks the whole start heap (a hub worker's ~755,000 objects, 115-146 ms a
+    collection, 2026-12-13); the old code froze nothing (0)."""
+    workers = ProcessWorkers(workers=1, name="start heap", initializer=_holds_from_start, initargs=(30_000,))
+    try:
+        frozen = await workers.run(_frozen_objects)
+    finally:
+        await workers.close()
+    assert frozen >= 30_000, f"the start heap, the initializer's 30,000 lists among it, is frozen: {frozen}"
 
 
 async def test_a_pool_s_workers_carry_the_name_it_gives_them() -> None:
@@ -235,6 +272,14 @@ class TestPlainData:
         with pytest.raises(TypeError, match="answer of _an_object"):
             await workers.run(_an_object)
 
+    async def test_a_partial_job_s_object_argument_is_refused_naming_the_job_it_wraps(
+        self, workers: ProcessWorkers
+    ) -> None:
+        """Flips if a ``functools.partial`` job's refusal reads the partial's ``__qualname__`` (it has none): the
+        caller then meets an ``AttributeError`` rather than the refusal naming the function the partial wraps."""
+        with pytest.raises(TypeError, match="arguments of _pid_and"):
+            await workers.run(functools.partial(_pid_and), object())
+
 
 class TestWhereItRuns:
     async def test_a_job_runs_in_another_process(self, workers: ProcessWorkers) -> None:
@@ -279,6 +324,7 @@ class TestTheWorkersLifetime:
 
         assert second != first
 
+    @pytest.mark.loop_timing
     async def test_close_without_waiting_returns_at_once_and_ends_the_running_job_s_worker(
         self, workers: ProcessWorkers
     ) -> None:

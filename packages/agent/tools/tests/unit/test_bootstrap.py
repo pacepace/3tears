@@ -339,6 +339,8 @@ class TestTheCollectionStackRidesTheLifecycle:
         await source.start_log()
         token = await source.advance_with_change("group_members", None)
         log = bus.change_log(EPOCH_CHANGES_BUCKET)
+        # the writer reads the key's last record to name it in the next (plan 2 T7b): its read, not the pod's
+        log.read_keys.clear()
         log.granted_reads = ("_all.group_members.e",)
         client = _stack_nats_client()
         client.change_log = bus.change_log

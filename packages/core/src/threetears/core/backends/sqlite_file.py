@@ -280,6 +280,10 @@ async def _to_the_end(work: Callable[[sqlite3.Connection], _T], conn: sqlite3.Co
     except asyncio.CancelledError:
         await _outlast(running)
         raise
+    finally:
+        # it holds the work's error, which raises through this frame: let go, or the two are a cycle only a full
+        # collection frees (frames_released's WHY)
+        del running
 
 
 async def _outlast(running: asyncio.Future[Any]) -> None:
