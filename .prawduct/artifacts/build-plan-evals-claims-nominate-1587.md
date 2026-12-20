@@ -207,7 +207,8 @@ both are means of per-cell values, which dividing one by the other cannot turn b
    original's, as `GradedClaim.web` does), copied by `claim_view`. It is added at the end with a default of `none`,
    so a view a host builds in its own tests still constructs. The view is not stored: no schema change.
 3. **A re-measure fills it at no spend**: a measure a run never recorded reads as moved, and a moved derived reading is
-   read again from the stored grade through the host's reader (`run/remeasure.py`). `GradedClaim.web` is on every
+   read again from the stored grade through the host's reader
+   (`packages/evals/src/threetears/evals/run/remeasure.py`). `GradedClaim.web` is on every
    stored grade (a grade from before the web check reads `none`).
 4. **The launch's synthetic world claim reads `skipped_cap`**, so a reader dividing by the claims the web checked or
    left alone fails at launch, by name, on a cell whose every claim went unchecked, not on a paid cell.
@@ -217,7 +218,7 @@ both are means of per-cell values, which dividing one by the other cannot turn b
 
 - Files: `packages/evals/src/threetears/evals/kernel/host/measures.py` (`ViewedClaim.web`, the `ClaimReader`
   comment), `packages/evals/src/threetears/evals/kernel/claims/derived.py` (`claim_view`, the synthetic world claim),
-  `CHANGELOG.md`, `.prawduct/changes/evals-claim-view-web.md`.
+  `CHANGELOG.md`, `.prawduct/changes/evals-claims-nominate-1587.md`.
 - Tests (`packages/evals/tests/test_claim_derived_readings.py`): the view carries each world claim's web state; launch
   refuses a reader that divides by the claims checked and reads a guarded one; a re-measure reads a newly declared
   host reading of the web state from the stored grade, calling no model.

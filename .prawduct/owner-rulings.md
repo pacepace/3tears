@@ -1003,3 +1003,12 @@ the #1509 keyset test and the #1463 held-cap tests now, and #1555 once it passes
 **2026-12-18 (#1603 rides #1597).** The owner: "build 1603 as part of the 1597 PR". The confirmed-share-of-checked
 claims ask (#1603) is Chunk 04 of `build-plan-evals-claims-nominate-1587.md`, on `evals/claims-nominate-1587`, with no
 PR of its own.
+
+**2026-12-20 (#1603: Chunk 04 goes to a tag under the 12-18 version-check ruling).** The owner to the Discodon
+session, relayed: "Great please work with @3tears to get it done", replying to the plan to build and tag #1603 so
+Discodon moves its pin; and to this session: "please help them". The 12-18 ruling on #1587 Chunk 03 covers
+`test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` "until the
+evals line takes v0.98.0", and the line is still on 0.97.0. Chunk 04's verify-resolutions review
+(rev-20261218T223952Z-9404a1dd's fixes) therefore runs with `--force` past those two failures, and the Discodon tag `.32`
+follows. This is the session's reading of the two statements, not new owner words. Any other red still stops the commit
+and the tag.
