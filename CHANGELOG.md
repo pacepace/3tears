@@ -40,6 +40,9 @@ and refuses a scope a dead write still holds to a load not replacing what it lef
   the scope not held by the label, or only withheld); a dead write's records do not count (the owner's ruling of
   2026-12-20). The copy's status says such scopes are "withheld by a dead write", not "held by a write in progress".
   Consumers judging a copy by its table mark (`WriterCopy.applied`) for readiness move to `label_at`.
+- core (tests): the label's position is tested in prod's held-by-file-name form too: a table whose only leftovers are
+  held delta files naming the dead write's states is labelled at its head while its own mark stays short; a file of
+  another state left beside them holds that state in the label, never judged caught up.
 
 ### core: a writer's note lets a dead write's entries go by its write version
 
