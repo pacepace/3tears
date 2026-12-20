@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the writer says why each scope waits by the verdict its readiness answers by, and the label's position reads unpinned
+
+**Added.** `WriterDrops.standing(copy, scopes, replacing=)` answers a `WriterStanding`: each scope asked in exactly one of
+`ready` (`replacing` among them), `underived`, `behind`, `held`, `withheld`, `dead` and `noted`, judged by the one
+judgement `ready` answers by (same takeover head, same dead writes; nothing else read). `CopyFollower.labelled()` is each
+table's position the copy's label holds at now, with no pin: the pin's `HeldMarks.labelled`.
+
+- core: reports inferred each state's reason again against the live head (a second rule, said "behind" of a state
+  `ready` judged caught up), and its wait for the copy compared table marks alone, so a label move woke nothing (the
+  owner's ruling of 2026-12-20).
+
 ### agent-tools: an operation's status says a refused run was refused, never that it succeeded
 
 **Added.** `RunEnded` (`succeeded`, `refused` or `failed`, with a `why`) and `OperationStatusTool(ended=)`: a callable

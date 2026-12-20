@@ -10834,6 +10834,25 @@ class CopyFollower:
         """
         return {name: self._registry.generation_marks.held(name) for name in self._tables}
 
+    def labelled(self) -> dict[str, str | None]:
+        """each table's position the copy's label holds at now, at its data: what a pin's ``HeldMarks.labelled`` says
+        of the change applied now (``WriterCopy.label_at``, what the one per-scope rule judges each scope by:
+        ``scope_standing``), read with no pin from what the follower keeps of that change (its stamp record,
+        :meth:`_marks_labelled`); :meth:`marks` for a table it records none of. Read with :meth:`marks` and
+        :attr:`stamp` on the loop, no await between, for the same moment. Nothing read: a few tokens a table.
+
+        WHY (the owner's ruling of 2026-12-20; reports' LSF writer waiting on its copy): a consumer waiting for a
+        change that could make a scope ready compared :meth:`marks` and the held scopes alone, and a label whose
+        position moved with both unchanged (a dead write's held-back changes keep the table's mark short) woke no wait.
+
+        :return: table -> the label's position at its data
+        :rtype: dict[str, str | None]
+        """
+        entry = None if self._applied_mark is None else self._stamps.get(self._applied_mark)
+        walk: Mapping[str, str | None] = {} if entry is None else entry[2]
+        marks = self._registry.generation_marks
+        return {name: marks.held_at(name, walk[name]) if name in walk else marks.held(name) for name in self._tables}
+
     def withheld(self) -> frozenset[str]:
         """the tables whose :meth:`marks` read None now because the mark is withheld (``GenerationMarks.withheld``: a
         full's floor loaded with no data mark, until the catch-up reads the table's newest or applies a record of it),

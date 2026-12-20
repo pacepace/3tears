@@ -259,6 +259,7 @@ __all__ = [
     "WriterCopy",
     "WriterDecision",
     "WriterDrops",
+    "WriterStanding",
 ]
 
 #: the handed table of the load's rows, and of each pending commit's remembered tables (``note<i>kept_<name>``) and
@@ -458,6 +459,47 @@ class NotedWhy:
         :rtype: frozenset[str]
         """
         return self.behind | self.held
+
+
+@dataclass(frozen=True, slots=True)
+class WriterStanding:
+    """where :meth:`WriterDrops.ready` stands each scope asked, and why (:meth:`WriterDrops.standing`): the verdict
+    ``ready`` answers by, never judged a second way. Every scope asked is in exactly one of :attr:`ready`,
+    :attr:`underived`, :attr:`behind`, :attr:`held`, :attr:`withheld`, :attr:`dead` and :attr:`noted`;
+    :attr:`replacing` is a part of :attr:`ready`.
+
+    WHY (the owner's ruling of 2026-12-20: "behind" is judged per scope under one rule, no second rule anywhere): the
+    verdict's inputs (the takeover head, the dead write's scopes) are the writer's own, so a caller saying why a scope
+    waits had to infer it again against the live head, and said "behind" for a scope ``ready`` judged caught up.
+
+    :ivar ready: answered ready: kept ready from before, caught up now, or let in to a load replacing what a dead write
+        left (:attr:`replacing`)
+    :ivar replacing: of :attr:`ready`, those answered for this call alone because the load replaces what a dead write
+        left there
+    :ivar underived: caught up and ready but for the copy's derived tables, not whole (its whole settle due)
+    :ivar behind: the label's position (``WriterCopy.label_at``) is short of the takeover head: the copy's apply ends it
+    :ivar held: the label holds it for a write in progress, or the copy is behind a commit of it
+    :ivar withheld: the label says only withheld: caught up, what it lacks only a dead write's; refused to a load not
+        replacing what that write left
+    :ivar dead: caught up, but a dead write of this writer's touched it (:meth:`WriterDrops.abandoned`) and no later
+        commit of its own has; refused to a load not replacing what that write left
+    :ivar noted: a dead write's scope the load replaces, refused while a commit of this writer's own touching it is
+        noted and not applied: the copy's apply ends it
+    :ivar derived: whether the copy's derived tables are whole
+    :ivar short: how far the label's position is short of the takeover head, in log positions (0 when nothing was
+        judged against it)
+    """
+
+    ready: frozenset[str] = frozenset()
+    replacing: frozenset[str] = frozenset()
+    underived: frozenset[str] = frozenset()
+    behind: frozenset[str] = frozenset()
+    held: frozenset[str] = frozenset()
+    withheld: frozenset[str] = frozenset()
+    dead: frozenset[str] = frozenset()
+    noted: frozenset[str] = frozenset()
+    derived: bool = True
+    short: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -950,7 +992,7 @@ class WriterDrops:
         the load replaces what that write left there and hands :meth:`name` those prefixes (the module's "A scope a
         dead write withheld"); not when this writer's note holds a commit touching it, nor with the copy's held units
         not derived. So is a scope ready before that a dead write now holds: readiness is kept, but never past a dead
-        write's hold.
+        write's hold. Why each scope stands where it does is :meth:`standing`'s, the same judgement.
 
         Judged against the **takeover head**: the log's head read once, at the first call with a scope waiting, and
         kept. Why fixed (the owner's question, 2026-12-03: how is a waiting scope kept from stalling): what a new writer
@@ -975,6 +1017,46 @@ class WriterDrops:
         :rtype: frozenset[str]
         :raises GenerationUnavailableError: when the log's head cannot be read
         """
+        verdict = await self._judged(copy, scopes, replacing)
+        # the gauges of each scope judged now (a scope kept ready from before is not judged again)
+        for scope in sorted((verdict.ready - self._ready) | verdict.replacing):
+            _SKIPPED.labels(table=self._table, scope=scope).set(0)
+            _BEHIND.labels(table=self._table, scope=scope).set(0)
+        for scope in sorted(frozenset(scopes) - verdict.ready):
+            _SKIPPED.labels(table=self._table, scope=scope).set(1)
+            _BEHIND.labels(table=self._table, scope=scope).set(verdict.short)
+        self._ready = self._ready | (verdict.ready - verdict.replacing)
+        self._replacing = verdict.replacing
+        return verdict.ready
+
+    async def standing(
+        self, copy: WriterCopy, scopes: Iterable[str], *, replacing: Iterable[str] = ()
+    ) -> WriterStanding:
+        """where :meth:`ready` stands each of ``scopes`` on ``copy``, and why (:class:`WriterStanding`): the very
+        judgement ``ready`` answers by, against the same takeover head and the same dead writes, so a caller saying why
+        a scope waits never judges it a second way (the owner's ruling of 2026-12-20). Asked with the copy and
+        arguments of a :meth:`ready` call, its :attr:`WriterStanding.ready` is that call's answer. Changes nothing
+        ``ready`` would not: the note pruned by the copy, and the takeover head read once if no call has read it.
+        Set algebra over the scopes asked, the label and the note: nothing else read.
+
+        :param copy: the writer's copy now
+        :ptype copy: WriterCopy
+        :param scopes: the scopes the caller would load (:meth:`scope_of`)
+        :ptype scopes: Iterable[str]
+        :param replacing: as :meth:`ready`'s
+        :ptype replacing: Iterable[str]
+        :return: the verdict of each scope
+        :rtype: WriterStanding
+        :raises GenerationUnavailableError: when the log's head cannot be read
+        """
+        return await self._judged(copy, scopes, replacing)
+
+    async def _judged(self, copy: WriterCopy, scopes: Iterable[str], replacing: Iterable[str]) -> WriterStanding:
+        """the one judgement of :meth:`ready` and :meth:`standing` (:class:`WriterStanding`): the note pruned by
+        ``copy``, the takeover head read once an object's life with a scope waiting, every scope stood by THE rule.
+
+        :raises GenerationUnavailableError: when the log's head cannot be read
+        """
         self._prune(copy)
         asked = frozenset(scopes)
         replaces = frozenset(replacing)
@@ -991,47 +1073,51 @@ class WriterDrops:
         # judged again against the label's ``held`` (its own write in progress, the copy behind its own commit: the
         # note covers both) nor against a whole settle due, and the takeover head is not read again. Nothing read
         dead = self._dead_among(asked | replaces) | copy.withheld
-        rejudged = asked & self._ready & dead
-        waiting = sorted((asked - self._ready) | rejudged)
+        kept = (asked & self._ready) - dead
+        waiting = asked - kept
+        if not waiting:
+            return WriterStanding(ready=kept, derived=copy.derived)
+        if self._takeover is None:
+            # the one read of the head (NATS): every commit this writer did not make is at or before it. The
+            # table's newest DATA record, never its newest record of any kind. WHY (prod 2026-12-19,
+            # lsf_county_projections: a history load stalled 8 hours, 35 states behind, both followers current):
+            # the copy's mark is its newest data record (GenerationMarks.held_at), and quiet-time cleanup's records
+            # only vouch, never move it; once a quiet table's newest record was cleanup's, every writer taking the
+            # lease judged every state behind for ever, and no data write could land to move it. The fold made the
+            # same mistake and was fixed the same way (owner's ruling 2026-12-15, run 27: newest_data_epochs)
+            self._takeover = await self._head.current_data(self._table)
+        # each scope by THE rule (``scope_standing``), never by the table's own mark. WHY (reports' prod,
+        # 2026-12-20, write 4309 abandoned at 02:36:30Z, 4310 committing 119 of its 560 scopes): the table's mark
+        # moves only once the whole table is current, and the dead write's changes stayed held back until a later
+        # commit of each scope, so judged by that mark every state was behind, the replacing load that releases the
+        # withhold among them: every load refused on all 51 states, 1,804 runs behind at 03:37Z
+        rule: ScopeStandings = scope_standings(
+            waiting, held=copy.held, withheld=copy.withheld, label_at=copy.label_at, head=self._takeover
+        )
         # a dead write's scope whose load replaces what it left, and no commit of this writer's own touching it still
         # noted (the copy behind it): what the label and the note carry, nothing read
-        replaceable = (dead & replaces) - frozenset(scope for noted in self._note.values() for scope in noted.scopes)
-        admitted: set[str] = set()
-        if waiting:
-            if self._takeover is None:
-                # the one read of the head (NATS): every commit this writer did not make is at or before it. The
-                # table's newest DATA record, never its newest record of any kind. WHY (prod 2026-12-19,
-                # lsf_county_projections: a history load stalled 8 hours, 35 states behind, both followers current):
-                # the copy's mark is its newest data record (GenerationMarks.held_at), and quiet-time cleanup's records
-                # only vouch, never move it; once a quiet table's newest record was cleanup's, every writer taking the
-                # lease judged every state behind for ever, and no data write could land to move it. The fold made the
-                # same mistake and was fixed the same way (owner's ruling 2026-12-15, run 27: newest_data_epochs)
-                self._takeover = await self._head.current_data(self._table)
-            # each scope by THE rule (``scope_standing``), never by the table's own mark. WHY (reports' prod,
-            # 2026-12-20, write 4309 abandoned at 02:36:30Z, 4310 committing 119 of its 560 scopes): the table's mark
-            # moves only once the whole table is current, and the dead write's changes stayed held back until a later
-            # commit of each scope, so judged by that mark every state was behind, the replacing load that releases the
-            # withhold among them: every load refused on all 51 states, 1,804 runs behind at 03:37Z
-            standing: ScopeStandings = scope_standings(
-                waiting, held=copy.held, withheld=copy.withheld, label_at=copy.label_at, head=self._takeover
-            )
-            for scope in waiting:
-                ready = copy.derived and scope in standing.caught_up and scope not in dead
-                replaced = (
-                    copy.derived
-                    and scope in replaceable
-                    and (scope in standing.caught_up or scope in standing.withheld)
-                )
-                _SKIPPED.labels(table=self._table, scope=scope).set(0 if ready or replaced else 1)
-                _BEHIND.labels(table=self._table, scope=scope).set(standing.short)
-                if ready:
-                    self._ready = self._ready | {scope}
-                elif replaced:
-                    admitted.add(scope)
-        self._replacing = frozenset(admitted)
+        noted = frozenset(scope for entry in self._note.values() for scope in entry.scopes)
+        caught = rule.caught_up - dead
+        replaced = ((dead & replaces) - noted) & (rule.caught_up | rule.withheld)
+        could = caught | replaced
+        refused = waiting - could
+        # a dead write's scope refused: the label's only withheld, or caught up with a dead write of this writer's on it
+        deads = refused & (rule.withheld | (rule.caught_up & dead))
+        waits_own = deads & replaces & noted
         # a dead write's scope stays among the ready ones: once a commit touching it is applied and the label no longer
         # withholds it, it is ready again with no second read of the head (every later commit is this writer's own)
-        return ((asked & self._ready) - dead) | self._replacing
+        return WriterStanding(
+            ready=kept | (could if copy.derived else frozenset()),
+            replacing=replaced if copy.derived else frozenset(),
+            underived=frozenset() if copy.derived else could,
+            behind=rule.behind,
+            held=rule.held,
+            withheld=(deads & rule.withheld) - waits_own,
+            dead=deads - rule.withheld - waits_own,
+            noted=waits_own,
+            derived=copy.derived,
+            short=rule.short,
+        )
 
     async def name(self, rows: Any, copy: WriterCopy, *, replaces: Sequence[Mapping[str, Any]] = ()) -> NamedDrops:
         """the units the rule lets go once ``rows`` are written: read from the copy by key prefix, beside the note and

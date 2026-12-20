@@ -53,6 +53,7 @@ from threetears.core.collections.writer_drops import (
     WriterCopy,
     WriterDecision,
     WriterDrops,
+    WriterStanding,
 )
 from threetears.core.shared_arrow import (
     JobContext,
@@ -912,6 +913,74 @@ async def test_a_dead_removal_of_every_scope_makes_every_scope_a_dead_writes(wor
     with world.at("inc:7") as copy:
         assert await writer.ready(copy, scopes) == scopes, "a later every-scope removal left a scope the dead write's"
     assert head.reads == 1, "the head was read again"
+
+
+def _parts(standing: WriterStanding) -> tuple[frozenset[str], ...]:
+    """a standing's sets that part the scopes asked: each scope in exactly one."""
+    return (
+        standing.ready,
+        standing.underived,
+        standing.behind,
+        standing.held,
+        standing.withheld,
+        standing.dead,
+        standing.noted,
+    )
+
+
+async def agrees(
+    judge: WriterDrops, copy: WriterCopy, scopes: frozenset[str], replacing: frozenset[str] = frozenset()
+) -> WriterStanding:
+    """the writer's standing of ``scopes`` on ``copy`` and its ready answer agree (``test_copy_follower`` asks it too), asked before it and after: every
+    scope stood in exactly one set, those ready the ones ``ready`` answered."""
+    before = await judge.standing(copy, scopes, replacing=replacing)
+    parts = _parts(before)
+    assert sum(len(part) for part in parts) == len(scopes) and frozenset().union(*parts) == scopes, before
+    assert before.replacing <= before.ready, before
+    answered = await judge.ready(copy, scopes, replacing=replacing)
+    assert before.ready == answered, (before, answered)
+    after = await judge.standing(copy, scopes, replacing=replacing)
+    assert after == before, (before, after)
+    return before
+
+
+@pytest.mark.parametrize("states", [6, 51])
+async def test_each_scope_not_ready_stands_for_the_reason_ready_refused_it(world: _World, states: int) -> None:
+    """The owner's ruling of 2026-12-20 (one rule, per scope, no second rule anywhere): a caller says why each scope
+    waits from ``standing``, the judgement ``ready`` answers by. Flips if a scope's standing and ready answer differ, or
+    the reason is not the one ``ready`` refused it for: ``dead`` (a dead write of this writer's touched it, the label
+    not saying so; the rescue let in as ``replacing``), ``withheld`` (the label's), ``noted`` (a withheld scope's rescue
+    waiting for this writer's own commit there to apply), ``held`` and ``underived``. Two sizes: 6 states and prod's
+    51; the head read once a writer, nothing else read (the fixture's L3 tripwire)."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:3")
+    writer = _writer(world, head)
+    names = ["GA", *(f"S{at:02d}" for at in range(states - 1))]
+    every = frozenset(writer.scope_of(state) for state in names)
+    cut = states // 3
+    died = frozenset(writer.scope_of(state) for state in names[:cut])
+    withheld, held = writer.scope_of(names[cut]), writer.scope_of(names[cut + 1])
+    asked = every - {held}
+    with world.at("inc:3") as copy:
+        assert (await agrees(writer, copy, asked)).ready == asked
+    writer.removed("inc:4", prefixes=[{"state": state, "run_id": 9} for state in names[:cut]], write_version=7)
+    assert writer.abandoned(7) == ("inc:4",)
+    # a commit of this writer's own touching the withheld scope, the copy not past it
+    writer.removed("inc:5", prefixes=[{"state": names[cut], "run_id": 9}], write_version=8)
+    with world.at("inc:3", held=frozenset({held}), withheld=frozenset({withheld})) as copy:
+        plain = await agrees(writer, copy, every)
+        assert plain.dead == died and plain.withheld == {withheld} and plain.held == {held}, plain
+        assert plain.ready == every - died - {withheld, held} and not plain.behind and not plain.underived, plain
+        rescue = await agrees(writer, copy, every, died | {withheld})
+        assert rescue.replacing == died and rescue.noted == {withheld} and rescue.held == {held}, rescue
+        assert rescue.ready == every - {withheld, held}, rescue
+    assert head.reads == 1, "the standing read the head beyond the takeover's one read"
+    fresh_head = _Head("inc:3")
+    fresh = _writer(world, fresh_head)
+    with world.at("inc:3", held=frozenset({held}), derived=False) as copy:
+        underived = await agrees(fresh, copy, every)
+    assert underived.underived == every - {held} and underived.held == {held} and not underived.ready, underived
+    assert fresh_head.reads == 1
 
 
 async def test_the_note_says_why_each_scope_is_still_noted_from_memory(world: _World) -> None:
