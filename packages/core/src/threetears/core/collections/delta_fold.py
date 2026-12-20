@@ -807,6 +807,18 @@ _REBUILD_DIR: Final = ".fulls/rebuild"
 _FULLS_MANIFESTS: Final = ".fulls/manifests"
 
 
+#: about how many rows a part of a split table's states reads past its first parts (:class:`RebuildConcurrency`
+#: ``.part_rows``, :func:`_carved`). Why: cut into a fixed 48 parts (8 a stream), every table its state leads cost 48
+#: reads however few rows it held: the 2.0M-row speed test (17 tables, 50 states) read in ~1,000 statements and
+#: ~1,000 files against one stream's ~45, and its 6 streams read 0.91-1.18x one stream's rows a second on Postgres and
+#: YugabyteDB (2026-12-07 to 12-20; 2.72x before, at 6 parts a table). Sized by rows, a small table (400 rows a state)
+#: is a few parts, and a big one's states are grouped into parts of about this many rows. Why this many: under two of
+#: production's biggest states (lsf_projections, ~246k rows a state, about two or three of the broker's cap-sized
+#: pages), so a part there is still one state, as run 18's fix made it, and no part runs alone at the end for longer
+#: than one such state's read; at the speed test's row width (~30 bytes) it is under one cap-sized page (~330k rows)
+_PART_ROWS: Final = 200_000
+
+
 @dataclass(frozen=True, slots=True)
 class RebuildConcurrency:
     """how much of L3 the writer's rebuild of missing fulls reads at once (:meth:`DeltaFolds._fresh_fulls`).
@@ -829,15 +841,19 @@ class RebuildConcurrency:
     :ptype tables: int
     :param streams: the most reads (statements in flight, files written) at once across every table; at least one
     :ptype streams: int
-    :raises ValueError: when either is under one
+    :param part_rows: about how many rows a part of a split table's states reads, once its first parts have said its
+        rows a state (:data:`_PART_ROWS`, :func:`_carved`); at least one
+    :ptype part_rows: int
+    :raises ValueError: when any is under one
     """
 
     tables: int = 4
     streams: int = 6
+    part_rows: int = _PART_ROWS
 
     def __post_init__(self) -> None:
-        if self.tables < 1 or self.streams < 1:
-            raise ValueError(f"a rebuild reads at least one table and one stream at once, not {self}")
+        if self.tables < 1 or self.streams < 1 or self.part_rows < 1:
+            raise ValueError(f"a rebuild reads at least one table, one stream and one row a part at once, not {self}")
 
 
 #: the rebuild's concurrency a fold is made with when its writer names none
@@ -5543,12 +5559,13 @@ class DeltaFolds:
         tables' parts, and lsf_projections (12.57M rows) read alone for the last 254 s as its six parts ended one by
         one, the other streams idle. Now the small tables are read whole in their first read, in the first seconds; a
         table that cannot be split starts first (no other stream can share it later); the big tables share the streams
-        by rows read; and a big table's parts are many (:data:`_PARTS_PER_STREAM`) and pulled one at a time, so streams
-        stay busy until the last part. No row count is known before the read (no full is on the volume; L3's planner
-        estimate is zero on YugabyteDB until an ANALYZE, and costs a catalog statement a table), so what the order knows
-        of size is whether a table can be split, whether its first page ended it, and the rows read so far. Rows in
-        memory are as before: at most one page a stream, never a table; tables at once are at most ``tables``, as
-        before. Proof: ``tests/unit/collections/test_delta_fold_rebuild_schedule.py``.
+        by rows read; and a big table's parts are pulled one at a time, so streams stay busy until the last part, each
+        cut as it is pulled by the rows a state its parts read so far (:func:`_carved`, :data:`_PART_ROWS`): about a
+        state at production's size, a few parts for a small table. No row count is known before the read (no full is on
+        the volume; L3's planner estimate is zero on YugabyteDB until an ANALYZE, and costs a catalog statement a
+        table), so what the order knows of size is whether a table can be split, whether its first page ended it, and
+        the rows read so far. Rows in memory are as before: at most one page a stream, never a table; tables at once are
+        at most ``tables``, as before. Proof: ``tests/unit/collections/test_delta_fold_rebuild_schedule.py``.
 
         **A table read by its kept-rows record** (a rule that keeps one, and :class:`DeltaFolds` handed the record):
         its first read names its states and reads its cover (``kept_states``), refusing before any row is read when a
@@ -5608,8 +5625,19 @@ class DeltaFolds:
                     )
                     if chosen is None:
                         break
-                    waiting.remove(chosen)
                     tally = tallies[chosen.table]
+                    place = waiting.index(chosen)
+                    if chosen.step.kind == "rest":
+                        # a part cut off the states left, sized by the rows a state its table's parts said so far;
+                        # what is left keeps its place, pulled again by the next free stream
+                        part, left = _carved(chosen.step, tally.dealt_rows, tally.dealt_states, concurrency.part_rows)
+                        if left is None:
+                            del waiting[place]
+                        else:
+                            waiting[place] = _TableRead(chosen.table, left)
+                        chosen = _TableRead(chosen.table, part)
+                    else:
+                        del waiting[place]
                     now = time.monotonic()
                     if tally.first is None:
                         tally.first = now
@@ -5632,6 +5660,10 @@ class DeltaFolds:
                     if answer.file is not None:
                         tally.files = (*tally.files, answer.file)
                         tally.rows += answer.rows
+                        if chosen.step.kind == "part" and chosen.step.after is None:
+                            # whole states (the first part began mid-state, past the first page): its rows a state
+                            tally.dealt_rows += answer.rows
+                            tally.dealt_states += len(chosen.step.states)
                     tally.decisions += answer.decisions
                     tally.states += answer.states
                     tally.prefixes += answer.prefixes
@@ -5755,15 +5787,11 @@ class DeltaFolds:
             # hashed lead a set filter pins"). Measured on Postgres 16, a 766k-row table in six: runs 0.16 s, sets
             # 0.32 s (2026-11-25)
             ranged = not await known_on_yugabyte(reader.l3)
-            # the first part holds the state the first page ended in: read past its last key
-            return _ReadDone(
-                None,
-                0,
-                tuple(
-                    _ReadStep("part", step.after if index == 0 else None, part, ranged)
-                    for index, part in enumerate(_spread(states, step.parts, contiguous=ranged))
-                ),
-            )
+            # the first part holds the state the first page ended in, read past its last key; the rest are cut off
+            # the states left as streams pull them, sized by the rows a state the parts before said (_carved)
+            first = _ReadStep("part", step.after, tuple(states[:1]), ranged)
+            rest = (_ReadStep("rest", states=tuple(states[1:]), ranged=ranged),) if len(states) > 1 else ()
+            return _ReadDone(None, 0, (first, *rest) if states else ())
         # a failed or cut stream's file goes with it; the others' with the rebuild's directory (_fresh_fulls)
         file, rows = await self._written_beside(
             table, _state_part_pages(reader, table, step.states, step.after, ranged=step.ranged)
@@ -7264,12 +7292,11 @@ def _declared_pages(
     )
 
 
-#: how many parts per stream a table its state leads is cut into past its first page (at most; one state at least a
-#: part). Why: cut into just ``streams`` parts, a big table's parts ended one by one and the last ran alone: in run 18
+#: how many parts per stream a table read by its kept-rows record is cut into (at most; one state at least a part).
+#: Why: cut into just ``streams`` parts, a big table's parts ended one by one and the last ran alone: in run 18
 #: (2026-12-08) lsf_projections, 12.57M rows in 6 parts of ~8 states each, read alone for the last 254 s with streams
-#: idle. Pulled one at a time from one list (:func:`_next_read`), many smaller parts keep every stream busy until the
-#: last one; 8 a stream (48 at 6 streams) cuts 51 states about one a part, while a table's files beside the full stay
-#: bounded (one a part, and its first page's)
+#: idle. A kept part reads each of its states' decisions by key whatever its size, so its parts stay a count; a split
+#: table's plain parts are sized by rows instead (:data:`_PART_ROWS`)
 _PARTS_PER_STREAM: Final = 8
 
 
@@ -7278,16 +7305,17 @@ class _ReadStep:
     """one read of a table's rebuild (:meth:`DeltaFolds._one_read`).
 
     :ivar kind: ``whole`` (read whole by one stream), ``probe`` (its first page), ``states`` (the states past its
-        first page, cut into parts), ``part`` (the rows of a part of them); for a table read by its kept-rows record
+        first page), ``rest`` (those of them not yet dealt to a part, a part cut off them at each pull,
+        :func:`_carved`), ``part`` (the rows of a part of them); for a table read by its kept-rows record
         (:meth:`DeltaFolds._kept_states`), ``kept_states`` (its states and cover, cut into parts) and ``kept`` (the
         kept runs' rows of a part of them)
     :ivar after: the key the read starts past (``states``, the first ``part``)
-    :ivar states: the part's states (``part``, ``kept``)
-    :ivar ranged: the part's states read as one range (an ordered lead), not a set (``part``)
-    :ivar parts: the most parts its states are cut into (``probe``, ``states``, ``kept_states``)
+    :ivar states: the part's states (``part``, ``kept``), or those left to deal (``rest``)
+    :ivar ranged: the part's states read as one range (an ordered lead), not a set (``part``, ``rest``)
+    :ivar parts: the most parts its states are cut into (``kept_states``)
     """
 
-    kind: Literal["whole", "probe", "states", "part", "kept_states", "kept"]
+    kind: Literal["whole", "probe", "states", "rest", "part", "kept_states", "kept"]
     after: tuple[Any, ...] | None = None
     states: tuple[Any, ...] = ()
     ranged: bool = False
@@ -7327,6 +7355,8 @@ class _Tally:
     :ivar stream_seconds: its reads' seconds added up
     :ivar rows: its rows read so far
     :ivar files: its reads' files so far
+    :ivar dealt_rows: the rows of its parts read so far that began at a state's start (each but its first part)
+    :ivar dealt_states: the states of those parts: with ``dealt_rows``, its rows a state (:func:`_carved`)
     :ivar decisions: its keep decisions read so far (a kept read)
     :ivar states: its states read by their kept rows so far (a kept read)
     :ivar prefixes: its kept runs' key prefixes read so far (a kept read)
@@ -7337,6 +7367,8 @@ class _Tally:
     stream_seconds: float = 0.0
     rows: int = 0
     files: tuple[str, ...] = ()
+    dealt_rows: int = 0
+    dealt_states: int = 0
     decisions: int = 0
     states: int = 0
     prefixes: int = 0
@@ -7373,7 +7405,7 @@ def _first_read(table: FoldedTable, streams: int, *, kept: bool = False) -> _Rea
     if kept:
         return _ReadStep("kept_states", parts=max(streams, 1) * _PARTS_PER_STREAM)
     if _splits(table, streams):
-        return _ReadStep("probe", parts=streams * _PARTS_PER_STREAM)
+        return _ReadStep("probe")
     return _ReadStep("whole")
 
 
@@ -7414,7 +7446,7 @@ def _next_read(
     """
     held = sum(1 for count in running.values() if count > 0)
     first = next((each for each in waiting if each.step.kind in ("whole", "probe", "kept_states")), None)
-    further = [each for each in waiting if each.step.kind in ("states", "part", "kept")]
+    further = [each for each in waiting if each.step.kind in ("states", "rest", "part", "kept")]
     in_flight = [each for each in further if running.get(each.table, 0) > 0]
     outside = [each for each in further if running.get(each.table, 0) == 0]
     starts = tables - 1 if further and not in_flight and tables > 1 else tables
@@ -7429,6 +7461,37 @@ def _next_read(
     if not open_to:
         return None
     return min(open_to, key=lambda each: (running.get(each.table, 0), served[each.table], rank[each.table]))
+
+
+def _carved(step: _ReadStep, rows: int, states: int, part_rows: int) -> tuple[_ReadStep, _ReadStep | None]:
+    """a part cut off a split table's states left to deal (``rest``), and what is left of them (None: none). One state
+    while none of its parts that began at a state's start has ended (its rows a state unknown: no row count is known
+    before the read), then as many states as hold about ``part_rows`` rows at the rows a state those parts read, one
+    at least. In the states' order, so an ordered lead's part is one range.
+
+    Why: a fixed count of parts cost a small table as many reads as a big one (:data:`_PART_ROWS`); one state at a time
+    until its size is known keeps a big table's parts about a state, as run 18's fix made them
+    (:data:`_PARTS_PER_STREAM`). Pure over the state values handed in (a few dozen a table), never its rows.
+
+    :param step: the states left (``rest``)
+    :ptype step: _ReadStep
+    :param rows: the rows of the table's parts read so far that began at a state's start
+    :ptype rows: int
+    :param states: the states of those parts
+    :ptype states: int
+    :param part_rows: about how many rows a part reads (:class:`RebuildConcurrency` ``.part_rows``)
+    :ptype part_rows: int
+    :return: the part (``part``), and the states left after it (``rest``), or None when it took them all
+    :rtype: tuple[_ReadStep, _ReadStep | None]
+    """
+    if states == 0:
+        count = 1
+    elif rows == 0:
+        count = len(step.states)
+    else:
+        count = max(1, part_rows * states // rows)
+    taken, left = step.states[:count], step.states[count:]
+    return _ReadStep("part", states=taken, ranged=step.ranged), (replace(step, states=left) if left else None)
 
 
 def _spread(values: Sequence[Any], streams: int, *, contiguous: bool) -> tuple[tuple[Any, ...], ...]:
