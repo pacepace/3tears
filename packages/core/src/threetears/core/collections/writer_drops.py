@@ -23,9 +23,11 @@ statement (the owner's ruling: the per-group knowledge is not an L3 table read a
   first, then its units, then its drops. So a unit this writer removed is not held (it outranks nothing) until its copy
   applies the removal, and a unit it wrote again in a later commit is held again. Why removals too (the owner's ruling,
   2026-12-03): until the copy applies a removal its held units still show the unit, and a load of an older unit of the
-  group was named as let go, leaving the group holding neither. An entry goes once the copy holds its commit: the
-  copy's mark of the table (``CopyFollower.current()``'s marks) at or past the token, and none of the entry's scopes held
-  back by the copy's label for a write in progress (a ``PartialStamp``'s ``held`` less its ``withheld``; a removal
+  group was named as let go, leaving the group holding neither. An entry goes once the copy holds its commit, judged per
+  scope by the one rule (:mod:`~threetears.core.collections.scope_standing`, as :meth:`WriterDrops.ready` judges): the
+  label's position (``WriterCopy.label_at``) at or past the token, never the table's own mark (which waits for the
+  whole table: prod 2026-12-20, write 4310 after 4309's abandon), and none of the entry's scopes held back by the
+  copy's label for a write in progress (a ``PartialStamp``'s ``held`` less its ``withheld``; a removal
   spanning every scope, the empty prefix, waits for none so held). A scope only withheld does not keep an applied entry
   (2026-12-13, the forecast loader waiting on itself: "A scope a dead write withheld" below). From then the copy's own
   held units are the truth. No clock and no poll: it is pruned at the next call, from the position the caller hands
@@ -137,8 +139,8 @@ the lease fencing it).
 
 **Gauges** (metrics only; alerting is Grafana's): ``threetears_keep_units_scope_skipped`` (1 while a scope is skipped
 for its copy not being ready, 0 once ready) and ``threetears_keep_units_copy_behind`` (how far behind the takeover head
-the copy's mark of the table was, in log positions, at the last check of a scope not ready yet; 0 once past it), by
-table and scope.
+the label's position, ``WriterCopy.label_at``, was, in log positions, at the last check of a scope not ready yet; 0
+once past it), by table and scope.
 
 **A product's own decision** (the owner's ruling, 2026-12-09: extend this mechanism, do not build a second). A table
 whose let-go rule is the product's own code, not a :class:`KeepNewestUnits` declared as data (reports'
@@ -441,8 +443,9 @@ class NotedWhy:
     (:meth:`WriterDrops.scope_of`). A scope in both kinds of entry is in :attr:`behind` alone: the copy's apply ends
     that wait first.
 
-    :ivar behind: scopes of an entry whose token the copy's mark has not reached (or the copy has no mark yet): the
-        copy's next apply ends it, so a caller may wait for it
+    :ivar behind: scopes of an entry whose token the label's position (``WriterCopy.label_at``, the one per-scope
+        rule's) has not reached (or the copy has no position yet): the copy's next apply ends it, so a caller may wait
+        for it
     :ivar held: scopes of entries the copy has applied, kept only because its label holds a scope of the entry for a
         write in progress (held, not only withheld): only that write's commit or abandon ends it, never the copy's
         apply, so a caller never waits on it blind
@@ -808,13 +811,28 @@ class WriterDrops:
         """the noted tokens in the log's order."""
         return sorted(self._note, key=lambda token: (split_generation_token(token) or ("", 0))[1])
 
+    def _entry_standing(self, copy: WriterCopy, token: str, noted: _Noted) -> ScopeStandings:
+        """where the copy stands on ``noted``'s scopes against its own token, by THE rule (``scope_standing``: the
+        label's position, ``WriterCopy.label_at``, and its held and withheld scopes), the one :meth:`_judged` stands a
+        scope by: caught up or only withheld there, the copy holds the entry's commit. A removal spanning every scope
+        is judged on every scope the label holds. Set algebra over the entry's few scopes: nothing read.
+
+        WHY (the boundary review of 2026-12-20, reports' prod write 4310 after 4309's abandon): judged by the table's
+        own mark (``WriterCopy.applied``), which stays short of the head while a dead write's changes wait in other
+        scopes, a later commit of this writer's own stayed noted as behind for good, the loader waited on its own
+        load, and the rescue of the rest was never planned: a second "behind" rule beside ``ready``'s.
+        """
+        scopes = noted.scopes | (copy.held if noted.every_scope else frozenset())
+        return scope_standings(scopes, held=copy.held, withheld=copy.withheld, label_at=copy.label_at, head=token)
+
     def _prune(self, copy: WriterCopy) -> None:
-        """let go of each noted commit the copy holds; start again (nothing noted, nothing ready) when the copy's mark
-        is of another log than the note's (a restored log: its tokens are not comparable)."""
-        mark = None if copy.applied is None else split_generation_token(copy.applied)
+        """let go of each noted commit the copy holds, each judged per scope by THE rule (:meth:`_entry_standing`),
+        never by the table's own mark; start again (nothing noted, nothing ready) when the label's position is of
+        another log than the note's (a restored log: its tokens are not comparable)."""
+        mark = None if copy.label_at is None else split_generation_token(copy.label_at)
         if mark is None:
             return
-        incarnation, applied = mark
+        incarnation, _ = mark
         if self._incarnation is None:
             self._incarnation = incarnation
         if incarnation != self._incarnation:
@@ -847,15 +865,14 @@ class WriterDrops:
         # so a stale "withheld" never sits beside a live write's applied token (``test_copy_follower``'s
         # test_a_label_saying_only_withheld_never_sits_beside_a_mark_past_a_live_writes_commit). An entry not applied
         # yet is kept as before: ``ready`` still refuses a withheld scope it touches
-        live = scope_standings(copy.held, held=copy.held, withheld=copy.withheld).held
         applied_tokens = [
             token
             for token, noted in self._note.items()
             if (at := split_generation_token(token)) is not None
             and at[0] == incarnation
-            and at[1] <= applied
-            and not noted.scopes & live
-            and not (noted.every_scope and live)
+            and not (standing := self._entry_standing(copy, token, noted)).behind
+            and not standing.short
+            and not standing.held
         ]
         # a dead write's own commits are not judged here: they left the note by their write version when the caller
         # said the write died (:meth:`abandoned`), never waiting for the label (the module's "A dead write's entries go
@@ -881,14 +898,14 @@ class WriterDrops:
         :rtype: NotedWhy
         """
         self._prune(copy)
-        mark = None if copy.applied is None else split_generation_token(copy.applied)
         behind: set[str] = set()
         held: set[str] = set()
         for token, noted in self._note.items():
-            at = split_generation_token(token)
-            applied = mark is not None and at is not None and at[0] == mark[0] and at[1] <= mark[1]
-            # a dead write's commits are never here: they left by their write version (:meth:`abandoned`)
-            (held if applied else behind).update(noted.scopes)
+            # the prune's own verdict (THE rule, per scope): an entry kept is behind (the label's position short of
+            # its token, or no position) or held (at it, a scope of it held for a write in progress). A dead write's
+            # commits are never here: they left by their write version (:meth:`abandoned`)
+            standing = self._entry_standing(copy, token, noted) if split_generation_token(token) else None
+            (held if standing is not None and not standing.short else behind).update(noted.scopes)
         return NotedWhy(behind=frozenset(behind), held=frozenset(held - behind))
 
     def abandoned(self, write_version: int) -> tuple[str, ...]:

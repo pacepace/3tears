@@ -180,14 +180,23 @@ class _World:
         held: frozenset[str] = frozenset(),
         derived: bool = True,
         withheld: frozenset[str] = frozenset(),
+        labelled: str | None = None,
     ) -> Iterator[WriterCopy]:
         """the copy's current version, leased, as the writer hands it in: with the backend's rules of the moment, as
-        the reports pod hands them (``followed_copy.writer_copy``)."""
+        the reports pod hands them (``followed_copy.writer_copy``); ``labelled`` the label's position past the table's
+        mark (``HeldMarks.labelled``), None for the mark."""
         current = self.store.current
         assert current is not None
         with self.store.lease(current.name):
             copy = CopyAt(root=str(self.store.root), version=current.name, rules=self.backend.rules, schemas={})
-            yield WriterCopy(copy=copy, applied=applied, held=held | withheld, derived=derived, withheld=withheld)
+            yield WriterCopy(
+                copy=copy,
+                applied=applied,
+                held=held | withheld,
+                derived=derived,
+                withheld=withheld,
+                labelled=labelled,
+            )
 
 
 @pytest.fixture
@@ -981,6 +990,70 @@ async def test_each_scope_not_ready_stands_for_the_reason_ready_refused_it(world
         underived = await agrees(fresh, copy, every)
     assert underived.underived == every - {held} and underived.held == {held} and not underived.ready, underived
     assert fresh_head.reads == 1
+
+
+@pytest.mark.parametrize("states", [5, 51])
+async def test_a_commit_the_label_holds_leaves_the_note_with_the_tables_mark_short(world: _World, states: int) -> None:
+    """The boundary review of 2026-12-20 (reports' prod: write 4309 abandoned at 02:36:30Z, 4310 committing 119 of its
+    560 scopes): the table's mark stays short of the head while the dead write's changes wait in the scopes no later
+    commit touched, so a note judged by that mark kept this writer's own later commits noted as behind for good, the
+    loader waited on its own load and never planned the rescue of the rest. The owner's ruling of 2026-12-20: one
+    per-scope rule. Flips (old code) if an entry whose every scope the rule stands caught up (the label's position at
+    or past its token, the scope not held) stays noted, or ``noted_why`` names a scope ``standing`` does not stand
+    behind or held; or if an entry past the label's position is let go. Two sizes: 5 states and prod's 51; nothing
+    read but the head once (the fixture's L3 tripwire)."""
+    names = ["GA", *(f"S{at:02d}" for at in range(states - 1))]
+    await world.apply(_rows(*((state, 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z") for state in names)))
+    head = _Head("inc:3")
+    writer = _writer(world, head)
+    every = frozenset(writer.scope_of(state) for state in names)
+    with world.at("inc:3") as copy:
+        assert await writer.ready(copy, every) == every
+    # the dead write: its replaced prefixes' delete landed in every state, then it was abandoned
+    writer.removed("inc:4", prefixes=[{"state": state, "run_id": 9} for state in names], write_version=7)
+    assert writer.abandoned(7) == ("inc:4",)
+    # this writer's own rescue of some states (prod's 4310: 119 of 560), its load naming drops there
+    cut = max(states // 4, 1)
+    first = names[:cut]
+    rescued = frozenset(writer.scope_of(state) for state in first)
+    load = _rows(*((state, 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z") for state in first))
+    with world.at("inc:3") as copy:
+        assert await writer.ready(copy, rescued, replacing=rescued) == rescued
+        named = await writer.name(load, copy, replaces=[{"state": state, "run_id": 9} for state in first])
+    assert _units(named) == [(state, 1, "r") for state in first], "the rescue named no drops"
+    writer.removed("inc:5", prefixes=[{"state": state, "run_id": 9} for state in first], write_version=8)
+    writer.committed(named, "inc:6", write_version=8)
+    rest = every - rescued
+    # the copy applied the rescue: its states released, the rest only withheld by the dead write, the table's mark
+    # short of the head (the dead write's changes wait there), the label's position past the rescue
+    with world.at("inc:3", withheld=rest, labelled="inc:6") as copy:
+        plan = await agrees(writer, copy, every, rest)
+        why = writer.noted_why(copy)
+    assert not writer.noted, f"a commit the label holds stayed noted with the table's mark short: {writer.noted}"
+    assert why.scopes == frozenset(), why
+    assert plan.ready == every and plan.replacing == rest and not plan.noted and not plan.behind, plan
+    # a later commit recommitting only some of the rest, the label's position short of it: noted, behind alone
+    second = names[cut : cut + max(cut // 2, 1)]
+    again = frozenset(writer.scope_of(state) for state in second)
+    with world.at("inc:3", withheld=rest, labelled="inc:6") as copy:
+        named = await writer.name(
+            _rows(*((state, 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z") for state in second)),
+            copy,
+            replaces=[{"state": state, "run_id": 9} for state in second],
+        )
+    writer.committed(named, "inc:7", write_version=9)
+    left = rest - again
+    with world.at("inc:3", withheld=rest, labelled="inc:6") as copy:
+        why = writer.noted_why(copy)
+        standing = await agrees(writer, copy, left, left)
+    assert writer.noted == ("inc:7",) and why.behind == again and not why.held, why
+    assert standing.replacing == left, standing
+    with world.at("inc:3", withheld=left, labelled="inc:7") as copy:
+        why = writer.noted_why(copy)
+        standing = await agrees(writer, copy, every, left)
+    assert not writer.noted and why.scopes == frozenset(), why
+    assert standing.ready == every and standing.replacing == left, standing
+    assert head.reads == 1, "the head was read again"
 
 
 async def test_the_note_says_why_each_scope_is_still_noted_from_memory(world: _World) -> None:

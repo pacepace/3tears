@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the writer's note lets go of a commit by the one per-scope rule, never by the table's own mark
+
+**Fixed.** `WriterDrops` prunes each noted commit, and `noted_why` says why one is kept, by `scope_standings` over the
+label's position (`WriterCopy.label_at`) and its held and withheld scopes, the rule `ready` and `standing` judge by: a
+commit whose every scope the rule stands caught up (or only withheld) at its token leaves the note; one past the label's
+position is `behind`; one at it with a scope held for a write in progress is `held`. `WriterCopy.applied` no longer
+judges any scope.
+
+- core: on reports' prod (2026-12-20, write 4310 after 4309's abandon) the table's mark stayed short of the head while
+  the dead write's changes waited in the scopes no later commit touched, so this writer's own later commits stayed noted
+  as behind for good, its loader waited on its own load and never planned the rescue of the rest (the owner's ruling of
+  2026-12-20: one per-scope rule, no second anywhere).
+
 ### core: the writer says why each scope waits by the verdict its readiness answers by, and the label's position reads unpinned
 
 **Added.** `WriterDrops.standing(copy, scopes, replacing=)` answers a `WriterStanding`: each scope asked in exactly one of
