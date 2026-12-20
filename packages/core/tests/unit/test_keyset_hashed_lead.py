@@ -237,8 +237,10 @@ class TestALeadASetFilterPins:
     ) -> None:
         """Flips if a set-pinned read on Postgres names its cursor three ways (beside ``lead = ANY`` the leading
         bound and the expansion shrink Postgres's estimate until it bitmap-scans and sorts every row left in the
-        set: 85,019 rows scanned for 30,029 on Postgres 16), or if YugabyteDB's ordered-lead read loses the leading
-        bound it seeks by. Either way every row comes once, in key order."""
+        set: 85,019 rows scanned for 30,029 on Postgres 16), or if YugabyteDB's ordered-lead read names its cursor any
+        way but stepped down the key, an equality prefix and one range a statement (it seeks the three forms by their
+        leading bound alone, reading the cursor's leading value again each page). Either way every row comes once, in
+        key order."""
         recorded = l3(races)
 
         read = await read_keyset_pages(
@@ -253,9 +255,16 @@ class TestALeadASetFilterPins:
         # the pages past the first that step past a cursor (on Postgres some windows start past the cursor's value)
         pages = [sql for sql, params in recorded.statements[1:] if " FROM t" in sql and len(params) == 3]
         assert pages, recorded.statements
-        assert all('("race", "geo") > ($2, $3)' in sql for sql in pages), pages
         three_ways = [sql for sql in pages if '"race" >= $2' in sql or " OR (" in sql]
-        assert (not three_ways) if row_seek else (three_ways == pages), pages
+        if row_seek:
+            assert all('("race", "geo") > ($2, $3)' in sql for sql in pages), pages
+            assert not three_ways, pages
+            return
+        # YugabyteDB: past the cursor the deepest step (the lead equal, the rest past it), then the step below it
+        assert all('"race" = $2 AND "geo" > $3' in sql and ") > (" not in sql for sql in pages), pages
+        assert not three_ways, pages
+        below = [sql for sql, params in recorded.statements[1:] if " FROM t" in sql and len(params) == 2]
+        assert below and all('"race" > $2 ORDER BY' in sql for sql in below), recorded.statements
 
     async def test_a_set_pinned_read_on_postgres_pins_each_page_past_the_first_to_a_window_of_the_values(
         self, races: duckdb.DuckDBPyConnection
