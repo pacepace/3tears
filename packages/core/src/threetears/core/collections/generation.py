@@ -1259,11 +1259,23 @@ class HeldMarks(Mapping[str, str | None]):
         never a table with no mark at all
     :ivar derived_whole: whether the pinned state's derived tables are filled: False only for a state published
         before the whole settle after a start not wholly from a checkpoint (``CopyFollower.current``)
+    :ivar labelled: each table's mark the change's label holds at, read at its data as the marks are: at or past
+        each table's mark, past it while nothing of the table is left but changes of scopes the label holds
+        (``CopyFollower._marks_labelled``). What a writer judges each scope by (``scope_standing``'s rule; why: reports'
+        prod 2026-12-20, a dead write's held changes kept the table's mark below the head and readiness refused every
+        state). The marks themselves for a change no pass labelled
     """
 
-    __slots__ = ("_held", "derived_whole", "resume", "withheld")
+    __slots__ = ("_held", "derived_whole", "labelled", "resume", "withheld")
 
-    def __init__(self, resume: Mapping[str, str | None], marks: GenerationMarks, *, derived_whole: bool = True) -> None:
+    def __init__(
+        self,
+        resume: Mapping[str, str | None],
+        marks: GenerationMarks,
+        *,
+        derived_whole: bool = True,
+        labelled: Mapping[str, str | None] | None = None,
+    ) -> None:
         """read each of ``resume``'s marks at its data through ``marks``.
 
         :param resume: the walk's marks of the change
@@ -1272,6 +1284,9 @@ class HeldMarks(Mapping[str, str | None]):
         :ptype marks: GenerationMarks
         :param derived_whole: whether the pinned state's derived tables are filled (read before the pin)
         :ptype derived_whole: bool
+        :param labelled: the walk's marks the change's label holds at (``CopyFollower._marks_labelled``); None or
+            empty for ``resume``
+        :ptype labelled: Mapping[str, str | None] | None
         :return: nothing
         :rtype: None
         """
@@ -1282,6 +1297,9 @@ class HeldMarks(Mapping[str, str | None]):
         )
         self.withheld: frozenset[str] = frozenset(
             name for name, token in resume.items() if marks.withheld_at(name, token)
+        )
+        self.labelled: Mapping[str, str | None] = (
+            frozen({name: marks.held_at(name, token) for name, token in labelled.items()}) if labelled else self._held
         )
 
     def __getitem__(self, table: str) -> str | None:

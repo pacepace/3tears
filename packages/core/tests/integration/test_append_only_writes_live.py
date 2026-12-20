@@ -45,7 +45,7 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.collections.scope_epochs import ScopeEpochs, scope_epochs_collection
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, ROW_STAMPED, row_versions
-from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
+from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, run_marker_insert_sql
 from threetears.core.entities.base import BaseEntity
 from threetears.core.keyed import Fragment, update_keyed
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
@@ -360,6 +360,41 @@ async def test_a_whole_run_deleted_writes_exactly_one_run_marker_and_deletes_not
     )
     newest = await held.pool.fetchval(f"SELECT max({EPOCH_COLUMN}) FROM {_PROJECTIONS.name}")  # noqa: S608
     assert marker[EPOCH_COLUMN] > newest
+
+
+async def _markers(held: _Held, table: str) -> set[tuple[Any, ...]]:
+    """every run marker of ``table``: its scope, prefix, epoch and write version."""
+    found = await held.pool.fetch(
+        f"SELECT scope, prefix, {EPOCH_COLUMN}, source_version FROM {RUN_MARKERS_TABLE} WHERE table_name = $1",  # noqa: S608 -- test names
+        table,
+    )
+    return {tuple(row.values()) for row in found}
+
+
+@pytest.mark.parametrize(("states", "runs"), [(1, 40), (35, 40)], ids=["40 prefixes", "1,400 prefixes"])
+async def test_a_delete_s_one_marker_statement_writes_exactly_the_rows_one_insert_a_prefix_wrote(
+    held: _Held, states: int, runs: int
+) -> None:
+    """Flips if the delete's one set-based marker statement (prod 2026-12-20: 1,400 single-row INSERTs outran the
+    transaction) writes any other row than one INSERT a prefix (``run_marker_insert_sql``) wrote: the same scope, the
+    same prefix text, the same epoch and write version, a prefix named twice once."""
+    prefixes = [{"join_state_code": f"S{state:02d}", "run_id": run} for state in range(states) for run in range(runs)]
+    version = await _begun(held)
+    marked = await _in_version(
+        held,
+        lambda conn: held.projections.delete_prefixes([*prefixes, prefixes[0]], conn=conn, source_version=version),
+        version=version,
+    )
+    assert marked == len(prefixes)
+    written = await _markers(held, _PROJECTIONS.name)
+    [epoch] = {row[2] for row in written}
+    # today's rows: one INSERT a prefix, the statement the delete sent before, at the same epoch and version
+    single = run_marker_insert_sql(["text", "integer"], 0, stamped=True)
+    async with held.pool.acquire() as conn, conn.transaction():
+        for prefix in prefixes:
+            await conn.execute(single, "one_a_prefix", epoch, prefix["join_state_code"], prefix["run_id"], version)
+    assert written == await _markers(held, "one_a_prefix")
+    assert len(written) == len(prefixes)
 
 
 # -- a stamped table still upserts ------------------------------------------------------------------------------------
