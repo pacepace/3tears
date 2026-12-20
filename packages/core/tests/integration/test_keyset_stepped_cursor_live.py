@@ -13,7 +13,9 @@ ANALYZE``-d (:class:`~threetears.core.testing.plans.PlanRecorder`) and the rows 
 state holds plus one a statement (its page's one row more) and a small slack, at both sizes: the cost follows the rows
 read, never the table, and never a page's re-read of its leading value. The read's key is the table's key
 ``(state, grp, run_id, seq)``, the state pinned by a set filter (the walk of a hashed lead's given values) or by an
-equality filter (a versioned table's newest page, :meth:`~threetears.core.keyset._KeysetStatement._newest_page`).
+equality filter (a versioned table's newest page, :meth:`~threetears.core.keyset._KeysetStatement._newest_page`;
+a plain table's read through :func:`~threetears.core.collections.complete_copy.read_l3_arrow` and ``read_l3_rows``,
+named no hashed lead, whose engine the read asks once it has a cursor: owner ruling 2026-12-20).
 """
 
 from __future__ import annotations
@@ -29,6 +31,8 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 
 from threetears.core.collections.asyncpg_init import init_connection  # noqa: E402
+from threetears.core.collections.complete_copy import read_l3_arrow, read_l3_rows  # noqa: E402
+from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
 from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages  # noqa: E402
 from threetears.core.testing.plans import PlanRecorder, StatementPlan, on_yugabyte  # noqa: E402
 from threetears.interfaces.keyed.keys import VersionedTable, register_versioned_table  # noqa: E402
@@ -44,7 +48,16 @@ _PAGE = 999
 
 #: the two held sizes: state -> (groups, runs a group, rows a run). Each group spans more than a page, the shape that
 #: re-read a page's leading value; the filler states are rows the read must never touch
-_PLAIN_STATES = {"sa": (4, 25, 50), "sb": (10, 50, 50), "sf1": (10, 20, 50), "sf2": (10, 20, 50)}
+_PLAIN_STATES = {
+    "sa": (4, 25, 50),
+    "sb": (10, 50, 50),
+    # the equality-pinned reads' states: each group spans 3 and 7.5 pages (the reports' held rows: one run far over a
+    # page under a state)
+    "wa": (2, 60, 50),
+    "wb": (4, 150, 50),
+    "sf1": (10, 20, 50),
+    "sf2": (10, 20, 50),
+}
 _VERSIONED_STATES = {"va": (3, 20, 50), "vb": (8, 30, 50), "vf1": (8, 20, 50)}
 _VERSIONS = 2
 
@@ -59,6 +72,13 @@ _NEWEST_A_STATEMENT = 25
 
 _PLAIN_TYPES = {"state": pa.string(), "grp": pa.string(), "run_id": pa.int64(), "seq": pa.int64(), "v": pa.int64()}
 _KEY = ("state", "grp", "run_id", "seq")
+_PLAIN_COLUMNS = [
+    Column("state", STRING_TYPE),
+    Column("grp", STRING_TYPE),
+    Column("run_id", BIGINT_TYPE),
+    Column("seq", BIGINT_TYPE),
+    Column("v", BIGINT_TYPE),
+]
 
 
 @dataclass
@@ -223,3 +243,36 @@ async def test_a_versioned_state_s_newest_pages_scan_its_versions_once(
     record_property("rows_scanned", scanned)
     record_property("statements", len(plans))
     assert scanned <= keys * _VERSIONS + len(plans) * _NEWEST_A_STATEMENT + _SLACK, _over(plans, keys * _VERSIONS)
+
+
+@pytest.mark.parametrize("reader", ["arrow", "rows"])
+@pytest.mark.parametrize("state", ["wa", "wb"], ids=["6k", "30k"])
+async def test_a_state_pinned_by_equality_scans_its_own_rows_once(
+    seeded: _Seeded, state: str, reader: str, record_property: Any
+) -> None:
+    """Flips if a read whose equality filter pins its lead, named no hashed lead (the reports' held rows through
+    ``read_l3_arrow``/``read_l3_rows``), pages past its cursor by the three forms on YugabyteDB, reading its group's
+    rows again from their start each page: rows scanned grow past the state's rows and one a statement, at either
+    held size."""
+    async with seeded.pool.acquire() as conn:
+        checked = PlanRecorder(conn)
+        if reader == "arrow":
+            table = await read_l3_arrow(checked, _PLAIN, _PLAIN_COLUMNS, _KEY, where={"state": state}, page_size=_PAGE)
+            keys = _keys([table])
+        else:
+            rows = await read_l3_rows(
+                checked,
+                _PLAIN,
+                [column.name for column in _PLAIN_COLUMNS],
+                _KEY,
+                where={"state": state},
+                page_size=_PAGE,
+            )
+            keys = [tuple(row[name] for name in _KEY) for row in rows]
+    held = _rows_of(_PLAIN_STATES, state)
+    assert keys == _expected(_PLAIN_STATES, state)
+    plans = _reads(checked.plans, _PLAIN)
+    scanned = sum(plan.rows_scanned for plan in plans)
+    record_property("rows_scanned", scanned)
+    record_property("statements", len(plans))
+    assert scanned <= held + len(plans) + _SLACK, _over(plans, held)

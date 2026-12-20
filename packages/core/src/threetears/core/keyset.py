@@ -953,9 +953,11 @@ class _Engine:
     """whether one read's L3 is YugabyteDB, as the read asked it (:func:`_pinned_lead`, :func:`_hashed_lead`:
     :func:`~threetears.core.backends.dialect.known_on_yugabyte`), kept for the read.
 
-    A read that never asked (no lead named hashed, none a set filter pins) is never asked for its cursor's sake: such a
-    read asks the hub nothing (``test_a_lead_no_one_names_hashed_or_a_filter_pins_is_never_walked_nor_asked_about``),
-    and keeps the cursor's one form (:meth:`_KeysetStatement._past`)."""
+    A read whose cursor takes steps (:meth:`_KeysetStatement.steps`: a key of more than one column, its statement not
+    named by the row comparison alone) asks once it has a cursor, if it has not already (:func:`_cursor_steps`); the
+    answer is the reader's, kept across reads (``known_on_yugabyte``), so a reader is asked once in all. A read whose
+    cursor takes no steps (a one-column key) or that never has a cursor (one page) asks nothing
+    (``test_a_lead_no_one_names_hashed_or_a_filter_pins_is_never_walked_nor_asked_about``)."""
 
     def __init__(self, l3: Any) -> None:
         self._l3 = l3
@@ -973,13 +975,17 @@ class _Engine:
         return self._yugabyte
 
 
-def _cursor_steps(engine: _Engine, statement: _KeysetStatement) -> int | None:
+async def _cursor_steps(engine: _Engine, statement: _KeysetStatement) -> int | None:
     """the deepest step a cursor past ``statement`` reads first: on YugabyteDB the key columns past those its filters
     pin (:meth:`_KeysetStatement.steps`); None, the cursor's one form, on Postgres, for a statement named by the row
-    comparison alone, for a one-column key, and for a read that never asked its engine (:class:`_Engine`).
+    comparison alone, and for a one-column key.
 
-    A versioned read knows its engine (its newest form's ``row_seek``, :func:`_known`); any other read knows it when
-    it asked to choose its walk. Nothing is asked here.
+    A versioned read knows its engine (its newest form's ``row_seek``, :func:`_known`); any other read whose cursor
+    takes steps asks it here, once a read (:class:`_Engine`) and once a reader (``known_on_yugabyte``). WHY: a read
+    whose filter pins its lead by equality (``where``), or whose lead no one names hashed, never asked to choose its
+    walk, so it kept the three forms (:meth:`_KeysetStatement._past`), which YugabyteDB seeks by the leading bound
+    alone: each page read the leading value's rows again from their start (owner ruling 2026-12-20; the numbers in
+    ``test_keyset_stepped_cursor_live``'s where-pinned change-cost test).
 
     :param engine: the read's engine
     :ptype engine: _Engine
@@ -992,7 +998,7 @@ def _cursor_steps(engine: _Engine, statement: _KeysetStatement) -> int | None:
     if steps == 0:
         return None
     newest = statement.newest
-    yugabyte = (not newest.row_seek) if newest is not None else engine.known
+    yugabyte = (not newest.row_seek) if newest is not None else await engine.yugabyte()
     return steps if yugabyte else None
 
 
@@ -1006,9 +1012,9 @@ class _DictReads:
         self._paged = callable(getattr(type(l3), "fetch_page", None))
         self.engine = _Engine(l3)
 
-    def steps(self, statement: _KeysetStatement) -> int | None:
+    async def steps(self, statement: _KeysetStatement) -> int | None:
         """the deepest step a cursor past ``statement`` reads first (:func:`_cursor_steps`)."""
-        return _cursor_steps(self.engine, statement)
+        return await _cursor_steps(self.engine, statement)
 
     async def page(
         self, statement: _KeysetStatement, cursor: Sequence[Any] | None, rows: int, depth: int | None = None
@@ -1107,9 +1113,9 @@ class _ArrowReads:
         self._paged = callable(getattr(type(l3), "fetch_arrow_page", None))
         self.engine = _Engine(l3)
 
-    def steps(self, statement: _KeysetStatement) -> int | None:
+    async def steps(self, statement: _KeysetStatement) -> int | None:
         """the deepest step a cursor past ``statement`` reads first (:func:`_cursor_steps`)."""
-        return _cursor_steps(self.engine, statement)
+        return await _cursor_steps(self.engine, statement)
 
     async def page(
         self, statement: _KeysetStatement, cursor: Sequence[Any] | None, rows: int, depth: int | None = None
@@ -1233,14 +1239,14 @@ async def _cursor_pages(
     )
     # on YugabyteDB a page past the cursor reads one step of it, the deepest first (_KeysetStatement._stepped); None
     # names the cursor's one form
-    depth = None if cursor is None else reads.steps(statement)
+    depth = None if cursor is None else await reads.steps(statement)
     while True:
         read = await reads.page(statement, cursor, asked.rows, depth)
         asked.rows = read.rows
         if read.more:
             cursor = read.last
             # past a new cursor its deepest step comes first again
-            depth = reads.steps(statement)
+            depth = await reads.steps(statement)
             if reads.count(read.kept) == 0:
                 # a versioned page whose keys' newest versions it kept none of: no page of its own, the read goes on
                 # past its last key
@@ -1820,6 +1826,15 @@ class _KeysetStatement:
             skip = self._pinned_lead()
             conditions.append(self._stepped(len(self._values), skip, depth))
             params += list(cursor)[skip : skip + depth]
+        elif cursor is not None and (skip := self._pinned_lead()):
+            # an equality pin covers the lead (Postgres; YugabyteDB steps): the row comparison over the columns past
+            # it alone, as _newest_page sends. WHY: with the pinned lead inside the comparison (and the three forms'
+            # bound and expansion) Postgres 16 estimated a third of the rows left and read the rest of the state with a
+            # bitmap scan and a sort each page (test_keyset_stepped_cursor_live, a 6,000-row state, page 2: 5,001 rows
+            # read for 1,000, 16,021 in all); past the pin it is an ordered index scan stopping at the LIMIT (1,000
+            # rows read for 1,000 at 6,000 and at 30,000; EXPLAIN ANALYZE, 2026-12-20)
+            conditions.append(self._past(len(self._values), skip, row_seek=True))
+            params += list(cursor)[skip:]
         elif cursor is not None:
             conditions.append(self._past(len(self._values)))
             params += list(cursor)

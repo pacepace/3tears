@@ -15,12 +15,15 @@ from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, read_
 
 
 class _Recorded:
-    """answers each page from rows held here, as a database would, and keeps each statement."""
+    """answers each page from rows held here, as Postgres would, and keeps each statement."""
 
     def __init__(self, rows: list[dict[str, Any]], key: tuple[str, ...]) -> None:
         self.rows = rows
         self.key = key
         self.statements: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def answers_from_yugabyte(self) -> bool:
+        return False
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         self.statements.append((sql, params))
@@ -33,7 +36,8 @@ class _Recorded:
 
 class TestTheCursor:
     async def test_a_multi_column_cursor_is_the_bound_the_row_comparison_and_its_expansion(self) -> None:
-        """Flips if a page past its cursor stops naming the leading bound YugabyteDB seeks by, or the expansion it filters by."""
+        """Flips if a page past its cursor on Postgres stops naming the leading bound, the row comparison Postgres seeks
+        by, or the expansion."""
         rows = [{"a": a, "b": b, "c": c} for a in range(3) for b in range(3) for c in range(3)]
         recorded = _Recorded(rows, ("a", "b", "c"))
 
@@ -180,11 +184,13 @@ class TestTheCursorOnYugabyte:
         pages = len(read.rows) // 7 + 1
         assert len(past) <= 2 * pages + 2 * 3, (len(past), pages)
 
-    async def test_a_read_that_never_asked_its_engine_keeps_the_cursor_s_one_form(
+    async def test_a_read_pinned_by_equality_asks_its_engine_once_and_steps_its_cursor(
         self, feed: duckdb.DuckDBPyConnection
     ) -> None:
-        """Flips if a read naming no hashed lead and no set pinning it asks which database it reads for its cursor's
-        sake (such a read asks the hub nothing), or changes its cursor's form."""
+        """Flips if a read naming no hashed lead whose equality filter pins its lead asks which database it reads more
+        than once, or pages past its cursor on YugabyteDB by any form but the steps (the three forms YugabyteDB seeks
+        by the leading bound alone, reading the pinned value's rows again each page; owner ruling 2026-12-20), or
+        loses or repeats a row."""
         l3 = _Counted(feed)
 
         read = await read_keyset_pages(
@@ -192,9 +198,12 @@ class TestTheCursorOnYugabyte:
         )
 
         assert [tuple(row.values()) for row in read.rows] == _ordered(feed, "WHERE s = 'y'")
-        assert l3.asked == 0
+        assert l3.asked == 1
         past = [sql for sql, params in l3.statements if len(params) > 1]
-        assert past and all(") > (" in sql and '"s" >= $2' in sql for sql in past), past
+        assert past, l3.statements
+        assert not [sql for sql in past if " >= " in sql or ") > (" in sql or " OR " in sql], past
+        steps = ['"a" = $2 AND "b" = $3 AND "c" > $4 ORDER BY', '"a" = $2 AND "b" > $3 ORDER BY', '"a" > $2 ORDER BY']
+        assert all(any(step in sql for step in steps) for sql in past), past
 
     async def test_a_hashed_lead_s_walk_steps_its_cursor_past_the_lead_and_reads_each_row_once(
         self, feed: duckdb.DuckDBPyConnection

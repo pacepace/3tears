@@ -113,6 +113,9 @@ class _Hub:
         del subject, timeout
         await asyncio.sleep(0)
         request = json.loads(payload)
+        if request["query"] == "SELECT 1 AS one":
+            # the read's one ask of what its hub runs on (hub_capabilities): a broker naming no dialect, Postgres
+            return _reply([{"one": 1}])
         match = re.search(r"LIMIT (\d+)", request["query"])
         assert match is not None, "a keyed read's page names its LIMIT"
         params = request["params"]
