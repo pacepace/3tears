@@ -8,6 +8,52 @@ packages (bumped in lock-step).
 
 ## v0.100.0 -- 2026-12-20
 
+### core: a keyset read on YugabyteDB steps down its key, and one pinned by equality asks its engine once
+
+**Changed.** On YugabyteDB, `keyset_pages`, `keyset_arrow_pages` and `keyset_scope_pages` page past a cursor one step
+at a time: the key columns past those the `where` pins, all but the last equal to the cursor's and the last past it,
+the step below taken when a page comes back short. On PostgreSQL a read whose `where` pins the key's lead compares only
+the columns past the pin. A read that steps asks its reader its engine once (`known_on_yugabyte`, kept per reader).
+**Added.** `first_rows=` on `keyset_arrow_pages` and `keyset_scope_pages`; `interfaces.keyed.page.seek_legs_at`, the
+one builder of a cursor's leg (a listing's legs and a keyset read's steps).
+
+- core: YugabyteDB sought the three-form cursor by its leading bound alone and filtered the rest, so each page read
+  its leading value's rows again from the start: a 100,000-row state read as 645,050 rows; a pinned 30,000-row state
+  as 495,261; stepped, 30,028 (2026-12-20). A consumer's test double of a reader with a `fetch` must answer
+  `SELECT version() AS v` (a version string; one carrying `-YB-` is YugabyteDB) for a keyset read that steps.
+
+### core: a rebuild sizes a split table's parts by its rows, and grows a part only as its sizes are confirmed
+
+**Added.** `RebuildConcurrency(part_rows=)` (default 200,000): about the rows a part of a split table reads.
+**Changed.** `DeltaFolds`' rebuild from L3 deals a split table's states in parts sized by the rows a state its ended
+parts read, at most twice the states those parts read, one state a part until one has ended; was a fixed 48 parts a
+table. Nothing for a consumer to do: the default is production's.
+
+- core: a fixed 48 parts cost a small table as many statements as a big one (the 2.0M-row speed test: ~1,000
+  statements against one stream's ~45, its 6 streams at 0.91-1.18x one stream's speed); by rows, 114 statements and
+  2.37x on PostgreSQL, 2.95x on YugabyteDB. The doubling cap: the first part to end is the smallest in flight, and one
+  small state ending first sized the next part at every state left (the boundary review of 2026-12-20).
+
+### core: a whole settle publishes each derived per-run table in its final parts
+
+**Changed.** `ApplyPlan` carries `settle_rules` and `ruled`: a whole settle sizes what it writes in its worker and cuts
+each derived per-run table by the rule that size names, so the regrow after its publish finds nothing to re-cut.
+Both default empty; nothing for a consumer to do.
+
+- core: on reports' prod roll (2026-12-20) the settle cut by the rules held before it and the next change re-cut 51
+  parts of three derived tables (31,208 rows, ~1 s and 126 MB a start).
+
+### core: one access point for a collection's scoped L2 key, and the walk's eviction deletes what the key holds
+
+**Changed.** Every read and write of a collection's scoped L2 key inside 3tears takes it from
+`BaseCollection._l2_access_key` (`AccessShapeAnswers` included), enforced by `test_scoped_l2_key_choke_point`.
+`delete_l2_entry` stays presence-gated and deletes unfenced after its probe. Nothing for a consumer to do; a subclass
+outside 3tears reading or writing `l2_key(...)` directly should move to the collection's own calls.
+
+- core: a fenced delete kept a seed read from L3 before the change's commit that landed between the probe and the
+  delete, stale until the key next changed; unfenced, the worst case is this pod's own fresh write made late until its
+  commit evicts again (the owner's ruling of 2026-12-20).
+
 ### core: the writer's note lets go of a commit by the one per-scope rule, never by the table's own mark
 
 **Fixed.** `WriterDrops` prunes each noted commit, and `noted_why` says why one is kept, by `scope_standings` over the
