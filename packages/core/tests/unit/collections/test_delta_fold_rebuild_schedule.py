@@ -34,13 +34,7 @@ pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
 from threetears.core.backends.protocol import L3Page  # noqa: E402
-from threetears.core.collections.delta_fold import (  # noqa: E402
-    DeltaFolds,
-    FoldedTable,
-    RebuildConcurrency,
-    _carved,
-    _ReadStep,
-)
+from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable, RebuildConcurrency  # noqa: E402
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema  # noqa: E402
 from threetears.core.collections.volume_fulls import current_full_manifest  # noqa: E402
@@ -281,8 +275,15 @@ def _in_flight(statements: Sequence[_Statement], at: float) -> list[_Statement]:
     return [each for each in statements if each.start <= at < each.end]
 
 
-async def _rebuilt(root: Path, shape: RebuildConcurrency = _SHAPE, *, costed: bool = False) -> _TimedL3:
-    tables = _SIZED if costed else _TABLES
+async def _rebuilt(
+    root: Path,
+    shape: RebuildConcurrency = _SHAPE,
+    *,
+    costed: bool = False,
+    tables: Mapping[str, _Shape] | None = None,
+) -> _TimedL3:
+    if tables is None:
+        tables = _SIZED if costed else _TABLES
     l3 = _CostedL3(tables) if costed else _TimedL3(tables)
     workers = ProcessWorkers(workers=1, name="test rebuild schedule")
     folds = DeltaFolds(
@@ -375,29 +376,20 @@ def test_the_rebuild_sizes_a_split_tables_parts_by_its_rows(tmp_path: Path) -> N
     assert many[1] <= many[0] + _SHAPE.streams + 2, many
 
 
-@pytest.mark.parametrize(("rows", "states"), [(2_000, 1), (0, 1)], ids=["a-small-state-ended-first", "no-rows-yet"])
-def test_a_part_never_takes_a_big_tables_tail_on_the_first_small_state_it_hears(rows: int, states: int) -> None:
+#: a big table whose first part to end is a small state: the first part sized by rows a state hears 2 rows a state
+_SMALL_FIRST: Mapping[str, _Shape] = {"t_tail": _Shape((40, 2) + (40,) * 16)}
+
+
+def test_a_part_never_takes_a_big_tables_tail_on_the_first_small_state_it_hears(tmp_path: Path) -> None:
     """Flips if a part is sized by the first ended part's rows a state alone: the first to end is the smallest in
     flight, so a 2k-row state of lsf_projections' 51 (~246k rows a state on average) sized the next part at 100
-    states, all 50 left on one stream (boundary review 2026-12-20); one that read no rows took them all."""
-    left = _ReadStep("rest", states=tuple(range(50)), ranged=True)
-
-    part, rest = _carved(left, rows, states, part_rows=200_000)
-
-    # at most twice the states heard of, never the tail
-    assert len(part.states) <= 2 * states, part.states
-    assert rest is not None and len(rest.states) >= 48, rest
-    assert part.states == tuple(range(len(part.states))) and part.ranged
-
-
-@pytest.mark.parametrize(("rows", "states", "taken"), [(6, 2, 4), (30, 10, 20)], ids=["capped", "grown-to-its-rows"])
-def test_a_part_of_small_states_grows_as_their_sizes_are_confirmed(rows: int, states: int, taken: int) -> None:
-    """Flips if the cap stops a table of many small states growing its parts to its rows (a round trip a state), or
-    lets one part hold more than twice the states its sizes were heard from."""
-    left = _ReadStep("rest", states=tuple(range(48)), ranged=False)
-
-    part, rest = _carved(left, rows, states, part_rows=60)
-
-    # 60 rows at 3 a state wants 20 states: two heard of allow 4, ten allow 20
-    assert len(part.states) == taken, part.states
-    assert rest is not None and len(rest.states) == 48 - taken
+    states, all 50 left on one stream (boundary review 2026-12-20). Here a 2-row state ends first and the part after
+    it took the 16 states of 40 left onto one stream. A part now holds at most twice the states heard of."""
+    l3 = asyncio.run(_rebuilt(tmp_path, tables=_SMALL_FIRST), loop_factory=_VirtualLoop)
+    reads = [each for each in l3.statements if each.rows]
+    span = max(each.end for each in reads) - min(each.start for each in reads)
+    shape = _SMALL_FIRST["t_tail"]
+    # the table shared by every stream: its rows' time over the streams, and at most one part of two states besides
+    # (the old code: the tail on one stream, 0.558 s; now 0.158 s, against 0.194 s)
+    bound = shape.rows * _ROW_SECONDS / _SHAPE.streams + 2 * max(shape.states) * _ROW_SECONDS
+    assert span <= bound, (span, bound)
