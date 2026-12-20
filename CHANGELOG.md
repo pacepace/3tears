@@ -22,6 +22,26 @@ for a caller to change.
   its table: those pages were counted twice (the same repro: 131.8 MB of overhead beside 10.2 MB of tables in 1 MB of
   database files). The overhead is now the store's files' bytes less its declared tables' pages.
 
+### evals: a host's claim reader sees each claim's web check (#1603)
+
+**Added:** `ViewedClaim.web` (`threetears.evals.kernel.host`, provisional), the claim's stored web check: `checked`,
+`skipped_cap` (nominated and not checked: past the cell's web budget, the cost cap or the deadline, or no stored check
+in a re-grade), `lost` (left by a failed web step, which a re-judge finishes) or `none`. A restatement reads its
+original's. It defaults to `none`, so a view a host builds itself still constructs.
+
+A host's share of confirmed claims can now leave out the claims the web never got to check, so an arm that states
+more specific claims, and so runs past `max_checked_per_cell` more often, stops reading worse for that alone. Such a
+reading is the host's own, over the host's own population. The engine's claim counts (`<c>_undetermined`, `<c>_true`)
+are over every asserted world claim, specific or not, so they share no denominator with a host share over the
+specific ones, and a count derived by dividing one by the other comes out too large.
+
+**Changed:** launch's synthetic world claim now reads `skipped_cap`, so a reader whose share over the claims checked
+has nothing to divide by fails at launch, by name, before any spend.
+
+**Consumer note:** declare the new reading as a derived measure and re-measure finished runs
+(`threetears.evals.run.remeasure_run`): a measure a run never recorded is read from each cell's stored grade, with no
+model call. A host whose existing reader comes to read `web` raises that measure's `definition_revision`.
+
 ### evals: a claim criterion can send undoubted claims no case evidence cites to the web check (#1587)
 
 **Added**, opt-in. A world claim that no case evidence cites and that the judge did not doubt read `unverifiable`

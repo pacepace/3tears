@@ -956,3 +956,59 @@ while `test_the_workspace_declares_an_honest_version` and `test_the_check_reads_
 both failing on the merge-base because the evals line has not taken develop's v0.98.0, the owner: "Yes those fails are
 normal... please continue". It covers those two failures only, until the evals line takes v0.98.0; any other red still
 stops the commit and the tag.
+
+**2026-12-18 (the report writer's paid check is a judgment call, not a file list).** Discodon asked 3tears-evals to
+declare the report writer's file set, so its Stage 5 would buy the paid analysis-gen check only when those files change
+between pins. The writer's static import closure is 493 of the 509 `.py` files in evals, and it also reads the analyst
+skill's `.md` files, so no narrower list is a fact. Asked whether the trigger should instead be a runbook step (the
+release agent reads the evals diff between pins and judges whether it changes what the writer sees or how it writes,
+records the call and a one-line reason in the release notes, and the check also runs on a fixed backstop schedule),
+the owner: "Yeah, I think that's right. Let's try it. The cost of being wrong is low." 3tears-evals declares no
+writer file set; the step and its backstop live in Discodon's runbook.
+
+**2026-12-18 (the report writer's paid check has no backstop).** Amends the ruling above. Told by Discodon that the
+check's ~20-30 recorded runs caught no writer regression (five failures: infrastructure, a flake, a harness API break),
+the owner confirmed to the Discodon session, which relayed it, that the paid analysis-gen check is a release-time
+judgment step with no scheduled backstop: "too much complexity for little benefit".
+
+**2026-12-18 (release velocity: four answers).** An audit of recent releases (develop-to-tag latency up from under half
+a day to 13-17 days; 8 of 11 release runs since 11-30 failed the pool unit gate on a tree byte-identical to a develop
+commit CI had passed; 9 of 30 sampled red CI runs were the API-growth gate between releases) put four questions. The
+owner:
+(1) At tag time, reuse a passing pool verdict for a commit with the identical tree (pool verdicts only, never the
+GitHub-shard fallback), and run only the checks a tag changes: "Yes". This amends the 11-30 release-gate design.
+(2) `test_the_workspace_declares_an_honest_version` stops failing PRs into develop between releases; it stays a hard
+gate in the version-bump PR and in `release.yml`, where a version is chosen, so API growth still cannot ship without a
+minor: "Yes". The 2026-10-19 ruling (the maintainer sets versions at release) stands.
+(3) Delegating merges of mechanical release PRs, or a fixed release cadence: "Leave these alone".
+(4) Landing the evals line (#1447) into develop in slices: "Slicing makes sense if there are parts we're confident are
+stable, and other parts still in flux". Slice only what is shown to be stable; what is still moving stays on evals/main.
+
+**2026-12-18 (#1522: the 22 engine claims re-certify when their code changes).** Since 12-01, 201 of the 223
+certificate claims gave identical counts on every run and 22 (the engine drain and cut claims) changed on every run,
+so #1522's exact-output fingerprint cannot cover those 22. Asked whether they (a) re-certify only when a file on the
+engine/drain path they exercise changes, or (b) certify once per family release, the owner: "a makes sense".
+
+**2026-12-18 (the back-merge PR without a release token).** A PR opened by a workflow with `GITHUB_TOKEN` runs no CI,
+and the Actions setting that lets a workflow open PRs could not be read. Asked whether the owner would create a scoped
+`RELEASE_PR_TOKEN` secret, the owner: "I can't do that, we need to work around for now". So `release.yml` checks that
+the tag and the GitHub Release exist and prints the next step; the releaser opens the `main` -> `develop` PR from
+their own checkout with `scripts/release-followup.sh <tag>`, so the PR is theirs and its CI runs.
+
+**2026-12-18 (slice 2 of the evals line lands without #1555).** The core and search fixes that exist only on evals/main
+go to develop the way #1558 does (one branch, a PR into develop, the same branch merged into evals/main). Asked whether
+#1555's fix (1.79x on its one run against a 2.0x bound) rides in it, the owner accepted the recommendation: land #1559,
+the #1509 keyset test and the #1463 held-cap tests now, and #1555 once it passes its bound.
+
+**2026-12-18 (#1603 rides #1597).** The owner: "build 1603 as part of the 1597 PR". The confirmed-share-of-checked
+claims ask (#1603) is Chunk 04 of `build-plan-evals-claims-nominate-1587.md`, on `evals/claims-nominate-1587`, with no
+PR of its own.
+
+**2026-12-20 (#1603: Chunk 04 goes to a tag under the 12-18 version-check ruling).** The owner to the Discodon
+session, relayed: "Great please work with @3tears to get it done", replying to the plan to build and tag #1603 so
+Discodon moves its pin; and to this session: "please help them". The 12-18 ruling on #1587 Chunk 03 covers
+`test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` "until the
+evals line takes v0.98.0", and the line is still on 0.97.0. Chunk 04's verify-resolutions review
+(rev-20261218T223952Z-9404a1dd's fixes) therefore runs with `--force` past those two failures, and the Discodon tag `.32`
+follows. This is the session's reading of the two statements, not new owner words. Any other red still stops the commit
+and the tag.

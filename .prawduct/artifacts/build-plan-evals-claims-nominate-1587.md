@@ -180,6 +180,50 @@ which it reads as 0 and its skipped-claims caveat counts as doubted. Bound the s
   criterion's verifier definition equals today's pinned digest; an `uncited` one's differs.
 - Critic: `final` (the plan's last chunk), then integrated for the Discodon pin.
 
+## Chunk 04: a host's claim reader sees each claim's web check (#1603)
+
+Added to this PR by the owner (2026-12-18: "build 1603 as part of the 1597 PR").
+
+**The ask.** Discodon asks for a reading beside `<criterion>_confirmed_share` of confirmed / (listed − `skipped_cap`):
+the share confirmed among the claims the grader got to check, so the claims past `max_checked_per_cell` stop pulling
+the share down, and an arm that says more specific things stops reading worse for it. `run_remeasure` should fill it
+for finished runs at no spend. The issue also asks what `_confirmed_share`, `_undetermined` and `_undetermined_share`
+each count, since one session's claim count derived from them came to 225.
+
+**What each one counts (read from the code, 2026-12-18).** `_confirmed_share` and `_undetermined_share` are not the
+engine's: Discodon's claim reader (`discodon/evals/kinds/persona/claim_verdicts.py`) derives them per cell over its
+asserted *specific* world claims, and holds both back on a cell whose extraction dropped such an item. The engine's
+`<c>_undetermined` is a count over every asserted world claim, specific or not, and is never held back for drops. They
+share no denominator, so a count derived as `_undetermined` / `_undetermined_share` counts each non-specific
+undetermined claim in the numerator and not in the share's population, and comes out too large. Read over an arm,
+both are means of per-cell values, which dividing one by the other cannot turn back into a count.
+
+**Design (mine, flagged for the boundary review):**
+
+1. **The reading is the host's, beside the host's confirmed share.** Built as an engine reading over the tally, it
+   would count every asserted world claim and would sit beside a share over the specific ones: the very disagreement
+   the issue asks to settle first. The host's reader already holds the population, so it gets the one fact it lacks.
+2. **`ViewedClaim.web`**, the claim's stored web state (`checked`, `skipped_cap`, `lost`, `none`; a restatement reads its
+   original's, as `GradedClaim.web` does), copied by `claim_view`. It is added at the end with a default of `none`,
+   so a view a host builds in its own tests still constructs. The view is not stored: no schema change.
+3. **A re-measure fills it at no spend**: a measure a run never recorded reads as moved, and a moved derived reading is
+   read again from the stored grade through the host's reader
+   (`packages/evals/src/threetears/evals/run/remeasure.py`). `GradedClaim.web` is on every
+   stored grade (a grade from before the web check reads `none`).
+4. **The launch's synthetic world claim reads `skipped_cap`**, so a reader dividing by the claims the web checked or
+   left alone fails at launch, by name, on a cell whose every claim went unchecked, not on a paid cell.
+5. **Which web states leave the denominator is the host's call**, stated in its measure's definition. The ask names
+   `skipped_cap`; a `lost` claim was not checked either, but a re-judge reaches it, so leaving it in keeps a failed
+   step visible. The issue comment says so and gives the reader as a specimen.
+
+- Files: `packages/evals/src/threetears/evals/kernel/host/measures.py` (`ViewedClaim.web`, the `ClaimReader`
+  comment), `packages/evals/src/threetears/evals/kernel/claims/derived.py` (`claim_view`, the synthetic world claim),
+  `CHANGELOG.md`, `.prawduct/changes/evals-claims-nominate-1587.md`.
+- Tests (`packages/evals/tests/test_claim_derived_readings.py`): the view carries each world claim's web state; launch
+  refuses a reader that divides by the claims checked and reads a guarded one; a re-measure reads a newly declared
+  host reading of the web state from the stored grade, calling no model.
+- Critic: `final` over this chunk.
+
 ## Verification
 
 Evals package tests touched plus `tests/enforcement/` (ruling 2026-12-15), `lint.sh`, `typecheck.sh`, and
