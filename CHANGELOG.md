@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### agent-tools: an operation's status says a refused run was refused, never that it succeeded
+
+**Added.** `RunEnded` (`succeeded`, `refused` or `failed`, with a `why`) and `OperationStatusTool(ended=)`: a callable
+reading the last run's result (as the answer carries it, the same whichever replica ran it) and answering a `RunEnded`,
+or None to say nothing. A run read as refused or failed is worded so with its why (`the last run was refused at ...`),
+the answer's `state` says `refused` or `failed`, and `last.ended` carries the ending. A reading that raises says the run
+failed, its outcome unread. Callers giving no `ended` answer as before, key for key.
+
+- agent-tools: on reports' prod (2026-12-20) every LSF load was refused (waiting for the writer's copy: not_ready on 51
+  states, 1,804 runs behind) while the load status read "Ready" and "the last run succeeded".
+
 ### core: a dead write's removal of every scope makes every scope a dead write's
 
 **Changed.** After `WriterDrops.abandoned` lets go a removal spanning every scope (the empty prefix), `ready` and
