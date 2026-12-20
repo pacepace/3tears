@@ -7467,11 +7467,16 @@ def _carved(step: _ReadStep, rows: int, states: int, part_rows: int) -> tuple[_R
     """a part cut off a split table's states left to deal (``rest``), and what is left of them (None: none). One state
     while none of its parts that began at a state's start has ended (its rows a state unknown: no row count is known
     before the read), then as many states as hold about ``part_rows`` rows at the rows a state those parts read, one
-    at least. In the states' order, so an ordered lead's part is one range.
+    at least, and never more than twice the states those parts read. In the states' order, so an ordered lead's part is one range.
 
     Why: a fixed count of parts cost a small table as many reads as a big one (:data:`_PART_ROWS`); one state at a time
     until its size is known keeps a big table's parts about a state, as run 18's fix made them
-    (:data:`_PARTS_PER_STREAM`). Pure over the state values handed in (a few dozen a table), never its rows.
+    (:data:`_PARTS_PER_STREAM`). The cap because the first part to end is the smallest in flight, so its rows a
+    state run low: lsf_projections' 51 states average ~246k rows but differ by race and county, and one 2k-row state
+    ending first sized the next part at 100 states, the whole tail on one stream (run 18's 254 s tail, worse; boundary
+    review 2026-12-20). Doubling grows a table of small states' parts as its sizes are confirmed (a part a stream's
+    share of the states left cost the speed model 1.95x against its 2.0x bar, a long run of tiny last parts). Pure over the state values handed in (a few dozen a table), never its
+    rows.
 
     :param step: the states left (``rest``)
     :ptype step: _ReadStep
@@ -7486,10 +7491,9 @@ def _carved(step: _ReadStep, rows: int, states: int, part_rows: int) -> tuple[_R
     """
     if states == 0:
         count = 1
-    elif rows == 0:
-        count = len(step.states)
     else:
-        count = max(1, part_rows * states // rows)
+        wanted = len(step.states) if rows == 0 else part_rows * states // rows
+        count = max(1, min(wanted, 2 * states))
     taken, left = step.states[:count], step.states[count:]
     return _ReadStep("part", states=taken, ranged=step.ranged), (replace(step, states=left) if left else None)
 

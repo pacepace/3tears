@@ -34,7 +34,13 @@ pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
 from threetears.core.backends.protocol import L3Page  # noqa: E402
-from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable, RebuildConcurrency  # noqa: E402
+from threetears.core.collections.delta_fold import (  # noqa: E402
+    DeltaFolds,
+    FoldedTable,
+    RebuildConcurrency,
+    _carved,
+    _ReadStep,
+)
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema  # noqa: E402
 from threetears.core.collections.volume_fulls import current_full_manifest  # noqa: E402
@@ -367,3 +373,31 @@ def test_the_rebuild_sizes_a_split_tables_parts_by_its_rows(tmp_path: Path) -> N
     # a small table of many states: its first page, its first parts a state each (at most a stream each before one
     # ends and says its rows a state), then one part of the rest
     assert many[1] <= many[0] + _SHAPE.streams + 2, many
+
+
+@pytest.mark.parametrize(("rows", "states"), [(2_000, 1), (0, 1)], ids=["a-small-state-ended-first", "no-rows-yet"])
+def test_a_part_never_takes_a_big_tables_tail_on_the_first_small_state_it_hears(rows: int, states: int) -> None:
+    """Flips if a part is sized by the first ended part's rows a state alone: the first to end is the smallest in
+    flight, so a 2k-row state of lsf_projections' 51 (~246k rows a state on average) sized the next part at 100
+    states, all 50 left on one stream (boundary review 2026-12-20); one that read no rows took them all."""
+    left = _ReadStep("rest", states=tuple(range(50)), ranged=True)
+
+    part, rest = _carved(left, rows, states, part_rows=200_000)
+
+    # at most twice the states heard of, never the tail
+    assert len(part.states) <= 2 * states, part.states
+    assert rest is not None and len(rest.states) >= 48, rest
+    assert part.states == tuple(range(len(part.states))) and part.ranged
+
+
+@pytest.mark.parametrize(("rows", "states", "taken"), [(6, 2, 4), (30, 10, 20)], ids=["capped", "grown-to-its-rows"])
+def test_a_part_of_small_states_grows_as_their_sizes_are_confirmed(rows: int, states: int, taken: int) -> None:
+    """Flips if the cap stops a table of many small states growing its parts to its rows (a round trip a state), or
+    lets one part hold more than twice the states its sizes were heard from."""
+    left = _ReadStep("rest", states=tuple(range(48)), ranged=False)
+
+    part, rest = _carved(left, rows, states, part_rows=60)
+
+    # 60 rows at 3 a state wants 20 states: two heard of allow 4, ten allow 20
+    assert len(part.states) == taken, part.states
+    assert rest is not None and len(rest.states) == 48 - taken
