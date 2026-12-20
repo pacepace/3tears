@@ -22,7 +22,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from typing import Any, Literal
@@ -55,6 +55,7 @@ __all__ = [
     "order_by_terms",
     "page_statement",
     "past_condition",
+    "seek_legs_at",
     "seeks_by_row",
 ]
 
@@ -349,6 +350,31 @@ def _tied(sort: Sort, mark: str | None, *, keyed: bool = False) -> str:
     return f"{sort.sorted_by} >= {mark} AND {sort.sorted_by} <= {mark}"
 
 
+def seek_legs_at(depth: int, tied: Callable[[int], str], after: Callable[[int], Sequence[str]]) -> list[str]:
+    """the conditions of the rows past a cursor at one depth of its sort: the sort's columns before ``depth`` tied with
+    the cursor's (``tied(i)``), and each range past column ``depth`` (``after(depth)``), joined by ``AND``
+    (``c1 = $1 AND c2 > $2``). Each is an equality-or-tied prefix and one range, which YugabyteDB seeks inside a
+    hashed bucket and stops at the page's ``LIMIT`` with no filter left; the depths from the deepest to the first
+    name, between them, every row past the cursor, each once and in the sort's order.
+
+    The one builder of that shape: a listing's legs, every depth in one statement (:func:`_seek_legs`), and a keyset
+    read's steps, one depth a statement (``threetears.core.keyset._KeysetStatement._stepped``). Each caller renders its
+    own columns and placeholders (a listing's sorts and casts on ``t.``; a keyset read's quote and mark), so a change
+    to the shape is made here once.
+
+    :param depth: the sort column the range is on, counted from zero
+    :ptype depth: int
+    :param tied: the condition tying column ``i`` (before ``depth``) to the cursor's value
+    :ptype tied: Callable[[int], str]
+    :param after: the ranges past the cursor's value in column ``depth`` (several where its NULLs follow)
+    :ptype after: Callable[[int], Sequence[str]]
+    :return: one condition a range
+    :rtype: list[str]
+    """
+    prefix = [tied(index) for index in range(depth)]
+    return [" AND ".join([*prefix, past]) for past in after(depth)]
+
+
 def _seek_legs(
     order: Sequence[Sort], values: Sequence[Any], first: int, keyed: frozenset[str] = frozenset()
 ) -> tuple[list[tuple[str, Sequence[Sort]]], list[Any]]:
@@ -367,11 +393,18 @@ def _seek_legs(
     marks, params = _marks(order, values, first)
     legs: list[tuple[str, Sequence[Sort]]] = []
     for depth in reversed(range(len(order))):
-        equal = [
-            _tied(sort, mark, keyed=sort.expression is None and sort.column in keyed)
-            for sort, mark in zip(order[:depth], marks[:depth], strict=True)
-        ]
-        legs.extend((" AND ".join([*equal, after]), order) for after in _after_ranges(order[depth], marks[depth]))
+        legs.extend(
+            (leg, order)
+            for leg in seek_legs_at(
+                depth,
+                lambda index: _tied(
+                    order[index],
+                    marks[index],
+                    keyed=order[index].expression is None and order[index].column in keyed,
+                ),
+                lambda index: _after_ranges(order[index], marks[index]),
+            )
+        )
     return legs, params
 
 

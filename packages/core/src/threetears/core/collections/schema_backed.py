@@ -4740,8 +4740,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         checked = self._load_reach(constants or {}, prefixes) if delta is not None and files else None
         if checked is not None:
             self._refuse_past_prefix_bound(checked, dropped)
+        # the load's write deadline bounds its replaced prefixes' delete too: left to the connection's own, the delete
+        # took the serving read's 5 s (plus the reply's 2 s grace), which 1,400 replaced runs' markers outran on prod
+        # (2026-12-20)
+        bound = self.LOAD_TIMEOUT_MS if timeout_ms is None else timeout_ms
         if delta is not None and delta.replaces:
-            await self._delete_replaced(store, delta.replaces, on_commit, write_version=write_version, lane=lane)
+            await self._delete_replaced(
+                store, delta.replaces, on_commit, write_version=write_version, lane=lane, timeout_ms=bound
+            )
         if not files:
             return 0
         if self.schema.stamps_epoch:
@@ -4763,7 +4769,6 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # the reach of the load's last request: its record names the drops beside it (EpochChange.copy_prefixes)
         carried = WholeReach(prefixes=reach.prefixes, copy_prefixes=dropped) if dropped else reach
         per_transaction = self.LOAD_ROWS_PER_TRANSACTION if rows_per_transaction is None else rows_per_transaction
-        bound = self.LOAD_TIMEOUT_MS if timeout_ms is None else timeout_ms
         # refused here, before anything is sent: only a single file too long for one reply
         requests = load_requests(files, rows_per_transaction=per_transaction, timeout_ms=bound)
         if connections > 1:
@@ -5100,6 +5105,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         *,
         write_version: int | None,
         lane: str | None = None,
+        timeout_ms: int | None = None,
     ) -> None:
         """delete every row of the key prefixes a load replaces, in a transaction of its own committed before the
         load: a load is insert-only, so the rows it replaces leave L3 first. Its delta file names the prefixes
@@ -5118,6 +5124,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :param lane: the load's writer lane: a versioned table's transaction takes its turn, so the scopes it touches
             land on the lane's marks (``CallerTransaction.take_lane``); None the default lane
         :ptype lane: str | None
+        :param timeout_ms: the transaction's deadline, the load's write deadline (:meth:`load_files`' ``timeout_ms``);
+            None leaves the connection's own, a serving read's
+        :ptype timeout_ms: int | None
         :return: nothing
         :rtype: None
         :raises ValueError: when the store opens no connection of its own, or as :meth:`delete_prefixes`
@@ -5128,7 +5137,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"{type(self).__name__}.load_files: the store of {self.table_name} opens no connection to delete the "
                 f"prefixes the load replaces on"
             )
-        async with acquire() as conn, CallerTransaction(conn) as transaction:
+        async with acquire() as conn, CallerTransaction(conn, timeout_ms=timeout_ms) as transaction:
             if write_version is not None:
                 transaction.note_write_version(write_version)
             declared = self.schema.row_epoch
