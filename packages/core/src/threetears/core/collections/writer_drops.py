@@ -120,7 +120,11 @@ load not replacing what the dead write left, a scope ready before included; a re
 once the copy is caught up on the scope by the one rule (``scope_standing``: what it lacks there is only the dead
 write's). Why: once a dead write's entries left by its version, the label alone was asked again of a kept-ready scope, and the label may still say the
 dead write's scope held (not yet only withheld) after the abandon; and the readiness judged by the table's mark refused
-the rescue too, a circular wait (reports' prod 2026-12-20, write 4309: every load refused on all 51 states).
+the rescue too, a circular wait (reports' prod 2026-12-20, write 4309: every load refused on all 51 states). A dead
+write's removal spanning every scope (the empty prefix: a reset) names no scope, so it makes **every** scope a dead
+write's, each until a later commit of this writer's own touches it (one spanning every scope ends them all), under the
+same rule. Why: it added no scope, so its scopes waited for the label's withheld alone, the gap the rule closes for the
+per-scope entries (the per-scope rule's own report, 2026-12-20).
 
 **Tied to the writer's own holdings by its caller** (the owner's ruling, 2026-12-03). The object holds and checks no
 lease. The caller keeps one :class:`WriterDrops` across its own takes of the table's write lease, and makes a new one
@@ -710,6 +714,13 @@ class WriterDrops:
         #: commit of this writer's has since: a load not replacing what it left is refused there, a scope ready before
         #: included (the module's "A dead write's scopes"). Replaced whole; one a scope
         self._dead_scopes: frozenset[str] = frozenset()
+        #: whether a dead write of this writer's removed every scope (the empty prefix): every scope is then a dead
+        #: write's but those in :attr:`_dead_released`, which a later commit of its own touched since (the module's "A
+        #: dead write's scopes"). Replaced whole
+        self._dead_every = False
+        #: the scopes a later commit of this writer's touched since a dead write's every-scope removal. Replaced whole;
+        #: one a scope
+        self._dead_released: frozenset[str] = frozenset()
 
     @property
     def table(self) -> str:
@@ -768,6 +779,8 @@ class WriterDrops:
             self._note = EMPTY
             self._writes = EMPTY
             self._dead_scopes = frozenset()
+            self._dead_every = False
+            self._dead_released = frozenset()
             self._ready = frozenset()
             self._takeover = None
             self._incarnation = incarnation
@@ -868,6 +881,10 @@ class WriterDrops:
             self._dead_scopes = self._dead_scopes | frozenset(
                 scope for token in gone for scope in self._note[token].scopes
             )
+            if any(self._note[token].every_scope for token in gone):
+                # a removal spanning every scope: every scope is the dead write's, a later commit's included
+                self._dead_every = True
+                self._dead_released = frozenset()
             self._let_go(gone)
         return gone
 
@@ -886,6 +903,26 @@ class WriterDrops:
         self._note = with_entry(self._note, token, entry)
         if entry.write is not None:
             self._writes = with_entry(self._writes, entry.write, self._writes.get(entry.write, frozenset()) | {token})
+
+    def _dead_among(self, scopes: frozenset[str]) -> frozenset[str]:
+        """the scopes of ``scopes`` a dead write of this writer's holds (the module's "A dead write's scopes"): those
+        its entries touched, and with a dead removal of every scope, each not touched by a later commit since. Set
+        algebra over the scopes asked: nothing read."""
+        every = scopes - self._dead_released if self._dead_every else frozenset()
+        return (scopes & self._dead_scopes) | every
+
+    def _dead_touched(self, scopes: frozenset[str], *, every_scope: bool = False) -> None:
+        """a later commit of this writer's touched ``scopes`` (``every_scope``: all of them): what a dead write left
+        there is replaced or committed over, so they are no longer a dead write's; the note keeps them out until the
+        copy applies the commit."""
+        if every_scope:
+            self._dead_scopes = frozenset()
+            self._dead_every = False
+            self._dead_released = frozenset()
+            return
+        self._dead_scopes = self._dead_scopes - scopes
+        if self._dead_every:
+            self._dead_released = self._dead_released | scopes
 
     def _let_go(self, tokens: Sequence[str]) -> None:
         """the note without ``tokens``, each write's index without them: both replaced whole."""
@@ -940,6 +977,7 @@ class WriterDrops:
         """
         self._prune(copy)
         asked = frozenset(scopes)
+        replaces = frozenset(replacing)
         # the scopes a dead write holds: those the label says only withheld, and those a dead write of this writer's
         # touched (:meth:`abandoned`) that no later commit of its own has. A scope ready before is judged again there.
         # WHY (reports' builder, 2026-12-13): readiness kept for the object's life judged the withhold only at a
@@ -952,14 +990,12 @@ class WriterDrops:
         # in its note, so a scope its own loads keep moving never waits again and cannot starve): a ready scope is never
         # judged again against the label's ``held`` (its own write in progress, the copy behind its own commit: the
         # note covers both) nor against a whole settle due, and the takeover head is not read again. Nothing read
-        dead = self._dead_scopes | copy.withheld
+        dead = self._dead_among(asked | replaces) | copy.withheld
         rejudged = asked & self._ready & dead
         waiting = sorted((asked - self._ready) | rejudged)
         # a dead write's scope whose load replaces what it left, and no commit of this writer's own touching it still
         # noted (the copy behind it): what the label and the note carry, nothing read
-        replaceable = (dead & frozenset(replacing)) - frozenset(
-            scope for noted in self._note.values() for scope in noted.scopes
-        )
+        replaceable = (dead & replaces) - frozenset(scope for noted in self._note.values() for scope in noted.scopes)
         admitted: set[str] = set()
         if waiting:
             if self._takeover is None:
@@ -1088,8 +1124,11 @@ class WriterDrops:
             await segment.aclose()
         # a scope answered only as replacing (ready's ``replacing``) is named only with prefixes of it replaced
         replacing = frozenset(scope for scope in self._replacing if every_scope or scope in frozenset(touched))
-        # a ready scope the label now withholds is refused too, unless replaced: as ready answers it (its WHY)
-        refused = sorted(set(answer.scopes) - (self._ready - copy.withheld) - replacing)
+        # a ready scope a dead write now holds (the label's withheld, or a dead write of this writer's touched it, every
+        # scope for its removal of every scope) is refused too, unless replaced: as ready answers it (its WHY)
+        named_scopes = frozenset(answer.scopes)
+        dead = self._dead_among(named_scopes) | copy.withheld
+        refused = sorted(named_scopes - (self._ready - dead) - replacing)
         if refused:
             raise ScopeNotReadyError(self._table, refused)
         return NamedDrops(
@@ -1151,7 +1190,7 @@ class WriterDrops:
             return
         # a later commit of a dead write's scope: what it left there is replaced (the rescue) or committed over; the note
         # keeps the scope out until the copy applies it
-        self._dead_scopes = self._dead_scopes - named.scopes
+        self._dead_touched(named.scopes)
         note = self._note
         noted = note.get(token, _Noted())
         # the token now holding this load's tables, if a request of it is noted already (a few entries: no rows read)
@@ -1238,7 +1277,7 @@ class WriterDrops:
             # a removal of a dead write told after its abandon: not noted, as :meth:`committed`
             return
         # a later commit of a dead write's scope, as :meth:`committed`'s: the note keeps it out until the copy applies it
-        self._dead_scopes = self._dead_scopes - frozenset(touched)
+        self._dead_touched(frozenset(touched), every_scope=every_scope)
         scope_rows = None
         if values:
             kind = self._unit_fields[self._unit.index(column)].type

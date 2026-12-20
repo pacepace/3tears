@@ -873,6 +873,47 @@ async def test_a_dead_removal_of_every_scope_leaves_by_its_version_beside_a_writ
     assert not writer.noted
 
 
+@pytest.mark.parametrize("states", [3, 40])
+async def test_a_dead_removal_of_every_scope_makes_every_scope_a_dead_writes(world: _World, states: int) -> None:
+    """The per-scope rule's own report (2026-12-20): a dead write's removal spanning every scope (a reset's empty
+    prefix) names no scope, so its abandon added no dead scope and every scope waited for the label's withheld alone. The owner's rule of 2026-12-20,
+    closed for it: every scope it covers is a dead write's, refused to a load not replacing what it left (a scope ready
+    before included, by ``ready`` and by ``name``), let in to the replacing load once the copy is caught up on it, and
+    each a dead write's until a later commit of this writer's touches it (a later removal of every scope ends them
+    all). Flips (old code) if a load not replacing it is let in on any scope the label does not withhold. Two sizes: 3
+    states and 40 (prod's 51-state table), every one judged by set algebra over the scopes asked: the head read once
+    and nothing else read (the fixture's L3 tripwire)."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:3")
+    writer = _writer(world, head)
+    names = ["GA", *(f"S{at:02d}" for at in range(states - 1))]
+    scopes = frozenset(writer.scope_of(state) for state in names)
+    ga = writer.scope_of("GA")
+    with world.at("inc:3") as copy:
+        assert await writer.ready(copy, scopes) == scopes, "the scopes were not ready before the dead write"
+    writer.removed("inc:4", prefixes=[{}], write_version=7)
+    assert writer.abandoned(7) == ("inc:4",)
+    # the label says nothing of the dead write yet (prod: still held, never only withheld): the copy stands at the head
+    with world.at("inc:3") as copy:
+        assert await writer.ready(copy, scopes) == frozenset(), "a load not replacing the dead reset was let in"
+        with pytest.raises(ScopeNotReadyError):
+            await writer.name(_rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), copy)
+        assert await writer.ready(copy, scopes, replacing=scopes) == scopes, "the rescue of the dead reset was refused"
+        rescue = await writer.name(
+            _rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), copy, replaces=[{"state": "GA", "run_id": 9}]
+        )
+    # the rescue of GA commits: GA is no longer the dead write's; every other scope still is
+    writer.removed("inc:5", prefixes=[{"state": "GA", "run_id": 9}], write_version=8)
+    writer.committed(rescue, "inc:6", write_version=8)
+    with world.at("inc:6") as copy:
+        assert await writer.ready(copy, scopes) == {ga}, "a later commit did not end the dead write's hold of its scope"
+    # a later removal of every scope of this writer's own ends the dead write's hold on all of them
+    writer.removed("inc:7", prefixes=[{}], write_version=9)
+    with world.at("inc:7") as copy:
+        assert await writer.ready(copy, scopes) == scopes, "a later every-scope removal left a scope the dead write's"
+    assert head.reads == 1, "the head was read again"
+
+
 async def test_the_note_says_why_each_scope_is_still_noted_from_memory(world: _World) -> None:
     """Reports' dev, 2026-12-13 05:41Z: the loader waited for its copy whenever a state was noted, never asking whether
     the wait could end. Flips if ``noted_why`` does not tell a scope the copy's next apply releases (``behind``: the

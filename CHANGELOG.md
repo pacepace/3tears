@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a dead write's removal of every scope makes every scope a dead write's
+
+**Changed.** After `WriterDrops.abandoned` lets go a removal spanning every scope (the empty prefix), `ready` and
+`name` refuse every scope to a load not replacing what it left, a scope ready before included, and let in the replacing
+load once the copy is caught up on it, as for a dead write's per-scope entries. A later commit of the writer's own
+touching a scope ends the hold there; a later removal of every scope ends it everywhere.
+
+- core: such a removal named no scope, so its scopes waited for the label's withheld alone (the per-scope rule's open case).
+
 ### core: "caught up" is judged per scope by one rule the copy's label and its writer share
 
 **Added.** `scope_standing.scope_standings` (and `ScopeStandings`); `WriterCopy.labelled` and `WriterCopy.label_at`;
