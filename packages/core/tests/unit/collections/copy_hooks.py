@@ -598,6 +598,8 @@ class WholeRuns:
 
     source: str = "votes"
     runs: int = 2
+    #: each state's rows a run
+    rows: int = 20
 
     def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
         """nothing: the runs are the whole settle's.
@@ -624,10 +626,10 @@ class WholeRuns:
                 RUNS,
                 pa.table(
                     {
-                        "state": pa.array([state] * 20, pa.string()),
-                        "run_id": pa.array([run] * 20, pa.int64()),
-                        "candidate_id": pa.array(np.arange(20), pa.int64()),
-                        "votes": pa.array(np.full(20, run), pa.int64()),
+                        "state": pa.array([state] * self.rows, pa.string()),
+                        "run_id": pa.array([run] * self.rows, pa.int64()),
+                        "candidate_id": pa.array(np.arange(self.rows), pa.int64()),
+                        "votes": pa.array(np.full(self.rows, run), pa.int64()),
                     },
                     schema=RUNS_SCHEMA,
                 ),

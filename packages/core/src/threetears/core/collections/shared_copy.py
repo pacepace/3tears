@@ -1499,6 +1499,9 @@ class ApplyPlan:
     #: is let go whole
     trims: tuple[tuple[str, int], ...] = ()
     publish: int = 0
+    #: a whole settle's per-run tables it picks the rule of from the size it writes (:func:`_settle_rules`): each
+    #: table, its rule under the tier floor, its rule in tiers, and the bytes it is held in tiers at; none for a change
+    settle_rules: tuple[tuple[str, PartRule, PartRule, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1571,6 +1574,9 @@ class _Outcome:
     counts: tuple[tuple[str, int], ...] = ()
     #: whether the hooks' counts were refused in the worker (:func:`_hook_counts`): dropped, the change applied
     counts_refused: bool = False
+    #: each table a whole settle cut by a rule other than its plan's, and that rule (:func:`_settle_rules`): the
+    #: copy holds it by that rule from the settle's publish
+    ruled: tuple[tuple[str, PartRule], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -7791,6 +7797,10 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         both = sorted(written & {table for table, _ in let_go})
         if both:
             raise ValueError(f"a whole settle derives rows of tables it lets go of: {both}")
+        ruled = _settle_rules(plan.settle_rules, tables, files, derived)
+        if ruled:
+            tables = replace(tables, rules=frozen({**tables.rules, **dict(ruled)}.items()))
+            result.rules = tables.rules
         settled, _ = _apply_pages(
             replace(tables, whole=frozenset(derived.whole)),
             files,
@@ -7826,7 +7836,61 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         replaced=result.replaced,
         counts=counts,
         counts_refused=refused is not None,
+        ruled=ruled,
     )
+
+
+def _settle_rules(
+    choices: Sequence[tuple[str, PartRule, PartRule, int]],
+    tables: _Tables,
+    files: Mapping[str, VersionFile],
+    derived: DerivedPages,
+) -> tuple[tuple[str, PartRule], ...]:
+    """each per-run table a whole settle writes whose size after it names another rule than the one it is held by,
+    and that rule: the settle cuts it so, and it is published in its final shape. Sized as :meth:`SharedCopyBackend.
+    _tiered_before` sizes a change: the settle's pages' Arrow ``nbytes`` (``copy_pieces.paged_bytes``), and for a
+    table it does not replace whole the bytes its files hold in the version (the manifest, no row read). In the worker.
+
+    **Why** (reports' prod roll, 2026-12-20, both pods): the settle cut ``lsf_figure_holders``, ``lsf_needle_rows`` and
+    ``lsf_projections_newest`` a part a state under the rules held before it; sized after its publish they had
+    crossed the tier floor, so the next change re-cut every part of each (51 parts, 31,208 run rows, 29-50 MB written
+    a table, as three merge rounds c-43..c-45 under the 64 MiB round bound): about 1 s and 126 MB a start, a whole
+    rewrite with no row changed. Cut by the rule its own size names, the table needs no re-cut.
+
+    :param choices: each table, its rule under the floor, its rule in tiers, the bytes it is held in tiers at
+    :ptype choices: Sequence[tuple[str, PartRule, PartRule, int]]
+    :param tables: the job's tables, by the rules held now
+    :ptype tables: _Tables
+    :param files: the version's files
+    :ptype files: Mapping[str, VersionFile]
+    :param derived: the settle's derived pages
+    :ptype derived: DerivedPages
+    :return: each table whose rule the settle changes, and its rule, in name order
+    :rtype: tuple[tuple[str, PartRule], ...]
+    """
+    whole = frozenset(derived.whole)
+    written = whole | {page.table for page in derived.pages}
+    # function-local: a few tables' bytes
+    sizes = dict.fromkeys(sorted(table for table, _, _, _ in choices if table in written), 0)
+    if not sizes:
+        return ()
+    held = _table_bytes(files, [table for table in sizes if table not in whole])
+    for table, nbytes in held.items():
+        sizes[table] = int(nbytes)
+    for page in derived.pages:
+        if page.table in sizes:
+            sizes[page.table] += paged_bytes(page)
+    ruled: list[tuple[str, PartRule]] = []
+    for table, under, tiered, at in choices:
+        if table in sizes:
+            rule = tiered if sizes[table] >= at else under
+            if rule != tables.rules[table]:
+                ruled.append((table, rule))
+    return tuple(sorted(ruled, key=_name_of))
+
+
+def _name_of(ruled: tuple[str, PartRule]) -> str:
+    return ruled[0]
 
 
 def _as_staged(
@@ -10023,6 +10087,22 @@ class SharedCopyBackend:
         tiered = declared.rules(dict.fromkeys(small, declared.floor), held=self._rules)
         return frozen({**rules, **{table: tiered[table] for table in small}}.items())
 
+    def _settle_choices(self) -> tuple[tuple[str, PartRule, PartRule, int], ...]:
+        """each declared per-run table a whole settle may cut either side of the tier floor (:func:`_settle_rules`):
+        its rule under the floor, its rule in tiers and the bytes it is held in tiers at, as :meth:`_regrown` would
+        rule it at those sizes. A pieced table is in tiers at any size, so it has no choice. Names, no row read."""
+        declared = self._declared
+        if declared is None:
+            return ()
+        runs = sorted(table for table in declared.runs if table in self._rules)
+        under = self._with_pieced(declared.rules(dict.fromkeys(runs, 0), held=self._rules))
+        tiered = self._with_pieced(declared.rules(dict.fromkeys(runs, declared.floor), held=self._rules))
+        return tuple(
+            (table, under[table], tiered[table], declared.tiered_at(self._rules[table].run_column is not None))
+            for table in runs
+            if under[table] != tiered[table]
+        )
+
     async def _regrown(self) -> frozenset[str]:
         """hold the tables by the rules their sizes name now (``declared``), sized from the current version's manifest
         on a thread (no row read); the tables whose rule changed. Under the apply turn, so no change lands between."""
@@ -10085,7 +10165,7 @@ class SharedCopyBackend:
             current = self._store.current
             if current is None:
                 return None
-            plan = replace(self._plan((), ()), hooks=hooks, keeps=self._keeps)
+            plan = replace(self._plan((), ()), hooks=hooks, keeps=self._keeps, settle_rules=self._settle_choices())
             done = await self._pool.run(
                 _settle_whole_job,
                 plan,
@@ -10098,13 +10178,21 @@ class SharedCopyBackend:
             )
             outcome: _Outcome = done.value
             version = self._name_taken()
+            # the rules the settle cut its tables by: a table it ruled by its own size is published so (_settle_rules)
+            cut_by = tuple({**dict(plan.rules), **dict(outcome.ruled)}.items())
             try:
                 files = await asyncio.to_thread(
-                    self._publish_change, version, current.name, outcome, done.segment, None, plan.rules
+                    self._publish_change, version, current.name, outcome, done.segment, None, cut_by
                 )
             finally:
                 if done.segment is not None:
                     await asyncio.to_thread(done.segment.close)
+            if outcome.ruled:
+                self._rules = _checked(self._schemas, {**self._rules, **dict(outcome.ruled)})
+                log.info(
+                    "copied per-run tables a whole settle cut by the rule their size names: no re-cut follows",
+                    extra={"extra_data": {"tables": {t: r.run_column is not None for t, r in outcome.ruled}}},
+                )
             self._count_hooks(version, outcome)
             self._whole_due = False
             over = self._said_over(version, files)

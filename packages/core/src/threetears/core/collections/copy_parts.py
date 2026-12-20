@@ -565,12 +565,18 @@ def part_rules(
         )
         if run is not None:
             was = table.name in held and held[table.name].run_column is not None
-            if int(sizes.get(table.name, 0)) < (floor // _STAY_TIERED_DIVISOR if was else floor):
+            if int(sizes.get(table.name, 0)) < _tiered_at(floor, was):
                 tiered = PartRule(
                     table.name, key, scope_column=table.scope[0], locator=locator, across_scopes=table.across_scopes
                 )
         rules.append((table.name, tiered))
     return frozen(rules)
+
+
+def _tiered_at(floor: int, tiered: bool) -> int:
+    """the bytes a per-run table is held in tiers at: the floor, or half of it for a table held in tiers now
+    (:data:`_STAY_TIERED_DIVISOR`'s why)."""
+    return floor // _STAY_TIERED_DIVISOR if tiered else floor
 
 
 @dataclass(frozen=True, slots=True)
@@ -608,6 +614,17 @@ class PartDeclaration:
         :rtype: Mapping[str, PartRule]
         """
         return part_rules(self.tables, sizes, locators=self.locators, runs=self.runs, held=held, floor=self.floor)
+
+    def tiered_at(self, tiered: bool) -> int:
+        """the bytes a per-run table is held in tiers at (:meth:`rules`): the floor, or half of it for one held in
+        tiers now.
+
+        :param tiered: whether the table is held in tiers now
+        :ptype tiered: bool
+        :return: bytes
+        :rtype: int
+        """
+        return _tiered_at(self.floor, tiered)
 
 
 def tier_part(
