@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.100.0 -- 2026-12-20
+
 ### core: a BigQuery dataset as an L3
 
 **Added:** `threetears.core.backends.BigQueryL3Backend` (the `bigquery` extra), opened by
