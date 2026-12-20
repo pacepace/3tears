@@ -3766,8 +3766,11 @@ class BaseCollection(ABC, Generic[EntityT]):
         access, which ``SLF`` forbids repo-wide and which the underscore contract says to fix by
         promoting the api rather than exempting the caller.
 
-        **Presence-gated, and that gate is load-bearing.** The probe reads the entry with its
-        revision and the delete is fenced at it, so a write landing between the two stands.
+        **Presence-gated, and that gate is load-bearing.** The delete after the probe is unfenced on
+        purpose: a write landing between the two is either a seed read from L3 before the change's
+        commit (stale; fenced, it stood until the key next changed) or this pod's own write-behind
+        save (fresh; deleted, the next read is late until its commit evicts again). The eviction
+        cannot tell them apart, and late heals where stale does not (boundary review 2026-12-20).
         A JetStream KV delete is a publish of
         a delete-marker message and happens UNCONDITIONALLY -- deleting an absent key still
         writes a marker. Ungated, every broadcast would write one marker per receiver for every
@@ -3816,12 +3819,10 @@ class BaseCollection(ABC, Generic[EntityT]):
                 return False
             # the one place a scoped key is built without _l2_access_key: the eviction itself
             key = self.l2_key(entity_id)
-            entry = await kv.get_entry(key=key)
-            if entry is None:
+            if await kv.get(key=key) is None:
                 return False
-            # fenced at the revision the probe read: a write that lands between the probe and this delete is newer
-            # than the message and stands (the delete misses), where an unfenced delete would remove it
-            return await kv.delete(key=key, revision=entry[1])
+            # unfenced: a write landing since the probe may be a stale seed, and must go (docstring above)
+            return await kv.delete(key=key)
         except KvError as exc:
             degrade_l2(
                 exc,
