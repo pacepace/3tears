@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: "caught up" is judged per scope by one rule the copy's label and its writer share
+
+**Added.** `scope_standing.scope_standings` (and `ScopeStandings`); `WriterCopy.labelled` and `WriterCopy.label_at`;
+`HeldMarks.labelled`. **Changed.** `WriterDrops.ready` judges each scope by the rule, never by the table's own mark,
+and refuses a scope a dead write still holds to a load not replacing what it left (a scope ready before included).
+
+- core: on reports' prod (2026-12-20) write 4309 was abandoned and 4310 committed 119 of its 560 scopes. The table's
+  mark waits for the whole table, the dead write's changes stayed held back until a later commit of each scope, and a
+  writer taking the lease judged every state behind by that mark, the replacing load that releases the withhold among
+  them: every load refused on all 51 states, 1,804 runs behind at 03:37Z. A scope is now caught up when the copy holds
+  every committed record of it up to the head (the label's position, `HeldMarks.labelled`, at or past the head, and
+  the scope not held by the label, or only withheld); a dead write's records do not count (the owner's ruling of
+  2026-12-20). The copy's status says such scopes are "withheld by a dead write", not "held by a write in progress".
+  Consumers judging a copy by its table mark (`WriterCopy.applied`) for readiness move to `label_at`.
+
 ### core: a writer's note lets a dead write's entries go by its write version
 
 **Changed.** `WriterDrops.abandoned(write_version)` takes the dead write's version (was its token list) and answers

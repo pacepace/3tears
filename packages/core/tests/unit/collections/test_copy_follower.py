@@ -90,6 +90,9 @@ from prometheus_client import REGISTRY  # noqa: E402
 from threetears.core.testing.keyed_statements import as_lists  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.shared_arrow import MappedTables, SharedArrowStore  # noqa: E402
+from threetears.core.collections.moved_rows import CopyAt  # noqa: E402
+from threetears.core.collections.writer_drops import WriterCopy, WriterDrops  # noqa: E402
+from packages.core.tests.unit.collections.test_writer_drops import TABLE_SCHEMA as _DROPS_SCHEMA  # noqa: E402
 
 _TABLE = "votes"
 _KEY = ("state", "geo_id")
@@ -1558,6 +1561,113 @@ async def test_a_copy_started_from_a_checkpoint_labels_a_dead_writes_withheld_sc
     assert [row for row in _copy(second) if row[0] == "IL"] == settled_il, (
         "a withheld scope's half-written rows were applied"
     )
+
+
+class _DataHead:
+    """the table's newest data record as the writer's generation source answers it: the log's head (every record of
+    this log is data), each read counted."""
+
+    def __init__(self, log: _Log) -> None:
+        self.log = log
+        self.reads = 0
+
+    async def current(self, table_name: str) -> str:
+        self.reads += 1
+        return await self.log.current(table_name)
+
+    async def current_data(self, table_name: str) -> str:
+        self.reads += 1
+        return await self.log.current(table_name)
+
+
+@pytest.mark.parametrize(("states", "dead", "recommitted"), [(5, 4, 1), (51, 40, 9)])
+async def test_after_an_abandon_each_scope_is_caught_up_by_the_one_rule_the_label_and_the_writer_share(
+    states: int, dead: int, recommitted: int
+) -> None:
+    """Reports' prod, 2026-12-20: write 4309 died after landing changes in its scopes and was abandoned; 4310 committed
+    119 of its 560. The table's own mark waits for the whole table (``_marks_current``), and the dead write's changes
+    stay held back until a later commit of each scope, so the mark stayed below the head; readiness judged by it refused
+    every state, the replacing load that releases the withhold too (a circular wait), and the status said the dead
+    write's scopes were "held by a write in progress". The owner's ruling of 2026-12-20: one per-scope rule
+    (``scope_standing``) for the label and the writer. Flips if, after the same sequence, the writer refuses a scope no
+    dead write holds, lets a load not replacing what the dead write left into a scope it still holds (one ready before
+    included), refuses the replacing load there, or reads anything to judge it (the head once, no row); or if the label
+    says those scopes are held by a write in progress. Two held sizes: 5 states (4 dead, 1 committed again) and prod's
+    51 (40 dead, 9)."""
+    lock = _Scopes()
+    names = [f"S{at:02d}" for at in range(states)]
+    lock.epochs = {f"state:{name}": 1 for name in names}
+    l3, log, _backend, follower = _scoped_world(lock)
+    l3.put([row for name in names for row in _rows(name, 2)])
+    log.commit([(name, geo) for name in names for geo in range(2)])
+    await follower.warm()
+    assert await follower.catch_up()
+    head = _DataHead(log)
+    # ready() runs no job: no pool
+    writer = WriterDrops(_DROPS_SCHEMA, pool=Any, head=head)  # type: ignore[arg-type]
+    every = frozenset(writer.scope_of(name) for name in names)
+    died = frozenset(writer.scope_of(name) for name in names[:dead])
+    again = frozenset(writer.scope_of(name) for name in names[:recommitted])
+    left = died - again
+    at = CopyAt(root="", version="", rules={}, schemas={})
+
+    async def copy() -> WriterCopy:
+        async with follower.current() as (_state, stamp, marks):
+            return WriterCopy.of(at, _TABLE, stamp, marks)
+
+    # the writer ready for every state, kept
+    assert await writer.ready(await copy(), every) == every
+    # write 1 (4296's place) commits every state
+    l3.put([(name, 0, 10) for name in names])
+    writer.removed(log.commit([(name, 0) for name in names]), scopes=every, write_version=lock.version + 1)
+    lock.commit(*every)
+    assert await follower.catch_up()
+    # write 2 (4309) lands a change in each of its scopes, then dies and is abandoned: its scopes withheld
+    dead_version = lock.version + 1
+    lock.held = died
+    l3.put([(name, 1, 50) for name in names[:dead]])
+    writer.removed(log.commit([(name, 1) for name in names[:dead]]), scopes=died, write_version=dead_version)
+    assert await follower.catch_up()
+    lock.version += 1
+    lock.held = None
+    lock.withheld = lock.only_withheld = died
+    writer.abandoned(dead_version)
+    assert await follower.catch_up()
+    # write 3 (4310) commits only some of them again
+    l3.put([(name, 1, 70) for name in names[:recommitted]])
+    writer.removed(
+        log.commit([(name, 1) for name in names[:recommitted]]), scopes=again, write_version=lock.version + 1
+    )
+    lock.commit(*again)
+    lock.withheld = lock.only_withheld = left
+    read_before = l3.rows_read
+    assert await follower.catch_up()
+    assert l3.rows_read - read_before == recommitted, "the copy read more than the scopes the later write released"
+    newest = await log.current(_TABLE)
+    async with follower.current() as (_state, stamp, marks):
+        # prod's condition: the table's own mark short of the head, held there by the dead write's changes
+        assert marks[_TABLE] != newest
+        assert isinstance(stamp, PartialStamp) and stamp.withheld == left, stamp
+    now = await copy()
+    rows = l3.rows_read
+    # the writer that loaded through it all, and one taking the lease now (prod: the lease moved, its takeover head read
+    # after the dead write, the table's mark below it): each judges each scope by the rule alone
+    taking = _DataHead(log)
+    for judge, read in ((writer, head), (WriterDrops(_DROPS_SCHEMA, pool=Any, head=taking), taking)):  # type: ignore[arg-type]
+        reads = read.reads
+        # scopes no dead write holds: ready, the ones the later write committed again among them
+        assert await judge.ready(now, every) == every - left, "a scope no dead write holds was refused"
+        # a load not replacing what the dead write left: refused, a scope ready before included
+        assert await judge.ready(now, left) == frozenset(), "a load not replacing the dead write's scopes was let in"
+        # the rescue: the replacing load of the dead write's scopes is let in
+        assert await judge.ready(now, left, replacing=left) == left, "the replacing load was refused: the circular wait"
+        assert read.reads - reads <= 1 and read.reads <= 1, "readiness read the head more than once"
+    assert l3.rows_read == rows, "readiness read rows"
+    # the label says the same, by the same rule
+    detail = follower.status().detail
+    assert f"{len(left)} withheld by a dead write" in detail, detail
+    assert "held by a write in progress" not in detail, detail
+    assert now.label_at == newest, "the label's position was not at the head with only a dead write's changes held"
 
 
 class _TouchedAfterRead(_Scopes):

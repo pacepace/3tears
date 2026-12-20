@@ -790,8 +790,9 @@ async def test_an_abandoned_write_leaves_the_note_by_its_version_whatever_the_co
     close and its mark short of the dead commits, so the entries, named dead by a token list, waited for a label that
     never came, and the loader waited on its own last load for good. The owner's ruling of 2026-12-20: the abandon
     drops every entry of that write by its write version, at once. Flips if, after ``abandoned(version)``, any entry
-    of that write is still noted, remembered or said behind or held, or the next load of the scope is refused or
-    named with the dead write's rows counted; or if the abandon lets go any entry of another write. Two held sizes: a
+    of that write is still noted, remembered or said behind or held, or the next load of the scope, replacing what the
+    dead write left, is refused once the label calls it only withheld, or named with the dead write's rows counted; or a
+    load not replacing it is let in (the owner's ruling of 2026-12-20: a dead write's scope goes only to the rescue); or if the abandon lets go any entry of another write. Two held sizes: a
     load of 2 requests and of 24 (prod's large loads), the abandon letting go exactly that write's tokens."""
     await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
     writer = _writer(world, _Head("inc:3"))
@@ -817,9 +818,20 @@ async def test_an_abandoned_write_leaves_the_note_by_its_version_whatever_the_co
     with world.at("inc:3", held=frozenset({ga, ca})) as copy:
         why = writer.noted_why(copy)
         assert why.behind == {ca} and not why.held, why
-        # the next load of GA: ready (as it was before the dead write), named over the copy alone
-        assert await writer.ready(copy, {ga}) == {ga}, "the next load of the dead write's scope was refused"
-        named = await writer.name(_rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), copy)
+        # the owner's ruling of 2026-12-20 (one rule, per scope): a scope a dead write still holds is refused to a load
+        # not replacing it, a scope ready before included, and the label not yet calling it only withheld is not
+        # caught up on it, so the rescue waits for the copy too (late, never wrong)
+        assert await writer.ready(copy, {ga}) == frozenset(), "a load not replacing the dead write's scope was let in"
+        assert await writer.ready(copy, {ga}, replacing={ga}) == frozenset(), "the rescue ran ahead of the copy"
+    with world.at("inc:3", held=frozenset({ga, ca}), withheld=frozenset({ga})) as copy:
+        assert await writer.ready(copy, {ga}) == frozenset(), "a load not replacing the dead write's scope was let in"
+        # the next load of GA, replacing what the dead write left: ready, named over the copy alone
+        assert await writer.ready(copy, {ga}, replacing={ga}) == {ga}, (
+            "the rescue of the dead write's scope was refused"
+        )
+        named = await writer.name(
+            _rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), copy, replaces=[{"state": "GA", "run_id": 9}]
+        )
     assert _units(named) == [("GA", 1, "r")], "the next load did not name its drops from the copy alone"
     # a commit of the dead write told after the abandon is not noted
     writer.committed(dead, f"inc:{6 + requests}", write_version=_DEAD_WRITE)
