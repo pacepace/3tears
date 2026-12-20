@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.100.0 -- 2026-12-20
+
 ### core: the writer's note lets go of a commit by the one per-scope rule, never by the table's own mark
 
 **Fixed.** `WriterDrops` prunes each noted commit, and `noted_why` says why one is kept, by `scope_standings` over the
