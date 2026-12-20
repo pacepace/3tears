@@ -776,49 +776,88 @@ async def test_an_entry_the_copy_has_not_applied_is_kept_whatever_its_scopes_are
     assert writer.noted == ("inc:4", "inc:5"), "an entry the copy has not applied was let go"
 
 
-async def test_a_dead_writes_commits_the_copy_holds_back_are_held_then_let_go_once_only_withheld(world: _World) -> None:
-    """Reports' dev, 2026-12-14 03:13Z: a backfill's commits landed and were noted, the write died and was abandoned
-    withheld, and the copy holds a dead write's changes back until a later write of the scope commits, so its mark
-    never reached them (``CopyFollower._marks_current``). Noted as behind, the loader waited for an apply only its own
-    next load could bring. Flips if, once the caller names those commits dead (``abandoned``), they are said behind,
-    are let go while a write in progress still holds their scope (the copy not yet showing the close), stay noted once
-    the scope is only withheld with the mark short of them, or if the rescue replacing what the write left is refused
-    then. A commit not named dead, past the mark beside the same label, is kept as before."""
+#: the prod incident's write (reports' prod, 2026-12-20 02:11:55Z: abandoned as write 4296, then 4309 at 02:36:30Z)
+_DEAD_WRITE = 4296
+
+
+@pytest.mark.parametrize("requests", [2, 24])
+async def test_an_abandoned_write_leaves_the_note_by_its_version_whatever_the_copys_label_says(
+    world: _World, requests: int
+) -> None:
+    """Reports' prod, 2026-12-20 (writes 4296 and 4309; the class's fourth return, after dev's 12-13 twice and 12-14):
+    an update's commits landed, the replaced prefixes' delete first, then its load's requests, the next statement timed
+    out and the write was abandoned. The copy's label kept the write's scopes "held by a write in progress" after the
+    close and its mark short of the dead commits, so the entries, named dead by a token list, waited for a label that
+    never came, and the loader waited on its own last load for good. The owner's ruling of 2026-12-20: the abandon
+    drops every entry of that write by its write version, at once. Flips if, after ``abandoned(version)``, any entry
+    of that write is still noted, remembered or said behind or held, or the next load of the scope is refused or
+    named with the dead write's rows counted; or if the abandon lets go any entry of another write. Two held sizes: a
+    load of 2 requests and of 24 (prod's large loads), the abandon letting go exactly that write's tokens."""
     await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
     writer = _writer(world, _Head("inc:3"))
     ga, ca = writer.scope_of("GA"), writer.scope_of("CA")
-    for state, token in (("GA", "inc:4"), ("CA", "inc:5")):
-        with world.at("inc:3") as copy:
-            scope = writer.scope_of(state)
-            assert await writer.ready(copy, {scope}) == {scope}
-            named = await writer.name(_rows((state, 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), copy)
-        writer.committed(named, token)
-    # GA's commit is the dead write's; CA's is a commit of a write that committed, not applied yet
-    writer.abandoned(["inc:4", "inc:99"])
-    # the copy has not shown the close: GA is held for a write in progress, its mark short of the dead commit
+    # another write's commit of CA, landed and noted, the copy not past it yet: kept by the dead write's abandon
+    with world.at("inc:3") as copy:
+        assert await writer.ready(copy, {ca}) == {ca}
+        other = await writer.name(_rows(("CA", 5, "r", "lsf a run 5", "2026-11-03T21:00:00Z")), copy)
+    writer.committed(other, "inc:4", write_version=_DEAD_WRITE - 1)
+    # the dead update: its replaced prefixes' delete committed first (``_delete_replaced``), then its requests
+    dead = await _named(writer, world, _rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), "inc:3")
+    writer.removed("inc:5", prefixes=[{"state": "GA", "run_id": 9}], write_version=_DEAD_WRITE)
+    tokens = [f"inc:{6 + at}" for at in range(requests)]
+    for token in tokens:
+        writer.committed(dead, token, write_version=_DEAD_WRITE)
+    # prod's label: every scope of the write still held, the mark short of its commits
+    with world.at("inc:3", held=frozenset({ga, ca})) as copy:
+        assert writer.noted_why(copy).scopes == {ga, ca}
+    gone = writer.abandoned(_DEAD_WRITE)
+    assert gone == ("inc:5", *tokens), gone
+    assert writer.noted == ("inc:4",), "an entry of the dead write was kept, or another write's was let go"
+    assert writer.remembering == {ca}
     with world.at("inc:3", held=frozenset({ga, ca})) as copy:
         why = writer.noted_why(copy)
-    assert why.held == {ga} and why.behind == {ca}, why
-    assert writer.noted == ("inc:4", "inc:5"), "a dead write's commit was let go while its scope is held for it"
-    # the copy shows the close: GA only withheld, the mark still short of the dead commit
-    with world.at("inc:3", withheld=frozenset({ga, ca})) as copy:
-        assert writer.noted_why(copy).scopes == {ca}, "a dead write's commit stayed noted beside a scope only withheld"
-        assert list(writer.noted) == ["inc:5"], "a commit not named dead was let go"
-        assert await writer.ready(copy, {ga}, replacing={ga}) == {ga}, "the rescue was refused"
+        assert why.behind == {ca} and not why.held, why
+        # the next load of GA: ready (as it was before the dead write), named over the copy alone
+        assert await writer.ready(copy, {ga}) == {ga}, "the next load of the dead write's scope was refused"
+        named = await writer.name(_rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), copy)
+    assert _units(named) == [("GA", 1, "r")], "the next load did not name its drops from the copy alone"
+    # a commit of the dead write told after the abandon is not noted
+    writer.committed(dead, f"inc:{6 + requests}", write_version=_DEAD_WRITE)
+    writer.removed(f"inc:{7 + requests}", prefixes=[{"state": "GA", "run_id": 9}], write_version=_DEAD_WRITE)
+    assert writer.noted == ("inc:4",), "a commit of the dead write told after its abandon was noted"
 
 
-async def test_a_dead_removal_of_every_scope_waits_for_no_write_in_progress(world: _World) -> None:
-    """The every-scope form. Flips if a dead write's removal of every scope (the empty prefix) is let go while a write in
-    progress holds any scope, or kept once every held scope is only withheld."""
+async def test_a_second_write_in_flight_is_not_dropped_by_the_first_writes_abandon(world: _World) -> None:
+    """Flips if the abandon of one write lets go an entry of a second write in flight beside it (another lane's write,
+    or the next write begun before the first's close), or an entry noted with no write version."""
     await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
     writer = _writer(world, _Head("inc:3"))
-    writer.removed("inc:4", prefixes=[{}])
-    writer.abandoned(["inc:4"])
+    first = await _named(writer, world, _rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), "inc:3")
+    writer.committed(first, "inc:4", write_version=10)
+    writer.removed("inc:5", prefixes=[{"state": "GA", "run_id": 7}], write_version=11)
+    writer.removed("inc:6", prefixes=[{"state": "GA", "run_id": 8}])
+    second = await _named(writer, world, _rows(("GA", 10, "r", "lsf a run 10", "2026-11-03T22:00:00Z")), "inc:3")
+    writer.committed(second, "inc:7", write_version=11)
+    assert writer.abandoned(10) == ("inc:4",)
+    assert writer.noted == ("inc:5", "inc:6", "inc:7")
+    assert writer.abandoned(12) == (), "a write with nothing noted let something go"
+    assert writer.noted == ("inc:5", "inc:6", "inc:7")
+
+
+async def test_a_dead_removal_of_every_scope_leaves_by_its_version_beside_a_write_in_progress(world: _World) -> None:
+    """The every-scope form (a reset's empty prefix). Flips if the abandon of its write keeps it, whatever scopes the
+    copy's label holds, or if a commit is noted under two write versions."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    writer.removed("inc:4", prefixes=[{}], write_version=7)
+    with pytest.raises(ValueError, match="write 7"):
+        writer.removed("inc:4", prefixes=[{}], write_version=8)
     with world.at("inc:3", held=frozenset({"state:CA"}), withheld=frozenset({"state:GA"})) as copy:
         assert await writer.ready(copy, ()) == frozenset()
     assert writer.noted == ("inc:4",)
-    with world.at("inc:3", withheld=frozenset({"state:GA", "state:CA"})) as copy:
-        assert await writer.ready(copy, ()) == frozenset()
+    assert writer.abandoned(7) == ("inc:4",)
+    with world.at("inc:3", held=frozenset({"state:CA"})) as copy:
+        assert writer.noted_why(copy).scopes == frozenset()
     assert not writer.noted
 
 

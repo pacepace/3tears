@@ -96,9 +96,20 @@ stands for rows the copy shows only after a later commit touches the scope: the 
 dead write left, or another write, after which the copy is the truth. So a scope only withheld no longer keeps an
 applied entry; an entry the copy has not applied is kept, and the refusal above still holds for it. Except the dead
 write's own (reports' dev, 2026-12-14 03:13Z): the copy holds its changes back until a later write releases the scope,
-so its mark never reaches them, and they stayed noted as behind the copy for good. The caller names a dead write's
-tokens (:meth:`WriterDrops.abandoned`); those go once every scope they touched is only withheld, applied or not, and
-until then are ``held``, never ``behind``.
+so its mark never reaches them, and they stayed noted as behind the copy for good.
+
+**A dead write's entries go by its write version, at once** (the owner's ruling of 2026-12-20). Every entry is noted
+with the write version of the commit it stands for (:meth:`WriterDrops.committed`, :meth:`WriterDrops.removed`:
+``write_version``), and the note keeps an index of its tokens by that version. When a write dies part way its writer
+says so by the version alone (:meth:`WriterDrops.abandoned`), and every entry of that write leaves the note then, by
+that key: no token list gathered through commit callbacks, no wait for the copy's label. Why (reports' prod,
+2026-12-20, writes 4296 and 4309; the fourth return of the class after dev's 12-13 twice and 12-14): the dead write's
+entries were named dead and were to go once the copy's label called every scope they touched only withheld, but the
+copy's label kept the write's 368 scopes "held by a write in progress" after the close, so they never went, the loader
+waited on its own last load for good, and only a lease move ended it. The dead write's parts were never visible (its
+write stays withheld; readers keep the old rows), and the next load loads those runs again by key, replacing what the
+dead write left, so nothing a reader sees is lost. A commit of that version told after the abandon is not noted. A
+second write's entries are of another version and are never touched.
 
 **Tied to the writer's own holdings by its caller** (the owner's ruling, 2026-12-03). The object holds and checks no
 lease. The caller keeps one :class:`WriterDrops` across its own takes of the table's write lease, and makes a new one
@@ -538,6 +549,8 @@ class _Noted:
     :ivar every_scope: whether a removal spans every scope (a prefix not naming the scope column: the empty prefix)
     :ivar load: the load whose remembered tables and drops this entry holds (:meth:`WriterDrops.committed`'s
         ``named``), so a later request of the same load moves them to its own token; None for an entry holding none
+    :ivar write: the write version of the commit (``write_version``): the key :meth:`WriterDrops.abandoned` lets the
+        entry go by; None for a caller naming none
     """
 
     remembered: Mapping[str, Any] = field(default_factory=lambda: EMPTY)
@@ -547,6 +560,7 @@ class _Noted:
     cleared: Any = None
     every_scope: bool = False
     load: NamedDrops | None = field(default=None, compare=False)
+    write: int | None = None
 
     def rows(self) -> int:
         """the rows it keeps, every table's."""
@@ -663,10 +677,13 @@ class WriterDrops:
         #: the scopes the last :meth:`ready` answered only because the load replaces what a dead write left there (the
         #: module's "A scope a dead write withheld"): for the load named next alone, replaced whole by each call
         self._replacing: frozenset[str] = frozenset()
-        #: the noted tokens the caller said are of a write that died (:meth:`abandoned`): never to commit, so the copy
-        #: holds their changes back until a later write releases each scope they touched. Replaced whole; pruned with
-        #: the note
-        self._dead: frozenset[str] = frozenset()
+        #: the note's tokens by the write version of their commit (``write_version``): the key :meth:`abandoned` lets a
+        #: dead write's entries go by. A read-only snapshot replaced whole with the note (:meth:`_note_entry`,
+        #: :meth:`_let_go`), never changed in place
+        self._writes: Mapping[int, frozenset[str]] = EMPTY
+        #: the write versions the caller said died (:meth:`abandoned`): a commit of one told later is not noted.
+        #: Replaced whole; one small int a dead write
+        self._abandoned: frozenset[int] = frozenset()
 
     @property
     def table(self) -> str:
@@ -723,7 +740,7 @@ class WriterDrops:
             self._incarnation = incarnation
         if incarnation != self._incarnation:
             self._note = EMPTY
-            self._dead = frozenset()
+            self._writes = EMPTY
             self._ready = frozenset()
             self._takeover = None
             self._incarnation = incarnation
@@ -758,28 +775,11 @@ class WriterDrops:
             and not noted.scopes & live
             and not (noted.every_scope and live)
         ]
-        # a dead write's own commits (:meth:`abandoned`) once the label says every scope they touched is only withheld,
-        # applied or not. WHY (reports' dev, 2026-12-14 03:13Z: the forecast loader waited on itself for good): a
-        # table's mark passes a commit only once nothing of it is left pending (``CopyFollower._marks_current``), and
-        # the copy holds a dead write's changes pending until a later write of each scope commits, so its mark never
-        # reached those commits; they stayed noted as behind the copy, and the loader waited for an apply that only its
-        # own next load could bring. The rule above lets an applied entry of such scopes go; these never apply until
-        # that load, which replaces what the dead write left (``ready``'s ``replacing``), so they go now on the same
-        # ground. Only the caller's word makes an entry dead: a commit of a write that did commit, not heard by the copy
-        # yet, may sit beside a label not updated since, and is kept
-        dead = [
-            token
-            for token in sorted(self._dead)
-            if token not in applied_tokens
-            and token in self._note
-            and self._note[token].scopes <= copy.withheld
-            and not (self._note[token].every_scope and live)
-        ]
-        gone = [*applied_tokens, *dead]
-        if gone:
-            self._note = without_entries(self._note, gone)
-            self._dead = self._dead - frozenset(gone)
-            self._noted_changed()
+        # a dead write's own commits are not judged here: they left the note by their write version when the caller
+        # said the write died (:meth:`abandoned`), never waiting for the label (the module's "A dead write's entries go
+        # by its write version, at once")
+        if applied_tokens:
+            self._let_go(applied_tokens)
 
     def noted_why(self, copy: WriterCopy) -> NotedWhy:
         """why each scope of the note is still noted, once the note is pruned by ``copy``: the copy behind the entry's
@@ -805,31 +805,66 @@ class WriterDrops:
         for token, noted in self._note.items():
             at = split_generation_token(token)
             applied = mark is not None and at is not None and at[0] == mark[0] and at[1] <= mark[1]
-            # a dead write's commit still here (:meth:`abandoned`): the label does not yet say its scopes are only
-            # withheld (the copy has not shown the write closed). No apply of its change ends it, the copy holds that
-            # back until a later write commits the scope; only the copy showing the close does (reports' dev,
-            # 2026-12-14 03:13Z: counted behind, it was waited on for good)
-            (held if applied or token in self._dead else behind).update(noted.scopes)
+            # a dead write's commits are never here: they left by their write version (:meth:`abandoned`)
+            (held if applied else behind).update(noted.scopes)
         return NotedWhy(behind=frozenset(behind), held=frozenset(held - behind))
 
-    def abandoned(self, tokens: Iterable[str]) -> None:
-        """the commits ``tokens`` of this writer's (each a token :meth:`committed` or :meth:`removed` was given) are of a
-        write that died and will never commit: abandoned by its writer, or superseded. Their entries are let go once
-        the copy's label says every scope they touched is only withheld (:meth:`_prune`), whether or not the copy's
-        mark has reached them; until then :meth:`noted_why` says them ``held``, never ``behind``. A token not noted
-        (applied already) is ignored. Memory only, nothing read.
+    def abandoned(self, write_version: int) -> tuple[str, ...]:
+        """the write ``write_version`` of this writer died part way and will never commit (abandoned by its writer, or
+        superseded): every entry noted under that version (:meth:`committed`, :meth:`removed`: ``write_version``)
+        leaves the note now, by that key, applied by the copy or not, whatever the copy's label says; and a commit of
+        that version told later is not noted. Memory only, nothing read.
 
-        **The caller's duty**: name only tokens of a write that will never commit; a commit of a write that did commit
-        is the copy's to apply, and is kept until it has.
+        WHY (the owner's ruling of 2026-12-20, after reports' prod, writes 4296 at 02:11:55Z and 4309 at 02:36:30Z;
+        the class's fourth return, after dev's 12-13 twice and 12-14): the dead write's entries were named dead by a
+        token list the caller gathered from commit callbacks, and went only once the copy's label called every scope
+        they touched only withheld. Prod's copy kept the write's 368 scopes "held by a write in progress" after the
+        close, so the entries stayed, the loader waited on its own last load (``own_load``) for good, and only a lease
+        move ended it. The dead write's parts were never visible (its write stays withheld: readers keep the old
+        rows); the next load loads those runs again by key, replacing what it left. Entries of another write are of
+        another version and are kept.
 
-        :param tokens: the dead write's commit tokens of this table
-        :ptype tokens: Iterable[str]
-        :return: nothing
-        :rtype: None
+        **The caller's duty**: name only a write that will never commit, and note every commit with its write's version
+        (a commit noted with none cannot be let go here: it waits for the copy as any commit does).
+
+        :param write_version: the dead write's version
+        :ptype write_version: int
+        :return: the tokens let go, in the log's order
+        :rtype: tuple[str, ...]
         """
-        dead = frozenset(tokens) & frozenset(self._note)
-        if dead:
-            self._dead = self._dead | dead
+        self._abandoned = self._abandoned | {write_version}
+        tokens = self._writes.get(write_version, frozenset())
+        gone = tuple(token for token in self._ordered() if token in tokens)
+        if gone:
+            self._let_go(gone)
+        return gone
+
+    def _note_entry(self, token: str, entry: _Noted) -> None:
+        """the note with ``entry`` under ``token``, its write's index with it: both replaced whole.
+
+        :raises ValueError: for a token already noted under another write version (a commit is of one write)
+        """
+        before = self._note.get(token)
+        if before is not None and before.write is not None and entry.write is not None and before.write != entry.write:
+            raise ValueError(
+                f"{self._table}: commit {token} is noted as write {before.write}'s, not write {entry.write}'s"
+            )
+        if entry.write is None and before is not None:
+            entry = replace(entry, write=before.write)
+        self._note = with_entry(self._note, token, entry)
+        if entry.write is not None:
+            self._writes = with_entry(self._writes, entry.write, self._writes.get(entry.write, frozenset()) | {token})
+
+    def _let_go(self, tokens: Sequence[str]) -> None:
+        """the note without ``tokens``, each write's index without them: both replaced whole."""
+        writes = {self._note[token].write for token in tokens if token in self._note}
+        self._note = without_entries(self._note, tokens)
+        for write in writes:
+            if write is None:
+                continue
+            left = self._writes.get(write, frozenset()) - frozenset(tokens)
+            self._writes = with_entry(self._writes, write, left) if left else without_entries(self._writes, (write,))
+        self._noted_changed()
 
     def _noted_changed(self) -> None:
         """the note's size gauge, after the note changed (a sum over its few entries: no rows read)."""
@@ -1019,7 +1054,7 @@ class WriterDrops:
             remembered=remembered,
         )
 
-    def committed(self, named: NamedDrops, token: str) -> None:
+    def committed(self, named: NamedDrops, token: str, *, write_version: int | None = None) -> None:
         """note a commit of ``named``'s load (its token of the table) until the copy applies it: its drops and what the
         decision remembered of it (``named.remembered``; for the built-in decision, ``named.units`` when nothing else
         is). A removal noted at the same token (:meth:`removed`, either call first) is kept and applies before the
@@ -1047,10 +1082,13 @@ class WriterDrops:
         :ptype named: NamedDrops
         :param token: the commit's generation token of the table
         :ptype token: str
+        :param write_version: the write the commit is of: the key a dead write's entries leave the note by
+            (:meth:`abandoned`). A commit of a write already abandoned is not noted
+        :ptype write_version: int | None
         :return: nothing
         :rtype: None
         :raises ValueError: for a token that is not ``incarnation:sequence``; for a remembered table of a name the
-            decision does not declare
+            decision does not declare; for a token noted under another write version
         """
         remembered = dict(named.remembered)
         if not remembered and named.units is not None and self._decision.job is _keep_newest_units:
@@ -1059,18 +1097,22 @@ class WriterDrops:
         if undeclared:
             raise ValueError(f"{self._table}: the decision remembers no table named {undeclared}")
         self._noting(token)
+        if write_version is not None and write_version in self._abandoned:
+            # a commit of a dead write told after its abandon: its parts are never visible, and the next load loads
+            # those runs again (the module's "A dead write's entries go by its write version, at once")
+            return
         note = self._note
         noted = note.get(token, _Noted())
         # the token now holding this load's tables, if a request of it is noted already (a few entries: no rows read)
         holder = next((at for at, entry in note.items() if entry.load is named and at != token), None)
         if holder is not None and _later(holder, token):
             # an earlier request of a load a later one holds: its scopes alone, so the prune waits for it too
-            self._note = with_entry(note, token, replace(noted, scopes=noted.scopes | named.scopes))
+            self._note_entry(token, replace(noted, scopes=noted.scopes | named.scopes, write=write_version))
             self._noted_changed()
             return
         if holder is not None:
-            # moved to this later request: the earlier keeps its scopes and any removal noted at it
-            note = with_entry(note, holder, replace(note[holder], remembered=EMPTY, drops=None, load=None))
+            # moved to this later request: the earlier keeps its scopes, its write and any removal noted at it
+            self._note = with_entry(note, holder, replace(note[holder], remembered=EMPTY, drops=None, load=None))
         entry = replace(
             noted,
             remembered=frozen(
@@ -1079,11 +1121,19 @@ class WriterDrops:
             drops=named.drops if named.drops is not None and named.drops.num_rows else None,
             scopes=noted.scopes | named.scopes,
             load=named,
+            write=write_version,
         )
-        self._note = with_entry(note, token, entry)
+        self._note_entry(token, entry)
         self._noted_changed()
 
-    def removed(self, token: str, *, prefixes: Sequence[Mapping[str, Any]] = (), scopes: Iterable[str] = ()) -> None:
+    def removed(
+        self,
+        token: str,
+        *,
+        prefixes: Sequence[Mapping[str, Any]] = (),
+        scopes: Iterable[str] = (),
+        write_version: int | None = None,
+    ) -> None:
         """note rows of the table this writer removed in a commit (its token of the table) until the copy applies it:
         every unit under ``prefixes``, and every unit of each scope of ``scopes``. Until then :meth:`name` counts none
         of them held: a unit this writer removed does not outrank a load of an older unit of its group. Once the copy
@@ -1108,11 +1158,15 @@ class WriterDrops:
         :ptype prefixes: Sequence[Mapping[str, Any]]
         :param scopes: the scopes the commit cleared whole (:meth:`scope_of`, ``state:GA``)
         :ptype scopes: Iterable[str]
+        :param write_version: the write the commit is of, as :meth:`committed` takes it (a replaced prefixes' delete
+            committed before its load's requests is the load's write)
+        :ptype write_version: int | None
         :return: nothing
         :rtype: None
         :raises ValueError: for a token that is not ``incarnation:sequence``; for no prefix and no scope; for a prefix
             that is not a leading slice of the unit (one wider than the unit removes part of a unit, whose other rows
-            may still hold it, and is not a unit's removal); for a scope not of this table's naming
+            may still hold it, and is not a unit's removal); for a scope not of this table's naming; for a token noted
+            under another write version
         :raises ImportError: without the arrow extra
         :raises pyarrow.ArrowInvalid: for a prefix value the unit's column does not take
         """
@@ -1129,6 +1183,9 @@ class WriterDrops:
             values.append(scope[len(named) :])
             touched.append(scope)
         self._noting(token)
+        if write_version is not None and write_version in self._abandoned:
+            # a removal of a dead write told after its abandon: not noted, as :meth:`committed`
+            return
         scope_rows = None
         if values:
             kind = self._unit_fields[self._unit.index(column)].type
@@ -1140,8 +1197,9 @@ class WriterDrops:
             removed=_joined(noted.removed, removed),
             cleared=_joined(noted.cleared, scope_rows),
             every_scope=noted.every_scope or every_scope,
+            write=write_version,
         )
-        self._note = with_entry(self._note, token, entry)
+        self._note_entry(token, entry)
         self._noted_changed()
 
     def _unit_prefixes(self, prefixes: Sequence[Mapping[str, Any]]) -> tuple[Any, list[str], bool]:

@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a writer's note lets a dead write's entries go by its write version
+
+**Changed.** `WriterDrops.abandoned(write_version)` takes the dead write's version (was its token list) and answers
+the tokens let go; `WriterDrops.committed(..., write_version=)` and `WriterDrops.removed(..., write_version=)` note each
+entry under its write's version.
+
+- core: a dead write's entries waited for the copy's label to call every scope they touched only withheld. On reports'
+  prod (2026-12-20, writes 4296 and 4309) the label kept the write's 368 scopes held after the close, the entries
+  never went, and the loader waited on its own last load until the lease moved. The abandon now drops every entry of
+  that write by its version at once, and a commit of it told later is not noted (the owner's ruling of 2026-12-20).
+
 ## v0.99.0 -- 2026-12-19
 
 ### core: a bulk delete returning its rows drops what it held off the loop
