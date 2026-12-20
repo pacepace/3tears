@@ -95,6 +95,7 @@ from threetears.interfaces.keyed.keys import (
     reset_cut,
     reset_floor_read,
 )
+from threetears.interfaces.keyed.page import seek_legs_at
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.observe import get_logger
 
@@ -1753,8 +1754,13 @@ class _KeysetStatement:
             self._mark(column, before + index) if self._mark is not None else f"${before + index}"
             for index, column in enumerate(key, start=1)
         ]
-        equal = [f"{column} = {mark}" for column, mark in zip(quoted[:-1], marks[:-1], strict=True)]
-        return " AND ".join([*equal, f"{quoted[-1]} > {marks[-1]}"])
+        # the shape's one builder, a listing's legs' too: a key column is never NULL, so one range and ties by equality
+        (step,) = seek_legs_at(
+            len(quoted) - 1,
+            lambda index: f"{quoted[index]} = {marks[index]}",
+            lambda index: [f"{quoted[index]} > {marks[index]}"],
+        )
+        return step
 
     def steps(self) -> int:
         """the steps a cursor past this statement's key takes on YugabyteDB (:meth:`_stepped`): one a key column past
