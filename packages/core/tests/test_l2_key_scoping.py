@@ -652,3 +652,34 @@ class TestInvalidationEvictsL2:
         )
 
         assert len(published) == 1, "the receiver rebroadcast its own eviction"
+
+
+class TestEvictionIsFencedAtTheProbe:
+    """the eviction deletes only the entry its presence probe found, never a newer write."""
+
+    @pytest.mark.asyncio
+    async def test_a_write_landing_between_the_probe_and_the_delete_stands(
+        self, bus: _SharedNatsBus, config_always: DefaultCoreConfig
+    ) -> None:
+        """a write that lands after the probe answered and before its delete: the delete, fenced at the probe's
+        revision, misses, and the newer value stays. Unfenced, it deleted the write."""
+        l3: dict[str, dict[str, Any]] = {"g1": {"id": "g1", "name": "granted", "score": 1}}
+        peer, registry = _make_pod(bus, _AGENT_SCOPE, l3, config_always)
+        await registry.start_invalidation_listener(bus)
+        await peer.ensure("g1")
+        key = peer.l2_key("g1")
+        fresh = peer.encode_l2_entry({"id": "g1", "name": "newer", "score": 4})
+        real_delete = bus.bucket.delete
+
+        async def delete(*, key: str, revision: int | None = None, marker_ttl: timedelta | None = None) -> bool:
+            # the write lands after the probe answered and before its delete
+            await bus.bucket.put(key=key, value=fresh)
+            return await real_delete(key=key, revision=revision, marker_ttl=marker_ttl)
+
+        bus.bucket.delete = delete  # type: ignore[method-assign]
+        await bus.publish(
+            subject=Subjects.cache_invalidate(),
+            message=CacheInvalidationMessage(table="test_entities", ids=["g1"], origin="hub-origin"),
+        )
+
+        assert await bus.bucket.get(key=key) == fresh, "the eviction deleted a write newer than its probe"
