@@ -453,7 +453,7 @@ class UnitDimensionSummary(BaseModel):
 
 #: How one result came out, as :func:`~threetears.evals.kernel.result_condition.classify_result` classifies it: graded normally,
 #: failed by the candidate (it counts against the candidate), or excluded as a fault of the rig (it counts for nothing);
-#: or, of a result graded normally, ``not_judged``: the run's cost cap had too little left for its judging, so its
+#: or, of a result graded normally, ``not_judged``: the run's cost cap set its judging aside, so its
 #: measures and checks count and its judged readings leave it out (``EvalResult.judging_set_aside``).
 CaseOutcome = Literal["scored", "not_judged", "failed", "excluded"]
 
@@ -465,11 +465,16 @@ _OUTCOME_WORDS: dict[CaseOutcome, str] = {
     "excluded": "excluded",
 }
 
+def _set_aside_by_the_cap(whose: str) -> str:
+    """The one wording of a judging the cost cap set aside, for the results line and the case line: it names no cause,
+    since the stop line gives the cause the cap's record holds (too little left, or a result it could not price)."""
+    return f"the cost cap set {whose} judging aside"
+
+
 #: What a case the cost cap set aside unjudged says about itself, where a case that failed or was excluded gives its
 #: error: why nothing scored it, and what judges it.
 NOT_JUDGED_LINE = (
-    "not judged: the run's cost cap had too little left for its judging; re-judge it (regrade with apply), or launch "
-    "again with a higher cap"
+    f"not judged: {_set_aside_by_the_cap('its')}; re-judge it (regrade with apply), or launch again with a higher cap"
 )
 
 _CASE_OUTCOMES: dict[ResultOutcome, CaseOutcome] = {
@@ -1118,7 +1123,8 @@ class EvalSummary(BaseModel):
 
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
         description=(
-            "How the results came out: scored, then not judged (the cost cap had too little left for their judging), "
+            "How the results came out: scored, then not judged (the cost cap set their judging aside; the stop line "
+            "gives why), "
             "failed by the candidate and excluded as a fault of the rig where there are some (excluded always once a "
             "judge is in play)."
         )
@@ -1128,7 +1134,7 @@ class EvalSummary(BaseModel):
         """The results line, without indentation."""
         counts = [f"{self.n_scored} scored"]
         if self.n_not_judged:
-            counts.append(f"{self.n_not_judged} not judged, as the cost cap had too little left for their judging")
+            counts.append(f"{self.n_not_judged} not judged, as {_set_aside_by_the_cap('their')}")
         if self.n_candidate_failed:
             counts.append(f"{self.n_candidate_failed} failed by the candidate")
         if self.n_excluded or self._judged_in_play:

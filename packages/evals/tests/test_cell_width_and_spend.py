@@ -779,7 +779,7 @@ async def test_judging_the_cap_has_no_room_for_is_set_aside_unasked_and_stops_th
 
     assert judge.calls == [], "no judge call was paid for"
     assert result.rubric_scores == []
-    assert result.judge_error is not None and "the run's cost cap had too little left" in result.judge_error
+    assert result.judge_error is not None and "the run's cost cap set this cell's judging aside" in result.judge_error
     # Set aside: its candidate's measures count, and only its judged readings leave it out, under the cap's own cause.
     assert classify_result(result) is ResultOutcome.OK, "never a fail, and no fault of the rig"
     assert result.judging_set_aside
@@ -881,6 +881,9 @@ async def test_a_judging_refused_because_a_recorded_result_was_unpriced_states_n
     ) in read, read
     stop_line = next(line for line in read.splitlines() if "stopped by" in line)
     assert "too little left" not in stop_line and "of the cap left for it" not in stop_line, stop_line
+    # No other line says the cap had too little left where the refusal was for a result it could not price.
+    assert "too little left" not in read, read
+    assert "too little left" not in NOT_JUDGED_LINE
 
 
 async def test_the_record_keeps_the_first_refusal_and_each_later_one_is_logged_with_its_own_hold(
@@ -920,7 +923,7 @@ async def test_the_run_summary_names_a_case_the_cap_set_aside_as_not_judged_with
     case = CaseResult.of(result, case="the case", given=None, expected=None, answer=None)
 
     assert (summary.n_scored, summary.n_not_judged) == (0, 1)
-    assert "1 not judged, as the cost cap had too little left for their judging" in summary.results_text
+    assert "1 not judged, as the cost cap set their judging aside" in summary.results_text
     assert any(error.endswith(NOT_JUDGED_LINE) for error in summary.errors)
     assert case.outcome == "not_judged" and case.errors == [NOT_JUDGED_LINE]
     assert case.render().splitlines()[0].startswith("case the case (repeat 1, not judged): "), "in words"
@@ -1153,7 +1156,7 @@ async def test_a_dim_the_judge_failed_before_the_cap_ran_out_leaves_the_cell_the
     )
 
     assert len(set(judge.calls)) == 1, "the second dim was never asked"
-    assert result.judge_error is not None and "the run's cost cap had too little left" in result.judge_error
+    assert result.judge_error is not None and "the run's cost cap set this cell's judging aside" in result.judge_error
     assert result.judging_set_aside is not first_fails
     assert trial_exclusion(result) == exclusion
     assert stopped is not None

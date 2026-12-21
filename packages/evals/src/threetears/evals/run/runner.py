@@ -1064,9 +1064,10 @@ def _refuse_an_unusable_amount(amount: float | None, *, what: str) -> None:
 
 
 #: The judge error a dim the run's cost cap kept from being asked stores: the cell is set aside, never scored low,
-#: and its judging is taken up by a re-judge, which reads the evidence the cell stored.
+#: and its judging is taken up by a re-judge, which reads the evidence the cell stored. It names no cause: the run's
+#: stop line gives the cause its cost cap record holds.
 _JUDGING_SET_ASIDE = (
-    "not judged: the run's cost cap had too little left for this cell's judging (a re-judge takes it up)"
+    "not judged: the run's cost cap set this cell's judging aside (a re-judge takes it up)"
 )
 
 
