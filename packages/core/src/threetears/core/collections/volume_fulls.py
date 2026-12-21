@@ -128,7 +128,7 @@ try:
     import pyarrow.compute as pc
     import pyarrow.ipc as pa_ipc
 
-    from threetears.core.arrow_keys import instant_seconds, utc_micros
+    from threetears.core.arrow_keys import _instant_texts, instant_seconds, utc_micros
     from threetears.core.collections.copy_parts import (
         TIER_BYTES,
         TIER_TARGET,
@@ -304,9 +304,6 @@ _FINGERPRINT_KINDS: Final = ("text", "int", "bool", "instant", "other")
 FINGERPRINT_FORMAT: Final = "f2"
 #: the modulus each half of the rows' hashes is summed under
 _HALF_MODULUS: Final = 1 << 64
-#: an instant's text as :func:`~threetears.core.cache.base.stored_instant` spells it (``%S`` of a microsecond
-#: timestamp carries its six places): the spelling the rail's text of an instant arrives in
-_STORED_INSTANT_FORMAT: Final = "%Y-%m-%dT%H:%M:%S+00:00"
 #: the rows a batch DuckDB scans a fingerprint's rows in: a batch a scan thread
 _SCAN_BATCH_ROWS: Final = 32_768
 
@@ -369,7 +366,7 @@ def _canonical_column(values: Any, kind: str) -> Any:
         return pc.cast(utc_micros(values), pa.string())
     if kind == "text" and pa.types.is_timestamp(held):
         utc = pc.cast(pc.cast(values, pa.timestamp("us", tz=held.tz), safe=False), pa.timestamp("us", tz="UTC"))
-        return pc.strftime(utc, format=_STORED_INSTANT_FORMAT)
+        return _instant_texts(utc, suffix="+00:00")
     if kind == "int":
         return pc.cast(pc.cast(values, pa.int64()), pa.string())
     if kind == "bool":

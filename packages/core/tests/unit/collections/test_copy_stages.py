@@ -1218,7 +1218,7 @@ async def test_a_whole_settle_is_a_step_of_the_apply_lane_its_merge_run_and_a_ch
     order: list[str] = []
     gate = asyncio.Event()
     gate.set()
-    settle_whole, apply, merge = backend.settle_whole, backend.apply, backend.merge
+    settle_whole, apply, merge = backend.settle_whole, backend.apply, backend.merge_round
 
     async def gated_settle() -> Any:
         order.append("settle")
@@ -1229,13 +1229,14 @@ async def test_a_whole_settle_is_a_step_of_the_apply_lane_its_merge_run_and_a_ch
         order.append("apply")
         return await apply(*args, **kwargs)
 
-    async def spied_merge() -> Any:
+    async def spied_merge(*args: Any) -> Any:
         order.append("merge")
-        return await merge()
+        return await merge(*args)
 
     monkeypatch.setattr(backend, "settle_whole", gated_settle)
     monkeypatch.setattr(backend, "apply", spied_apply)
-    monkeypatch.setattr(backend, "merge", spied_merge)
+    # the lane's merge turn is a round (SharedCopyBackend.merge_round)
+    monkeypatch.setattr(backend, "merge_round", spied_merge)
     await stages.lane.apply([_vote_page(("VA", 1, 1), ("NC", 1, 2))])
     assert stages.defer_settles_until_whole()
     order.clear()

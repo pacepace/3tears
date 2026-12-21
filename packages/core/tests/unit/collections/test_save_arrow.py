@@ -1185,10 +1185,18 @@ async def test_an_arrow_delete_makes_no_python_object_a_key_past_its_key_and_enr
     held: dict[str, Any] = {}
     record = CallerTransaction.record_deletes
 
-    def recorded(self: CallerTransaction, of: Any, named: Any, *, scope: Any = None, epoch: int | None = None) -> None:
+    def recorded(
+        self: CallerTransaction,
+        of: Any,
+        named: Any,
+        *,
+        scope: Any = None,
+        epoch: int | None = None,
+        last: bool = False,
+    ) -> None:
         held["blocks"] = _blocks()
         held["named"] = named
-        record(self, of, named, scope=scope, epoch=epoch)
+        record(self, of, named, scope=scope, epoch=epoch, last=last)
 
     monkeypatch.setattr(CallerTransaction, "record_deletes", recorded)
     async with proxy.acquire() as conn, CallerTransaction(conn):
@@ -1256,10 +1264,11 @@ async def test_an_arrow_delete_records_the_markers_delete_rows_records(
             *,
             scope: Any = None,
             epoch: int | None = None,
+            last: bool = False,
             how: str = how,
         ) -> None:
             recorded[how] = named
-            record(self, of, named, scope=scope, epoch=epoch)
+            record(self, of, named, scope=scope, epoch=epoch, last=last)
 
         monkeypatch.setattr(CallerTransaction, "record_deletes", keep)
         collection = _collection(schema)

@@ -243,6 +243,7 @@ from threetears.core.collections.epoch_change import (
 from threetears.core.collections.copy_full_wait import RECOVERED_WHYS, FullWait, ReloadWhy, merged_wait
 from threetears.core.collections.generation import HeldMarks, split_generation_token
 from threetears.core.collections.recreate_answers import RecreateOutcome, recreate_answer
+from threetears.core.collections.scope_standing import scope_standings
 from threetears.core.collections.registry import (
     UNCONFIRMED_FILE_WAIT,
     UNKEYED_PARTITION_REFUSED,
@@ -2850,13 +2851,23 @@ def _current_said(label: Any, held: frozenset[str], deferred: frozenset[str] = f
     :ptype deferred: frozenset[str]
     :return: the status text
     :rtype: str
+
+    A scope a dead write withheld is said as that, by the one rule its writer's readiness judges it by
+    (``scope_standing.scope_standings``: only withheld, ``PartialStamp.withheld``). Why (reports' prod, 2026-12-20,
+    write 4309 abandoned): its 441 scopes no later write had committed were said "held by a write in progress" for an
+    hour after the close, with no write in progress.
     """
     if not isinstance(label, PartialStamp):
         return "current"
-    bound = label.held & deferred
-    by_write = (label.held & held) - deferred
-    behind = label.held - held - deferred
+    standing = scope_standings(label.held, held=label.held, withheld=label.withheld)
+    dead = standing.withheld
+    rest = standing.held
+    bound = rest & deferred
+    by_write = (rest & held) - deferred
+    behind = rest - held - deferred
     why = []
+    if dead:
+        why.append(f"{len(dead)} withheld by a dead write (loaded again only by a load replacing it)")
     if by_write:
         why.append(f"{len(by_write)} held by a write in progress")
     if bound:
@@ -4303,7 +4314,8 @@ class CopyFollower:
         #: the mark of the change the copy holds now (the last apply that succeeded); None before the first. A pass
         #: that only relabels the copy relabels this one in place (:meth:`_relabel`)
         self._applied_mark: int | None = None
-        self._stamps: Mapping[int, tuple[Any, Mapping[str, str | None]]] = frozen()
+        #: each recent change's stamp, its tables' marks, and the marks its label holds at (:meth:`_marks_labelled`)
+        self._stamps: Mapping[int, tuple[Any, Mapping[str, str | None], Mapping[str, str | None]]] = frozen()
         #: each table's mark when the keys being staged were taken: what the next change applied holds
         self._staging_marks: Mapping[str, str | None] = frozen()
         #: the tables whose loads' waits hold only their own states as this pass took its keys, onto those states
@@ -9394,7 +9406,13 @@ class CopyFollower:
         after = self._states[table].full_after
         self._say_waiting_for_full(table, short if after is None else f"{after.why}: {short}")
 
-    def _stamp(self, mark: int, label: Any, marks: Mapping[str, str | None]) -> None:
+    def _stamp(
+        self,
+        mark: int,
+        label: Any,
+        marks: Mapping[str, str | None],
+        labelled: Mapping[str, str | None] | None = None,
+    ) -> None:
         """record the stamp and epoch marks of the change at ``mark``, keeping the newest :data:`_STAMPS_KEPT`.
 
         :param mark: the change's mark
@@ -9403,10 +9421,14 @@ class CopyFollower:
         :ptype label: Any
         :param marks: each table's epoch mark it holds
         :ptype marks: Mapping[str, str | None]
+        :param labelled: each table's mark the label holds at (:meth:`_marks_labelled`); None for ``marks`` (a change
+            no pass labelled: a reload, a start)
+        :ptype labelled: Mapping[str, str | None] | None
         :return: nothing
         :rtype: None
         """
-        stamps = with_entry(self._stamps, mark, (label, frozen(marks)))
+        held = frozen(marks)
+        stamps = with_entry(self._stamps, mark, (label, held, held if labelled is None else frozen(labelled)))
         if len(stamps) > _STAMPS_KEPT:
             stamps = frozen(sorted(stamps.items())[len(stamps) - _STAMPS_KEPT :])
         self._stamps = stamps
@@ -10812,6 +10834,25 @@ class CopyFollower:
         """
         return {name: self._registry.generation_marks.held(name) for name in self._tables}
 
+    def labelled(self) -> dict[str, str | None]:
+        """each table's position the copy's label holds at now, at its data: what a pin's ``HeldMarks.labelled`` says
+        of the change applied now (``WriterCopy.label_at``, what the one per-scope rule judges each scope by:
+        ``scope_standing``), read with no pin from what the follower keeps of that change (its stamp record,
+        :meth:`_marks_labelled`); :meth:`marks` for a table it records none of. Read with :meth:`marks` and
+        :attr:`stamp` on the loop, no await between, for the same moment. Nothing read: a few tokens a table.
+
+        WHY (the owner's ruling of 2026-12-20; reports' LSF writer waiting on its copy): a consumer waiting for a
+        change that could make a scope ready compared :meth:`marks` and the held scopes alone, and a label whose
+        position moved with both unchanged (a dead write's held-back changes keep the table's mark short) woke no wait.
+
+        :return: table -> the label's position at its data
+        :rtype: dict[str, str | None]
+        """
+        entry = None if self._applied_mark is None else self._stamps.get(self._applied_mark)
+        walk: Mapping[str, str | None] = {} if entry is None else entry[2]
+        marks = self._registry.generation_marks
+        return {name: marks.held_at(name, walk[name]) if name in walk else marks.held(name) for name in self._tables}
+
     def withheld(self) -> frozenset[str]:
         """the tables whose :meth:`marks` read None now because the mark is withheld (``GenerationMarks.withheld``: a
         full's floor loaded with no data mark, until the catch-up reads the table's newest or applies a record of it),
@@ -11482,7 +11523,9 @@ class CopyFollower:
                 )
             # each table current at the marks taken for this pass (:meth:`_marks_current`)
             self._current_marks = self._marks_current(self._staging_marks)
-            self._stamp(mark, label, self._current_marks)
+            self._stamp(
+                mark, label, self._current_marks, self._marks_labelled(label, self._staging_marks, self._current_marks)
+            )
             # why each table read whole was: the situation a checkpoint writing it whole again is in
             whole_whys = {name: why for name, why in self._staged_whole.items() if name in touched}
             self._newest_applied(touched)
@@ -11661,7 +11704,8 @@ class CopyFollower:
         if not await self._still(first, second):
             self._say(FollowerPhase.WAITING, "the stamp moved while the change was read; the next pass tops it up")
             return False
-        self._relabelled(label, held, self._marks_current(marks))
+        current = self._marks_current(marks)
+        self._relabelled(label, held, current, labelled=self._marks_labelled(label, marks, current))
         return True
 
     def _marks_current(self, marks: Mapping[str, str | None]) -> Mapping[str, str | None]:
@@ -11686,12 +11730,78 @@ class CopyFollower:
             },
         )
 
+    def _marks_labelled(
+        self, label: Any, marks: Mapping[str, str | None], current: Mapping[str, str | None]
+    ) -> Mapping[str, str | None]:
+        """each table's mark the pass's label holds at: ``marks`` (the pass's, taken with its keys) for a table with
+        nothing of it left but changes of scopes ``label`` holds, else its mark ``current`` (:meth:`_marks_current`).
+        What ``scope_standing``'s rule judges each scope by: at it, every record of the table is applied or held back
+        for a scope the label holds, so a scope the label does not hold is held at every record up to it, and one only
+        withheld lacks only a dead write's (``PartialStamp.withheld``).
+
+        WHY (reports' prod, 2026-12-20, write 4309 abandoned): the table's own mark moves only once the whole table is
+        current, and a dead write's changes stay held back until a later write commits each of its scopes; a writer
+        judging readiness by that mark refused every state, the rescue too (``scope_standing``'s why). Held back by
+        scope, a change keeps only its scopes behind.
+
+        Only what names its scope counts as held for one: a batch parked behind the label's held scopes
+        (:func:`_write_parked`), and a change held by file name naming only held states. Anything else left of the
+        table (keys heard not parked, a whole read, a partition, a prefix cleared, a reset, a wait for a file or a
+        full, keys kept staged, a landing) may be of any scope, and keeps the table at ``current``: late, never wrong.
+        Metadata only: no key read, one look a table.
+
+        :param label: the stamp the pass labels the copy with (:meth:`_label`)
+        :ptype label: Any
+        :param marks: the marks taken with the pass's keys
+        :ptype marks: Mapping[str, str | None]
+        :param current: each table's mark once the pass labels it (:meth:`_marks_current`)
+        :ptype current: Mapping[str, str | None]
+        :return: the marks, every table's
+        :rtype: Mapping[str, str | None]
+        """
+        held = label.held if isinstance(label, PartialStamp) else frozenset()
+        if not held:
+            return current
+        return with_entries(current, {name: marks.get(name) for name in self._tables if self._held_only_by(name, held)})
+
+    def _held_only_by(self, name: str, held: frozenset[str]) -> bool:
+        """whether everything left of ``name`` is a change of a scope of ``held`` (:meth:`_marks_labelled`), and
+        something is: a table current takes its mark from :meth:`_marks_current` already.
+
+        :param name: the table
+        :ptype name: str
+        :param held: the scopes the label holds
+        :ptype held: frozenset[str]
+        :return: whether it is
+        :rtype: bool
+        """
+        state = self._states[name]
+        if (
+            state.current
+            or self._tables[name].scope is None
+            or name in self._keeping
+            or name in self._landings
+            or state.waiting
+            or state.whole is not None
+            or state.partitions
+            or state.cleared
+            or state.emptied is not None
+            or state.after_files
+        ):
+            return False
+        parked = _write_parked(state, held)
+        if any(batch is not parked and batch.num_rows for batch in state.heard):
+            return False
+        return all(entry.states is not None and entry.states <= held for entry in state.files_heard.values())
+
     def _relabelled(
         self,
         label: Any,
         held: frozenset[str],
         current: Mapping[str, str | None],
         bound: frozenset[str] = frozenset(),
+        *,
+        labelled: Mapping[str, str | None] | None = None,
     ) -> None:
         """label the change the copy holds with ``label`` and ``current`` in place (:meth:`_relabel`): no apply, no
         publish; the listeners told once.
@@ -11704,13 +11814,15 @@ class CopyFollower:
         :ptype current: Mapping[str, str | None]
         :param bound: the scopes the pass held back for its bound, said as left for the next pass, never as a write's
         :ptype bound: frozenset[str]
+        :param labelled: each table's mark the label holds at (:meth:`_marks_labelled`); None for ``current``
+        :ptype labelled: Mapping[str, str | None] | None
         :return: nothing
         :rtype: None
         """
         assert self._applied_mark is not None  # noqa: S101 -- narrowed by the callers (a mark in self._stamps)
         self._current_marks = current
         # one assignment: a reader on another thread reads the old entry or the new, never half of one
-        self._stamp(self._applied_mark, label, self._current_marks)
+        self._stamp(self._applied_mark, label, self._current_marks, labelled)
         self._status.stamp = label
         self._status.relabelled += 1
         _RELABELS.inc()
@@ -11819,7 +11931,14 @@ class CopyFollower:
         await self._keep_left_out()
         self._staged_files = frozen()
         current = self._marks_current(self._staging_marks)
+        labelled = self._marks_labelled(label, self._staging_marks, current)
         moved = label != self._status.stamp or dict(current) != dict(self._current_marks)
+        stored = None if self._applied_mark is None else self._stamps.get(self._applied_mark)
+        if not moved and self._applied_mark is not None and stored is not None and dict(labelled) != dict(stored[2]):
+            # only where the label holds moved (keys of its held scopes heard and put back): kept on the change for the
+            # writer's per-scope readiness (``scope_standing``), nothing a reader's rows or label changed, so no
+            # listener is told and no relabel counted
+            self._stamp(self._applied_mark, stored[0], stored[1], labelled)
         # at INFO with the keys pending (local run 16, 2026-12-07: the copy applied nothing for its last 14 minutes,
         # and at DEBUG nothing said why or what it held)
         log.info(
@@ -11836,7 +11955,7 @@ class CopyFollower:
             },
         )
         if moved:
-            self._relabelled(label, held, current, bound)
+            self._relabelled(label, held, current, bound, labelled=labelled)
         else:
             self._say(FollowerPhase.FOLLOWING, _current_said(label, held | bound, self._files_left | bound))
             self._checkpoint_when_due(0, {}, {}, {})
@@ -16505,9 +16624,14 @@ class CopyFollower:
             if mark is None or not self._holds_applied(mark):
                 yield state, None, {}
             else:
-                stamp, marks = self._stamps.get(mark, (None, {}))
-                # each mark at the data the change holds, the walk's beside it for a checkpoint (HeldMarks' why)
-                yield state, stamp, HeldMarks(marks, self._registry.generation_marks, derived_whole=filled)
+                stamp, marks, labelled = self._stamps.get(mark, (None, {}, {}))
+                # each mark at the data the change holds, the walk's beside it for a checkpoint (HeldMarks' why), and
+                # where the label holds (``scope_standing``: what a writer judges each scope by)
+                yield (
+                    state,
+                    stamp,
+                    HeldMarks(marks, self._registry.generation_marks, derived_whole=filled, labelled=labelled),
+                )
         finally:
             await state.close()
 

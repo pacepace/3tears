@@ -37,7 +37,7 @@ from threetears.core.ddl.row_epoch import (
     row_versions,
     wall_clock_ms,
 )
-from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, run_marker_insert_sql
+from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, run_marker_insert_sql, run_markers_insert_sql
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
 from packages.core.tests.unit.ddl.versioned_store_support import held, store_of
@@ -286,9 +286,29 @@ def test_a_run_marker_casts_its_prefix_to_text_by_the_database() -> None:
     assert "to_char(" in run_marker_insert_sql(["timestamp with time zone"], 0)
 
 
+def test_a_delete_s_run_markers_are_one_statement_casting_each_prefix_as_the_one_marker_statement_does() -> None:
+    """Flips if the set-based statement casts a prefix's values to text any other way than the one-marker statement
+    (a read's probe would miss the marker), or writes a prefix named twice twice (the marker's key would refuse it)."""
+    assert run_markers_insert_sql(["text", "integer"], 0) == (
+        "INSERT INTO threetears_run_markers (table_name, scope, prefix, epoch) "
+        "SELECT $1::text, (marked.c0::text)::text, "
+        "array_to_string(ARRAY[(marked.c0::text)::text, (marked.c1::integer)::text], chr(31)), $2::bigint "
+        "FROM (SELECT DISTINCT * FROM unnest($3::text[], $4::integer[]) AS named(c0, c1)) AS marked"
+    )
+    assert run_markers_insert_sql(["text", "integer"], 0, stamped=True).endswith(
+        "$2::bigint, $5::bigint FROM (SELECT DISTINCT * FROM unnest($3::text[], $4::integer[]) AS named(c0, c1)) "
+        "AS marked"
+    )
+    assert "to_char(" in run_markers_insert_sql(["timestamp with time zone"], 0)
+
+
 async def test_a_whole_run_of_a_versioned_table_deleted_is_one_run_marker_a_prefix(now: int) -> None:
+    """Flips if the run markers of one delete are sent as more than one statement (prod 2026-12-20: 1,400 single-row
+    INSERTs outran the transaction's deadline), or the statement's rowcount (the distinct prefixes written, a prefix
+    named twice once) is not what the delete answers."""
     conn = held(MagicMock())
-    conn.execute = AsyncMock(return_value="INSERT 0 1")
+    # the database's answer to the one statement: two distinct prefixes of the three named
+    conn.execute = AsyncMock(return_value="INSERT 0 2")
     conn.fetchrow = AsyncMock(return_value={"whole": None, "reach": None, "guard": "g", "noted": None})
     store = store_of(_PROJECTIONS)
     async with CallerTransaction(conn):
@@ -306,10 +326,9 @@ async def test_a_whole_run_of_a_versioned_table_deleted_is_one_run_marker_a_pref
     assert _touches(conn) == [(now + 3, ["PA"])]
     statements = [call.args for call in conn.execute.await_args_list]
     inserts = [args for args in statements if args[0].startswith("INSERT INTO threetears_run_markers")]
-    assert [args[1:] for args in inserts] == [
-        ("ve_projections", now + 3, "PA", 7),
-        ("ve_projections", now + 3, "PA", 8),
-    ]
+    # ONE statement, one array a prefix column, the i-th of each one prefix; its DISTINCT writes the repeat once
+    assert [args[1:] for args in inserts] == [("ve_projections", now + 3, ["PA", "PA", "PA"], [7, 8, 7])]
+    assert inserts[0][0] == run_markers_insert_sql(["text", "integer"], 0)
     # nothing deleted, nothing marked: the run markers are the delete (no no-row DELETE, no prefix marks)
     assert [args[0] for args in statements if args[0].startswith("DELETE")] == []
     assert [args[0] for args in statements if "set_config" in args[0]] == []

@@ -14,6 +14,257 @@ log: `braveapi (access denied)`; an entry with no reason names the engine alone.
 engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
 ...". Hosts that match on the old wording must match on the new one; no code in this repo does.
 
+## v0.100.1 -- 2026-12-20
+
+### core: a recreate's key work runs on a thread
+
+**Fixed.** `DeltaRecreator`'s recreate from L3 names a record's keys, filters a file's keys under its clears and drops,
+de-duplicates a bracket's noted keys and matches the keys L3 no longer holds on a thread, never on the event loop.
+Nothing for a consumer to do.
+
+- core: the stall guard caught the recreate holding the loop 0.255 s on a loaded runner (the v0.100.0 release run,
+  which therefore published nothing); its work grows with the change's keys. v0.100.0 was tagged and never released:
+  0.100.1 is the first release of the 0.100 line.
+
+### core: a table's delta file starts saving at its last write
+
+**Changed.** `SchemaBackedCollection.save_rows`, `save_arrow`, `delete_rows`, `delete_arrow` and `delete_prefixes` take
+`last=True` for a table's last write in a caller's transaction, and `CallerTransaction.record_rows`, `record_arrow`,
+`record_deletes` and `record_prefixes` take it from them: once that write has enrolled and recorded its keys, the
+table's delta file starts saving in its worker while the write's request (and any later one of the transaction) is in
+flight, and `CallerTransaction` waits for it before the COMMIT. Any later write, enrolment or record of the table in
+the transaction raises `ValueError` before anything is sent. A table never so marked saves at the end, as before, under
+the transaction's one write id. Nothing for a consumer to do; a writer that knows its tables' last writes passes
+`last=True` on each to take the save off its commit's path.
+
+- core: a transaction whose COMMIT does not land (the body raised or was cancelled, a step before the COMMIT failed,
+  the database refused it) waits for every save it started and removes the files at once, in the save worker; a
+  commit whose reply was lost keeps its files for the sweep, as before (design-delta-save-overlaps-the-copy.md,
+  option (a) and question 3).
+- core: measured at 382 rows (the reports page-write budget), the save was about 3 ms of a 30 ms write, after every
+  request; it now starts before the write's copy request, so it runs beside it (the timing proof is the reports
+  budget test's, still to run).
+
+### core: an instant's text is spelled by a cast, never by Arrow's strftime
+
+**Fixed.** Every place 3tears writes an instant or a timestamp key as text (a stored instant, a respelled
+`timestamptz` column, a held key's hash text, the copy rail's text, a volume full's comparer) spells it with one cast
+in `threetears.core.arrow_keys`, the same text `pc.strftime` wrote, value for value. Nothing for a consumer to do: no
+stored text, key hash or file changes.
+
+- core: Arrow's `strftime` took 4.5 ms a call in a fork-server worker on macOS against 0.2 ms inline (Linux 0.3 ms
+  either way), so a 382-row delta file took 12 ms in a worker against 3 ms and a reports page write failed its 2x bar
+  on every Mac; the cast takes 0.04 ms in a worker. An enforcement test refuses a `strftime` in any source.
+
+### core: the virtual-time test loop answers thread work in the order it was asked
+
+**Changed.** `threetears.core.testing.VirtualTimeLoop` answers `asyncio.to_thread` and default-executor work on its next
+pass, every pending result in the order asked, rather than as each thread finishes on the real clock, and the clock
+stands while that work runs. Work awaited through a future no executor counts (a worker process's run) holds the clock
+by counting itself in `virtual_clock.holding`. A test on the loop now gets the same interleaving on any
+machine; nothing to change in a test that passed before.
+
+- core: the delta fold's rebuild schedule test read 11 or 14 statements for one table on one idle machine and failed
+  its bound on two loaded CI runners; its private copy of the loop is gone and it runs on this one.
+
+## v0.100.0 -- 2026-12-20
+
+### core: a keyset read on YugabyteDB steps down its key, and one pinned by equality asks its engine once
+
+**Changed.** On YugabyteDB, `keyset_pages`, `keyset_arrow_pages` and `keyset_scope_pages` page past a cursor one step
+at a time: the key columns past those the `where` pins, all but the last equal to the cursor's and the last past it,
+the step below taken when a page comes back short. On PostgreSQL a read whose `where` pins the key's lead compares only
+the columns past the pin. A read that steps asks its reader its engine once (`known_on_yugabyte`, kept per reader).
+**Added.** `first_rows=` on `keyset_arrow_pages` and `keyset_scope_pages`; `interfaces.keyed.page.seek_legs_at`, the
+one builder of a cursor's leg (a listing's legs and a keyset read's steps).
+
+- core: YugabyteDB sought the three-form cursor by its leading bound alone and filtered the rest, so each page read
+  its leading value's rows again from the start: a 100,000-row state read as 645,050 rows; a pinned 30,000-row state
+  as 495,261; stepped, 30,028 (2026-12-20). A consumer's test double of a reader with a `fetch` must answer
+  `SELECT version() AS v` (a version string; one carrying `-YB-` is YugabyteDB) for a keyset read that steps.
+
+### core: a rebuild sizes a split table's parts by its rows, and grows a part only as its sizes are confirmed
+
+**Added.** `RebuildConcurrency(part_rows=)` (default 200,000): about the rows a part of a split table reads.
+**Changed.** `DeltaFolds`' rebuild from L3 deals a split table's states in parts sized by the rows a state its ended
+parts read, at most twice the states those parts read, one state a part until one has ended; was a fixed 48 parts a
+table. Nothing for a consumer to do: the default is production's.
+
+- core: a fixed 48 parts cost a small table as many statements as a big one (the 2.0M-row speed test: ~1,000
+  statements against one stream's ~45, its 6 streams at 0.91-1.18x one stream's speed); by rows, 114 statements and
+  2.37x on PostgreSQL, 2.95x on YugabyteDB. The doubling cap: the first part to end is the smallest in flight, and one
+  small state ending first sized the next part at every state left (the boundary review of 2026-12-20).
+
+### core: a whole settle publishes each derived per-run table in its final parts
+
+**Changed.** `ApplyPlan` carries `settle_rules` and `ruled`: a whole settle sizes what it writes in its worker and cuts
+each derived per-run table by the rule that size names, so the regrow after its publish finds nothing to re-cut.
+Both default empty; nothing for a consumer to do.
+
+- core: on reports' prod roll (2026-12-20) the settle cut by the rules held before it and the next change re-cut 51
+  parts of three derived tables (31,208 rows, ~1 s and 126 MB a start).
+
+### core: one access point for a collection's scoped L2 key, and the walk's eviction deletes what the key holds
+
+**Changed.** Every read and write of a collection's scoped L2 key inside 3tears takes it from
+`BaseCollection._l2_access_key` (`AccessShapeAnswers` included), enforced by `test_scoped_l2_key_choke_point`.
+`delete_l2_entry` stays presence-gated and deletes unfenced after its probe. Nothing for a consumer to do; a subclass
+outside 3tears reading or writing `l2_key(...)` directly should move to the collection's own calls.
+
+- core: a fenced delete kept a seed read from L3 before the change's commit that landed between the probe and the
+  delete, stale until the key next changed; unfenced, the worst case is this pod's own fresh write made late until its
+  commit evicts again (the owner's ruling of 2026-12-20).
+
+### core: the writer's note lets go of a commit by the one per-scope rule, never by the table's own mark
+
+**Fixed.** `WriterDrops` prunes each noted commit, and `noted_why` says why one is kept, by `scope_standings` over the
+label's position (`WriterCopy.label_at`) and its held and withheld scopes, the rule `ready` and `standing` judge by: a
+commit whose every scope the rule stands caught up (or only withheld) at its token leaves the note; one past the label's
+position is `behind`; one at it with a scope held for a write in progress is `held`. `WriterCopy.applied` no longer
+judges any scope.
+
+- core: on reports' prod (2026-12-20, write 4310 after 4309's abandon) the table's mark stayed short of the head while
+  the dead write's changes waited in the scopes no later commit touched, so this writer's own later commits stayed noted
+  as behind for good, its loader waited on its own load and never planned the rescue of the rest (the owner's ruling of
+  2026-12-20: one per-scope rule, no second anywhere).
+
+### core: the writer says why each scope waits by the verdict its readiness answers by, and the label's position reads unpinned
+
+**Added.** `WriterDrops.standing(copy, scopes, replacing=)` answers a `WriterStanding`: each scope asked in exactly one of
+`ready` (`replacing` among them), `underived`, `behind`, `held`, `withheld`, `dead` and `noted`, judged by the one
+judgement `ready` answers by (same takeover head, same dead writes; nothing else read). `CopyFollower.labelled()` is each
+table's position the copy's label holds at now, with no pin: the pin's `HeldMarks.labelled`.
+
+- core: reports inferred each state's reason again against the live head (a second rule, said "behind" of a state
+  `ready` judged caught up), and its wait for the copy compared table marks alone, so a label move woke nothing (the
+  owner's ruling of 2026-12-20).
+
+### agent-tools: an operation's status says a refused run was refused, never that it succeeded
+
+**Added.** `RunEnded` (`succeeded`, `refused` or `failed`, with a `why`) and `OperationStatusTool(ended=)`: a callable
+reading the last run's result (as the answer carries it, the same whichever replica ran it) and answering a `RunEnded`,
+or None to say nothing. A run read as refused or failed is worded so with its why (`the last run was refused at ...`),
+the answer's `state` says `refused` or `failed`, and `last.ended` carries the ending. A reading that raises says the run
+failed, its outcome unread. Callers giving no `ended` answer as before, key for key.
+
+- agent-tools: on reports' prod (2026-12-20) every LSF load was refused (waiting for the writer's copy: not_ready on 51
+  states, 1,804 runs behind) while the load status read "Ready" and "the last run succeeded".
+
+### core: a dead write's removal of every scope makes every scope a dead write's
+
+**Changed.** After `WriterDrops.abandoned` lets go a removal spanning every scope (the empty prefix), `ready` and
+`name` refuse every scope to a load not replacing what it left, a scope ready before included, and let in the replacing
+load once the copy is caught up on it, as for a dead write's per-scope entries. A later commit of the writer's own
+touching a scope ends the hold there; a later removal of every scope ends it everywhere.
+
+- core: such a removal named no scope, so its scopes waited for the label's withheld alone (the per-scope rule's open case).
+
+### core: "caught up" is judged per scope by one rule the copy's label and its writer share
+
+**Added.** `scope_standing.scope_standings` (and `ScopeStandings`); `WriterCopy.labelled` and `WriterCopy.label_at`;
+`HeldMarks.labelled`. **Changed.** `WriterDrops.ready` judges each scope by the rule, never by the table's own mark,
+and refuses a scope a dead write still holds to a load not replacing what it left (a scope ready before included).
+
+- core: on reports' prod (2026-12-20) write 4309 was abandoned and 4310 committed 119 of its 560 scopes. The table's
+  mark waits for the whole table, the dead write's changes stayed held back until a later commit of each scope, and a
+  writer taking the lease judged every state behind by that mark, the replacing load that releases the withhold among
+  them: every load refused on all 51 states, 1,804 runs behind at 03:37Z. A scope is now caught up when the copy holds
+  every committed record of it up to the head (the label's position, `HeldMarks.labelled`, at or past the head, and
+  the scope not held by the label, or only withheld); a dead write's records do not count (the owner's ruling of
+  2026-12-20). The copy's status says such scopes are "withheld by a dead write", not "held by a write in progress".
+  Consumers judging a copy by its table mark (`WriterCopy.applied`) for readiness move to `label_at`.
+- core (tests): the label's position is tested in prod's held-by-file-name form too: a table whose only leftovers are
+  held delta files naming the dead write's states is labelled at its head while its own mark stays short; a file of
+  another state left beside them holds that state in the label, never judged caught up.
+
+### core: a writer's note lets a dead write's entries go by its write version
+
+**Changed.** `WriterDrops.abandoned(write_version)` takes the dead write's version (was its token list) and answers
+the tokens let go; `WriterDrops.committed(..., write_version=)` and `WriterDrops.removed(..., write_version=)` note each
+entry under its write's version.
+
+- core: a dead write's entries waited for the copy's label to call every scope they touched only withheld. On reports'
+  prod (2026-12-20, writes 4296 and 4309) the label kept the write's 368 scopes held after the close, the entries
+  never went, and the loader waited on its own last load until the lease moved. The abandon now drops every entry of
+  that write by its version at once, and a commit of it told later is not noted (the owner's ruling of 2026-12-20).
+
+## v0.99.0 -- 2026-12-19
+
+### core: a bulk delete returning its rows drops what it held off the loop
+
+**Added.** `CallerTransaction.restate_many(owned=)`: a dict the caller made for the call is kept, not copied.
+
+- core: a 33,786-key `delete_rows` on a collection whose messages carry columns dropped its plan (the bound keys,
+  the callers' keys under them, 34 statements' key arrays) on the loop as `delete_many_returning` returned, 1.5 ms in
+  one turn, then copied its restated rows and dropped its rows by key and enrollments in the next, 1.3 ms (a 10-core
+  Apple host); a CI runner timed 12.5 ms in one gap against its 8.8 ms bound. Each is now freed on a worker thread
+  taking turns with the loop (`emptied`), as are each statement's returned rows and the delete plan's groups; the
+  restated rows are handed to the transaction whole (`owned=True`). The longest loop turn after the last statement
+  is 0.2 ms, and the worst gap the process spent CPU in 1.5-1.7 ms (was 2.4-2.8 ms).
+
+### core, epoch: the merge rounds' boundary review: a version name is never given twice, a count bound, let-go scopes, `reads_data`
+
+**Added.** `SharedCopyBackend(merge_round_most=)` (16 by default); `BrokerGenerationSource.reads_data` and
+`EpochGenerationSource.reads_data`.
+
+- core: the copy's version count moved on only after a publish and the steps after it (its files counted, its result
+  closed). One of those raising, or a cancel landing during the publish's thread, gave the published name to the next
+  change, whose publish found that version there and kept it as it was: the change's rows lost, saying nothing. Every
+  publish of the copy (a change, its let-go, a landed part, a whole settle, a merge round) now takes its name before
+  it publishes (`_name_taken`); a publish that fails leaves a gap in the numbers, never a name used twice.
+- core: a merge round takes at most `merge_round_most` merges beside its byte bound, so many tiny merges due (a state
+  a table) never make one round, and a change queued behind it, wait for all of them. 16 is a judgement: about
+  0.8 s at the ~50 ms a merge measured.
+- core: `merge_scopes` takes the hooks' let-go publish's parts too (`Applied.let_go.parts`): a let-go rewriting a
+  state's per-run or held-runs parts makes that state looked at in the next round.
+- core, epoch: a generation source says whether it answers data heads for real (`reads_data`): a
+  `BrokerGenerationSource` only over a reader with `read_data`; an `EpochGenerationSource` always. A consumer checks
+  it as it starts (`LogHead`'s docstring: optional, not a protocol member).
+
+### core: a merge round reads the runs' times of the scopes a change touched alone
+
+**Added.** `SharedCopyBackend.merge_round(scopes=)`, `SharedCopyBackend.merge_scopes(applied)`, and
+the round's `left` / `run_rows` (attributes of `merge_round()`'s result).
+
+- core: each merge mapped every part of the copy's `RunTimes` table (reports' `lsf_held_runs`, ~31k rows by a
+  night's end) and asked the policy about every scope of every per-run table, for a change to one state. A policy's
+  merge due is a function of one scope's parts and runs, so the apply lane now hands each round the (table, scope)
+  pairs moved since its last round (`merge_scopes`: per-run parts and held-runs parts written or dropped) and the
+  round's own `left` (scopes its bound left due, scopes it did not look at, scopes whose parts it rewrote). The
+  round asks the policy about those alone and maps only their held-runs parts (a scope's own part, or its pack), by
+  the scope key. The lane's set is a frozenset replaced whole once a round publishes: a failed or cancelled round
+  keeps the pairs it was handed. The lane's first round looks at every scope once (a cold start).
+
+### core: a copy's merges publish a round at a time, one version for every merge due
+
+**Added.** `SharedCopyBackend.merge_round()` (its result's `version`, `merges`, `written_bytes`, `merged`; the result
+type is private), `SharedCopyBackend(merge_round_bytes=)` (64 MiB by default) and `LaneStatus.merge_rounds`.
+
+- core: the apply lane published each tier merge as a version of its own: one table's one scope, 10 run parts into 1.
+  On prod (2026-12-19, reports) that made 355 shared versions in 24 minutes, 9 a second at peaks, and the store held
+  6.84 of its 8 GiB while the superseded versions waited to be let go. The lane's merge turn now runs
+  `merge_round`: every merge due (re-cuts, scopes over the tier bound, the policy's tier merges of every table and
+  scope, packings, in the order a lone merge took them) in one worker job, published as one version that writes only
+  the merged parts and links every other part from its base. A round takes its first merge whatever it reads, then
+  more only while the held parts they read stay within `merge_round_bytes`, so a change queued behind a round waits
+  for one bounded round. `merge()` is a round of one, as before. `LaneStatus.merges` counts the merges (groups
+  merged), `merge_rounds` the versions.
+
+### core, epoch: a takeover judges its copy by the table's newest data record
+
+**Changed.** `LogHead` (``threetears.core.collections.writer_drops``) gains `current_data(table_name) -> str` and is
+runtime-checkable; a head handed to `WriterDrops` must have it. `EpochGenerationSource.current_data`,
+`EpochGenerationSource.read_data` / `EpochGenerationReader.read_data` and `BrokerGenerationSource.current_data` are new.
+
+- core: `WriterDrops` read the takeover head as the table's newest record of any kind (`current`), but a copy's mark is
+  its newest data record (`GenerationMarks.held_at`), which quiet-time cleanup's records never move. Once a quiet
+  table's newest record was cleanup's, every writer taking the lease judged every state behind for ever (prod
+  2026-12-19, lsf_county_projections: a history load stalled 8 hours, 35 states behind). It now reads `current_data`:
+  the table's newest record that is not cleanup's, from the same one keyed get a key `current` makes. A consumer that
+  compares a copy's mark with the head itself (reports' `CountyDrops`) calls `current_data` the same way.
+- core: `BrokerGenerationSource.current_data` refuses (`GenerationUnavailableError`) a reader with no `read_data`,
+  never answering the newest record in its place.
+
 ## v0.98.0 -- 2026-12-18
 
 ### tests: the timing guard refuses a seconds-scale bound tighter than the timeout on the work it timed
