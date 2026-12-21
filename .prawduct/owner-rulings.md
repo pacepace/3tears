@@ -930,3 +930,11 @@ with `--force` while `test_api_growth_requires_a_minor_bump` is red, and the bra
 It covers that one failure, the only one in the recorded run of the fixes (74,704 passed); any other red still stops the
 push, and a blocking finding is fixed first. The 0.98.0 bump stays the maintainer's (2026-10-19), and the owner tells them
 that #1447's required check waits on it.
+
+**2026-12-21 (eval backlog burn-down).** Offered a plan for the eval backlog, verified against evals/main a70ca5345:
+Wave 0 closes the issues already done there and comments what is left on the partly done ones; Wave 1 fixes what hurts
+Discodon production (#1343, #1501, #1608, #1257, #1328; #1604 waits for #1597); Wave 2 fixes the quick path's wrong
+numbers and exit codes (#1214, #1239, #1240, #1210, #1213, #1499, #1258, #1221, #1253); then flakes and the medium truth
+fixes. Asked (1) to close the six done issues and comment on the rest, (2) to build Waves 1 and 2 on branches off
+evals/main with parallel builders on a cheaper model, merged into evals/main by us, and (3) whether #1446 promotes
+`ClaimRecutRequest` and `ClaimRecutter` from provisional to host-contract, the owner: "Yes to all please".
