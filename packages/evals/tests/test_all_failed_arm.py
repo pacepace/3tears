@@ -788,6 +788,23 @@ class TestARunSummaryReadsCostAndLatencyTheSameWay:
         assert (cost.n, cost.mean, cost.n_no_turn) == (2, 0.002, 2)
         assert "left out: 2 refused or errored with no turn taken" in summary.render()
 
+    def test_a_run_that_did_not_complete_says_its_readings_cover_only_the_results_recorded_before_it_stopped(
+        self,
+    ) -> None:
+        summary = self._summary(_FLAKY)
+        finished = summary.render()
+        assert "readings below cover" not in finished, "a completed run's readings cover the whole run"
+        for status, when in (
+            ("failed", "recorded before it failed"),
+            ("cancelled", "recorded before it stopped"),
+            ("budget_stopped", "recorded before it stopped"),
+        ):
+            lines = summary.model_copy(update={"status": status}).render().splitlines()
+            said = f"  The readings below cover only the {summary.n_results} result(s) {when}"
+            assert said in lines
+            # The line sits above every reading it covers.
+            assert lines.index(said) < next(i for i, line in enumerate(lines) if f"{_TURN_COST}:" in line)
+
     def test_a_run_whose_every_result_was_faulted_says_so_not_that_it_failed(self) -> None:
         faulted = [_result("rigged", case, ms=10.0, cost=None, infra_error="cassette miss") for case in _CASES]
         summary = self._summary("rigged", {"rigged": faulted})

@@ -71,7 +71,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, compu
 
 from threetears.evals.analysis.agreement import InterJudgeDimension, InterJudgeTally
 from threetears.evals.analysis.confusion import ConfusionCount, LabelStatistics, confusion_matrix, label_statistics
-from threetears.evals.analysis.run_ending import RunEnding
+from threetears.evals.analysis.run_ending import RunEnding, stopped_short
 from threetears.evals.kernel.numbers import UNPRICED
 from threetears.evals.analysis.reporting import (
     ModelIdentityTally,
@@ -1388,6 +1388,9 @@ class EvalSummary(BaseModel):
     def render(self) -> str:
         """The summary as a few lines of text for a terminal: the served lines, in order, indented.
 
+        A run that did not complete (failed, cancelled, cost-capped, still running) prints its readings under a line
+        saying they cover only the results recorded before it stopped.
+
         The results line counts the failures and the rig's exclusions only when there are some, or a judge is in
         play; the spend-cap line prints only when a cap bounded the run, a judge ran, or any role reported
         spend — a first run of a free function is not handed the vocabulary of a rig it does not have.
@@ -1397,6 +1400,10 @@ class EvalSummary(BaseModel):
         lines = [self.headline, f"  {self.results_text}"]  # one line: the results line is counts
         # an operator's reason for a cancel is their own words, and can run over lines
         lines += [f"  {one_line(line)}" for line in (self.stopped_text, self.spend_cap_text) if line is not None]
+        # a run that did not finish read only the cells it finished: the lines below say so, once, in the one wording
+        if (short := stopped_short([self.ending])) is not None:
+            covers = short.covers(self.n_results)
+            lines.append(f"  {covers[0].upper()}{covers[1:]}")
         # one line: a measure's line is its declared name and its figures (_measure_line)
         lines += [f"  {measure.text}" for measure in self.measure_lines if measure.state != "not_carried"]
         if self.confusion:
