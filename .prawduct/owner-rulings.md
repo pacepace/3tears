@@ -1012,3 +1012,9 @@ evals line takes v0.98.0", and the line is still on 0.97.0. Chunk 04's verify-re
 (rev-20261218T223952Z-9404a1dd's fixes) therefore runs with `--force` past those two failures, and the Discodon tag `.32`
 follows. This is the session's reading of the two statements, not new owner words. Any other red still stops the commit
 and the tag.
+
+**2026-12-21 (.32 tagged past #1555).** The whole suite on the `.32` integration tree (1929a68a0, certificate d1bb5f0fe)
+had one red outside the 12-18 version-check ruling: #1555 (`test_rebuild_streams_speed_at_real_size`, 1.72x then 1.70x
+against its 2.0x margin, both on markpace-mbp). The `.31` to `.32` diff touches only evals, which that test does not run.
+#1549 failed once and passed when retaken. Asked whether `discodon-search-extract.32` may be tagged past #1555 on this
+tag only, the owner: "Yes please do". It covers that one red on this tag only.
