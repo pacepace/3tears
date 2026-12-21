@@ -13,6 +13,7 @@ both (#1214).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -21,6 +22,11 @@ import pytest
 from threetears.evals import Eval, Result
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
 from threetears.evals.quick import EXIT_OK
+
+NOTHING_GRADED = "none (no answer was graded)"
+
+#: A rate of zero as any surface would print it (``0%``, ``0.0%``, ``0 %``), never the tail of ``100%`` or ``10%``.
+ZERO_RATE = re.compile(r"(?<![\d.])0(?:\.0+)?\s?%")
 
 
 def _labelled(count: int) -> list[dict[str, Any]]:
@@ -87,3 +93,36 @@ async def test_the_page_lays_out_no_contrast_against_an_arm_that_answered_nothin
     assert "b worse than a" not in page and "regressed" not in page
     # Neither the lead's advice nor its evidence rests on the raises.
     assert "Advice:" not in page and "is 100 points behind" not in page
+
+
+# --- #1240: every reading of an arm that answered nothing is none, never 0% ---------------------------------------
+
+
+async def test_one_arm_that_graded_nothing_reads_none_on_the_verbose_print_and_the_page_never_0_percent() -> None:
+    result = await Eval(_labelled(3), raising, ["label"], k=1, name="solo").run(store=":memory:")
+
+    verbose = result.render(full=True)
+    page = campaign_report_markdown(result.page)
+    aspect = report_markdown(result.report)
+    for printed in (verbose, page, aspect):
+        assert ZERO_RATE.findall(printed) == [], [line for line in printed.splitlines() if ZERO_RATE.search(line)]
+    # The page's scorecard, its fold, its readings and its per-label table each read it, as the console does.
+    assert f"| solo | Pass rate | {NOTHING_GRADED} | — |" in page
+    assert f"| solo | Accuracy | {NOTHING_GRADED} | — |" in page
+    assert f"| solo | raising | Accuracy | {NOTHING_GRADED} | — |" in page
+    assert f"| Accuracy | {NOTHING_GRADED} | 3 |" in aspect
+    assert f"| p | ▸ raising | {NOTHING_GRADED} | {NOTHING_GRADED} | {NOTHING_GRADED} |" in aspect
+    assert f"Accuracy: {NOTHING_GRADED}" in verbose
+
+
+async def test_beside_an_arm_that_answered_the_silent_arm_reads_none_on_the_verbose_print_and_the_page() -> None:
+    result = await _two("b")
+
+    verbose = result.render(full=True)
+    page = campaign_report_markdown(result.page)
+    aspect = report_markdown(result.report)
+    # The control answered every case right: its 100% is the only rate printed, and no 0% is the silent arm's.
+    for printed in (verbose, page, aspect):
+        assert ZERO_RATE.findall(printed) == [], [line for line in printed.splitlines() if ZERO_RATE.search(line)]
+    assert "| not tested (no answer was graded) |" in page
+    assert f"| p | b | {NOTHING_GRADED} | {NOTHING_GRADED} | {NOTHING_GRADED} |" in aspect

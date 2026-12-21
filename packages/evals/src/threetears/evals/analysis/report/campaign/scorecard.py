@@ -104,6 +104,7 @@ from threetears.evals.analysis.report.model import (
 from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count, reads_answered
 from threetears.evals.analysis.cells import unread_arms
 from threetears.evals.analysis.report.verdict import (
+    NOTHING_GRADED,
     VerdictLine,
     answered_nothing,
     arms_tie_on_pass_rate,
@@ -639,8 +640,13 @@ def _change_matrix(
         if not on:
             continue
         bundle = reports[aspect.label].bundle
+        silent = answered_nothing(bundle)
         baselines = {arm: _baseline(row, rates) for arm, row in on.items()}
-        shown = _control_cell(list(on.values()), bundle, control, baselines, forms)
+        shown = (
+            _graded_nothing_cell()
+            if control in silent
+            else _control_cell(list(on.values()), bundle, control, baselines, forms)
+        )
         # Where the candidates' changes read different cases, the control's cell is its trials passed, and every
         # candidate names the baseline its own change is read from.
         uneven = len({(_rate_held(forms, level), cases) for level, cases in baselines.values()}) > 1
@@ -657,6 +663,8 @@ def _change_matrix(
             cells[_arm_column(arm)] = (
                 TableCell(value=None)
                 if row is None
+                else _graded_nothing_cell(compared=True)
+                if {arm, control} & silent
                 else _change_cell(row, campaign, readings, baselines[arm][0], forms, stated=uneven)
             )
         rows.append(cells)
@@ -1977,14 +1985,19 @@ def measure_blocks(
     for reading in shown_measures(readings):
         ruler = rulers.get(reading.measure)
         rate = reading.measure in rates
+        nothing = reading.arm in answered_nothing(reports[reading.aspect].bundle)
         values: dict[str, CellValue | TableCell] = {
             "aspect": names.cell(reading.aspect),
             "arm": reading.arm_label,
             "measure": _measure_words(reading, reports) + (_money_label(ruler) if ruler is not None else ""),
-            "value": _measured(reading, forms, rate=rate)
+            "value": NOTHING_GRADED
+            if nothing
+            else _measured(reading, forms, rate=rate)
             if ruler is None
             else _money_cell(forms, reading.measure, reading.value, None),
-            "interval": _measured_interval(forms, reading.measure, reading.interval)
+            "interval": None
+            if nothing
+            else _measured_interval(forms, reading.measure, reading.interval)
             if ruler is None
             else _money_interval(forms, reading.measure, reading.interval),
             "cases": forms.count_cell(reading.cases),
@@ -2185,6 +2198,13 @@ def _read_on(aspect: str, shown: Sequence[MeasureReading]) -> bool:
     return any(reading.aspect == aspect for reading in shown)
 
 
+def _graded_nothing_cell(*, compared: bool = False) -> TableCell:
+    """A cell of an arm that answered nothing (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`): its
+    reading is :data:`~threetears.evals.analysis.report.verdict.NOTHING_GRADED`, never 0%, as the console and the
+    aspect's page read it; a change against it (``compared``) is not tested, for that reason."""
+    return TableCell(value="not tested (no answer was graded)" if compared else NOTHING_GRADED)
+
+
 def _measure_cell(
     found: Sequence[MeasureReading],
     forms: PageForms,
@@ -2200,6 +2220,8 @@ def _measure_cell(
     and a marked dash where it was read under several test setups, whose figures the fold holds."""
     if not found:
         return TableCell(value=None)
+    if bundle is not None and found[0].arm in answered_nothing(bundle):
+        return _graded_nothing_cell()
     if len(found) > 1:
         return TableCell(value=None, flag="split by setup")
     (reading,) = found
