@@ -36,6 +36,15 @@ packages (bumped in lock-step).
   takes time linear in the documents written (#1608).
 - Archiving or unarchiving a template through `update_template` no longer stamps `updated_at` (#1221), so its earlier
   runs can still be re-judged and keep their intent and their judges' criteria.
+- An eval in which one arm's runner raised on every case no longer fails the gate or exits 4 on that arm (#1239). Its
+  contrasts are not tested, with the reason (it failed on every case without answering, so no answer was graded); the
+  page lays out no contrast against it and says why, and the lead gives no advice or evidence from it.
+- An arm that had no answer graded reads `none (no answer was graded)` on every table of the report page and in
+  `--verbose`, as the console already did, never 0% (#1240): the scorecard and its measure-by-measure fold, the
+  readings, by-stratum and per-label tables, and the comparison's change cell, which reads not tested.
+- A one-arm eval is gated on any bar registered for it: missing the bar exits 4, naming the bar (#1214). With no bar,
+  one arm is still not gated; `python -m threetears.evals --help` and the exit-code tables now say that exit 0 then
+  holds even with failed or ungraded cases, which the first line counts.
 - A one-arm pass-rate cell names the cases it counts: `100% (7 of 7 graded, 3 not graded)` (#1210). A fully graded
   arm's cell is unchanged.
 - A run that failed, was cancelled or was stopped by its budget prints a line above its readings saying they cover

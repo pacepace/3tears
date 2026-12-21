@@ -17,8 +17,9 @@ your app, never its end users. The terms are those of [Concepts](concepts.md).
 
 Each eval runs into its default store (`.evals/evals.sqlite` under the directory you run from, in a scope named after
 the eval), prints its result quietly (`--verbose` prints it whole), and writes its report to `.evals/reports/<name>/`.
-The exit code is the worst of the evals' (the [table below](#exit-codes)): `4` when a comparison's gate failed, so a
-CI step that runs a comparison file fails on a regression, a breach, or a guardrail not shown held. Any other first
+The exit code is the worst of the evals' (the [table below](#exit-codes)): `4` when a comparison's gate failed or one
+arm missed a bar registered for it, so a CI step that runs an eval file fails on a regression, a breach, a guardrail
+not shown held, or a missed bar. Any other first
 argument is a host command ([below](#the-host-commands)).
 
 ## Keep your runs, and read them back
