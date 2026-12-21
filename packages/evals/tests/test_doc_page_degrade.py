@@ -31,6 +31,7 @@ from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.doc_page.model import DocPage
+from threetears.evals.analysis.report.doc_page.store import doc_verdicts_and_page
 from threetears.evals.analysis.report.doc_page.text import doc_page_text
 from threetears.evals.analysis.report.doc_page.words import (
     DEGRADED_BLOCK,
@@ -191,3 +192,13 @@ def test_a_stored_document_of_another_version_is_refused_by_its_version_before_i
                 "created_by": "tester",
             }
         )
+
+
+def test_a_scoreboard_bars_block_over_an_unknown_figure_is_a_verdict_at_its_block_not_an_error() -> None:
+    """#1258: the check runs before the strict build, so the figure no scoreboard holds ends in a verdict."""
+    doc = _planted(_first_block(query={"source": "scoreboard", "measures": ["no_such_figure"], "transform": "none"}))
+
+    verdicts, page = doc_verdicts_and_page(doc, _input())
+
+    assert page is None
+    assert any(verdict.path.startswith("claims[0].evidence[0]") for verdict in verdicts), verdicts

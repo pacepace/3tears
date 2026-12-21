@@ -87,6 +87,9 @@ _REFUSED_UNDER: Final[tuple[tuple[str, InvariantNumber], ...]] = (
     ("claims[", 2),
 )
 
+#: The invariant a block's refusal is reported under (:func:`check_report_doc`'s block verdicts).
+_BLOCK_INVARIANT: Final[InvariantNumber] = 2
+
 #: What a strict build's refusal is mended with.
 _BUILD_REMEDY = (
     "the page cannot be drawn as written: block_render draws a block as the page will and figure_keys_check reads a "
@@ -125,10 +128,15 @@ def doc_verdicts_and_page(
     :return: The verdicts, as :func:`doc_verdicts` returns them, and the strict page, or ``None`` where it does not
         build (its refusal is then the last verdict).
     """
+    # The check runs first: only it refuses a chart the page cannot draw (a scoreboard figure that does not exist), and
+    # the build would raise on one instead of answering. A document with a block verdict has no page to build.
+    checked = check_report_doc(doc, report_input)
+    if any(verdict.invariant == _BLOCK_INVARIANT for verdict in checked):
+        return checked, None
     try:
         page = build(doc, report_input, strict=True, findings=findings, made=made)
     except UnresolvableReference as refused:
-        return [*check_report_doc(doc, report_input), _refusal(str(refused))], None
+        return [*checked, _refusal(str(refused))], None
     return check_report_doc(doc, report_input, above_appendix_text=above_appendix_text(page)), page
 
 
