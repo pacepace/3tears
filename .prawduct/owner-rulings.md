@@ -968,3 +968,10 @@ moves its pin past d1bb5f0fe. The `spend_by_mode` units read rode along at Disco
 units of an attempt a row is written over (a core schema minor on `EvalResult`), the owner said no for now. Discodon
 reads `SpendByMode.attempts_units_unknown` and discloses it in its allowance's refusal; a Discodon backlog item tracks
 revisiting it.
+
+**2026-12-21 (the search-billing verify pass runs past the version checks, under the 2026-12-18 ruling).** Applied,
+not asked again: the whole run of the base tree (evals/search-billing-base with the Critic's fixes, a70ca5345 + the
+change) is 74,692 passed in the default suite, and the release suite fails only
+`test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads`, the two
+the 2026-12-18 ruling covers. The recorder refuses that run as evidence, so verify-resolutions of
+rev-20261221T153902Z-130e42a7 runs with `--force` under the ruling; any other red still stops the merge.
