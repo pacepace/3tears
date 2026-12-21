@@ -944,3 +944,8 @@ evals/main with parallel builders on a cheaper model, merged into evals/main by 
 (`test_the_file_door_exits_1_only_where_no_arm_had_an_answer_graded`) pinned and #1239 left open (0 or 1), since #1209
 item 5 names exit 0 there a CI trap, the owner: "Yes 1". Exit 1 now means a run did not complete or an arm had no
 answer graded; that test changes with the rule.
+
+**2026-12-21 (#1485 part 1 stays in the burn-down).** Asked whether #1485 part 1 (`campaign_disposition` replies with
+the disposition the call recorded, not the last one the campaign holds), which rode chunk 04 with #1501 outside the
+approved waves, stays in the merge into evals/main, the owner: "Yep keep". Part 2 (conditional writes across
+processes) stays open.

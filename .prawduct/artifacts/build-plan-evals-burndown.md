@@ -26,7 +26,7 @@ Inferred, for the boundary review to show the owner:
   CONFIRMED: the owner's "Yes to all" (2026-12-21) answered the promotion; api/surface.json gains their signatures
   only, as provisional names record none.
 - #1485 part 1 rides chunk 04 because it is the same function as #1501 (the disposition returned and matched by arm).
-  PUT TO THE OWNER at the boundary (not in the approved waves); after review it is `record_arm_disposition` returning
+  CONFIRMED by the owner 2026-12-21 ("Yep keep", owner-rulings.md); after review it is `record_arm_disposition` returning
   the disposition it recorded, which `campaign_disposition` replies with.
 
 Decided mid-build (each recorded where it landed):
