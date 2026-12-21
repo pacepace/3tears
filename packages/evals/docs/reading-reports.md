@@ -766,7 +766,7 @@ that adopts the aspects it keeps.
 ## Excluded trials by cause
 
 A trial is left out of an arm's measures for one of five causes (`trial_exclusion`): `model_unserved`, the provider
-does not serve the model the call named; `cost_cap`, the run's cost cap had too little left to judge it, which leaves
+does not serve the model the call named; `cost_cap`, the run's cost cap set its judging aside (the stop line says why), which leaves
 it out of the judged readings only ([below](#a-run-a-ceiling-stopped)); `infra`, the harness faulted
 it or the provider declined one of its calls (a 429 that is not a spent quota, or a 529 overloaded or 503
 unavailable, which says nothing about the model: it needs no fix, only a rerun once the provider can serve it, and the

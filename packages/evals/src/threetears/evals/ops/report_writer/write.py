@@ -50,16 +50,20 @@ from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.checks import DocVerdict
-from threetears.evals.analysis.report.doc_page.store import doc_verdicts, generation_record, made_line, store_report_doc
+from threetears.evals.analysis.report.doc_page.store import (
+    doc_verdicts,
+    generation_record,
+    made_line,
+    store_report_doc,
+    stored_sessions,
+)
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.analyst_gap import EvalAnalystGap
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.report_doc import (
     EvalReportDoc,
-    EvalReportSession,
     ReportDoc,
     new_report_doc_id,
-    report_session_id,
 )
 from threetears.evals.ops.analyst import report_snapshot_freeze, snapshot_input
 from threetears.evals.ops.host import OpsHost
@@ -336,21 +340,9 @@ async def _keep_sessions(
     if not sessions:
         return unstored
     attempt_id = new_report_doc_id()
-    entries: Mapping[str, Mapping[str, Any]] = generation_record(report_doc_id=attempt_id, **written)["sessions"]
     eval_host = host.eval_host
     try:
-        kept = [
-            EvalReportSession(
-                id=report_session_id(attempt_id, name),
-                scope_id=scope_id,
-                report_doc_id=attempt_id,
-                name=name,
-                digest=entries[name]["digest"],
-                turns=entries[name]["turns"],
-                session=dict(session),
-            )
-            for name, session in sessions.items()
-        ]
+        kept = stored_sessions(attempt_id, scope_id, generation_record(report_doc_id=attempt_id, **written), sessions)
         await run_blocking(
             eval_host.blocking_executor, eval_host.storage.save_report_sessions, attempt_id, scope_id, kept
         )

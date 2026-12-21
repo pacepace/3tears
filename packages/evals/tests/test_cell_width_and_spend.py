@@ -45,6 +45,7 @@ from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
 from packages.evals.tests.fixtures.toyhost.product import ExtractionRequest
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_run, toyhost_template, toyhost_test_cases
 from packages.evals.tests.scripted_table import FakeCellSink, ScriptedResponse, ScriptedTable, actor
+from threetears.evals.analysis.report.verdict import LOSS_CAUSE_WORDS
 from threetears.evals.analysis.summary import (
     NOT_JUDGED_LINE,
     CaseOutcome,
@@ -884,6 +885,8 @@ async def test_a_judging_refused_because_a_recorded_result_was_unpriced_states_n
     # No other line says the cap had too little left where the refusal was for a result it could not price.
     assert "too little left" not in read, read
     assert "too little left" not in NOT_JUDGED_LINE
+    # Nor does the report page's lost-trial table, which counts the set-aside cell under the cost cap.
+    assert "too little left" not in LOSS_CAUSE_WORDS["cost_cap"].words
 
 
 async def test_the_record_keeps_the_first_refusal_and_each_later_one_is_logged_with_its_own_hold(
@@ -1233,7 +1236,7 @@ async def test_a_run_another_stop_ended_keeps_the_caps_count_of_the_cells_it_set
     assert sum(result.judging_set_aside for result in results) == 1
     (stop,) = stopped.stops
     assert (stop.currency, stop.cells_not_judged) == ("cost_usd", 1)
-    assert "the cost cap had too little left to judge 1 cell(s)" in str(stopped)
+    assert "the cost cap set the judging of 1 cell(s) aside" in str(stopped)
 
 
 @dataclass(frozen=True)

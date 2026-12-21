@@ -227,7 +227,7 @@ async def test_an_exhausted_run_carrying_the_caps_record_reads_what_gave_out_fir
     )
     refusal = (
         "eval run stopped: the provider account refused a candidate call after 1/2 results ($0.5 spent) — refused; "
-        "beside it, the cost cap had too little left to judge 1 cell(s), which a re-judge takes up"
+        "beside it, the cost cap set the judging of 1 cell(s) aside, which a re-judge takes up"
     )
     update = {
         "status": "exhausted",

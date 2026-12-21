@@ -1242,3 +1242,44 @@ async def test_a_store_that_fails_after_the_run_raises_with_the_runs_record_on_i
     assert kept.generation["tally"]["total"]["turns"] == 4
     assert set(kept.generation["sessions"]) == {"analyst", "editor-1"}
     assert [review["total"] for review in kept.generation["reviews"]] == [13]
+
+
+async def test_a_write_whose_sessions_the_store_refuses_says_so_on_its_result_and_keeps_them_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = off_loop(seeded_host)
+
+    def refuse(report_doc_id: str, scope_id: str, sessions: Any) -> None:
+        raise StorageError("the store is read-only")
+
+    monkeypatch.setattr(host.eval_host.storage, "save_report_sessions", refuse)
+    model = FakeTurnModel(analyst=analyst(), editor_1=editor(ConnectionError("the provider refused the connection")))
+
+    result = await written(model, host=host)
+
+    assert result.ending == "failed"
+    assert result.sessions_attempt_id is not None
+    refused = result.sessions_not_stored
+    assert refused is not None and refused.startswith("StorageError: the store is read-only"), refused
+    # Nothing is stored under the attempt, and what the paid turns did still rides on the result.
+    assert off_loop(host.eval_host.storage.load_report_sessions, result.sessions_attempt_id, CALLER.scope_id) == {}
+    assert set(result.outcome.sessions) == {"analyst", "editor-1"}
+
+
+def test_an_attempt_stores_only_sessions_that_name_it_and_its_scope() -> None:
+    host = off_loop(seeded_host)
+    attempt, scope = new_report_doc_id(), CALLER.scope_id
+    other = new_report_doc_id()
+    session = EvalReportSession(
+        id=report_session_id(other, "analyst"),
+        scope_id=scope,
+        report_doc_id=other,
+        name="analyst",
+        digest=None,
+        turns=1,
+        session={"messages": []},
+    )
+
+    with pytest.raises(ValueError, match=f"attempt {attempt} in scope {scope} is stored with its own sessions only"):
+        host.eval_host.storage.save_report_sessions(attempt, scope, [session])
+    assert host.eval_host.storage.load_report_sessions(other, scope) == {}

@@ -1606,7 +1606,7 @@ def record_arm_disposition(
     made_by: Maker | None = None,
     model: str | None = None,
     on_behalf_of: str | None = None,
-) -> EvalCampaign:
+) -> ArmDisposition:
     """Record what was decided about one arm of a campaign: advanced, not advanced or stopped, why, and who decided.
 
     A screen ends with a decision about each arm, not one winner, and this records one: it never removes the arm,
@@ -1631,7 +1631,9 @@ def record_arm_disposition(
         :func:`~threetears.evals.ops.campaign_disposition`, which asks the host first.
     :param model: The model that decided, by id; set exactly when ``made_by`` is ``model``.
     :param on_behalf_of: Who a model decided for; a model's decision only.
-    :return: The campaign as persisted, holding the disposition.
+    :return: The disposition this call recorded, as stored on the campaign (its arm resolved to the stored label and
+        variant key, its text as the model holds it). It is returned rather than found again on the campaign, where a
+        later writer may already have replaced it.
     :raises NotFoundError: No campaign with that id in the scope, or no analysis ``analysis_id`` in it.
     :raises ValidationFailedError: The arm is none of the campaign's; the reason is blank; a model is named on what no
         model decided, or a model's decision names none; the analysis is another campaign's, archived, not the
@@ -1660,7 +1662,8 @@ def record_arm_disposition(
         raise ValidationFailedError(
             str(invalid), remedy="say why the arm was decided so, and on what figure"
         ) from invalid
-    return _save_disposition(host.storage, campaign, recorded)
+    _save_disposition(host.storage, campaign, recorded)
+    return recorded
 
 
 def _reported_analysis(storage: AnalysisStore, campaign_id: str, scope_id: str, analysis_id: str) -> EvalAnalysis:
@@ -1719,7 +1722,7 @@ def _unchanged_since(storage: EvalStorage, read: EvalCampaign, *, what: str) -> 
 
 
 @serialized_campaign_write
-def _save_disposition(storage: EvalStorage, read: EvalCampaign, disposition: ArmDisposition) -> EvalCampaign:
+def _save_disposition(storage: EvalStorage, read: EvalCampaign, disposition: ArmDisposition) -> None:
     """Write ``disposition`` onto the campaign ``read`` was, replacing its arm's earlier one and keeping every other
     arm's, refusing when the campaign has changed since: the disposition was read against its readings then.
 
@@ -1736,7 +1739,6 @@ def _save_disposition(storage: EvalStorage, read: EvalCampaign, disposition: Arm
         disposition.variant_key,
         disposition.disposition,
     )
-    return _load_campaign(storage, read.id, read.scope_id)
 
 
 # ---------------------------------------------------------------------------

@@ -23,7 +23,18 @@ Out of scope: #1604 (builds on #1587's code, not yet on evals/main), Wave 3 (fla
 
 Inferred, for the boundary review to show the owner:
 - #1446's promotion moves `ClaimRecutRequest` and `ClaimRecutter` to the host-contract tier with no shape change.
+  CONFIRMED: the owner's "Yes to all" (2026-12-21) answered the promotion; api/surface.json gains their signatures
+  only, as provisional names record none.
 - #1485 part 1 rides chunk 04 because it is the same function as #1501 (the disposition returned and matched by arm).
+  PUT TO THE OWNER at the boundary (not in the approved waves); after review it is `record_arm_disposition` returning
+  the disposition it recorded, which `campaign_disposition` replies with.
+
+Decided mid-build (each recorded where it landed):
+- `EvalStorage.save_report_sessions` and `ReportWritten.sessions_attempt_id` / `sessions_not_stored` (#1257): the store
+  already owns session writes; surface.json lists classes, not methods.
+- An arm that had no answer graded exits 1 (owner ruling 2026-12-21, "Yes 1").
+- #1499's set-aside wording names no cause; the stop line gives it, and the report page's cost-cap words follow.
+- An arm that answered nothing is decided once, in the bundle's comparisons, not per page site (review R-6).
 
 ## Seams (one owner each)
 

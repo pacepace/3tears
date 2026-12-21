@@ -26,8 +26,8 @@ packages (bumped in lock-step).
   connection is, and is recorded as a transport failure (#1343). It used to end the job as `provider_refused` 502.
 - `campaign_disposition` and `campaign_call` accept an arm by the label its page prints, the label it is stored under,
   or its variant key, and a refusal lists every arm's page label beside its variant key (#1501).
-  `campaign_disposition` returns the disposition recorded for the arm just named (#1485); it returned the last one the
-  campaign held.
+  `campaign_disposition` returns the disposition this call recorded (#1485); it returned the last one the campaign
+  held.
 - `ClaimRecutRequest` and `ClaimRecutter` are host-contract names, with no change of shape (#1446).
 - Direct Anthropic calls to `claude-fable-5-2` and `claude-mythos-5-2` are priced at Anthropic's published rates
   ($8 input and $40 output per million tokens, cache reads $0.20), read 2026-12-21 (#1253). Calls priced from the
@@ -52,7 +52,8 @@ packages (bumped in lock-step).
 - A run that failed, was cancelled or was stopped by its budget prints a line above its readings saying they cover
   only the results recorded before it stopped (#1213).
 - A cost-cap set-aside no longer reads "too little left" whatever the cause (#1499). The results line, the per-case
-  line and the stored judge error say the cap set the judging aside, and the stop line gives the cause.
+  line, the stored judge error, the result's judging condition and the report page's lost-trial words say the cap set
+  the judging aside, and the stop line gives the cause.
 
 ### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
 

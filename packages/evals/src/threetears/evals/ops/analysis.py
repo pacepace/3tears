@@ -1462,7 +1462,7 @@ def campaign_disposition(
             ),
             refused_remedy="record the disposition as a caller the host attests for that person, or as a model's",
         )
-    campaign = record_arm_disposition(
+    recorded = record_arm_disposition(
         host,
         campaign_id,
         scope_id,
@@ -1475,32 +1475,7 @@ def campaign_disposition(
         model=model,
         on_behalf_of=on_behalf_of,
     )
-    # Not the last one held: another writer may have recorded another arm's since. The one this call recorded is the
-    # arm's own, carrying this call's decision, reason and decider, and named by the key or label the caller gave when
-    # that names it.
-    mine = [
-        each
-        for each in campaign.dispositions
-        if (
-            each.disposition,
-            each.reason,
-            each.decided_by,
-            each.analysis_id,
-            each.made_by,
-            each.model,
-            each.on_behalf_of,
-        )
-        == (disposition, reason.strip(), decided_by, analysis_id, made_by, model, on_behalf_of)
-    ]
-    named = [each for each in mine if arm in (each.variant_key, each.arm)]
-    held = named or mine
-    if not held:
-        raise ConflictError(
-            f"campaign {campaign_id} holds no disposition for the arm just recorded",
-            remedy="read the campaign again: another writer replaced it",
-        )
-    recorded = max(held, key=lambda each: each.decided_at)
-    return ArmDispositionLine(campaign_id=campaign.id, disposition=recorded)
+    return ArmDispositionLine(campaign_id=campaign_id, disposition=recorded)
 
 
 def campaign_archive(host: EvalHost, campaign_id: str, scope_id: str, *, archived: bool) -> CampaignLine:
