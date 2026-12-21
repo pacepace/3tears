@@ -33,7 +33,7 @@ GitHub's shared runner, and a serial `check` that stops at the unit verdict befo
 - The YugabyteDB suites run on the pool at the boundary: nightly over `develop` and `evals/main`, and on pull
   requests into `develop` or `main`, reported (not a required status: GitHub's runners have no YugabyteDB to fall
   back to when the pool is unreachable).
-- No suite retries a failed test (owner ruling 2026-12-21, which withdraws the retry of 2026-12-15). The 21% flake is fixed at its
+- The unit suite retries no failed test (owner ruling 2026-12-21, which withdraws the retry of 2026-12-15). The 21% flake is fixed at its
   cause on the evals line, where its test lives (not applicable on develop, owner ruling 2026-12-15, test speed to
   develop); each other flake in testament's report gets a backlog item.
 - CI's integration job is green on a clean tree: its two always-red tests are fixed or moved to where they can hold.

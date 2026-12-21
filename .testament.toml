@@ -82,7 +82,7 @@ command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loo
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
 
-# No `[suites.default.retry]` here, and no `--retry-failed` in a script: a test that fails some of the time is telling
+# No `[suites.default.retry]` here: a test that fails some of the time is telling
 # of a race or a timing fault, in the test or in the code, and a pass on a second try would record it green. It is
 # fixed at its cause (`testament report --suite default` ranks them).
 
