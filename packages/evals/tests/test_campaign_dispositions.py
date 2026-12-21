@@ -446,3 +446,26 @@ async def test_an_arm_is_named_by_the_label_its_page_prints_and_a_refusal_lists_
     done = await _dispose(host, campaign_id, printed, "advanced")
     assert not done.is_error, done.text
     assert [each.variant_key for each in _stored(host, campaign_id).dispositions] == [arm.variant_key]
+
+
+async def test_the_reply_is_the_disposition_recorded_for_the_arm_not_the_last_one_held() -> None:
+    fixture = off_loop(ops_fixture)
+    host = _host(fixture)
+    campaign_id = fixture.campaign.id
+    first, second = _arm_labels(host, campaign_id)
+    await _dispose(host, campaign_id, second, "stopped", disposition_reason="Other arm, held last.")
+    stored = _stored(host, campaign_id)
+    # Another writer's record of the second arm lands after ours: a reply taken by position would name it.
+    real = host.eval_host.storage.load_campaign
+
+    def late(campaign_id_: str, scope_id: str) -> EvalCampaign | None:
+        campaign = real(campaign_id_, scope_id)
+        if campaign is None or len(campaign.dispositions) != 2:
+            return campaign
+        return campaign.model_copy(update={"dispositions": list(reversed(campaign.dispositions))})
+
+    host.eval_host.storage.load_campaign = late  # type: ignore[method-assign]
+    outcome = await _dispose(host, campaign_id, first, "advanced")
+    assert not outcome.is_error, outcome.text
+    assert first in outcome.text and "advanced" in outcome.text, outcome.text
+    assert stored.dispositions[0].arm == second
