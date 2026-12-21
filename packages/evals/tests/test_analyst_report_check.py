@@ -566,7 +566,10 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when campaign_export came to read a page's documents alone (#1328): its help says a page
 #: call reads the closure's links and its own page's documents, so a page holds at most the host's ceiling and one
 #: document past it is refused, where a closure past it was. Nothing else it serves moved.
-_EVALS_BYTES = "999122c227e8fcc5315f33bd3d75b557b19ec4504e3e1794fbeecfd27dad991a"
+#: The evals tool moved again when an estimate came to carry the launch's spend mode and what its kind disclosed (#1618):
+#: launch_estimate's help page lists ``spend_mode`` and ``notices`` among what it returns. Diffed against the text served
+#: before: nothing else moved.
+_EVALS_BYTES = "538f6e57a849d0df313966208d23a451391b5f50a3c1a6a8d5125a13527b9334"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
