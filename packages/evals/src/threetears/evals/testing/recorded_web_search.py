@@ -20,8 +20,9 @@ recorded ``apparatus_failed`` naming the search, and the run fails with it, as a
 replayed (:attr:`~threetears.evals.schema.WebSearchResult.replayed`), and a grade it decided is stored as replayed
 (:attr:`~threetears.evals.schema.ClaimGrade.web_replayed`): no live search of this run stands behind it. A repeat of a
 query this port itself searched live is not: the run that searched it grades on its own live answer. An answer the
-recording serves, replayed or repeated, reports it cost nothing (``usd`` 0.0), which is what it is billed at whatever
-rate the run declares; replaying, :meth:`RecordedWebSearch.price_ceiling` is ``0.0``.
+recording serves, replayed or repeated, reports it cost nothing (``usd`` 0.0) and that it sent no search
+(:attr:`~threetears.evals.schema.WebSearchResult.searched` False), so it is billed nothing whatever rate the run
+declares, as a call of the port and no ``query`` unit; replaying, :meth:`RecordedWebSearch.price_ceiling` is ``0.0``.
 
 Line format 1: ``{"format": 1, "identity": str, "query": str, "pages": [{"url", "title", "text", "snippet_only"}]}``.
 """
@@ -157,7 +158,7 @@ class RecordedWebSearch:
         with self._lock:
             held = self._recorded.get(query)
         if held is not None:
-            return WebSearchResult(pages=held, usd=0.0, replayed=query in self._earlier)
+            return WebSearchResult(pages=held, usd=0.0, replayed=query in self._earlier, searched=False)
         if self._inner is None:
             raise RecordingRefused(
                 self._path, f"it holds no search {query!r} for the web search {self.identity!r}", self._remedy

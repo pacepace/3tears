@@ -57,22 +57,37 @@ class WebSearchResult:
         search is billed at a rate the run declares, else at the port's ``price_ceiling``.
     :ivar replayed: The results came from a recording, not a live search: the grades they decide are marked
         replayed, so a check that needs a live search over them is not made.
+    :ivar searched: Answering sent a search to a search engine. False for an answer served without one: a cache hit,
+        a recording's answer, a repeat of a query the port already searched. It is billed as a call of the port and
+        no ``query`` unit, at what the result reports it cost, else nothing, so a run's ``query`` units count the
+        searches really made. Left unset it reads ``not replayed``; once built it is always a bool. Independent of
+        ``replayed``, which says whether a live search of this run stands behind the grade: a port answering a query
+        this run already searched live answers ``replayed=False, searched=False``.
     """
 
     pages: tuple[WebPage, ...]
     usd: float | None = None
     replayed: bool = False
+    searched: bool | None = None
 
     def __post_init__(self) -> None:
-        """Refuse results that are not pages, a cost that is no amount, or a flag that is not a bool.
+        """Refuse results that are not pages, a cost that is no amount, or a flag that is not a bool; settle
+        ``searched`` when the port left it unset.
 
-        :raises TypeError: ``pages`` is not a tuple of :class:`WebPage`, or ``replayed`` is not a bool.
-        :raises ValueError: ``usd`` is negative or not finite.
+        :raises TypeError: ``pages`` is not a tuple of :class:`WebPage`, or ``replayed`` or ``searched`` is not a
+            bool.
+        :raises ValueError: ``usd`` is negative or not finite, or the result says it was both replayed and searched.
         """
         if not isinstance(self.pages, tuple) or not all(isinstance(page, WebPage) for page in self.pages):
             raise TypeError("a search result's pages are a tuple of WebPage")
         if not isinstance(self.replayed, bool):
             raise TypeError(f"a search result's replayed is a bool, and this one's is {type(self.replayed)}")
+        if self.searched is None:
+            object.__setattr__(self, "searched", not self.replayed)
+        elif not isinstance(self.searched, bool):
+            raise TypeError(f"a search result's searched is a bool or None, and this one's is {type(self.searched)}")
+        elif self.searched and self.replayed:
+            raise ValueError("a search result a recording served sent no search: replayed=True with searched=True")
         usd = self.usd
         if usd is not None and (
             isinstance(usd, bool) or not isinstance(usd, int | float) or not math.isfinite(usd) or usd < 0
@@ -101,7 +116,9 @@ class WebSearch(Protocol):
     budget's ``results_per_query`` of them.
 
     A port that serves recorded results rather than searching says so on each result
-    (:attr:`WebSearchResult.replayed`), as :class:`~threetears.evals.testing.RecordedWebSearch` does in replay.
+    (:attr:`WebSearchResult.replayed`), as :class:`~threetears.evals.testing.RecordedWebSearch` does in replay. A port
+    that answers without sending a search (a cache hit, a repeat) says that too (:attr:`WebSearchResult.searched`
+    False), so the run's ``query`` units count only the searches really made.
 
     ``search`` must be safe to call concurrently on one instance: a run's cells may search at once.
     """

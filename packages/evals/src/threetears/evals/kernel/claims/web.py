@@ -262,20 +262,28 @@ type Search = Callable[[str], Awaitable[WebSearchResult]]
 #: The unit a search is billed in, as a ``judge`` row of a cell's spend names it (``provider_unit``).
 QUERY_UNIT: Final = "query"
 
+#: The price source an answer a port served without a search, reporting no cost, is billed under: nothing, because
+#: a query is priced per search sent (``<identity>:not_searched``).
+NOT_SEARCHED: Final = "not_searched"
+
 
 @dataclass(frozen=True)
 class SearchBill:
     """One search a claims grade sent to a host's port, as the cell's ``judge`` spend counts it: a call of the port,
-    one ``query`` unit, and no tokens.
+    one ``query`` unit when the port searched (none when it answered without a search,
+    :attr:`~threetears.evals.schema.WebSearchResult.searched`), and no tokens.
 
     :ivar provider: The port's identity.
     :ivar cost_usd: What it cost; None when nothing priced it.
     :ivar price_source: Where ``cost_usd`` came from; None with it.
+    :ivar searched: Whether the port sent a search to a search engine; True for one that failed or answered nothing,
+        which was sent and may have been billed.
     """
 
     provider: str
     cost_usd: float | None
     price_source: str | None
+    searched: bool = True
 
 
 def query_price(web: WebSearch, rates: ExternalRateTable | None) -> tuple[float | None, str | None]:
@@ -305,12 +313,21 @@ def query_price(web: WebSearch, rates: ExternalRateTable | None) -> tuple[float 
     return float(ceiling), f"{identity}:price_ceiling"
 
 
-def search_bill(web: WebSearch, reported: float | None, price: tuple[float | None, str | None]) -> SearchBill:
-    """One search as the cell's spend bills it: at what its result reported it cost, else at ``price``.
+def search_bill(
+    web: WebSearch, reported: float | None, price: tuple[float | None, str | None], *, searched: bool
+) -> SearchBill:
+    """One search as the cell's spend bills it: at what its result reported it cost, else at ``price``; an answer
+    the port served without a search reporting no cost is billed nothing, as ``<identity>:not_searched``.
+
+    A query is priced per search sent, so a declared rate or the port's ceiling never prices an answer no search
+    stands behind.
 
     :param web: The web search.
     :param reported: What the result reported the search cost; None when it reported nothing, or none came back.
     :param price: The search's admitted price and its source (:func:`query_price`).
+    :param searched: Whether the port sent a search (:attr:`~threetears.evals.schema.WebSearchResult.searched`);
+        True for one that failed or answered nothing. Required, so no caller bills an answer with no search as a
+        query by leaving it out.
     :return: The bill.
     """
     if reported is not None:
@@ -318,12 +335,17 @@ def search_bill(web: WebSearch, reported: float | None, price: tuple[float | Non
             provider=web.identity,
             cost_usd=reported,
             price_source=reported_price_source(web.identity, from_rate_table=False),
+            searched=searched,
+        )
+    if not searched:
+        return SearchBill(
+            provider=web.identity, cost_usd=0.0, price_source=f"{web.identity}:{NOT_SEARCHED}", searched=False
         )
     return SearchBill(provider=web.identity, cost_usd=price[0], price_source=price[1])
 
 
 async def send_search(
-    web: WebSearch, query: str, *, criterion: str, bill: Callable[[float | None], None]
+    web: WebSearch, query: str, *, criterion: str, bill: Callable[[float | None, bool], None]
 ) -> WebSearchResult:
     """Send one search to ``web`` once, and bill it, answered or not: a query is priced per query sent.
 
@@ -332,7 +354,9 @@ async def send_search(
     :param web: The web search.
     :param query: The search, as the judge wrote it.
     :param criterion: The criterion searching, for a failure's message.
-    :param bill: Told what the search reported it cost (None when nothing came back, or it reported nothing), once.
+    :param bill: Told, once, what the search reported it cost (None when nothing came back, or it reported nothing)
+        and whether the port searched (:attr:`~threetears.evals.schema.WebSearchResult.searched`; True when
+        nothing came back, since the search was sent).
     :return: Its result.
     :raises ClaimGradingFailed: The port failed it, or answered with something other than a
         :class:`~threetears.evals.schema.WebSearchResult` (``port_error``): the web step's loss alone.
@@ -345,19 +369,19 @@ async def send_search(
     except (
         Exception
     ) as failure:  # prawduct:ok-broad-except — web port boundary; a failed search is the web step's loss alone
-        bill(None)
+        bill(None, True)
         raise ClaimGradingFailed(
             f"the web port {web.identity!r} failed a search for claim criterion {criterion!r}: "
             f"{type(failure).__name__}: {failure}",
             loss="port_error",
         ) from failure
     if not isinstance(result, WebSearchResult):
-        bill(None)
+        bill(None, True)
         raise ClaimGradingFailed(
             f"the web port {web.identity!r} answered a search with {type(result).__name__}, not a WebSearchResult",
             loss="port_error",
         )
-    bill(result.usd)
+    bill(result.usd, bool(result.searched))
     return result
 
 
