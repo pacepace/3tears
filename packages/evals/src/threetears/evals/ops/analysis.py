@@ -2395,6 +2395,13 @@ async def _write_doc_analysis(
             why = ValidationFailedError(
                 error, remedy="start the generation again; the attempt keeps what its turns cost"
             )
+        if written.sessions_attempt_id is not None:
+            error += (
+                f"; its sessions are stored under {written.sessions_attempt_id} "
+                f"(load_report_sessions, delete_report_doc removes them)"
+                if written.sessions_not_stored is None
+                else f"; its sessions were not stored ({written.sessions_not_stored})"
+            )
         await ended(
             "refused" if outcome.ending == "refused" else "failed",
             error,

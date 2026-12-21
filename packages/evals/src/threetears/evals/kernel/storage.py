@@ -2008,6 +2008,32 @@ class EvalStorage:
             self._save(session.to_dict(), create_only=True)
         self._save(report.to_dict(), create_only=True)
 
+    def save_report_sessions(self, report_doc_id: str, scope_id: str, sessions: Sequence[EvalReportSession]) -> None:
+        """Persist the sessions of a report write that ended with no document, under the id the attempt was given.
+
+        Used when a write ends without a document to store (failed, refused, out of budget with nothing to keep), so the
+        paid turns stay readable: :meth:`load_report_sessions` reads them back by ``report_doc_id`` as it reads a stored
+        report's. When a document is stored, :meth:`save_report_doc` remains the path, and it writes the sessions with
+        the document. Each session is written once, in the same shape a stored report's session has; no document names
+        them, so :meth:`drop_derived` sweeps them and :meth:`delete_report_doc` removes them by this id.
+
+        :param report_doc_id: The id minted for the attempt, which each session's id and ``report_doc_id`` name.
+        :param scope_id: The scope the sessions are stored in.
+        :param sessions: The sessions, each naming this id and scope.
+        :raises ValueError: A session names another id or another scope; nothing is written.
+        :raises ConflictError: A session is already stored under its id.
+        :raises StorageError: Any other write failure.
+        """
+        strays = [
+            session.id for session in sessions if (session.report_doc_id, session.scope_id) != (report_doc_id, scope_id)
+        ]
+        if strays:
+            raise ValueError(
+                f"attempt {report_doc_id} in scope {scope_id} is stored with its own sessions only, not {strays}"
+            )
+        for session in sessions:
+            self._save(session.to_dict(), create_only=True)
+
     def load_report_doc(self, report_id: str, scope_id: str) -> EvalReportDoc | None:
         """Load a report document by id within a scope, or ``None`` when none resolves.
 

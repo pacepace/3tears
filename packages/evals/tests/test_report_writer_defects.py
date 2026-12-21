@@ -202,10 +202,16 @@ async def test_a_job_whose_writer_meets_a_defect_ends_failed_with_no_refusal_nam
         "the report writer ended failed on an internal error, not the provider's: TypeError raised in "
         f"{__name__}:_price_fails (through threetears.evals.actions.analyst_price:_price_tradeoff)"
     ), attempt.error
-    assert attempt.error.endswith(
+    step = (
         "the last tool call was evals_analyst action price_tradeoff, with arguments action, snapshot_id, gain_key, "
-        "arm_filter"
-    ), attempt.error
+        "arm_filter; its sessions are stored under "
+    )
+    assert step in attempt.error, attempt.error
+    # The step, then where the paid turns' sessions are (#1257): an operator reading the failed job reads them back.
+    kept_under = attempt.error.removeprefix(attempt.error[: attempt.error.index(step) + len(step)]).split(" ")[0]
+    assert off_loop(fixture.host.eval_host.storage.load_report_sessions, kept_under, TOYHOST_SCOPE).keys() == {
+        "analyst"
+    }
     assert status.detail is not None and "TypeError raised in" in status.detail
     assert (attempt.calls, attempt.token_cost) == (1, cast(Any, pytest.approx(0.01))), "the turn it paid for, kept"
     (row,) = off_loop(fixture.host.eval_host.storage.query_out_of_run_spend, TOYHOST_SCOPE)

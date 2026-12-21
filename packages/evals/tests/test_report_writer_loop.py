@@ -699,6 +699,50 @@ async def test_a_client_failure_ends_failed_and_keeps_the_tally() -> None:
     assert result.generation["sessions"]["editor-1"]["session"]["messages"], "the failed round's session is kept"
 
 
+def _kept_sessions(host: OpsHost, result: ReportWritten) -> dict[str, Any]:  # Any: each session's JSON
+    """The sessions a write with no document stored, read back by the attempt id on its result after the job ended."""
+    assert result.stored is None and result.sessions_not_stored is None
+    assert result.sessions_attempt_id is not None
+    kept = off_loop(host.eval_host.storage.load_report_sessions, result.sessions_attempt_id, CALLER.scope_id)
+    assert set(kept) == set(result.outcome.sessions)
+    assert all("messages" in json.dumps(session.session) for session in kept.values()), "what the paid turns did"
+    return {name: session.session for name, session in kept.items()}
+
+
+async def test_a_write_that_failed_stores_its_sessions_under_its_attempt() -> None:
+    host = off_loop(seeded_host)
+    model = FakeTurnModel(analyst=analyst(), editor_1=editor(ConnectionError("the provider refused the connection")))
+
+    result = await written(model, host=host)
+
+    assert result.ending == "failed"
+    assert set(_kept_sessions(host, result)) == {"analyst", "editor-1"}
+
+
+async def test_a_write_that_was_refused_stores_its_sessions_under_its_attempt() -> None:
+    host = off_loop(seeded_host)
+    broken = copy.deepcopy(DOC)
+    broken["method"] = []
+    model = FakeTurnModel(analyst=analyst(*(reply(submitted(broken)) for _ in range(4))))
+
+    result = await written(model, host=host)
+
+    assert result.ending == "refused"
+    assert set(_kept_sessions(host, result)) == {"analyst"}
+
+
+async def test_a_write_that_ran_out_of_budget_with_no_document_stores_its_sessions_under_its_attempt() -> None:
+    host = off_loop(seeded_host)
+    first = editor(reply(review()))
+    first.ceilings[0] = 1000.0
+    model = FakeTurnModel(analyst=analyst(), editor_1=first)
+
+    result = await written(model, host=host)
+
+    assert result.ending == "over_budget"
+    assert "analyst" in _kept_sessions(host, result)
+
+
 # --- the editor ---------------------------------------------------------------------------------------------------
 
 
