@@ -18,6 +18,25 @@ Nothing for a consumer to do.
   which therefore published nothing); its work grows with the change's keys. v0.100.0 was tagged and never released:
   0.100.1 is the first release of the 0.100 line.
 
+### core: a table's delta file starts saving at its last write
+
+**Changed.** `SchemaBackedCollection.save_rows`, `save_arrow`, `delete_rows`, `delete_arrow` and `delete_prefixes` take
+`last=True` for a table's last write in a caller's transaction, and `CallerTransaction.record_rows`, `record_arrow`,
+`record_deletes` and `record_prefixes` take it from them: once that write has enrolled and recorded its keys, the
+table's delta file starts saving in its worker while the write's request (and any later one of the transaction) is in
+flight, and `CallerTransaction` waits for it before the COMMIT. Any later write, enrolment or record of the table in
+the transaction raises `ValueError` before anything is sent. A table never so marked saves at the end, as before, under
+the transaction's one write id. Nothing for a consumer to do; a writer that knows its tables' last writes passes
+`last=True` on each to take the save off its commit's path.
+
+- core: a transaction whose COMMIT does not land (the body raised or was cancelled, a step before the COMMIT failed,
+  the database refused it) waits for every save it started and removes the files at once, in the save worker; a
+  commit whose reply was lost keeps its files for the sweep, as before (design-delta-save-overlaps-the-copy.md,
+  option (a) and question 3).
+- core: measured at 382 rows (the reports page-write budget), the save was about 3 ms of a 30 ms write, after every
+  request; it now starts before the write's copy request, so it runs beside it (the timing proof is the reports
+  budget test's, still to run).
+
 ### core: an instant's text is spelled by a cast, never by Arrow's strftime
 
 **Fixed.** Every place 3tears writes an instant or a timestamp key as text (a stored instant, a respelled

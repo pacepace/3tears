@@ -30,6 +30,20 @@ transaction rolled back, unless every key and every key prefix the transaction e
 and the file is saved. That is the enforcement every writer of the table goes through: a write that enrolls a key or a
 prefix it did not record, or a pod with no delta files directory configured, all refuse the commit rather than make a
 version no file holds.
+
+**A table's file can start saving before the end** (``last=True`` on a write, which reaches the record calls here):
+the writer says the write is the table's last in the transaction, so the table's file starts saving in its worker as
+soon as that write has enrolled and recorded its keys, while the write's own request and the transaction's later ones
+are in flight, and the COMMIT waits for it as for any file. Why (design-delta-save-overlaps-the-copy.md, option (a),
+owner's yes 2026-12-20): saved at the end, the file's full time was added to every page write (about 3-4 ms of a 30 ms
+write at 382 rows, after every request). Nothing is guessed: any later enrolment or record of the table raises before
+anything is sent, so the file stays one a table a write, under the transaction's one write id. A table never so marked
+saves at the end, as before. A transaction that ends without its COMMIT landing (the body raised or was cancelled, a
+step before the COMMIT failed, or the database refused it) waits for every save it started, notes their files not
+landed, and removes them at once: no record can name them. A commit whose reply was lost keeps its files, as before.
+A table whose file holds clears dropped from the copy only waits for the end even so: their stamp is the commit's
+highest row epoch, known only then.
+
 The names saved are :attr:`delta_files`, for the commit's epoch record; once the commit has landed,
 :attr:`committed_generations` names the generation token it wrote for each table, which the writer folds the files by
 (:meth:`~threetears.core.collections.delta_fold.DeltaFolds.committed`).
@@ -115,7 +129,7 @@ from threetears.core.collections.delta_files import (
     delta_files_root,
     versioned_write_id,
 )
-from threetears.core.collections.delta_save import save_in_worker
+from threetears.core.collections.delta_save import remove_in_worker, save_in_worker
 from threetears.core.collections.epoch_change import EVERY_STATE_NAMED, ChangedRow, recordable_scopes
 from threetears.core.ddl.row_epoch import (
     MAX_TRANSACTION_AGE_MS,
@@ -758,6 +772,8 @@ class CallerTransaction:
         "_copy_named",
         "_copy_only",
         "_deltas",
+        "_done",
+        "_early_files",
         "_enrolled",
         "_enrolled_count",
         "_lanes",
@@ -772,11 +788,13 @@ class CallerTransaction:
         "_s_min",
         "_saved_delta_files",
         "_scopes",
+        "_started",
         "_states",
         "_token",
         "_touch_token",
         "_touched",
         "_transaction",
+        "_write_id",
         "_write_version",
         "_wrote_other",
         "conn",
@@ -865,6 +883,16 @@ class CallerTransaction:
         self._cleaned = False
         self._wrote_other = False
         self._request_token: Token[Any] | None = None
+        # the tables whose writes were marked done (``last=True``): any later enrolment or record of one raises. A
+        # frozenset replaced whole, owned by the task that runs the transaction
+        self._done: frozenset[str] = frozenset()
+        # each done table's file save started at its mark, by table: awaited before the COMMIT, and on every other end
+        # (shielded). A read-only map replaced whole, this transaction's own, emptied once awaited
+        self._started: Mapping[str, asyncio.Task[tuple[dict[str, str], frozenset[str] | None]]] = MappingProxyType({})
+        # the files those saves made, once awaited: removed at once when the commit is known not to have landed
+        self._early_files: tuple[str, ...] = ()
+        # the one write id every delta file of this transaction is named by, minted at its first save
+        self._write_id: str | None = None
 
     @property
     def delta_files(self) -> Mapping[str, str]:
@@ -914,11 +942,102 @@ class CallerTransaction:
             self._deltas = MappingProxyType({**self._deltas, collection.table_name: delta})
         return delta
 
+    def _refuse_done(self, table: str) -> None:
+        """refuse a write of ``table`` after its writes were marked done (``last=True``), before anything is sent: its
+        file may already be saving, and must hold every row the commit wrote.
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the table was marked done
+        """
+        if table in self._done:
+            raise ValueError(
+                f"{table}: a write of the table came after its last one (last=True) in this transaction; its delta "
+                f"file may already be saving, so nothing more of the table is taken. Mark only the table's last write"
+            )
+
+    def _recording(self, collection: _DeltaKeeping, *, given: int, last: bool) -> TableDelta | None:
+        """the delta a record of ``given`` entries goes into, refusing a table marked done; None for an empty last
+        record of a table nothing was recorded for yet, which makes no delta (an empty write with ``last``, whose
+        table then owes no file).
+
+        :param collection: the collection recording
+        :ptype collection: _DeltaKeeping
+        :param given: how many rows, keys or prefixes the record holds
+        :ptype given: int
+        :param last: the record is the table's last
+        :ptype last: bool
+        :return: the delta, or None
+        :rtype: TableDelta | None
+        :raises ValueError: when the table was marked done
+        """
+        self._refuse_done(collection.table_name)
+        if last and not given and collection.table_name not in self._deltas:
+            return None
+        return self._delta_of(collection)
+
+    def _files_write_id(self) -> str:
+        """the one write id this transaction's delta files are named by, minted at its first save: by its write's
+        version (decision 53) when one was noted, else unversioned.
+
+        :return: the write id
+        :rtype: str
+        """
+        if self._write_id is None:
+            unique = uuid.uuid7().hex
+            version = self._write_version
+            self._write_id = unique if version is None else versioned_write_id(version, unique)
+        return self._write_id
+
+    def _finish(self, collection: _DeltaKeeping) -> None:
+        """mark ``collection``'s table done: every key of it enrolled and recorded, so its file starts saving now, a
+        task held on this transaction (module docstring). A table with nothing recorded owes no file; one whose file
+        holds clears dropped from the copy only saves at the end (their stamp is the commit's highest row epoch).
+
+        Cost: no row is walked here. The table's check (every key enrolled is recorded, :func:`_owed_deltas`) and the
+        states its rows are of are read in the task, on a thread past :data:`_SETTLE_OFF_LOOP_ROWS` enrollments, over
+        the enrollments as they stand now (immutable chunks, handed over whole).
+
+        :param collection: the collection whose last write this is
+        :ptype collection: _DeltaKeeping
+        :return: nothing
+        :rtype: None
+        """
+        table = collection.table_name
+        self._done = self._done | {table}
+        delta = self._deltas.get(table)
+        if delta is None or (delta.stamps and delta.copy_prefixes):
+            return
+        resets = frozenset(
+            each.table_name for each in self._resets if each.table_name == table and each.writes_delta_files
+        )
+        reaches = tuple(reach for reach in self._reaches if reach[0].table_name == table)
+        held = self._copy_only.get(table)
+        copied = MappingProxyType({} if held is None else {table: held.added})
+        task = asyncio.get_running_loop().create_task(
+            _save_done(
+                table,
+                self._enrolled,
+                self._enrolled_count >= _SETTLE_OFF_LOOP_ROWS,
+                reaches,
+                delta,
+                resets,
+                copied,
+                self._files_write_id(),
+            ),
+            name=f"delta file save: {table}",
+        )
+        self._started = MappingProxyType({**self._started, table: task})
+
     def record_rows(
         self,
         collection: BaseCollection[Any],
         rows: Sequence[Mapping[str, Any]],
         written: Sequence[str] | Sequence[Sequence[str]],
+        *,
+        last: bool = False,
     ) -> None:
         """record rows ``collection`` wrote in this transaction, as written, and the columns their statements set in a
         row L3 already held, for its table's delta file; nothing for a table that does not opt in. One row a key the
@@ -931,13 +1050,23 @@ class CallerTransaction:
         :param written: the columns set (:func:`~threetears.core.backends.schema_sql.upsert_set_columns`): one list
             for every row (a bulk statement's), or one a row
         :ptype written: Sequence[str] | Sequence[Sequence[str]]
+        :param last: the write's keys are all enrolled and this is the table's last record in the transaction: its file
+            starts saving now (module docstring), and any later enrolment or record of the table raises
+        :ptype last: bool
         :return: nothing
         :rtype: None
+        :raises ValueError: when the table's writes were already marked done
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).rows(rows, written)
+            delta = self._recording(collection, given=len(rows), last=last)
+            if delta is not None:
+                delta.rows(rows, written)
+            if last:
+                self._finish(collection)
 
-    def record_arrow(self, collection: BaseCollection[Any], rows: Any, written: Sequence[str]) -> None:
+    def record_arrow(
+        self, collection: BaseCollection[Any], rows: Any, written: Sequence[str], *, last: bool = False
+    ) -> None:
         """:meth:`record_rows` for rows written as an Arrow table, one statement's ``SET`` list for them all.
 
         :param collection: the collection that wrote them
@@ -946,11 +1075,18 @@ class CallerTransaction:
         :ptype rows: pyarrow.Table
         :param written: the columns the statement sets in a row already held
         :ptype written: Sequence[str]
+        :param last: as :meth:`record_rows`
+        :ptype last: bool
         :return: nothing
         :rtype: None
+        :raises ValueError: when the table's writes were already marked done
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).arrow(rows, written)
+            delta = self._recording(collection, given=int(rows.num_rows), last=last)
+            if delta is not None:
+                delta.arrow(rows, written)
+            if last:
+                self._finish(collection)
 
     def record_deletes(
         self,
@@ -959,6 +1095,7 @@ class CallerTransaction:
         *,
         scope: Any = None,
         epoch: int | None = None,
+        last: bool = False,
     ) -> None:
         """record keys ``collection`` deleted in this transaction, each its values in key order (or an Arrow table of
         the key columns, as ``delete_arrow`` records them: bulk keys never as Python objects), as its table's delete
@@ -975,12 +1112,19 @@ class CallerTransaction:
             carries (:meth:`~threetears.core.collections.delta_files.TableDelta.deletes`); None for a table whose rows
             carry none
         :ptype epoch: int | None
+        :param last: as :meth:`record_rows`
+        :ptype last: bool
         :return: nothing
         :rtype: None
         :raises DeltaFileRefusedError: when the table's markers carry a state and none is given
+        :raises ValueError: when the table's writes were already marked done
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).deletes(keys, scope=scope, epoch=epoch)
+            delta = self._recording(collection, given=len(keys), last=last)
+            if delta is not None:
+                delta.deletes(keys, scope=scope, epoch=epoch)
+            if last:
+                self._finish(collection)
 
     def record_prefixes(
         self,
@@ -989,6 +1133,7 @@ class CallerTransaction:
         *,
         scope: Any = None,
         epoch: int | None = None,
+        last: bool = False,
     ) -> None:
         """record key prefixes ``collection`` deleted whole in this transaction, as its table's delta file names them
         (decision 23: a copy and the fold clear their own rows under each); nothing for a table that does not opt in.
@@ -1006,12 +1151,19 @@ class CallerTransaction:
             (:meth:`~threetears.core.collections.delta_files.TableDelta.clears`); None for a table whose delete writes
             none
         :ptype epoch: int | None
+        :param last: as :meth:`record_rows`
+        :ptype last: bool
         :return: nothing
         :rtype: None
-        :raises ValueError: when a scope is named for a table whose file carries none
+        :raises ValueError: when a scope is named for a table whose file carries none, or the table's writes were
+            already marked done
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).clears(prefixes, scope=scope, epoch=epoch)
+            delta = self._recording(collection, given=len(prefixes), last=last)
+            if delta is not None:
+                delta.clears(prefixes, scope=scope, epoch=epoch)
+            if last:
+                self._finish(collection)
 
     def record_reset(self, collection: BaseCollection[Any], *, epoch: int | None = None) -> None:
         """record that ``collection`` reset its table in this transaction (:meth:`enroll_reset`), as its delta file
@@ -1025,9 +1177,10 @@ class CallerTransaction:
         :ptype epoch: int | None
         :return: nothing
         :rtype: None
-        :raises ValueError: when the transaction recorded rows of the table first
+        :raises ValueError: when the transaction recorded rows of the table first, or its writes were marked done
         """
         if collection.writes_delta_files:
+            self._refuse_done(collection.table_name)
             self._delta_of(collection).clears_table(epoch=epoch)
 
     def record_copy_only_prefixes(
@@ -1063,7 +1216,7 @@ class CallerTransaction:
         :rtype: None
         :raises ValueError: when the table does not opt in to delta files, a prefix does not lead the key, a scope is
             named for a table whose file carries none, or the transaction is quiet-time cleanup's
-            (``CleanupMixedWriteError``)
+            (``CleanupMixedWriteError``), or the table's writes were marked done
         """
         table = collection.table_name
         if not collection.writes_delta_files:
@@ -1073,6 +1226,7 @@ class CallerTransaction:
             )
         if not prefixes:
             return
+        self._refuse_done(table)
         # a commit naming them carries a change every copy applies, so it is never cleanup's (which copies skip)
         self._note_write()
         delta = self._delta_of(collection)
@@ -1172,8 +1326,10 @@ class CallerTransaction:
         :ptype row: dict[str, Any] | None
         :return: nothing
         :rtype: None
-        :raises ValueError: when the transaction deleted key prefixes of the table (:meth:`enroll_prefixes`)
+        :raises ValueError: when the transaction deleted key prefixes of the table (:meth:`enroll_prefixes`), or the
+            table's writes were marked done (``last=True``)
         """
+        self._refuse_done(collection.table_name)
         self._note_write()
         if self._reaches or self._resets:
             self._refuse_keyed_beside_prefixes((collection.table_name,))
@@ -1233,8 +1389,13 @@ class CallerTransaction:
         :return: nothing
         :rtype: None
         :raises ValueError: when the transaction deleted key prefixes of a table they name (:meth:`enroll_prefixes`),
-            unless the table is versioned and ``epoch`` is newer than its run markers
+            unless the table is versioned and ``epoch`` is newer than its run markers, or a table they name was marked
+            done (``last=True``)
         """
+        if self._done and enrollments:
+            # only once a table was marked done: a pass over the enrollments' collections, as the prefix check's below
+            for table in {collection.table_name for collection, _, _ in enrollments} & self._done:
+                self._refuse_done(table)
         if enrollments:
             self._note_write()
         if self._reaches or self._resets:
@@ -1276,8 +1437,13 @@ class CallerTransaction:
         :ptype version: int
         :return: nothing
         :rtype: None
-        :raises ValueError: when the transaction already noted another version
+        :raises ValueError: when the transaction already noted another version, or named a delta file with none
         """
+        if self._write_version is None and self._write_id is not None:
+            raise ValueError(
+                f"a transaction's delta files were named before its data writes took their turn at write {version}: "
+                f"its files are named by that write's version, so take the turn before any table's last write"
+            )
         if self._write_version is not None and self._write_version != version:
             raise ValueError(
                 f"a transaction's data writes took their turn at write {self._write_version}, not {version}: its delta "
@@ -1505,8 +1671,9 @@ class CallerTransaction:
         :ptype marker_epoch: int | None
         :return: nothing
         :rtype: None
-        :raises ValueError: when the transaction wrote keyed rows of the table
+        :raises ValueError: when the transaction wrote keyed rows of the table, or its writes were marked done
         """
+        self._refuse_done(collection.table_name)
         self._note_write()
         table = collection.table_name
         if any(enrolled.table_name == table for chunk in self._enrolled for enrolled, _, _ in chunk):
@@ -1548,8 +1715,9 @@ class CallerTransaction:
         :ptype marker_epoch: int
         :return: nothing
         :rtype: None
-        :raises ValueError: when the transaction already wrote rows of the table
+        :raises ValueError: when the transaction already wrote rows of the table, or its writes were marked done
         """
+        self._refuse_done(collection.table_name)
         self._note_write()
         table = collection.table_name
         if any(enrolled.table_name == table for chunk in self._enrolled for enrolled, _, _ in chunk):
@@ -1717,6 +1885,7 @@ class CallerTransaction:
             evicted and broadcast. A body or a commit that raised keeps its own error
         :raises DeltaFileRefusedError: when a table that opts in to delta files cannot have its file saved before
             the commit; the transaction was rolled back
+        :raises ValueError: when a table marked done (``last=True``) was written after its mark
         """
         if self._outermost is None and exc_type is None:
             # saved before the commit, so every committed version has its file; a save that fails ends the
@@ -1724,7 +1893,10 @@ class CallerTransaction:
             # commit older than W, or a step owed before it that fails, ends it the same way
             try:
                 await self._ready_to_commit()
+                # the tables never marked done saved here, as before; then every save started at a done mark awaited
+                # (each ran beside the requests after its mark), so the COMMIT is sent only once every file exists
                 self._saved_delta_files = MappingProxyType(await self._save_delta_files())
+                await self._await_started()
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- the commit is refused: rolled back and settled, then re-raised
                 await self._end(type(error), error, error.__traceback__)
                 raise
@@ -1734,6 +1906,43 @@ class CallerTransaction:
         if generation_failure is not None and exc_type is None:
             raise generation_failure
         return suppressed
+
+    async def _await_started(self) -> None:
+        """wait for every save started at a done mark (:meth:`_finish`), and take their files into
+        :attr:`delta_files` and their rows' states into the commit's. Waits without cancelling them: a caller
+        cancelled meanwhile leaves them to :meth:`_end`, which waits for them shielded.
+
+        :return: nothing
+        :rtype: None
+        :raises DeltaFileRefusedError: as :meth:`_save_delta_files`, for the first save that failed (left to
+            :meth:`_end`)
+        :raises OSError: when a file cannot be written
+        """
+        started = self._started
+        if not started:
+            return
+        await asyncio.wait(started.values())
+        for task in started.values():
+            failure = task.exception()
+            if failure is not None:
+                raise failure
+        files: dict[str, str] = {}
+        states: list[frozenset[str] | None] = []
+        for task in started.values():
+            saved, named = task.result()
+            if saved:
+                files.update(saved)
+                states.append(named)
+        late = self._saved_delta_files
+        if late:
+            # the states of the files saved at the end (_save_delta_files), None when any one's cannot be told
+            states.append(self._states)
+        told = [named for named in states if named is not None]
+        # every file's states told, or the commit's scopes are not marked complete (decision 54 (c))
+        self._states = frozenset(chain.from_iterable(told)) if told and len(told) == len(states) else None
+        self._early_files = tuple(files.values())
+        self._saved_delta_files = MappingProxyType({**files, **late})
+        self._started = MappingProxyType({})
 
     async def _end(
         self,
@@ -1812,16 +2021,30 @@ class CallerTransaction:
                 # itself (its table advanced by the broker's trigger) stamps the keys it tells a copy with its table's,
                 # so the copy merges them from the commit's delta file and reads none from L3 (named_commit_generation)
                 replied = reply_generations_since(before) if landed and exc_type is None else {}
+                outcome = _commit_outcome(body_raised=exc_type is not None, landed=landed, heard=heard)
                 naming = _SettleNaming(
                     files=files if landed else {},
                     scopes=scopes if landed else [],
                     s_min=s_min if landed else None,
                     s_max=s_max if landed else None,
                     generations=replied,
-                    outcome=_commit_outcome(body_raised=exc_type is not None, landed=landed, heard=heard),
+                    outcome=outcome,
                 )
+                # the saves started at done marks and never awaited (the body raised or was cancelled, or a step before
+                # the COMMIT failed), and every file of a commit known not to have landed: no record can name them, so
+                # each is waited for and removed at once (design-delta-save-overlaps-the-copy.md, question 3); a
+                # commit in doubt keeps its files, as before
+                started, self._started = self._started, MappingProxyType({})
+                self._early_files = ()
+                unlanded = tuple(self._saved_delta_files.values()) if outcome is CommitOutcome.NOT_LANDED else ()
                 generation_failure, advanced = await asyncio.shield(
-                    self._settle_named(naming, committed=exc_type is None, after=after if heard else ())
+                    self._ended(
+                        naming,
+                        committed=exc_type is None,
+                        after=after if heard else (),
+                        started=tuple(started.values()),
+                        unlanded=unlanded,
+                    )
                 )
                 if landed and exc_type is None:
                     self._committed_generations = MappingProxyType({**replied, **advanced})
@@ -1844,14 +2067,26 @@ class CallerTransaction:
         resets = frozenset(collection.table_name for collection in self._resets if collection.writes_delta_files)
         copy_only = self._copy_only
         copied = {table: held.added for table, held in copy_only.items()}
-        if not deltas and len(enrolled) < _SETTLE_OFF_LOOP_ROWS:
-            owed = _owed_deltas(enrolled, reaches, deltas, resets, copied)
-        elif not deltas and not enrolled:
+        # the counts below, and the save, take only the tables whose file did not start at a done mark (_finish):
+        # each of those was checked and is saved on its own, in its task. The few tables' maps are narrowed here; the
+        # enrollments where they are counted (on a thread for a large commit). The copy-only reach below still reads
+        # every table's
+        early = frozenset(self._started)
+        counted_reaches, counted_deltas, counted_resets, counted_copied = reaches, deltas, resets, copied
+        if early:
+            counted_reaches = tuple(reach for reach in reaches if reach[0].table_name not in early)
+            counted_deltas = MappingProxyType({table: delta for table, delta in deltas.items() if table not in early})
+            counted_resets = resets - early
+            counted_copied = {table: added for table, added in copied.items() if table not in early}
+        args = (early, enrolled, counted_reaches, counted_deltas, counted_resets, counted_copied)
+        if not counted_deltas and len(enrolled) < _SETTLE_OFF_LOOP_ROWS:
+            owed = _owed_beside(*args)[0] if early else _owed_deltas(*args[1:])
+        elif not counted_deltas and not enrolled:
             owed = {}
         else:
             # a key a row of a commit of 33,786 rows: counted off the loop, as settling groups them, and the states its
             # rows are of read there too
-            owed, self._states = await asyncio.to_thread(_owed_and_states, enrolled, reaches, deltas, resets, copied)
+            owed, self._states = await asyncio.to_thread(_owed_beside, *args)
         if copy_only:
             # the reach of each such table's own writes, named with the commit (COPY_PREFIXES_FIELD): one pass over the
             # enrollments, off the loop for a large commit as the count above is
@@ -1862,7 +2097,38 @@ class CallerTransaction:
             )
         # its highest row epoch stamps its copy-only clears (save_delta_files): known here, after _ready_to_commit
         # touched its scopes with it, and no write of the transaction comes after
-        return await save_delta_files(owed, version=self._write_version, s_max=self._s_max)
+        if not owed:
+            return {}
+        return await _save_owed(owed, write_id=self._files_write_id(), s_max=self._s_max)
+
+    async def _ended(
+        self,
+        naming: _SettleNaming,
+        *,
+        committed: bool,
+        after: Sequence[Callable[[], Awaitable[None]]],
+        started: Sequence[asyncio.Task[tuple[dict[str, str], frozenset[str] | None]]],
+        unlanded: Sequence[str],
+    ) -> tuple[GenerationUnavailableError | None, Mapping[str, str]]:
+        """the end's shielded work: wait for every save still running from a done mark, remove the files no record
+        can name, then :meth:`_settle_named`. One shielded task, so a caller cancelled meanwhile leaves none of it
+        half done: a save left running would write a file after its names were settled.
+
+        :param naming: as :meth:`_settle_named`
+        :ptype naming: _SettleNaming
+        :param committed: as :meth:`_settle_named`
+        :ptype committed: bool
+        :param after: as :meth:`_settle_named`
+        :ptype after: Sequence[Callable[[], Awaitable[None]]]
+        :param started: the saves started at done marks and not yet awaited
+        :ptype started: Sequence[asyncio.Task]
+        :param unlanded: the files of a commit known not to have landed, already settled not landed
+        :ptype unlanded: Sequence[str]
+        :return: as :meth:`_settle_named`
+        :rtype: tuple[GenerationUnavailableError | None, Mapping[str, str]]
+        """
+        await _drop_unlanded(started, unlanded)
+        return await self._settle_named(naming, committed=committed, after=after)
 
     async def _settle_named(
         self, naming: _SettleNaming, *, committed: bool, after: Sequence[Callable[[], Awaitable[None]]]
@@ -2389,6 +2655,27 @@ async def save_delta_files(
     """
     if not deltas:
         return {}
+    write_id = uuid.uuid7().hex if version is None else versioned_write_id(version, uuid.uuid7().hex)
+    return await _save_owed(deltas, write_id=write_id, s_max=s_max)
+
+
+async def _save_owed(deltas: Mapping[str, TableDelta], *, write_id: str, s_max: int | None) -> dict[str, str]:
+    """:func:`save_delta_files` under a write id already minted: a transaction's one id for all its files, whether
+    saved at a done mark (:func:`_save_done`) or at its end.
+
+    :param deltas: table -> what the write wrote to it
+    :ptype deltas: Mapping[str, TableDelta]
+    :param write_id: the write's id
+    :ptype write_id: str
+    :param s_max: as :func:`save_delta_files`
+    :ptype s_max: int | None
+    :return: as :func:`save_delta_files`
+    :rtype: dict[str, str]
+    :raises DeltaFileRefusedError: when no delta files directory is configured
+    :raises OSError: when a file cannot be written
+    """
+    if not deltas:
+        return {}
     root = delta_files_root()
     if root is None:
         raise DeltaFileRefusedError(
@@ -2405,7 +2692,6 @@ async def save_delta_files(
             # at or below it, and a reader would wrongly drop that row. No draw, no statement. With no s_max named the
             # clears stay unstamped and the file claims no stamps (TableDelta.stamped): the file's order, as before
             delta.stamp_copy_clears(s_max)
-    write_id = uuid.uuid7().hex if version is None else versioned_write_id(version, uuid.uuid7().hex)
     # in flight from here until the commit settles (:data:`~threetears.core.collections.delta_files.OWN_DELTA_SAVES`): what the orphan sweep goes by
     names = OWN_DELTA_SAVES.saving(list(deltas), write_id)
     try:
@@ -2415,3 +2701,144 @@ async def save_delta_files(
         # the commit is refused: a file saved before the one that failed is an orphan
         OWN_DELTA_SAVES.settled(names, landed=False)
         raise
+
+
+def _owed_beside(
+    early: frozenset[str],
+    enrolled: Sequence[tuple[BaseCollection[Any], Any, dict[str, Any] | None]],
+    reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]],
+    deltas: Mapping[str, TableDelta],
+    resets: frozenset[str],
+    copied: Mapping[str, int],
+) -> tuple[dict[str, TableDelta], frozenset[str] | None]:
+    """:func:`_owed_and_states` at a transaction's end, beside the tables whose files started at a done mark
+    (``early``): their enrollments left out, the rest counted as before. Pure, for a thread.
+
+    :param early: the tables saved at their marks
+    :ptype early: frozenset[str]
+    :param enrolled: the transaction's enrollments, every table's
+    :ptype enrolled: Sequence[tuple[BaseCollection, Any, dict[str, Any] | None]]
+    :param reaches: as :func:`_owed_deltas`, without the early tables'
+    :ptype reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]]
+    :param deltas: as :func:`_owed_deltas`, without the early tables'
+    :ptype deltas: Mapping[str, TableDelta]
+    :param resets: as :func:`_owed_deltas`, without the early tables
+    :ptype resets: frozenset[str]
+    :param copied: as :func:`_owed_deltas`, without the early tables'
+    :ptype copied: Mapping[str, int]
+    :return: as :func:`_owed_and_states`
+    :rtype: tuple[dict[str, TableDelta], frozenset[str] | None]
+    :raises DeltaFileRefusedError: as :func:`_owed_deltas`
+    """
+    if early:
+        enrolled = [each for each in enrolled if each[0].table_name not in early]
+    return _owed_and_states(enrolled, reaches, deltas, resets, copied)
+
+
+def _owed_table(
+    table: str,
+    chunks: tuple[tuple[tuple[BaseCollection[Any], Any, dict[str, Any] | None], ...], ...],
+    reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]],
+    delta: TableDelta,
+    resets: frozenset[str],
+    copied: Mapping[str, int],
+) -> tuple[dict[str, TableDelta], frozenset[str] | None]:
+    """:func:`_owed_and_states` for one table marked done: its enrollments taken from the transaction's (every
+    table's, as they stood at the mark), checked whole against its delta. Pure, for a thread.
+
+    :param table: the table
+    :ptype table: str
+    :param chunks: the transaction's enrollments, its immutable chunks
+    :ptype chunks: tuple
+    :param reaches: the table's key prefixes deleted, by collection
+    :ptype reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]]
+    :param delta: what its writes recorded
+    :ptype delta: TableDelta
+    :param resets: the table, when the transaction reset it
+    :ptype resets: frozenset[str]
+    :param copied: as :func:`_owed_deltas`, the table's alone
+    :ptype copied: Mapping[str, int]
+    :return: as :func:`_owed_and_states`
+    :rtype: tuple[dict[str, TableDelta], frozenset[str] | None]
+    :raises DeltaFileRefusedError: as :func:`_owed_deltas`
+    """
+    enrolled = [each for each in chain.from_iterable(chunks) if each[0].table_name == table]
+    return _owed_and_states(enrolled, reaches, {table: delta}, resets, copied)
+
+
+async def _save_done(
+    table: str,
+    chunks: tuple[tuple[tuple[BaseCollection[Any], Any, dict[str, Any] | None], ...], ...],
+    off_loop: bool,
+    reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]],
+    delta: TableDelta,
+    resets: frozenset[str],
+    copied: Mapping[str, int],
+    write_id: str,
+) -> tuple[dict[str, str], frozenset[str] | None]:
+    """the file of one table marked done (:meth:`CallerTransaction._finish`), checked and saved while the
+    transaction's requests run on: a task the transaction holds and awaits before its COMMIT.
+
+    :param table: the table
+    :ptype table: str
+    :param chunks: as :func:`_owed_table`
+    :ptype chunks: tuple
+    :param off_loop: check on a thread (past :data:`_SETTLE_OFF_LOOP_ROWS` enrollments)
+    :ptype off_loop: bool
+    :param reaches: as :func:`_owed_table`
+    :ptype reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]]
+    :param delta: as :func:`_owed_table`
+    :ptype delta: TableDelta
+    :param resets: as :func:`_owed_table`
+    :ptype resets: frozenset[str]
+    :param copied: as :func:`_owed_table`
+    :ptype copied: Mapping[str, int]
+    :param write_id: the transaction's write id
+    :ptype write_id: str
+    :return: table -> its file's name (empty when it owes none), and the states its rows are of
+    :rtype: tuple[dict[str, str], frozenset[str] | None]
+    :raises DeltaFileRefusedError: as :func:`_owed_deltas`, or when no delta files directory is configured
+    :raises OSError: when the file cannot be written
+    """
+    args = (table, chunks, reaches, delta, resets, copied)
+    owed, states = await asyncio.to_thread(_owed_table, *args) if off_loop else _owed_table(*args)
+    # no copy-only clear of a stamping table reaches here (_finish), so no s_max is owed to stamp one
+    return await _save_owed(owed, write_id=write_id, s_max=None), states
+
+
+async def _drop_unlanded(
+    started: Sequence[asyncio.Task[tuple[dict[str, str], frozenset[str] | None]]], unlanded: Sequence[str]
+) -> None:
+    """wait for every save still running from a done mark, note each file it made not landed, and remove those and
+    ``unlanded`` (already noted so) from the volume, in the save worker: no record can name a file whose commit is
+    known not to have landed. A save that failed noted and removed its own. A removal that fails leaves the files
+    orphans, for the fold's sweep, as before.
+
+    :param started: the saves
+    :ptype started: Sequence[asyncio.Task]
+    :param unlanded: files already noted not landed
+    :ptype unlanded: Sequence[str]
+    :return: nothing
+    :rtype: None
+    """
+    names = list(unlanded)
+    if started:
+        await asyncio.wait(started)
+        for task in started:
+            if task.cancelled() or task.exception() is not None:
+                continue
+            made = list(task.result()[0].values())
+            OWN_DELTA_SAVES.settled(made, landed=False)
+            names.extend(made)
+    root = delta_files_root()
+    if not names or root is None:
+        return
+    try:
+        await remove_in_worker(root, names)
+    except Exception as error:  # NOSILENT: logged; the files stay orphans, which the fold's sweep removes
+        log.warning(
+            "a delta file of a commit that did not land could not be removed at once; left to the sweep",
+            extra={"extra_data": {"files": names, "error": repr(error)}},
+        )
+        return
+    OWN_DELTA_SAVES.swept(names)
