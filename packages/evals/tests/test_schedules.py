@@ -37,6 +37,7 @@ from threetears.evals.ops import (
     ScheduleOutcome,
     ScheduleSink,
     ScheduleTicker,
+    UnitsSpent,
     case_set_mint,
     run_launch,
     schedule_create,
@@ -65,7 +66,7 @@ from threetears.evals.schema import (
     MeasureThreshold,
     ScheduledLaunch,
 )
-from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, EvalResult, RubricDim
+from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, ClaimRescore, EvalResult, RoleUsage, RubricDim
 from threetears.evals.schema.schedule import FireState, schedule_doc_id
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import declared, make_eval_result, make_eval_run
@@ -758,6 +759,67 @@ async def test_a_spend_read_counts_a_run_s_spend_as_its_cost_cap_counts_it() -> 
     assert spend.runs["monitoring"] == 1
     assert spend.usd["monitoring"] == pytest.approx(0.4)
     assert spend.unpriced == 1, "the attempt written over with no price is unpriced, as the run's cost cap counts it"
+
+
+async def test_a_spend_read_totals_each_provider_s_units_by_mode_and_keeps_units_unknown_apart() -> None:
+    host = _host(_Clock(_START))
+    storage = host.eval_host.storage
+    run = make_eval_run(id="run-units", scope_id=TOYHOST_SCOPE, status="completed", spend_mode="apparatus")
+    off_loop(storage.save_eval_run, run)
+    searched = RoleUsage(role="judge", provider="port", provider_unit="query", provider_units=3, call_count=4)
+    unmetered = RoleUsage(role="external", provider="searxng", provider_unit="searches", call_count=5)
+    rows = [
+        make_eval_result(
+            eval_run_id=run.id,
+            scope_id=TOYHOST_SCOPE,
+            test_case_id="tc-1",
+            usage=[
+                searched,
+                RoleUsage(role="judge", model="judge-model", call_count=6),
+                RoleUsage(
+                    role="external", provider="searxng", provider_unit="searches", provider_units=2, call_count=2
+                ),
+                unmetered,
+                RoleUsage(role="external", provider="searxng", provider_unit="searches"),
+            ],
+        ),
+        # Written over a cut attempt, whose units no row keeps; re-judged, and the re-judge's search is counted.
+        make_eval_result(
+            eval_run_id=run.id,
+            scope_id=TOYHOST_SCOPE,
+            test_case_id="tc-2",
+            written_over="cut",
+            usage=[],
+            claim_rescores=[
+                ClaimRescore(
+                    criteria=["enriched.claims"],
+                    prior={"enriched.claims": "cost_cap"},
+                    judge_model="judge-model",
+                    usage=[searched.model_copy(update={"provider_units": 1, "call_count": 1})],
+                    cost_usd=0.0,
+                )
+            ],
+        ),
+    ]
+    for row in rows:
+        off_loop(storage.save_eval_result, row)
+
+    spend = await spend_by_mode(host, TOYHOST_SCOPE)
+
+    assert set(spend.units) == {"apparatus", "decision", "monitoring", "not_stated"} and not spend.units["decision"]
+    assert spend.units["apparatus"] == [
+        UnitsSpent(
+            role="external",
+            provider="searxng",
+            provider_unit="searches",
+            units=2,
+            calls=2,
+            calls_units_unknown=5,
+            rows_uncounted=1,
+        ),
+        UnitsSpent(role="judge", provider="port", provider_unit="query", units=4, calls=5),
+    ], "a token-metered row names no unit and is not counted; a row of no count of its unit is never read as none"
+    assert spend.attempts_units_unknown == 1
 
 
 async def test_running_a_schedule_now_is_an_apparatus_launch_of_its_stored_arguments() -> None:

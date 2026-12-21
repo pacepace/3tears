@@ -2714,14 +2714,15 @@ class _ClaimsClient:
             self._admit_amount(self._query_price[0], what="its next search")
         return await send_search(web, query, criterion=self._criterion, bill=self._bill_search)
 
-    def _bill_search(self, reported: float | None) -> None:
+    def _bill_search(self, reported: float | None, searched: bool) -> None:
         """Count one search's price in the criterion's hold and the cell's, and keep it for the cell's judge rows.
 
         :param reported: What the port reported the search cost, which wins over the query price; None when it
             reported nothing.
+        :param searched: Whether the port sent a search; an answer it served without one is billed no query.
         """
         assert self._web is not None
-        bill = search_bill(self._web, reported, self._query_price)
+        bill = search_bill(self._web, reported, self._query_price, searched=searched)
         self._phase.searched.append(bill)
         self._billed = None if self._billed is None or bill.cost_usd is None else self._billed + bill.cost_usd
         if self._sink is not None:

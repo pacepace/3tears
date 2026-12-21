@@ -1898,7 +1898,7 @@
     },
     "threetears.evals.schema.WebSearchResult": {
       "kind": "dataclass",
-      "signature": "WebSearchResult(pages: tuple[WebPage, ...], usd: float | None = None, replayed: bool = False)",
+      "signature": "WebSearchResult(pages: tuple[WebPage, ...], usd: float | None = None, replayed: bool = False, searched: bool | None = None)",
       "tier": "stable"
     },
     "threetears.evals.schema.WebWindow": {
@@ -7952,6 +7952,11 @@
       "tier": "provisional"
     },
     "threetears.evals.ops.UndescribableArmsListing": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.ops.UnitsSpent": {
       "kind": "model",
       "signature": "",
       "tier": "provisional"

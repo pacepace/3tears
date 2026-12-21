@@ -266,12 +266,17 @@ class _FakeWebSearch:
     failure: BaseException | None = None
     identity: str = _PORT
     queries: list[str] = field(default_factory=list)
+    #: Queries it answers without a search, as a host's cache does.
+    cached: frozenset[str] = frozenset()
 
     async def search(self, query: str) -> WebSearchResult:
         self.queries.append(query)
         if self.failure is not None:
             raise self.failure
-        return WebSearchResult(pages=self.by_query.get(query, self.pages), usd=self.reported_usd)
+        pages = self.by_query.get(query, self.pages)
+        if query in self.cached:
+            return WebSearchResult(pages=pages, usd=self.reported_usd, searched=False)
+        return WebSearchResult(pages=pages, usd=self.reported_usd)
 
     def price_ceiling(self) -> float | None:
         return self.usd_per_query
@@ -508,6 +513,41 @@ async def test_searches_are_billed_to_the_judge_role_in_a_row_of_their_own_per_q
     assert calls.call_count == 4
 
 
+async def test_a_cache_hit_beside_a_live_search_at_a_rate_of_nothing_is_a_call_of_no_query_unit() -> None:
+    # Both report they cost nothing, so they share one row: its units are the searches made, its calls every answer.
+    queries = json.dumps({"queries": ["Lantern Almanac first printed", "Lantern Almanac 1921"]})
+    judge = _FakeWebJudge(script={"claim_web_queries": [queries]})
+    port = _FakeWebSearch(reported_usd=0.0, cached=frozenset({"Lantern Almanac 1921"}))
+
+    result, _ = await _cell(judge, port, rates=ExternalRateTable(rates={(_PORT, "query"): 0.0}))
+
+    assert port.queries == ["Lantern Almanac first printed", "Lantern Almanac 1921"]
+    (row,) = [row for row in result.usage if row.role == "judge" and row.provider == _PORT]
+    assert (row.provider_unit, row.provider_units, row.call_count) == ("query", 1, 2)
+    assert (row.cost_usd, row.price_source) == (0.0, f"{_PORT}:reported")
+
+
+async def test_an_answer_served_without_a_search_and_no_cost_is_billed_nothing_in_a_row_of_its_own() -> None:
+    queries = json.dumps({"queries": ["Lantern Almanac first printed", "Lantern Almanac 1921"]})
+    judge = _FakeWebJudge(script={"claim_web_queries": [queries]})
+    port = _FakeWebSearch(cached=frozenset({"Lantern Almanac 1921"}))
+
+    result, _ = await _cell(judge, port)
+
+    rows = {row.price_source: row for row in result.usage if row.provider == _PORT}
+    searched, served = rows[f"{_PORT}:configured_rate"], rows[f"{_PORT}:not_searched"]
+    assert (searched.provider_units, searched.call_count, searched.cost_usd) == (1, 1, 0.01)
+    assert (served.provider_units, served.call_count, served.cost_usd) == (0, 1, 0.0), "no rate prices no search"
+
+
+def test_a_result_left_unsaid_reads_searched_unless_replayed_and_never_says_both() -> None:
+    assert WebSearchResult(pages=()).searched is True
+    assert WebSearchResult(pages=(), replayed=True).searched is False
+    assert WebSearchResult(pages=(), searched=False).searched is False
+    with pytest.raises(ValueError, match="replayed=True with searched=True"):
+        WebSearchResult(pages=(), replayed=True, searched=True)
+
+
 async def test_a_port_with_no_declared_rate_bills_each_query_at_its_own_ceiling_named_as_such() -> None:
     result, _ = await _cell(_FakeWebJudge(), _FakeWebSearch(usd_per_query=0.005), rates=None)
 
@@ -740,6 +780,7 @@ async def test_a_recorded_search_replays_by_identity_and_query_and_its_grades_sa
     assert len(live.queries) == 1, "the replay searched nothing"
     (row,) = [row for row in result.usage if row.provider == _PORT]
     assert row.cost_usd == 0.0, "a replay spends nothing, whatever rate the run declares"
+    assert (row.provider_units, row.call_count) == (0, 1), "a replay is a call of the port and no search"
 
 
 async def test_recording_a_query_the_file_holds_answers_from_the_file(tmp_path: Path) -> None:
@@ -755,6 +796,7 @@ async def test_recording_a_query_the_file_holds_answers_from_the_file(tmp_path: 
     assert again.pages == first.pages == later.pages and (again.usd, later.usd) == (0.0, 0.0)
     assert not first.replayed and not again.replayed, "a repeat of this port's own live search is no replay"
     assert later.replayed, "an answer from a recording made earlier is"
+    assert first.searched and not again.searched and not later.searched, "only the live answer searched"
 
 
 async def test_a_recording_run_that_repeats_a_query_never_marks_its_own_grades_replayed(tmp_path: Path) -> None:
@@ -763,11 +805,14 @@ async def test_a_recording_run_that_repeats_a_query_never_marks_its_own_grades_r
     judge = _FakeWebJudge(script={"claim_listing": [listing], "claim_truth": [_truth(0), _truth(1)]})
     live = _FakeWebSearch()
 
-    _, trace = await _cell(judge, RecordedWebSearch.record(live, tmp_path / "search.jsonl"))
+    result, trace = await _cell(judge, RecordedWebSearch.record(live, tmp_path / "search.jsonl"))
 
     grade = trace.claim_grades[_CRITERION]
     assert len(grade.web) == 2 and live.queries == ["Lantern Almanac first printed"], "the control: one live search"
     assert not grade.web_replayed, "the run searched live, and its grades say so"
+    units = sum(row.provider_units or 0 for row in result.usage if row.provider == _PORT)
+    calls = sum(row.call_count or 0 for row in result.usage if row.provider == _PORT)
+    assert (units, calls) == (1, 2), "the repeat is a call of the port, billed no query unit"
 
 
 async def test_a_recording_takes_one_port_and_refuses_a_second_onto_its_file(tmp_path: Path) -> None:
