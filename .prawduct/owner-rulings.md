@@ -1012,3 +1012,12 @@ evals line takes v0.98.0", and the line is still on 0.97.0. Chunk 04's verify-re
 (rev-20261218T223952Z-9404a1dd's fixes) therefore runs with `--force` past those two failures, and the Discodon tag `.32`
 follows. This is the session's reading of the two statements, not new owner words. Any other red still stops the commit
 and the tag.
+
+**2026-12-21 (#1618 upstream, tagged as `.34`).** The owner to the Discodon session, asked whether to fix the
+estimate's spend mode and the search ceiling upstream (#1618, then a pin move) or in the host only: "Yes upstream fix"
+(recorded in Discodon's `.prawduct/owner-rulings.md`, 2026-12-21, "Chunk 03 of the search budget"). Relayed by the
+Discodon session, whose reading this is, not the owner's words: it covers #1618's two additive changes and a Discodon
+tag on `integrate/discodon-search-extract` that is `.33` plus them, under the same bounds as the `.33` ruling. It does
+not cover other commits riding along, a move onto `evals/main`, or #1615 (a resumed run's mode), which goes back to the
+owner first if it must share the mechanism. Building it also passes the sweep's own mode to its per-arm quote: a sweep
+quotes its arms through the same `quote_launch`, so that call is part of the change, not a separate one.
