@@ -43,7 +43,7 @@ from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
-from threetears.core.collections.copy_follower import CopyFollower, FollowedTable  # noqa: E402
+from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     TableDelta,
     read_volume_file,
@@ -53,7 +53,10 @@ from threetears.core.collections.delta_files import (  # noqa: E402
 )
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.invalidation_rows import invalidation_batches  # noqa: E402
+from threetears.core.collections.moved_rows import CopyAt  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types  # noqa: E402
+from threetears.core.collections.scope_standing import scope_standings  # noqa: E402
+from threetears.core.collections.writer_drops import WriterCopy  # noqa: E402
 from threetears.core.ddl.row_epoch import LANE_MARK_SEPARATOR, LANE_PREFIX  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
@@ -204,7 +207,8 @@ class _Logs:
 class _Stamp:
     """the writer's record as ScopeEpochs answers it: each state's epoch, and while a write is in progress the rows
     holding states pending, each lane's own commit epochs and the writes in progress (what ``committed_bounds`` reads).
-    One counter for versions and epochs, as ScopeEpochs keeps."""
+    One counter for versions and epochs, as ScopeEpochs keeps. With no write in progress, ``withheld`` names the states
+    a dead write left only withheld: pending at a settled stamp, each at its committed epoch (``EpochSnapshot.withheld``)."""
 
     def __init__(self, states: Sequence[str]) -> None:
         self.version = 1
@@ -212,6 +216,8 @@ class _Stamp:
         self.holders: dict[str, int] = {}
         self.lane_epochs: dict[str, int] = {}
         self.writes: dict[str | None, int] = {}
+        #: the states a dead write left only withheld, answered while no write is in progress
+        self.withheld: frozenset[str] = frozenset()
         self.laned = False
         self.reads = 0
         self.on_read: Callable[[], Any] | None = None
@@ -222,7 +228,9 @@ class _Stamp:
             hook, self.on_read = self.on_read, None
             await hook()
         if not self.holders:
-            return SimpleNamespace(version=self.version, epochs=dict(self.epochs), pending=frozenset())
+            return SimpleNamespace(
+                version=self.version, epochs=dict(self.epochs), pending=self.withheld, withheld=self.withheld
+            )
         pending = frozenset(key.rpartition(LANE_MARK_SEPARATOR)[2] for key in self.holders)
         return Unsettled(
             "a load",
@@ -687,3 +695,124 @@ async def test_finished_loads_under_a_write_cost_the_same_reads_as_at_a_settled_
         counts[kind] = (logs.change_reads, logs.walks)
         assert l3.statements == 0
     assert counts["under_write"] == counts["settled"], f"the finished take read the log more: {counts}"
+
+
+# --- the label's position: a table whose only leftovers are held files naming held states ----------------------------
+
+
+#: table A's mark after the warm: its one record
+_WARM_MARK = "inc:1"
+
+
+def _dead_world(states: int) -> tuple[_World, list[str], list[str]]:
+    """a world of ``states`` states, the first half (at least one) the ones a dead write will hold."""
+    names = [f"S{at:02d}" for at in range(states)]
+    return _world(names), names, names[: max(1, states // 2)]
+
+
+async def _a_dead_write(world: _World, volume: Path, dead: Sequence[str]) -> None:
+    """a write lands one file of table A naming only ``dead``'s states, then dies: no write in progress, its states
+    only withheld at their committed epochs, its file held by file name (its version above every bound)."""
+    stamp, follower = world[2], world[4]
+    version = stamp.begin([f"state:{state}" for state in dead])
+    await _write(world, volume, _A, version, "dead", [(state, 0, 900) for state in dead])
+    await follower.catch_up()
+    stamp.holders, stamp.writes = {}, {}
+    stamp.version = version
+    stamp.withheld = frozenset(f"state:{state}" for state in dead)
+
+
+async def _label_and_marks(follower: CopyFollower) -> tuple[Any, WriterCopy]:
+    at = CopyAt(root="", version="", rules={}, schemas={})
+    async with follower.current() as (_state, label, marks):
+        return label, WriterCopy.of(at, _A, label, marks)
+
+
+@pytest.mark.parametrize("states", [3, 20])
+async def test_a_table_left_only_held_files_naming_held_states_is_labelled_at_its_head(
+    _volume: Path, states: int
+) -> None:
+    """Prod's form of the per-scope rule (reports' prod, 2026-12-20: ``files_heard`` naming the dead write's states).
+    ``_marks_labelled`` gives a table the pass's mark when nothing of it is left but changes of the label's held scopes;
+    the parked-key form is tested in ``test_copy_follower``, this is the held-by-file-name one. Flips if a table whose
+    only leftover is a held file naming only the dead write's (only withheld) states is not labelled at its head
+    (``WriterCopy.label_at``) while its own mark stays short of it, or if the dead write's rows show. Two sizes: 3 states
+    (1 dead) and 20 (10 dead). No L3 statement."""
+    world, names, dead = _dead_world(states)
+    l3, logs, _stamp, backend, follower = world
+    warm = await _warmed(world, names)
+    await _a_dead_write(world, _volume, dead)
+    for _ in range(2):
+        await follower.catch_up()
+    head = await logs.current(_A)
+    label, copy = await _label_and_marks(follower)
+    assert isinstance(label, PartialStamp), label
+    assert label.withheld == {f"state:{state}" for state in dead}, label
+    assert copy.applied != head, "the table's own mark passed a dead write's change still held"
+    assert copy.label_at == head, "a table left only held files naming held states was not labelled at its head"
+    assert _copy(backend) == warm, "a dead write's rows showed"
+    assert l3.statements == 0
+
+
+@pytest.mark.parametrize("states", [3, 20])
+async def test_a_held_file_naming_a_state_beside_the_dead_writes_holds_that_state_and_never_passes_its_record(
+    _volume: Path, states: int
+) -> None:
+    """The other side of the rule above. ``_held_only_by`` lets a table pass its own mark only when every held file
+    names held states alone; a file naming any other state keeps the old mark. The copy never leaves such a file: a
+    state a held file names is held by the label too (``_waiting_scopes``), so it is never judged caught up while its
+    change waits. Flips if a table holding, beside the dead write's file, a finished change of another state heard
+    after the pass read its stamp (taken by a later pass) labels that state not held, or only withheld, or the writer's
+    rule (``scope_standings``) judges it anything but held against the head; or if a later pass does not apply it and leave the label held only for the
+    dead write. Two sizes: 3 states and 20. No L3 statement. (A held file naming no state, a table whose key names
+    none, keeps the old mark too: ``_held_only_by``'s ``entry.states is not None``; this world's tables name theirs.)"""
+    bus = FakeNatsClient()
+    registry = CollectionRegistry()
+    names = [f"S{at:02d}" for at in range(states)]
+    dead = names[: max(1, states // 2)]
+    free = names[-1]
+    world = _world(names, registry)
+    l3, logs, stamp, backend, follower = world
+    await _warmed(world, names)
+    await registry.start_invalidation_listener(bus)
+    try:
+        await _a_dead_write(world, _volume, dead)
+        await follower.catch_up()
+        before = await logs.current(_A)
+        late_file = await asyncio.to_thread(
+            _file, _volume, _A, versioned_write_id(stamp.version, "free-late"), [(free, 1, 52)]
+        )
+
+        async def heard_late() -> None:
+            # a change of a state no write holds, its record past the generation the pass read, a peer broadcasting it
+            token = logs.commit(_A, [(free, 1)], delta_file=late_file)
+            sender = CollectionRegistry()
+            await sender.publish_invalidations(
+                bus, _A, invalidation_batches([(free, "1")]), generation=token, bump_rows=1
+            )
+            await asyncio.sleep(0.05)
+
+        stamp.on_read = heard_late
+        await follower.catch_up()
+        late = await logs.current(_A)
+        label, copy = await _label_and_marks(follower)
+        assert isinstance(label, PartialStamp), label
+        assert f"state:{free}" in label.held and f"state:{free}" not in label.withheld, (
+            f"{free}, named by a held file, was labelled caught up: {label}"
+        )
+        # every record up to the label's position is applied or held back for a state the label holds, the late one
+        # among them: so the rule (the writer's) calls that state held, never caught up, against the head
+        standing = scope_standings(
+            [f"state:{free}"], held=copy.held, withheld=copy.withheld, label_at=copy.label_at, head=late
+        )
+        assert standing.held == {f"state:{free}"}, f"{free}, its change still held, was judged {standing}: {copy}"
+        assert copy.applied == _WARM_MARK and before != late
+        for _ in range(2):
+            await follower.catch_up()
+        label, copy = await _label_and_marks(follower)
+        assert _copy(backend)[_A][(free, 1)] == 52, "the late change did not apply"
+        assert isinstance(label, PartialStamp) and label.held == {f"state:{state}" for state in dead}, label
+        assert copy.label_at == late, "with only the dead write's file left, the table was not labelled at its head"
+        assert l3.statements == 0
+    finally:
+        await registry.stop_invalidation_listener()

@@ -417,7 +417,16 @@ async def test_load_all_grants_speed_at_real_size(pg_pool: asyncpg.Pool) -> None
 @pytest.mark.asyncio
 async def test_a_walked_change_applies_as_fast_as_a_bare_keyed_read(pg_pool: asyncpg.Pool, nats_container: str) -> None:
     """one epoch the walk applies -- its row message, the keyed read, the cache update -- against a bare
-    ``WHERE grant_id = $1`` on the same database."""
+    ``WHERE grant_id = $1`` on the same database plus the one L2 presence check the walk owes the key.
+
+    Why the check is on the bare side: each pod's L2 key is its own (per-principal scope), so every pod must evict
+    its own copy on each change or a revoked grant is enforced forever (CollectionRegistry._evict_collection_row),
+    and the eviction's presence probe is the one NATS KV get that keeps an absent key from gaining a delete marker
+    per receiver (BaseCollection.delete_l2_entry). It costs about 216 us of CPU, nearly all nats-py's request and
+    reply (about 161 us; 71 us of it the transport floor), and no request-based probe is cheaper (2026-12-20:
+    direct get 179 us, the STREAM.MSG.GET API 181 us, a delete with a marker lifetime 226 us). Against the bare read
+    alone (0.1-0.2 ms on the pool's runners) that required check alone made 2.3-2.5x. The owner ruled (2026-12-20)
+    that the bare side counts it and the 2.0x bar stays: anything else the walk does still has to fit."""
     keys = await _seed_grants(pg_pool, _SPEED_GRANTS)
     async with _pods(nats_container, pg_pool) as (_pod_a, pod_b):
         target = keys[len(keys) // 2]
@@ -433,6 +442,8 @@ async def test_a_walked_change_applies_as_fast_as_a_bare_keyed_read(pg_pool: asy
                 f"SELECT {_GRANT_COLUMNS} FROM mcp_tool_grants WHERE grant_id = $1",  # noqa: S608
                 target,
             )
+            # the walk's own eviction of the same key: the pod holds no L2 copy of it, so the probe finds none
+            assert not await pod_b.grants.delete_l2_entry((str(target),))
 
         # in turn, run by run, so the host's noise falls on both alike; and retaken, as every speed ratio is, when
         # the host's own idle loop was late over the runs or the process waited on the disk (best_seconds_interleaved:

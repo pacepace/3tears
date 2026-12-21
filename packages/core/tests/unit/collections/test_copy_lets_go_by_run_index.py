@@ -205,6 +205,12 @@ def _backend(
     )
 
 
+def _held_and_expected(store: SharedArrowStore, held: pa.Table, gone: tuple[str, ...]) -> bool:
+    """whether the store holds exactly the seeded rows less run 17 of ``gone``: read, sorted and compared in the
+    caller's thread, never on the loop it tests (every row of 510 parts, ~4x the work from 51 to 200 states)."""
+    return bool(_held(store).equals(_sorted(_without_run(held, gone, 17))))
+
+
 async def test_a_run_held_in_a_range_named_part_and_an_overlapping_arrival_part_is_let_go_from_both(
     store: SharedArrowStore, lines: _Lines
 ) -> None:
@@ -220,13 +226,13 @@ async def test_a_run_held_in_a_range_named_part_and_an_overlapping_arrival_part_
         [("lsf", SCHEMA, TIERED), ("trigger", TRIGGER, TRIGGER_RULE)],
     )
     try:
-        before = _files(store)
+        before = await asyncio.to_thread(_files, store)
         await backend.apply([ChangePage(ROWS, "trigger", _trigger_rows())])
-        after = _files(store)
+        after = await asyncio.to_thread(_files, store)
         rewritten = {part for part in after if before.get(part) != after[part]}
         assert rewritten == {_name("VA", 7), _arrival_name("VA")}
         assert set(after) == set(before)
-        now = _held(store)
+        now = await asyncio.to_thread(_held, store)
         assert not pc.any(pc.and_(pc.equal(now["state"], "VA"), pc.equal(now["run_id"], _FIRST_RUN + 17))).as_py(), (
             "a row of the let-go run is left"
         )
@@ -263,11 +269,11 @@ async def test_a_let_go_of_three_states_runs_maps_only_the_parts_their_lists_nam
         [("lsf", SCHEMA, TIERED), ("trigger", TRIGGER, TRIGGER_RULE)],
     )
     try:
-        before = _files(store)
+        before = await asyncio.to_thread(_files, store)
         await backend.apply([ChangePage(ROWS, "trigger", _trigger_rows())])
-        after = _files(store)
+        after = await asyncio.to_thread(_files, store)
         assert {part for part in after if before.get(part) != after[part]} == {_name(s, 7) for s in gone}
-        assert _held(store).equals(_sorted(_without_run(held, gone, 17)))
+        assert await asyncio.to_thread(_held_and_expected, store, held, gone)
         (line,) = lines.said("a change's let-go written")
         assert line["parts_read"] == len(gone), line
         assert line["rows_lost"] == {"lsf": len(gone) * _ROWS_A_RUN}, line
@@ -357,13 +363,14 @@ async def test_a_long_scope_at_the_tier_limit_holding_only_range_less_parts_keep
     parts are found by ``tier_of`` alone, which reads no range-less name: the state then took a 25th part (shown
     2026-12-07 on order C7's head), and a part more with each change after, the bound merge finding none either."""
     await asyncio.to_thread(_seeded_range_less, store)
-    held = _held(store)
+    held = await asyncio.to_thread(_held, store)
     backend = _backend(store, None, [("lsf", SCHEMA, TIERED)])
     try:
         written = _run_rows(_LONG, 13)
         await backend.apply([ChangePage(ROWS, "lsf", written)])
-        assert len(_files(store)) <= 24, sorted(_files(store))
-        assert _held(store).equals(_sorted(pa.concat_tables([held, written])))
+        files = await asyncio.to_thread(_files, store)
+        assert len(files) <= 24, sorted(files)
+        assert (await asyncio.to_thread(_held, store)).equals(_sorted(pa.concat_tables([held, written])))
     finally:
         await backend.close()
 
@@ -376,13 +383,14 @@ async def test_the_bound_merge_brings_a_long_scope_of_range_less_parts_back_to_i
     ``copy_parts.TIER_TARGET`` (8) parts, every row kept, the merged part named by its runs' range. Flips if the
     bound merge finds parts by ``tier_of`` alone: it found none of these and merged nothing (shown 2026-12-07)."""
     await asyncio.to_thread(_seeded_range_less, store)
-    held = _held(store)
+    held = await asyncio.to_thread(_held, store)
     backend = _backend(store, None, [("lsf", SCHEMA, TIERED)])
     try:
         merged = await backend.merge()
         assert merged is not None and merged.table == "lsf"
-        assert len(_files(store)) == TIER_TARGET, sorted(_files(store))
-        assert _held(store).equals(held)
+        files = await asyncio.to_thread(_files, store)
+        assert len(files) == TIER_TARGET, sorted(files)
+        assert (await asyncio.to_thread(_held, store)).equals(held)
         assert await backend.merge() is None
     finally:
         await backend.close()

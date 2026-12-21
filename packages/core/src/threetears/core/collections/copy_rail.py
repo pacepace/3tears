@@ -24,7 +24,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower
 
 if pa is not None:
     # 3tears' own module, outside the try: a failure to import it is a failure, never "no Arrow here"
-    from threetears.core.arrow_keys import decimal_texts, zoned_instant_texts
+    from threetears.core.arrow_keys import _instant_texts, decimal_texts, zoned_instant_texts
 
 __all__ = ["rail_typed"]
 
@@ -89,7 +89,7 @@ def _rail_arrow(column: Any, kind: Any) -> Any:
         if exact_instant and given.tz is not None:
             return zoned_instant_texts(column)
         if exact_instant:
-            text = pc.strftime(pc.cast(column, pa.timestamp("us")), format="%Y-%m-%d %H:%M:%S")
+            text = _instant_texts(pc.cast(column, pa.timestamp("us")), separator=" ")
             return pc.if_else(pc.ends_with(text, ".000000"), pc.utf8_slice_codeunits(text, 0, 19), text)
         if pa.types.is_boolean(given):
             return pc.if_else(column, "True", "False")

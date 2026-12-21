@@ -396,6 +396,26 @@ async def test_a_measurement_naming_no_threads_spins_nothing_and_one_thread_spin
     assert asked == [1, 1, 1]
 
 
+async def test_the_cores_are_probed_on_a_thread_while_the_test_s_loop_waits(
+    scripted: Callable[[list[float]], None],
+    spin: Callable[[list[float]], tuple[Callable[[int], float], list[int]]],
+) -> None:
+    """Flips if :func:`trusted` takes the spin on the loop's own thread: the spin's start, join and record held a test's
+    loop past the loop-stall guard's 0.25 s on the pool's slowest timing host (brooks-nas, 2026-12-17)."""
+    scripted([0.0])
+    probe, asked = spin([0.010] * 3)
+    loop_thread = threading.get_ident()
+    probed_on: list[int] = []
+
+    def where(threads: int) -> float:
+        probed_on.append(threading.get_ident())
+        return probe(threads)
+
+    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=where)
+    assert asked == [1, 1, 1]
+    assert loop_thread not in probed_on, "the spin was taken on the test's loop"
+
+
 async def test_the_reference_is_the_host_s_fastest_spin_and_a_faster_take_lowers_it(
     scripted: Callable[[list[float]], None],
     spin: Callable[[list[float]], tuple[Callable[[int], float], list[int]]],

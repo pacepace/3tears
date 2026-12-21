@@ -365,11 +365,13 @@ async def test_a_heartbeat_naming_a_delivery_that_never_came_raises_through_one_
 
 
 async def test_a_refused_create_raises_without_a_second_try(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Flips if a create that is never answered is tried again in the same read, rather than raising once."""
+    """Flips if a create that is never answered is tried again in the same read, rather than raising once, or
+    raises another error than a read that ended early for any other reason."""
     change_log, client = _log(10, [_Plan(records=0, refused=True)], monkeypatch)
 
-    with pytest.raises(KvError, match="could not be read"):
+    with pytest.raises(KvError, match="could not be read") as raised:
         await _read(change_log, 10)
+    assert "ended early: 0 records read through sequence 0" in str(raised.value), "not the error a cut read raises"
     assert len(client.js.creates) == 1
 
 

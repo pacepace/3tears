@@ -7,6 +7,7 @@ what the rail's proxy is asked to tell (``hub_capabilities``: an older hub names
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -43,14 +44,19 @@ class _Rail:
             return [{"state": lead} for lead in leads[:limit]]
         order = [column.strip('"') for column in sql.rsplit("ORDER BY ", 1)[1].split(" LIMIT")[0].split(", ")]
         rows = list(self.rows)
-        used = 0
-        if 'WHERE "state" = $1' in sql or 'WHERE ("state" = $1)' in sql:
-            rows, used = [row for row in rows if row["state"] == params[0]], 1
-        elif '"state" = ANY($1::text[])' in sql:
-            rows, used = [row for row in rows if row["state"] in params[0]], 1
+        if '"state" = ANY($1::text[])' in sql:
+            rows = [row for row in rows if row["state"] in params[0]]
         if "> (" in sql:
+            used = 1 if 'WHERE "state" = $1' in sql or 'WHERE ("state" = $1)' in sql or "ANY($1" in sql else 0
+            if used and "ANY($1" not in sql:
+                rows = [row for row in rows if row["state"] == params[0]]
             cursor = tuple(params[used : used + len(order)])
             rows = [row for row in rows if tuple(row[column] for column in order) > cursor]
+        else:
+            # equalities and one range (a filter, or a stepped cursor on YugabyteDB: ``"state" = $1 AND "geo" > $2``)
+            for column, op, mark in re.findall(r'"(\w+)" (=|>) \$(\d+)(?!::)', sql):
+                value = params[int(mark) - 1]
+                rows = [row for row in rows if (row[column] == value if op == "=" else row[column] > value)]
         return sorted(rows, key=lambda row: tuple(row[column] for column in order))[:limit]
 
 
@@ -82,18 +88,33 @@ class TestWhichReadsWalkTheLead:
             assert not any(sql.startswith("SELECT DISTINCT") for sql in rail.statements), rail.statements
 
     async def test_a_lead_no_one_names_hashed_or_a_filter_pins_is_never_walked_nor_asked_about(self) -> None:
-        """Flips if a read whose lead is not named hashed, whose key is one column, or whose filter pins the lead asks
-        the hub what it runs on, or walks."""
-        rail = _Rail(frozenset({"dialect:yugabyte"}), _rows())
+        """Flips if a read whose lead is not named hashed, or whose filter pins the lead, walks; if a read whose cursor
+        takes no steps (a one-column key) or that never has a cursor (one page) asks the hub what it runs on; or if a
+        read of a key of more than one column with a cursor asks more than once, a reader, or keeps the three forms on
+        YugabyteDB (owner ruling 2026-12-20: such a read may ask once a reader, so it steps there)."""
+        one_column = _Rail(frozenset({"dialect:yugabyte"}), _rows())
+        await read_keyset_pages(one_column, "SELECT * FROM t", ("geo",), page_size=5, lead_array="bigint[]")
+        assert one_column.asked == 0
 
-        await read_keyset_pages(rail, "SELECT * FROM t", ("state", "geo"), page_size=5)
-        await read_keyset_pages(rail, "SELECT * FROM t", ("geo",), page_size=50, lead_array="bigint[]")
-        await read_keyset_pages(
+        one_page = _Rail(frozenset({"dialect:yugabyte"}), _rows())
+        await read_keyset_pages(one_page, "SELECT * FROM t", ("state", "geo"), page_size=50)
+        assert one_page.asked == 0
+
+        rail = _Rail(frozenset({"dialect:yugabyte"}), _rows())
+        unnamed = await read_keyset_pages(rail, "SELECT * FROM t", ("state", "geo"), page_size=5)
+        pinned = await read_keyset_pages(
             rail, "SELECT * FROM t", ("state", "geo"), where={"state": "TX"}, page_size=5, lead_array="text[]"
         )
+        again = await read_keyset_pages(rail, "SELECT * FROM t", ("state", "geo"), where={"state": "TX"}, page_size=5)
 
-        assert rail.asked == 0
+        assert unnamed.rows == _rows()
+        assert pinned.rows == again.rows == [row for row in _rows() if row["state"] == "TX"]
+        # one ask, the reader's, for every read through it
+        assert rail.asked == 1
         assert not any(sql.startswith("SELECT DISTINCT") for sql in rail.statements), rail.statements
+        # stepped past the pin: an equality prefix and one range, never the three forms' leading bound
+        assert not any(" >= $" in sql for sql in rail.statements), rail.statements
+        assert any('"geo" > $2' in sql and "> (" not in sql for sql in rail.statements), rail.statements
 
     async def test_a_walk_past_a_saved_key_reads_exactly_the_rows_after_it(self) -> None:
         """Flips if a walk resumed past a key inside a lead value skips or repeats a row."""
@@ -237,8 +258,10 @@ class TestALeadASetFilterPins:
     ) -> None:
         """Flips if a set-pinned read on Postgres names its cursor three ways (beside ``lead = ANY`` the leading
         bound and the expansion shrink Postgres's estimate until it bitmap-scans and sorts every row left in the
-        set: 85,019 rows scanned for 30,029 on Postgres 16), or if YugabyteDB's ordered-lead read loses the leading
-        bound it seeks by. Either way every row comes once, in key order."""
+        set: 85,019 rows scanned for 30,029 on Postgres 16), or if YugabyteDB's ordered-lead read names its cursor any
+        way but stepped down the key, an equality prefix and one range a statement (it seeks the three forms by their
+        leading bound alone, reading the cursor's leading value again each page). Either way every row comes once, in
+        key order."""
         recorded = l3(races)
 
         read = await read_keyset_pages(
@@ -253,9 +276,16 @@ class TestALeadASetFilterPins:
         # the pages past the first that step past a cursor (on Postgres some windows start past the cursor's value)
         pages = [sql for sql, params in recorded.statements[1:] if " FROM t" in sql and len(params) == 3]
         assert pages, recorded.statements
-        assert all('("race", "geo") > ($2, $3)' in sql for sql in pages), pages
         three_ways = [sql for sql in pages if '"race" >= $2' in sql or " OR (" in sql]
-        assert (not three_ways) if row_seek else (three_ways == pages), pages
+        if row_seek:
+            assert all('("race", "geo") > ($2, $3)' in sql for sql in pages), pages
+            assert not three_ways, pages
+            return
+        # YugabyteDB: past the cursor the deepest step (the lead equal, the rest past it), then the step below it
+        assert all('"race" = $2 AND "geo" > $3' in sql and ") > (" not in sql for sql in pages), pages
+        assert not three_ways, pages
+        below = [sql for sql, params in recorded.statements[1:] if " FROM t" in sql and len(params) == 2]
+        assert below and all('"race" > $2 ORDER BY' in sql for sql in below), recorded.statements
 
     async def test_a_set_pinned_read_on_postgres_pins_each_page_past_the_first_to_a_window_of_the_values(
         self, races: duckdb.DuckDBPyConnection
