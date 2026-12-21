@@ -66,7 +66,16 @@ from threetears.evals.schema import (
     MeasureThreshold,
     ScheduledLaunch,
 )
-from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, ClaimRescore, EvalResult, RoleUsage, RubricDim
+from threetears.evals.schema.models import (
+    TRANSCRIPT_DIM_ID,
+    ClaimRegrade,
+    ClaimRegradePrior,
+    ClaimRescore,
+    EvalResult,
+    JudgeRescore,
+    RoleUsage,
+    RubricDim,
+)
 from threetears.evals.schema.schedule import FireState, schedule_doc_id
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import declared, make_eval_result, make_eval_run
@@ -781,6 +790,18 @@ async def test_a_spend_read_totals_each_provider_s_units_by_mode_and_keeps_units
                 ),
                 unmetered,
                 RoleUsage(role="external", provider="searxng", provider_unit="searches"),
+                # Only unanswered calls: no answer, skipped as the run summary skips it.
+                RoleUsage(role="external", provider="searxng", provider_unit="searches", unanswered_lost=2),
+            ],
+            judge_rescores=[
+                JudgeRescore(
+                    dims=["conversation.tone"],
+                    prior_judge_error="the judge's reply did not parse as the scoring schema",
+                    scores={"conversation.tone": 4},
+                    judge_model="judge-model",
+                    usage=[searched.model_copy(update={"provider_units": 1, "call_count": 1})],
+                    cost_usd=0.0,
+                )
             ],
         ),
         # Written over a cut attempt, whose units no row keeps; re-judged, and the re-judge's search is counted.
@@ -796,6 +817,16 @@ async def test_a_spend_read_totals_each_provider_s_units_by_mode_and_keeps_units
                     prior={"enriched.claims": "cost_cap"},
                     judge_model="judge-model",
                     usage=[searched.model_copy(update={"provider_units": 1, "call_count": 1})],
+                    cost_usd=0.0,
+                )
+            ],
+            claim_regrades=[
+                ClaimRegrade(
+                    criteria=["enriched.claims"],
+                    prior={"enriched.claims": ClaimRegradePrior(fingerprint=None, loss="cost_cap")},
+                    fingerprints={"enriched.claims": "e" * 64},
+                    judge_model="judge-model",
+                    usage=[searched.model_copy(update={"provider_units": 2, "call_count": 3})],
                     cost_usd=0.0,
                 )
             ],
@@ -817,8 +848,11 @@ async def test_a_spend_read_totals_each_provider_s_units_by_mode_and_keeps_units
             calls_units_unknown=5,
             rows_uncounted=1,
         ),
-        UnitsSpent(role="judge", provider="port", provider_unit="query", units=4, calls=5),
-    ], "a token-metered row names no unit and is not counted; a row of no count of its unit is never read as none"
+        UnitsSpent(role="judge", provider="port", provider_unit="query", units=7, calls=9),
+    ], (
+        "a token-metered row names no unit and is not counted; a row of no count of its unit is never read as none; "
+        "a cell's re-judges and re-grades count beside it"
+    )
     assert spend.attempts_units_unknown == 1
 
 

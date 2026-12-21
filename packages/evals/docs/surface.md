@@ -264,7 +264,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `ops.schedule_run_now`: Run a schedule's stored launch now, by hand, as an `apparatus` launch.
 - `ops.schedule_update`: Edit a schedule: its declaration replaced, at the next version.
 - `ops.schedules_list`: Every schedule in a scope, oldest first.
-- `ops.spend_by_mode`: What a scope's runs recorded spending, totalled by the mode their launch stated.
+- `ops.spend_by_mode`: What a scope's runs recorded spending, totalled by the mode their launch stated: dollars, and metered units.
 - `ops.start_paid_call`: Start a host action's one paid model call: admitted against its cap in the call, made in a job.
 
 ### `negotiation` (7)
