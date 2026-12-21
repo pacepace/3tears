@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.100.1 -- 2026-12-20
+
 ### core: a recreate's key work runs on a thread
 
 **Fixed.** `DeltaRecreator`'s recreate from L3 names a record's keys, filters a file's keys under its clears and drops,
