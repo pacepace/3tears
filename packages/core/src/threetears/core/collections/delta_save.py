@@ -306,6 +306,37 @@ async def save_in_worker(root: Path, deltas: Mapping[str, TableDelta], write_id:
     return dict(answer)
 
 
+async def remove_in_worker(root: Path, names: Sequence[str]) -> None:
+    """remove delta files no record can name (their commit is known not to have landed), and their temporary names,
+    in the save worker: the files' own volume work, as their save was (design-delta-save-overlaps-the-copy.md,
+    question 3).
+
+    :param root: the delta files' directory
+    :ptype root: Path
+    :param names: the files, under the root
+    :ptype names: Sequence[str]
+    :return: nothing
+    :rtype: None
+    :raises OSError: when a file cannot be removed
+    :raises BrokenProcessPool: when the worker died
+    """
+    await _WORKERS.run(remove_delta_job, str(root), tuple(names))
+
+
+def remove_delta_job(root: str, names: tuple[str, ...]) -> None:
+    """remove each file and its temporary name, in a worker process (:func:`remove_in_worker`); one already gone is
+    left so.
+
+    :param root: the delta files' directory
+    :ptype root: str
+    :param names: the files, under the root
+    :ptype names: tuple[str, ...]
+    :return: nothing
+    :rtype: None
+    """
+    _remove(Path(root), names)
+
+
 def _constants_bytes(constants: Mapping[str, Any]) -> bytes:
     """a load's constants as plain data a worker takes: one Arrow row, as IPC bytes (:func:`_constants_of` reads them
     back). Blocking.

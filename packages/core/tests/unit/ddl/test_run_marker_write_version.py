@@ -110,8 +110,8 @@ async def test_a_direct_store_stamps_each_run_marker_with_the_write_version(now:
         if call.args[0].startswith("INSERT INTO threetears_run_markers")
     ]
     assert [args[1:] for args in inserts] == [
-        ("ve_projections", now + 3, "PA", 7, 41),
-        ("ve_projections", now + 4, "PA", 8),
+        ("ve_projections", now + 3, ["PA"], [7], 41),
+        ("ve_projections", now + 4, ["PA"], [8]),
     ]
     assert "source_version" in inserts[0][0] and "source_version" not in inserts[1][0]
 

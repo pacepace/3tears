@@ -983,7 +983,8 @@ class AccessShapeAnswers(DerivedCollection[ShapeAnswerRow]):
             if kv is None:
                 return
             for key in keys:
-                entry = await kv.get_entry(key=self.l2_key(key))
+                l2_key = self._l2_access_key(key)
+                entry = await kv.get_entry(key=l2_key)
                 if entry is None:
                     continue
                 raw, revision = entry
@@ -994,7 +995,7 @@ class AccessShapeAnswers(DerivedCollection[ShapeAnswerRow]):
                     # answers with it, so it is stale here too
                     decoded = None
                 if not isinstance(decoded, dict) or not self._current(decoded, str(decoded.get("context"))):
-                    await kv.delete(key=self.l2_key(key), revision=revision)
+                    await kv.delete(key=l2_key, revision=revision)
         # prawduct:allow prawduct/broad-except -- background work no caller awaits: whatever it raises is recorded
         # here or nowhere, and an entry left in L2 is still checked against its stamp on every read
         except Exception as exc:  # noqa: BLE001

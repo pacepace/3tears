@@ -258,6 +258,38 @@ async def test_a_changed_row_of_a_held_run_rewrites_only_its_part_and_the_part_k
         await backend.close()
 
 
+def _fifty_change(
+    rng: np.random.Generator, expected: pa.Table, used: set[int]
+) -> tuple[list[ChangePage], pa.Table, pa.Table]:
+    """one change of the fifty-changes test: in each state a run no part holds, rows of a held run changed and a new
+    key of it; and a held key deleted that no rows page names. Draws from ``rng`` in a fixed order and adds each new run
+    to ``used``, so the fifty are the same every run.
+
+    :param rng: the test's generator
+    :ptype rng: np.random.Generator
+    :param expected: the rows the copy holds before the change
+    :ptype expected: pa.Table
+    :param used: the runs drawn so far
+    :ptype used: set[int]
+    :return: the change's pages, its rows and its deleted keys
+    :rtype: tuple[list[ChangePage], pa.Table, pa.Table]
+    """
+    written: list[pa.Table] = []
+    for state in ("NC", "VA"):
+        fresh = int(rng.choice([run for run in range(0, 420) if run not in used]))
+        used.add(fresh)
+        written.append(_rows(state, fresh, range(int(rng.integers(1, 12))), votes=int(rng.integers(100))))
+        state_rows = expected.filter(pc.equal(expected["state"], state))
+        held_run = int(rng.choice(pc.unique(state_rows["run_id"]).to_numpy())) - _FIRST_RUN
+        written.append(_rows(state, held_run, [0, 1], votes=int(rng.integers(100))))
+        written.append(_rows(state, held_run, [1_000 + int(rng.integers(1_000_000))], votes=1))
+    rows = pa.concat_tables(written)
+    # a held key deleted that no rows page names
+    survivors = expected.take(rows_not_named(expected, rows.select(_KEY), _KEY))
+    deleted = survivors.slice(int(rng.integers(survivors.num_rows)), 1).select(list(_KEY))
+    return [ChangePage(ROWS, "lsf", rows), ChangePage(KEYS, "lsf", deleted)], rows, deleted
+
+
 async def test_fifty_changes_of_new_and_held_runs_keep_every_part_listed_and_the_copy_equal_to_the_rows_applied(
     store: SharedArrowStore, lines: _Lines
 ) -> None:
@@ -280,22 +312,9 @@ async def test_fifty_changes_of_new_and_held_runs_keep_every_part_listed_and_the
     arrivals = 0
     try:
         for _ in range(50):
-            pages: list[ChangePage] = []
-            written: list[pa.Table] = []
-            for state in ("NC", "VA"):
-                fresh = int(rng.choice([run for run in range(0, 420) if run not in used]))
-                used.add(fresh)
-                written.append(_rows(state, fresh, range(int(rng.integers(1, 12))), votes=int(rng.integers(100))))
-                state_rows = expected.filter(pc.equal(expected["state"], state))
-                held_run = int(rng.choice(pc.unique(state_rows["run_id"]).to_numpy())) - _FIRST_RUN
-                written.append(_rows(state, held_run, [0, 1], votes=int(rng.integers(100))))
-                written.append(_rows(state, held_run, [1_000 + int(rng.integers(1_000_000))], votes=1))
-            rows = pa.concat_tables(written)
-            pages.append(ChangePage(ROWS, "lsf", rows))
-            # a held key deleted that no rows page names
-            survivors = expected.take(rows_not_named(expected, rows.select(_KEY), _KEY))
-            deleted = survivors.slice(int(rng.integers(survivors.num_rows)), 1).select(list(_KEY))
-            pages.append(ChangePage(KEYS, "lsf", deleted))
+            # the change's rows and its deleted key, built off the loop: the filters and the take over the copy's rows
+            # are CPU, and held the loop past its stall limit on a loaded runner (0.280 s, release v0.100.0)
+            pages, rows, deleted = await asyncio.to_thread(_fifty_change, rng, expected, used)
             applied = await backend.apply(pages)
             arrivals += sum(1 for part in applied.parts["lsf"] if "-c" in part)
             expected = await asyncio.to_thread(_upserted, expected, rows, deleted)
