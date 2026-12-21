@@ -956,3 +956,10 @@ evals/claims-nominate-1587) covers `test_the_workspace_declares_an_honest_versio
 `test_the_check_reads_the_ledger_the_caller_gate_reads` until the evals line takes v0.98.0. Both fail on merge-base
 a70ca5345 too; the whole run of 38e590f17 (2026-12-21T14:45Z) is 74,742 passed and those two failed. The
 verify-resolutions review runs with `--force` under it; any other red still stops the merge.
+
+**2026-12-21 (a search a port answered without searching bills no query unit).** Relayed by Discodon (owner's choice,
+verbatim: "Fix in 3tears (Recommended)"): the engine bills a claims search that made no live search as 0 `query`
+units, so the stored judge rows' units equal the live searches made (Discodon's monthly allowance of 1,000
+development searches). The ruling covers this billing change only; Discodon asks the owner separately before it
+moves its pin past d1bb5f0fe. The `spend_by_mode` units read rode along at Discodon's request, as the user's
+"@discodon may need help with search feature" allowed.
