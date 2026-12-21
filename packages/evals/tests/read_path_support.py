@@ -160,9 +160,11 @@ class HookedDocuments(dict[tuple[str, str], dict[str, Any]]):
 def hook_reads(store: InMemoryDocumentStore) -> HookedDocuments:
     """Hook each pass ``store``'s reads make over its documents; set the hook on what this returns.
 
-    The store reads its documents through its own read-only :attr:`~InMemoryDocumentStore.documents`, so ``store``
-    becomes an instance of a subclass of its own class whose ``documents`` hands each pass a hooked copy: every
-    other method, its own or a fault's, stays as it was.
+    A typed read walks the store's index of one type through its own :meth:`~InMemoryDocumentStore.iter_by_doc_type`,
+    and any other read of the documents goes through its read-only :attr:`~InMemoryDocumentStore.documents`, so
+    ``store`` becomes an instance of a subclass of its own class whose ``iter_by_doc_type`` calls the hook once per
+    sweep and whose ``documents`` hands each pass a hooked copy: every other method, its own or a fault's, stays as
+    it was.
     """
     hooks = HookedDocuments()
 
@@ -171,5 +173,14 @@ def hook_reads(store: InMemoryDocumentStore) -> HookedDocuments:
         seen.hook = hooks.hook
         return seen
 
-    store.__class__ = type(f"Hooked{type(store).__name__}", (type(store),), {"documents": property(documents)})
+    def iter_by_doc_type(self: InMemoryDocumentStore, doc_type: str, scope_id: str) -> Iterator[str]:
+        if hooks.hook is not None:
+            hooks.hook()
+        return InMemoryDocumentStore.iter_by_doc_type(self, doc_type, scope_id)
+
+    store.__class__ = type(
+        f"Hooked{type(store).__name__}",
+        (type(store),),
+        {"documents": property(documents), "iter_by_doc_type": iter_by_doc_type},
+    )
     return hooks

@@ -8,6 +8,8 @@ imports :class:`~threetears.evals.providers.ProviderError` only to catch it neve
 
 from __future__ import annotations
 
+import ssl
+
 import httpx
 import pydantic
 
@@ -21,7 +23,7 @@ def describe_failure(exc: BaseException) -> ProviderFailure:
     """What the engine may know of a call through the client that raised: the host's ``failure_describer``.
 
     Total over ``BaseException``. A :class:`ProviderError` is its own text (the provider, the status, the
-    message; never the body) with its ``owner``. An ``httpx`` timeout or transport error names the host it
+    message; never the body) with its ``owner``. An ``httpx`` timeout or transport error, or an ``ssl.SSLError``, names the host it
     was talking to and the error's type. A reply :meth:`~threetears.evals.providers.Model.json` could not validate
     names the schema and the first error, leaving out the reply itself. Anything else is withheld, since its text is
     unknown, as :func:`~threetears.evals.kernel.withhold_failure_detail` does. Every failure but a
@@ -37,6 +39,11 @@ def describe_failure(exc: BaseException) -> ProviderFailure:
         what = "timed out" if isinstance(exc, httpx.TimeoutException) else "could not be sent"
         return ProviderFailure(
             f"the request to {host} {what} ({type(exc).__name__})", payload_withheld=False, owner="candidate"
+        )
+    if isinstance(exc, ssl.SSLError):
+        # A TLS fault on the socket escapes httpx as itself; it is the transport's, never the provider's refusal.
+        return ProviderFailure(
+            f"the connection failed on a TLS error ({type(exc).__name__})", payload_withheld=False, owner="candidate"
         )
     if isinstance(exc, TimeoutError):
         return ProviderFailure(f"the call timed out ({type(exc).__name__})", payload_withheld=False, owner="candidate")

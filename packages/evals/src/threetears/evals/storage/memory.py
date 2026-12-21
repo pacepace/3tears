@@ -144,6 +144,12 @@ class InMemoryDocumentStore:
         self._layers: tuple[_Layer, ...] = ()
         self._fresh: _Layer = MappingProxyType({})
         self._count = 0
+        # An index of the live documents by (scope, doc_type): each bucket maps a key to the place it took in the
+        # store's insertion order, and lists its keys in that order. Kept by _put alone, the one door every write and
+        # delete goes through, so a typed read walks its own bucket and never every document.
+        self._by_type: dict[tuple[str, Any], dict[_Key, int]] = {}
+        self._place: dict[_Key, int] = {}
+        self._places = itertools.count(1)
         # The documents as one read-only view, built on the first read after a write.
         self._view: _DocumentsView | None = None
         self._etag_counter = itertools.count(1)
@@ -181,7 +187,8 @@ class InMemoryDocumentStore:
 
         :raises RuntimeError: The write would hold more than :data:`_MAX_DOCUMENTS`.
         """
-        live = self._entry(key) is not None
+        held = self._entry(key)
+        live = held is not None
         if document is not None and not live and self._count >= _MAX_DOCUMENTS:
             raise RuntimeError(
                 f"an in-memory store holds at most {_MAX_DOCUMENTS} documents, and this write would hold more: "
@@ -191,6 +198,7 @@ class InMemoryDocumentStore:
             entry = _Entry(None, None, placed=True)
         else:
             entry = _Entry(document, f"etag-{next(self._etag_counter)}", placed=not live)
+        self._reindex(key, held.document if held is not None else None, document)
         self._fresh = _merged(self._fresh, MappingProxyType({key: entry}), bottom=False)
         self._count += (1 if document is not None else -1) if live != (document is not None) else 0
         self._view = None
@@ -199,6 +207,30 @@ class InMemoryDocumentStore:
             while len(layers) > 1 and len(layers[-2]) <= 2 * len(layers[-1]):
                 layers = (*layers[:-2], _merged(layers[-2], layers[-1], bottom=len(layers) == 2))
             self._layers, self._fresh = layers, MappingProxyType({})
+
+    def _reindex(self, key: _Key, before: dict[str, Any] | None, after: dict[str, Any] | None) -> None:
+        """Move ``key`` in the type index from the bucket of its ``before`` document to that of its ``after`` one
+        (``None``: no such document), keeping each bucket in insertion order: a document replaced keeps its place, one
+        written anew (or after a deletion) takes the last."""
+        scope = key[0]
+        old = (scope, before.get("doc_type")) if before is not None else None
+        new = (scope, after.get("doc_type")) if after is not None else None
+        if old == new:
+            return
+        if old is not None:
+            bucket = self._by_type[old]
+            del bucket[key]
+            if not bucket:
+                del self._by_type[old]
+        if new is None:
+            del self._place[key]
+            return
+        placed = self._place.setdefault(key, next(self._places))
+        bucket = self._by_type.setdefault(new, {})
+        bucket[key] = placed
+        if len(bucket) > 1 and placed < max(bucket.values()):
+            # A document that kept its place while changing type: rare, and the bucket is put back in order.
+            self._by_type[new] = dict(sorted(bucket.items(), key=lambda item: item[1]))
 
     def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:
         """Return one document by id within a scope, or ``None`` if absent.
@@ -306,7 +338,8 @@ class InMemoryDocumentStore:
     def _matching(
         self, doc_type: str, scope_id: str, field_in: Mapping[str, Sequence[Any]] | None, field_eq: Mapping[str, Any]
     ) -> list[dict[str, Any]]:
-        """The documents a typed read selects, in insertion order: one pass over the stored documents.
+        """The documents a typed read selects, in insertion order: one pass over the ``(scope, doc_type)`` bucket of the
+        type index, never over every stored document.
 
         Each is a shallow copy taken under the lock, so a caller changing a row never reaches the stored document; a
         write stores a new document rather than changing one, and nested values are never changed in place, so sharing
@@ -319,12 +352,12 @@ class InMemoryDocumentStore:
         if any(not values for values in members.values()):
             return []
         with self._lock:
+            held = (self._entry((scope_id, doc_id)) for doc_id in self.iter_by_doc_type(doc_type, scope_id))
             return [
                 dict(document)
-                for (scope, _), document in self.documents.items()
-                if scope == scope_id
-                and document.get("doc_type") == doc_type
-                and all(_stored_equal(document.get(field), value) for field, value in field_eq.items())
+                for entry in held
+                if entry is not None and (document := entry.document) is not None
+                if all(_stored_equal(document.get(field), value) for field, value in field_eq.items())
                 and all(
                     any(_stored_equal(document.get(field), value) for value in values)
                     for field, values in members.items()
@@ -407,11 +440,7 @@ class InMemoryDocumentStore:
             yielded is safe.
         """
         with self._lock:
-            ids = [
-                doc_id
-                for (scope, doc_id), document in self.documents.items()
-                if scope == scope_id and document.get("doc_type") == doc_type
-            ]
+            ids = [doc_id for _, doc_id in self._by_type.get((scope_id, doc_type), ())]
         yield from ids
 
     def upsert(self, document: dict[str, Any], *, if_match: str | None = None, create_only: bool = False) -> None:
