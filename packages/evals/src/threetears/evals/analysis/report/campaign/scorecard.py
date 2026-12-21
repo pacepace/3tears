@@ -646,7 +646,9 @@ def _change_matrix(
             continue
         bundle = reports[aspect.label].bundle
         silent = answered_nothing(bundle)
-        baselines = {arm: _baseline(row, rates) for arm, row in on.items()}
+        # A change against an arm that answered nothing is no change: it has no baseline, and none of its cells' levels
+        # joins the row across every aspect, whose figure the aggregate withholds for it.
+        baselines = {arm: _baseline(row, rates) for arm, row in on.items() if not {arm, control} & silent}
         shown = (
             _graded_nothing_cell()
             if control in silent
@@ -1119,8 +1121,8 @@ def _reconciled_lines(
     comparison was drawn by (``FamilyComparison.interval_basis``: a rate's bounded one, another reading's t interval
     unless its values have no spread) corrected as its aspect's family says: a bundle's family is always
     Holm-corrected (``ComparisonFamily.correction``), so the page line says corrected. A contrast reading a drop past
-    zero where the row reads none past the margin is said too, with the margin. An untested contrast reads nothing, nor
-    does one against an arm that answered nothing."""
+    zero where the row reads none past the margin is said too, with the margin. An untested contrast reads nothing, as
+    one against an arm that answered nothing is in the bundle."""
     control = readings.control
     if control is None:
         return []
@@ -1129,8 +1131,7 @@ def _reconciled_lines(
         _, level = _shown_interval(row)
         bundle = reports[row.aspect].bundle
         rate = rates.of(row)
-        if level is None or rate is None or rate.samples is None or {row.arm, control} & answered_nothing(bundle):
-            # An arm that answered nothing has no contrast tested to reconcile (its verdict says why).
+        if level is None or rate is None or rate.samples is None:
             continue
         for comparison, _ in _contrasts(bundle, control, row.arm):
             if comparison.verdict not in _CONTRAST_WORDS or comparison.case_values is None:

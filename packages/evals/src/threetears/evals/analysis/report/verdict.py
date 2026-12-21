@@ -1471,13 +1471,11 @@ def _separated(bundle: AnalysisContextBundle, arm: Callable[[str], str], *, aske
     ``v2 better than v1 on <reading>``, a lower-is-better reading's better end in brackets after it. ``asked`` reads
     only the question's family; otherwise every family."""
     said = []
-    silent = answered_nothing(bundle)
     for family in bundle.multiple_comparisons.families:
         if asked and family.aspect is None:
             continue
         for comparison in family.comparisons:
-            if {comparison.contrast.variant_key, comparison.control.variant_key} & silent:
-                continue  # an arm that answered nothing is compared with nothing (:func:`_not_read`)
+            # A contrast against an arm that answered nothing is untested in the bundle, so it is never said here.
             if comparison.verdict in _DIRECTIONAL:
                 heading = bundle.measure_catalog.get(comparison.name)
                 reading = measure_name(
