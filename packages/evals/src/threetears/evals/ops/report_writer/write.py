@@ -42,7 +42,7 @@ prices writes its report under it, tallied unpriced.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -50,11 +50,21 @@ from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.checks import DocVerdict
-from threetears.evals.analysis.report.doc_page.store import doc_verdicts, generation_record, made_line, store_report_doc
+from threetears.evals.analysis.report.doc_page.store import (
+    doc_verdicts,
+    generation_record,
+    made_line,
+    store_report_doc,
+    stored_sessions,
+)
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.analyst_gap import EvalAnalystGap
 from threetears.evals.kernel.offload import run_blocking
-from threetears.evals.kernel.report_doc import EvalReportDoc, ReportDoc, new_report_doc_id
+from threetears.evals.kernel.report_doc import (
+    EvalReportDoc,
+    ReportDoc,
+    new_report_doc_id,
+)
 from threetears.evals.ops.analyst import report_snapshot_freeze, snapshot_input
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.report_writer.gaps import CheckedDrafts, write_gaps
@@ -90,6 +100,11 @@ class ReportWritten:
     :ivar gaps_not_stored: Why the gaps were not stored, when they were not (the store refused them, or they could not
         be read from the sessions, which :attr:`generation` still holds); ``None`` when every one is stored. The records
         read are :attr:`gaps`, to store again (``EvalStorage.save_analyst_gap`` keeps one per id).
+    :ivar sessions_attempt_id: For an ending with no document, the id the write's sessions are stored under
+        (``EvalStorage.load_report_sessions(sessions_attempt_id, scope_id)`` reads them); ``None`` when a document is
+        stored, or when the write kept no session.
+    :ivar sessions_not_stored: Why those sessions were not stored, when the store refused them (:attr:`generation`
+        still holds them inline); ``None`` when they are stored or there was nothing to store.
     """
 
     ending: WriterEnding
@@ -100,6 +115,8 @@ class ReportWritten:
     page: DocPage | None
     gaps: tuple[EvalAnalystGap, ...] = ()
     gaps_not_stored: str | None = None
+    sessions_attempt_id: str | None = None
+    sessions_not_stored: str | None = None
 
 
 class ReportNotStored(Exception):
@@ -271,7 +288,7 @@ async def report_write(
 
     ending = _stored_as(outcome.ending)
     if outcome.doc is None or ending is None:
-        return await noted(None, unstored)
+        return await noted(None, await _keep_sessions(host, scope_id, unstored, written))
     report_doc_id = new_report_doc_id()
     try:
         stored = await run_blocking(
@@ -305,6 +322,36 @@ async def report_write(
         outcome.doc, report_input, strict=True, findings=outcome.findings, made=made_line(stored), draft=stored.draft
     )
     return await noted(report_doc_id, replace(unstored, stored=stored, page=page))
+
+
+async def _keep_sessions(
+    host: OpsHost,
+    scope_id: str,
+    unstored: ReportWritten,
+    written: Mapping[str, Any],  # Any: the record's parts, as JSON
+) -> ReportWritten:
+    """Store the sessions of a write that ended with no document, under an id minted for the attempt.
+
+    The sessions are the shape a stored report's are (``EvalReportSession``), so ``load_report_sessions`` reads them by
+    the id on the result. A refusal by the store is recorded at error level and returned on the result, never raised:
+    the run was paid for and its in-memory record stands.
+    """
+    sessions = unstored.outcome.sessions
+    if not sessions:
+        return unstored
+    attempt_id = new_report_doc_id()
+    eval_host = host.eval_host
+    try:
+        kept = stored_sessions(attempt_id, scope_id, generation_record(report_doc_id=attempt_id, **written), sessions)
+        await run_blocking(
+            eval_host.blocking_executor, eval_host.storage.save_report_sessions, attempt_id, scope_id, kept
+        )
+    except Exception as exc:
+        contain(
+            exc, log=log, what="the report write's sessions were not stored; they ride on its result", level="error"
+        )
+        return replace(unstored, sessions_attempt_id=attempt_id, sessions_not_stored=f"{type(exc).__name__}: {exc}")
+    return replace(unstored, sessions_attempt_id=attempt_id)
 
 
 async def _store_gaps(host: OpsHost, gaps: Sequence[EvalAnalystGap]) -> str | None:

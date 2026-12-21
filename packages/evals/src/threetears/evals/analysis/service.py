@@ -66,6 +66,7 @@ from threetears.evals.kernel.campaign import CampaignDeclaration, EvalAnalysisAt
 from threetears.evals.kernel.campaign_writes import serialized_campaign_write
 from threetears.evals.kernel.declaration import (
     ArmDisposition,
+    CampaignArm,
     CampaignCall,
     Disposition,
     OverriddenBar,
@@ -93,7 +94,7 @@ from threetears.evals.kernel.remedies import (
     FIND_CAMPAIGN,
     FIND_RUN,
 )
-from threetears.evals.analysis.style import declared_arm_names
+from threetears.evals.analysis.style import declared_arm_names, printed_arm_labels
 
 if TYPE_CHECKING:
     from threetears.evals.kernel.storage import EvalStorage
@@ -1494,14 +1495,7 @@ def record_campaign_call(
             f"campaign {campaign_id} measures one arm, so there is nothing to decide between and no call to record",
             remedy="read its measures on its page (report_read); gather another arm's runs to make it a choice",
         )
-    decided = next((each for each in bundle.arms if each.variant_key == arm), None) or next(
-        (each for each in bundle.arms if each.label == arm), None
-    )
-    if decided is None:
-        raise ValidationFailedError(
-            f"campaign {campaign_id} has no arm {arm!r}",
-            remedy=f"name one of its arms by label or variant key: {[each.label for each in bundle.arms]}",
-        )
+    decided = _named_arm(bundle, campaign_id, arm)
     keys = {decided.variant_key, *resolve_control_arm(decided).variant_keys}
     broken = {status.floor for status in readings.broken_floors() if status.arm in keys}
     missed = {(status.aspect, status.measure) for status in readings.missed_bars() if status.arm in keys}
@@ -1578,6 +1572,27 @@ def _decision_bundle(host: EvalHost, campaign: EvalCampaign, analysis_id: str | 
         raise ValidationFailedError.refusing(unread) from unread
 
 
+def _named_arm(bundle: CampaignBundle, campaign_id: str, arm: str) -> CampaignArm:
+    """The arm a caller names: by variant key, by the label its page prints, or by the label it is stored under.
+
+    :raises ValidationFailedError: The arm is none of the campaign's; the remedy lists each arm's printed label beside
+        its variant key.
+    """
+    printed = printed_arm_labels(bundle)
+    decided = (
+        next((each for each in bundle.arms if each.variant_key == arm), None)
+        or next((each for each in bundle.arms if printed.get(each.variant_key) == arm), None)
+        or next((each for each in bundle.arms if each.label == arm), None)
+    )
+    if decided is None:
+        raise ValidationFailedError(
+            f"campaign {campaign_id} has no arm {arm!r}",
+            remedy="name one of its arms by the label its page shows or by its variant key: "
+            + "; ".join(f"{printed.get(each.variant_key, each.label)!r} = {each.variant_key}" for each in bundle.arms),
+        )
+    return decided
+
+
 def record_arm_disposition(
     host: EvalHost,
     campaign_id: str,
@@ -1591,7 +1606,7 @@ def record_arm_disposition(
     made_by: Maker | None = None,
     model: str | None = None,
     on_behalf_of: str | None = None,
-) -> EvalCampaign:
+) -> ArmDisposition:
     """Record what was decided about one arm of a campaign: advanced, not advanced or stopped, why, and who decided.
 
     A screen ends with a decision about each arm, not one winner, and this records one: it never removes the arm,
@@ -1605,7 +1620,7 @@ def record_arm_disposition(
     :param host: The host: where the campaign's runs, results and analyses are read, and its vocabulary.
     :param campaign_id: The campaign.
     :param scope_id: The scope it lives in.
-    :param arm: The arm, by the label its page shows it under or by its variant key.
+    :param arm: The arm, by the label its page prints for it, by the label it is stored under, or by its variant key.
     :param disposition: ``advanced``, ``not_advanced`` or ``stopped``.
     :param reason: Why, in the decider's words; required.
     :param decided_by: Who decided, as the recording surface knows them.
@@ -1616,7 +1631,9 @@ def record_arm_disposition(
         :func:`~threetears.evals.ops.campaign_disposition`, which asks the host first.
     :param model: The model that decided, by id; set exactly when ``made_by`` is ``model``.
     :param on_behalf_of: Who a model decided for; a model's decision only.
-    :return: The campaign as persisted, holding the disposition.
+    :return: The disposition this call recorded, as stored on the campaign (its arm resolved to the stored label and
+        variant key, its text as the model holds it). It is returned rather than found again on the campaign, where a
+        later writer may already have replaced it.
     :raises NotFoundError: No campaign with that id in the scope, or no analysis ``analysis_id`` in it.
     :raises ValidationFailedError: The arm is none of the campaign's; the reason is blank; a model is named on what no
         model decided, or a model's decision names none; the analysis is another campaign's, archived, not the
@@ -1626,14 +1643,7 @@ def record_arm_disposition(
     _refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="disposition")
     campaign = _load_campaign(host.storage, campaign_id, scope_id)
     bundle = _decision_bundle(host, campaign, analysis_id)
-    decided = next((each for each in bundle.arms if each.variant_key == arm), None) or next(
-        (each for each in bundle.arms if each.label == arm), None
-    )
-    if decided is None:
-        raise ValidationFailedError(
-            f"campaign {campaign_id} has no arm {arm!r}",
-            remedy=f"name one of its arms by label or variant key: {[each.label for each in bundle.arms]}",
-        )
+    decided = _named_arm(bundle, campaign_id, arm)
     try:
         recorded = ArmDisposition(
             arm=decided.label,
@@ -1652,7 +1662,8 @@ def record_arm_disposition(
         raise ValidationFailedError(
             str(invalid), remedy="say why the arm was decided so, and on what figure"
         ) from invalid
-    return _save_disposition(host.storage, campaign, recorded)
+    _save_disposition(host.storage, campaign, recorded)
+    return recorded
 
 
 def _reported_analysis(storage: AnalysisStore, campaign_id: str, scope_id: str, analysis_id: str) -> EvalAnalysis:
@@ -1711,7 +1722,7 @@ def _unchanged_since(storage: EvalStorage, read: EvalCampaign, *, what: str) -> 
 
 
 @serialized_campaign_write
-def _save_disposition(storage: EvalStorage, read: EvalCampaign, disposition: ArmDisposition) -> EvalCampaign:
+def _save_disposition(storage: EvalStorage, read: EvalCampaign, disposition: ArmDisposition) -> None:
     """Write ``disposition`` onto the campaign ``read`` was, replacing its arm's earlier one and keeping every other
     arm's, refusing when the campaign has changed since: the disposition was read against its readings then.
 
@@ -1728,7 +1739,6 @@ def _save_disposition(storage: EvalStorage, read: EvalCampaign, disposition: Arm
         disposition.variant_key,
         disposition.disposition,
     )
-    return _load_campaign(storage, read.id, read.scope_id)
 
 
 # ---------------------------------------------------------------------------

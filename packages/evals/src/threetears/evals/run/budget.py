@@ -192,7 +192,7 @@ def _set_aside_beside(stops: Sequence[BudgetStop]) -> str:
     not_judged = sum(stop.cells_not_judged for stop in stops)
     if not not_judged:
         return ""
-    return f"; beside it, the cost cap had too little left to judge {not_judged} cell(s), which a re-judge takes up"
+    return f"; beside it, the cost cap set the judging of {not_judged} cell(s) aside, which a re-judge takes up"
 
 
 class AccountExhaustedError(Exception):

@@ -6,6 +6,58 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: wrong numbers and exit codes, and what hurt a host in production
+
+**Fixed.** Nothing a host must change; the new fields and the promoted names are additive.
+
+- `campaign_export` reads one page at a time (#1328). A page call holds the closure's keys and links plus that page's
+  documents, so `OpsHost.campaign_export_max_bytes` limits a page, not the whole campaign, and a campaign of any size
+  exports page by page through the action. Only a single document larger than the ceiling is refused, and the error
+  names its size. `page.byte_ceiling` is the smaller of 1,000,000 and the host's ceiling. The manifest's counts, names
+  and `closure_keys_digest` cover the whole closure on every page and are unchanged. A document removed between a
+  call's walk and its page read returns a conflict asking you to start again from the first page. The command line
+  and `campaign_export(...)` without `paged` are unchanged; campaign_export's help text in the evals tool changed.
+- A report write that ends without a document (failed, refused, or out of budget) stores its sessions under an attempt
+  id (#1257). The failed job's error names the id, and `EvalStorage.load_report_sessions` reads them back. New:
+  `EvalStorage.save_report_sessions`, and `ReportWritten.sessions_attempt_id` and `ReportWritten.sessions_not_stored`.
+- A report document whose scoreboard bars block names a figure the scoreboard does not hold is answered with a verdict
+  at that block (#1258). The check used to raise `AttributeError`.
+- A TLS read error (`ssl.SSLError`) while a model call waits for its response is sent again once, as a dropped
+  connection is, and is recorded as a transport failure (#1343). It used to end the job as `provider_refused` 502.
+- `campaign_disposition` and `campaign_call` accept an arm by the label its page prints, the label it is stored under,
+  or its variant key, and a refusal lists every arm's page label beside its variant key (#1501).
+  `campaign_disposition` returns the disposition this call recorded (#1485); it returned the last one the campaign
+  held.
+- `ClaimRecutRequest` and `ClaimRecutter` are host-contract names, with no change of shape (#1446).
+- Direct Anthropic calls to `claude-fable-5-2` and `claude-mythos-5-2` are priced at Anthropic's published rates
+  ($8 input and $40 output per million tokens, cache reads $0.20), read 2026-12-21 (#1253). Calls priced from the
+  table now name that date in `price_source`.
+- `InMemoryDocumentStore` answers typed reads from an index by scope and document type, so seeding a corpus over it
+  takes time linear in the documents written (#1608).
+- Archiving or unarchiving a template through `update_template` no longer stamps `updated_at` (#1221), so its earlier
+  runs can still be re-judged and keep their intent and their judges' criteria.
+- An eval in which one arm's runner raised on every case no longer fails the gate or exits 4 on that arm (#1239). Its
+  contrasts are not tested, with the reason (it failed on every case without answering, so no answer was graded); the
+  page lays out no contrast against it and says why, and the lead gives no advice or evidence from it. The bundle
+  itself marks such a comparison untested, with its reason and no change, interval or p, so it leaves its Holm family
+  and every reader of the bundle (the report writer's input included) sees it untested; no guardrail is checked against
+  the arm, and the across-aspects row and the cost/quality chart withhold its figures. The run exits 1,
+  its first line the reason: exit 1 now means a run did not complete or an arm had no answer graded, so a candidate
+  that failed on every case never exits 0 (it used to only when no arm had an answer graded).
+- An arm that had no answer graded reads `none (no answer was graded)` on every table of the report page and in
+  `--verbose`, as the console already did, never 0% (#1240): the scorecard and its measure-by-measure fold, the
+  readings, by-stratum and per-label tables, and the comparison's change cell, which reads not tested.
+- A one-arm eval is gated on any bar registered for it: missing the bar exits 4, naming the bar (#1214). With no bar,
+  one arm is still not gated; `python -m threetears.evals --help` now says that exit 0 then holds even with failed or
+  ungraded cases, which the first line counts.
+- A one-arm pass-rate cell names the cases it counts: `100% (7 of 7 graded, 3 not graded)` (#1210). A fully graded
+  arm's cell is unchanged.
+- A run that failed, was cancelled or was stopped by its budget prints a line above its readings saying they cover
+  only the results recorded before it stopped (#1213).
+- A cost-cap set-aside no longer reads "too little left" whatever the cause (#1499). The results line, the per-case
+  line, the stored judge error, the result's judging condition and the report page's lost-trial words say the cap set
+  the judging aside, and the stop line gives the cause.
+
 ### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
 
 **Fixed** (in since 0.96.7; a hub test saw rows evicted from one L1 table while another kept all of theirs). Nothing

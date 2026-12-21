@@ -1462,7 +1462,7 @@ def campaign_disposition(
             ),
             refused_remedy="record the disposition as a caller the host attests for that person, or as a model's",
         )
-    campaign = record_arm_disposition(
+    recorded = record_arm_disposition(
         host,
         campaign_id,
         scope_id,
@@ -1475,8 +1475,7 @@ def campaign_disposition(
         model=model,
         on_behalf_of=on_behalf_of,
     )
-    # Just recorded and re-read: the arm's one disposition is the one recorded last.
-    return ArmDispositionLine(campaign_id=campaign.id, disposition=campaign.dispositions[-1])
+    return ArmDispositionLine(campaign_id=campaign_id, disposition=recorded)
 
 
 def campaign_archive(host: EvalHost, campaign_id: str, scope_id: str, *, archived: bool) -> CampaignLine:
@@ -2370,6 +2369,13 @@ async def _write_doc_analysis(
             error = f"the report writer ended {written.ending}: {reason}"
             why = ValidationFailedError(
                 error, remedy="start the generation again; the attempt keeps what its turns cost"
+            )
+        if written.sessions_attempt_id is not None:
+            error += (
+                f"; its sessions are stored under {written.sessions_attempt_id} "
+                f"(load_report_sessions, delete_report_doc removes them)"
+                if written.sessions_not_stored is None
+                else f"; its sessions were not stored ({written.sessions_not_stored})"
             )
         await ended(
             "refused" if outcome.ending == "refused" else "failed",

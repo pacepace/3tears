@@ -105,6 +105,7 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         "threetears.evals.run.stamp_witnessed_judge": "invoked",
         "threetears.evals.run.WitnessedJudging": "invoked",
         "threetears.evals.kernel.CellSummary": "received",
+        "threetears.evals.kernel.host.ClaimRecutRequest": "received",
         "threetears.evals.kernel.host.ClaimView": "received",
         "threetears.evals.schema.GradedClaim": "received",
         "threetears.evals.schema.WebSearchResult": "bound",

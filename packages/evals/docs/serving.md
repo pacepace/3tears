@@ -17,8 +17,9 @@ your app, never its end users. The terms are those of [Concepts](concepts.md).
 
 Each eval runs into its default store (`.evals/evals.sqlite` under the directory you run from, in a scope named after
 the eval), prints its result quietly (`--verbose` prints it whole), and writes its report to `.evals/reports/<name>/`.
-The exit code is the worst of the evals' (the [table below](#exit-codes)): `4` when a comparison's gate failed, so a
-CI step that runs a comparison file fails on a regression, a breach, or a guardrail not shown held. Any other first
+The exit code is the worst of the evals' (the [table below](#exit-codes)): `4` when a comparison's gate failed or one
+arm missed a bar registered for it, so a CI step that runs an eval file fails on a regression, a breach, a guardrail
+not shown held, or a missed bar. Any other first
 argument is a host command ([below](#the-host-commands)).
 
 ## Keep your runs, and read them back
@@ -222,10 +223,10 @@ add `not-separated,untested`. `--reading` gates only the readings it names. A ca
 | Code | Name | Meaning |
 |---|---|---|
 | `0` | `EXIT_OK` | done |
-| `1` | `EXIT_RUN_DID_NOT_COMPLETE` | a launched run did not complete; from an eval file, also an eval no arm of which had an answer graded (its runner raised on every case, or every trial was lost) |
+| `1` | `EXIT_RUN_DID_NOT_COMPLETE` | a launched run did not complete; from an eval file, also an eval with an arm that had no answer graded (its runner raised on every case, or every trial was lost), whether or not another arm answered |
 | `2` | `EXIT_REFUSED` | refused: a host that cannot be loaded, a template that is not there, a launch the engine refuses, a malformed command line |
 | `3` | `EXIT_FAILED` | failed on an error nothing anticipated — a host factory, launcher or host command raising — with its traceback on stderr |
-| `4` | `EXIT_GATE_FAILED` | `gate` read an outcome `--fail-on` names |
+| `4` | `EXIT_GATE_FAILED` | `gate` read an outcome `--fail-on` names; from an eval file, a comparison's gate failed or one arm missed a bar registered for it |
 
 The names are in `threetears.evals.quick`.
 
@@ -807,26 +808,20 @@ as its JSON. A closure past one page is paged by whole documents, under `page.by
 page carrying the profile and the manifest whole; its text names the next call (`export_after_doc_type` with
 `export_after_document_id`). Join the pages' documents in order.
 
-The pages bound a response for a client, not the read: every page call reads, sorts and slices the whole closure,
-so reading a campaign of many pages costs about as many whole reads. Export a large campaign (hundreds of megabytes,
-most of it traces) once, through the command line or the function below, each of which reads the closure once.
+Each page call walks the closure holding every document's key and the links the walk follows alone (the store
+leaves out every other field the type's model declares), so the manifest's counts, names and `closure_keys_digest`
+are the whole closure's on every page. It then reads the page's documents whole, a few at a time by id from the
+cursor on, and sizes each as canonical JSON (sorted keys, no whitespace, ASCII) until the next would take the page
+past its ceiling. A page call holds the closure's links and one page of documents, never the whole closure, so a
+campaign of any size pages through the action.
 
-So the action is bounded. While it gathers the closure it counts each document it keeps as canonical JSON (sorted
-keys, no whitespace, ASCII, so its characters and its bytes as text), and it refuses the moment the total passes the
-host's ceiling, naming the bytes reached and the ceiling. No read by id or by field returns more than 16 whole
-documents: a read by a field fetches the matching ids first, the store leaving out every other field the type's model
-declares, then the documents 16 at a time, each 16 counted before the next is read. So those reads leave a refused
-call holding at most the ceiling and 16 documents. Two things sit outside that bound: the three whole-type scans
-(rubric dims, launches and judge profiles, small types each read whole in one read and filtered, only the documents
-kept counted), and a field a stored document carries that its model does not declare, which
-the read of ids cannot leave out.
-
-The ceiling counts JSON, not heap. Decoded, a document takes about 3 to 5 times its JSON on the heap (3.3 to 4.8
-times, measured with `tracemalloc` over the package's fixture campaigns), so a call at the default 16,000,000 holds
-about 80 MB at its peak. Set `OpsHost(campaign_export_max_bytes=...)`, or `OpsHost.reading(eval_host,
-campaign_export_max_bytes=...)` for a host serving a reading host, at a tenth of the serving process's headroom or
-less. A campaign past it is exported in a process of its own with `python -m threetears.evals.harness export`, or
-`campaign_export(...)` in code; neither holds a ceiling.
+The host's ceiling bounds a page. `page.byte_ceiling` is the package's page size (1,000,000) or the host's
+`campaign_export_max_bytes`, whichever is less, and a document past the host's ceiling alone is refused, naming its
+size. The ceiling counts JSON, not heap: decoded, a document takes about 3 to 5 times its JSON on the heap. Set
+`OpsHost(campaign_export_max_bytes=...)`, or `OpsHost.reading(eval_host, campaign_export_max_bytes=...)` for a host
+serving a reading host. A campaign holding a document past it is exported in a process of its own with
+`python -m threetears.evals.harness export`, or `campaign_export(...)` in code; neither holds a ceiling. A field a
+stored document carries that its model does not declare is not left out of the walk.
 
 Pages are not a snapshot either. A write between two page calls can drop a document from the join or leave the
 manifest disagreeing with the joined documents. Every page's manifest carries `closure_documents` and

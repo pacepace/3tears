@@ -693,7 +693,7 @@ async def test_the_page_s_pass_rate_cell_counts_the_cases_not_graded_beside_its_
 
     page = campaign_report_markdown(result.page)
     # One fact on one page: the cell's count over the graded cases carries the cases not graded, as the lead does.
-    assert "100% (7 of 7 cases, 3 not graded)" in page
+    assert "100% (7 of 7 graded, 3 not graded)" in page
     graded, _ = await _lines(classify, [right_annotated])
     assert "not graded" not in campaign_report_markdown(
         (await Eval(CASES, classify, [right_annotated], k=1).run(store=":memory:")).page

@@ -182,7 +182,7 @@ async def test_a_recorded_session_on_the_shipped_client_is_priced_admitted_and_t
     assert total["cost_usd"] == pytest.approx(CALLS_USD + ANSWERS_USD)
     assert budget.spent == pytest.approx(CALLS_USD + ANSWERS_USD)
     replies = [line["reply"] for line in lines if line["kind"] == "reply"]
-    assert [reply["price_source"] for reply in replies] == ["anthropic-published:2026-10-28"] * 2
+    assert [reply["price_source"] for reply in replies] == ["anthropic-published:2026-12-21"] * 2
     assert [reply["cost_usd"] for reply in replies] == [pytest.approx(CALLS_USD), pytest.approx(ANSWERS_USD)]
 
     # Sent to Anthropic on the host's own key, and nothing else read (dev_model fails any other client).

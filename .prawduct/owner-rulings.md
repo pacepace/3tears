@@ -930,3 +930,29 @@ with `--force` while `test_api_growth_requires_a_minor_bump` is red, and the bra
 It covers that one failure, the only one in the recorded run of the fixes (74,704 passed); any other red still stops the
 push, and a blocking finding is fixed first. The 0.98.0 bump stays the maintainer's (2026-10-19), and the owner tells them
 that #1447's required check waits on it.
+
+**2026-12-21 (eval backlog burn-down).** Offered a plan for the eval backlog, verified against evals/main a70ca5345:
+Wave 0 closes the issues already done there and comments what is left on the partly done ones; Wave 1 fixes what hurts
+Discodon production (#1343, #1501, #1608, #1257, #1328; #1604 waits for #1597); Wave 2 fixes the quick path's wrong
+numbers and exit codes (#1214, #1239, #1240, #1210, #1213, #1499, #1258, #1221, #1253); then flakes and the medium truth
+fixes. Asked (1) to close the six done issues and comment on the rest, (2) to build Waves 1 and 2 on branches off
+evals/main with parallel builders on a cheaper model, merged into evals/main by us, and (3) whether #1446 promotes
+`ClaimRecutRequest` and `ClaimRecutter` from provisional to host-contract, the owner: "Yes to all please".
+
+**2026-12-21 (an arm that answered nothing exits 1).** Asked whether a comparison in which one arm answered nothing
+(its runner raised on every case) should exit 1 rather than 0, which an earlier contract test
+(`test_the_file_door_exits_1_only_where_no_arm_had_an_answer_graded`) pinned and #1239 left open (0 or 1), since #1209
+item 5 names exit 0 there a CI trap, the owner: "Yes 1". Exit 1 now means a run did not complete or an arm had no
+answer graded; that test changes with the rule.
+
+**2026-12-21 (#1485 part 1 stays in the burn-down).** Asked whether #1485 part 1 (`campaign_disposition` replies with
+the disposition the call recorded, not the last one the campaign holds), which rode chunk 04 with #1501 outside the
+approved waves, stays in the merge into evals/main, the owner: "Yep keep". Part 2 (conditional writes across
+processes) stays open.
+
+**2026-12-21 (the burn-down's review runs past the version checks, under the 2026-12-18 ruling).** Applied, not asked
+again: the owner's 2026-12-18 ruling ("Yes those fails are normal... please continue", recorded on
+evals/claims-nominate-1587) covers `test_the_workspace_declares_an_honest_version` and
+`test_the_check_reads_the_ledger_the_caller_gate_reads` until the evals line takes v0.98.0. Both fail on merge-base
+a70ca5345 too; the whole run of 38e590f17 (2026-12-21T14:45Z) is 74,742 passed and those two failed. The
+verify-resolutions review runs with `--force` under it; any other red still stops the merge.

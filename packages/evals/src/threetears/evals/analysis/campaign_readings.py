@@ -66,7 +66,7 @@ from typing import Final, Literal, Self
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, AnalysisContextBundle, ArmScoreboard
-from threetears.evals.analysis.bundle.trials import reads_a_rate
+from threetears.evals.analysis.bundle.trials import pass_count, reads_a_rate
 from threetears.evals.analysis.cells import MEASURE_DEFINITIONS_DIMENSION, split_arms, unread_arms
 from threetears.evals.analysis.depth import Depth, Precision, precision
 from threetears.evals.analysis.kinds import CampaignKind, campaign_kind
@@ -1970,6 +1970,12 @@ def _figure(
     return AggregateFigure(value=mean, interval=(min(low, mean), max(high, mean)))
 
 
+def _answered_nothing(bundle: AnalysisContextBundle, board: ArmScoreboard) -> bool:
+    """Whether the arm answered nothing on the aspect: every trial of its a grader read was a failure to answer
+    (``PassCount.none_answered``), so its raises, stored as misses, are no pass rate."""
+    return pass_count(bundle, board).none_answered
+
+
 def _board(bundle: AnalysisContextBundle, key: str) -> ArmScoreboard | None:
     """One arm's scoreboard entry on an aspect; None where it did not run there."""
     return next((board for board in bundle.scoreboard if board.variant_key == key), None)
@@ -1980,9 +1986,12 @@ def _pass_rate_on(bundle: AnalysisContextBundle, key: str) -> tuple[float, float
     Wilson interval with the cases as the draws; None where it ran no usable trial or fewer than two cases, or where
     its census counts more cases with a usable trial than usable trials, which no interval can be read over, and where
     the cells keep the arm apart on a coordinate of its identity (:func:`~threetears.evals.analysis.cells.unread_arms`):
-    its count pools two models' or two definitions' trials."""
+    its count pools two models' or two definitions' trials; and where it answered nothing (:func:`_answered_nothing`),
+    whose raises are stored as misses."""
     board = _board(bundle, key)
     if board is None or unread_arms(bundle.cells, key) or not board.usable or board.usable_cases > board.usable:
+        return None
+    if _answered_nothing(bundle, board):
         return None
     interval = pooled_rate_interval(board.passed, board.usable, cases=board.usable_cases)
     if interval is None:
@@ -1994,9 +2003,14 @@ def _change_on(
     readings: CampaignReadings, bundle: AnalysisContextBundle, label: str, key: str, memo: _Floors
 ) -> tuple[float, float] | None:
     """A candidate's change against the control on an aspect in points, the row's own, and its standard error over
-    the per-case shares the row reads; None where it has no row there or too few cases to read one."""
+    the per-case shares the row reads; None where it has no row there or too few cases to read one, and where either
+    of the two answered nothing there (:func:`_answered_nothing`): its raises, stored as misses, are no change."""
     row = next((row for row in readings.on_aspect(label) if row.arm == key), None)
     if row is None or readings.control is None:
+        return None
+    if any(
+        _answered_nothing(bundle, board) for board in bundle.scoreboard if board.variant_key in (key, readings.control)
+    ):
         return None
     rate = memo.pass_rate(bundle, readings.control, key)
     if rate is None or rate.samples is None:

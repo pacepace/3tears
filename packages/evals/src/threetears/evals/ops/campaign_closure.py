@@ -33,16 +33,18 @@ unchanged closure are equal, and its files (:meth:`CampaignExport.files`) are ca
 **Paged for an action.** A closure can run to many megabytes (each result's trace among them), so the
 ``campaign_export`` action answers a page at a time (``paged=True``): whole documents in the export's order, up to
 :attr:`CampaignExportPage.byte_ceiling` bytes of them, each page carrying the profile and the manifest whole, and
-naming the document the next page starts after. The pages' documents, joined, are the single call's. Paging bounds a
-response for a client, not the read: every page call reads the whole closure, so a very large campaign is exported
-once, whole. So the action holds a ceiling (``max_bytes``, its host's
-:attr:`~threetears.evals.ops.OpsHost.campaign_export_max_bytes`, in characters of canonical JSON), counted as the
-closure is gathered and refused the moment it passes. Under a ceiling no read by id or by field returns more than a
-chunk of whole documents: a field read fetches ids first, every other field its type's model declares left out, then
-the documents a chunk at a time, so those reads leave a refused call holding the ceiling and one chunk. The three
-whole-type scans (rubric dims, launches, judge profiles) are outside that bound: each reads its small type whole in
-one read, however many documents it holds, and only the documents a scan keeps are counted. The command line and the function, which
-read the closure once in a process of their own, hold no ceiling and read each type in one read.
+naming the document the next page starts after. The pages' documents, joined, are the single call's. A page call walks
+the closure holding each document's key and the links the walk follows alone, the store leaving out every other field
+its type's model declares, so the manifest's counts, names and digest are the whole closure's; it then reads and sizes
+the page's documents a few at a time, by id, from the cursor on. So a page call holds the closure's links and one page
+of documents, never the whole closure. The action holds a ceiling (``max_bytes``, its host's
+:attr:`~threetears.evals.ops.OpsHost.campaign_export_max_bytes`, in characters of canonical JSON): no page holds more
+than it, and a document past it alone is refused, naming its size. A field a stored document carries that its model
+does not declare is not left out of the walk. The command line and the function, which read the closure once in a
+process of their own, hold no ceiling and read each type whole in one read. A whole export given a ceiling counts the
+closure as it is gathered and is refused the moment it passes: under it no read by id or by field returns more than a
+chunk of whole documents (a field read fetches ids first, then the documents a chunk at a time), and the three
+whole-type scans (rubric dims, launches, judge profiles) each read their small type whole, counting only what they keep.
 
 Pages are not a snapshot: a write between two calls can drop a document from the join or move the manifest. The
 manifest's ``closure_keys_digest`` hashes the closure's ``(doc_type, id)`` keys, not its documents, so it detects a
@@ -53,8 +55,10 @@ digest says the closure holds the same documents by key, not that none of them c
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import takewhile
 from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -63,12 +67,13 @@ from threetears.evals.analysis.bundle.schema import host_declarations_digest
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.kernel import MeasureFamily, MetricDescriptor
 from threetears.evals.kernel.build_stamp import package_version
-from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
-from threetears.evals.kernel.storage import UnreadableRecordError
+from threetears.evals.kernel.errors import ConflictError, NotFoundError, ValidationFailedError
+from threetears.evals.kernel.storage import EvalStorage, UnreadableRecordError
 from threetears.evals.kernel.host import Bar, EvalHost, HostProfile, PassThreshold
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.schema import DOC_TYPE_FACTS
 from threetears.evals.schema.models import is_builtin_judge_config_id, judge_config_of
+from threetears.evals.schema.schedule import EvalSchedule, EvalScheduleFire
 from threetears.evals.schema.blind_read import BlindRead
 from threetears.evals.schema.claim_read import ClaimRead
 from threetears.evals.schema.hashing import canonical_digest, canonical_json
@@ -76,22 +81,30 @@ from threetears.evals.kernel.analyst_gap import EvalAnalystGap
 from threetears.evals.kernel.campaign import (
     EvalAnalysis,
     EvalAnalysisAttempt,
+    EvalCampaign,
     EvalGenerationSlot,
     EvalInsight,
     EvalReportPlan,
     EvalSweep,
 )
+from threetears.evals.kernel.judge_profiles import EvalJudgeProfile
 from threetears.evals.kernel.report_doc import EvalReportDoc, EvalReportSession
 from threetears.evals.kernel.report_snapshot import EvalReportSnapshot
 from threetears.evals.kernel.stored_parts import EvalAnalysisPart, EvalReportSnapshotPart
 from threetears.evals.run.judge_second import EvalSecondJudgePass
 from threetears.evals.run.judge_temperature import EvalJudgeTemperatureCheck
+from threetears.evals.run.launch_job import EvalLaunch
 from threetears.evals.schema.models import (
     CalibrationRating,
     CaseSet,
+    CatalogRubricDim,
     EvalCassette,
     EvalResult,
+    EvalRun,
+    EvalTemplate,
+    EvalTestCase,
     EvalTrace,
+    JudgeConfig,
     JudgeConfigTombstone,
     UnitRating,
 )
@@ -104,6 +117,7 @@ _VALUE = ConfigDict(frozen=True, extra="forbid")
 
 #: The most bytes of documents (each as canonical JSON) one page of a paged export holds; a document larger than it is
 #: a page alone. An action's result is read whole into a client, and a page at this ceiling stays near a megabyte.
+#: Under a lower ``max_bytes`` a page holds at most that.
 _PAGE_BYTES: Final = 1_000_000
 
 #: The most whole documents one store read by id or by field returns while a ceiling holds (:meth:`_Closure._fetch`):
@@ -111,46 +125,109 @@ _PAGE_BYTES: Final = 1_000_000
 #: chunk. A whole-type scan (:meth:`_Closure.scan`) is not chunked. Sixteen keeps
 #: a chunk of the heaviest stored documents (a trace of a long conversation, a report snapshot's frozen bundle, at a
 #: few hundred kilobytes to a few megabytes each) to tens of megabytes at worst, at one store round trip per sixteen.
+#: A page's read (:func:`_page_documents`) asks for at most this many too, and fewer as the page fills.
 _CHUNK: Final = 16
 
-#: Every field each type's model declares but its id, for the read of ids a ceilinged ``where`` makes before it reads
-#: the documents in chunks. Only the types the closure reads by field: the others are read by id.
-_BEYOND_ID: Final[Mapping[str, tuple[str, ...]]] = {
-    str(model.model_fields["doc_type"].default): tuple(field for field in model.model_fields if field != "id")
-    for model in (
-        BlindRead,
-        CalibrationRating,
-        ClaimRead,
-        CaseSet,
-        EvalAnalysis,
-        EvalAnalysisAttempt,
-        EvalAnalysisPart,
-        EvalAnalystGap,
-        EvalCassette,
-        EvalGenerationSlot,
-        EvalInsight,
-        EvalJudgeTemperatureCheck,
-        EvalReportDoc,
-        EvalReportPlan,
-        EvalReportSession,
-        EvalReportSnapshot,
-        EvalReportSnapshotPart,
-        EvalResult,
-        EvalSecondJudgePass,
-        EvalSweep,
-        EvalTrace,
-        JudgeConfigTombstone,
-        OutOfRunSpend,
-        UnitRating,
-    )
+#: The model of every type the closure reads, each declaring the fields a projected read leaves out.
+_CLOSURE_MODELS: Final = (
+    BlindRead,
+    CalibrationRating,
+    CaseSet,
+    CatalogRubricDim,
+    ClaimRead,
+    EvalAnalysis,
+    EvalAnalysisAttempt,
+    EvalAnalysisPart,
+    EvalAnalystGap,
+    EvalCampaign,
+    EvalCassette,
+    EvalGenerationSlot,
+    EvalInsight,
+    EvalJudgeProfile,
+    EvalJudgeTemperatureCheck,
+    EvalLaunch,
+    EvalReportDoc,
+    EvalReportPlan,
+    EvalReportSession,
+    EvalReportSnapshot,
+    EvalReportSnapshotPart,
+    EvalResult,
+    EvalRun,
+    EvalSchedule,
+    EvalScheduleFire,
+    EvalSecondJudgePass,
+    EvalSweep,
+    EvalTemplate,
+    EvalTestCase,
+    EvalTrace,
+    JudgeConfig,
+    JudgeConfigTombstone,
+    OutOfRunSpend,
+    UnitRating,
+)
+
+#: Every field each type's model declares, by ``doc_type``.
+_DECLARED: Final[Mapping[str, tuple[str, ...]]] = {
+    str(model.model_fields["doc_type"].default): tuple(model.model_fields) for model in _CLOSURE_MODELS
 }
 
-#: What a caller does about a closure past the action's ceiling: export it once, in a process of its own.
+#: Every field each type's model declares but its id, for the read of ids a ceilinged ``where`` makes before it reads
+#: the documents in chunks.
+_BEYOND_ID: Final[Mapping[str, tuple[str, ...]]] = {
+    doc_type: tuple(field for field in fields if field != "id") for doc_type, fields in _DECLARED.items()
+}
+
+#: The fields of each type the closure's walk reads besides ``id`` and ``doc_type``: the links :func:`_gather` follows
+#: out of it, and what :func:`_reasoned_on` names it by. A type not named here is read for its key alone.
+_WALKED: Final[Mapping[str, frozenset[str]]] = {
+    "eval_campaign": frozenset({"aspects", "subject_id", "name"}),
+    "eval_run": frozenset(
+        {
+            "case_set",
+            "cassette_corpus_id",
+            "launch_group_id",
+            "schedule",
+            "test_case_ids",
+            "template_id",
+            "judge_config_ids",
+        }
+    ),
+    "eval_result": frozenset({"test_case_id", "judge_config_ids"}),
+    "case_set": frozenset({"test_case_ids", "template_id"}),
+    "eval_test_case": frozenset({"template_id"}),
+    "judge_config": frozenset({"rubric_dim_id"}),
+    "judge_config_tombstone": frozenset({"deleted_config_id", "rubric_dim_id"}),
+    "rubric_dim": frozenset({"dim"}),
+    "eval_analysis": frozenset({"report_plan_id", "report_doc_id", "created_at", "generation"}),
+    "eval_launch": frozenset({"run_ids"}),
+    "eval_judge_profile": frozenset({"run_ids", "judge_config_id"}),
+    "eval_insight": frozenset({"statement"}),
+}
+
+#: Every field each type's model declares that the walk does not read: what a paged export's walk asks the store to
+#: leave out, so it holds each document's key and links, never its body.
+_BEYOND_WALK: Final[Mapping[str, tuple[str, ...]]] = {
+    doc_type: tuple(field for field in fields if field not in {"id", "doc_type", *_WALKED.get(doc_type, ())})
+    for doc_type, fields in _DECLARED.items()
+}
+
+#: What a caller does about a whole export past its ceiling: page it, or export it in a process of its own.
 _PAST_CEILING: Final = (
+    "read it a page at a time (paged=True), each page under the ceiling, or export it in a process of its own, which "
+    "holds no ceiling: python -m threetears.evals.harness export --host module:callable --scope SCOPE --campaign ID "
+    "--out DIR"
+)
+
+#: What a caller does about one document past the action's ceiling: export it once, in a process of its own.
+_DOCUMENT_PAST_CEILING: Final = (
     "export it in a process of its own, which reads the closure once and holds no ceiling: python -m "
     "threetears.evals.harness export --host module:callable --scope SCOPE --campaign ID --out DIR, or "
-    "threetears.evals.ops.campaign_export(host, scope_id, campaign_id, built_by=...)"
+    "threetears.evals.ops.campaign_export(host, scope_id, campaign_id, built_by=...); or raise the host's "
+    "campaign_export_max_bytes past the document"
 )
+
+#: What a caller does about a page whose closure moved while it was read.
+_MOVED: Final = "read the export again from its first page"
 
 #: What a caller does about a stored judge identity in a form its document type does not record: the record is wrong.
 _UNREAD_JUDGE: Final = (
@@ -469,13 +546,19 @@ def _unique(ids: Iterable[str | None]) -> list[str]:
 
 
 class _Closure:
-    """The documents gathered so far, keyed ``(doc_type, id)``, and what the scope did not hold."""
+    """The documents gathered so far, keyed ``(doc_type, id)``, and what the scope did not hold.
 
-    def __init__(self, host: EvalHost, scope_id: str, campaign_id: str, max_bytes: int | None) -> None:
+    Whole, or with ``walk`` each document's key and the fields the walk reads alone (:data:`_WALKED`): the store
+    leaves out every other field its type's model declares, so a paged export holds the closure's links, never its
+    bodies, and reads a page's documents whole afterwards (:func:`_page_documents`).
+    """
+
+    def __init__(self, host: EvalHost, scope_id: str, campaign_id: str, max_bytes: int | None, *, walk: bool) -> None:
         self._storage = host.storage
         self._scope = scope_id
         self._campaign_id = campaign_id
         self._max_bytes = max_bytes
+        self._walk = walk
         self.kept_bytes = 0
         self.documents: dict[tuple[str, str], dict[str, Any]] = {}
         self.unresolved: list[UnresolvedLink] = []
@@ -507,8 +590,8 @@ class _Closure:
             raise ValidationFailedError(
                 f"the closure of campaign {self._campaign_id!r} passed the export ceiling of "
                 f"{forms.count(self._max_bytes).text} bytes, at {forms.count(self.kept_bytes).text} bytes after "
-                f"{forms.count(len(self.documents)).text} documents: every page call of "
-                "the action reads the whole closure, so a closure past the ceiling is not served here",
+                f"{forms.count(len(self.documents)).text} documents: a whole export holds every document of "
+                "the closure at once, so a closure past the ceiling is not exported whole",
                 {"max_bytes": self._max_bytes, "kept_bytes": self.kept_bytes, "kept_documents": len(self.documents)},
                 remedy=_PAST_CEILING,
             )
@@ -522,10 +605,16 @@ class _Closure:
         found = [self.documents[key] for doc_id in ids if (key := (doc_type, doc_id)) in self.documents]
         missing = [doc_id for doc_id in ids if (doc_type, doc_id) not in self.documents]
         step = _CHUNK if self._max_bytes is not None else max(len(missing), 1)
+        exclude = self._exclude(doc_type)
         for start in range(0, len(missing), step):
             chunk = missing[start : start + step]
-            found.extend(self._keep(doc_type, self._storage.stored_documents(doc_type, self._scope, ids=chunk)))
+            read = self._storage.stored_documents(doc_type, self._scope, ids=chunk, exclude=exclude)
+            found.extend(self._keep(doc_type, read))
         return found
+
+    def _exclude(self, doc_type: str) -> tuple[str, ...]:
+        """What a read of ``doc_type`` asks the store to leave out: on a walk, every field it does not read."""
+        return _BEYOND_WALK[doc_type] if self._walk else ()
 
     def by_ids(self, doc_type: str, ids: Sequence[str], *, record_missing: bool = True) -> list[dict[str, Any]]:
         """The documents of ``doc_type`` with these ids; with ``record_missing``, an id not held is unresolved."""
@@ -548,7 +637,8 @@ class _Closure:
         in one read. Without one, they are read whole in one read.
         """
         if self._max_bytes is None:
-            return self._keep(doc_type, self._storage.stored_documents(doc_type, self._scope, **field_eq))
+            read = self._storage.stored_documents(doc_type, self._scope, exclude=self._exclude(doc_type), **field_eq)
+            return self._keep(doc_type, read)
         light = self._storage.stored_documents(doc_type, self._scope, exclude=_BEYOND_ID[doc_type], **field_eq)
         return self._fetch(doc_type, _unique(str(document["id"]) for document in light))
 
@@ -556,9 +646,10 @@ class _Closure:
         """Every document of ``doc_type`` in the scope, NOT kept: for a list-valued link the caller filters itself.
 
         One read of the whole type, under a ceiling too: it is not chunked, and nothing it returns is counted until
-        the caller keeps it. Only small types are scanned (rubric dims, launches, judge profiles).
+        the caller keeps it. Only small types are scanned (rubric dims, launches, judge profiles); on a walk, each
+        document's links alone.
         """
-        return self._storage.stored_documents(doc_type, self._scope)
+        return self._storage.stored_documents(doc_type, self._scope, exclude=self._exclude(doc_type))
 
     def keep(self, doc_type: str, documents: Iterable[Mapping[str, Any]]) -> None:
         """Keep documents a scan selected."""
@@ -770,31 +861,90 @@ def _reasoned_on(documents: Iterable[Mapping[str, Any]], campaign_name: str) -> 
     return named
 
 
-def _page(export: CampaignExport, after_doc_type: str | None, after_document_id: str | None) -> CampaignExport:
-    """One page of ``export``: whole documents after the cursor, up to :data:`_PAGE_BYTES` of them."""
-    keys = [(str(document["doc_type"]), str(document["id"])) for document in export.documents]
+def _page_documents(
+    storage: EvalStorage,
+    scope_id: str,
+    keys: Sequence[tuple[str, str]],
+    start: int,
+    ceiling: int,
+    max_bytes: int | None,
+    campaign_id: str,
+) -> list[dict[str, Any]]:
+    """The whole documents of one page: those keyed ``keys[start:]``, read and sized in order until the next would take
+    the page past ``ceiling`` bytes; the first always, unless it alone is past ``max_bytes``.
+
+    Read a few at a time, by id: the first of each type alone, then as many as the page's room holds at the largest of
+    that type seen so far, at most :data:`_CHUNK`. So the page's read holds the page and at most one read past it, never
+    the closure.
+
+    :raises ValidationFailedError: The page's first document alone is past ``max_bytes``.
+    :raises ConflictError: A document of the closure was removed while the page was read.
+    """
+    page: list[dict[str, Any]] = []
+    spent, at = 0, start
+    largest: dict[str, int] = {}
+    while at < len(keys):
+        doc_type = keys[at][0]
+        seen = largest.get(doc_type)
+        count = 1 if seen is None else max(1, min(_CHUNK, (ceiling - spent) // seen))
+        ids = [doc_id for _, doc_id in takewhile(lambda key: key[0] == doc_type, keys[at : at + count])]
+        read = {str(document["id"]): document for document in storage.stored_documents(doc_type, scope_id, ids=ids)}
+        for doc_id in ids:
+            document = read.get(doc_id)
+            if document is None:
+                raise ConflictError(
+                    f"the {doc_type} {doc_id!r} of campaign {campaign_id!r}'s closure was removed while this page "
+                    "was read, so the page no longer joins to one export",
+                    remedy=_MOVED,
+                )
+            size = len(canonical_json(document))
+            largest[doc_type] = max(largest.get(doc_type, 0), size)
+            if page and spent + size > ceiling:
+                return page
+            if max_bytes is not None and size > max_bytes:
+                forms = PageForms.off_page()
+                raise ValidationFailedError(
+                    f"the {doc_type} {doc_id!r} of campaign {campaign_id!r} is {forms.count(size).text} bytes, past "
+                    f"the export ceiling of {forms.count(max_bytes).text} bytes: a page holds whole documents, so a "
+                    "document past the ceiling is not served here",
+                    {"max_bytes": max_bytes, "doc_type": doc_type, "document_id": doc_id, "document_bytes": size},
+                    remedy=_DOCUMENT_PAST_CEILING,
+                )
+            page.append(document)
+            spent += size
+            at += 1
+    return page
+
+
+def _page(
+    storage: EvalStorage,
+    scope_id: str,
+    keys: Sequence[tuple[str, str]],
+    whole: CampaignExport,
+    after_doc_type: str | None,
+    after_document_id: str | None,
+    max_bytes: int | None,
+) -> CampaignExport:
+    """One page of the export ``keys`` order: whole documents after the cursor, up to :data:`_PAGE_BYTES` of them (and
+    no more than ``max_bytes``), read for this page alone. ``whole`` carries the profile and the manifest, no
+    documents; a closure inside one page is answered whole, unpaged."""
     start = 0
     if after_doc_type is not None and after_document_id is not None:
-        cursor = (after_doc_type, after_document_id)
-        start = next((at for at, key in enumerate(keys) if key > cursor), len(keys))
-    if start == 0 and sum(len(canonical_json(document)) for document in export.documents) <= _PAGE_BYTES:
-        return export
-    end, spent = start, 0
-    while end < len(keys):
-        size = len(canonical_json(export.documents[end]))
-        if end > start and spent + size > _PAGE_BYTES:
-            break
-        spent += size
-        end += 1
+        start = bisect_right(keys, (after_doc_type, after_document_id))
+    ceiling = _PAGE_BYTES if max_bytes is None else min(_PAGE_BYTES, max_bytes)
+    documents = _page_documents(storage, scope_id, keys, start, ceiling, max_bytes, whole.manifest.campaign_id)
+    end = start + len(documents)
+    if start == 0 and end == len(keys):
+        return whole.model_copy(update={"documents": documents})
     last = keys[end - 1] if end < len(keys) and end > start else None
     page = CampaignExportPage(
-        byte_ceiling=_PAGE_BYTES,
+        byte_ceiling=ceiling,
         documents_before=start,
         documents_after=len(keys) - end,
         next_after_doc_type=last[0] if last is not None else None,
         next_after_document_id=last[1] if last is not None else None,
     )
-    return export.model_copy(update={"documents": export.documents[start:end], "page": page})
+    return whole.model_copy(update={"documents": documents, "page": page})
 
 
 def _cursor(paged: bool, after_doc_type: str | None, after_document_id: str | None) -> None:
@@ -841,26 +991,32 @@ def campaign_export(
     :param after_doc_type: With ``paged``, the previous page's ``next_after_doc_type``; ``None`` for the first page.
     :param after_document_id: With ``paged``, the previous page's ``next_after_document_id``.
     :param max_bytes: The most bytes of canonical JSON (ASCII, so its characters; a decoded document takes several
-        times that on the heap) the kept documents may total, counted as they are gathered, a chunk at a time, and
-        refused the moment the total passes; ``None``, the default, for no ceiling. The ``campaign_export``
-        action passes its host's (:attr:`~threetears.evals.ops.OpsHost.campaign_export_max_bytes`), since it reads the
-        whole closure on every page call; a process exporting once passes none.
+        times that on the heap) the documents read whole may total; ``None``, the default, for no ceiling. Paged, a page
+        holds at most this many (and at most :attr:`CampaignExportPage.byte_ceiling`), and a document past it alone is
+        refused; whole, the closure's documents are counted as they are gathered, a chunk at a time, and refused the
+        moment the total passes. The ``campaign_export`` action passes its host's
+        (:attr:`~threetears.evals.ops.OpsHost.campaign_export_max_bytes`); a process exporting once passes none.
     :return: The export: every document in ``(doc_type, id)`` order (one page of them, when paged and more than one
         page's worth), the profile's declaration, the manifest.
     :raises NotFoundError: No campaign of that id in the scope.
     :raises ValidationFailedError: ``built_by`` is not ``module:callable``, a cursor is given without ``paged``,
-        half of one, or with a type the engine does not store, or the closure passes ``max_bytes``.
+        half of one, or with a type the engine does not store; whole, the closure passes ``max_bytes``; paged, the
+        page's first document alone does.
+    :raises ConflictError: Paged, a document of the closure was removed while the page was read.
     :raises UnreadableRecordError: A run or a result records a judge identity the package's reader refuses.
     """
     built = _checked_built_by(built_by)
     _cursor(paged, after_doc_type, after_document_id)
-    closure = _Closure(host, scope_id, campaign_id, max_bytes)
+    # Paged, the closure is walked for its keys and links, and only the page's documents are then read whole, so the
+    # ceiling bounds a page; whole, every document is held at once, and the ceiling bounds the closure.
+    closure = _Closure(host, scope_id, campaign_id, None if paged else max_bytes, walk=paged)
     campaigns = closure.by_ids("eval_campaign", [campaign_id], record_missing=False)
     if not campaigns:
         raise NotFoundError("campaign", campaign_id, remedy=FIND_CAMPAIGN)
     (campaign,) = campaigns
     _gather(closure, campaign, scope_id)
-    documents = [closure.documents[key] for key in sorted(closure.documents)]
+    keys = sorted(closure.documents)
+    documents = [closure.documents[key] for key in keys]
     counts = Counter(document["doc_type"] for document in documents)
     manifest = CampaignExportManifest(
         campaign_id=campaign_id,
@@ -870,15 +1026,18 @@ def campaign_export(
         doc_type_counts={doc_type: counts.get(doc_type, 0) for doc_type in DOC_TYPE_FACTS},
         closure_documents=len(documents),
         # The counts alone miss a document replaced by another of its type between two page calls; the keys do not.
-        closure_keys_digest=canonical_digest([[doc_type, doc_id] for doc_type, doc_id in sorted(closure.documents)]),
+        closure_keys_digest=canonical_digest([[doc_type, doc_id] for doc_type, doc_id in keys]),
         not_reachable=sorted(_NOT_REACHABLE),
         closure_rules=[*_CLOSURE_RULES, *(f"{doc_type}: {why}" for doc_type, why in sorted(_NOT_REACHABLE.items()))],
         unresolved=closure.unresolved,
         builtin_judge_config_ids=closure.builtin_judge_config_ids,
         package_version=package_version(),
     )
-    export = CampaignExport(documents=documents, profile=_declaration(host.profile, built), manifest=manifest)
-    return _page(export, after_doc_type, after_document_id) if paged else export
+    profile = _declaration(host.profile, built)
+    if not paged:
+        return CampaignExport(documents=documents, profile=profile, manifest=manifest)
+    unread = CampaignExport(documents=[], profile=profile, manifest=manifest)
+    return _page(host.storage, scope_id, keys, unread, after_doc_type, after_document_id, max_bytes)
 
 
 __all__ = [

@@ -27,10 +27,12 @@ files in two directories that each hold a ``helper.py`` both get the first one l
 
 Each eval runs into its default store, prints its result quietly (``--verbose`` prints it whole), and writes its
 report to ``.evals/reports/<name>/``. A run that failed (a replay miss fails one) prints its failure first, naming
-what failed, and no verdict. The exit code is the worst of the evals': 0 done, 1 a run did not complete or no arm
-had an answer graded (its first line says why: the runner raised on every case, or every trial was lost),
-2 refused (the file, or what it declares), 3 an error nothing anticipated (its traceback printed), 4 a comparison's
-gate failed, with a line after its report's saying why (:meth:`RunResult.why_failed`), in the report's words. A command
+what failed, and no verdict. The exit code is the worst of the evals': 0 every run completed and no gate failed (one
+arm with no bar registered for it is not gated, so it exits 0 with failed cases or cases not graded, which its first
+line counts), 1 a run did not complete or an arm had no answer graded (its first line says why: the runner raised on
+every case, or every trial was lost), 2 refused (the file, or what it declares), 3 an error nothing anticipated (its
+traceback printed), 4 a comparison's gate failed or one arm missed a bar registered for it, with a line after its
+report's saying why (:meth:`RunResult.why_failed`), in the report's words. ``--help`` says the same. A command
 (:data:`~threetears.evals.quick.cli.ENGINE_COMMANDS`) is the host command line
 (:func:`~threetears.evals.quick.cli.run_cli`), unchanged. ``--help`` prints the file door's usage before the host
 commands', and nothing at all prints it and exits 2: a newcomer's first command finds the door, not ``--host``. Any other
@@ -76,6 +78,10 @@ _DOOR = (
     f"usage: {DEFAULT_PROG} FILE.py [--verbose]\n"
     "  runs every Eval a .py or .toml file defines and prints what it came to. Start here: rung 1 of docs/ladder.md\n"
     f"  runs {DEFAULT_PROG} examples/1-triage/triage.py.\n"
+    "  exit 0: every run completed and no gate failed. One arm is gated only on a bar registered for it, so with\n"
+    "  none it exits 0 though cases failed or were not graded; its first line counts both. 1: a run did not\n"
+    "  complete, or an arm had no answer graded. 2: refused. 3: an unanticipated error. 4: a gate failed: a comparison's\n"
+    "  verdict, or a bar one arm missed.\n"
     f"usage: {DEFAULT_PROG} {{{','.join(ENGINE_COMMANDS)}}} --host MODULE:FACTORY ...\n"
     "  reads and launches runs in a host's own store, which a first eval does not need\n"
     "  (each command's --help says what it takes).\n"
@@ -97,8 +103,8 @@ class RunResult(Protocol):
         ...
 
     def exit_code(self) -> int:
-        """What the command line exits with for it: 0 done, 1 a run did not complete or no arm had an answer graded
-        (its first line says which), 4 a gate failed."""
+        """What the command line exits with for it: 0 every run completed and no gate failed, 1 a run did not complete
+        or an arm had no answer graded (its first line says which), 4 a gate failed."""
         ...
 
     def why_failed(self) -> str | None:

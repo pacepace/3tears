@@ -13,9 +13,9 @@
   precision or recall is printed: never ``Accuracy: 0%, 0 of 3 trials`` beside another measure left unshown. The
   stored results are as before (a raise is landed as the classifier's miss, which a partly answering arm is counted
   against); only the reading changes, so a result stored before reads the same way.
-- **Exit 1 when nothing was measured.** An eval in which no arm had an answer graded exits 1 from the file door, its
-  first line the reason, whether its runner raised on every case or every trial was lost; one with some answers graded, and a comparison with one arm that answered nothing, keep
-  their codes, and a refused build still exits 2.
+- **Exit 1 when an arm measured nothing.** An eval in which an arm had no answer graded exits 1 from the file door, its
+  first line the reason, whether its runner raised on every case or every trial was lost, and whether or not another
+  arm answered; one with some answers graded on every arm keeps its code, and a refused build still exits 2.
 """
 
 from __future__ import annotations
@@ -485,11 +485,11 @@ evaluated = Eval(CASES, {arms}, [right], k=1, name="evaluated")
         (("a", "b", "c"), "gloss", EXIT_RUN_DID_NOT_COMPLETE),
         (("a", "b", "c"), '{"one": gloss, "two": gloss}', EXIT_RUN_DID_NOT_COMPLETE),
         (("b",), "gloss", EXIT_OK),
-        (("a", "b", "c"), '{"steady": steady, "gloss": gloss}', EXIT_OK),
+        (("a", "b", "c"), '{"steady": steady, "gloss": gloss}', EXIT_RUN_DID_NOT_COMPLETE),
     ],
     ids=["one arm raised on every case", "both arms did", "some answers graded", "one arm of two answered nothing"],
 )
-def test_the_file_door_exits_1_only_where_no_arm_had_an_answer_graded(
+def test_the_file_door_exits_1_where_an_arm_had_no_answer_graded(
     raising: tuple[str, ...], arms: str, code: int, capsys: pytest.CaptureFixture[str]
 ) -> None:
     Path("evaluated.py").write_text(_FILE.format(raising=raising, arms=arms), encoding="utf-8")

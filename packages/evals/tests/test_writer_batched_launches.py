@@ -623,7 +623,7 @@ async def _scored_by_run(result: WriterResult, runs: list[EvalRun]) -> list[int]
         for row in rows:
             if row.judge_error is not None:
                 assert row.rubric_scores == [], "a case set aside asked the judge nothing"
-                assert "the run's cost cap had too little left" in row.judge_error
+                assert "the run's cost cap set this cell's judging aside" in row.judge_error
             else:
                 assert len(row.rubric_scores) == len(writer_scoring_rubric()), "a judged case was judged whole"
         scored.append(len([row for row in rows if row.judge_error is None]))

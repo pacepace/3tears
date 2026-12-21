@@ -299,7 +299,7 @@ class HostProfile:
     """
 
     claim_cuts: frozenset[str] = frozenset()
-    """PROVISIONAL. The names of the cuts this host's kinds cut claim evidence under today
+    """The names of the cuts this host's kinds cut claim evidence under today
     (``ClaimEvidence.segmentation``): more than one where two kinds cut differently (live cells, witnessed journals).
 
     A cut decides which unit each claim counts toward and how many units a cell has, so a cell counted under a cut
@@ -310,7 +310,7 @@ class HostProfile:
     """
 
     claim_recut: ClaimRecutter | None = None
-    """PROVISIONAL. How this host cuts a stored cell's claim evidence again under one of its current cuts, from its
+    """How this host cuts a stored cell's claim evidence again under one of its current cuts, from its
     trace. See :data:`~threetears.evals.kernel.host.measures.ClaimRecutter`.
 
     ``None`` for a host that cannot: a re-measure then refuses a run holding a tally counted under a cut outside

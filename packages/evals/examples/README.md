@@ -355,11 +355,11 @@ process, so helpers in two rung directories need distinct names.
 
 | Code | Meaning |
 |---|---|
-| 0 | Every run completed and graded an answer |
-| 1 | A run did not complete, or no arm had an answer graded |
+| 0 | Every run completed and no gate failed |
+| 1 | A run did not complete, or an arm had no answer graded |
 | 2 | Refused before it ran: the file, or what it declares |
 | 3 | An error nothing anticipated, its traceback printed |
-| 4 | A comparison's gate failed, with a line saying why |
+| 4 | A comparison's gate or a bar failed, saying why |
 
 A test of a rung asserts the code its recording produces, and 4 is a verdict, not a crash: a recorded comparison
 whose gate fails exits 4 on every replay.

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import ssl
 import subprocess
 import sys
 import time
@@ -1118,6 +1119,43 @@ async def test_a_call_the_server_dropped_with_no_response_is_sent_again_once() -
     with pytest.raises(httpx.RemoteProtocolError) as raised:
         await answering(always_dropped, Waits()).generate(system="", user="x")
     assert len(drops) == 2 and raised.value is drops[0] and raised.value.__cause__ is drops[1]
+
+
+async def test_a_tls_read_error_before_any_response_is_sent_again_once_and_is_no_provider_refusal() -> None:
+    """An ``ssl.SSLError`` escapes httpx as itself when the socket's TLS fails reading the response headers: the same
+    case as a drop with no response, so it is sent again once, named among what the resend followed; a second one
+    raises the first, and is described as the transport's, never withheld."""
+    status, reply = message("answered")
+    sent: list[int] = []
+
+    def bad_record_then_answered(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        if len(sent) == 1:
+            raise ssl.SSLError(1, "[SSL: SSLV3_ALERT_BAD_RECORD_MAC] ssl/tls alert bad record mac")
+        return httpx.Response(status, json=reply)
+
+    waits = Waits()
+    completion = await answering(bad_record_then_answered, waits).generate(system="", user="x")
+    assert isinstance(completion, Completion)
+    assert len(sent) == 2 and waits.asked == [1.0] and completion.content == "answered"
+    assert completion.resent_after == (
+        "the connection broke before any response began (SSLError: [SSL: SSLV3_ALERT_BAD_RECORD_MAC] ssl/tls alert "
+        "bad record mac), so the provider may have served and billed the call",
+    )
+    assert completion.maybe_billed_sends == 1
+
+    faults: list[ssl.SSLError] = []
+
+    def always_bad(request: httpx.Request) -> httpx.Response:
+        faults.append(ssl.SSLError(1, f"fault {len(faults) + 1}"))
+        raise faults[-1]
+
+    with pytest.raises(ssl.SSLError) as raised:
+        await answering(always_bad, Waits()).generate(system="", user="x")
+    assert len(faults) == 2 and raised.value is faults[0] and raised.value.__cause__ is faults[1]
+    failure = describe_failure(raised.value)
+    assert (failure.owner, failure.payload_withheld) == ("candidate", False)
+    assert "withheld" not in failure.description
 
 
 class _CutShort(httpx.AsyncByteStream):

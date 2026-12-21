@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from contextlib import contextmanager
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
@@ -53,43 +54,58 @@ _CASES = 3
 
 
 class _CallCounter(InMemoryDocumentStore):
-    """The reference store, counting every read by method and ``doc_type`` (``get`` by id has none)."""
+    """The reference store, counting every read a caller makes by method and ``doc_type`` (``get`` by id has none).
+
+    A read the store makes inside another of its own (a typed read walks its type through ``iter_by_doc_type``) is
+    part of the caller's one read, so only the outermost call is counted.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.calls: Counter[tuple[str, str]] = Counter()
+        self.depth = 0
+
+    @contextmanager
+    def counted(self, method: str, doc_type: str) -> Iterator[None]:
+        if self.depth == 0:
+            self.calls[method, doc_type] += 1
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
 
     def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:
-        self.calls["get", "-"] += 1
-        return super().get(doc_id, scope_id)
+        with self.counted("get", "-"):
+            return super().get(doc_id, scope_id)
 
     def get_with_etag(self, doc_id: str, scope_id: str) -> tuple[dict[str, Any] | None, str | None]:
-        self.calls["get_with_etag", "-"] += 1
-        return super().get_with_etag(doc_id, scope_id)
+        with self.counted("get_with_etag", "-"):
+            return super().get_with_etag(doc_id, scope_id)
 
     def get_many(self, doc_type: str, doc_ids: Sequence[str], scope_id: str, **kwargs: Any) -> list[dict[str, Any]]:
-        self.calls["get_many", doc_type] += 1
-        return super().get_many(doc_type, doc_ids, scope_id, **kwargs)
+        with self.counted("get_many", doc_type):
+            return super().get_many(doc_type, doc_ids, scope_id, **kwargs)
 
     def by_doc_type(
         self, doc_type: str, scope_id: str, *, field_in: Mapping[str, Sequence[Any]] | None = None, **kwargs: Any
     ) -> list[dict[str, Any]]:
-        self.calls["by_doc_type", doc_type] += 1
-        return super().by_doc_type(doc_type, scope_id, field_in=field_in, **kwargs)
+        with self.counted("by_doc_type", doc_type):
+            return super().by_doc_type(doc_type, scope_id, field_in=field_in, **kwargs)
 
     def iter_by_doc_type(self, doc_type: str, scope_id: str) -> Iterator[str]:
-        self.calls["iter_by_doc_type", doc_type] += 1
-        return super().iter_by_doc_type(doc_type, scope_id)
+        with self.counted("iter_by_doc_type", doc_type):
+            return super().iter_by_doc_type(doc_type, scope_id)
 
     def iter_narrowed(self, doc_type: str, scope_id: str, **kwargs: Any) -> Iterator[dict[str, Any]]:
-        self.calls["iter_narrowed", doc_type] += 1
-        return super().iter_narrowed(doc_type, scope_id, **kwargs)
+        with self.counted("iter_narrowed", doc_type):
+            return super().iter_narrowed(doc_type, scope_id, **kwargs)
 
     def grouped(
         self, doc_type: str, scope_id: str, *, by: Sequence[str], measures: Mapping[str, GroupMeasure], **kwargs: Any
     ) -> list[dict[str, Any]]:
-        self.calls["grouped", doc_type] += 1
-        return super().grouped(doc_type, scope_id, by=by, measures=measures, **kwargs)
+        with self.counted("grouped", doc_type):
+            return super().grouped(doc_type, scope_id, by=by, measures=measures, **kwargs)
 
 
 def _assembly_reads(

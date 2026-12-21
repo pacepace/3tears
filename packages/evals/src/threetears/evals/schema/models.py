@@ -9324,7 +9324,7 @@ class EvalResult(CoreDocumentModel):
     judging_set_aside: bool = Field(
         default=False,
         description=(
-            "Whether the run's cost cap had too little left for this cell's judging, so the dims it had not asked were "
+            "Whether the run's cost cap set this cell's judging aside (the run's stop line says why), so the dims it had not asked were "
             "not asked: each names the cap in `judge_error`. The trial ran whole and is never scored low: its judged "
             "readings leave it out under the `cost_cap` exclusion cause, while its measures, checks and cost count as "
             "measured, and a re-judge, which reads the evidence the cell stored, takes it up and clears this. A run taken up again counts the cell done. False on a row "

@@ -43,7 +43,7 @@ from threetears.evals.analysis.report.model import (
     Verdict,
     table_row,
 )
-from threetears.evals.analysis.report.verdict import guardrail_lines
+from threetears.evals.analysis.report.verdict import answered_nothing, guardrail_lines
 from threetears.evals.analysis.report.words import PASS_RATE, judged_heading, label_case, one_figure_each
 from threetears.evals.analysis.reporting import self_judging_text
 from threetears.evals.analysis.style import ArmName, measure_name
@@ -305,7 +305,7 @@ def _contrast_blocks(
             judged=bundle,
         )
     )
-    blocks.extend(_label_blocks(surface, names, rulers, forms))
+    blocks.extend(_label_blocks(surface, names, rulers, forms, silent=answered_nothing(bundle)))
     return blocks
 
 

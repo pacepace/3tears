@@ -515,7 +515,7 @@ async def test_an_exhausted_run_keeps_the_cost_caps_record_of_the_cells_it_set_a
     assert (persisted.status, persisted.exhausted_because) == ("exhausted", stopped_by)
     assert persisted.budget_stops == [cap]
     [reason] = persisted.error_details
-    assert "the cost cap had too little left to judge 1 cell(s)" in reason
+    assert "the cost cap set the judging of 1 cell(s) aside" in reason
     assert persisted.budget_stop_reason is None, "the cap did not end the run; what gave out did"
 
 

@@ -74,6 +74,7 @@ __all__ = [
     "read_report_doc",
     "store_report_doc",
     "stored_headline",
+    "stored_sessions",
 ]
 
 #: The format of the generation record :func:`generation_record` writes and :func:`made_line` reads.
@@ -86,6 +87,9 @@ _REFUSED_UNDER: Final[tuple[tuple[str, InvariantNumber], ...]] = (
     ("confidence.caveats", 3),
     ("claims[", 2),
 )
+
+#: The invariant a block's refusal is reported under (:func:`check_report_doc`'s block verdicts).
+_BLOCK_INVARIANT: Final[InvariantNumber] = 2
 
 #: What a strict build's refusal is mended with.
 _BUILD_REMEDY = (
@@ -125,10 +129,17 @@ def doc_verdicts_and_page(
     :return: The verdicts, as :func:`doc_verdicts` returns them, and the strict page, or ``None`` where it does not
         build (its refusal is then the last verdict).
     """
+    # The check runs first: only it refuses a chart the page cannot draw (a scoreboard figure that does not exist), and
+    # the build would raise on one instead of answering. A document with a block verdict has no page to build, which is
+    # one more verdict, at the first block that stops it, as a build's own refusal is.
+    checked = check_report_doc(doc, report_input)
+    blocked = [verdict for verdict in checked if verdict.invariant == _BLOCK_INVARIANT]
+    if blocked:
+        return [*checked, _refusal(f"{blocked[0].path} the page is not built while this block cannot be drawn")], None
     try:
         page = build(doc, report_input, strict=True, findings=findings, made=made)
     except UnresolvableReference as refused:
-        return [*check_report_doc(doc, report_input), _refusal(str(refused))], None
+        return [*checked, _refusal(str(refused))], None
     return check_report_doc(doc, report_input, above_appendix_text=above_appendix_text(page)), page
 
 
@@ -279,7 +290,7 @@ def store_report_doc(
         generation=dict(generation),
         created_by=created_by,
     )
-    stored = _stored_sessions(record, generation, sessions)
+    stored = stored_sessions(record.id, record.scope_id, generation, sessions)
     verdicts = doc_verdicts(doc, report_input, findings=findings, made=made_line(record))
     if verdicts:
         listed = "\n".join(f"- [{verdict.invariant}] {verdict.path}: {verdict.fault}" for verdict in verdicts)
@@ -291,15 +302,21 @@ def store_report_doc(
     return record
 
 
-def _stored_sessions(
-    record: EvalReportDoc,
+def stored_sessions(
+    report_doc_id: str,
+    scope_id: str,
     generation: Mapping[str, Any],  # Any: the generation record's JSON
     sessions: Mapping[str, Mapping[str, Any]],  # Any: each session's JSON
 ) -> list[EvalReportSession]:
-    """Each session as its own document, refusing a record whose entries do not name exactly these, by this report."""
+    """Each session as its own stored document under ``report_doc_id``: a stored report's id, or the id a write that
+    ended with no document was given for its attempt. Refuses a generation record whose entries do not name exactly
+    these sessions, by that id.
+
+    :raises ValueError: The record's session refs are not these sessions under ``report_doc_id``.
+    """
     entries: Mapping[str, Mapping[str, Any]] = generation.get("sessions", {})
     refs = {name: entry.get("ref") for name, entry in entries.items()}
-    expected = {name: report_session_id(record.id, name) for name in sessions}
+    expected = {name: report_session_id(report_doc_id, name) for name in sessions}
     if refs != expected:
         raise ValueError(
             f"the report document is not stored: its generation record names the sessions {refs}, and the sessions "
@@ -308,8 +325,8 @@ def _stored_sessions(
     return [
         EvalReportSession(
             id=expected[name],
-            scope_id=record.scope_id,
-            report_doc_id=record.id,
+            scope_id=scope_id,
+            report_doc_id=report_doc_id,
             name=name,
             digest=entries[name]["digest"],
             turns=entries[name]["turns"],

@@ -106,7 +106,7 @@ class ResultOutcome(str, Enum):
 #:   ``failed``         the judge ran and errored, producing nothing.
 #:   ``not_attempted``  no judge output and no judge error: no judge service, an empty
 #:                      transcript, or a cell that never reached judging.
-#:   ``not_asked``      the run's cost cap had too little left for the judging, so the judge was not asked on
+#:   ``not_asked``      the run's cost cap set the judging aside, so the judge was not asked on
 #:                      some or all of the dimensions (``EvalResult.judging_set_aside``); nothing errored. Spelled
 #:                      ``set_aside`` before the shared reading states took that word for a reading set aside: a
 #:                      condition handed back under the old spelling reads as ``not_asked``.
@@ -538,8 +538,8 @@ _JUDGING_DISCLOSURE: dict[JudgingState, str | None] = {
     "partial": "The judge errored partway: some dimensions were scored and some were not.",
     "failed": "The judge ran and errored, so this result carries no scores.",
     "not_asked": (
-        "The run's cost cap had too little left for this result's judging, so the judge was not asked on every"
-        " dimension and the judged readings leave it out; a re-judge, or a launch with a higher cap, judges it."
+        "The run's cost cap set this result's judging aside (the run's stop line says why), so the judge was not"
+        " asked on every dimension and the judged readings leave it out; a re-judge judges it."
     ),
 }
 

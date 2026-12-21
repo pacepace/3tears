@@ -80,6 +80,10 @@ if TYPE_CHECKING:
 log = get_logger(__name__)
 
 
+#: The template fields whose edit alone leaves ``updated_at``: how a page prints a template, and whether it is
+#: archived, which changes no content a run read.
+_UNSTAMPED_TEMPLATE_FIELDS: frozenset[str] = TEMPLATE_PRESENTATION_FIELDS | {"archived"}
+
 #: Identity/lifecycle fields the template family owns — never taken from caller input.
 #:
 #: PUBLIC (no leading underscore) because the MCP handlers read these to build their
@@ -672,7 +676,8 @@ def update_template(
     """Apply a partial update to a template and persist it.
 
     Merges ``fields`` over the existing template, re-validates the merged
-    shape, stamps ``updated_at``, and saves. Server-owned identity/lifecycle
+    shape, stamps ``updated_at`` (unless the update writes only ``archived`` or how a page prints the template), and
+    saves. Server-owned identity/lifecycle
     fields in ``fields`` are ignored.
 
     :param host: The host: where templates are read and written, the world an authored
@@ -707,9 +712,9 @@ def update_template(
 
     changes = {key: value for key, value in fields.items() if key not in _TEMPLATE_SERVER_FIELDS}
     # `updated_at` decides which runs still read this template's criteria and intent, and which may be rejudged or
-    # taken up again (a run launched before it reads none of them), so an edit of how a page prints it alone leaves
-    # the stamp, and every run, where it was.
-    if not changes or not set(changes) <= TEMPLATE_PRESENTATION_FIELDS:
+    # taken up again (a run launched before it reads none of them), so an edit of how a page prints it alone, or an
+    # archive or unarchive (which changes no content), leaves the stamp, and every run, where it was.
+    if not changes or not set(changes) <= _UNSTAMPED_TEMPLATE_FIELDS:
         changes["updated_at"] = utc_now_iso()
     try:
         template = edited_core_document(EvalTemplate, existing, changes)

@@ -35,7 +35,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 106 names a host implements or hands the engine
+## The host's contract: 107 names a host implements or hands the engine
 
 ### Ports a host implements (20)
 
@@ -60,7 +60,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `run.KindFactory`: Builds the candidate kind for one cell.
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
-### What a host builds and hands the engine (86)
+### What a host builds and hands the engine (87)
 
 - `schema.CellTrace`: What one cell's tracing yielded — filled by the sink, read by the engine.
 - `schema.Clock`: What returns the current instant, timezone-aware (UTC).
@@ -89,6 +89,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `kernel.host.ActsOn`: Name the measure or covariate an overlay knob is supposed to move — its lever's `acts_on`.
 - `kernel.host.BarRegistry`: One host's registered bars, keyed by `(behavior, measure)` and validated at construction.
 - `kernel.host.ClaimReader`: Read one cell's grade under a claim criterion into the host's own readings of it: the measures it declares with `derived_from` naming that criterion (`derived_from`), by name.
+- `kernel.host.ClaimRecutter`: Cut a stored cell's claim evidence again under one of the host's current cuts, from what its trace stores and nothing else.
 - `kernel.host.default_cell_timeout`: Enforce a cell budget with `asyncio.timeout` and nothing else.
 - `kernel.host.EvalHost`: Everything the engine reads of one consuming product, as one frozen value.
 - `kernel.host.HostProfile`: Everything the engine knows about one consuming product.
@@ -465,7 +466,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 290 values a reader is handed
+## Shapes: 291 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -712,7 +713,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `transports.fastmcp.CallTimedOut`: A call outlived the call timeout and was stopped before its action finished.
 - `providers.ProviderError`: A request the provider refused or failed: who, the HTTP status, and the provider's own message.
 
-### Other (19)
+### Other (20)
 
 - `RootExtra`: What one optional public root needs installed before it imports: the extra, and the modules it brings.
 - `schema.ClaimCriterion`: One claim-grading instrument a template declares: which claims its judge lists, and what it grades them against.
@@ -726,6 +727,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `schema.TextMapPiece`: One piece of a text map: the stretch of the evidence document's text at `at`, and where it came from.
 - `kernel.Disposition`: What a person or a model decided about one arm of a campaign.
 - `kernel.NamedEntity`: One entity an output named: what it was called, and any fields that came with it (a host tool's pick).
+- `kernel.host.ClaimRecutRequest`: One stored cell a re-measure asks the host to cut again, because its claim evidence was cut under a cut the host no longer declares current (`claim_cuts`).
 - `kernel.host.ClaimView`: What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade or evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
 - `kernel.host.PersonOperation`: The operations a host's person check is asked about: each is the catalogue action the caller called, by its name.
 - `run.Regrade`: What re-grading one stored result found, and whether it was written.
@@ -795,7 +797,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `quick.EXIT_GATE_FAILED`: Exit code: `gate` read a verdict its `--fail-on` names.
 - `quick.EXIT_OK`: Exit code: every run completed (from an eval file, with an answer graded), or the command read what it was asked for.
 - `quick.EXIT_REFUSED`: Exit code: the command was refused before it could do anything.
-- `quick.EXIT_RUN_DID_NOT_COMPLETE`: Exit code: a launched run did not complete, or, from an eval file, every run completed but no arm had an answer graded, so nothing was measured.
+- `quick.EXIT_RUN_DID_NOT_COMPLETE`: Exit code: a launched run did not complete, or, from an eval file, every run completed but an arm had no answer graded, so that arm measured nothing.
 - `ops.ANALYSIS_PREPARATION_BUDGET_S`: The default wall-clock ceiling on a generation job's preparation, used when a host supplies none (`AnalysisGeneration.preparation_budget_s`, read on every call): building the `analyst` client, holding it to the host's allowed writers and asking whether its turns can be priced — in seconds.
 - `ops.LIST_PAGE_MAX`: The most rows one listing page reads; a caller wanting more reads the next page.
 - `ops.LIST_PAGE_SIZE`: How many rows a listing page reads when its caller names no `limit`.
@@ -876,12 +878,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 112 | a host implements it or hands it to the engine |
+| `bound` | 113 | a host implements it or hands it to the engine |
 | `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
 | `invoked` | 111 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 290 | a value someone is handed and reads |
+| `received` | 291 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 564 | |
+| all | 566 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.
