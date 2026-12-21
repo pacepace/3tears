@@ -314,7 +314,7 @@ def query_price(web: WebSearch, rates: ExternalRateTable | None) -> tuple[float 
 
 
 def search_bill(
-    web: WebSearch, reported: float | None, price: tuple[float | None, str | None], *, searched: bool = True
+    web: WebSearch, reported: float | None, price: tuple[float | None, str | None], *, searched: bool
 ) -> SearchBill:
     """One search as the cell's spend bills it: at what its result reported it cost, else at ``price``; an answer
     the port served without a search reporting no cost is billed nothing, as ``<identity>:not_searched``.
@@ -326,7 +326,8 @@ def search_bill(
     :param reported: What the result reported the search cost; None when it reported nothing, or none came back.
     :param price: The search's admitted price and its source (:func:`query_price`).
     :param searched: Whether the port sent a search (:attr:`~threetears.evals.schema.WebSearchResult.searched`);
-        True for one that failed or answered nothing.
+        True for one that failed or answered nothing. Required, so no caller bills an answer with no search as a
+        query by leaving it out.
     :return: The bill.
     """
     if reported is not None:

@@ -645,9 +645,10 @@ type _UnitTotals = dict[tuple[str, str | None, str], list[int]]
 
 
 def _count_units(rows: Sequence[RoleUsage], totals: _UnitTotals) -> None:
-    """Add each row that names a unit to ``totals``: its units where it reported them, else its calls apart."""
+    """Add each row that names a unit to ``totals``: its units where it reported them, else its calls apart. A row of
+    only unanswered calls (``RoleUsage.answers_nothing``) is no answer and is skipped, as the run summary skips it."""
     for row in rows:
-        if row.provider_unit is None:
+        if row.provider_unit is None or row.answers_nothing:
             continue
         counts = totals.setdefault((row.role, row.provider, row.provider_unit), [0, 0, 0, 0])
         if row.provider_units is not None:
@@ -731,6 +732,8 @@ async def spend_by_mode(host: OpsHost, scope_id: str, *, since: str | None = Non
 
     The dollars are what each run's cost cap counts. The units (``SpendByMode.units``) are every unit a stored usage
     row names, so a host holding an allowance of a provider's units reads them here rather than walking the results.
+    Spend made outside every run (a claims re-check's searches, case generation) is in neither total: read it with
+    :func:`~threetears.evals.ops.scope_out_of_run_spend`.
 
     Reads every result of every run it counts, so it is bounded by the scope's size: name ``since`` to count a window.
 

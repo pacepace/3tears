@@ -6117,7 +6117,9 @@ class RoleUsage(EvalDocumentModel, CoreShapeModel):
             "The provider's own weighted metering this role consumed, summed from what each "
             "caller REPORTED and never re-derived from a rate. Comparable ONLY within one "
             "(provider, provider_unit). None on token-metered roles, and wherever the count was "
-            "not knowable — never 0, which would claim a free call."
+            "not knowable — never 0 for a count nobody knows, which would claim a free call. 0 is a "
+            "count: calls that metered no unit, such as a web search port's answers served without "
+            "a search (each a call of the port, no query)."
         ),
     )
     actor_id: str | None = Field(
