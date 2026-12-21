@@ -58,7 +58,7 @@ __all__ = ["AnthropicPublishedRates", "CallPrice", "HostRates", "ModelRates", "P
 
 #: When :class:`AnthropicPublishedRates`' rates were read from Anthropic's pricing page, and the date every call they
 #: price names in its ``price_source``.
-_RATES_AS_OF: Final = "2026-10-28"
+_RATES_AS_OF: Final = "2026-12-21"
 
 #: Where they were read.
 _RATES_SOURCE: Final = "https://platform.claude.com/docs/en/about-claude/pricing"
@@ -277,6 +277,8 @@ def _rates(
 
 #: Fable 5.1 and Mythos 5.1: cache reads at 0.025x base input (the page's footnote 1).
 _FABLE_5_1: Final = _rates("10", "12.50", "20", "0.25", "50")
+#: Fable 5.2 and Mythos 5.2: base input $8, cache reads at 0.025x base input (the page's footnote 1).
+_FABLE_5_2: Final = _rates("8", "10", "16", "0.20", "40")
 #: Fable 5 and Mythos 5.
 _FABLE_5: Final = _rates("10", "12.50", "20", "1", "50")
 #: Opus 5 and the Opus 4.5 to 4.8 models.
@@ -287,6 +289,8 @@ _SONNET_4: Final = _rates("3", "3.75", "6", "0.30", "15")
 #: Anthropic's published rates per model id, and Haiku 5.5's long-prompt rates, read from :data:`_RATES_SOURCE` on
 #: :data:`_RATES_AS_OF` (the module docstring says what each rate is).
 _PUBLISHED: Final[Mapping[str, ModelRates]] = {
+    "claude-fable-5-2": _FABLE_5_2,
+    "claude-mythos-5-2": _FABLE_5_2,
     "claude-fable-5-1": _FABLE_5_1,
     "claude-mythos-5-1": _FABLE_5_1,
     "claude-fable-5": _FABLE_5,
