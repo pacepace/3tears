@@ -1627,6 +1627,7 @@ __all__ = [
     "ScheduleTick",
     "ScheduleTicker",
     "SpendByMode",
+    "UnitsSpent",
     "schedule_create",
     "schedule_fires",
     "schedule_pause",
