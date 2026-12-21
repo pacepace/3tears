@@ -250,8 +250,9 @@ def fold_judge_outcomes(
     :param also_billed: The completions of the cell's other judge calls, its claim criteria's, folded into the same
         rows after the dims' calls: one judge role, one row per model, whichever of the judge's questions a call asked.
     :param also_searched: The searches the cell's claim criteria sent to a web port, folded into the judge role as
-        rows of their own, one per port and price source: no model and no tokens, each search a call and one
-        ``query`` unit.
+        rows of their own, one per port and price source: no model and no tokens, each search a call, and one
+        ``query`` unit when the port searched; an answer it served without a search is a call of no unit, so a row's
+        units count the searches really made.
     :return: The fold.
     """
     config_ids: dict[str, str] = {}
@@ -282,7 +283,7 @@ def fold_judge_outcomes(
             reasoning_tokens=None,
             cost_usd=search.cost_usd,
             calls=1,
-            provider_units=1,
+            provider_units=1 if search.searched else 0,
             provider=search.provider,
             provider_unit=QUERY_UNIT,
             price_source=search.price_source,

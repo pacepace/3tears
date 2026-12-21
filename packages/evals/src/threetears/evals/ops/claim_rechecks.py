@@ -321,9 +321,11 @@ class _CellSpend:
             raise ClaimGradingFailed(str(refused), loss="cost_cap") from refused
         self._admitted += price or 0.0
         self.searches += 1
-        reported: list[float | None] = []
+        reported: list[tuple[float | None, bool]] = []
         try:
-            result = await send_search(self._web, query, criterion=self._criterion, bill=reported.append)
+            result = await send_search(
+                self._web, query, criterion=self._criterion, bill=lambda usd, sent: reported.append((usd, sent))
+            )
         except ClaimGradingFailed as failed:
             raised = failed.__cause__ if failed.__cause__ is not None else failed
             try:
@@ -342,7 +344,8 @@ class _CellSpend:
                     level="error",
                 )
             raise
-        bill = search_bill(self._web, reported[0] if reported else None, self._price)
+        usd, sent = reported[0] if reported else (None, True)
+        bill = search_bill(self._web, usd, self._price, searched=sent)
         await self._budget.ledger_search(
             identity, self._purpose, price, cost_usd=bill.cost_usd, price_source=bill.price_source
         )

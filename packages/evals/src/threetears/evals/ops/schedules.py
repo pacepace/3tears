@@ -107,6 +107,7 @@ from threetears.evals.schema.models import (
     SPEND_MODES,
     TERMINAL_RUN_STATUSES,
     EvalRun,
+    RoleUsage,
     ScheduleStamp,
     SpendMode,
     comparable_settings,
@@ -237,6 +238,26 @@ class ScheduleTick(EvalBaseModel):
     )
 
 
+class UnitsSpent(EvalBaseModel):
+    """One provider's metered unit, as a role's stored usage rows count it, totalled over the runs of one spend mode.
+
+    Only rows that name a unit (``RoleUsage.provider_unit``) are counted: a token-metered row names none. A row that
+    names its unit and reports no count of it is never read as none: its calls are counted apart, as units unknown.
+    """
+
+    role: str = Field(description="The usage role the rows were recorded under: `judge`, `external`, and so on.")
+    provider: str | None = Field(description="The provider the rows name; None where a row named none.")
+    provider_unit: str = Field(description="The unit, as the rows name it: `query` for a web search's, say.")
+    units: int = Field(ge=0, description="The units the rows reported, summed.")
+    calls: int = Field(ge=0, description="The calls of the rows that reported their units.")
+    calls_units_unknown: int = Field(
+        default=0, ge=0, description="The calls of the rows that named the unit and reported no count of it."
+    )
+    rows_uncounted: int = Field(
+        default=0, ge=0, description="Rows that named the unit and reported neither a count of it nor their calls."
+    )
+
+
 class SpendByMode(EvalBaseModel):
     """What a scope's runs recorded spending, totalled by the mode their launch stated."""
 
@@ -251,6 +272,18 @@ class SpendByMode(EvalBaseModel):
         default=0,
         description="Attempts whose spend nobody priced (a cell's, or one it was written over), which the dollars "
         "leave out.",
+    )
+    units: dict[str, list[UnitsSpent]] = Field(
+        default_factory=dict,
+        description="Metered units by mode, keyed as `usd`, each mode's listed by role, provider and unit: every unit "
+        "a stored usage row names, a cell's own rows and those of its re-judges and re-grades alike, whose dollars "
+        "`usd` leaves out. Every key is present.",
+    )
+    attempts_units_unknown: int = Field(
+        default=0,
+        ge=0,
+        description="Rows written over an earlier attempt of their cell (`EvalResult.written_over`): `usd` counts "
+        "what those attempts spent, and no stored row keeps their units, so `units` leaves them out.",
     )
 
 
@@ -607,31 +640,97 @@ async def schedule_run_now(host: OpsHost, name: str, scope_id: str) -> JobsStart
     return await run_launch(host, _launch_arguments(stored, "apparatus"), scope_id, schedule=stamp)
 
 
-def _run_spend(host: OpsHost, run_id: str, scope_id: str) -> tuple[float, int]:
+#: ``(role, provider, unit)`` -> ``[units, calls, calls with units unknown, rows counting neither]``.
+type _UnitTotals = dict[tuple[str, str | None, str], list[int]]
+
+
+def _count_units(rows: Sequence[RoleUsage], totals: _UnitTotals) -> None:
+    """Add each row that names a unit to ``totals``: its units where it reported them, else its calls apart."""
+    for row in rows:
+        if row.provider_unit is None:
+            continue
+        counts = totals.setdefault((row.role, row.provider, row.provider_unit), [0, 0, 0, 0])
+        if row.provider_units is not None:
+            counts[0] += row.provider_units
+            counts[1] += row.call_count or 0
+        elif row.call_count is not None:
+            counts[2] += row.call_count
+        else:
+            counts[3] += 1
+
+
+def _run_spend(host: OpsHost, run_id: str, scope_id: str, units: _UnitTotals | None = None) -> tuple[float, int, int]:
     """What a run's stored cells spent, as its cost cap counts it (:func:`~threetears.evals.run.resume.counted_spend`),
-    and how many of the attempts they record nobody priced."""
-    rows = (StoredCell.from_result(result) for result in iter_stored_results(host.eval_host.storage, run_id, scope_id))
-    spend = counted_spend(rows)
-    return sum(amount for amount in spend if amount is not None), sum(amount is None for amount in spend)
+    how many of the attempts they record nobody priced, and how many rows were written over an attempt whose units
+    none keeps; given ``units``, each row's metered units, its re-judges' and re-grades' included, are added to it."""
+    cells: list[StoredCell] = []
+    written_over = 0
+    for result in iter_stored_results(host.eval_host.storage, run_id, scope_id):
+        cells.append(StoredCell.from_result(result))
+        if units is not None:
+            _count_units(result.usage, units)
+            for rows in (
+                *(again.usage for again in result.judge_rescores),
+                *(again.usage for again in result.claim_rescores),
+                *(again.usage for again in result.claim_regrades),
+            ):
+                _count_units(rows, units)
+        written_over += result.written_over is not None
+    spend = counted_spend(cells)
+    return sum(amount for amount in spend if amount is not None), sum(amount is None for amount in spend), written_over
+
+
+def _unit_order(item: tuple[tuple[str, str | None, str], list[int]]) -> tuple[str, str, str]:
+    (role, provider, unit), _ = item
+    return role, provider or "", unit
 
 
 def _spend_by_mode(host: OpsHost, scope_id: str, since: str | None) -> SpendByMode:
-    usd = dict.fromkeys([*SPEND_MODES, "not_stated"], 0.0)
-    runs = dict.fromkeys([*SPEND_MODES, "not_stated"], 0)
+    modes = [*SPEND_MODES, "not_stated"]
+    usd = dict.fromkeys(modes, 0.0)
+    runs = dict.fromkeys(modes, 0)
+    units: dict[str, _UnitTotals] = {mode: {} for mode in modes}
     unpriced = 0
+    unknown = 0
     for run in host.eval_host.storage.query_eval_runs(scope_id):
         if since is not None and run.created_at < since:
             continue
         key = run.spend_mode or "not_stated"
-        spent, unpriced_cells = _run_spend(host, run.id, scope_id)
+        spent, unpriced_cells, written_over = _run_spend(host, run.id, scope_id, units[key])
         usd[key] += spent
         runs[key] += 1
         unpriced += unpriced_cells
-    return SpendByMode(scope_id=scope_id, since=since, usd=usd, runs=runs, unpriced=unpriced)
+        unknown += written_over
+    return SpendByMode(
+        scope_id=scope_id,
+        since=since,
+        usd=usd,
+        runs=runs,
+        unpriced=unpriced,
+        units={
+            mode: [
+                UnitsSpent(
+                    role=role,
+                    provider=provider,
+                    provider_unit=unit,
+                    units=counts[0],
+                    calls=counts[1],
+                    calls_units_unknown=counts[2],
+                    rows_uncounted=counts[3],
+                )
+                for (role, provider, unit), counts in sorted(totals.items(), key=_unit_order)
+            ]
+            for mode, totals in units.items()
+        },
+        attempts_units_unknown=unknown,
+    )
 
 
 async def spend_by_mode(host: OpsHost, scope_id: str, *, since: str | None = None) -> SpendByMode:
-    """What a scope's runs recorded spending, totalled by the mode their launch stated.
+    """What a scope's runs recorded spending, totalled by the mode their launch stated: dollars, and metered units.
+
+    The dollars are what each run's cost cap counts. The units (``SpendByMode.units``) are every unit a stored usage
+    row names, so a host holding an allowance of a provider's units reads them here rather than walking the results.
 
     Reads every result of every run it counts, so it is bounded by the scope's size: name ``since`` to count a window.
 
