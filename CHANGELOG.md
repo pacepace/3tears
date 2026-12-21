@@ -9,7 +9,8 @@ packages (bumped in lock-step).
 ### evals: a search a port answered without searching bills no query unit
 
 **Changed.** A host's web search port can say it answered without a search. Nothing a host must change: a port that
-says nothing bills as before.
+sets neither `searched` nor `replayed` bills as before. A result marked `replayed` now bills no `query` unit, and
+nothing when it reports no cost.
 
 - `WebSearchResult.searched` says whether answering sent a search to a search engine. Set it `False` for an answer
   served without one, such as a cache hit or a repeat. Left unset, it reads as `not replayed`. A result marked both

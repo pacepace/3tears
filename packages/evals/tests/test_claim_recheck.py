@@ -135,6 +135,8 @@ class _FakeWebSearch:
     queries: list[str] = field(default_factory=list)
     #: The search, counted from 1, the port fails.
     fails_at: int | None = None
+    #: The search, counted from 1, from which the port answers without searching, as a host's cache does.
+    cached_from: int | None = None
 
     async def search(self, query: str) -> WebSearchResult:
         self.queries.append(query)
@@ -143,7 +145,9 @@ class _FakeWebSearch:
         claim = _CLAIM.search(query)
         assert claim is not None, query
         text = query if claim.group(1) == "0" else query.replace(claim.group(3), _OTHER_YEAR)
-        return WebSearchResult(pages=(WebPage(url=f"https://example.org/{len(self.queries)}", title="", text=text),))
+        page = WebPage(url=f"https://example.org/{len(self.queries)}", title="", text=text)
+        searched = self.cached_from is None or len(self.queries) < self.cached_from
+        return WebSearchResult(pages=(page,), searched=searched)
 
     def price_ceiling(self) -> float | None:
         return self.usd_per_query
@@ -434,6 +438,19 @@ async def test_a_call_priced_past_its_cells_worst_case_once_admitted_leaves_the_
     assert reading["calls"] == 2, "the first claim's query and verdict calls alone were sent"
     spends = off_loop(world.host.eval_host.storage.query_out_of_run_spend, TOYHOST_SCOPE)
     assert len([spend for spend in spends if spend.provider_unit is None]) == reading["calls"], "nothing unsent"
+
+
+async def test_a_recheck_bills_an_answer_its_port_served_without_searching_at_nothing_never_at_the_ceiling() -> None:
+    world = _world(port=_FakeWebSearch(cached_from=2))
+
+    await _reading(world)
+
+    spends = off_loop(world.host.eval_host.storage.query_out_of_run_spend, TOYHOST_SCOPE)
+    searches = [spend for spend in spends if spend.provider_unit == "query"]
+    assert len(searches) > 1, "the control: the recheck searched more than once"
+    first, *served = sorted(searches, key=lambda spend: spend.created_at)
+    assert (first.cost_usd, first.price_source) == (0.01, f"{PORT}:price_ceiling")
+    assert {(spend.cost_usd, spend.price_source) for spend in served} == {(0.0, f"{PORT}:not_searched")}
 
 
 async def test_the_out_of_run_spend_report_counts_a_rechecks_searches_apart_from_its_calls() -> None:

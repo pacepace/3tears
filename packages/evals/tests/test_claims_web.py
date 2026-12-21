@@ -1560,6 +1560,18 @@ async def test_a_rejudge_bills_an_unreported_search_in_the_runs_order_its_declar
     assert (searched.cost_usd, searched.price_source) == (0.01, f"{_PORT}:configured_rate")
 
 
+async def test_a_rejudge_bills_an_answer_its_port_served_without_searching_as_a_call_of_no_query_unit() -> None:
+    host, result = await _stored_web_cell(_FakeWebJudge(script=_LOST_FIRST), _FakeWebJudge(), _FakeWebSearch())
+    port = _FakeWebSearch(usd_per_query=0.5, cached=frozenset({"Lantern Almanac first printed"}))
+
+    rejudged = await rejudge_result(host, result.id, "u", web_search=port, external_rates=_RATES)
+
+    assert port.queries == ["Lantern Almanac first printed"], "the control: the rejudge asked the port"
+    (served,) = [row for row in rejudged.claim_rescores[0].usage if row.provider == _PORT]
+    assert (served.provider_units, served.call_count) == (0, 1)
+    assert (served.cost_usd, served.price_source) == (0.0, f"{_PORT}:not_searched"), "no rate prices no search"
+
+
 # =============================================================================
 # A witnessed cell's web step, recorded through record_witnessed_cell
 # =============================================================================
