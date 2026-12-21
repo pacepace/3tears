@@ -38,7 +38,10 @@ packages (bumped in lock-step).
   runs can still be re-judged and keep their intent and their judges' criteria.
 - An eval in which one arm's runner raised on every case no longer fails the gate or exits 4 on that arm (#1239). Its
   contrasts are not tested, with the reason (it failed on every case without answering, so no answer was graded); the
-  page lays out no contrast against it and says why, and the lead gives no advice or evidence from it. The run exits 1,
+  page lays out no contrast against it and says why, and the lead gives no advice or evidence from it. The bundle
+  itself marks such a comparison untested, with its reason and no change, interval or p, so it leaves its Holm family
+  and every reader of the bundle (the report writer's input included) sees it untested; no guardrail is checked against
+  the arm, and the across-aspects row and the cost/quality chart withhold its figures. The run exits 1,
   its first line the reason: exit 1 now means a run did not complete or an arm had no answer graded, so a candidate
   that failed on every case never exits 0 (it used to only when no arm had an answer graded).
 - An arm that had no answer graded reads `none (no answer was graded)` on every table of the report page and in
