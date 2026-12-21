@@ -1278,14 +1278,9 @@ async def test_the_public_round_trip_on_a_raw_connection_follows_its_pending_sub
     assert fake.pending_buffer() == ([], 0)
 
 
-@pytest.mark.asyncio
-async def test_a_ping_on_a_backpressured_socket_answers_false_within_its_timeout() -> None:
-    """a socket the server stopped reading is what a health probe exists to catch.
-
-    nats-py's forced flush waits on the flusher with no bound and swallows a cancellation, so a
-    round trip that went through it outlived the probe's timeout by as long as the socket stayed
-    wedged. The PING queued behind the buffer never reaches the server, so no PONG comes.
-    """
+async def _a_ping_on_a_backpressured_socket() -> float:
+    """``ping(timeout=0.05)`` on a socket the server stopped reading, under the test's 2 s cap: it answers False and
+    hands the transport its bytes in order; the seconds the ping took."""
     client, fake = _make_client()
     fake.is_connected = True
     fake.backpressured = True
@@ -1294,10 +1289,32 @@ async def test_a_ping_on_a_backpressured_socket_answers_false_within_its_timeout
 
     started = time.monotonic()
     result = await asyncio.wait_for(client.ping(timeout=0.05), timeout=2.0)
+    took = time.monotonic() - started
 
     assert result is False
-    assert time.monotonic() - started < 1.0
     assert fake.wire == ["PUB tokens 1\r\nA", "PING"]  # handed to the transport in order, never waited on
+    return took
+
+
+@pytest.mark.asyncio
+async def test_a_ping_on_a_backpressured_socket_answers_false_within_its_timeout() -> None:
+    """a socket the server stopped reading is what a health probe exists to catch.
+
+    nats-py's forced flush waits on the flusher with no bound and swallows a cancellation, so a
+    round trip that went through it outlived the probe's timeout by as long as the socket stayed
+    wedged. The PING queued behind the buffer never reaches the server, so no PONG comes. How soon
+    the ping answers is bounded apart, in
+    ``test_a_ping_on_a_backpressured_socket_answers_in_under_a_second``.
+    """
+    await _a_ping_on_a_backpressured_socket()
+
+
+@pytest.mark.asyncio
+@pytest.mark.loop_timing
+async def test_a_ping_on_a_backpressured_socket_answers_in_under_a_second() -> None:
+    """the speed bound of the test above: a 50 ms ping timeout answers under 1 s. A timing, so it runs apart; that the
+    ping answers False at all is the test above, which every suite runs."""
+    assert await _a_ping_on_a_backpressured_socket() < 1.0
 
 
 @pytest.mark.asyncio

@@ -124,3 +124,22 @@ async def test_restating_many_keys_changes_each_key_s_latest_enrollment_and_noth
         (["k", "other", "k", "gone"], [None, {"id": "other"}, {"id": "k", "geo": "county"}, None]),
     ]
     assert second.settled == [(["k"], [None])]
+
+
+async def test_a_bulk_restate_handed_its_dict_keeps_it_and_one_not_handed_copies_it() -> None:
+    """Flips if a restate handed its dict (``owned``) copies it on the loop, or one not handed it keeps the caller's."""
+    first, second = _collection(_Announcing), _collection(_Announcing)
+    conn = _Conn()
+    async with CallerTransaction(conn) as transaction:
+        transaction.enroll(first, "k", row=None)
+        transaction.enroll(second, "k", row=None)
+        handed = {"k": {"id": "k", "geo": "county"}}
+        transaction.restate_many(first, handed, owned=True)
+        # kept, not copied: what the dict holds when the transaction settles is what settles
+        handed["k"] = {"id": "k", "geo": "kept"}
+        lent = {"k": {"id": "k", "geo": "state"}}
+        transaction.restate_many(second, lent)
+        lent["k"] = {"id": "k", "geo": "changed after"}
+
+    assert first.settled == [(["k"], [{"id": "k", "geo": "kept"}])], "a dict handed over was copied"
+    assert second.settled == [(["k"], [{"id": "k", "geo": "state"}])], "a dict not handed over was kept"

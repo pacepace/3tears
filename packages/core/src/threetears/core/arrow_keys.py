@@ -425,14 +425,43 @@ _ISO_INSTANT: Final = (
 )
 _OFFSET: Final = r"^(?P<sign>[+-])(?P<hours>\d{2}):?(?P<minutes>\d{2})?$"
 
-#: an instant's stored text (``threetears.core.cache.base.stored_instant`` of a zoned one, ``key_text``'s): in UTC with
-#: its offset; ``%S`` carries the microseconds of a ``us`` timestamp
-_STORED_ZONED: Final = "%Y-%m-%dT%H:%M:%S+00:00"
 #: a text's date and wall clock to the second, as the general reading checks it is a real one
 _STORED_NAIVE: Final = "%Y-%m-%dT%H:%M:%S"
 _SECOND: Final = 1_000_000
 #: a zoned instant's stored text, as RE2 reads it
 _STORED_RE2: Final = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$"
+
+
+def _instant_texts(
+    values: pa.ChunkedArray | pa.Array, *, separator: str = "T", suffix: str = ""
+) -> pa.ChunkedArray | pa.Array:
+    """timestamps spelled ``YYYY-MM-DD<separator>HH:MM:SS.ffffff<suffix>``, a zoned one as its UTC wall time, by a
+    cast to text: the one spelling of an instant every writer of one takes; a null stays null.
+
+    **Why a cast, not** ``pc.strftime``. Arrow's ``strftime`` resolves the time zone and locale on every call; in a
+    worker forked by the fork server on macOS that took 4.5 ms a call where a spawned or inline one took 0.2 ms (Arrow
+    25.0.1, M-series laptop, 2026-12-20; Linux 0.26-0.37 ms either way), so a 382-row delta file took 12 ms in a
+    worker against 3 ms inline. The cast spells the same text (``%S`` carries the unit's fraction, six digits for
+    microseconds) at near no cost anywhere.
+
+    :param values: timestamps, naive (a UTC wall time) or zoned
+    :ptype values: pa.ChunkedArray | pa.Array
+    :param separator: what stands between the date and the time
+    :ptype separator: str
+    :param suffix: what follows the time (``"+00:00"`` for a stored instant)
+    :ptype suffix: str
+    :return: the texts
+    :rtype: pa.ChunkedArray | pa.Array
+    """
+    zone = values.type.tz if pa.types.is_timestamp(values.type) else None
+    micros = values.cast(pa.timestamp("us", tz="UTC")) if zone else values.cast(pa.timestamp("us"))
+    wall = micros.cast(pa.timestamp("us")) if zone else micros
+    texts: pa.ChunkedArray | pa.Array = pc.cast(wall, pa.string())
+    if separator != " ":
+        texts = pc.replace_substring(texts, " ", separator, max_replacements=1)
+    if suffix:
+        texts = pc.binary_join_element_wise(texts, pa.scalar(suffix), "")
+    return texts
 
 
 def _group(found: pa.Array, at: int) -> pa.Array:
@@ -509,7 +538,7 @@ def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
     base = pc.binary_join_element_wise(date, "T", hours, ":", _or(minute, "00"), ":", _or(second, "00"), "")
     wall = pc.strptime(base, format=_STORED_NAIVE, unit="us", error_is_null=True)
     # strptime carries an hour or a day past its range into the next (Feb 30 is Mar 2): such a text is no instant
-    real = pc.equal(pc.utf8_slice_codeunits(pc.strftime(wall, format=_STORED_NAIVE), 0, 19), base)
+    real = pc.equal(pc.utf8_slice_codeunits(_instant_texts(wall), 0, 19), base)
     micros = pc.cast(pc.utf8_slice_codeunits(pc.utf8_rpad(fraction, 6, "0"), 0, 6), pa.int64())
     offset = pc.extract_regex(pc.if_else(pc.equal(zone, "Z"), "+00:00", zone), pattern=_OFFSET)
     sign, off_hours, off_minutes = (_group(offset, at) for at in range(3))
@@ -524,7 +553,7 @@ def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
     real = pc.and_kleene(real, pc.or_kleene(pc.invert(zoned), pc.not_equal(hour, "")))
     # a text with no offset names UTC (its shift is none), spelled as a zoned one is
     utc = pc.cast(pc.subtract(at, pc.fill_null(shift, 0)), pa.timestamp("us", tz="UTC"))
-    spelled = pc.strftime(utc, format=_STORED_ZONED)
+    spelled = _instant_texts(utc, suffix="+00:00")
     stored: pa.Array = pc.if_else(pc.fill_null(real, False), spelled, text)
     return stored
 
@@ -571,7 +600,7 @@ def instants_respelled(rows: pa.Table, columns: Collection[str]) -> pa.Table:
             raise ValueError(
                 f"column {column!r}: a value of a timestamptz column is no instant: {refused}"
             ) from refused
-        spelled = pc.strftime(pc.cast(micros, pa.timestamp("us", tz="UTC")), format=_STORED_ZONED)
+        spelled = _instant_texts(pc.cast(micros, pa.timestamp("us", tz="UTC")), suffix="+00:00")
         rows = rows.set_column(at, field, spelled.cast(field.type))
     return rows
 
@@ -626,7 +655,7 @@ def zoned_instant_texts(values: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray |
     :raises pyarrow.ArrowInvalid: for a value the cast to a microsecond instant refuses (text with no offset, a
         nanosecond fraction)
     """
-    texts: pa.ChunkedArray | pa.Array = pc.strftime(pc.cast(values, pa.timestamp("us", tz="UTC")), format=_STORED_ZONED)
+    texts: pa.ChunkedArray | pa.Array = _instant_texts(pc.cast(values, pa.timestamp("us", tz="UTC")), suffix="+00:00")
     return texts
 
 

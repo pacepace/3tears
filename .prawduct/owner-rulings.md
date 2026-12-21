@@ -975,3 +975,15 @@ change) is 74,692 passed in the default suite, and the release suite fails only
 `test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads`, the two
 the 2026-12-18 ruling covers. The recorder refuses that run as evidence, so verify-resolutions of
 rev-20261221T153902Z-130e42a7 runs with `--force` under the ruling; any other red still stops the merge.
+
+**2026-12-21 (no retry of failed tests).** The maintainer refused #1379 on 2026-12-17: a retry that records green hides
+a flaky test instead of fixing it. Told that #1558 and #1447 carry the same retry (`[suites.default.retry]
+failed = 1`, chunk 03) and asked whether to drop it from both, close #1379 and fix the 25 µs `packages/iam` test, the
+owner: "yes to all". This withdraws part (2) of the 2026-12-15 test-speed ruling (the retry; fixing the worst flakes
+stands). The same answer covers bringing #1558, #1601 and `evals/main` up to date with develop and pushing them, and
+taking #1618 (tagged in discodon-search-extract.34) into `evals/main`. Not granted: merging into `develop` or `main`.
+
+**2026-12-21 (#1555 leaves the evals line).** Applied, not asked again: develop's v0.100.0 sizes a rebuild's parts by
+rows (2.37x one stream on PostgreSQL, 2.95x on YugabyteDB, against the 2.0x bar), and the 2026-12-18 ruling held
+#1555's own fix back until it passed that bar (it read 1.79x). Merging develop v0.100.1 into evals/main takes develop's
+rebuild and its tests, and drops #1555's.

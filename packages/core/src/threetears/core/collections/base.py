@@ -3375,6 +3375,22 @@ class BaseCollection(ABC, Generic[EntityT]):
         lookup = await self._l2_lookup(entity_id)
         return lookup.row
 
+    def _l2_access_key(self, entity_id: Any) -> str:
+        """this pod's scoped L2 key for ``entity_id``, for a read or write of it: the one way to it.
+
+        Every read and write of a collection's scoped L2 key takes its key from here, and only
+        :meth:`delete_l2_entry` (the eviction) builds one with :meth:`l2_key` directly -- enforced by
+        ``test_scoped_l2_key_choke_point``. Whatever must hold before any L2 access of a key is added here once, and
+        every caller has it by construction.
+
+        :param entity_id: pk value (single-pk) or tuple of pk values in declared order
+        :ptype entity_id: Any
+        :return: the key
+        :rtype: str
+        :raises L2ScopeNotConfiguredError: if this collection's registry carries no scope
+        """
+        return self.l2_key(entity_id)
+
     async def _l2_lookup(self, entity_id: Any, *, distrust_row: bool = False) -> _L2Lookup:
         """read one L2 entry and classify it: live row, fresh absent-marker, or neither.
 
@@ -3395,7 +3411,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is None:
                 return empty
-            key = self.l2_key(entity_id)
+            key = self._l2_access_key(entity_id)
             # the key's LATEST message, a deletion marker included: its revision is what lets a
             # replacement -- an absent-marker, or a row seeded from L3 -- land only if nothing has
             # happened to the key since this read, where a create would also land over a write
@@ -3627,7 +3643,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is None:
                 return False
-            key = self.l2_key(entity_id)
+            key = self._l2_access_key(entity_id)
             value = self.encode_l2_entry(data)
             lifetime = self._l2_entry_lifetime(data)
             # the keyword is sent only when this table declares an expiry, so the call a
@@ -3712,7 +3728,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is None:
                 return False
-            return await kv.delete(key=self.l2_key(entity_id))
+            return await kv.delete(key=self._l2_access_key(entity_id))
         except KvError as exc:
             degrade_l2(
                 exc,
@@ -3750,7 +3766,12 @@ class BaseCollection(ABC, Generic[EntityT]):
         access, which ``SLF`` forbids repo-wide and which the underscore contract says to fix by
         promoting the api rather than exempting the caller.
 
-        **Presence-gated, and that gate is load-bearing.** A JetStream KV delete is a publish of
+        **Presence-gated, and that gate is load-bearing.** The delete after the probe is unfenced on
+        purpose: a write landing between the two is either a seed read from L3 before the change's
+        commit (stale; fenced, it stood until the key next changed) or this pod's own write-behind
+        save (fresh; deleted, the next read is late until its commit evicts again). The eviction
+        cannot tell them apart, and late heals where stale does not (boundary review 2026-12-20).
+        A JetStream KV delete is a publish of
         a delete-marker message and happens UNCONDITIONALLY -- deleting an absent key still
         writes a marker. Ungated, every broadcast would write one marker per receiver for every
         entity that receiver never cached, into a memory-storage bucket with ``history=1``,
@@ -3796,9 +3817,11 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is None:
                 return False
+            # the one place a scoped key is built without _l2_access_key: the eviction itself
             key = self.l2_key(entity_id)
             if await kv.get(key=key) is None:
                 return False
+            # unfenced: a write landing since the probe may be a stale seed, and must go (docstring above)
             return await kv.delete(key=key)
         except KvError as exc:
             degrade_l2(
@@ -3916,7 +3939,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         try:
             kv = await self._ensure_kv()
             if kv is not None:
-                _, latest = await kv.get_latest(key=self.l2_key(entity_id))
+                _, latest = await kv.get_latest(key=self._l2_access_key(entity_id))
                 moved = latest != revision
         except KvError as exc:
             degrade_l2(
@@ -4042,7 +4065,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         try:
             kv = await self._ensure_kv()
             if kv is not None:
-                await kv.delete(key=self.l2_key(entity_id), revision=revision)
+                await kv.delete(key=self._l2_access_key(entity_id), revision=revision)
         except KvError as exc:
             degrade_l2(
                 exc,
@@ -4394,7 +4417,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         try:
             kv = await self._ensure_kv()
             if kv is not None:
-                key = self.l2_key(entity_id)
+                key = self._l2_access_key(entity_id)
                 payload = self.encode_l2_entry(stored)
                 lifetime = self._l2_entry_lifetime(stored)
                 timed = {} if lifetime is None else {"ttl": lifetime}
@@ -5098,7 +5121,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         :raises ConcurrentModificationError: when the fence does not match the row L2 holds
         :raises KvError: when L2 cannot be read
         """
-        prior, revision = await kv.get_latest(key=self.l2_key(entity_id))
+        prior, revision = await kv.get_latest(key=self._l2_access_key(entity_id))
         if original_timestamp is not None:
             held = None if prior is None else self._decode_l2_value(prior)
             if not isinstance(held, dict) or held.get("date_updated") != original_timestamp:
@@ -5120,7 +5143,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             L2 refused it (counted; the saver applies the commit from its record)
         :rtype: int | None
         """
-        key = self.l2_key(entity_id)
+        key = self._l2_access_key(entity_id)
         try:
             if value is None:
                 if not await kv.delete(key=key, revision=revision):
@@ -5299,7 +5322,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             raise
         bump = _Bump(token=token, rows=1)
         if won is None:
-            _, latest = await kv.get_latest(key=self.l2_key(entity_id))
+            _, latest = await kv.get_latest(key=self._l2_access_key(entity_id))
             if latest != revision:
                 # another write of the key was applied first: L2 keeps it, and the saver carries it
                 await self._announce_row(entity_id, l2_key_current=True, bump=bump, row=data)
@@ -5796,7 +5819,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             try:
                 kv = await self._ensure_kv()
                 if kv is not None:
-                    _, revision = await kv.get_latest(key=self.l2_key(entity_id))
+                    _, revision = await kv.get_latest(key=self._l2_access_key(entity_id))
                     before = _L2BeforeWrite(fenced=True, revision=revision)
             except KvError as exc:
                 before = _L2BeforeWrite(fenced=True, revision=None)
@@ -5885,7 +5908,8 @@ class BaseCollection(ABC, Generic[EntityT]):
                 lifetime = self._l2_entry_lifetime(data)
                 timed = {} if lifetime is None else {"ttl": lifetime}
                 written = (
-                    await kv.update(key=self.l2_key(entity_id), value=payload, revision=revision, **timed) is not None
+                    await kv.update(key=self._l2_access_key(entity_id), value=payload, revision=revision, **timed)
+                    is not None
                 )
         except KvError as exc:
             degrade_l2(
@@ -6019,7 +6043,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         try:
             kv = await self._ensure_kv()
             if kv is not None:
-                raw, revision = await kv.get_latest(key=self.l2_key(entity_id))
+                raw, revision = await kv.get_latest(key=self._l2_access_key(entity_id))
                 # an entry of another shape (l2_shape) is no live value: the refresh replaces it
                 result = (raw is not None and raw.startswith(self._l2_shape_header), revision)
         except KvError as exc:
@@ -6495,7 +6519,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         if ordered:
             self._refuse_unfenceable_cas()
 
-        key = self.l2_key(entity_id)
+        key = self._l2_access_key(entity_id)
         # read once, BEFORE any write: a bucket recreated after this read can only make the order
         # computed from it too low, never too high -- and the won write re-reads it to catch that.
         epoch = await self._l2_epoch(kv) if ordered else None

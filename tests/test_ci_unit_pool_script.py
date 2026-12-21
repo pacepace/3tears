@@ -486,52 +486,6 @@ class TestTheRunsOutcome:
         assert "Failed on the pool" in run.summary
 
 
-def _passed_flaky() -> tuple[int, dict[str, object]]:
-    """testament's ending for a run whose one failed test passed on its retry (``[suites.default.retry] failed = 1``).
-
-    The shape testament's client gives it (``testament/client.py``: ``classify``, ``counted_as``,
-    ``outcome_counts``): exit 0, verdict ``passed`` for the reason ``passed_flaky``; the row is the retry that
-    passed, ``outcome`` ``passed``, its first attempt under ``flaky``; ``report.counts`` counts it under ``flaky``,
-    never under ``passed`` or ``failed``; and ``--json=summary`` keeps the row in ``report.items``.
-
-    :return: the exit status and the envelope
-    :rtype: tuple[int, dict[str, object]]
-    """
-    first = {"first_outcome": "failed", "runner": "r1", "message": "E   assert 1 == 2", "duration_s": 0.1}
-    item = {"id": "tests/test_x.py::test_y", "outcome": "passed", "runner": "r2", "message": "", "flaky": first}
-    envelope = _envelope(0, counts={"passed": 39, "flaky": 1})
-    envelope["verdict"], envelope["verdict_reason"] = "passed", "passed_flaky"
-    envelope["report"] = {
-        "counts": {"passed": 39, "flaky": 1},
-        "items": [item],
-        "flaky": [{"id": item["id"], "first_outcome": "failed", "runner": "r1", "message": first["message"]}],
-    }
-    return 0, envelope
-
-
-def test_a_test_that_passed_on_its_retry_is_a_pass_with_no_error_annotation(stage: _Stage) -> None:
-    """a flaky pass is a pass: its first failure is counted as ``flaky``, not ``failed``, and its row's outcome is
-    ``passed``, so neither ``classify`` nor ``report`` reads it as a failure. It is named all the same, as a warning
-    and on the run's page, with what its first attempt said.
-
-    :param stage: the staged script
-    :ptype stage: _Stage
-    :return: nothing
-    :rtype: None
-    """
-    stage.runs(_passed_flaky(), _PASSED)
-    run = stage.go("run")
-    assert run.outputs.get("outcome") == "passed", run.stdout
-    assert run.returncode == 0, run.stdout
-    # the unit suite, then the release suite (TestTheReleaseRun)
-    assert len(run.testament) == 2, run.testament
-    assert "::error" not in run.stdout
-    assert "Passed on the pool" in run.summary
-    assert "'flaky': 1" in run.summary
-    assert "::warning title=tests/test_x.py%3A%3Atest_y::failed, then passed on its retry: assert 1 == 2" in run.stdout
-    assert "`tests/test_x.py::test_y` failed on r1, then passed on its retry: assert 1 == 2" in run.summary
-
-
 class TestTheReleaseRun:
     """``run`` runs the ``release`` suite after the unit suite's verdict, and its one outcome is both suites'."""
 

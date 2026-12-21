@@ -33,7 +33,7 @@ GitHub's shared runner, and a serial `check` that stops at the unit verdict befo
 - The YugabyteDB suites run on the pool at the boundary: nightly over `develop` and `evals/main`, and on pull
   requests into `develop` or `main`, reported (not a required status: GitHub's runners have no YugabyteDB to fall
   back to when the pool is unreachable).
-- The unit suite retries a failure once on another runner and reports it as flaky. The 21% flake is fixed at its
+- No suite retries a failed test (owner ruling 2026-12-21, which withdraws the retry of 2026-12-15). The 21% flake is fixed at its
   cause on the evals line, where its test lives (not applicable on develop, owner ruling 2026-12-15, test speed to
   develop); each other flake in testament's report gets a backlog item.
 - CI's integration job is green on a clean tree: its two always-red tests are fixed or moved to where they can hold.
@@ -99,9 +99,11 @@ test-speed PR review).
   (reads the suites wherever they now run), `test_workflow_hardening.py`, `test_ci_doc_only_skip.py`,
   `test_ci_cancels_superseded_runs.py`.
 
-### Chunk 03: retry once, and the worst flake fixed
+### Chunk 03: the worst flakes fixed at their cause
 
-- `.testament.toml`: `[suites.default.retry] failed = 1`, with its why.
+- `.testament.toml` sets no retry of failed tests and says why (owner ruling 2026-12-21; the retry built here first is
+  withdrawn).
+- `packages/iam`'s 25 µs cost test compares an operation's CPU cost at 50,000 live keys with its cost at 1,000.
 - `packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it`
   (21% failure rate, 7 incidents in 7 days): root cause found and fixed in code or test, never by loosening its bound.
   Not applicable on develop: the test exists only on the evals line, and its fix reaches evals/main with

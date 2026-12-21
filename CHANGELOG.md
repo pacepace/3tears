@@ -76,22 +76,6 @@ nothing when it reports no cost.
   line, the stored judge error, the result's judging condition and the report page's lost-trial words say the cap set
   the judging aside, and the stop line gives the cause.
 
-### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
-
-**Fixed** (in since 0.96.7; a hub test saw rows evicted from one L1 table while another kept all of theirs). Nothing
-for a caller to change.
-
-- `L1Ledger.measure` set the scale of its per-row estimate to every `EVICTABLE` table's measured pages over the rows
-  the ledger held. An emptied table keeps a page per b-tree, so a process with many emptied tables and a few live
-  rows got a huge scale (2,500 emptied tables, ~10 MB, against an estimate of 259 bytes: 39,537), held until the next
-  measure 30 s later, and any small write then evicted the oldest rows of every L1 table down to 90% of the
-  allowance. The scale is now measured over the tables the ledger holds rows of, and only when those rows estimate at
-  least 64 KiB a table; otherwise the scale stays and the bytes measured past it are held as fixed overhead. Emptied
-  tables' pages are fixed overhead too.
-- The overhead counted the WAL's whole size beside the tables' pages, and dbstat counts a page still in the WAL in
-  its table: those pages were counted twice (the same repro: 131.8 MB of overhead beside 10.2 MB of tables in 1 MB of
-  database files). The overhead is now the store's files' bytes less its declared tables' pages.
-
 ### evals: seven faults that hung a save, lost paid answers or raised false alerts
 
 **Fixed.** Nothing a host must change.
@@ -217,17 +201,6 @@ dimensions are judged by the configs its run recorded.
 
 **Consumers:** nothing to change. A rating stored without its content on such a run stays as it was stored; the same
 person rating the result again stores it with its content.
-
-### core: a rebuild reads a small table whole, and cuts only one that goes on (#1555)
-
-**Fixed:** the writer's rebuild of its fulls from L3 cut every table its state leads into `streams` x 8 parts past its
-first page, whatever its size (0.96.6: the reads that keep every stream busy). A small table was read in dozens of reads
-of a few hundred rows, each a statement, a file and a split of its own, and the six streams' read of the speed test's
-tables ran slower than one stream's: 0.72-0.81x on brooks-nuc, 1.0-1.2x on brooks-nas and markpace-mbp, where the 2.0x
-it is held to passed before. A table whose first page holds several states is now read on by one stream until it ends or
-50 pages' rows (about 50,000) or 32 MiB are read, or 100 pages are, or one state has given 4 pages' rows: a small table
-is read whole, on PostgreSQL and YugabyteDB alike, and a table that goes on is cut as before. A full first page inside
-one state (a big state) is cut past it as before.
 
 ### evals: an eval a host runs on a schedule, every day or on each deploy
 
@@ -3675,6 +3648,639 @@ too, so a difference that size needs more cases. The figures themselves are unch
 **For hosts:** a host pinning a report page, a bundle's `ci_low` / `ci_high` on a spend or a time, or the launch
 estimate's text updates its match; a reader of those intervals must accept none where the arm holds under five
 differing cases. Nothing stored changes shape.
+
+### core: `THREETEARS_CPUS` names the CPUs a process may use
+
+**Added:** `effective_cpu_count()` (`threetears.core.utils.cpu_quota`) reads `THREETEARS_CPUS`, a whole number of at
+least 1, before this process's own cgroup quota, and the cores the process may run on still bound it. It sizes
+DuckDB's threads, the process workers, pyarrow's pools and a tool pod's default executor, as the quota does. Set it
+where the cgroup is not the limit; testament's runners set it to 4, so no test reads the runner's cgroup file.
+
+**Consumers:** none unless the variable is set. A set value that is not a whole number of at least 1 (an empty one
+included) raises `ValueError` where the count is first read, at a tool pod's boot or a pool's first sizing.
+
+## v0.100.1 -- 2026-12-20
+
+### core: a recreate's key work runs on a thread
+
+**Fixed.** `DeltaRecreator`'s recreate from L3 names a record's keys, filters a file's keys under its clears and drops,
+de-duplicates a bracket's noted keys and matches the keys L3 no longer holds on a thread, never on the event loop.
+Nothing for a consumer to do.
+
+- core: the stall guard caught the recreate holding the loop 0.255 s on a loaded runner (the v0.100.0 release run,
+  which therefore published nothing); its work grows with the change's keys. v0.100.0 was tagged and never released:
+  0.100.1 is the first release of the 0.100 line.
+
+### core: a table's delta file starts saving at its last write
+
+**Changed.** `SchemaBackedCollection.save_rows`, `save_arrow`, `delete_rows`, `delete_arrow` and `delete_prefixes` take
+`last=True` for a table's last write in a caller's transaction, and `CallerTransaction.record_rows`, `record_arrow`,
+`record_deletes` and `record_prefixes` take it from them: once that write has enrolled and recorded its keys, the
+table's delta file starts saving in its worker while the write's request (and any later one of the transaction) is in
+flight, and `CallerTransaction` waits for it before the COMMIT. Any later write, enrolment or record of the table in
+the transaction raises `ValueError` before anything is sent. A table never so marked saves at the end, as before, under
+the transaction's one write id. Nothing for a consumer to do; a writer that knows its tables' last writes passes
+`last=True` on each to take the save off its commit's path.
+
+- core: a transaction whose COMMIT does not land (the body raised or was cancelled, a step before the COMMIT failed,
+  the database refused it) waits for every save it started and removes the files at once, in the save worker; a
+  commit whose reply was lost keeps its files for the sweep, as before (design-delta-save-overlaps-the-copy.md,
+  option (a) and question 3).
+- core: measured at 382 rows (the reports page-write budget), the save was about 3 ms of a 30 ms write, after every
+  request; it now starts before the write's copy request, so it runs beside it (the timing proof is the reports
+  budget test's, still to run).
+
+### core: an instant's text is spelled by a cast, never by Arrow's strftime
+
+**Fixed.** Every place 3tears writes an instant or a timestamp key as text (a stored instant, a respelled
+`timestamptz` column, a held key's hash text, the copy rail's text, a volume full's comparer) spells it with one cast
+in `threetears.core.arrow_keys`, the same text `pc.strftime` wrote, value for value. Nothing for a consumer to do: no
+stored text, key hash or file changes.
+
+- core: Arrow's `strftime` took 4.5 ms a call in a fork-server worker on macOS against 0.2 ms inline (Linux 0.3 ms
+  either way), so a 382-row delta file took 12 ms in a worker against 3 ms and a reports page write failed its 2x bar
+  on every Mac; the cast takes 0.04 ms in a worker. An enforcement test refuses a `strftime` in any source.
+
+### core: the virtual-time test loop answers thread work in the order it was asked
+
+**Changed.** `threetears.core.testing.VirtualTimeLoop` answers `asyncio.to_thread` and default-executor work on its next
+pass, every pending result in the order asked, rather than as each thread finishes on the real clock, and the clock
+stands while that work runs. Work awaited through a future no executor counts (a worker process's run) holds the clock
+by counting itself in `virtual_clock.holding`. A test on the loop now gets the same interleaving on any
+machine; nothing to change in a test that passed before.
+
+- core: the delta fold's rebuild schedule test read 11 or 14 statements for one table on one idle machine and failed
+  its bound on two loaded CI runners; its private copy of the loop is gone and it runs on this one.
+
+## v0.100.0 -- 2026-12-20
+
+### core: a keyset read on YugabyteDB steps down its key, and one pinned by equality asks its engine once
+
+**Changed.** On YugabyteDB, `keyset_pages`, `keyset_arrow_pages` and `keyset_scope_pages` page past a cursor one step
+at a time: the key columns past those the `where` pins, all but the last equal to the cursor's and the last past it,
+the step below taken when a page comes back short. On PostgreSQL a read whose `where` pins the key's lead compares only
+the columns past the pin. A read that steps asks its reader its engine once (`known_on_yugabyte`, kept per reader).
+**Added.** `first_rows=` on `keyset_arrow_pages` and `keyset_scope_pages`; `interfaces.keyed.page.seek_legs_at`, the
+one builder of a cursor's leg (a listing's legs and a keyset read's steps).
+
+- core: YugabyteDB sought the three-form cursor by its leading bound alone and filtered the rest, so each page read
+  its leading value's rows again from the start: a 100,000-row state read as 645,050 rows; a pinned 30,000-row state
+  as 495,261; stepped, 30,028 (2026-12-20). A consumer's test double of a reader with a `fetch` must answer
+  `SELECT version() AS v` (a version string; one carrying `-YB-` is YugabyteDB) for a keyset read that steps.
+
+### core: a rebuild sizes a split table's parts by its rows, and grows a part only as its sizes are confirmed
+
+**Added.** `RebuildConcurrency(part_rows=)` (default 200,000): about the rows a part of a split table reads.
+**Changed.** `DeltaFolds`' rebuild from L3 deals a split table's states in parts sized by the rows a state its ended
+parts read, at most twice the states those parts read, one state a part until one has ended; was a fixed 48 parts a
+table. Nothing for a consumer to do: the default is production's.
+
+- core: a fixed 48 parts cost a small table as many statements as a big one (the 2.0M-row speed test: ~1,000
+  statements against one stream's ~45, its 6 streams at 0.91-1.18x one stream's speed); by rows, 114 statements and
+  2.37x on PostgreSQL, 2.95x on YugabyteDB. The doubling cap: the first part to end is the smallest in flight, and one
+  small state ending first sized the next part at every state left (the boundary review of 2026-12-20).
+
+### core: a whole settle publishes each derived per-run table in its final parts
+
+**Changed.** `ApplyPlan` carries `settle_rules` and `ruled`: a whole settle sizes what it writes in its worker and cuts
+each derived per-run table by the rule that size names, so the regrow after its publish finds nothing to re-cut.
+Both default empty; nothing for a consumer to do.
+
+- core: on reports' prod roll (2026-12-20) the settle cut by the rules held before it and the next change re-cut 51
+  parts of three derived tables (31,208 rows, ~1 s and 126 MB a start).
+
+### core: one access point for a collection's scoped L2 key, and the walk's eviction deletes what the key holds
+
+**Changed.** Every read and write of a collection's scoped L2 key inside 3tears takes it from
+`BaseCollection._l2_access_key` (`AccessShapeAnswers` included), enforced by `test_scoped_l2_key_choke_point`.
+`delete_l2_entry` stays presence-gated and deletes unfenced after its probe. Nothing for a consumer to do; a subclass
+outside 3tears reading or writing `l2_key(...)` directly should move to the collection's own calls.
+
+- core: a fenced delete kept a seed read from L3 before the change's commit that landed between the probe and the
+  delete, stale until the key next changed; unfenced, the worst case is this pod's own fresh write made late until its
+  commit evicts again (the owner's ruling of 2026-12-20).
+
+### core: the writer's note lets go of a commit by the one per-scope rule, never by the table's own mark
+
+**Fixed.** `WriterDrops` prunes each noted commit, and `noted_why` says why one is kept, by `scope_standings` over the
+label's position (`WriterCopy.label_at`) and its held and withheld scopes, the rule `ready` and `standing` judge by: a
+commit whose every scope the rule stands caught up (or only withheld) at its token leaves the note; one past the label's
+position is `behind`; one at it with a scope held for a write in progress is `held`. `WriterCopy.applied` no longer
+judges any scope.
+
+- core: on reports' prod (2026-12-20, write 4310 after 4309's abandon) the table's mark stayed short of the head while
+  the dead write's changes waited in the scopes no later commit touched, so this writer's own later commits stayed noted
+  as behind for good, its loader waited on its own load and never planned the rescue of the rest (the owner's ruling of
+  2026-12-20: one per-scope rule, no second anywhere).
+
+### core: the writer says why each scope waits by the verdict its readiness answers by, and the label's position reads unpinned
+
+**Added.** `WriterDrops.standing(copy, scopes, replacing=)` answers a `WriterStanding`: each scope asked in exactly one of
+`ready` (`replacing` among them), `underived`, `behind`, `held`, `withheld`, `dead` and `noted`, judged by the one
+judgement `ready` answers by (same takeover head, same dead writes; nothing else read). `CopyFollower.labelled()` is each
+table's position the copy's label holds at now, with no pin: the pin's `HeldMarks.labelled`.
+
+- core: reports inferred each state's reason again against the live head (a second rule, said "behind" of a state
+  `ready` judged caught up), and its wait for the copy compared table marks alone, so a label move woke nothing (the
+  owner's ruling of 2026-12-20).
+
+### agent-tools: an operation's status says a refused run was refused, never that it succeeded
+
+**Added.** `RunEnded` (`succeeded`, `refused` or `failed`, with a `why`) and `OperationStatusTool(ended=)`: a callable
+reading the last run's result (as the answer carries it, the same whichever replica ran it) and answering a `RunEnded`,
+or None to say nothing. A run read as refused or failed is worded so with its why (`the last run was refused at ...`),
+the answer's `state` says `refused` or `failed`, and `last.ended` carries the ending. A reading that raises says the run
+failed, its outcome unread. Callers giving no `ended` answer as before, key for key.
+
+- agent-tools: on reports' prod (2026-12-20) every LSF load was refused (waiting for the writer's copy: not_ready on 51
+  states, 1,804 runs behind) while the load status read "Ready" and "the last run succeeded".
+
+### core: a dead write's removal of every scope makes every scope a dead write's
+
+**Changed.** After `WriterDrops.abandoned` lets go a removal spanning every scope (the empty prefix), `ready` and
+`name` refuse every scope to a load not replacing what it left, a scope ready before included, and let in the replacing
+load once the copy is caught up on it, as for a dead write's per-scope entries. A later commit of the writer's own
+touching a scope ends the hold there; a later removal of every scope ends it everywhere.
+
+- core: such a removal named no scope, so its scopes waited for the label's withheld alone (the per-scope rule's open case).
+
+### core: "caught up" is judged per scope by one rule the copy's label and its writer share
+
+**Added.** `scope_standing.scope_standings` (and `ScopeStandings`); `WriterCopy.labelled` and `WriterCopy.label_at`;
+`HeldMarks.labelled`. **Changed.** `WriterDrops.ready` judges each scope by the rule, never by the table's own mark,
+and refuses a scope a dead write still holds to a load not replacing what it left (a scope ready before included).
+
+- core: on reports' prod (2026-12-20) write 4309 was abandoned and 4310 committed 119 of its 560 scopes. The table's
+  mark waits for the whole table, the dead write's changes stayed held back until a later commit of each scope, and a
+  writer taking the lease judged every state behind by that mark, the replacing load that releases the withhold among
+  them: every load refused on all 51 states, 1,804 runs behind at 03:37Z. A scope is now caught up when the copy holds
+  every committed record of it up to the head (the label's position, `HeldMarks.labelled`, at or past the head, and
+  the scope not held by the label, or only withheld); a dead write's records do not count (the owner's ruling of
+  2026-12-20). The copy's status says such scopes are "withheld by a dead write", not "held by a write in progress".
+  Consumers judging a copy by its table mark (`WriterCopy.applied`) for readiness move to `label_at`.
+- core (tests): the label's position is tested in prod's held-by-file-name form too: a table whose only leftovers are
+  held delta files naming the dead write's states is labelled at its head while its own mark stays short; a file of
+  another state left beside them holds that state in the label, never judged caught up.
+
+### core: a writer's note lets a dead write's entries go by its write version
+
+**Changed.** `WriterDrops.abandoned(write_version)` takes the dead write's version (was its token list) and answers
+the tokens let go; `WriterDrops.committed(..., write_version=)` and `WriterDrops.removed(..., write_version=)` note each
+entry under its write's version.
+
+- core: a dead write's entries waited for the copy's label to call every scope they touched only withheld. On reports'
+  prod (2026-12-20, writes 4296 and 4309) the label kept the write's 368 scopes held after the close, the entries
+  never went, and the loader waited on its own last load until the lease moved. The abandon now drops every entry of
+  that write by its version at once, and a commit of it told later is not noted (the owner's ruling of 2026-12-20).
+
+## v0.99.0 -- 2026-12-19
+
+### core: a bulk delete returning its rows drops what it held off the loop
+
+**Added.** `CallerTransaction.restate_many(owned=)`: a dict the caller made for the call is kept, not copied.
+
+- core: a 33,786-key `delete_rows` on a collection whose messages carry columns dropped its plan (the bound keys,
+  the callers' keys under them, 34 statements' key arrays) on the loop as `delete_many_returning` returned, 1.5 ms in
+  one turn, then copied its restated rows and dropped its rows by key and enrollments in the next, 1.3 ms (a 10-core
+  Apple host); a CI runner timed 12.5 ms in one gap against its 8.8 ms bound. Each is now freed on a worker thread
+  taking turns with the loop (`emptied`), as are each statement's returned rows and the delete plan's groups; the
+  restated rows are handed to the transaction whole (`owned=True`). The longest loop turn after the last statement
+  is 0.2 ms, and the worst gap the process spent CPU in 1.5-1.7 ms (was 2.4-2.8 ms).
+
+### core, epoch: the merge rounds' boundary review: a version name is never given twice, a count bound, let-go scopes, `reads_data`
+
+**Added.** `SharedCopyBackend(merge_round_most=)` (16 by default); `BrokerGenerationSource.reads_data` and
+`EpochGenerationSource.reads_data`.
+
+- core: the copy's version count moved on only after a publish and the steps after it (its files counted, its result
+  closed). One of those raising, or a cancel landing during the publish's thread, gave the published name to the next
+  change, whose publish found that version there and kept it as it was: the change's rows lost, saying nothing. Every
+  publish of the copy (a change, its let-go, a landed part, a whole settle, a merge round) now takes its name before
+  it publishes (`_name_taken`); a publish that fails leaves a gap in the numbers, never a name used twice.
+- core: a merge round takes at most `merge_round_most` merges beside its byte bound, so many tiny merges due (a state
+  a table) never make one round, and a change queued behind it, wait for all of them. 16 is a judgement: about
+  0.8 s at the ~50 ms a merge measured.
+- core: `merge_scopes` takes the hooks' let-go publish's parts too (`Applied.let_go.parts`): a let-go rewriting a
+  state's per-run or held-runs parts makes that state looked at in the next round.
+- core, epoch: a generation source says whether it answers data heads for real (`reads_data`): a
+  `BrokerGenerationSource` only over a reader with `read_data`; an `EpochGenerationSource` always. A consumer checks
+  it as it starts (`LogHead`'s docstring: optional, not a protocol member).
+
+### core: a merge round reads the runs' times of the scopes a change touched alone
+
+**Added.** `SharedCopyBackend.merge_round(scopes=)`, `SharedCopyBackend.merge_scopes(applied)`, and
+the round's `left` / `run_rows` (attributes of `merge_round()`'s result).
+
+- core: each merge mapped every part of the copy's `RunTimes` table (reports' `lsf_held_runs`, ~31k rows by a
+  night's end) and asked the policy about every scope of every per-run table, for a change to one state. A policy's
+  merge due is a function of one scope's parts and runs, so the apply lane now hands each round the (table, scope)
+  pairs moved since its last round (`merge_scopes`: per-run parts and held-runs parts written or dropped) and the
+  round's own `left` (scopes its bound left due, scopes it did not look at, scopes whose parts it rewrote). The
+  round asks the policy about those alone and maps only their held-runs parts (a scope's own part, or its pack), by
+  the scope key. The lane's set is a frozenset replaced whole once a round publishes: a failed or cancelled round
+  keeps the pairs it was handed. The lane's first round looks at every scope once (a cold start).
+
+### core: a copy's merges publish a round at a time, one version for every merge due
+
+**Added.** `SharedCopyBackend.merge_round()` (its result's `version`, `merges`, `written_bytes`, `merged`; the result
+type is private), `SharedCopyBackend(merge_round_bytes=)` (64 MiB by default) and `LaneStatus.merge_rounds`.
+
+- core: the apply lane published each tier merge as a version of its own: one table's one scope, 10 run parts into 1.
+  On prod (2026-12-19, reports) that made 355 shared versions in 24 minutes, 9 a second at peaks, and the store held
+  6.84 of its 8 GiB while the superseded versions waited to be let go. The lane's merge turn now runs
+  `merge_round`: every merge due (re-cuts, scopes over the tier bound, the policy's tier merges of every table and
+  scope, packings, in the order a lone merge took them) in one worker job, published as one version that writes only
+  the merged parts and links every other part from its base. A round takes its first merge whatever it reads, then
+  more only while the held parts they read stay within `merge_round_bytes`, so a change queued behind a round waits
+  for one bounded round. `merge()` is a round of one, as before. `LaneStatus.merges` counts the merges (groups
+  merged), `merge_rounds` the versions.
+
+### core, epoch: a takeover judges its copy by the table's newest data record
+
+**Changed.** `LogHead` (``threetears.core.collections.writer_drops``) gains `current_data(table_name) -> str` and is
+runtime-checkable; a head handed to `WriterDrops` must have it. `EpochGenerationSource.current_data`,
+`EpochGenerationSource.read_data` / `EpochGenerationReader.read_data` and `BrokerGenerationSource.current_data` are new.
+
+- core: `WriterDrops` read the takeover head as the table's newest record of any kind (`current`), but a copy's mark is
+  its newest data record (`GenerationMarks.held_at`), which quiet-time cleanup's records never move. Once a quiet
+  table's newest record was cleanup's, every writer taking the lease judged every state behind for ever (prod
+  2026-12-19, lsf_county_projections: a history load stalled 8 hours, 35 states behind). It now reads `current_data`:
+  the table's newest record that is not cleanup's, from the same one keyed get a key `current` makes. A consumer that
+  compares a copy's mark with the head itself (reports' `CountyDrops`) calls `current_data` the same way.
+- core: `BrokerGenerationSource.current_data` refuses (`GenerationUnavailableError`) a reader with no `read_data`,
+  never answering the newest record in its place.
+
+## v0.98.0 -- 2026-12-18
+
+### tests: the timing guard refuses a seconds-scale bound tighter than the timeout on the work it timed
+
+**Fixed.** Nothing for a caller to change.
+
+- tests: the timing guard (`tests/speed_budgets.py`) also refuses an unmarked test that holds a measured time under a
+  seconds-scale bound tighter than a timeout it set on the same work (`asyncio.wait_for`, `asyncio.timeout`): the
+  timeout already catches a hang, so the bound only measures speed (2026-12-17: `took < 2.0` inside a 5 s `wait_for`
+  took 2.72 s on brooks-5950x, ~1.3 s alone). A loop clock under `in_virtual_time` is not judged. The five tests it
+  found (copy follower reset from volume, copy follower no noted-keys door, lost writes stop, epoch table-follow stop,
+  NATS backpressured ping) keep their checks in the default suite and move only the bound to a `loop_timing` sibling.
+
+### agent-tools: web_fetch's default transport fingerprints and inflates bodies in the page worker
+
+**Changed.** `build_fetch_transport(workers=...)` and `WebFetchTool(workers=...)` are new optional arguments.
+
+- agent-tools: `web_fetch`'s default fetch transport now fingerprints and inflates each received body in the tool's
+  page worker, the one it gives Extract, not on the event loop: `build_fetch_transport` takes `workers=` and passes it
+  to `StandaloneTransport`, and `WebFetchTool(workers=...)` names the pool both use (default: the module's one page
+  worker). A host that builds its own fetch transport passes the pool it gives `extract(..., workers=...)`.
+
+### core: the older writers' whole-table record is refused, and its rolling_upgrade reads are gone (0.98.0 contract)
+
+**Breaking (contract step of the 2026-11-12 rolling-upgrade ruling; the reads stayed until 0.98.0 by the 2026-12-03
+ruling).** No writer of 0.97.0 or later records an epoch record naming the whole table with no key prefix, partition or
+reason (a migration's announcement records a reset from 0.96.4), nor a partition on columns no key leads (every load
+names key prefixes from 0.95.0). From 0.98.0:
+
+- `CollectionRegistry.apply_epoch_change` refuses a whole-table record naming no reach, counted
+  (`collection_epoch_whole_records_refused_total{table}`) and logged at ERROR; nothing is dropped. The
+  `collection_whole_table_drops_total` why `whole_record` is gone. The table is left behind, never current past a
+  change it did not apply: the catch-up holds the mark before the record and the registry is behind on it
+  (`whole_record_refused`, a new `BEHIND_REASONS` key; `collection_epoch_behind_total`), so a copy follower says
+  BEHIND and keeps its stamp (its as-of). It ends at a restart that takes the mark at the head.
+- A copy follower refuses a partition no key leads, counted (`copy_follower_unkeyed_partition_refused_total{table}`)
+  and logged at ERROR; it reads nothing. The follower then says the table behind (`unkeyed_partition_refused`) and
+  keeps its stamp until a whole read of the table (an operator's reset) covers the change, or a restart. The `copy_follower_whole_reads_total` why `legacy_whole_record` is gone, with
+  `CopyFollower._stage_legacy_whole_record`, the follower's and the shared copy's `rolling_upgrade` applies
+  (`DuckDBBackend.apply_staged`, `SharedCopyStages.apply_staged`; `WholeKind` loses `rolling_upgrade`) and the
+  checkpoint's `_batches_rolling_upgrade`.
+- A whole drop a copy hears is its own process's (a migration here), read again as a schema change.
+- A checkpoint's one-part entry of a table now kept a part per scope (`reshaped`) is written whole again under the
+  `schema_change` read (its declared shape, which its digest carries, changed), no longer `rolling_upgrade`.
+
+**Consumers:** nothing to change for a 0.97.x peer. A replay or dashboard reading the removed `whole_record` /
+`legacy_whole_record` labels reads the two new refusal counters instead; any non-zero is a writer older than 0.97.0, and
+the follower stays behind (late, never wrong) until it is answered as above.
+
+### search: a fetched body's fingerprints and content decoding run in the host's workers, not on the loop
+
+**Changed:** Extract made each decoded body's SHA-256 on the caller's event loop (a 20 MB PDF is ~9 ms of it), and
+`StandaloneTransport` made the received bytes' SHA-1 and inflated them chunk by chunk on the loop. Now a page's or a
+text carrier's digest is made by the job that reads it to text (`page_article` and `page_written` each answer one more
+value: the body's SHA-256 in hex), and every other carrier's (a failed status, a body past its cap, a carrier a host's
+reader reads) by one `threetears.search.received.body_sha256` job in the host's workers. `StandaloneTransport` takes
+`workers=` (the same pool a host passes Extract) and its read loop only counts and keeps the received chunks; one
+`threetears.search.received.received_body` job fingerprints and decodes them, under the same cap and piece bound as
+before (a decompression bomb is still refused at the cap, holding little more). A redirect's body is read to its end
+under the cap and counted, no longer fingerprinted or decoded. `PageWorkers` moved to `threetears.search.workers`
+(still importable from `threetears.search.extract`). A host that passes no workers runs all of this on the event loop's
+thread, in the call itself. Still on the loop whatever the workers: `web_answer` builds a bare `StandaloneTransport()`
+and reads only `.stream()`, whose chunks httpx content-decodes on the loop (nothing is fingerprinted there); and the
+provider adapters parse their answers' JSON on the loop (`decode_results_payload`, Brave Answers' stream events), as
+does a search adapter's `request()` through a transport given no workers, whose body is fingerprinted and inflated on
+the loop too.
+
+**Consumers:** pass the pool you give `extract(..., workers=...)` to `StandaloneTransport(..., workers=...)` too. A
+host that calls `page_article` or `page_written` directly unpacks one more value (the digest).
+
+### search: the extract extra bounds trafilatura below 3, and `page_read.ARTICLE_OPTIONS` is read-only
+
+**Changed.** `page_read` reads a page's title through `trafilatura.metadata`'s `examine_meta`, `extract_meta_json`,
+`extract_title`, `extract_url` and `Document.clean_and_trim`, none in trafilatura's `__all__`: the `extract` extra now
+asks `trafilatura>=2.0.0,<3`, and `packages/search/tests/test_trafilatura_internals.py` fails by name when a release
+within it drops or reshapes one. `page_read.ARTICLE_OPTIONS` is a `types.MappingProxyType` (was a `dict`): a host that
+read it changes nothing; one that changed it in place gets a `TypeError`.
+
+### search, agent-tools: each fetch records what it received, and what made it text (#1469)
+
+**Added:** `threetears.search.contracts.FetchRecord`, one per carrier whose response Extract received: when it
+arrived, its status, the URL that answered, how the bytes were got (`served`, `rendered`, `provider-supplied`,
+`revalidated`), the decoded body's `body_sha256` (hex), `body_length` and `body_complete` (taken after content decoding,
+before charset decoding: the body's identity), the bytes as received with content coding kept, as `received_sha1_base32`
+(RFC 4648 base32: the key a web archive indexes a capture by, WARC 1.1 §5.9), `received_length` and `content_encoding`
+(the header's codings, in order, `identity` dropped), and what made the text: a `Converter` (name, version, every output-changing setting), a `Decoding` (the charset, and
+whether the carrier declared it or it was detected) and a `TextCoverage` (characters, and pages for a paged carrier).
+`ContentSlot.fetch` is the record of the slot's own text; `Candidate.fetches` holds every carrier the latest read
+received, a followed frame or `citation_pdf_url` linked to its page, and a carrier whose bytes made no text, with why.
+A revalidation carries the reused fetch's facts forward beside its own time, and text a frame or `citation_pdf_url`
+supplied is revalidated at that carrier with its own validators (it was sent to the page); when that carrier answers
+neither 304 nor with text, the page is read afresh and followed again. The Tavily adapter records
+its text as provider-supplied. `TransportResponse` gains `body_complete` (default True; False when a read stopped before
+either stream ended) and the optional received facts (`received_sha1_base32`, `received_length`, `content_encoding`)
+with `content_undecodable`: a transport that cannot see the wire leaves them None, and the record then carries no
+archive key. `StandaloneTransport` states them: it reads the body raw (`aiter_raw`) and decodes gzip and deflate itself,
+asks for only those codings, and answers a body it cannot decode (an unknown coding, corrupt gzip) as what was
+received, with why, from `fetch` (`request` raises `TransportFailed`); its cap counts both the received and the decoded
+bytes. Each coding decodes in pieces of at most 64 KiB, counted against the cap as they leave, so stacked codings
+(`gzip, gzip`) are refused at the cap without holding what they expand to; every member of a gzip body is decoded, and
+bytes after a deflate stream's end make the body undecodable. `TransportResponse` refuses, where it is built, received
+facts no wire could produce: stated apart, malformed, an undecodable body that is not empty, or a length that disagrees
+with a body that has no content coding. `sha256_hex` and `sha1_base32` compute the two digest forms; the test vectors are in
+`packages/search/tests/test_fetch_record.py`.
+The existing facets are unchanged.
+
+**Changed:** `CarrierReader` takes a required `converter` with a version, and `CarrierText` a required keyword
+`whole` (plus `pages_read`/`pages_total` for a paged carrier): only the reader knows whether it read all of its carrier.
+A `CarrierText` whose counts contradict `whole` raises `ValueError` where it is made; through Extract, that carrier is
+recorded failed, naming the reader, and no other carrier is affected.
+`threetears.search.page_read`'s `page_article` and `page_written` also answer where the charset came from.
+
+**Consumers:** a host that builds a `CarrierReader` passes `converter=Converter(name=..., version=...)`, and its reader
+returns `CarrierText(..., whole=...)`; agent-tools' PDF reader already does. A host that calls `page_article` or
+`page_written` directly unpacks one more value. A host reading a page's source reads `candidate.content.fetch`, and
+every carrier received in `candidate.fetches`. A reader on 0.96 rejects a candidate carrying the new fields, as with
+any additive contract field (the skew stance in `search/contracts/_base.py`).
+
+### tooling: `scripts/typecheck.sh` keeps mypy's cache on the machine's own disk, one per checkout
+
+**Changed** (#1472). Nothing for a caller to change.
+
+- mypy's cache moves out of the checkout (a host bind mount, where its sqlite cache was slow and each worktree's
+  230 MB landed on the host's disk) to `${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<8 hex of the
+  sha1 of its resolved path>`. An explicit `--cache-dir` or `MYPY_CACHE_DIR` wins.
+- A new checkout's cache is seeded once by copy: a linked worktree from the main worktree's, anything else from its
+  own old `.mypy_cache`. Caches whose checkout is gone are removed when a new one is seeded. A failed seed runs cold
+  with a warning; a base that cannot be created or written keeps mypy's default. CI has nothing to seed and runs as
+  before. Old in-checkout `.mypy_cache` directories stay; `docs/dev-workflow.md` gives the command to delete them.
+
+### testing: speed budgets and speed ratios run on a quiet host, and the timing guard holds them there
+
+**Changed** (#1488). Nothing for a caller to change.
+
+- A unit test held one sub-millisecond median under twice another and failed on a loaded runner with no defect. The
+  speed-budget and speed-ratio tests that timed themselves on a bare clock are marked `loop_timing` now, so they run
+  apart on a quiet host, every limit as it was: core, iam, nats, langgraph and evals.
+- Where an integration test also checked correctness, it is split, since CI's integration job runs `not loop_timing`:
+  the correctness assertions stay in the unmarked test and only the bound moves to a marked sibling
+  (`test_scope_epochs_live.py` twice, `test_connection_kick_live.py`, `test_derived_cross_pod.py`).
+- `tests/speed_budgets.py` reads each test's source, and `tests/timing_suite.py` fails an unmarked test at setup when
+  it asserts a measured time under a multiple of another, a quotient of two measured times, or a budget under a
+  second. Seconds-scale hang caps, lower bounds and poll-loop deadlines are left alone.
+
+### search: Extract reads a page in one job, from one parse, and dates it by its address
+
+**Breaking:** `threetears.search.page_read.page_facts` is gone, and `page_read.page_article` takes the address that
+answered as a third argument and answers seven values: the text, the charset, the title, the day, the type name of a
+failure that kept the title and day from being read, every failure the read absorbed, and the host and process it ran
+in. A host that only passes `extract(..., workers=...)` changes nothing; one that calls `page_read` itself moves to
+the new `page_article`.
+
+**Changed:** `extract(..., workers=...)` hands a page to the host's workers as one job, not two. The title and the
+date are read from the tree the text was extracted from. Before, a second job ran a full
+`trafilatura.metadata.extract_metadata` parse that also read an author, a site name, categories, tags and a licence
+that nothing records. Over 24 real pages, warm, this halves Extract's CPU (3.3 s to 1.6 s), with identical text and
+titles.
+
+**Changed:** a page's date comes from htmldate's ordinary search, given the address that answered unless the page
+names its own address (a canonical link, `og:url`). htmldate's *extensive* search is no longer used. On those 24
+pages the extensive search was the only source of a date on 3 pages, and all 3 were wrong: a citation's date in the
+body, a year in running text, and a year that appears nowhere as a date. Passing the address also corrects pages
+whose address carries the day: one dated 2010-01-01 before now reads 2020-03-25, the day in its URL. A page that
+states no date of its own now has `published_at` None.
+
+**Fixed:** a page whose JSON-LD could not be read, in a worker process, is recorded in the host's process. Before,
+trafilatura logged it only inside the worker, which no operator reads. A failure absorbed in a worker is recorded in
+the host with the worker's host name, pid and traceback (`stage_host`, `stage_pid`, `stage_traceback`); a built-in
+failure type keeps its type, and any other is recorded as a `RuntimeError` naming it. A read run in the host's own
+process records each failure once.
+
+**Unchanged, and now pinned:** a read whose worker process died is recorded `failed` with the reason "the page could
+not be read: the process reading it stopped before it finished" and "try again"; a page with no readable text is
+recorded `failed` with "the page has no readable text". The two reasons stay distinct.
+
+**Dependencies:** the `[extract]` extra names `htmldate`, which trafilatura already installs.
+
+### core, langgraph: loop-timing tests keep their own work off the event loop
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- `threetears.core.testing.loop_lateness.trusted` took its CPU-crowding probe (spin threads started and joined, the
+  host's record read and written, a session's first take beside a host ticker) on the test's own event loop, before
+  and after every measurement: the loop-stall guard caught 0.17-0.22 s of the loop thread's CPU in it, past its
+  0.25 s with the rest of the turn, on the pool's slowest timing host. The probe now runs on a thread while the loop
+  waits; it measures the cores, so its answer is the same. The longest loop turn in
+  `test_a_spin_planted_on_the_path_s_threads_makes_the_window_untrusted_and_a_quiet_one_is_trusted` went from
+  1.2-1.5 s of wall (17-22 ms CPU) on an M-series laptop to 1 ms.
+- `test_the_loop_is_never_late_while_the_workers_anonymize` made its 200 real-sized checkpoints and timed one bare
+  decode+encode of them on its own loop: one turn of 0.26-0.29 s of the loop's CPU on the pool's slower hosts, past
+  the guard's 0.25 s. Both, and its sibling speed test's setup, snapshot and restores, now run on a thread (the test
+  database allows any one thread at a time). Its longest loop turn went from 84-89 ms of CPU on an M-series laptop to
+  3-4 ms; the bounds it asserts are unchanged.
+
+### tests: the Arrow copy's lock test judges the build's own work, not the host's time charged to it
+
+**Fixed** (CI, main into develop, 2026-12-17). Nothing for a caller to change.
+
+- `test_the_build_holds_the_lock_under_1_ms_between_turns` failed once in 87 runs on brooks-nas: three stretches of
+  1.2-1.8 ms in one build. The build was not slow. On that runner, 100 builds: a step converting 128 values took
+  0.029 ms at the median and 0.097 ms at p999, and once 1.1 ms with no garbage collection and no page fault in it.
+  That was the host's time, counted on the build thread's CPU clock.
+- The test now builds the same rows three times and counts each step at its lowest of the three. Code that is slow is
+  slow every time and still fails, as a new red case shows; a one-off interruption on one build does not. The 1 ms
+  bound is unchanged.
+
+### core: a copy stages a split commit's keys once
+
+**Fixed.** Nothing for a consumer to change.
+
+- core: a commit the writer splits into several records (each naming the commit's one delta file, `part` of
+  several) was heard by a copy follower's held-file read once per record, every key of the file at each record's
+  epoch: a 175,000-row load in ~44 records staged ~44 times its keys, its stage carried past `KEPT_STAGE_ROWS`, and
+  the table waited for (and asked the writer to fold) a full it never needed. Each record now hears only the keys it
+  lists, at its own epoch, and the file is read once a read, however many of its commit's records it takes. A commit
+  of one record and a commit too big to list (keys unknown) are heard from their whole file, as before; a record
+  listing a key its file lacks still waits for the writer (`key_not_in_file`).
+
+### core: a copy's kept stage holds each key once, and judges a sliced state by its own rows
+
+**Fixed.** Nothing for a consumer to change. The copy follower's line on stages kept beside the copy says
+`kept_rows` beside `kept_keys`; its WARNINGs on a sliced state past the bound say `sliced_rows`.
+
+- core: a stage kept beside the copy (its scope moved while a pass read) that a later pass topped up held each key it
+  staged again twice more: its scope row again, and its earlier epochs again beside the new one (each top-up merges a
+  key from every epoch staged). Three passes of one moving state held 3,000 keys as 9,000 scope rows and 18,000 keys
+  at epochs. A pass now adds to the stage only the keys at epochs and the scope rows it lacks (the take already looks
+  the stage up), so a top-up costs the change: 5,000 rows a pass, whether the stage holds 100,000 keys or 1,000,000.
+- core: `KEPT_STAGE_ROWS` counted a stage's keys at their epochs, so a key changed by two loads counted twice (a
+  backlog of 1,100,010 keys counted as 1,320,010) and a stage under the bound was put back. It now counts the
+  stage's rows, each key once.
+- core: a stage holding a state staged in slices waited for the writer's full when the whole stage passed
+  `KEPT_STAGE_ROWS`, though no state of it did alone: a load's backlog over ten states, one of them sliced, asked the
+  writer for a full of every state. Only the sliced state's own rows are judged now, read off a count of each
+  state's rows kept with the stage (no row of the stage read). Past the bound the other states' kept keys still go
+  back pending while the sliced state keeps its slices, so the stage stays bounded while a state is sliced. One sliced
+  state past the bound alone still waits for its full (a table with fulls), or keeps its stage and says so at WARNING
+  (one without).
+- core: a copy's read of delta files held every file's keys until the read ended; it holds the last file's alone.
+  For a table whose state is in its rows, a split commit's file had its states read once a record; once a commit
+  now. A whole-table change split into prefix runs heard its file once a record, staged once a record; it is heard
+  once, at the write's (last record's) epoch.
+
+### core: settle hooks hand named counts back to the serving process
+
+**Added.** `DerivedPages.counts` is new; nothing for an existing hook to change, nor in how `apply_job` is run (its
+outcome now also carries the counts).
+
+- core: an `ApplyHooks.derive` (or `WholeHooks.derive_whole`) may return `DerivedPages(counts={"name": n, ...})`:
+  named non-negative ints for the hook's own work on that change (rows settled, keys remade). They cross back with
+  the apply job's outcome and the serving process adds them to `shared_copy_hook_counts_total{name="..."}` as soon
+  as the change (or whole settle) is published, before its let-go, so a later failure cannot lose them. The hooks run
+  in the apply worker, whose own metrics no scrape reads, so this is the way a settle's work reaches a dashboard.
+- At most 32 names a job, each a non-empty name (a metric label: keep the set fixed), each value a non-negative int.
+  A count never blocks data: a bad one drops that job's counts, and a name past the first 64 a copy has counted is
+  dropped; each is logged at ERROR and counted in `shared_copy_hook_counts_refused_total`, and the change applies.
+- A hook that sets no counts (a plain `DerivedPages`, or a plain sequence of pages) adds nothing.
+
+### core: settle hooks see the rows a change wrote over (`AppliedTables.replaced_rows`)
+
+**Added.** `AppliedTables.replaced_rows` is new; nothing for an existing hook to change.
+
+- core: `AppliedTables.replaced_rows` maps each changed table to the held rows the change's writes replaced, every
+  column as the copy held them before the change: one row for each key the change wrote that the copy held, the row
+  of a located key the change moved to another scope's part included. It never names a key the change deleted
+  (`deleted_rows` does: a key written then deleted in one change is deleted, one deleted then written is written over),
+  a written row turned away as older (`apply(keep_newer=True)`), or a row `LeaveOutHooks` left out of the write. A
+  new key, a whole replace, a start and a full loaded from part files as they are name none, and so does a scope a
+  `publish_reload` reloads (its rows there are the reload's; read a reloaded scope whole, as `reloaded` says).
+- They come from the rows the apply already found to write the change, a take of those rows alone: no part is read
+  for them, so a five-row change hands back five rows at any held size (`Applied.replaced` counts the rows taken).
+  They are taken only for a change's own pages when the hooks derive: never for the hooks' derived pages, a whole
+  settle, or a copy without hooks. `derive` sees them; `ColumnHooks.compute` and `LeaveOutHooks.leave_out`, which run
+  before the write, see an empty mapping.
+
+## v0.97.1 -- 2026-12-17
+
+### nats: a change log read cut before its consumer answers says it ended early
+
+**Fixed** (CI, 2026-12-17). Nothing for a caller to change.
+
+- `NatsChangeLog.records_after` documents one error for a read it cannot finish, "ended early", naming how far it read
+  and why. A read whose connection the server cut before the create's answer arrived raised "could not be read"
+  instead. It raised either way; it now says the same thing.
+
+### tests: the HTTP libraries' first-use imports are paid at the session's start
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- The first `httpx2.AsyncClient` of a process, and uvicorn's first start, each import ~40 modules; they did so in one
+  turn of whichever test's event loop came first, which held it 0.37 s on an overloaded runner. The root conftest now
+  imports them before the first test, with the other costs paid once a process.
+
+### tests: two async tests make their large test data in a thread, not on their event loop
+
+**Fixed** (the 0.97.1 release run, 2026-12-17). Nothing for a caller to change.
+
+- The standing-rows cold-build test made and shuffled 30,000 rows, and the copy-queries Arrow test made a 400,000-row
+  table, in one turn of their own event loop; on a pool runner at load 21-22 of 18 CPUs that held it 0.57-0.61 s, past
+  the loop-stall limit. Both now make their data with `asyncio.to_thread`, as do the copy-queries tests' smaller tables.
+
+### core: the L1 ledger's fold and evictions take turns with the event loop
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- `L1Ledger`: folding a large write's or eviction's keys into a table's recency ran on the ledger's own thread but kept
+  the interpreter lock through nearly all of it, so one tick of the event loop was 71-125 ms late on the slowest runner
+  while 100,000 keys left L1 (15-57 ms on a laptop). The fold's loops over rows now take turns (`LoopTurns`): 6-20 ms
+  on the same laptop, where the fold itself takes up to about 1.8x as long on its thread.
+- An eviction, which takes a tenth of the rows held when the budget is passed, takes turns too: with 1,000,000 rows
+  held one tick was 21 ms late on a laptop, now 11 ms (72 ms, now 11 ms, when the loop gets no turn but those given).
+
+### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
+
+**Fixed** (in since 0.96.7; a hub test saw rows evicted from one L1 table while another kept all of theirs). Nothing
+for a caller to change.
+
+- `L1Ledger.measure` set the scale of its per-row estimate to every `EVICTABLE` table's measured pages over the rows
+  the ledger held. An emptied table keeps a page per b-tree, so a process with many emptied tables and a few live
+  rows got a huge scale (2,500 emptied tables, ~10 MB, against an estimate of 259 bytes: 39,537), held until the next
+  measure 30 s later, and any small write then evicted the oldest rows of every L1 table down to 90% of the
+  allowance. The scale is now measured over the tables the ledger holds rows of, and only when those rows estimate at
+  least 64 KiB a table; otherwise the scale stays and the bytes measured past it are held as fixed overhead. Emptied
+  tables' pages are fixed overhead too.
+- The overhead counted the WAL's whole size beside the tables' pages, and dbstat counts a page still in the WAL in
+  its table: those pages were counted twice (the same repro: 131.8 MB of overhead beside 10.2 MB of tables in 1 MB of
+  database files). The overhead is now the store's files' bytes less its declared tables' pages.
+
+### evals: a name imported from the schema, kernel or host root loads only what it needs (#1567)
+
+**Changed:** `threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` serve each name of
+`__all__` from its defining module on first read (PEP 562), as `threetears.evals` does, rather than importing every
+module they re-export. `from threetears.evals.kernel.host import ApparatusError` loads 4 evals modules where it loaded
+89, and `current_cell_identity` or `ExternalSpend` from the schema root 3 where it loaded 27; none of them loads pydantic.
+A host whose tool or config modules import one small name gains, in import time and in what a test cache keys those
+modules on. The package's own tests gain little: most need the stored models, which are one module.
+
+**Consumers:** import statements, the objects they give, `__all__` and the types a checker sees are unchanged. Three
+things differ for code that went around them. `dir()` and `vars()` on these roots do not list the names they serve: read
+`__all__`. A submodule is an attribute of its root (`schema.models`) only once something has imported it. And a name
+first read inside a running `freezegun` freeze has its module imported under the fake clock, where a pydantic model
+with a `datetime` field fails to build: import it at the top of the test module.
+
+### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
+
+**Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,
+`security` and `utils`, `threetears.nats`, `threetears.mcp`, `threetears.evals`, and
+`threetears.agent`'s `identity`, `intention`, `knowledge`, `memory` and `tools`) no longer define `__dir__`, so `dir()`
+lists the names a package holds and a lazily served one appears once it is first read. freezegun's start reads every
+name `dir()` lists of every loaded module, so each listed name was imported by whichever freeze read it first, under
+its fake clock.
+
+**Consumers:** imports, attribute access and `__all__` are unchanged. Code or tooling that read `dir()` to enumerate a
+package's public names (tab completion, introspection) sees a lazily served one only after it is read: read `__all__`. `threetears.mcp` lists its grant-store
+names only where its `grants` extra is installed.
+
+### models: a subscription chat model's class is built once a process (#1548)
+
+`create_subscription_chat` built a new pydantic subclass of `ClaudeCodeChatModel` on every call, about 0.3 s of CPU
+spent on the caller's event loop each time. The class is now built once a process, and it reads
+`claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
+or swapped after a model was made is the one that model runs.
+
+### core: the loop-stall guard counts no time a turn spends in a module's first import
+
+`threetears.core.testing.loop_stall` takes the CPU a turn spends running an import that loads a module off that turn
+before judging it, and a stall it reports names the import seconds it left out. A first import is paid once a process
+by whichever test reaches the module first, so with lazy packages no longer resolved ahead of the tests, which test
+paid it depended on what ran before it: two integration tests stalled importing `threetears.langgraph.middleware`
+(`langchain.agents`, ~1.3 s cold) on slow runners. An import of a module already loaded is never taken off, nor
+one that raised, which runs again at every attempt.
 
 ### core: `THREETEARS_CPUS` names the CPUs a process may use
 
