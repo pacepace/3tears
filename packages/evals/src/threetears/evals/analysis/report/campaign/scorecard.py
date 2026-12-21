@@ -350,10 +350,15 @@ def _counted(passed: int, trials: int, cases: int) -> str:
     return f"{passed} of {trials}" if trials == cases else f"{passed} of {trials} trials"
 
 
-def _rate_count(passed: int, trials: int, cases: int) -> str:
+def _rate_count(passed: int, trials: int, cases: int, *, ungraded: str = "") -> str:
     """The count a matrix's rate is computed over, beside it: ``40 of 40 trials, 20 cases``, or ``20 of 20 cases``
-    where each case ran once."""
-    return f"{passed} of {trials} cases" if trials == cases else f"{passed} of {trials} trials, {cases} cases"
+    where each case ran once. Where ``ungraded`` words trials nothing graded, the count names its population as the
+    graded ones (``7 of 7 graded, 3 not graded``, ``40 of 40 trials graded, 20 cases, 6 trials not graded``)."""
+    if not ungraded:
+        return f"{passed} of {trials} cases" if trials == cases else f"{passed} of {trials} trials, {cases} cases"
+    if trials == cases:
+        return f"{passed} of {trials} graded, {ungraded}"
+    return f"{passed} of {trials} trials graded, {cases} cases, {ungraded}"
 
 
 def _marks(*marks: str | None) -> str | None:
@@ -2220,7 +2225,11 @@ def _measure_cell(
         # the lead's count is said by, so the cell and the lead are one fact. Nothing beside a fully graded count.
         board = next((board for board in bundle.scoreboard if board.variant_key == reading.arm), None)
         if board is not None and (ungraded := not_graded_words(pass_count(bundle, board))):
-            count = f"{count}, {ungraded}"
+            count = (
+                _rate_count(reading.passed, reading.trials, reading.cases, ungraded=ungraded)
+                if reading.trials is not None
+                else f"{count}, {ungraded}"
+            )
     # Bare: a rate's head names its percent, and any other measure's head its name.
     if reading.interval is None:
         cell = TableCell(value=figure.held, value_text=figure.digits, flag=count)
