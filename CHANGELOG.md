@@ -55,6 +55,21 @@ filter contract write, read and filter both on Postgres, YugabyteDB, SQLite and 
 **Consumers:** nothing to change. A table that kept a date as text or an instant, or a float as a `NUMERIC`, may
 declare the column as what it is; the stored column's type has to match (a migration on Postgres).
 
+### core: a list of strings is a column type
+
+**Added:** `STRING_LIST_TYPE` in `threetears.core.collections.schema_backed`. A `string_list` column holds a
+`list` of `str` in the order written: Postgres `text[]`, BigQuery `ARRAY<STRING>`, the JSON text of the list in
+the SQLite store. It is written from a list or a tuple of strings; a bare string is refused with `TypeError` (it
+would be stored as its characters), and so is a member that is no string. A row with no list reads back `[]` on
+every store and tier, because BigQuery stores no null array and the empty list is the one answer all of them can
+give. It is a value column only: a filter, an array of keys and a restore bucket each refuse it, and a read of
+the rail as Arrow has no type for it (read it with `fetch`). The shared store contract writes and reads it on
+Postgres, YugabyteDB, SQLite and BigQuery.
+
+**Consumers:** nothing to change. A table that kept a list of strings as `jsonb` may declare the column as what
+it is; the stored column's type has to match (a migration on Postgres), and its readers get `[]` where they got
+`None`.
+
 ## v0.99.0 -- 2026-12-19
 
 ### core: a bulk delete returning its rows drops what it held off the loop

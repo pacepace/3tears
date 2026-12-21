@@ -18,6 +18,7 @@ from threetears.core.collections.schema_backed import (
     FLOAT_TYPE,
     JSONB_TYPE,
     NUMERIC_TYPE,
+    STRING_LIST_TYPE,
     STRING_TYPE,
     UUID_TYPE,
     Column,
@@ -131,6 +132,21 @@ class _DatedUntypedCodec(_Dated):
     def deserialize(self, data: bytes) -> dict[str, Any]:
         decoded: dict[str, Any] = json.loads(data)
         return decoded
+
+
+class _Tagged(_Exact):
+    """a list of strings, which every tier hands back as the list written."""
+
+    schema = TableSchema(
+        name="tier_tagged",
+        primary_key="id",
+        columns=[Column("id", UUID_TYPE), Column("labels", STRING_LIST_TYPE)],
+        l1_eviction=TEST_L1_TABLE,
+    )
+
+
+def test_a_list_of_strings_passes_every_tier() -> None:
+    assert tier_parity_findings([_Tagged]) == []
 
 
 def test_a_calendar_date_and_a_float_pass_every_tier() -> None:

@@ -9,7 +9,7 @@ Two tiers, because the stores are two kinds:
   kind of one, opened by :meth:`DurableStoreContract.begin`) committing whole or not at all.
 - :class:`SqlStoreContract` -- the stores that take a registered :class:`TableSchema` and serve
   ``SchemaBackedCollection``: Postgres and SQLite. On top: typed values (UUID, ``NUMERIC`` as ``Decimal``, bytes, a
-  calendar date, a float, a naive instant read as UTC), an update that rewrites the columns it names and keeps the rest, immutable columns,
+  calendar date, a float, a list of strings, a naive instant read as UTC), an update that rewrites the columns it names and keeps the rest, immutable columns,
   the schema's conflict mode, the NULL-safe and the ordered compare-and-swap, a scan refusing a column the table
   lacks, truncate, and raw SQL.
 
@@ -56,6 +56,7 @@ from threetears.core.collections.schema_backed import (
     INT_TYPE,
     JSONB_TYPE,
     NUMERIC_TYPE,
+    STRING_LIST_TYPE,
     STRING_TYPE,
     UUID_TYPE,
     Column,
@@ -80,6 +81,7 @@ ITEMS = TableSchema(
         # named as a consumer names it: a transport that goes by the ``date_`` prefix must still answer a date
         Column("date_due", DATE_TYPE, nullable=True),
         Column("ratio", FLOAT_TYPE, nullable=True),
+        Column("labels", STRING_LIST_TYPE, nullable=True),
         Column("date_created", DATETIMETZ_TYPE, immutable=True),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
@@ -168,6 +170,8 @@ def _item(**overrides: Any) -> dict[str, Any]:
         "blob": b"\x00\x01",
         "date_due": date(2026, 11, 3),
         "ratio": 0.1,
+        # order kept, a repeat kept, an empty member kept
+        "labels": ["b", "a", "", "b"],
         "date_created": _T0,
         "date_updated": _T0,
     }
@@ -502,6 +506,36 @@ class SqlStoreContract(DurableStoreContract):
         with pytest.raises(ValueError, match="ratio"):
             await store.upsert("l3c_items", row)
         assert await store.fetch_one("l3c_items", {"id": row["id"]}) is None
+
+    async def test_a_row_with_no_string_list_reads_back_the_empty_list(self, store: Any) -> None:
+        """Flips if a store that keeps a null array answers ``None`` where one that keeps none answers ``[]``."""
+        absent, empty = _item(labels=None), _item(labels=[])
+        await store.upsert("l3c_items", absent)
+        await store.upsert("l3c_items", empty)
+        for row in (absent, empty):
+            read = await store.fetch_one("l3c_items", {"id": row["id"]})
+            assert read is not None
+            assert read["labels"] == []
+
+    async def test_a_string_list_is_written_from_a_tuple_and_a_bare_string_is_refused(self, store: Any) -> None:
+        row = _item(labels=("x", "y"))
+        await store.upsert("l3c_items", row)
+        read = await store.fetch_one("l3c_items", {"id": row["id"]})
+        assert read is not None
+        assert read["labels"] == ["x", "y"]
+        assert type(read["labels"]) is list
+        refused = _item(labels="xy")
+        with pytest.raises(TypeError, match="labels"):
+            await store.upsert("l3c_items", refused)
+        assert await store.fetch_one("l3c_items", {"id": refused["id"]}) is None
+
+    async def test_an_update_rewrites_a_string_list_whole(self, store: Any) -> None:
+        row = _item(labels=["a", "b"])
+        await store.upsert("l3c_items", row)
+        await store.upsert("l3c_items", {**row, "labels": ["c"]})
+        read = await store.fetch_one("l3c_items", {"id": row["id"]})
+        assert read is not None
+        assert read["labels"] == ["c"]
 
     async def test_a_scan_matches_a_date(self, store: Any) -> None:
         rows = [_item(date_due=date(2026, 11, 3)), _item(date_due=date(2026, 11, 4)), _item(date_due=None)]

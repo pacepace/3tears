@@ -26,6 +26,7 @@ from threetears.core.collections.schema_backed import (
     INT_TYPE,
     JSONB_TYPE,
     NUMERIC_TYPE,
+    STRING_LIST_TYPE,
     STRING_TYPE,
     TSVECTOR_TYPE,
     UUID_TYPE,
@@ -61,6 +62,7 @@ class TestColumnTypes:
             (Column("c", DATE_TYPE), "DATE"),
             (Column("c", FLOAT_TYPE), "FLOAT64"),
             (Column("c", VECTOR_TYPE, vector_dim=3), "ARRAY<FLOAT64>"),
+            (Column("c", STRING_LIST_TYPE), "ARRAY<STRING>"),
         ],
     )
     def test_a_column_is_stored_under_one_bigquery_type(self, column: Column, declared: str) -> None:
@@ -123,6 +125,17 @@ class TestColumnParameters:
         assert _told(column_parameter("p1", column, "[0.5, 1.25]")) == ("ARRAY<FLOAT64>", [0.5, 1.25])
         # BigQuery stores no null array: no vector is the empty one
         assert _told(column_parameter("p1", column, None)) == ("ARRAY<FLOAT64>", [])
+
+    def test_a_string_list_binds_as_an_array_of_text(self) -> None:
+        column = Column("c", STRING_LIST_TYPE, nullable=True)
+        assert _told(column_parameter("p1", column, ["b", "a", "b"])) == ("ARRAY<STRING>", ["b", "a", "b"])
+        assert _told(column_parameter("p1", column, ("a",))) == ("ARRAY<STRING>", ["a"])
+        # BigQuery stores no null array: no list is the empty one
+        assert _told(column_parameter("p1", column, None)) == ("ARRAY<STRING>", [])
+
+    def test_a_string_list_refuses_a_bare_string(self) -> None:
+        with pytest.raises(TypeError, match="c"):
+            column_parameter("p1", Column("c", STRING_LIST_TYPE), "ab")
 
 
 class TestValueParameters:

@@ -52,6 +52,7 @@ from threetears.core.collections.schema_backed import (
     INT_TYPE,
     JSONB_TYPE,
     NUMERIC_TYPE,
+    STRING_LIST_TYPE,
     STRING_TYPE,
     TSVECTOR_TYPE,
     UUID_TYPE,
@@ -100,6 +101,7 @@ _L3_DATA_TYPES: Mapping[str, frozenset[str]] = {
     NUMERIC_TYPE: frozenset({"numeric"}),
     DATE_TYPE: frozenset({"date"}),
     FLOAT_TYPE: frozenset({"double precision"}),
+    STRING_LIST_TYPE: frozenset({"ARRAY"}),
     TSVECTOR_TYPE: frozenset({"tsvector"}),
     VECTOR_TYPE: frozenset({"USER-DEFINED"}),
     ENUM_TYPE: frozenset({"USER-DEFINED", "text", "character varying"}),
@@ -138,6 +140,8 @@ def _sample(column: Column) -> Any:
             DATE_TYPE: date(2026, 10, 24),
             # no whole number and no exact binary fraction: a tier that kept it as an int or as text shows
             FLOAT_TYPE: -0.1,
+            # order kept, a repeat kept, an empty member kept
+            STRING_LIST_TYPE: ["tier parity ✓", "", "b", "b"],
         }.get(kind)
     return value
 

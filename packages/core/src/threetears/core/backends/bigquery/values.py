@@ -22,6 +22,7 @@ bool               ``BOOL``
 numeric            ``NUMERIC``         with the declared precision and scale
 date               ``DATE``            a calendar date
 float              ``FLOAT64``
+string_list        ``ARRAY<STRING>``   a row with no list holds the empty array
 vector             ``ARRAY<FLOAT64>``
 tsvector           refused             BigQuery has no text-search vector type
 =================  ==================  =============================================================
@@ -67,6 +68,7 @@ _COLUMN_TYPES: Final[Mapping[str, str]] = MappingProxyType(
         "numeric": "NUMERIC",
         "date": "DATE",
         "float": "FLOAT64",
+        "string_list": "ARRAY<STRING>",
         "vector": "ARRAY<FLOAT64>",
     }
 )

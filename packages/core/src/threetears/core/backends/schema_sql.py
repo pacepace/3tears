@@ -130,6 +130,7 @@ _VECTOR_TYPE = "vector"
 _TSVECTOR_TYPE = "tsvector"
 _DATE_TYPE = "date"
 _FLOAT_TYPE = "float"
+_STRING_LIST_TYPE = "string_list"
 
 #: the SQL type a column's value is cast to where a statement binds it in an array, or twice in one statement, by its
 #: type tag; ``text`` for every tag not here. Here, not in ``schema_backed`` (which re-exports it), so the statement
@@ -144,6 +145,8 @@ _SQL_CASTS: Final[Mapping[str, str]] = {
     _DATE_TYPE: "date",
     # one word, not ``double precision``: the SQLite store strips a cast as one word
     _FLOAT_TYPE: "float8",
+    # the column's own type: a string list is bound whole, never as one member of an array
+    _STRING_LIST_TYPE: "text[]",
 }
 
 
@@ -152,8 +155,8 @@ def sql_cast(column_type: str) -> str:
 
     :param column_type: the column's type tag
     :ptype column_type: str
-    :return: the SQL type (``uuid``, ``bigint``, ``timestamptz``, ``date``, ``float8``; ``text`` for a string and
-        every other tag)
+    :return: the SQL type (``uuid``, ``bigint``, ``timestamptz``, ``date``, ``float8``, ``text[]`` for a string
+        list; ``text`` for a string and every other tag)
     :rtype: str
     """
     return _SQL_CASTS.get(column_type, "text")
@@ -350,6 +353,28 @@ def _float_for_write(column_name: str, value: Any) -> float | None:
             # the stores disagree on these: the SQLite store reads a NaN it was sent back as NULL
             raise ValueError(f"column {column_name!r} holds a finite float; got {result!r}")
     return result
+
+
+def _string_list_for_write(column_name: str, value: Any) -> list[str] | None:
+    """coerce a value to the list a ``string_list`` column stores.
+
+    :param column_name: the column, named in a refusal
+    :ptype column_name: str
+    :param value: a list or tuple of strings, or ``None``
+    :ptype value: Any
+    :return: the list, in the order given, or ``None``
+    :rtype: list[str] | None
+    :raises TypeError: when the value is no list or tuple (a bare string would be stored as its characters), or
+        holds a member that is no string
+    """
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(f"column {column_name!r} holds a list of strings; got {type(value).__name__}")
+    for member in value:
+        if not isinstance(member, str):
+            raise TypeError(f"column {column_name!r} holds a list of strings; one member is a {type(member).__name__}")
+    return list(value)
 
 
 def encode_vector(value: Any) -> str | None:
@@ -569,8 +594,11 @@ def decode_l2_value(column: Column, value: Any) -> Any:
     :return: value coerced to the column's native Python type
     :rtype: Any
     """
-    if value is None:
-        result: Any = None
+    if column.column_type == _STRING_LIST_TYPE:
+        # no list reads as the empty one, as every store answers it (normalize_read_value)
+        result: Any = [] if value is None else list(value)
+    elif value is None:
+        result = None
     elif column.column_type == _UUID_TYPE and isinstance(value, str):
         result = UUID(value)
     elif column.column_type == _DATETIMETZ_TYPE and isinstance(value, str):
@@ -618,8 +646,8 @@ def normalize_write_value(column: Column, value: Any) -> Any:
     :ptype value: Any
     :return: coerced value ready to pass to asyncpg
     :rtype: Any
-    :raises TypeError: when a ``date`` column is given an instant, or a ``date`` or ``float`` column a value of no
-        type it is read from
+    :raises TypeError: when a ``date`` column is given an instant, a ``date`` or ``float`` column a value of no
+        type it is read from, or a ``string_list`` column a value that is no list of strings
     :raises ValueError: when a ``date`` column is given text that is not an ISO date
     """
     if value is None:
@@ -636,6 +664,8 @@ def normalize_write_value(column: Column, value: Any) -> Any:
         result = _date_for_write(column.name, value)
     elif column.column_type == _FLOAT_TYPE:
         result = _float_for_write(column.name, value)
+    elif column.column_type == _STRING_LIST_TYPE:
+        result = _string_list_for_write(column.name, value)
     else:
         result = value
     return result
@@ -651,8 +681,12 @@ def normalize_read_value(column: Column, value: Any) -> Any:
     :return: coerced value ready to hand back to callers
     :rtype: Any
     """
-    if value is None:
-        result: Any = None
+    if column.column_type == _STRING_LIST_TYPE:
+        # no list reads as the empty one: BigQuery stores no null array, so the empty list is the one answer
+        # every store can give for a row that holds none
+        result: Any = [] if value is None else list(value)
+    elif value is None:
+        result = None
     elif column.column_type == _UUID_TYPE:
         # always coerce to stdlib UUID -- pgproto UUID is a subclass
         # that SQLite's binder rejects

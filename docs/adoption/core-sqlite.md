@@ -21,7 +21,7 @@ three owe, is one contract suite (`packages/core/tests/l3_contract.py`) each sto
   compare-and-swap on `date_updated`, deletes, composite keys, equality scans, many rows at once, a transaction
   committing whole or not at all, and a `DurableStoreCollection` over it with L2 and without;
 - the schema stores (Postgres, SQLite, BigQuery): typed values from the registered `TableSchema` (UUID, `NUMERIC` as
-  `Decimal`, bytes, a calendar date, a float, a naive instant read as UTC), an update rewriting the columns it names and keeping the rest,
+  `Decimal`, bytes, a calendar date, a float, a list of strings, a naive instant read as UTC), an update rewriting the columns it names and keeping the rest,
   immutable columns, the schema's conflict mode, the NULL-safe and the ordered compare-and-swap, the unique indexes
   and constraints and the `NOT NULL` columns the schema declares (refused as the same `asyncpg` exceptions on each),
   truncate and raw SQL.
@@ -145,6 +145,9 @@ file, so no eviction loses one.
   copies, partition loads, `bypassing_write` over raw SQL -- are Postgres features.
 - A `NUMERIC` is kept as its decimal text: equality filters match the text, so `1.50` and `1.5` are different values
   to a scan's filter.
+- A list of strings (`STRING_LIST_TYPE`) is kept as the JSON text of the list, under its own declared type. It
+  is a value column only: no filter, key or index reads into it. A row with no list reads back `[]`, as on every
+  store.
 - A calendar date (`DATE_TYPE`) is kept as its ISO text, which sorts and compares as the date. It is written from a
   `date` or its ISO text and never from an instant. A float (`FLOAT_TYPE`) is kept as `REAL`. On every store a float
   is a value column only: a `RowFilter` refuses it, because a float compares inexactly and differently on each

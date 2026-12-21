@@ -249,6 +249,7 @@ __all__ = [
     "OnDelete",
     "PartitionEnforcementError",
     "SchemaBackedCollection",
+    "STRING_LIST_TYPE",
     "STRING_TYPE",
     "TSVECTOR_TYPE",
     "TableSchema",
@@ -474,6 +475,10 @@ DATE_TYPE = "date"
 # a float compares inexactly and prints differently on each engine, so it is never a key, a bucket hash input or
 # a set-filter operand (every such site refuses a tag it does not list). Money and counts are ``NUMERIC_TYPE``.
 FLOAT_TYPE = "float"
+# STRING_LIST_TYPE: a list of strings in the order written (``TEXT[]``): the ids a row names, its tags. A value
+# column only: never a key, a filter operand or a bucket hash input. A row that holds no list reads back the
+# empty list on every store, because one of them (BigQuery) stores no null array.
+STRING_LIST_TYPE = "string_list"
 
 #: the kind of hash (:func:`~threetears.core.ddl.row_epoch.key_hash_sql`) a stamped table's key column of each type tag
 #: feeds its restore bucket; a key column of any other type refuses the table
@@ -2890,6 +2895,7 @@ class TableSchema:
             DATE_TYPE: lambda col: Date(),
             # 53 bits of mantissa: DOUBLE PRECISION, never the 24-bit REAL a bare Float may render as
             FLOAT_TYPE: lambda col: Float(53),
+            STRING_LIST_TYPE: lambda col: postgresql.ARRAY(Text()),
             TSVECTOR_TYPE: lambda col: TSVECTOR(),
             ENUM_TYPE: lambda col: SAEnum(
                 *(col.enum_type or ()),
@@ -3248,6 +3254,7 @@ _COLUMN_PYTHON_TYPES: Mapping[str, Any] = {
     VECTOR_TYPE: list,
     DATE_TYPE: date,
     FLOAT_TYPE: float,
+    STRING_LIST_TYPE: list,
 }
 
 #: the types a hand-written field-type map may name for a column type besides

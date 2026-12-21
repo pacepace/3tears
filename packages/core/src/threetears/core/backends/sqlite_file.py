@@ -140,6 +140,7 @@ _DECIMAL_DECL: Final = "tt3_decimal TEXT"
 _BOOL_DECL: Final = "tt3_bool INTEGER"
 _VECTOR_DECL: Final = "tt3_vector TEXT"
 _DATE_DECL: Final = "tt3_date TEXT"
+_STRING_LIST_DECL: Final = "tt3_strings TEXT"
 
 
 def _decl_for(column: Column) -> str:
@@ -158,6 +159,7 @@ def _decl_for(column: Column) -> str:
         "bool": _BOOL_DECL,
         "vector": _VECTOR_DECL,
         "date": _DATE_DECL,
+        "string_list": _STRING_LIST_DECL,
         # REAL affinity: a whole number written to it is stored, and read back, as a float
         "float": "REAL",
         "int": "INTEGER",
@@ -200,6 +202,7 @@ sqlite3.register_converter("tt3_json", lambda raw: json.loads(raw.decode()))
 sqlite3.register_converter("tt3_decimal", lambda raw: Decimal(raw.decode()))
 sqlite3.register_converter("tt3_bool", lambda raw: bool(int(raw)))
 sqlite3.register_converter("tt3_date", lambda raw: date.fromisoformat(raw.decode()))
+sqlite3.register_converter("tt3_strings", lambda raw: [str(v) for v in json.loads(raw.decode())])
 sqlite3.register_converter("tt3_vector", lambda raw: [float(v) for v in json.loads(raw.decode())])
 
 

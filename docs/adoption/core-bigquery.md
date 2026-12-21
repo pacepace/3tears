@@ -42,7 +42,8 @@ the dataset holds, the first time it is used.
 - **Created** as declared: each column's type, required unless the schema says `nullable` (a key column always),
   its `server_default` (`now()`, `true`/`false`, `gen_random_uuid()`, a number or a quoted literal; another default
   is refused at registration), clustered by its key. A calendar date (`DATE_TYPE`) is a `DATE` and a float
-  (`FLOAT_TYPE`) a `FLOAT64`.
+  (`FLOAT_TYPE`) a `FLOAT64`. A list of strings (`STRING_LIST_TYPE`) is an `ARRAY<STRING>`; BigQuery stores no
+  null array, so a row written with no list holds the empty one, and every store reads such a row as `[]`.
 - **A stored table may gain a column** that is nullable or has a default. BigQuery adds a column only as nullable
   and without a default, so a defaulted one is added, given its default, and the rows already stored are then given
   the value. The three steps are not one transaction: until they finish a reader may see a null in the new column.
