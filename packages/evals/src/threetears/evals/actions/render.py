@@ -901,11 +901,12 @@ def render_result(detail: ResultDetail) -> str:
 
 
 def render_jobs_started(started: JobsStarted) -> str:
-    """What a start returned: each job, and how to poll it."""
+    """What a start returned: each job, what starting it told the caller beside it, and how to poll it."""
     lines = [f"started {len(started.jobs)} job(s):"]
     lines += [
         f"- {job.job_id} ({job.kind} {job.target_id}{', ' + job.label if job.label else ''})" for job in started.jobs
     ]
+    lines += [f"note: {notice}" for notice in started.notices]
     lines.append("Poll each with action='job_poll', job_id='<id>' until it reads done.")
     return "\n".join(lines)
 
