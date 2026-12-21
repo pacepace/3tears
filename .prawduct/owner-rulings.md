@@ -963,3 +963,8 @@ units, so the stored judge rows' units equal the live searches made (Discodon's 
 development searches). The ruling covers this billing change only; Discodon asks the owner separately before it
 moves its pin past d1bb5f0fe. The `spend_by_mode` units read rode along at Discodon's request, as the user's
 "@discodon may need help with search feature" allowed.
+
+**2026-12-21 (no stored units for written-over attempts, for now).** Relayed by Discodon: asked whether to keep the
+units of an attempt a row is written over (a core schema minor on `EvalResult`), the owner said no for now. Discodon
+reads `SpendByMode.attempts_units_unknown` and discloses it in its allowance's refusal; a Discodon backlog item tracks
+revisiting it.
