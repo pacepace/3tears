@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a recreate's key work runs on a thread
+
+**Fixed.** `DeltaRecreator`'s recreate from L3 names a record's keys, filters a file's keys under its clears and drops,
+de-duplicates a bracket's noted keys and matches the keys L3 no longer holds on a thread, never on the event loop.
+Nothing for a consumer to do.
+
+- core: the stall guard caught the recreate holding the loop 0.255 s on a loaded runner (the v0.100.0 release run,
+  which therefore published nothing); its work grows with the change's keys. v0.100.0 was tagged and never released:
+  0.100.1 is the first release of the 0.100 line.
+
 ## v0.100.0 -- 2026-12-20
 
 ### core: a keyset read on YugabyteDB steps down its key, and one pinned by equality asks its engine once
