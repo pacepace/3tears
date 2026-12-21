@@ -71,7 +71,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, compu
 
 from threetears.evals.analysis.agreement import InterJudgeDimension, InterJudgeTally
 from threetears.evals.analysis.confusion import ConfusionCount, LabelStatistics, confusion_matrix, label_statistics
-from threetears.evals.analysis.run_ending import RunEnding
+from threetears.evals.analysis.run_ending import RunEnding, stopped_short
 from threetears.evals.kernel.numbers import UNPRICED
 from threetears.evals.analysis.reporting import (
     ModelIdentityTally,
@@ -453,7 +453,7 @@ class UnitDimensionSummary(BaseModel):
 
 #: How one result came out, as :func:`~threetears.evals.kernel.result_condition.classify_result` classifies it: graded normally,
 #: failed by the candidate (it counts against the candidate), or excluded as a fault of the rig (it counts for nothing);
-#: or, of a result graded normally, ``not_judged``: the run's cost cap had too little left for its judging, so its
+#: or, of a result graded normally, ``not_judged``: the run's cost cap set its judging aside, so its
 #: measures and checks count and its judged readings leave it out (``EvalResult.judging_set_aside``).
 CaseOutcome = Literal["scored", "not_judged", "failed", "excluded"]
 
@@ -465,11 +465,17 @@ _OUTCOME_WORDS: dict[CaseOutcome, str] = {
     "excluded": "excluded",
 }
 
+
+def _set_aside_by_the_cap(whose: str) -> str:
+    """The one wording of a judging the cost cap set aside, for the results line and the case line: it names no cause,
+    since the stop line gives the cause the cap's record holds (too little left, or a result it could not price)."""
+    return f"the cost cap set {whose} judging aside"
+
+
 #: What a case the cost cap set aside unjudged says about itself, where a case that failed or was excluded gives its
 #: error: why nothing scored it, and what judges it.
 NOT_JUDGED_LINE = (
-    "not judged: the run's cost cap had too little left for its judging; re-judge it (regrade with apply), or launch "
-    "again with a higher cap"
+    f"not judged: {_set_aside_by_the_cap('its')}; re-judge it (regrade with apply), or launch again with a higher cap"
 )
 
 _CASE_OUTCOMES: dict[ResultOutcome, CaseOutcome] = {
@@ -1118,7 +1124,8 @@ class EvalSummary(BaseModel):
 
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
         description=(
-            "How the results came out: scored, then not judged (the cost cap had too little left for their judging), "
+            "How the results came out: scored, then not judged (the cost cap set their judging aside; the stop line "
+            "gives why), "
             "failed by the candidate and excluded as a fault of the rig where there are some (excluded always once a "
             "judge is in play)."
         )
@@ -1128,7 +1135,7 @@ class EvalSummary(BaseModel):
         """The results line, without indentation."""
         counts = [f"{self.n_scored} scored"]
         if self.n_not_judged:
-            counts.append(f"{self.n_not_judged} not judged, as the cost cap had too little left for their judging")
+            counts.append(f"{self.n_not_judged} not judged, as {_set_aside_by_the_cap('their')}")
         if self.n_candidate_failed:
             counts.append(f"{self.n_candidate_failed} failed by the candidate")
         if self.n_excluded or self._judged_in_play:
@@ -1382,6 +1389,9 @@ class EvalSummary(BaseModel):
     def render(self) -> str:
         """The summary as a few lines of text for a terminal: the served lines, in order, indented.
 
+        A run that did not complete (failed, cancelled, cost-capped, still running) prints its readings under a line
+        saying they cover only the results recorded before it stopped.
+
         The results line counts the failures and the rig's exclusions only when there are some, or a judge is in
         play; the spend-cap line prints only when a cap bounded the run, a judge ran, or any role reported
         spend — a first run of a free function is not handed the vocabulary of a rig it does not have.
@@ -1391,6 +1401,10 @@ class EvalSummary(BaseModel):
         lines = [self.headline, f"  {self.results_text}"]  # one line: the results line is counts
         # an operator's reason for a cancel is their own words, and can run over lines
         lines += [f"  {one_line(line)}" for line in (self.stopped_text, self.spend_cap_text) if line is not None]
+        # a run that did not finish read only the cells it finished: the lines below say so, once, in the one wording
+        if (short := stopped_short([self.ending])) is not None:
+            covers = short.covers(self.n_results)
+            lines.append(f"  {covers[0].upper()}{covers[1:]}")
         # one line: a measure's line is its declared name and its figures (_measure_line)
         lines += [f"  {measure.text}" for measure in self.measure_lines if measure.state != "not_carried"]
         if self.confusion:
