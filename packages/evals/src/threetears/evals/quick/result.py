@@ -86,7 +86,7 @@ from threetears.evals.analysis.bundle.comparisons import (
     undo_lowering_ignored,
 )
 from threetears.evals.quick.continuation import MEMORY_WHERE, UNKEPT_SENTENCE
-from threetears.evals.analysis.bundle.trials import pass_count, trial_order
+from threetears.evals.analysis.bundle.trials import trial_order
 from threetears.evals.analysis.cells import cell_ref
 from threetears.evals.analysis.confusion import confusion_matrix, label_statistics
 from threetears.evals.analysis.run_ending import stopped_short
@@ -107,7 +107,7 @@ from threetears.evals.analysis.report.blocks import DisclosureBlock
 from threetears.evals.analysis.report.aspect.contrasts import aspect_verdict, contrast_rows, report_cell_labels
 from threetears.evals.analysis.report.build import build_code_only_report_in_forms
 from threetears.evals.analysis.report.campaign.provenance import calibration_sentences
-from threetears.evals.analysis.report.verdict import VerdictLine, claim_caveat_lines
+from threetears.evals.analysis.report.verdict import NOTHING_GRADED, VerdictLine, answered_nothing, claim_caveat_lines
 from threetears.evals.analysis.style import UNDO_LOWERING_IGNORED_SENTENCE, arm_display_name, arm_name
 from threetears.evals.analysis.report.words import campaign_arm_tags, judged_heading, stratum_names
 from threetears.evals.quick.graders import UNUSABLE_ANSWER, expected_label, predicted_label
@@ -736,7 +736,7 @@ class Result:
             # No answer was graded, so no measure has a figure: each reads none, for the one reason, never 0%; those
             # some result carries first, the rest where the line counting them would stand, as the full print has them.
             return [
-                f"{self._unscored_name(measure.name)}: {_NOTHING_GRADED}"
+                f"{self._unscored_name(measure.name)}: {NOTHING_GRADED}"
                 for measure in sorted(summary.measure_lines, key=lambda measure: measure.state == "not_carried")
                 if measure.name != CONFUSION_CELL_MEASURE
             ]
@@ -775,8 +775,8 @@ class Result:
         percent with its count of trials; each label's precision and recall in percent with their intervals; a judged
         dimension as the quiet print says it; every amount of spend in the form of its set, a total as the page's test
         cost. Every other line is the summary's own. Where the arm graded no answer (:meth:`_answered_nothing`), every
-        measure reads :data:`_NOTHING_GRADED`, as the quiet print says it, and no label's precision or recall is
-        printed."""
+        measure reads :data:`~threetears.evals.analysis.report.verdict.NOTHING_GRADED`, as the quiet print says it, and
+        no label's precision or recall is printed."""
         nothing = self._answered_nothing(arm)
         said: dict[str, str] = {}
         said.update(
@@ -803,10 +803,10 @@ class Result:
             if body in dropped:
                 continue
             if nothing and body == summary.uncarried_text:
-                lines += [f"{indent}{self._unscored_name(name)}: {_NOTHING_GRADED}" for name in uncarried]
+                lines += [f"{indent}{self._unscored_name(name)}: {NOTHING_GRADED}" for name in uncarried]
                 continue
             if nothing and (measured := _FULL_MEASURE.fullmatch(body)) is not None:
-                body = f"{self._unscored_name(measured['name'])}: {_NOTHING_GRADED}"
+                body = f"{self._unscored_name(measured['name'])}: {NOTHING_GRADED}"
             elif body in said:
                 body = said[body]
             elif (measured := _FULL_MEASURE.fullmatch(body)) is not None:
@@ -832,20 +832,17 @@ class Result:
 
     def _answered_nothing(self, arm: str) -> bool:
         """Whether ``arm``'s runner failed every graded trial without answering, so no grader read an answer of its:
-        the one decision the first line says it by (``... so no answer was graded``,
-        :attr:`~threetears.evals.analysis.bundle.trials.PassCount.none_answered`), which every measure line of the arm
-        then reads none by, never 0%."""
+        the one decision the first line says it by (``... so no answer was graded``), and the page's tables, contrasts
+        and scorecard read (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`), which every measure
+        line of the arm then reads none by, never 0%."""
         board = self._board(arm)
-        return board is not None and pass_count(self.report.bundle, board).none_answered
+        return board is not None and board.variant_key in answered_nothing(self.report.bundle)
 
     def _graded_nothing(self, arm: str) -> bool:
         """Whether no answer of ``arm``'s was graded: its runner raised on every graded trial
         (:meth:`_answered_nothing`), or no trial of its was graded at all (each lost to the test setup, or none ran)."""
         board = self._board(arm)
-        if board is None:
-            return True
-        count = pass_count(self.report.bundle, board)
-        return count.graded == count.candidate_failed
+        return board is None or board.usable == 0 or self._answered_nothing(arm)
 
     def _board(self, arm: str) -> ArmScoreboard | None:
         """``arm``'s row in the bundle's scoreboard, its census; None where it ran no trial the bundle holds."""
@@ -1327,10 +1324,6 @@ def _refuse_an_unknown_arm(arms: Mapping[str, Any], arm: str) -> None:
     if arm not in arms:
         raise ValueError(f"{arm!r} names no arm; the arms are {', '.join(map(repr, arms))}")
 
-
-#: What a measure of an arm that graded no answer reads, in place of a figure (:meth:`Result._answered_nothing`): a rate
-#: over no answer is no rate, so every measure of it, carried or not, reads this one way, never 0%.
-_NOTHING_GRADED = "none (no answer was graded)"
 
 #: A measure's line as the summary writes it: its mean, its count, its range, anything left out, and what follows.
 _MEASURE_LINE = re.compile(

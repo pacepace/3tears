@@ -105,6 +105,7 @@ from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count, r
 from threetears.evals.analysis.cells import unread_arms
 from threetears.evals.analysis.report.verdict import (
     VerdictLine,
+    answered_nothing,
     arms_tie_on_pass_rate,
     interval_words,
     not_graded_words,
@@ -1105,7 +1106,8 @@ def _reconciled_lines(
     comparison was drawn by (``FamilyComparison.interval_basis``: a rate's bounded one, another reading's t interval
     unless its values have no spread) corrected as its aspect's family says: a bundle's family is always
     Holm-corrected (``ComparisonFamily.correction``), so the page line says corrected. A contrast reading a drop past
-    zero where the row reads none past the margin is said too, with the margin. An untested contrast reads nothing."""
+    zero where the row reads none past the margin is said too, with the margin. An untested contrast reads nothing, nor
+    does one against an arm that answered nothing."""
     control = readings.control
     if control is None:
         return []
@@ -1114,7 +1116,8 @@ def _reconciled_lines(
         _, level = _shown_interval(row)
         bundle = reports[row.aspect].bundle
         rate = rates.of(row)
-        if level is None or rate is None or rate.samples is None:
+        if level is None or rate is None or rate.samples is None or {row.arm, control} & answered_nothing(bundle):
+            # An arm that answered nothing has no contrast tested to reconcile (its verdict says why).
             continue
         for comparison, _ in _contrasts(bundle, control, row.arm):
             if comparison.verdict not in _CONTRAST_WORDS or comparison.case_values is None:

@@ -865,7 +865,7 @@ def verdict_line(
         return VerdictLine(rule="too_small", text=lead + failed + ungraded)
     # An arm that failed every case without answering is compared with nothing (:func:`_not_read`): no verdict on it,
     # or on any arm against it where it is the control, is said; its own sentence says what failed.
-    silent = _silent(bundle)
+    silent = answered_nothing(bundle)
     if silent:
         control = _control_of(bundle)
         verdicts = [
@@ -1131,10 +1131,10 @@ def _not_read(bundle: AnalysisContextBundle) -> list[str]:
     """The arms not read against the control, in the scoreboard's order
     (:func:`~threetears.evals.analysis.cells.unread_arms`, the one question every arm-level reader asks): one of the
     two is split on a coordinate of its identity, or the two share no test setup; or one of the two failed every case
-    without answering (:func:`_silent`), so there is nothing of it to compare."""
+    without answering (:func:`answered_nothing`), so there is nothing of it to compare."""
     control = _control_of(bundle)
     moved = definitions_moved(bundle)
-    silent = _silent(bundle)
+    silent = answered_nothing(bundle)
     return [
         board.variant_key
         for board in bundle.scoreboard
@@ -1147,10 +1147,17 @@ def _not_read(bundle: AnalysisContextBundle) -> list[str]:
     ]
 
 
-def _silent(bundle: AnalysisContextBundle) -> set[str]:
-    """The arms whose candidate failed every graded trial without answering (``PassCount.none_answered``): no grader
-    read an answer of theirs, so nothing is compared with them."""
-    return {board.variant_key for board in bundle.scoreboard if pass_count(bundle, board).none_answered}
+def answered_nothing(bundle: AnalysisContextBundle) -> frozenset[str]:
+    """The arms whose candidate failed every graded trial without answering (``PassCount.none_answered``), by variant
+    key: no grader read an answer of theirs, so nothing is compared with them, no contrast against them is tested, and
+    every reading of theirs reads :data:`NOTHING_GRADED`, never 0%. The one decision the first line, the page's
+    contrasts and readings tables, the scorecard and the quick print's exit code all read."""
+    return frozenset(board.variant_key for board in bundle.scoreboard if pass_count(bundle, board).none_answered)
+
+
+#: What a reading of an arm that graded no answer (:func:`answered_nothing`) says in place of its figure, on the console
+#: and on every table of the page alike: a rate over no graded answer is not 0%.
+NOTHING_GRADED: Final = "none (no answer was graded)"
 
 
 def _read_against_control(bundle: AnalysisContextBundle) -> list[str]:
@@ -1207,9 +1214,9 @@ def _not_compared(bundle: AnalysisContextBundle, arm: Callable[[str], str], key:
 def _not_compared_sentences(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str:
     """`` next is not compared with pinned: ...`` — one sentence per arm not read against the control
     (:func:`_not_compared`); empty where every arm is. An arm that failed every case without answering
-    (:func:`_silent`) says that once, by name, and that nothing is compared with it, in place of a sentence for each
-    arm it leaves uncompared."""
-    silent = _silent(bundle)
+    (:func:`answered_nothing`) says that once, by name, and that nothing is compared with it, in place of a sentence for
+    each arm it leaves uncompared."""
+    silent = answered_nothing(bundle)
     said = "".join(
         f" {passed_clause(arm(board.variant_key), pass_count(bundle, board))}. Nothing is compared with "
         f"{arm(board.variant_key)}."
@@ -1464,11 +1471,12 @@ def _separated(bundle: AnalysisContextBundle, arm: Callable[[str], str], *, aske
     ``v2 better than v1 on <reading>``, a lower-is-better reading's better end in brackets after it. ``asked`` reads
     only the question's family; otherwise every family."""
     said = []
+    silent = answered_nothing(bundle)
     for family in bundle.multiple_comparisons.families:
         if asked and family.aspect is None:
             continue
         for comparison in family.comparisons:
-            if {comparison.contrast.variant_key, comparison.control.variant_key} & _silent(bundle):
+            if {comparison.contrast.variant_key, comparison.control.variant_key} & silent:
                 continue  # an arm that answered nothing is compared with nothing (:func:`_not_read`)
             if comparison.verdict in _DIRECTIONAL:
                 heading = bundle.measure_catalog.get(comparison.name)
