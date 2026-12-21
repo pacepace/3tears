@@ -951,7 +951,7 @@ The action catalogue: every eval action, declared once, for any transport to mou
   <br>`definition_drift_actions(corpus: Callable[[str], SeedCorpus], *, seeded_digests: Callable[[str], Mapping[str, str]] | None = None) -> tuple[Action, Action]`
 - **`eval_catalogue`** · *host contract* · function · The engine's catalogue, the analyst's actions after the engine's, and the host's own after both.
   <br>`eval_catalogue(host_actions: tuple[Action, ...] = ()) -> ActionCatalogue`
-- **`render_jobs_started`** · *host contract* · function · What a start returned: each job, and how to poll it.
+- **`render_jobs_started`** · *host contract* · function · What a start returned: each job, what starting it told the caller beside it, and how to poll it.
   <br>`render_jobs_started(started: JobsStarted) -> str`
 - **`standard_tools`** · *host contract* · function · The two tools a host mounts by default: `<prefix>` and `<prefix>_admin`.
   <br>`standard_tools(prefix: str = 'evals') -> tuple[ToolSpec, ToolSpec]`
