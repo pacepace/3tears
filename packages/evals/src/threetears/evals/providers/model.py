@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import ssl
 import string
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -586,7 +587,7 @@ class _Live:
         failed with a 5xx status that is no decline, or whose connection was never made, is sent again too, up to that
         many attempts in all: nothing came back, so nothing was billed. A gateway's timeout (504, 524) is not: the
         provider may still have served it. A first send whose connection broke before any response began
-        (``httpx.RemoteProtocolError`` out of sending it: "Server disconnected without sending a response") is sent
+        (``httpx.RemoteProtocolError`` or an ``ssl.SSLError`` out of sending it: "Server disconnected without sending a response", a TLS read error) is sent
         again once, whatever ``failure_attempts`` is: a completion request changes nothing but what it bills, so one
         resend costs at most a second call, and the drop, with its own text, is named among what the resend followed,
         since the provider may have served the first and billed it. The first send is read streamed so that a
@@ -609,7 +610,7 @@ class _Live:
         # The answer the next resend follows, re-read if that resend brings none; or the first send that brought none:
         # a connection never made, or one the server dropped with no response.
         previous: httpx.Response | None = None
-        unsent: httpx.ConnectError | httpx.ConnectTimeout | httpx.RemoteProtocolError | None = None
+        unsent: httpx.ConnectError | httpx.ConnectTimeout | httpx.RemoteProtocolError | ssl.SSLError | None = None
         while True:
             if made == 0:
                 # Sent streamed, so a failure before the response began is told apart from one while its body was
@@ -623,8 +624,9 @@ class _Live:
                         raise
                     # NOSILENT: the request never reached the provider; it is sent again below, or raised there.
                     response, unsent = None, never
-                except httpx.RemoteProtocolError as dropped:
-                    # NOSILENT: the connection broke before any response began; sent again once below, or raised there.
+                except (httpx.RemoteProtocolError, ssl.SSLError) as dropped:
+                    # NOSILENT: the connection broke before any response began (a TLS read error escapes httpx as
+                    # itself); sent again once below, or raised there.
                     response, unsent = None, dropped
                 else:
                     try:
@@ -655,12 +657,12 @@ class _Live:
             if response is None:
                 assert unsent is not None
                 failed += 1
-                dropped_once = isinstance(unsent, httpx.RemoteProtocolError)
+                dropped_once = isinstance(unsent, httpx.RemoteProtocolError | ssl.SSLError)
                 if failed >= failure_attempts and not dropped_once:
                     raise unsent
                 after, wait = (
                     (
-                        f"{_DROPPED_BEFORE_RESPONSE} (RemoteProtocolError: {unsent}), so the provider may have served "
+                        f"{_DROPPED_BEFORE_RESPONSE} ({type(unsent).__name__}: {unsent}), so the provider may have served "
                         "and billed the call"
                         if dropped_once
                         else f"the connection was never made ({type(unsent).__name__})"
@@ -741,7 +743,7 @@ class _Live:
                 raise
             # NOSILENT: the resend ran past the call's time bound; the caller logs it and raises the decline before it.
             return None, cut
-        except httpx.TransportError as lost:
+        except (httpx.TransportError, ssl.SSLError) as lost:
             # NOSILENT: the resend was lost on the way; the caller logs it and raises the decline before it, chained.
             return None, lost
 
@@ -974,7 +976,7 @@ class Model:
     connection was never made, is sent again too, two attempts in all by default
     (``DeclinedRetry.turn_failure_attempts``), within the same bound: no completion came back, so nothing was billed,
     and the reply names what each resend followed (``TurnReply.resent_after``). A call or a turn whose first send's
-    connection broke before any response began (``httpx.RemoteProtocolError``) is sent again once, after the same wait;
+    connection broke before any response began (``httpx.RemoteProtocolError``, ``ssl.SSLError``) is sent again once, after the same wait;
     one cut short while its body was read was served and is raised, never resent. The
     request changes nothing but what it bills, and the provider may have served and billed the first: a WARNING logs it,
     a turn's reply names it, and a completion names it (``Completion.resent_after``) and counts it
