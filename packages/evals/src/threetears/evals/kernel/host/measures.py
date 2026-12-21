@@ -72,7 +72,7 @@ MeasureRereader = Callable[[MeasureRereadRequest], "Mapping[str, bool | float | 
 
 @dataclass(frozen=True, slots=True)
 class ClaimRecutRequest:
-    """PROVISIONAL. One stored cell a re-measure asks the host to cut again, because its claim evidence was cut under a
+    """One stored cell a re-measure asks the host to cut again, because its claim evidence was cut under a
     cut the host no longer declares current (:attr:`~threetears.evals.kernel.host.profile.HostProfile.claim_cuts`).
 
     :ivar run: The cell's run, as stored.
@@ -86,7 +86,7 @@ class ClaimRecutRequest:
     trace: EvalTrace
 
 
-#: PROVISIONAL. Cut a stored cell's claim evidence again under one of the host's current cuts, from what its trace
+#: Cut a stored cell's claim evidence again under one of the host's current cuts, from what its trace
 #: stores and nothing else. Host code the engine calls from a re-measure (``threetears.evals.run.remeasure_run``). It
 #: answers the cell's :class:`~threetears.evals.schema.ClaimEvidence` under the new cut, named in its ``segmentation``:
 #: the same segments, in the same order, with the same text, documents and session record, and only each segment's

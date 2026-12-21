@@ -30,6 +30,7 @@ from threetears.evals.actions import MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis.report.blocks import TableBlock
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.service import assemble_campaign_bundle, campaign_report
+from threetears.evals.analysis.style import printed_arm_labels
 from threetears.evals.kernel import ArmDisposition, EvalCampaign
 from threetears.evals.kernel.errors import ConflictError, ValidationFailedError
 from threetears.evals.ops.analysis import CampaignChanges, campaign_disposition, campaign_update
@@ -425,3 +426,46 @@ def test_a_stored_campaign_holding_two_dispositions_on_one_arm_is_refused() -> N
 
     with pytest.raises(ValueError, match="carry more than one disposition"):
         EvalCampaign.model_validate(document)
+
+
+# --- an arm named from the page; the reply is the arm's own ---------------------------------------------------------
+
+
+async def test_an_arm_is_named_by_the_label_its_page_prints_and_a_refusal_lists_what_is_accepted() -> None:
+    fixture = off_loop(ops_fixture)
+    host = _host(fixture)
+    campaign_id = fixture.campaign.id
+    bundle = off_loop(assemble_campaign_bundle, host.eval_host, campaign_id, TOYHOST_SCOPE)
+    arm = bundle.arms[0]
+    printed = printed_arm_labels(bundle)[arm.variant_key]
+
+    refused = await _dispose(host, campaign_id, "nobody", "stopped")
+    assert refused.is_error
+    assert f"{printed!r} = {arm.variant_key}" in refused.text, refused.text
+
+    done = await _dispose(host, campaign_id, printed, "advanced")
+    assert not done.is_error, done.text
+    assert [each.variant_key for each in _stored(host, campaign_id).dispositions] == [arm.variant_key]
+
+
+async def test_the_reply_is_the_disposition_recorded_for_the_arm_not_the_last_one_held() -> None:
+    fixture = off_loop(ops_fixture)
+    host = _host(fixture)
+    campaign_id = fixture.campaign.id
+    first, second = _arm_labels(host, campaign_id)
+    await _dispose(host, campaign_id, second, "stopped", disposition_reason="Other arm, held last.")
+    stored = _stored(host, campaign_id)
+    # Another writer's record of the second arm lands after ours: a reply taken by position would name it.
+    real = host.eval_host.storage.load_campaign
+
+    def late(campaign_id_: str, scope_id: str) -> EvalCampaign | None:
+        campaign = real(campaign_id_, scope_id)
+        if campaign is None or len(campaign.dispositions) != 2:
+            return campaign
+        return campaign.model_copy(update={"dispositions": list(reversed(campaign.dispositions))})
+
+    host.eval_host.storage.load_campaign = late  # type: ignore[method-assign]
+    outcome = await _dispose(host, campaign_id, first, "advanced")
+    assert not outcome.is_error, outcome.text
+    assert first in outcome.text and "advanced" in outcome.text, outcome.text
+    assert stored.dispositions[0].arm == second
