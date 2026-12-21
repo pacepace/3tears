@@ -949,3 +949,10 @@ answer graded; that test changes with the rule.
 the disposition the call recorded, not the last one the campaign holds), which rode chunk 04 with #1501 outside the
 approved waves, stays in the merge into evals/main, the owner: "Yep keep". Part 2 (conditional writes across
 processes) stays open.
+
+**2026-12-21 (the burn-down's review runs past the version checks, under the 2026-12-18 ruling).** Applied, not asked
+again: the owner's 2026-12-18 ruling ("Yes those fails are normal... please continue", recorded on
+evals/claims-nominate-1587) covers `test_the_workspace_declares_an_honest_version` and
+`test_the_check_reads_the_ledger_the_caller_gate_reads` until the evals line takes v0.98.0. Both fail on merge-base
+a70ca5345 too; the whole run of 38e590f17 (2026-12-21T14:45Z) is 74,742 passed and those two failed. The
+verify-resolutions review runs with `--force` under it; any other red still stops the merge.
