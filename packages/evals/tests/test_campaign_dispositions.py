@@ -458,8 +458,8 @@ async def test_the_reply_is_the_disposition_recorded_for_the_arm_not_the_last_on
     # Another writer's record of the second arm lands after ours: a reply taken by position would name it.
     real = host.eval_host.storage.load_campaign
 
-    def late(campaign_id_: str, scope_id: str) -> EvalCampaign | None:
-        campaign = real(campaign_id_, scope_id)
+    def late(campaign_id: str, scope_id: str) -> EvalCampaign | None:
+        campaign = real(campaign_id, scope_id)
         if campaign is None or len(campaign.dispositions) != 2:
             return campaign
         return campaign.model_copy(update={"dispositions": list(reversed(campaign.dispositions))})
