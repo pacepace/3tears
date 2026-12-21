@@ -66,6 +66,7 @@ from threetears.evals.kernel.campaign import CampaignDeclaration, EvalAnalysisAt
 from threetears.evals.kernel.campaign_writes import serialized_campaign_write
 from threetears.evals.kernel.declaration import (
     ArmDisposition,
+    CampaignArm,
     CampaignCall,
     Disposition,
     OverriddenBar,
@@ -93,7 +94,7 @@ from threetears.evals.kernel.remedies import (
     FIND_CAMPAIGN,
     FIND_RUN,
 )
-from threetears.evals.analysis.style import declared_arm_names
+from threetears.evals.analysis.style import declared_arm_names, printed_arm_labels
 
 if TYPE_CHECKING:
     from threetears.evals.kernel.storage import EvalStorage
@@ -1494,14 +1495,7 @@ def record_campaign_call(
             f"campaign {campaign_id} measures one arm, so there is nothing to decide between and no call to record",
             remedy="read its measures on its page (report_read); gather another arm's runs to make it a choice",
         )
-    decided = next((each for each in bundle.arms if each.variant_key == arm), None) or next(
-        (each for each in bundle.arms if each.label == arm), None
-    )
-    if decided is None:
-        raise ValidationFailedError(
-            f"campaign {campaign_id} has no arm {arm!r}",
-            remedy=f"name one of its arms by label or variant key: {[each.label for each in bundle.arms]}",
-        )
+    decided = _named_arm(bundle, campaign_id, arm)
     keys = {decided.variant_key, *resolve_control_arm(decided).variant_keys}
     broken = {status.floor for status in readings.broken_floors() if status.arm in keys}
     missed = {(status.aspect, status.measure) for status in readings.missed_bars() if status.arm in keys}
@@ -1578,6 +1572,27 @@ def _decision_bundle(host: EvalHost, campaign: EvalCampaign, analysis_id: str | 
         raise ValidationFailedError.refusing(unread) from unread
 
 
+def _named_arm(bundle: CampaignBundle, campaign_id: str, arm: str) -> CampaignArm:
+    """The arm a caller names: by variant key, by the label its page prints, or by the label it is stored under.
+
+    :raises ValidationFailedError: The arm is none of the campaign's; the remedy lists each arm's printed label beside
+        its variant key.
+    """
+    printed = printed_arm_labels(bundle)
+    decided = (
+        next((each for each in bundle.arms if each.variant_key == arm), None)
+        or next((each for each in bundle.arms if printed.get(each.variant_key) == arm), None)
+        or next((each for each in bundle.arms if each.label == arm), None)
+    )
+    if decided is None:
+        raise ValidationFailedError(
+            f"campaign {campaign_id} has no arm {arm!r}",
+            remedy="name one of its arms by the label its page shows or by its variant key: "
+            + "; ".join(f"{printed.get(each.variant_key, each.label)!r} = {each.variant_key}" for each in bundle.arms),
+        )
+    return decided
+
+
 def record_arm_disposition(
     host: EvalHost,
     campaign_id: str,
@@ -1605,7 +1620,7 @@ def record_arm_disposition(
     :param host: The host: where the campaign's runs, results and analyses are read, and its vocabulary.
     :param campaign_id: The campaign.
     :param scope_id: The scope it lives in.
-    :param arm: The arm, by the label its page shows it under or by its variant key.
+    :param arm: The arm, by the label its page prints for it, by the label it is stored under, or by its variant key.
     :param disposition: ``advanced``, ``not_advanced`` or ``stopped``.
     :param reason: Why, in the decider's words; required.
     :param decided_by: Who decided, as the recording surface knows them.
@@ -1626,14 +1641,7 @@ def record_arm_disposition(
     _refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="disposition")
     campaign = _load_campaign(host.storage, campaign_id, scope_id)
     bundle = _decision_bundle(host, campaign, analysis_id)
-    decided = next((each for each in bundle.arms if each.variant_key == arm), None) or next(
-        (each for each in bundle.arms if each.label == arm), None
-    )
-    if decided is None:
-        raise ValidationFailedError(
-            f"campaign {campaign_id} has no arm {arm!r}",
-            remedy=f"name one of its arms by label or variant key: {[each.label for each in bundle.arms]}",
-        )
+    decided = _named_arm(bundle, campaign_id, arm)
     try:
         recorded = ArmDisposition(
             arm=decided.label,
