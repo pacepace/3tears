@@ -938,3 +938,9 @@ numbers and exit codes (#1214, #1239, #1240, #1210, #1213, #1499, #1258, #1221, 
 fixes. Asked (1) to close the six done issues and comment on the rest, (2) to build Waves 1 and 2 on branches off
 evals/main with parallel builders on a cheaper model, merged into evals/main by us, and (3) whether #1446 promotes
 `ClaimRecutRequest` and `ClaimRecutter` from provisional to host-contract, the owner: "Yes to all please".
+
+**2026-12-21 (an arm that answered nothing exits 1).** Asked whether a comparison in which one arm answered nothing
+(its runner raised on every case) should exit 1 rather than 0, which an earlier contract test
+(`test_the_file_door_exits_1_only_where_no_arm_had_an_answer_graded`) pinned and #1239 left open (0 or 1), since #1209
+item 5 names exit 0 there a CI trap, the owner: "Yes 1". Exit 1 now means a run did not complete or an arm had no
+answer graded; that test changes with the rule.

@@ -356,7 +356,7 @@ process, so helpers in two rung directories need distinct names.
 | Code | Meaning |
 |---|---|
 | 0 | Every run completed and no gate failed |
-| 1 | A run did not complete, or no arm had an answer graded |
+| 1 | A run did not complete, or an arm had no answer graded |
 | 2 | Refused before it ran: the file, or what it declares |
 | 3 | An error nothing anticipated, its traceback printed |
 | 4 | A comparison's gate or a bar failed, saying why |

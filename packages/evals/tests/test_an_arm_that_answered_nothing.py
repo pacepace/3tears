@@ -25,7 +25,7 @@ import pytest
 from threetears.evals import Eval, Result
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
 from threetears.evals.kernel.host.bars import Bar, BarRegistry
-from threetears.evals.quick import EXIT_GATE_FAILED, EXIT_OK, as_host
+from threetears.evals.quick import EXIT_GATE_FAILED, EXIT_OK, EXIT_RUN_DID_NOT_COMPLETE, as_host
 from threetears.evals.quick.files import main
 
 NOTHING_GRADED = "none (no answer was graded)"
@@ -70,9 +70,10 @@ async def test_a_contrast_against_an_arm_that_raised_on_every_case_is_not_tested
         assert verdict.words == f"not tested ({verdict.reason_detail})"
         # Nothing was compared, so no figure of a test is stated.
         assert (verdict.delta, verdict.interval, verdict.p_adjusted) == (None, None, None)
-    # A raise stored as a miss read as a real drop failed the gate and exited 4; nothing is compared now.
+    # A raise stored as a miss read as a real drop failed the gate and exited 4; nothing is compared now. An arm that
+    # measured nothing still leaves the run undone, so it exits 1 and never reads as a success.
     assert not result.gate().failed
-    assert result.exit_code() == EXIT_OK
+    assert result.exit_code() == EXIT_RUN_DID_NOT_COMPLETE
     assert result.why_failed() is None
 
 

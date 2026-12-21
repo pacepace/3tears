@@ -979,19 +979,19 @@ class Result:
 
     def exit_code(self) -> int:
         """What a command line exits with for this result: 0 when every run completed and no gate failed, 1 when a run
-        did not complete or no arm had an answer graded, 4 when a gate failed.
+        did not complete or an arm had no answer graded, 4 when a gate failed.
 
-        A run in which no trial was graded on any arm (every runner raised on every case, or every trial was lost to
-        the test setup) measured nothing, so it has not done its job: 1, its first line the reason. An arm with some
-        answers graded, or a comparison with one arm that answered nothing, keeps its code: a contrast against that arm
-        is not tested, so it fails no gate. A comparison is gated on its verdicts (:meth:`gate`, the default outcomes).
+        An arm in which no trial was graded (its runner raised on every case, or every trial was lost to the test
+        setup) measured nothing, so the run has not done its job: 1, its first line the reason, whether or not another
+        arm answered, so a candidate that failed on every case never exits 0. A contrast against that arm is not
+        tested, so it fails no gate. A comparison is gated on its verdicts (:meth:`gate`, the default outcomes).
         One arm has no control to compare with, so it is gated on the bars registered for it alone: a bar it misses
         exits 4. With no bar, one arm is not gated: a run with failed cases, or with cases not graded, exits 0, and its
         first line counts both (``passed 7 of 10 cases; 3 were not graded``), as the file door's ``--help`` says.
         """
         if any(summary.status != "completed" for summary in self.arms.values()):
             return 1
-        if all(self._graded_nothing(arm) for arm in self.arms):
+        if any(self._graded_nothing(arm) for arm in self.arms):
             return 1
         if self.report.verdicts and self._exit_gate().failed:
             return 4
