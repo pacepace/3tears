@@ -10,13 +10,16 @@ write did not change its instant, so a respelling never moves a column token.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import pytest
 
 pa = pytest.importorskip("pyarrow")
 
-from threetears.core.arrow_keys import held_spellings, instants_respelled  # noqa: E402
+from threetears.core.arrow_keys import held_spellings, instants_respelled, zoned_instant_texts  # noqa: E402
+
+pc = pytest.importorskip("pyarrow.compute")
 
 #: one instant as each path spells it: a warehouse export, the rail, an offset, the one spelling, Postgres' text
 _SPELLINGS = (
@@ -94,3 +97,27 @@ def test_a_held_rows_unchanged_instant_keeps_its_held_text() -> None:
 def test_held_spellings_needs_one_held_row_a_written_row() -> None:
     written = _rows([_ONE])
     assert held_spellings(written, _rows(["2026-11-03T23:59:00", "x"]), {"data_time"}) is written
+
+
+#: instants at the edges of the spelling: the first year, a year of three digits, the microsecond before the epoch,
+#: a whole second, a fraction, the last microsecond Postgres takes
+_EDGES = (
+    "0001-01-01T00:00:00+00:00",
+    "0999-06-15T12:30:45.123456+00:00",
+    "1969-12-31T23:59:59.999999+00:00",
+    "2026-11-03T23:59:00+00:00",
+    "2026-11-03T23:59:00.000001+00:00",
+    "9999-12-31T23:59:59.999999+00:00",
+)
+
+
+@pytest.mark.parametrize(("unit", "zone"), [("s", "UTC"), ("ms", "UTC"), ("us", "UTC"), ("us", "Asia/Kolkata")])
+def test_an_instant_is_spelled_as_strftime_spelled_it(unit: str, zone: str) -> None:
+    """the cast that spells an instant writes, value for value, what ``pc.strftime`` wrote before it (2026-12-20):
+    the stored text of every row already held must not move."""
+    instants = pa.array([*(datetime.fromisoformat(edge) for edge in _EDGES), None], pa.timestamp("us", tz="UTC"))
+    values = pc.cast(instants, pa.timestamp(unit, tz="UTC"), safe=False).cast(pa.timestamp(unit, tz=zone))
+    oracle = pc.strftime(pc.cast(values, pa.timestamp("us", tz="UTC")), format="%Y-%m-%dT%H:%M:%S+00:00")
+    assert zoned_instant_texts(values).to_pylist() == oracle.to_pylist()
+    texts = _rows(oracle.to_pylist())
+    assert instants_respelled(texts, ["data_time"]).column("data_time").to_pylist() == oracle.to_pylist()

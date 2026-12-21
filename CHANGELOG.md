@@ -18,6 +18,17 @@ Nothing for a consumer to do.
   which therefore published nothing); its work grows with the change's keys. v0.100.0 was tagged and never released:
   0.100.1 is the first release of the 0.100 line.
 
+### core: an instant's text is spelled by a cast, never by Arrow's strftime
+
+**Fixed.** Every place 3tears writes an instant or a timestamp key as text (a stored instant, a respelled
+`timestamptz` column, a held key's hash text, the copy rail's text, a volume full's comparer) spells it with one cast
+in `threetears.core.arrow_keys`, the same text `pc.strftime` wrote, value for value. Nothing for a consumer to do: no
+stored text, key hash or file changes.
+
+- core: Arrow's `strftime` took 4.5 ms a call in a fork-server worker on macOS against 0.2 ms inline (Linux 0.3 ms
+  either way), so a 382-row delta file took 12 ms in a worker against 3 ms and a reports page write failed its 2x bar
+  on every Mac; the cast takes 0.04 ms in a worker. An enforcement test refuses a `strftime` in any source.
+
 ### core: the virtual-time test loop answers thread work in the order it was asked
 
 **Changed.** `threetears.core.testing.VirtualTimeLoop` answers `asyncio.to_thread` and default-executor work on its next
