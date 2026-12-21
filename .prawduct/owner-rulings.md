@@ -1017,7 +1017,8 @@ and the tag.
 estimate's spend mode and the search ceiling upstream (#1618, then a pin move) or in the host only: "Yes upstream fix"
 (recorded in Discodon's `.prawduct/owner-rulings.md`, 2026-12-21, "Chunk 03 of the search budget"). Relayed by the
 Discodon session, whose reading this is, not the owner's words: it covers #1618's two additive changes and a Discodon
-tag on `integrate/discodon-search-extract` that is `.33` plus them, under the same bounds as the `.33` ruling. It does
+tag on `integrate/discodon-search-extract` that is `.33` plus them, under the same bounds as the owner's ruling for `.33` (recorded in Discodon's `.prawduct/owner-rulings.md`, not here:
+that tag carried named changes only, and nothing else rode along). It does
 not cover other commits riding along, a move onto `evals/main`, or #1615 (a resumed run's mode), which goes back to the
 owner first if it must share the mechanism. Building it also passes the sweep's own mode to its per-arm quote: a sweep
 quotes its arms through the same `quote_launch`, so that call is part of the change, not a separate one.
