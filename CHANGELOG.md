@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: an estimate plans and prices under the launch's spend mode, and says what the kind disclosed
+
+**Fixed** (#1618). A kind planning or pricing an estimate's arms read `launch_group.spend_mode` as `apparatus`
+whatever launch was being estimated, and what it disclosed on the group reached no one. A host that refuses or reports
+on a launch by its mode can now do it where the kind plans and prices, for an estimate and a launch alike. Nothing a
+host must change.
+
+- `quote_launch` takes `spend_mode`, defaulting to `apparatus` as a launch does and refusing `monitoring` as a hand
+  launch does. The arms are planned and priced in a group carrying it. The `launch_estimate` action already took
+  `spend_mode` and now passes it on.
+- `LaunchQuote.notices` and `LaunchEstimate.notices` carry what planning and pricing the arms told the caller, in the
+  order told: what the kind disclosed (`LaunchGroup.disclose`), then each served-model check that could not be made.
+  A launch tells the same in `JobsStarted.notices`. Both also record `spend_mode`.
+- A sweep quotes each arm under the sweep's own mode before it creates anything, and its notices carry what each
+  arm's kind disclosed.
+
 ### evals: a search a port answered without searching bills no query unit
 
 **Changed.** A host's web search port can say it answered without a search. Nothing a host must change: a port that

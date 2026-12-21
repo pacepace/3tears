@@ -300,8 +300,8 @@ async def _refuse_what_any_arm_would_refuse(
     :param shared: What its arms share, as the sweep records it.
     :param arms: Its arms, as the sweep records them.
     :param scope_id: The scope it runs in.
-    :return: What quoting the arms told the caller beside refusing nothing: each served-model check that could not
-        be made, once, in arm order.
+    :return: What quoting the arms told the caller beside refusing nothing: what each arm's kind disclosed and each
+        served-model check that could not be made, once, in arm order.
     :raises ValidationFailedError: An arm's launch would be refused, named with its arm; the schedule is one latency
         cannot be read under; or it runs more arms at once than the host admits, or than one launch may start.
     :raises NotFoundError: The template, or the case set, is not in the scope.
@@ -348,7 +348,8 @@ async def _refuse_what_an_arm_would_refuse(
     """Quote one arm by the launch's own rule, from what the sweep records it launches with, and refuse it on any
     refusal, naming the arm.
 
-    :return: Each served-model check of the arm that could not be made, as its caller is told it.
+    :return: What quoting the arm told its caller beside its price (:attr:`~threetears.evals.run.LaunchQuote.notices`):
+        what its kind disclosed, then each served-model check that could not be made.
     :raises ValidationFailedError: The arm's launch would be refused.
     :raises NotFoundError: The template, or the case set, is not in the scope.
     """
@@ -368,6 +369,7 @@ async def _refuse_what_an_arm_would_refuse(
             scope_id=scope_id,
             cell_timeout_s=shared.cell_timeout_s,
             case_set=shared.case_set,
+            spend_mode=shared.spend_mode,
         )
     except ValidationFailedError as refused:
         raise ValidationFailedError(
@@ -378,13 +380,7 @@ async def _refuse_what_an_arm_would_refuse(
             f"arm {arm.label!r} would be refused: " + "; ".join(str(verdict.refusal) for verdict in refused_arms),
             remedy="; ".join(dict.fromkeys(str(verdict.remedy) for verdict in refused_arms)),
         )
-    return [
-        notice
-        for verdict in quote.arms
-        if verdict.plan is not None
-        for check in verdict.plan.served_checks
-        if (notice := check.skipped_notice()) is not None
-    ]
+    return list(quote.notices)
 
 
 async def sweep_launch(host: OpsHost, arguments: SweepArguments, scope_id: str, *, created_by: str) -> JobsStarted:
@@ -399,7 +395,8 @@ async def sweep_launch(host: OpsHost, arguments: SweepArguments, scope_id: str, 
     :param scope_id: The scope the template is read in and the runs and campaign live in.
     :param created_by: Who is starting it, recorded on the campaign.
     :return: The sweep's one job (``sweep:<sweep id>``), whose target is the campaign its runs join; polling it reports
-        the arms launched and finished. Its ``notices`` say each served-model check an arm's quote could not make.
+        the arms launched and finished. Its ``notices`` say what an arm's quote told beside its price: what its kind
+        disclosed, and each served-model check it could not make.
     :raises ValidationFailedError: An arm's launch would be refused, the sweep states spend mode ``monitoring``, a
         schedule latency cannot be read under, arms at once above the host's admission ceiling or its launch ceiling,
         or the campaign definition is refused.
@@ -560,8 +557,8 @@ async def sweep_resume(
     :param scope_id: Its scope.
     :param max_cost_usd: The cost cap every arm is taken up or launched under; ``None`` keeps each arm's own. Not
         part of the measurement: the sweep records it, and each holding records the cap it ran under.
-    :return: The sweep's one job (``sweep:<sweep id>``), whose target is its campaign. Its ``notices`` say each
-        served-model check an arm's take-up or quote could not make.
+    :return: The sweep's one job (``sweep:<sweep id>``), whose target is its campaign. Its ``notices`` say what an
+        arm's take-up or quote told beside it: what its kind disclosed, and each served-model check it could not make.
     :raises NotFoundError: There is no such sweep, or an arm's template is gone.
     :raises ValidationFailedError: The sweep cannot be taken up, it has no arm left to take up or launch, or an arm
         cannot be (every arm's refusal named).

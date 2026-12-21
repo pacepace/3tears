@@ -88,7 +88,7 @@ from threetears.evals.kernel.host.bars import pass_threshold_label
 
 from threetears.evals.kernel.metrics import describe_reported_measure, holds_host_measure, measure_title, reads_as_rate
 
-from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale, first_setup_settings
+from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale, SpendMode, first_setup_settings
 from threetears.evals.schema.store_port import GroupMeasure
 
 
@@ -662,6 +662,10 @@ class LaunchEstimate(EvalBaseModel):
     :ivar computed_at: When the estimate was made, the stamp a pivot's prediction carries.
     :ivar detectable_effect: What the launch could detect, per reading (:class:`DetectableEffects`); ``None`` on
         an estimate handed in without one.
+    :ivar spend_mode: What the estimated launch spends for, as its arms were planned and priced under it.
+    :ivar notices: What planning and pricing the arms told the caller beside the price, in the order told — what the
+        template's kind disclosed, then each served-model check that could not be made; the launch says the same in
+        its ``notices``.
     """
 
     template_id: str
@@ -677,6 +681,8 @@ class LaunchEstimate(EvalBaseModel):
     would_launch: bool
     computed_at: str
     detectable_effect: DetectableEffects | None = None
+    spend_mode: SpendMode = "apparatus"
+    notices: list[str] = Field(default_factory=list)
 
     def planned_costs(self, run_ids: Sequence[str] = ()) -> list[PlannedCost]:
         """Each priced arm as a cost pivot's plan: its model, its template, its observations and its prediction.
@@ -739,8 +745,8 @@ async def launch_estimate(
         ``None`` prices each at its plan, as the launch would.
     :return: The estimate.
     :raises NotFoundError: The template is not in the scope.
-    :raises ValidationFailedError: Any refusal the launch makes before pricing an arm, or an ``n_test_cases``
-        below one. The template's earlier runs past the read tier's budget refuse no estimate: the planning block
+    :raises ValidationFailedError: Any refusal the launch makes before pricing an arm (``monitoring`` stated as its
+        ``spend_mode`` among them), or an ``n_test_cases`` below one. The template's earlier runs past the read tier's budget refuse no estimate: the planning block
         says so in its ``cannot_estimate``, and the price is returned (:func:`detectable_effects` called directly
         refuses).
     """
@@ -761,6 +767,7 @@ async def launch_estimate(
         case_count=n_test_cases,
         cell_timeout_s=arguments.cell_timeout_s,
         case_set=arguments.case_set,
+        spend_mode=arguments.spend_mode,
     )
     arms = [_arm_estimate(arm, quote.k_runs, quote.n_variations) for arm in quote.arms]
     predicted = [arm.predicted_usd for arm in arms]
@@ -792,6 +799,8 @@ async def launch_estimate(
         would_launch=all(arm.outcome != "refused" for arm in arms),
         computed_at=datetime.now(UTC).isoformat(),
         detectable_effect=detectable,
+        spend_mode=quote.spend_mode,
+        notices=list(quote.notices),
     )
 
 
