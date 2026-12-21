@@ -10,7 +10,7 @@ kind told its caller. Pinned on the toy host, whose kind is wrapped to read the 
   operation) as on the launch; stating none reads ``apparatus``; ``monitoring`` is refused on a hand estimate in the
   launch's own words.
 - **What the kind discloses while it plans and prices reaches the estimate's caller** in the order told, as it
-  reaches the launch's ``JobsStarted.notices``.
+  reaches the launch's ``JobsStarted.notices``, in the structured result and in the text an agent reads.
 - **A refusal in ``price_largest_call`` refuses an estimate and a launch alike**, word for word, nothing admitted.
 - **A sweep quotes each arm under the sweep's mode** before it creates anything, and its job's notices carry the
   kind's disclosures.
@@ -30,6 +30,7 @@ import pytest
 from threetears.evals.actions import MountedTool, eval_catalogue, standard_tools
 from threetears.evals.kernel import EvalStorage, ValidationFailedError
 from threetears.evals.ops import (
+    JobsStarted,
     LaunchArguments,
     LaunchEstimate,
     OpsHost,
@@ -140,13 +141,22 @@ async def test_an_estimate_plans_and_prices_under_the_stated_mode_and_carries_wh
     assert estimate.spend_mode == mode and kind.modes() == {mode}
     assert [step for step, _model, _mode in kind.read] == ["plan", "price"] * len(RUN_MODELS)
     assert estimate.notices == _told(mode)
+    assert f"spend mode {mode};" in outcome.text, "an agent reading the text reads the mode it was priced under"
+    assert [line for line in outcome.text.splitlines() if line.startswith("note: ")] == [
+        f"note: {notice}" for notice in _told(mode)
+    ]
 
     kind.read.clear()
-    started = await run_launch(kind.host, LaunchArguments(**_launching(**stated)), TOYHOST_SCOPE)
+    launched = await evals.call({"action": "run_launch", **_launching(**stated)}, host=kind.host, caller=CALLER)
+    assert not launched.is_error, launched.text
+    started = JobsStarted.model_validate(launched.structured)
     (job,) = started.jobs
     assert (await settled(kind.host, job.job_id)).state == "completed"
     assert kind.modes() == {mode}, "the launch plans and prices under the mode its estimate did"
     assert started.notices == estimate.notices, "the estimate tells what the launch tells"
+    assert [line for line in launched.text.splitlines() if line.startswith("note: ")] == [
+        f"note: {notice}" for notice in _told(mode)
+    ], "and the launch's text tells it too"
 
 
 async def test_a_hand_estimate_stating_monitoring_is_refused_as_a_hand_launch_is(evals: MountedTool) -> None:

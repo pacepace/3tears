@@ -1823,8 +1823,11 @@ def estimate_text(estimate: LaunchEstimate) -> str:
     )
     lines = [
         f"estimate: template {estimate.template_id}, subject {estimate.subject_id}, {grid} x k_runs {estimate.k_runs}, "
-        f"cassette mode {estimate.cassette_mode}; {cap}"
+        f"cassette mode {estimate.cassette_mode}, spend mode {estimate.spend_mode}; {cap}"
     ]
+    # Each arm's skipped served-model check is told under its arm below; the rest, what the kind disclosed, up here.
+    under_arms = {notice for arm in estimate.arms for notice in arm.served_check_skipped}
+    lines += [f"note: {notice}" for notice in estimate.notices if notice not in under_arms]
     for arm in estimate.arms:
         figure = (
             f"cap figure {forms.lone(arm.predicted_usd, money=True).text}"
