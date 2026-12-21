@@ -6,6 +6,59 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.100.1 -- 2026-12-20
+
+### core: a recreate's key work runs on a thread
+
+**Fixed.** `DeltaRecreator`'s recreate from L3 names a record's keys, filters a file's keys under its clears and drops,
+de-duplicates a bracket's noted keys and matches the keys L3 no longer holds on a thread, never on the event loop.
+Nothing for a consumer to do.
+
+- core: the stall guard caught the recreate holding the loop 0.255 s on a loaded runner (the v0.100.0 release run,
+  which therefore published nothing); its work grows with the change's keys. v0.100.0 was tagged and never released:
+  0.100.1 is the first release of the 0.100 line.
+
+### core: a table's delta file starts saving at its last write
+
+**Changed.** `SchemaBackedCollection.save_rows`, `save_arrow`, `delete_rows`, `delete_arrow` and `delete_prefixes` take
+`last=True` for a table's last write in a caller's transaction, and `CallerTransaction.record_rows`, `record_arrow`,
+`record_deletes` and `record_prefixes` take it from them: once that write has enrolled and recorded its keys, the
+table's delta file starts saving in its worker while the write's request (and any later one of the transaction) is in
+flight, and `CallerTransaction` waits for it before the COMMIT. Any later write, enrolment or record of the table in
+the transaction raises `ValueError` before anything is sent. A table never so marked saves at the end, as before, under
+the transaction's one write id. Nothing for a consumer to do; a writer that knows its tables' last writes passes
+`last=True` on each to take the save off its commit's path.
+
+- core: a transaction whose COMMIT does not land (the body raised or was cancelled, a step before the COMMIT failed,
+  the database refused it) waits for every save it started and removes the files at once, in the save worker; a
+  commit whose reply was lost keeps its files for the sweep, as before (design-delta-save-overlaps-the-copy.md,
+  option (a) and question 3).
+- core: measured at 382 rows (the reports page-write budget), the save was about 3 ms of a 30 ms write, after every
+  request; it now starts before the write's copy request, so it runs beside it (the timing proof is the reports
+  budget test's, still to run).
+
+### core: an instant's text is spelled by a cast, never by Arrow's strftime
+
+**Fixed.** Every place 3tears writes an instant or a timestamp key as text (a stored instant, a respelled
+`timestamptz` column, a held key's hash text, the copy rail's text, a volume full's comparer) spells it with one cast
+in `threetears.core.arrow_keys`, the same text `pc.strftime` wrote, value for value. Nothing for a consumer to do: no
+stored text, key hash or file changes.
+
+- core: Arrow's `strftime` took 4.5 ms a call in a fork-server worker on macOS against 0.2 ms inline (Linux 0.3 ms
+  either way), so a 382-row delta file took 12 ms in a worker against 3 ms and a reports page write failed its 2x bar
+  on every Mac; the cast takes 0.04 ms in a worker. An enforcement test refuses a `strftime` in any source.
+
+### core: the virtual-time test loop answers thread work in the order it was asked
+
+**Changed.** `threetears.core.testing.VirtualTimeLoop` answers `asyncio.to_thread` and default-executor work on its next
+pass, every pending result in the order asked, rather than as each thread finishes on the real clock, and the clock
+stands while that work runs. Work awaited through a future no executor counts (a worker process's run) holds the clock
+by counting itself in `virtual_clock.holding`. A test on the loop now gets the same interleaving on any
+machine; nothing to change in a test that passed before.
+
+- core: the delta fold's rebuild schedule test read 11 or 14 statements for one table on one idle machine and failed
+  its bound on two loaded CI runners; its private copy of the loop is gone and it runs on this one.
+
 ## v0.100.0 -- 2026-12-20
 
 ### core: a keyset read on YugabyteDB steps down its key, and one pinned by equality asks its engine once
