@@ -21,12 +21,10 @@ from __future__ import annotations
 
 import asyncio
 import re
-import selectors
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar, TypeVarTuple, Unpack
+from typing import Any
 
 import pytest
 
@@ -42,6 +40,7 @@ from threetears.core.keyed import ThreadedDuckDB  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.testing.delta_copies import NO_COPIES  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
+from threetears.core.testing.virtual_time import VirtualTimeLoop  # noqa: E402
 
 #: rows a part of a split table reads, as production's: under two of its biggest states (one state a part, run 18's
 #: fix), at the test's sizes 60 rows against states of 20 to 100
@@ -63,11 +62,7 @@ _ROW_BYTES = 100
 _REPLY_CAP = 6_250
 #: how many times one stream's speed the default shape must read at (the speed test's margin)
 _MARGIN = 2.0
-#: how long, on the real clock, the loop waits for a thread or a worker process before calling the test stuck
-_REAL_WAIT_SECONDS = 60.0
 _SCOPE = ("state", "state:")
-_T = TypeVar("_T")
-_Args = TypeVarTuple("_Args")
 
 
 @dataclass(frozen=True)
@@ -123,126 +118,17 @@ def _rows(shape: _Shape) -> list[dict[str, Any]]:
     ]
 
 
-class _ThreadWaitingSelector(selectors.BaseSelector):
-    """the platform's selector, whose idle waits move the loop's virtual clock instead of passing, except while a
-    thread works for the loop: then it waits for the thread on the real clock, so a thread's work costs no virtual
-    time and the order of a moment's events is the schedule's alone."""
-
-    def __init__(self, loop: _VirtualLoop) -> None:
-        self._inner = selectors.DefaultSelector()
-        self._loop = loop
-
-    def register(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
-        return self._inner.register(fileobj, events, data)
-
-    def unregister(self, fileobj: Any) -> selectors.SelectorKey:
-        return self._inner.unregister(fileobj)
-
-    def modify(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
-        return self._inner.modify(fileobj, events, data)
-
-    def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
-        ready = self._inner.select(0)
-        if ready or (timeout is not None and timeout <= 0):
-            return ready
-        if self._loop.answer_threads():
-            # the moment's thread work answered, every result at once in the order it was asked: the clock stands
-            return []
-        if self._loop.threads or timeout is None:
-            # a thread (or the worker process) answers by waking the loop: wait for it, the clock standing still
-            ready = self._inner.select(_REAL_WAIT_SECONDS)
-            if not ready:
-                raise RuntimeError("the loop waited for a thread or worker that never answered: the test is stuck")
-            return ready
-        self._loop.clock += timeout
-        return []
-
-    def close(self) -> None:
-        self._inner.close()
-
-    def get_key(self, fileobj: Any) -> selectors.SelectorKey:
-        return self._inner.get_key(fileobj)
-
-    def get_map(self) -> Any:
-        return self._inner.get_map()
-
-
-class _VirtualLoop(asyncio.SelectorEventLoop):
-    """a selector event loop on a virtual clock that counts the thread work it waits for.
-
-    A thread's result is handed back only when the loop would otherwise wait, every pending one at once and in the
-    order it was asked (:meth:`answer_threads`), never as its thread happens to finish: six streams' threads ran at
-    once, the first to finish on the real clock woke the loop first, and the dealer saw a different set of ended parts
-    by the runner's speed (the many-states bound read 11 and 14 on one idle machine, 2026-12-20)."""
-
-    def __init__(self) -> None:
-        self.clock = 0.0
-        self.threads = 0
-        self._pool = ThreadPoolExecutor(thread_name_prefix="virtual-loop")
-        #: the thread work asked and not yet answered, in the order asked: this loop's own, read only on its thread
-        self._asked: list[tuple[Future[Any], asyncio.Future[Any]]] = []
-        super().__init__(selector=_ThreadWaitingSelector(self))
-        self.set_default_executor(self._pool)
-
-    def time(self) -> float:
-        return self.clock
-
-    def run_in_executor(
-        self, executor: Executor | None, func: Callable[[Unpack[_Args]], _T], *args: Unpack[_Args]
-    ) -> asyncio.Future[_T]:
-        if executor is None:
-            answer: asyncio.Future[_T] = self.create_future()
-            self._asked.append((self._pool.submit(func, *args), answer))
-            return answer
-        self.threads += 1
-        future = super().run_in_executor(executor, func, *args)
-        future.add_done_callback(self._thread_done)
-        return future
-
-    def answer_threads(self) -> bool:
-        """wait on the real clock for every thread asked, then answer each in the order asked; whether any was.
-
-        :return: whether any thread work was answered
-        :rtype: bool
-        """
-        if not self._asked:
-            return False
-        asked, self._asked = self._asked, []
-        _, late = wait([work for work, _ in asked], timeout=_REAL_WAIT_SECONDS)
-        if late:
-            raise RuntimeError("the loop waited for a thread that never answered: the test is stuck")
-        for work, answer in asked:
-            if answer.cancelled():
-                continue
-            error = work.exception()
-            if error is not None:
-                answer.set_exception(error)
-            else:
-                answer.set_result(work.result())
-        return True
-
-    def _thread_done(self, _: asyncio.Future[Any]) -> None:
-        self.threads -= 1
-
-    async def shutdown_default_executor(self, timeout: float | None = None) -> None:
-        # asyncio.run's bound on joining the executor's threads is a timer: on this clock it would pass at once
-        await super().shutdown_default_executor(timeout=None)
-
-
 class _WaitedWorkers(ProcessWorkers):
-    """the rebuild's worker processes, whose runs the virtual loop waits for as it does a thread's: a run is handed to
-    the process on a thread, but answered through a future no executor counts, so the clock moved on while the process
-    worked, by the runner's real speed, and a loaded runner dealt different parts (the many-states bound read 14
-    against 12 on two CI runners at 13 and 27 jobs, 2026-12-20, where an idle one read 12)."""
+    """the rebuild's worker processes, whose runs hold the virtual clock (:meth:`VirtualTimeLoop.held`): a run is
+    handed to the process on a thread but answered through a future no executor counts, so the clock moved on while
+    the process worked, by the runner's real speed (the many-states bound read 14 against 12 on two loaded CI runners,
+    2026-12-20)."""
 
     async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
         loop = asyncio.get_running_loop()
-        assert isinstance(loop, _VirtualLoop)
-        loop.threads += 1
-        try:
+        assert isinstance(loop, VirtualTimeLoop)
+        with loop.held():
             return await super().run(job, *args, inline=inline)
-        finally:
-            loop.threads -= 1
 
 
 @dataclass(frozen=True)
@@ -362,7 +248,7 @@ def test_the_rebuild_keeps_its_streams_busy_and_reads_a_small_table_first(tmp_pa
     queues a small table behind a big table's parts, leaves the biggest table to read alone for longer than one state's
     read, reads more statements or tables at once than its shape (6 streams, 4 tables), or publishes a row other than
     L3's."""
-    l3 = asyncio.run(_rebuilt(tmp_path), loop_factory=_VirtualLoop)
+    l3 = asyncio.run(_rebuilt(tmp_path), loop_factory=VirtualTimeLoop)
     statements = l3.statements
     first = min(each.start for each in statements)
     last = max(each.end for each in statements)
@@ -410,8 +296,8 @@ def test_the_rebuild_sizes_a_split_tables_parts_by_its_rows(tmp_path: Path) -> N
     states then costs a round trip a state, the default shape's read is under _MARGIN times one stream's (the speed
     test's bar), and it takes more than twice one stream's statements; or if a big table's parts grow past one of its
     states (run 18's slow last part: the first test's bound)."""
-    serial = asyncio.run(_rebuilt(tmp_path / "serial", _SERIAL, costed=True), loop_factory=_VirtualLoop).statements
-    streamed = asyncio.run(_rebuilt(tmp_path / "streamed", costed=True), loop_factory=_VirtualLoop).statements
+    serial = asyncio.run(_rebuilt(tmp_path / "serial", _SERIAL, costed=True), loop_factory=VirtualTimeLoop).statements
+    streamed = asyncio.run(_rebuilt(tmp_path / "streamed", costed=True), loop_factory=VirtualTimeLoop).statements
     ratio = _read_seconds(serial) / _read_seconds(streamed)
     # the statements that read rows: a split table's states are read a page of them a statement besides
     counts = tuple(sum(1 for each in statements if each.rows) for statements in (serial, streamed))
@@ -439,7 +325,7 @@ def test_a_part_never_takes_a_big_tables_tail_on_the_first_small_state_it_hears(
     flight, so a 2k-row state of lsf_projections' 51 (~246k rows a state on average) sized the next part at 100
     states, all 50 left on one stream (boundary review 2026-12-20). Here a 2-row state ends first and the part after
     it took the 16 states of 40 left onto one stream. A part now holds at most twice the states heard of."""
-    l3 = asyncio.run(_rebuilt(tmp_path, tables=_SMALL_FIRST), loop_factory=_VirtualLoop)
+    l3 = asyncio.run(_rebuilt(tmp_path, tables=_SMALL_FIRST), loop_factory=VirtualTimeLoop)
     reads = [each for each in l3.statements if each.rows]
     span = max(each.end for each in reads) - min(each.start for each in reads)
     shape = _SMALL_FIRST["t_tail"]

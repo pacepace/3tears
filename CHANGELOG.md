@@ -18,6 +18,17 @@ Nothing for a consumer to do.
   which therefore published nothing); its work grows with the change's keys. v0.100.0 was tagged and never released:
   0.100.1 is the first release of the 0.100 line.
 
+### core: the virtual-time test loop answers thread work in the order it was asked
+
+**Changed.** `threetears.core.testing.VirtualTimeLoop` answers `asyncio.to_thread` and default-executor work on its next
+pass, every pending result in the order asked, rather than as each thread finishes on the real clock, and the clock
+stands while that work or work on another executor runs. `VirtualTimeLoop.held()` holds the clock for work awaited
+through a future no executor counts (a worker process's run). A test on the loop now gets the same interleaving on any
+machine; nothing to change in a test that passed before.
+
+- core: the delta fold's rebuild schedule test read 11 or 14 statements for one table on one idle machine and failed
+  its bound on two loaded CI runners; its private copy of the loop is gone and it runs on this one.
+
 ## v0.100.0 -- 2026-12-20
 
 ### core: a keyset read on YugabyteDB steps down its key, and one pinned by equality asks its engine once
