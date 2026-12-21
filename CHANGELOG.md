@@ -6,6 +6,60 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a name imported from the schema, kernel or host root loads only what it needs (#1567)
+
+**Changed:** `threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` serve each name of
+`__all__` from its defining module on first read (PEP 562), as `threetears.evals` does, rather than importing every
+module they re-export. `from threetears.evals.kernel.host import ApparatusError` loads 4 evals modules where it loaded
+89, and `current_cell_identity` or `ExternalSpend` from the schema root 3 where it loaded 27; none of them loads pydantic.
+A host whose tool or config modules import one small name gains, in import time and in what a test cache keys those
+modules on. The package's own tests gain little: most need the stored models, which are one module.
+
+**Consumers:** import statements, the objects they give, `__all__` and the types a checker sees are unchanged. Three
+things differ for code that went around them. `dir()` and `vars()` on these roots do not list the names they serve: read
+`__all__`. A submodule is an attribute of its root (`schema.models`) only once something has imported it. And a name
+first read inside a running `freezegun` freeze has its module imported under the fake clock, where a pydantic model
+with a `datetime` field fails to build: import it at the top of the test module.
+
+### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
+
+**Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,
+`security` and `utils`, `threetears.nats`, `threetears.mcp`, `threetears.evals`, and
+`threetears.agent`'s `identity`, `intention`, `knowledge`, `memory` and `tools`) no longer define `__dir__`, so `dir()`
+lists the names a package holds and a lazily served one appears once it is first read. freezegun's start reads every
+name `dir()` lists of every loaded module, so each listed name was imported by whichever freeze read it first, under
+its fake clock.
+
+**Consumers:** imports, attribute access and `__all__` are unchanged. Code or tooling that read `dir()` to enumerate a
+package's public names (tab completion, introspection) sees a lazily served one only after it is read: read `__all__`. `threetears.mcp` lists its grant-store
+names only where its `grants` extra is installed.
+
+### models: a subscription chat model's class is built once a process (#1548)
+
+`create_subscription_chat` built a new pydantic subclass of `ClaudeCodeChatModel` on every call, about 0.3 s of CPU
+spent on the caller's event loop each time. The class is now built once a process, and it reads
+`claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
+or swapped after a model was made is the one that model runs.
+
+### core: the loop-stall guard counts no time a turn spends in a module's first import
+
+`threetears.core.testing.loop_stall` takes the CPU a turn spends running an import that loads a module off that turn
+before judging it, and a stall it reports names the import seconds it left out. A first import is paid once a process
+by whichever test reaches the module first, so with lazy packages no longer resolved ahead of the tests, which test
+paid it depended on what ran before it: two integration tests stalled importing `threetears.langgraph.middleware`
+(`langchain.agents`, ~1.3 s cold) on slow runners. An import of a module already loaded is never taken off, nor
+one that raised, which runs again at every attempt.
+
+### core: `THREETEARS_CPUS` names the CPUs a process may use
+
+**Added:** `effective_cpu_count()` (`threetears.core.utils.cpu_quota`) reads `THREETEARS_CPUS`, a whole number of at
+least 1, before this process's own cgroup quota, and the cores the process may run on still bound it. It sizes
+DuckDB's threads, the process workers, pyarrow's pools and a tool pod's default executor, as the quota does. Set it
+where the cgroup is not the limit; testament's runners set it to 4, so no test reads the runner's cgroup file.
+
+**Consumers:** none unless the variable is set. A set value that is not a whole number of at least 1 (an empty one
+included) raises `ValueError` where the count is first read, at a tool pod's boot or a pool's first sizing.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread
@@ -584,60 +638,6 @@ for a caller to change.
 - The overhead counted the WAL's whole size beside the tables' pages, and dbstat counts a page still in the WAL in
   its table: those pages were counted twice (the same repro: 131.8 MB of overhead beside 10.2 MB of tables in 1 MB of
   database files). The overhead is now the store's files' bytes less its declared tables' pages.
-
-### evals: a name imported from the schema, kernel or host root loads only what it needs (#1567)
-
-**Changed:** `threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` serve each name of
-`__all__` from its defining module on first read (PEP 562), as `threetears.evals` does, rather than importing every
-module they re-export. `from threetears.evals.kernel.host import ApparatusError` loads 4 evals modules where it loaded
-89, and `current_cell_identity` or `ExternalSpend` from the schema root 3 where it loaded 27; none of them loads pydantic.
-A host whose tool or config modules import one small name gains, in import time and in what a test cache keys those
-modules on. The package's own tests gain little: most need the stored models, which are one module.
-
-**Consumers:** import statements, the objects they give, `__all__` and the types a checker sees are unchanged. Three
-things differ for code that went around them. `dir()` and `vars()` on these roots do not list the names they serve: read
-`__all__`. A submodule is an attribute of its root (`schema.models`) only once something has imported it. And a name
-first read inside a running `freezegun` freeze has its module imported under the fake clock, where a pydantic model
-with a `datetime` field fails to build: import it at the top of the test module.
-
-### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
-
-**Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,
-`security` and `utils`, `threetears.nats`, `threetears.mcp`, `threetears.evals`, and
-`threetears.agent`'s `identity`, `intention`, `knowledge`, `memory` and `tools`) no longer define `__dir__`, so `dir()`
-lists the names a package holds and a lazily served one appears once it is first read. freezegun's start reads every
-name `dir()` lists of every loaded module, so each listed name was imported by whichever freeze read it first, under
-its fake clock.
-
-**Consumers:** imports, attribute access and `__all__` are unchanged. Code or tooling that read `dir()` to enumerate a
-package's public names (tab completion, introspection) sees a lazily served one only after it is read: read `__all__`. `threetears.mcp` lists its grant-store
-names only where its `grants` extra is installed.
-
-### models: a subscription chat model's class is built once a process (#1548)
-
-`create_subscription_chat` built a new pydantic subclass of `ClaudeCodeChatModel` on every call, about 0.3 s of CPU
-spent on the caller's event loop each time. The class is now built once a process, and it reads
-`claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
-or swapped after a model was made is the one that model runs.
-
-### core: the loop-stall guard counts no time a turn spends in a module's first import
-
-`threetears.core.testing.loop_stall` takes the CPU a turn spends running an import that loads a module off that turn
-before judging it, and a stall it reports names the import seconds it left out. A first import is paid once a process
-by whichever test reaches the module first, so with lazy packages no longer resolved ahead of the tests, which test
-paid it depended on what ran before it: two integration tests stalled importing `threetears.langgraph.middleware`
-(`langchain.agents`, ~1.3 s cold) on slow runners. An import of a module already loaded is never taken off, nor
-one that raised, which runs again at every attempt.
-
-### core: `THREETEARS_CPUS` names the CPUs a process may use
-
-**Added:** `effective_cpu_count()` (`threetears.core.utils.cpu_quota`) reads `THREETEARS_CPUS`, a whole number of at
-least 1, before this process's own cgroup quota, and the cores the process may run on still bound it. It sizes
-DuckDB's threads, the process workers, pyarrow's pools and a tool pod's default executor, as the quota does. Set it
-where the cgroup is not the limit; testament's runners set it to 4, so no test reads the runner's cgroup file.
-
-**Consumers:** none unless the variable is set. A set value that is not a whole number of at least 1 (an empty one
-included) raises `ValueError` where the count is first read, at a tool pod's boot or a pool's first sizing.
 
 ## v0.97.0 -- 2026-12-16
 
