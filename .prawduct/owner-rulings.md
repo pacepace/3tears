@@ -407,3 +407,10 @@ older than 0.113.0 refuses the manifest. Owner: "Yes to both please".
 the test-speed PR, not on its own. Owner: "Yes to all recs".
 
 **2026-12-09 (evening).** On #1463: testament confirmed that a forkserver `ProcessPoolExecutor` cannot be made cacheable (its children are forked by a server over a unix socket), and the supported route is an in-process mode for tests whose subject is not the worker. Owner: "that's fine -- we should just mark tests uncacheable to avoid the noise." So tests that reach the copy's worker process are declared uncacheable, with a why, in place of building an in-process mode for them. One `site` entry in `.testament.toml` naming the worker start function covers every such test (testament's `site` route), so they read `declared` and stop being reported as a cause. CLAUDE.md's "never edit `.testament.toml`" is about getting past a pool that gave no verdict; this declaration is the owner's ask, not a workaround.
+
+**2026-12-21 (no retry of failed tests).** The maintainer refused #1379 on 2026-12-17: a retry that records green hides
+a flaky test instead of fixing it. Told that #1558 and #1447 carry the same retry (`[suites.default.retry]
+failed = 1`, chunk 03) and asked whether to drop it from both, close #1379 and fix the 25 µs `packages/iam` test, the
+owner: "yes to all". This withdraws part (2) of the 2026-12-15 test-speed ruling (the retry; fixing the worst flakes
+stands). The same answer covers bringing #1558, #1601 and `evals/main` up to date with develop and pushing them, and
+taking #1618 (tagged in discodon-search-extract.34) into `evals/main`. Not granted: merging into `develop` or `main`.

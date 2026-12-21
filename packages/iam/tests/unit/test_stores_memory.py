@@ -303,35 +303,45 @@ async def test_the_attempt_limiter_resets_a_lapsed_window_after_other_keys_write
 _OPS_A_TURN = 1_000
 
 
-@pytest.mark.loop_timing
-async def test_fifty_thousand_puts_then_takes_stay_cheap_per_operation() -> None:
-    """50,000 live keys written then taken: amortised well under 25 us per operation.
+async def _cpu_per_operation(keys: int, *, rounds: int) -> float:
+    """CPU seconds an operation costs a store that comes to hold ``keys`` live keys, over ``rounds`` fresh stores.
 
-    Measured on an M-series laptop: about 4 us per operation (layered, log-structured merges).
-    A store that rebuilt one frozen map per write copies every live key each time -- about
-    25,000 keys per write on average here, hundreds of microseconds each -- and fails this.
+    The loop is let go every ``_OPS_A_TURN`` operations, as a service's callers do (each request its own turn): the
+    store never suspends, so 100,000 operations in one turn held the loop 0.65 s, past the stall guard's limit.
     """
-    clock = _Clock()
-    store = MemoryStateStore(clock=clock)
     ttl = timedelta(minutes=5)
-    keys = [f"state-{n}" for n in range(50_000)]
+    names = [f"state-{n}" for n in range(keys)]
     payload = {"n": 1}
+    spent = 0.0
+    for _ in range(rounds):
+        store = MemoryStateStore(clock=_Clock())
+        started = time.thread_time()
+        for n, key in enumerate(names, 1):
+            await store.put(key, payload, ttl=ttl)
+            if n % _OPS_A_TURN == 0:
+                await asyncio.sleep(0)
+        for n, key in enumerate(names, 1):
+            assert await store.take(key) == payload
+            if n % _OPS_A_TURN == 0:
+                await asyncio.sleep(0)
+        spent += time.thread_time() - started
+        assert await store.get(names[0]) is None
+    return spent / (2 * keys * rounds)
 
-    # The loop let go every _OPS_A_TURN operations, as a service's callers do (each request its own turn): the
-    # store never suspends, so 100,000 operations in one turn held the loop 0.65 s, past the stall guard's limit.
-    started = time.perf_counter()
-    for n, key in enumerate(keys, 1):
-        await store.put(key, payload, ttl=ttl)
-        if n % _OPS_A_TURN == 0:
-            await asyncio.sleep(0)
-    for n, key in enumerate(keys, 1):
-        assert await store.take(key) == payload
-        if n % _OPS_A_TURN == 0:
-            await asyncio.sleep(0)
-    per_op = (time.perf_counter() - started) / (2 * len(keys))
 
-    assert await store.get(keys[0]) is None
-    assert per_op < 25e-6, f"{per_op * 1e6:.1f} us per operation over 50,000 puts and takes"
+@pytest.mark.loop_timing
+async def test_an_operation_costs_about_the_same_however_many_keys_are_live() -> None:
+    """Fifty times the live keys cost an operation at most ten times the CPU, measured in one process.
+
+    The layered store copies each record O(log n) times, so its cost an operation grows about 1.6 times from 1,000
+    keys to 50,000. A store that rebuilt one map per write copies every live key each time, and grows about fifty
+    times. The two sizes are measured in one process, in CPU time, so a slow or busy machine slows both and the ratio
+    holds; a limit in microseconds held on a laptop and failed on a shared runner with nothing wrong.
+    """
+    few = await _cpu_per_operation(1_000, rounds=10)
+    many = await _cpu_per_operation(50_000, rounds=1)
+    few = (few + await _cpu_per_operation(1_000, rounds=10)) / 2
+    assert many < 10 * few, f"{many * 1e6:.1f} us an operation at 50,000 keys, {few * 1e6:.1f} us at 1,000"
 
 
 async def test_a_shorter_rewrite_does_not_let_the_longer_first_write_show_through() -> None:

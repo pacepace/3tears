@@ -472,15 +472,6 @@ if d is not None:
         lines.append(f"- `{i['id']}` {i['outcome']} on {i.get('runner')}: {last}")
         title = i["id"].replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
         print(f"::error title={title}::{last.replace('%', '%25')}")
-    # a test that failed, then passed on its retry: the run is a pass, and each one is named with its first failure,
-    # so whoever opened the pull request learns of a race it brought
-    for i in (r.get("flaky") or [])[:50]:
-        text = (i.get("message") or "").strip().splitlines() or [""]
-        said = [t[1:].strip() for t in text if t.startswith("E ")]
-        last = (said[0] if said else text[-1])[:300]
-        lines.append(f"- `{i['id']}` {i.get('first_outcome')} on {i.get('runner')}, then passed on its retry: {last}")
-        title = i["id"].replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
-        print(f"::warning title={title}::failed, then passed on its retry: {last.replace('%', '%25')}")
 summary = os.environ.get("GITHUB_STEP_SUMMARY")
 if summary:
     with open(summary, "a") as f:
