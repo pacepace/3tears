@@ -1226,9 +1226,9 @@ class CallerTransaction:
             )
         if not prefixes:
             return
-        self._refuse_done(table)
         # a commit naming them carries a change every copy applies, so it is never cleanup's (which copies skip)
         self._note_write()
+        self._refuse_done(table)
         delta = self._delta_of(collection)
         before = len(delta.copy_prefixes)
         # checked as a key-prefix delete's are (off the key's lead, a scope the table carries none of); applied after
@@ -1329,8 +1329,8 @@ class CallerTransaction:
         :raises ValueError: when the transaction deleted key prefixes of the table (:meth:`enroll_prefixes`), or the
             table's writes were marked done (``last=True``)
         """
-        self._refuse_done(collection.table_name)
         self._note_write()
+        self._refuse_done(collection.table_name)
         if self._reaches or self._resets:
             self._refuse_keyed_beside_prefixes((collection.table_name,))
         self._enroll_chunk(((collection, entity_id, row),))
@@ -1392,12 +1392,12 @@ class CallerTransaction:
             unless the table is versioned and ``epoch`` is newer than its run markers, or a table they name was marked
             done (``last=True``)
         """
+        if enrollments:
+            self._note_write()
         if self._done and enrollments:
             # only once a table was marked done: a pass over the enrollments' collections, as the prefix check's below
             for table in {collection.table_name for collection, _, _ in enrollments} & self._done:
                 self._refuse_done(table)
-        if enrollments:
-            self._note_write()
         if self._reaches or self._resets:
             self._refuse_keyed_beside_prefixes({collection.table_name for collection, _, _ in enrollments}, epoch=epoch)
         self._enroll_chunk(tuple(enrollments))
@@ -1673,8 +1673,8 @@ class CallerTransaction:
         :rtype: None
         :raises ValueError: when the transaction wrote keyed rows of the table, or its writes were marked done
         """
-        self._refuse_done(collection.table_name)
         self._note_write()
+        self._refuse_done(collection.table_name)
         table = collection.table_name
         if any(enrolled.table_name == table for chunk in self._enrolled for enrolled, _, _ in chunk):
             raise ValueError(_mixed_writes(table) if marker_epoch is None else _marker_after_rows(table))
@@ -1717,8 +1717,8 @@ class CallerTransaction:
         :rtype: None
         :raises ValueError: when the transaction already wrote rows of the table, or its writes were marked done
         """
-        self._refuse_done(collection.table_name)
         self._note_write()
+        self._refuse_done(collection.table_name)
         table = collection.table_name
         if any(enrolled.table_name == table for chunk in self._enrolled for enrolled, _, _ in chunk):
             raise ValueError(_marker_after_rows(table))
