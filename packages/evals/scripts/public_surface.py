@@ -577,6 +577,11 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         # Claims grading: the port a host implements to read its claim records, and the view it answers with.
         "threetears.evals.kernel.host.ClaimReader",
         "threetears.evals.kernel.host.ClaimView",
+        # Claims re-cut: the hook a host wires (HostProfile.claim_recut) to cut a stored cell's claim evidence again
+        # under one of its current cuts, and the request it is handed. Promoted from provisional with no shape change
+        # (#1446, owner ruling 2026-12-21).
+        "threetears.evals.kernel.host.ClaimRecutRequest",
+        "threetears.evals.kernel.host.ClaimRecutter",
         # The host's web search, which claims grading's web check sends its queries to.
         "threetears.evals.schema.WebSearch",
         # What EvalHost.web_search holds: the factory claim_recheck calls once per job for a fresh WebSearch, so a

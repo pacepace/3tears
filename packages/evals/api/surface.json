@@ -3603,13 +3603,13 @@
     },
     "threetears.evals.kernel.host.ClaimRecutRequest": {
       "kind": "dataclass",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "ClaimRecutRequest(run: EvalRun, result: EvalResult, trace: EvalTrace)",
+      "tier": "host-contract"
     },
     "threetears.evals.kernel.host.ClaimRecutter": {
       "kind": "type alias",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "Callable[[ClaimRecutRequest], 'ClaimEvidence']",
+      "tier": "host-contract"
     },
     "threetears.evals.kernel.host.ClaimView": {
       "kind": "dataclass",
