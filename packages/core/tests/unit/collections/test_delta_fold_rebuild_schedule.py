@@ -23,7 +23,7 @@ import asyncio
 import re
 import selectors
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Executor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar, TypeVarTuple, Unpack
@@ -145,6 +145,9 @@ class _ThreadWaitingSelector(selectors.BaseSelector):
         ready = self._inner.select(0)
         if ready or (timeout is not None and timeout <= 0):
             return ready
+        if self._loop.answer_threads():
+            # the moment's thread work answered, every result at once in the order it was asked: the clock stands
+            return []
         if self._loop.threads or timeout is None:
             # a thread (or the worker process) answers by waking the loop: wait for it, the clock standing still
             ready = self._inner.select(_REAL_WAIT_SECONDS)
@@ -165,12 +168,21 @@ class _ThreadWaitingSelector(selectors.BaseSelector):
 
 
 class _VirtualLoop(asyncio.SelectorEventLoop):
-    """a selector event loop on a virtual clock that counts the thread work it waits for."""
+    """a selector event loop on a virtual clock that counts the thread work it waits for.
+
+    A thread's result is handed back only when the loop would otherwise wait, every pending one at once and in the
+    order it was asked (:meth:`answer_threads`), never as its thread happens to finish: six streams' threads ran at
+    once, the first to finish on the real clock woke the loop first, and the dealer saw a different set of ended parts
+    by the runner's speed (the many-states bound read 11 and 14 on one idle machine, 2026-12-20)."""
 
     def __init__(self) -> None:
         self.clock = 0.0
         self.threads = 0
+        self._pool = ThreadPoolExecutor(thread_name_prefix="virtual-loop")
+        #: the thread work asked and not yet answered, in the order asked: this loop's own, read only on its thread
+        self._asked: list[tuple[Future[Any], asyncio.Future[Any]]] = []
         super().__init__(selector=_ThreadWaitingSelector(self))
+        self.set_default_executor(self._pool)
 
     def time(self) -> float:
         return self.clock
@@ -178,10 +190,36 @@ class _VirtualLoop(asyncio.SelectorEventLoop):
     def run_in_executor(
         self, executor: Executor | None, func: Callable[[Unpack[_Args]], _T], *args: Unpack[_Args]
     ) -> asyncio.Future[_T]:
+        if executor is None:
+            answer: asyncio.Future[_T] = self.create_future()
+            self._asked.append((self._pool.submit(func, *args), answer))
+            return answer
         self.threads += 1
         future = super().run_in_executor(executor, func, *args)
         future.add_done_callback(self._thread_done)
         return future
+
+    def answer_threads(self) -> bool:
+        """wait on the real clock for every thread asked, then answer each in the order asked; whether any was.
+
+        :return: whether any thread work was answered
+        :rtype: bool
+        """
+        if not self._asked:
+            return False
+        asked, self._asked = self._asked, []
+        _, late = wait([work for work, _ in asked], timeout=_REAL_WAIT_SECONDS)
+        if late:
+            raise RuntimeError("the loop waited for a thread that never answered: the test is stuck")
+        for work, answer in asked:
+            if answer.cancelled():
+                continue
+            error = work.exception()
+            if error is not None:
+                answer.set_exception(error)
+            else:
+                answer.set_result(work.result())
+        return True
 
     def _thread_done(self, _: asyncio.Future[Any]) -> None:
         self.threads -= 1
@@ -189,6 +227,22 @@ class _VirtualLoop(asyncio.SelectorEventLoop):
     async def shutdown_default_executor(self, timeout: float | None = None) -> None:
         # asyncio.run's bound on joining the executor's threads is a timer: on this clock it would pass at once
         await super().shutdown_default_executor(timeout=None)
+
+
+class _WaitedWorkers(ProcessWorkers):
+    """the rebuild's worker processes, whose runs the virtual loop waits for as it does a thread's: a run is handed to
+    the process on a thread, but answered through a future no executor counts, so the clock moved on while the process
+    worked, by the runner's real speed, and a loaded runner dealt different parts (the many-states bound read 14
+    against 12 on two CI runners at 13 and 27 jobs, 2026-12-20, where an idle one read 12)."""
+
+    async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, _VirtualLoop)
+        loop.threads += 1
+        try:
+            return await super().run(job, *args, inline=inline)
+        finally:
+            loop.threads -= 1
 
 
 @dataclass(frozen=True)
@@ -285,7 +339,7 @@ async def _rebuilt(
     if tables is None:
         tables = _SIZED if costed else _TABLES
     l3 = _CostedL3(tables) if costed else _TimedL3(tables)
-    workers = ProcessWorkers(workers=1, name="test rebuild schedule")
+    workers = _WaitedWorkers(workers=1, name="test rebuild schedule")
     folds = DeltaFolds(
         root,
         [FoldedTable.of(_schema(name, held), scope=_SCOPE if held.led else None) for name, held in tables.items()],
