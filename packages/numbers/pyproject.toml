@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "3tears-numbers"
-version = "0.100.0"
+version = "0.100.1"
 description = "Async client for the number service: each change's number and order, one log per name"
 readme = "README.md"
 requires-python = ">=3.14"

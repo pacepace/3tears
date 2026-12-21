@@ -4026,6 +4026,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         max_rows: int | None = None,
         max_bytes: int | None = None,
         copy: bool = False,
+        last: bool = False,
     ) -> int:
         """upsert many rows on a caller's transaction, through the collection's durable store.
 
@@ -4071,6 +4072,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype max_bytes: int | None
         :param copy: insert with ``COPY`` rather than upsert; a key already held fails the write
         :ptype copy: bool
+        :param last: this is the table's last write in the caller's transaction: once its keys are enrolled and
+            recorded, the table's delta file starts saving while the write's request (and any later one of the
+            transaction) is in flight, and the commit waits for it (:class:`CallerTransaction`); any later write of the
+            table in the transaction is refused. No effect on a table that does not opt in to delta files
+        :ptype last: bool
         :return: how many rows were submitted: every row given, whether the conflict clause updated
             a row already held, left it as it was (``on_conflict="ignore"``) or raised
         :rtype: int
@@ -4108,7 +4114,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # enrolled before the write, so a write whose outcome is unknown is settled with the rest; a versioned table's
         # append names its epoch, which the transaction checks against its run markers of the table (enroll_all)
         transaction.enroll_all(enrollments, epoch=self._appended_epoch(stamps))
-        transaction.record_rows(self, stamped, self._bulk_written(stamped, store, copy=copy))
+        transaction.record_rows(self, stamped, self._bulk_written(stamped, store, copy=copy), last=last)
         # every key leaves L1 in one write before the store's, not one write a key
         await self._evict_l1_many_off_loop(keys)
         written = 0
@@ -4200,7 +4206,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             raise ValueError(f"{type(self).__name__}.save_rows: two rows share a key; one statement upserts a key once")
         return stamped, keys, CallerTransaction.enrollments(self, keys, stamped, turns)
 
-    async def save_arrow(self, rows: Any, *, conn: Any, copy: bool = False, max_rows: int | None = None) -> int:
+    async def save_arrow(
+        self, rows: Any, *, conn: Any, copy: bool = False, max_rows: int | None = None, last: bool = False
+    ) -> int:
         """:meth:`save_rows` for rows already in an Arrow table: upserted (or, with ``copy``, inserted) as they are,
         through the store's Arrow write door, never a Python value a row.
 
@@ -4238,6 +4246,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :param max_rows: the most rows one request writes, at least one; when None, :attr:`BULK_MAX_ROWS` for an
             upsert and the request's bytes alone for a copy
         :ptype max_rows: int | None
+        :param last: this is the table's last write in the caller's transaction: once its keys are enrolled and
+            recorded, the table's delta file starts saving while the write's request (and any later one of the
+            transaction) is in flight, and the commit waits for it (:class:`CallerTransaction`); any later write of the
+            table in the transaction is refused. No effect on a table that does not opt in to delta files
+        :ptype last: bool
         :return: how many rows were submitted
         :rtype: int
         :raises ValueError: as :meth:`save_rows`: no :class:`CallerTransaction` open on ``conn``; no durable store, a
@@ -4260,6 +4273,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if missing:
             raise KeyError(f"{self.table_name}.save_arrow: the rows have no key column {missing[0]!r}")
         if not rows.num_rows:
+            if last:
+                # nothing to write: the table's writes are marked done all the same
+                transaction.record_arrow(self, rows, (), last=True)
             return 0
         now = datetime.now(UTC)
         stamps: dict[str, datetime | int] = {
@@ -4301,7 +4317,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                     "the store writes no arrow" if arrow_store is None else "no arrow write plan for these columns",
                 )
             return await self.save_rows(
-                await asyncio.to_thread(arrow_python_rows, rows), conn=conn, copy=copy, max_rows=max_rows
+                await asyncio.to_thread(arrow_python_rows, rows), conn=conn, copy=copy, max_rows=max_rows, last=last
             )
         # the keys read, checked and enrolled from a worker thread taking turns with the loop: on the loop, 33,786 of
         # them held it 6-7 ms with the collector held and 50-55 ms with it running (the WD2 bench, 179 columns,
@@ -4314,7 +4330,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # the INSERT stored it (versioned_write_set: why); any other table's, the SET list its upsert names
         whole = versioned_write_set(self.schema)
         written: Sequence[str] = plan.update_columns if whole is None else whole
-        transaction.record_arrow(self, stamped, written)
+        transaction.record_arrow(self, stamped, written, last=last)
         # every key leaves L1 in one write before the store's, not one write a key
         await self._evict_l1_many_off_loop(keys)
         bound = max_rows if max_rows is not None or copy else self.BULK_MAX_ROWS
@@ -5606,6 +5622,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         conn: Any,
         delta_scope: Any = None,
         source_version: int | None = None,
+        last: bool = False,
     ) -> int:
         """delete every row of some key prefixes on a caller's transaction, in statements whose count and cost do not
         grow with the rows already held: what a load does when whole runs, or whole parts, are gone from its source.
@@ -5653,6 +5670,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             2026-12-13: a dead write's clear of a run counts for no reader, ``threetears.interfaces.keyed.keys.
             CountCut``); its run-marker table must hold the column (``RUN_MARKERS_EXPAND``). None leaves it NULL
         :ptype source_version: int | None
+        :param last: this is the table's last write in the caller's transaction: once its keys are enrolled and
+            recorded, the table's delta file starts saving while the write's request (and any later one of the
+            transaction) is in flight, and the commit waits for it (:class:`CallerTransaction`); any later write of the
+            table in the transaction is refused. No effect on a table that does not opt in to delta files
+        :ptype last: bool
         :return: the rows deleted
         :rtype: int
         :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the collection has no durable
@@ -5681,6 +5703,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"of a prefix would land after the prefix was deleted"
             )
         if not prefixes:
+            if last:
+                # nothing to delete: the table's writes are marked done all the same
+                transaction.record_prefixes(self, (), last=True)
             return 0
         reach = self._load_reach({}, prefixes)
         # a versioned table's prefixes are run markers at the delete's epoch, ONE a prefix, never a DELETE. Drawn before
@@ -5693,7 +5718,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # a table that opts in to delta files: the commit's file names the prefixes, which a copy and the fold clear
         # from their own rows (decision 23); no row is listed, so L3 is never read for them. Beside each, the run
         # markers' epoch, so a reader comparing row epochs knows which rows the clear hides (2026-12-05)
-        transaction.record_prefixes(self, prefixes, scope=delta_scope, epoch=marking.get("epoch"))
+        transaction.record_prefixes(self, prefixes, scope=delta_scope, epoch=marking.get("epoch"), last=last)
         # the write's version on each run marker, named only when given: a store from before it takes the call as before
         stamp = {"source_version": source_version} if marking and source_version is not None else {}
         deleted = await store.delete_prefixes(
@@ -5884,6 +5909,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         max_rows: int | None = None,
         delta_scope: Any = None,
         scope: Any = None,
+        last: bool = False,
     ) -> int:
         """delete many rows by key on a caller's transaction, through the collection's durable store.
 
@@ -5919,6 +5945,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             scope of every key deleted, which each gone marker carries; when None, ``delta_scope`` where the table's
             delta scope is that column. None for any other table
         :ptype scope: Any
+        :param last: this is the table's last write in the caller's transaction: once its keys are enrolled and
+            recorded, the table's delta file starts saving while the write's request (and any later one of the
+            transaction) is in flight, and the commit waits for it (:class:`CallerTransaction`); any later write of the
+            table in the transaction is refused. No effect on a table that does not opt in to delta files
+        :ptype last: bool
         :return: how many keys were named (a key no row holds is not an error)
         :rtype: int
         :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the collection
@@ -5964,7 +5995,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         transaction.record_deletes(self, named, scope=delta_scope, epoch=stamp)
         marker_scope = self._marker_scope(delta_scope, scope) if versioned else None
         if self.invalidation_columns and named and isinstance(store, ReturningDeletingStore) and not marks:
-            return await self._delete_rows_returning(store, named, transaction, conn=conn, max_rows=max_rows)
+            return await self._delete_rows_returning(store, named, transaction, conn=conn, max_rows=max_rows, last=last)
         # a collection whose row messages carry columns reads each row before it goes, on the caller's
         # transaction, so the message can say whose it was: a statement a batch of keys where the store reads
         # many (one a key was a round trip each, on the rail a NATS request each), a read a key where it
@@ -5990,6 +6021,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
                 transaction.enroll(self, entity_key, row=seen)
                 entity_keys.append(entity_key)
+        if last:
+            # every key enrolled and recorded (above): the table's file starts saving under the delete below
+            transaction.record_deletes(self, (), last=True)
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         deleted = 0
@@ -6120,7 +6154,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         return entity_keys, CallerTransaction.enrollments(self, entity_keys, seen, turns)
 
     async def delete_arrow(
-        self, keys: Any, *, conn: Any, max_rows: int | None = None, delta_scope: Any = None, scope: Any = None
+        self,
+        keys: Any,
+        *,
+        conn: Any,
+        max_rows: int | None = None,
+        delta_scope: Any = None,
+        scope: Any = None,
+        last: bool = False,
     ) -> int:
         """:meth:`delete_rows` for keys already in an Arrow table: deleted through the store's Arrow write door, the
         keys sent as Arrow and merged by one ``DELETE ... USING`` a request, at most ``max_rows`` keys a request
@@ -6146,6 +6187,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :param scope: a versioned table's scope of every key, when neither its key nor ``keys`` carry the scope column
             (as :meth:`delete_rows`)
         :ptype scope: Any
+        :param last: as :meth:`delete_rows`
+        :ptype last: bool
         :return: how many keys were named (a key no row holds is not an error)
         :rtype: int
         :raises ValueError: as :meth:`delete_rows`: no :class:`CallerTransaction` open on ``conn``; no durable store,
@@ -6172,6 +6215,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if missing:
             raise ValueError(f"{self.table_name}.delete_arrow: the keys have no key column {missing[0]!r}")
         if not keys.num_rows:
+            if last:
+                # nothing to delete: the table's writes are marked done all the same
+                transaction.record_deletes(self, (), last=True)
             return 0
         # a stamped table's keys are marked gone in place by keyed UPDATEs, never the door's DELETE: from their Arrow
         # columns where the store takes them so (mark_gone_arrow), no Python object a key bound
@@ -6185,7 +6231,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             )
             marker_keys = await self._delete_marker_keys(keys)
             transaction.enroll_all(enrollments)
-            transaction.record_deletes(self, marker_keys, scope=delta_scope, epoch=stamp)
+            transaction.record_deletes(self, marker_keys, scope=delta_scope, epoch=stamp, last=last)
             await self._evict_l1_many_off_loop(entity_keys)
             return await store.mark_gone_arrow(
                 self.table_name,
@@ -6219,14 +6265,16 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             # no door for these keys, or messages that carry each row's columns: today's delete, which takes the keys
             # as Python tuples (delete_rows), read on a worker thread
             named = await asyncio.to_thread(self._arrow_key_tuples, keys, asyncio.get_running_loop())
-            return await self.delete_rows(named, conn=conn, max_rows=max_rows, delta_scope=delta_scope, scope=scope)
+            return await self.delete_rows(
+                named, conn=conn, max_rows=max_rows, delta_scope=delta_scope, scope=scope, last=last
+            )
         entity_keys, enrollments = await asyncio.to_thread(
             self._arrow_delete_enrollments, keys, asyncio.get_running_loop()
         )
         marker_keys = await self._delete_marker_keys(keys)
         # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
         transaction.enroll_all(enrollments)
-        transaction.record_deletes(self, marker_keys, scope=delta_scope, epoch=marked)
+        transaction.record_deletes(self, marker_keys, scope=delta_scope, epoch=marked, last=last)
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         await arrow_store.write_arrow(
@@ -6337,6 +6385,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         *,
         conn: Any,
         max_rows: int | None,
+        last: bool = False,
     ) -> int:
         """:meth:`delete_rows` for a collection whose messages carry columns, on a store that returns what it deletes.
 
@@ -6357,6 +6406,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype conn: Any
         :param max_rows: the most keys one statement names; :attr:`BULK_MAX_ROWS` when None
         :ptype max_rows: int | None
+        :param last: as :meth:`delete_rows`
+        :ptype last: bool
         :return: the keys named
         :rtype: int
         """
@@ -6370,6 +6421,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             else self._delete_enrollments(named, None)
         )
         transaction.enroll_all(enrollments)
+        if last:
+            # every key enrolled and recorded (delete_rows): the table's file starts saving under the delete below
+            transaction.record_deletes(self, (), last=True)
         await self._evict_l1_many_off_loop(entity_keys)
         try:
             deleted = await store.delete_many_returning(
