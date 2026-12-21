@@ -225,11 +225,13 @@ class InMemoryDocumentStore:
         if new is None:
             del self._place[key]
             return
+        kept = key in self._place
         placed = self._place.setdefault(key, next(self._places))
         bucket = self._by_type.setdefault(new, {})
         bucket[key] = placed
-        if len(bucket) > 1 and placed < max(bucket.values()):
-            # A document that kept its place while changing type: rare, and the bucket is put back in order.
+        if kept and len(bucket) > 1:
+            # A document that kept its place while changing type: rare, and the bucket is put back in order. A new
+            # place is always the last, so every other write appends in order without a look at the bucket.
             self._by_type[new] = dict(sorted(bucket.items(), key=lambda item: item[1]))
 
     def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:

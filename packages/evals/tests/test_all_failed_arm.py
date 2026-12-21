@@ -69,6 +69,7 @@ from threetears.evals.kernel.host import SHARED_CORE, HostProfile, MeasureRegist
 from threetears.evals.kernel.metrics import MetricDescriptor, goal_check_measure
 from threetears.evals import Eval, Result
 from threetears.evals.analysis import summarize_run
+from threetears.evals.quick import EXIT_OK
 from threetears.evals.quick.graders import UNUSABLE_ANSWER
 from threetears.evals.quick.one_call import callable_host
 from threetears.evals.run import list_results
@@ -729,14 +730,14 @@ class TestAQuickClassifierLandsItsRefusalAsAMiss:
             f"plant → {UNUSABLE_ANSWER}": 4,
         }
 
-    async def test_its_accuracy_contrast_is_tested_not_untested(self) -> None:
+    async def test_its_accuracy_contrast_is_not_tested_and_fails_no_gate(self) -> None:
         comparison = await self._comparison()
         (verdict,) = comparison.verdicts("Accuracy", kind="contrast")
-        assert verdict.p_adjusted is not None and verdict.delta == -0.5
-        assert verdict.outcome != "untested"
-        # Four cases is under the floor a rate is read on, so the page states no difference for it.
-        (row,) = [row for row in comparison.contrasts() if row["reading"] == "Accuracy"]
-        assert row["verdict"] == "not tested (n=4)" and row["delta"] is None
+        # Its misses are refusals, not answers graded wrong: no answer of its was graded, so there is no drop to test,
+        # and the contrast fails no gate; its first line says the arm raised on every case.
+        assert (verdict.outcome, verdict.reason) == ("untested", "untestable")
+        assert (verdict.delta, verdict.p_adjusted) == (None, None)
+        assert comparison.exit_code() == EXIT_OK
 
 
 # =============================================================================

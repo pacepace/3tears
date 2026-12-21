@@ -78,11 +78,9 @@ Run again with cases appended, it continues, its error kept; a runner or grader 
   (a judge by model and criteria), not its code: rename it to compare an edit.
 Below: each measure's rate, the top misses and why, where the report is. A refusal goes to stderr,
   exit 2; an action that refuses answers with refused: and a remedy:.
-  Exit codes: 0 Every run completed and no gate failed (one arm with no bar registered for it is not
-    gated, so it exits 0 with failed or ungraded cases, which its first line counts); 1 A run did
-    not complete, or no arm had an answer graded; 2 Refused before it ran: the file, or what it
-    declares; 3 An error nothing anticipated, its traceback printed; 4 A comparison's gate failed,
-    or one arm missed a bar registered for it, with a line saying why.
+  Exit codes: 0 Every run completed and no gate failed; 1 A run did not complete, or no arm had an
+    answer graded; 2 Refused before it ran: the file, or what it declares; 3 An error nothing
+    anticipated, its traceback printed; 4 A comparison's gate or a bar failed, saying why.
 
 LATER TASKS, BY RUNG (https://github.com/pacepace/3tears/blob/<tag>/packages/evals/docs/ladder.md)
   Rung 2, a judge, checked against a person: Judge, Example

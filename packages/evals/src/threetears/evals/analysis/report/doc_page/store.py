@@ -129,10 +129,12 @@ def doc_verdicts_and_page(
         build (its refusal is then the last verdict).
     """
     # The check runs first: only it refuses a chart the page cannot draw (a scoreboard figure that does not exist), and
-    # the build would raise on one instead of answering. A document with a block verdict has no page to build.
+    # the build would raise on one instead of answering. A document with a block verdict has no page to build, which is
+    # one more verdict, at the first block that stops it, as a build's own refusal is.
     checked = check_report_doc(doc, report_input)
-    if any(verdict.invariant == _BLOCK_INVARIANT for verdict in checked):
-        return checked, None
+    blocked = [verdict for verdict in checked if verdict.invariant == _BLOCK_INVARIANT]
+    if blocked:
+        return [*checked, _refusal(f"{blocked[0].path} the page is not built while this block cannot be drawn")], None
     try:
         page = build(doc, report_input, strict=True, findings=findings, made=made)
     except UnresolvableReference as refused:
