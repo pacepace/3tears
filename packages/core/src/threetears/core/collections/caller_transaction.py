@@ -144,7 +144,7 @@ from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.frozen_state import with_chunk
 from threetears.core.loop_turns import LoopTurns, emptied, stepped
 from threetears.core.sql_fragments import quote_identifier
-from threetears.observe import get_logger
+from threetears.observe import contain, get_logger
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -2835,10 +2835,12 @@ async def _drop_unlanded(
         return
     try:
         await remove_in_worker(root, names)
-    except Exception as error:  # NOSILENT: logged; the files stay orphans, which the fold's sweep removes
-        log.warning(
-            "a delta file of a commit that did not land could not be removed at once; left to the sweep",
-            extra={"extra_data": {"files": names, "error": repr(error)}},
+    except Exception as error:  # prawduct:allow prawduct/broad-except -- contained: the files stay orphans, which the fold's sweep removes
+        contain(
+            error,
+            log=log,
+            what="a delta file of a commit that did not land could not be removed at once; left to the sweep",
+            extra={"files": names},
         )
         return
     OWN_DELTA_SAVES.swept(names)
