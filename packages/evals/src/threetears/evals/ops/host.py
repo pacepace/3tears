@@ -119,12 +119,13 @@ class OpsHost:
         rename reads so a rename never changes how definition drift finds the case; ``None`` for a host that
         seeds no template cases.
     :ivar campaign_export_max_bytes: The most characters of canonical JSON (sorted keys, no whitespace, ASCII) the
-        documents one ``campaign_export`` action call keeps may total before it is refused, counted as the closure is
-        read, a chunk of documents at a time. Characters, not heap: decoded, a document takes about 3 to 5 times its
-        JSON on the heap (3.3 to 4.8 measured on the package's fixtures), and a refused call holds the ceiling and one
-        chunk, so size it at a tenth of the serving process's headroom or less. The default, 16,000,000, holds about
-        80 MB at its peak. A campaign past it is exported in a process of its own (``python -m
-        threetears.evals.harness export``, or :func:`~threetears.evals.ops.campaign_export`), which holds no ceiling.
+        documents of one ``campaign_export`` page may total. A page call walks the closure's keys and links, then
+        reads only its own page's documents, so this bounds a page, never the closure: a page holds at most this and
+        the package's page size (1,000,000), whichever is less, and a document past it alone is refused, naming its
+        size. Characters, not heap: decoded, a document takes about 3 to 5 times its JSON on the heap. The default,
+        16,000,000, is past the page size, so it refuses only a document of more than 16,000,000 characters. A
+        campaign holding one is exported in a process of its own (``python -m threetears.evals.harness export``, or
+        :func:`~threetears.evals.ops.campaign_export`), which holds no ceiling.
     :ivar model_family: The host's reading of a model's family (the vendor that trained it, such as ``anthropic``), by
         the id a launch names it by, or ``None`` for a model it cannot place. Read where a judge is held to another
         family than the model whose output it scores (``writer_pairwise``); ``None`` for a host that places no

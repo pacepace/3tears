@@ -15,7 +15,11 @@ Over the toy host's corpus campaign, its store held in hand so a test writes wha
   2026-11-08);
 - **every type the engine stores is reached by the closure or declared unreachable**, read from the module's source;
 - **the profile's digest is the package's**, the one the courier's committed case records;
-- **pages joined are the single call's export**, through the operation and through the action.
+- **pages joined are the single call's export**, through the operation and through the action; every whole export
+  here is checked against its pages joined, so each closure shape holds the paged walk (keys and links alone) to it;
+- **a page call holds one page**: a closure several times the host's ceiling is answered page by page, each page under
+  the ceiling and the call's measured peak a few times the ceiling, never the closure; one document past the ceiling
+  alone is refused.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import json
+import tracemalloc
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -34,12 +39,14 @@ from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.analysis.bundle.schema import host_declarations_digest
 from threetears.evals.harness import ReasonedOn
 from threetears.evals.harness.writer_cases import WriterCaseFile
-from threetears.evals.kernel import EvalInsight, NotFoundError, UnreadableRecordError, ValidationFailedError
+from threetears.evals.kernel import ConflictError, EvalInsight, NotFoundError, UnreadableRecordError
+from threetears.evals.kernel import ValidationFailedError
 from threetears.evals.ops import CampaignExport, OpsHost, UnresolvedLink, campaign_export
 from threetears.evals.schema import DOC_TYPE_FACTS, CatalogRubricDim, JudgeConfig, JudgeConfigTombstone, RubricDim
 from threetears.evals.schema import ClaimEvidence, EvalTrace, EvidenceDocument, Segment, TextMap, TextMapPiece
 from threetears.evals.schema.models import eval_trace_doc_id, judge_config_of
-from threetears.evals.storage import InMemoryDocumentStore
+from threetears.evals.schema import DocumentStore
+from threetears.evals.storage import InMemoryDocumentStore, SqliteDocumentStore
 
 from packages.evals.tests.fixtures.writer_cases.export_held_out_cases import held_out_path
 from packages.evals.tests.json_support import json_at, json_list
@@ -63,16 +70,34 @@ BUILT_BY = "packages.evals.tests.fixtures.toyhost.profile:toyhost_profile"
 class Toy:
     """The toy host's operations host over a store this test holds."""
 
-    def __init__(self, *, generation: bool = False, store: InMemoryDocumentStore | None = None) -> None:
-        self.store = store if store is not None else InMemoryDocumentStore()
+    def __init__(self, *, generation: bool = False, store: DocumentStore | None = None) -> None:
+        self.store: DocumentStore = store if store is not None else InMemoryDocumentStore()
         self.fixture = ops_fixture(generation=generation, store=self.store)
         self.host: OpsHost = self.fixture.host
         self.campaign_id = self.fixture.campaign.id
 
     def export(self, campaign_id: str | None = None, **given: Any) -> CampaignExport:
+        """The export; asked for it whole, with no ceiling, also read page by page and held equal to its pages
+        joined, so every closure shape a test builds holds the paged walk, which reads keys and links alone, to it."""
+        exported = self.read(campaign_id, **given)
+        if not given.keys() & {"paged", "after_doc_type", "after_document_id", "max_bytes"}:
+            pages = self.pages(campaign_id, **given)
+            joined = [document for page in pages for document in page.documents]
+            assert pages[0].model_copy(update={"documents": joined, "page": None}) == exported, "the walk missed a link"
+        return exported
+
+    def read(self, campaign_id: str | None = None, **given: Any) -> CampaignExport:
         return campaign_export(
             self.host.eval_host, SCOPE, campaign_id or self.campaign_id, **{"built_by": BUILT_BY, **given}
         )
+
+    def pages(self, campaign_id: str | None = None, **given: Any) -> list[CampaignExport]:
+        """Every page of the paged export, each call naming the cursor the page before gave."""
+        pages = [self.read(campaign_id, paged=True, **given)]
+        while (page := pages[-1].page) is not None and page.next_after_doc_type is not None:
+            after = {"after_doc_type": page.next_after_doc_type, "after_document_id": page.next_after_document_id}
+            pages.append(self.read(campaign_id, paged=True, **after, **given))
+        return pages
 
     def documents(self, doc_type: str, **field_eq: Any) -> list[dict[str, Any]]:
         return self.store.by_doc_type(doc_type, SCOPE, **field_eq)
@@ -581,22 +606,11 @@ def _padded(toy: Toy, count: int = 8) -> None:
         assert toy.store.merge_fields(result["id"], SCOPE, {"kind_payload": {"padding": "x" * PADDING}})
 
 
-def _pages(toy: Toy) -> list[CampaignExport]:
-    pages = [toy.export(paged=True)]
-    while (page := pages[-1].page) is not None and page.next_after_doc_type is not None:
-        pages.append(
-            toy.export(
-                paged=True, after_doc_type=page.next_after_doc_type, after_document_id=page.next_after_document_id
-            )
-        )
-    return pages
-
-
 def test_pages_joined_are_the_single_calls_export() -> None:
     toy = Toy()
     _padded(toy)
     whole = toy.export()
-    pages = _pages(toy)
+    pages = toy.pages()
 
     assert len(pages) >= 3, "the padding spans several pages"
     joined = [document for page in pages for document in page.documents]
@@ -789,20 +803,132 @@ async def _action_pages(host: OpsHost, campaign_id: str) -> list[Any]:
         }
 
 
-async def test_the_action_refuses_a_closure_past_its_hosts_ceiling_naming_the_size_and_the_way_out() -> None:
-    toy = off_loop(Toy)
-    off_loop(_padded, toy)
-    whole = off_loop(toy.export)
-    assert _closure_bytes(whole) > 1_000_000, "the padded closure is past the ceiling set below"
-    lowered = dataclasses.replace(toy.host, campaign_export_max_bytes=1_000_000)
+def _bytes(document: Mapping[str, Any]) -> int:
+    return len(json.dumps(document, sort_keys=True, separators=(",", ":")))
 
-    (refused,) = await _action_pages(lowered, toy.campaign_id)
+
+async def test_the_action_exports_a_closure_several_times_its_hosts_ceiling_page_by_page() -> None:
+    """Discodon production (2026-11-26) was refused on the first page of a closure past the host's ceiling. A page call
+    now reads the closure's links and its own page's documents, so the ceiling bounds a page: every page is answered,
+    each under it, each carrying the whole closure's manifest and digest, and the pages join to the whole export."""
+    toy = off_loop(Toy)
+    off_loop(_padded, toy, count=20)
+    whole = off_loop(toy.export, built_by=None)
+    ceiling = 1_000_000
+    assert _closure_bytes(whole) > 5 * ceiling, "the closure is several times the ceiling"
+    lowered = dataclasses.replace(toy.host, campaign_export_max_bytes=ceiling)
+
+    outcomes = await _action_pages(lowered, toy.campaign_id)
+    assert not any(outcome.is_error for outcome in outcomes), outcomes[-1].text
+    pages = [CampaignExport.model_validate(outcome.structured) for outcome in outcomes]
+    assert len(pages) > 5
+    for page in pages:
+        assert page.page is not None and page.page.byte_ceiling == ceiling
+        assert sum(_bytes(document) for document in page.documents) <= ceiling
+        assert page.manifest == whole.manifest, "every page carries the whole closure's counts, names and digest"
+    joined = [document for page in pages for document in page.documents]
+    assert pages[0].model_copy(update={"documents": joined, "page": None}) == whole
+
+
+async def test_a_page_call_s_measured_peak_is_a_page_never_the_closure(tmp_path: Path) -> None:
+    """Measured, over a store that decodes what it reads (SQLite), as a database-backed host's does: each action call's
+    traced peak is a few times the ceiling, its page and the result built from it, while a whole read's is the closure.
+    Measured on 2026-12-21: about 2.0 MB a call at a 1 MB ceiling over a 7.4 MB closure, the whole read 8.2 MB."""
+    toy = off_loop(Toy, store=off_loop(SqliteDocumentStore, tmp_path / "store.sqlite"))
+    off_loop(_padded, toy, count=24)
+    ceiling = 1_000_000
+    closure = _closure_bytes(off_loop(toy.read))
+    assert closure > 7 * ceiling
+    lowered = dataclasses.replace(toy.host, campaign_export_max_bytes=ceiling)
+    (evals, _admin) = eval_catalogue().mount_all(standard_tools("evals"))
+    call: dict[str, Any] = {"action": "campaign_export", "campaign_id": toy.campaign_id}
+    peaks: list[int] = []
+    while True:
+        tracemalloc.start()
+        try:
+            outcome = await evals.call(call, host=lowered, caller=CALLER)
+            peaks.append(tracemalloc.get_traced_memory()[1])
+        finally:
+            tracemalloc.stop()
+        assert not outcome.is_error, outcome.text
+        page = CampaignExport.model_validate(outcome.structured).page
+        assert page is not None
+        if page.next_after_doc_type is None:
+            break
+        call |= {
+            "export_after_doc_type": page.next_after_doc_type,
+            "export_after_document_id": page.next_after_document_id,
+        }
+    tracemalloc.start()
+    try:
+        off_loop(toy.read)
+        whole_peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert len(peaks) > 5
+    assert max(peaks) < 3 * ceiling, peaks
+    assert whole_peak > closure > 2 * max(peaks), "the measure sees a whole read's closure, and no page call holds it"
+
+
+async def test_a_document_past_the_hosts_ceiling_is_refused_alone_naming_its_size() -> None:
+    """A page holds whole documents, so one past the ceiling is the one thing not served: the pages before it are."""
+    toy = off_loop(Toy)
+    off_loop(_padded, toy, count=1)
+    whole = off_loop(toy.export, built_by=None)
+    (heavy,) = [document for document in whole.documents if _bytes(document) > 300_000]
+    ceiling = 200_000
+    outcomes = await _action_pages(dataclasses.replace(toy.host, campaign_export_max_bytes=ceiling), toy.campaign_id)
+
+    *served, refused = outcomes
+    assert served and not any(outcome.is_error for outcome in served)
     assert refused.is_error
     assert (
-        f"the closure of campaign '{toy.campaign_id}' passed the export ceiling of 1,000,000 bytes, at " in refused.text
-    )
+        f"the eval_result {heavy['id']!r} of campaign {toy.campaign_id!r} is {_bytes(heavy):,} bytes, past the export "
+        "ceiling of 200,000 bytes"
+    ) in refused.text
     assert "python -m threetears.evals.harness export" in refused.text
-    assert "threetears.evals.ops.campaign_export(host, scope_id, campaign_id" in refused.text
+    joined = [
+        document for outcome in served for document in CampaignExport.model_validate(outcome.structured).documents
+    ]
+    assert joined == whole.documents[: len(joined)] and whole.documents[len(joined)] == heavy
+
+
+class RemovingStore(InMemoryDocumentStore):
+    """The memory store, deleting one document the moment a read of whole documents first asks for it: a write landing
+    between a page call's walk and its read of the page."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.remove: tuple[str, str] | None = None
+
+    def get_many(
+        self,
+        doc_type: str,
+        doc_ids: Sequence[str],
+        scope_id: str,
+        *,
+        exclude: Sequence[str] = (),
+        keep: Sequence[str] = (),
+    ) -> list[dict[str, Any]]:
+        if self.remove is not None and not exclude and doc_type == self.remove[0] and self.remove[1] in doc_ids:
+            assert self.delete(self.remove[1], scope_id)
+            self.remove = None
+        return super().get_many(doc_type, doc_ids, scope_id, exclude=exclude, keep=keep)
+
+
+def test_a_document_removed_while_its_page_is_read_refuses_the_page_as_moved() -> None:
+    """The walk named it and the page's read no longer finds it: the page would not join to one export, so it is
+    refused as a conflict, and the next call reads the moved closure."""
+    store = RemovingStore()
+    toy = Toy(store=store)
+    run_id = toy.campaign()["aspects"][0]["run_ids"][0]
+    store.remove = ("eval_run", run_id)
+    with pytest.raises(ConflictError) as moved:
+        toy.read(paged=True)
+    assert f"the eval_run {run_id!r} of campaign {toy.campaign_id!r}'s closure was removed" in moved.value.message
+    assert moved.value.remedy == "read the export again from its first page"
+    assert ("eval_run", run_id) not in set(_keys(toy.read(paged=True).documents))
 
 
 #: The most whole documents the module states one read under a ceiling returns.
@@ -961,14 +1087,22 @@ def test_the_function_exports_a_closure_past_the_actions_ceiling() -> None:
 
 
 async def test_the_host_raises_and_lowers_the_ceiling() -> None:
+    """The ceiling bounds a page: under the closure it pages, at it the closure is one page, and under the largest
+    document the page holding it is refused."""
     toy = off_loop(Toy)
-    size = _closure_bytes(off_loop(toy.export))
+    whole = off_loop(toy.export)
+    size, largest = _closure_bytes(whole), max(_bytes(document) for document in whole.documents)
     assert toy.host.campaign_export_max_bytes == 16_000_000, "the default a host that sets none holds"
-    for ceiling, refused in ((size - 1, True), (size, False), (size * 10, False)):
+    for ceiling, answered in ((size - 1, 2), (size, 1), (size * 10, 1)):
         outcomes = await _action_pages(
             dataclasses.replace(toy.host, campaign_export_max_bytes=ceiling), toy.campaign_id
         )
-        assert outcomes[-1].is_error is refused, (ceiling, outcomes[-1].text)
+        assert not outcomes[-1].is_error, (ceiling, outcomes[-1].text)
+        assert len(outcomes) == answered, (ceiling, len(outcomes))
+    outcomes = await _action_pages(
+        dataclasses.replace(toy.host, campaign_export_max_bytes=largest - 1), toy.campaign_id
+    )
+    assert outcomes[-1].is_error and "past the export ceiling" in outcomes[-1].text
     for bad in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="campaign_export_max_bytes must be a positive integer"):
             unchecked(dataclasses.replace)(toy.host, campaign_export_max_bytes=bad)
@@ -988,9 +1122,12 @@ def test_a_reading_host_takes_the_ceiling() -> None:
 async def test_the_action_on_a_reading_host_holds_the_ceiling_it_was_given() -> None:
     toy = off_loop(Toy)
     off_loop(_padded, toy)
-    reading = OpsHost.reading(toy.host.eval_host, campaign_export_max_bytes=1_000_000)
-    (refused,) = await _action_pages(reading, toy.campaign_id)
-    assert refused.is_error and "export ceiling of 1,000,000 bytes" in refused.text
+    reading = OpsHost.reading(toy.host.eval_host, campaign_export_max_bytes=500_000)
+    outcomes = await _action_pages(reading, toy.campaign_id)
+    assert not any(outcome.is_error for outcome in outcomes), outcomes[-1].text
+    pages = [CampaignExport.model_validate(outcome.structured) for outcome in outcomes]
+    assert all(page.page is not None and page.page.byte_ceiling == 500_000 for page in pages)
+    assert all(sum(_bytes(document) for document in page.documents) <= 500_000 for page in pages)
 
 
 def test_a_persons_label_of_a_unit_travels_with_the_campaign_whose_result_it_rates() -> None:
