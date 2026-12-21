@@ -504,6 +504,7 @@ def _compare(
     no_turn: tuple[str, ...] = (),
     contended: tuple[str, ...] = (),
     places: Mapping[str, int] | None = None,
+    silent: tuple[str, ...] = (),
 ) -> _Tested:
     """Test one contrast against the control on one reading, before correction.
 
@@ -540,12 +541,15 @@ def _compare(
         (:func:`~threetears.evals.analysis.bundle.trials.bet_places`), on a quick-path comparison (every result of a
         kind only the quick path launches, read with no plan of looks); None otherwise. Where given, a paired reading on a declared range is read by the mixture bet over its cases in
         that order (:func:`_bet_samples`), its p, its equivalence p and its interval alike.
+    :param silent: Which sides (``"control"``, ``"arm"``) answered nothing (:func:`_answered_none`): every trial of
+        theirs a grader read was a failure to answer, stored as a miss, so a test would read the raises as a drop. No
+        test runs; the comparison is ``untested``, saying so, and states no delta, no p and no mean of a silent side.
     :return: The comparison with its adjusted p's, interval and verdict still unset, its raw p's (None where no
         test produced one) for the family's correction, and the samples the test read, for the interval.
     """
     (control_key, control_values), (contrast_key, contrast_values) = control, contrast
     a, b, paired = _test_samples(control_values, contrast_values)
-    bet = _bet_samples(control_values, contrast_values, value_range, places) if paired else None
+    bet = _bet_samples(control_values, contrast_values, value_range, places) if paired and not silent else None
     # On a quick-path comparison the mixture bet reads a paired reading on its declared range, in its committed order.
     # Elsewhere, a reading on 0 to 1 is read by the bounded test whatever its spread (:func:`_fixed_count_test`; its family
     # tunes its stakes to the level its interval is read at), and any
@@ -556,7 +560,8 @@ def _compare(
         if bet is None
         else separation_test(*bet, paired=True, value_range=value_range, mixture=True)
     )
-    p_raw = separation.p
+    # A side that answered nothing has only its raises to read: no test runs, so the comparison joins no family.
+    p_raw = None if silent else separation.p
     hedges_g, _, _ = composite_significance(a, b, paired=paired)
     no_spread = (
         no_spread_p([exact_decimal(x) for x in a], [exact_decimal(y) for y in b], paired=paired)
@@ -566,17 +571,22 @@ def _compare(
     if no_spread is not None:
         # No spread, decided exactly: no finite effect size, whatever a float residue lets the t statistic say.
         hedges_g = None
-    mean_a = sum(a) / len(a) if a else None
-    mean_b = sum(b) / len(b) if b else None
+    mean_a = sum(a) / len(a) if a and "control" not in silent else None
+    mean_b = sum(b) / len(b) if b and "arm" not in silent else None
     untested_reason = None
     untested_state: StateOf | None = None
     if p_raw is None:
         # Named from the branch that refused, since the causes have different remedies.
         if no_turn:
+            # Said ahead of a side that answered nothing, which took no turn either: on a turn's time or spend this is
+            # the reason the reading itself has nothing.
             untested_reason = (
                 f"every result of the {' and the '.join(no_turn)} failed with no turn taken, so there is no "
                 "turn's time or spend to compare"
             )
+            untested_state = StateOf(state="not_available", reason="not_recorded")
+        elif silent:
+            untested_reason = _answered_nothing_reason(silent)
             untested_state = StateOf(state="not_available", reason="not_recorded")
         elif contended:
             untested_reason = (
@@ -638,7 +648,7 @@ def _compare(
         hedges_g=hedges_g if p_raw is not None else None,
         test=None if p_raw is None else ("paired" if paired else "unpaired"),
         pairing_correlation=None if r is None else PairingCorrelation(r=r, n_cases=len(a)),
-        basis=separation.basis,
+        basis=None if silent else separation.basis,
         p_raw=p_raw,
         equivalence_margin=margin,
         margin_source=margin_source if threshold is not None else None,
@@ -666,8 +676,38 @@ def _compare(
         value_range,
         bet_samples=bet,
         untested_state=untested_state,
-        tuned=bet is None and separation.basis == "bounded" and _reads_0_to_1(a, b, value_range),
+        tuned=not silent and bet is None and separation.basis == "bounded" and _reads_0_to_1(a, b, value_range),
     )
+
+
+def _answered_nothing_reason(silent: Sequence[str]) -> str:
+    """Why a comparison with a side that answered nothing is not tested, naming the side (``control``, ``arm``) or
+    both: ``the arm failed on every case without answering, so no answer of its was graded``."""
+    if len(silent) > 1:
+        return (
+            f"the {' and the '.join(silent)} each failed on every case without answering, so no answer of theirs was "
+            "graded"
+        )
+    return f"the {silent[0]} failed on every case without answering, so no answer of its was graded"
+
+
+#: The causes of a failed trial in which the candidate gave no answer for a grader to read: its runner raised, or its
+#: model call failed. The trial counts against the arm, as ``PassCount.none_answered`` counts it.
+_NO_ANSWER: frozenset[str] = frozenset({"model_failed", "code_raised"})
+
+
+def _answered_none(
+    members: Sequence[ResultView], *, rubric_threshold: int, catalog: Mapping[str, MetricDescriptor]
+) -> bool:
+    """Whether a cell answered nothing: it has a graded trial, and on every one the candidate failed without answering
+    (:func:`~threetears.evals.analysis.bundle.trials.read_trial`, the reading the scoreboard counts), so its readings
+    are its raises stored as misses. ``PassCount.none_answered`` is the same rule over an arm's census."""
+    graded = [
+        reading
+        for result in members
+        if (reading := read_trial(result, rubric_threshold=rubric_threshold, catalog=catalog)).state != "lost"
+    ]
+    return bool(graded) and all(reading.state == "failed" and reading.cause in _NO_ANSWER for reading in graded)
 
 
 #: Why a quick-path comparison is untested while fewer than two of its cases lead its committed order complete: the bet
@@ -1839,6 +1879,13 @@ def multiple_comparisons(
         counts = _trial_pass_counts(members, rubric_threshold=rubric_threshold, catalog=catalog)
         values[key][("trial", TRIAL_PASS_NAME)] = {case: passed / usable for case, (passed, usable) in counts.items()}
         trials[key] = counts
+    # The cells that answered nothing: no comparison or guardrail reads one against another, since its readings are its
+    # raises stored as misses (:func:`_answered_none`).
+    silent_cells = {
+        key
+        for key, members in results_by_cell.items()
+        if _answered_none(members, rubric_threshold=rubric_threshold, catalog=catalog)
+    }
     pairs = [
         (control_key, contrast_key)
         for control_key in sorted(values)
@@ -1906,6 +1953,9 @@ def multiple_comparisons(
                     ),
                     contended=_contended_sides(reading, (control_key, contrast_key), catalog, contended),
                     places=reread_order,
+                    silent=tuple(
+                        side for side, key in (("control", control_key), ("arm", contrast_key)) if key in silent_cells
+                    ),
                 )
                 confounds = pair_confounds[(control_key, contrast_key)]
                 tested.append(
@@ -1982,7 +2032,8 @@ def multiple_comparisons(
         )
         for reading in sorted(guardrail_readings)
         for control_key, contrast_key in sorted(pairs, key=lambda pair: (pair[0][1], pair[1][0]))
-        if values[control_key].get(reading) or values[contrast_key].get(reading)
+        if (values[control_key].get(reading) or values[contrast_key].get(reading))
+        and not {control_key, contrast_key} & silent_cells
     ]
     floor_contrasts = [
         _floor_contrast(

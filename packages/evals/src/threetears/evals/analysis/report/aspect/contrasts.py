@@ -131,16 +131,11 @@ def aspect_verdict(
 def _tested(
     bundle: AnalysisContextBundle,
 ) -> dict[tuple[str, str, str, str | None], tuple[FamilyComparison, ComparisonFamily]]:
-    """Each contrast the bundle tested with its family, by its arm, reading and aspect, as a verdict names it: every
-    one but those against an arm that answered nothing
-    (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`), which state no figures and no advice, since
-    nothing was compared with it."""
-    silent = answered_nothing(bundle)
+    """Each contrast the bundle tested with its family, by its arm, reading and aspect, as a verdict names it."""
     return {
         (comparison.contrast.variant_key, comparison.name, comparison.reading, family.aspect): (comparison, family)
         for family in bundle.multiple_comparisons.families
         for comparison in family.comparisons
-        if not {comparison.contrast.variant_key, comparison.control.variant_key} & silent
     }
 
 
@@ -778,10 +773,12 @@ def _contrast_reason(comparison: FamilyComparison) -> tuple[VerdictReason, str |
 
 
 def _nothing_graded_why(comparison: FamilyComparison, silent: frozenset[str], named: str, control: str) -> str | None:
-    """Why a contrast against an arm that answered nothing
-    (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`) is not tested: ``b failed on every case without
-    answering, so no answer of its was graded``; None where both of its arms answered. A runner's raise is stored as a
-    miss, so a test there would read the raise as a drop."""
+    """Why the bundle left a contrast against an arm that answered nothing untested, naming the arm as the page does
+    (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`): ``b failed on every case without answering, so
+    no answer of its was graded``, where the bundle's reason says ``the arm``; None where the bundle tested it, or both of
+    its arms answered. A runner's raise is stored as a miss, so a test there would read the raise as a drop."""
+    if comparison.verdict != "untested":
+        return None
     sides = [
         name
         for name, key in ((named, comparison.contrast.variant_key), (control, comparison.control.variant_key))
@@ -812,9 +809,9 @@ def contrast_verdicts(
     (``MultipleComparisons.exploratory``) instead, for the page's exploratory table alone: no verdict line, first
     screen or call reads a lead.
 
-    A contrast against an arm that answered nothing
-    (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`) is ``untested``, its reason saying so: its
-    runner's raises are stored as misses, so the test's figure is the raise, never a drop, and no gate fails on it.
+    A contrast against an arm that answered nothing is ``untested`` in the bundle, whose reason names the side
+    (``the arm``); its verdict names the arm as the page does (:func:`_nothing_graded_why`). Its runner's raises are
+    stored as misses, so a test's figure would be the raise, never a drop, and no gate fails on it.
     """
     arm = _cell_namer(surface, _arm_names(bundle, labels=arm_labels))
     rulers = report_rulers(surface, bundle.measure_catalog)
@@ -836,7 +833,7 @@ def contrast_verdicts(
             control = arm(comparison.control.variant_key, comparison.control.apparatus_class_id)
             outcome = comparison.verdict
             if (nothing := _nothing_graded_why(comparison, silent, named, control)) is not None:
-                outcome, reason, detail = "untested", "untestable", nothing
+                detail = nothing
                 words = f"not tested ({nothing})"
             elif (small := PageForms.small_n(comparison)) is not None:
                 reason = "too_few_cases"
@@ -1328,9 +1325,9 @@ def contrast_rows(
     :func:`contrast_verdicts`' order: never a lead beside declared primary readings (``MultipleComparisons.exploratory``).
 
     The page shows only the contrasts that can resolve; a program reads them all here. A contrast with a side under
-    the case floor states no change, interval, effect size or p: on so few cases a rate states none. Nor does one
-    against an arm that answered nothing (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`), whose
-    own mean is None too, as is the row's advice: nothing was compared with it, and its ``verdict`` says why. Every figure
+    the case floor states no change, interval, effect size or p: on so few cases a rate states none. Nor does one the
+    bundle states no change for, as against an arm that answered nothing, whose own mean is None too, as is the row's
+    advice: nothing was compared with it, and its ``verdict`` says why. Every figure
     is the page's, on the reading's one ruler for the report, and ``unit`` names it: a share in percent (its change
     and interval in points), a cost on the scale its ``reading`` names, a time in the unit the page states it in. A
     program that wants the measure's own units reads :attr:`Report.verdicts` or the bundle, never these rows.
@@ -1354,16 +1351,14 @@ def contrast_rows(
         forms = PageForms.of_bundle(bundle)
     verdicts = iter(contrast_verdicts(bundle, surface, arm_labels=arm_labels, forms=forms))
     rulers = report_rulers(surface, bundle.measure_catalog)
-    silent = answered_nothing(bundle)
     rows: list[dict[str, CellValue]] = []
     for family in bundle.multiple_comparisons.families:
         for comparison in family.comparisons:
             verdict = next(verdicts)
             ruler = rulers.of(comparison.name, comparison.reading)
-            # A contrast against an arm that answered nothing states no figure of a test, as one under the case floor
-            # states none: nothing was compared, and its verdict says why.
-            nothing = bool({comparison.contrast.variant_key, comparison.control.variant_key} & silent)
-            untold = nothing or forms.small_n(comparison) is not None
+            # A contrast with no change states no figure of a test, as one under the case floor states none: nothing
+            # was compared (against an arm that answered nothing, say), and its verdict says why.
+            untold = comparison.delta is None or forms.small_n(comparison) is not None
             form = forms.change_money(comparison.name, comparison.reading)
             places = forms.contrast_places(comparison.name, comparison.reading)
             # A program's row has no header to carry the interval's level, so the cell says it; where neither arm
@@ -1395,13 +1390,8 @@ def contrast_rows(
                     "unit": ruler.unit,
                     "contrast": verdict.arm,
                     "control": verdict.control,
-                    # An arm that answered nothing has no mean: its runner's raises are stored as misses.
-                    "control_mean": None
-                    if comparison.control.variant_key in silent
-                    else _on_ruler(comparison.control.mean, ruler),
-                    "arm_mean": None
-                    if comparison.contrast.variant_key in silent
-                    else _on_ruler(comparison.contrast.mean, ruler),
+                    "control_mean": _on_ruler(comparison.control.mean, ruler),
+                    "arm_mean": _on_ruler(comparison.contrast.mean, ruler),
                     "delta": None if untold else _on_ruler(comparison.delta, ruler),
                     "change": None
                     if untold or comparison.delta is None
@@ -1423,7 +1413,7 @@ def contrast_rows(
                     "p_adjusted": None if untold else comparison.p_adjusted,
                     "verdict": verdict.words,
                     "cases": _comparison_cases(comparison),
-                    "advice": None if nothing else comparison.advice,
+                    "advice": comparison.advice,
                 }
             )
     return rows
