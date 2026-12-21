@@ -465,6 +465,7 @@ _OUTCOME_WORDS: dict[CaseOutcome, str] = {
     "excluded": "excluded",
 }
 
+
 def _set_aside_by_the_cap(whose: str) -> str:
     """The one wording of a judging the cost cap set aside, for the results line and the case line: it names no cause,
     since the stop line gives the cause the cap's record holds (too little left, or a result it could not price)."""
