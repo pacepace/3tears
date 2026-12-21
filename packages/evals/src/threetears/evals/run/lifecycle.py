@@ -729,8 +729,8 @@ class _BilledClaimsClient:
             raise RuntimeError("a claims re-judge was asked to search with no web port bound")
         self._admit(self._query_price[0], what="its next search")
 
-        def bill(reported: float | None) -> None:
-            searched = search_bill(web, reported, self._query_price)
+        def bill(reported: float | None, sent: bool) -> None:
+            searched = search_bill(web, reported, self._query_price, searched=sent)
             self.searched.append(searched)
             self._count(searched.cost_usd)
 

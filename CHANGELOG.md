@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a search a port answered without searching bills no query unit
+
+**Changed.** A host's web search port can say it answered without a search. Nothing a host must change: a port that
+says nothing bills as before.
+
+- `WebSearchResult.searched` says whether answering sent a search to a search engine. Set it `False` for an answer
+  served without one, such as a cache hit or a repeat. Left unset, it reads as `not replayed`. A result marked both
+  replayed and searched is refused. The engine bills an answer with no search as a call of the port and no `query`
+  unit, at the cost the result reports, and at nothing (`<identity>:not_searched`) when it reports none. A declared
+  rate or the port's ceiling never prices it. So a judge row's `query` units count only the searches really made.
+  `RecordedWebSearch` answers every replay and repeat with `searched=False`.
+- `spend_by_mode` also totals metered units (`SpendByMode.units`), for each mode by role, provider and unit
+  (`UnitsSpent`). It counts every stored usage row that names a unit, including the rows of a cell's re-judges and
+  re-grades. A row that names its unit but no count of it is counted apart as calls with units unknown, never as
+  none. `SpendByMode.attempts_units_unknown` counts the rows written over an earlier attempt: no stored row keeps
+  that attempt's units.
+
 ### evals: wrong numbers and exit codes, and what hurt a host in production
 
 **Fixed.** Nothing a host must change; the new fields and the promoted names are additive.
