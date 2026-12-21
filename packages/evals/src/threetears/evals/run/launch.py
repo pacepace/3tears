@@ -3457,6 +3457,10 @@ class LaunchQuote:
     :ivar case_count: The case count the quote put in place of each plan's, for a hypothetical grid; ``None``
         when every arm is quoted at its plan, as the launch would price it.
     :ivar arms: Every arm's verdict, in arm order.
+    :ivar spend_mode: What the quoted launch spends for, as its arms were planned and priced under it.
+    :ivar notices: What planning and pricing the arms told the caller beside the price, in the order told: what a
+        kind disclosed on the launch's group (:meth:`LaunchGroup.disclose`), then each served-model check that could
+        not be made. The launch tells its caller the same (:attr:`AdmittedLaunch.notices`).
     """
 
     template_id: str
@@ -3467,6 +3471,8 @@ class LaunchQuote:
     n_variations: int
     case_count: int | None
     arms: tuple[ArmVerdict, ...]
+    spend_mode: SpendMode = "apparatus"
+    notices: tuple[str, ...] = ()
 
 
 async def quote_launch(
@@ -3491,6 +3497,7 @@ async def quote_launch(
     case_count: int | None = None,
     cell_timeout_s: float | None = None,
     case_set: CaseSetRef | None = None,
+    spend_mode: SpendMode = "apparatus",
 ) -> LaunchQuote:
     """What :func:`start_run` with the same arguments would make of its arms' prices — read-only.
 
@@ -3524,10 +3531,13 @@ async def quote_launch(
         grid; ``None`` quotes each at its plan, as the launch prices it.
     :param cell_timeout_s: As :func:`start_run` takes it; refused as the launch refuses it, and prices nothing.
     :param case_set: As :func:`start_run` takes it; resolved and refused as the launch resolves and refuses it.
-    :return: The quote.
+    :param spend_mode: As :func:`start_run` takes it, and refused as a launch no schedule makes refuses it
+        (``monitoring``). The provisional group the arms are planned and priced in carries it
+        (:attr:`LaunchGroup.spend_mode`), so a kind reads the mode of the launch being quoted.
+    :return: The quote, carrying what the arms' kind disclosed on the group (:attr:`LaunchQuote.notices`).
     :raises NotFoundError: The template is not found.
-    :raises ValidationFailedError: Any refusal :func:`start_run` makes before it prices an arm, or a
-        ``case_count`` below one.
+    :raises ValidationFailedError: Any refusal :func:`start_run` makes before it prices an arm (a kind's refusal in
+        ``plan_arm`` or ``price_largest_call`` among them), or a ``case_count`` below one.
     :raises ValueError: The kind planned an arm contradicting what it named.
     """
     if case_count is not None and case_count < 1:
@@ -3535,6 +3545,7 @@ async def quote_launch(
             f"case_count prices a grid of at least one case; got {case_count}",
             remedy="pass one of at least 1, or omit it to price each arm at its plan",
         )
+    refuse_monitoring_without_a_schedule(spend_mode, None)
     settings = host.settings()
     mode = _refuse_launch_arguments(
         host,
@@ -3564,7 +3575,9 @@ async def quote_launch(
         apparatus_settings=apparatus_settings,
         case_set=case_set,
     )
-    # A provisional group: nothing joins it, and its id stamps only a budget nothing is admitted to.
+    # A provisional group: nothing joins it, and its id stamps only a budget nothing is admitted to. It carries the
+    # launch's mode, which a kind may plan or price by, and keeps what the kind discloses for the quote to say.
+    group = LaunchGroup(candidate_models=models, group_id=str(host.ids()), spend_mode=spend_mode)
     planned = await _planned_arms(
         host,
         dispatched.launchable,
@@ -3572,7 +3585,7 @@ async def quote_launch(
             host,
             settings,
             dispatched,
-            LaunchGroup(candidate_models=models, group_id=str(host.ids())),
+            group,
             subject_id=subject_id,
             models=models,
             k_runs=k_runs,
@@ -3588,6 +3601,8 @@ async def quote_launch(
             max_metered_calls=max_metered_calls,
         ),
     )
+    for notice in _served_notices(planned):
+        group.disclose(notice)
     if case_count is not None:
         planned = [
             replace(request, arm_plan=replace(request.arm_plan, case_count=case_count))
@@ -3604,6 +3619,8 @@ async def quote_launch(
         n_variations=n_variations,
         case_count=case_count,
         arms=tuple([_judged(request, await _arm_price(host, request)) for request in planned]),
+        spend_mode=spend_mode,
+        notices=tuple(group.notices),
     )
 
 
