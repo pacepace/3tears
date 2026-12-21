@@ -37,7 +37,7 @@ from threetears.evals.analysis.report.model import (
     table_row,
 )
 from threetears.evals.analysis.report.unit_once import interval_beside
-from threetears.evals.analysis.report.verdict import MIN_CASES
+from threetears.evals.analysis.report.verdict import MIN_CASES, NOTHING_GRADED, answered_nothing
 from threetears.evals.analysis.report.words import (
     CASES_READING,
     judged_heading,
@@ -76,7 +76,8 @@ def _readings_blocks(
     The readings are the ones a contrast would have tested, had there been a control (every measure with a better
     end on a merit axis, a guardrail among them, and every judged dimension), so the one-arm page reads the same
     figures a comparison would. The per-label statistics are the per-label table's, and the strata the stratum
-    table's.
+    table's. An arm that answered nothing (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`) reads
+    :data:`~threetears.evals.analysis.report.verdict.NOTHING_GRADED` on every row, as the console does, never 0%.
     """
     contrasted = any(family.comparisons for family in bundle.multiple_comparisons.families)
     if contrasted or len({cell.variant_key for cell in surface.cells}) != 1:
@@ -84,6 +85,7 @@ def _readings_blocks(
     cell_name = _cell_namer(surface, names)
     catalog = bundle.measure_catalog
     claimed = _claim_arms(bundle)
+    silent = answered_nothing(bundle)
     rows: list[dict[str, CellValue]] = []
     # Each row's figure is where a finding citing that reading at that cell lands.
     places: list[tuple[CellFacts, str, str, float | None]] = []
@@ -110,7 +112,9 @@ def _readings_blocks(
                     "reading": rulers.of(name, "measure").scaled(
                         reading_heading(surface, name, declared=bundle.check_name(name))
                     ),
-                    "value": _value_text(summary, rulers.of(name, "measure"), forms),
+                    "value": NOTHING_GRADED
+                    if cell.variant_key in silent
+                    else _value_text(summary, rulers.of(name, "measure"), forms),
                     "cases": summary.n_independent or None,
                 }
             )
@@ -125,7 +129,9 @@ def _readings_blocks(
                 {
                     "arm": label,
                     "reading": heading(reading.dimension),
-                    "value": _WITHHELD_UNEVEN_LOSS
+                    "value": NOTHING_GRADED
+                    if cell.variant_key in silent
+                    else _WITHHELD_UNEVEN_LOSS
                     if bundle.judged_withheld(reading.dimension)
                     else None
                     if reading.mean is None
@@ -226,8 +232,9 @@ def _strata_blocks(
 ) -> list[ReportBlock]:
     """Each arm's figures per stratum beside its pooled figure — or nothing, when no case declares a stratum.
 
-    ``judged`` is the aspect's bundle, which names each claim reading and says which it withheld; None names every
-    judged reading by its key."""
+    ``judged`` is the aspect's bundle, which names each claim reading, says which it withheld, and which arms answered
+    nothing (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`), whose every figure reads
+    :data:`~threetears.evals.analysis.report.verdict.NOTHING_GRADED`; None names every judged reading by its key."""
     control = surface.control_variant_key
     cells = surface_order(
         (cell for cell in surface.cells if cell.strata),
@@ -241,6 +248,7 @@ def _strata_blocks(
         cell_ref(cell.variant_key, cell.apparatus_class_id): cell_name(cell.variant_key, cell.apparatus_class_id)
         for cell in surface.cells
     }
+    silent = answered_nothing(judged) if judged is not None else frozenset()
     names = sorted(
         {stratum.stratum for cell in cells for stratum in cell.strata}, key=lambda name: (name is None, name or "")
     )
@@ -270,8 +278,9 @@ def _strata_blocks(
                     f"{_stratum_word(name, stratum_names)} in {arm.removeprefix('▸ ')} ({stratum.n_cases} case{plural})"
                 )
         rows.append(cases)
-        rows.extend(_measure_rows(arm, cell, by_name, columns, surface, rulers, forms, check_names=check_names))
-        rows.extend(_judged_rows(arm, cell, by_name, columns, rulers, forms, judged=judged))
+        measured = _measure_rows(arm, cell, by_name, columns, surface, rulers, forms, check_names=check_names)
+        measured += _judged_rows(arm, cell, by_name, columns, rulers, forms, judged=judged)
+        rows.extend(_nothing_graded(measured) if cell.variant_key in silent else measured)
     order = (
         surface_order_sentence(has_control_row=any(cell.variant_key == control for cell in cells))
         + " Within each arm: its cases, then each measure by name, then each judged dimension."
@@ -361,6 +370,19 @@ def _by_stratum_row(table: TableBlock) -> TableBlock:
             "total_rows": len(rows),
         }
     )
+
+
+def _nothing_graded(rows: list[dict[str, CellValue]]) -> list[dict[str, CellValue]]:
+    """An arm's reading rows with every figure it holds read as
+    :data:`~threetears.evals.analysis.report.verdict.NOTHING_GRADED`: it answered nothing, so a figure there is its
+    runner's raises, never a reading."""
+    return [
+        {
+            key: NOTHING_GRADED if key not in ("arm", "reading") and value is not None else value
+            for key, value in row.items()
+        }
+        for row in rows
+    ]
 
 
 def _cases_text(n_trials: int, n_cases: int | None) -> str:
@@ -556,9 +578,18 @@ _LABEL_STATISTICS: tuple[tuple[ClassifierStatistic, str], ...] = (
 
 
 def _label_blocks(
-    surface: DecisionSurface, names: dict[str, ArmName], rulers: Rulers, forms: PageForms
+    surface: DecisionSurface,
+    names: dict[str, ArmName],
+    rulers: Rulers,
+    forms: PageForms,
+    *,
+    silent: frozenset[str] = frozenset(),
 ) -> list[ReportBlock]:
-    """A classifier's per-label precision, recall and F1, every arm's, as one table — or nothing for no classifier."""
+    """A classifier's per-label precision, recall and F1, every arm's, as one table — or nothing for no classifier.
+    An arm in ``silent``, one that answered nothing
+    (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`), reads
+    :data:`~threetears.evals.analysis.report.verdict.NOTHING_GRADED` in every column: its runner's raises are stored as
+    misses, never a label it predicted."""
     control = surface.control_variant_key
     cell_name = _cell_namer(surface, names)
     labels = {
@@ -593,6 +624,9 @@ def _label_blocks(
             }
             for statistic, _ in _LABEL_STATISTICS:
                 figure = by_statistic.get(statistic)
+                if cell.variant_key in silent:
+                    row[statistic] = NOTHING_GRADED
+                    continue
                 row[statistic] = (
                     None if figure is None else _summary_text(figure, rulers.of(figure.name, "measure"), forms)
                 )

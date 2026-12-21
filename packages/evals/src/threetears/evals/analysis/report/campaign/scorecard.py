@@ -104,7 +104,9 @@ from threetears.evals.analysis.report.model import (
 from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count, reads_answered
 from threetears.evals.analysis.cells import unread_arms
 from threetears.evals.analysis.report.verdict import (
+    NOTHING_GRADED,
     VerdictLine,
+    answered_nothing,
     arms_tie_on_pass_rate,
     interval_words,
     not_graded_words,
@@ -643,8 +645,13 @@ def _change_matrix(
         if not on:
             continue
         bundle = reports[aspect.label].bundle
+        silent = answered_nothing(bundle)
         baselines = {arm: _baseline(row, rates) for arm, row in on.items()}
-        shown = _control_cell(list(on.values()), bundle, control, baselines, forms)
+        shown = (
+            _graded_nothing_cell()
+            if control in silent
+            else _control_cell(list(on.values()), bundle, control, baselines, forms)
+        )
         # Where the candidates' changes read different cases, the control's cell is its trials passed, and every
         # candidate names the baseline its own change is read from.
         uneven = len({(_rate_held(forms, level), cases) for level, cases in baselines.values()}) > 1
@@ -661,6 +668,8 @@ def _change_matrix(
             cells[_arm_column(arm)] = (
                 TableCell(value=None)
                 if row is None
+                else _graded_nothing_cell(compared=True)
+                if {arm, control} & silent
                 else _change_cell(row, campaign, readings, baselines[arm][0], forms, stated=uneven)
             )
         rows.append(cells)
@@ -1110,7 +1119,8 @@ def _reconciled_lines(
     comparison was drawn by (``FamilyComparison.interval_basis``: a rate's bounded one, another reading's t interval
     unless its values have no spread) corrected as its aspect's family says: a bundle's family is always
     Holm-corrected (``ComparisonFamily.correction``), so the page line says corrected. A contrast reading a drop past
-    zero where the row reads none past the margin is said too, with the margin. An untested contrast reads nothing."""
+    zero where the row reads none past the margin is said too, with the margin. An untested contrast reads nothing, nor
+    does one against an arm that answered nothing."""
     control = readings.control
     if control is None:
         return []
@@ -1119,7 +1129,8 @@ def _reconciled_lines(
         _, level = _shown_interval(row)
         bundle = reports[row.aspect].bundle
         rate = rates.of(row)
-        if level is None or rate is None or rate.samples is None:
+        if level is None or rate is None or rate.samples is None or {row.arm, control} & answered_nothing(bundle):
+            # An arm that answered nothing has no contrast tested to reconcile (its verdict says why).
             continue
         for comparison, _ in _contrasts(bundle, control, row.arm):
             if comparison.verdict not in _CONTRAST_WORDS or comparison.case_values is None:
@@ -1979,14 +1990,19 @@ def measure_blocks(
     for reading in shown_measures(readings):
         ruler = rulers.get(reading.measure)
         rate = reading.measure in rates
+        nothing = reading.arm in answered_nothing(reports[reading.aspect].bundle)
         values: dict[str, CellValue | TableCell] = {
             "aspect": names.cell(reading.aspect),
             "arm": reading.arm_label,
             "measure": _measure_words(reading, reports) + (_money_label(ruler) if ruler is not None else ""),
-            "value": _measured(reading, forms, rate=rate)
+            "value": NOTHING_GRADED
+            if nothing
+            else _measured(reading, forms, rate=rate)
             if ruler is None
             else _money_cell(forms, reading.measure, reading.value, None),
-            "interval": _measured_interval(forms, reading.measure, reading.interval)
+            "interval": None
+            if nothing
+            else _measured_interval(forms, reading.measure, reading.interval)
             if ruler is None
             else _money_interval(forms, reading.measure, reading.interval),
             "cases": forms.count_cell(reading.cases),
@@ -2187,6 +2203,13 @@ def _read_on(aspect: str, shown: Sequence[MeasureReading]) -> bool:
     return any(reading.aspect == aspect for reading in shown)
 
 
+def _graded_nothing_cell(*, compared: bool = False) -> TableCell:
+    """A cell of an arm that answered nothing (:func:`~threetears.evals.analysis.report.verdict.answered_nothing`): its
+    reading is :data:`~threetears.evals.analysis.report.verdict.NOTHING_GRADED`, never 0%, as the console and the
+    aspect's page read it; a change against it (``compared``) is not tested, for that reason."""
+    return TableCell(value="not tested (no answer was graded)" if compared else NOTHING_GRADED)
+
+
 def _measure_cell(
     found: Sequence[MeasureReading],
     forms: PageForms,
@@ -2202,6 +2225,8 @@ def _measure_cell(
     and a marked dash where it was read under several test setups, whose figures the fold holds."""
     if not found:
         return TableCell(value=None)
+    if bundle is not None and found[0].arm in answered_nothing(bundle):
+        return _graded_nothing_cell()
     if len(found) > 1:
         return TableCell(value=None, flag="split by setup")
     (reading,) = found
