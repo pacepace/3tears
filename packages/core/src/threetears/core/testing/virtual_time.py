@@ -9,7 +9,8 @@ jumps straight to the next timer when nothing is: the production code runs uncha
 interleaving is a function of the schedule alone. Thread work (``asyncio.to_thread``, ``run_in_executor`` with the
 default executor) costs no virtual time and is answered on the loop's next pass, every pending result at once in the
 order it was asked, never as its thread happens to finish on the real clock; work outside the loop that
-answers through a future no executor counts (a worker process's run) holds the clock with :meth:`VirtualTimeLoop.held`.
+answers through a future no executor counts (a worker process's run) holds the clock while it runs by counting itself
+in ``loop.virtual_clock.holding``.
 Code timed on the event loop's clock
 (``loop.time()``, ``asyncio.sleep``, ``asyncio.timeout``) runs on it; code that reads the wall clock
 (``time.monotonic``, ``datetime.now``) does not, and a test of such code cannot use it for that clock.
@@ -20,10 +21,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import selectors
-from collections.abc import Callable, Coroutine, Iterator
-from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
-from typing import Any, TypeVar, TypeVarTuple, Unpack
+import queue
+from collections.abc import Callable, Coroutine
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from typing import Any
 
 __all__ = ["VirtualTimeLoop", "in_virtual_time"]
 
@@ -32,8 +33,6 @@ __all__ = ["VirtualTimeLoop", "in_virtual_time"]
 _IDLE_REAL_SECONDS = 5.0
 #: how long, on the REAL clock, the loop waits for thread or held work before calling the test stuck
 _WORK_REAL_SECONDS = 60.0
-_T = TypeVar("_T")
-_Args = TypeVarTuple("_Args")
 
 
 class _VirtualClock:
@@ -41,6 +40,75 @@ class _VirtualClock:
 
     def __init__(self) -> None:
         self.now = 0.0
+        #: how many pieces of work outside the loop hold the clock: the loop waits for them on the real clock
+        self.holding = 0
+
+
+# parity-exempt: a thread pool whose futures the loop completes, in the order asked, rather than its threads
+class _OrderedPool(ThreadPoolExecutor):
+    """the loop's default executor: each submitted call runs on a thread, but its future is completed only by
+    :meth:`answer`, on the loop's own pass, every finished call in the order it was submitted."""
+
+    def __init__(self) -> None:
+        super().__init__(thread_name_prefix="virtual-time")
+        #: (the thread's future, the future handed back), in the order submitted; thread-safe by the queue
+        self._asked: queue.SimpleQueue[tuple[Future[Any], Future[Any]]] = queue.SimpleQueue()
+        #: whether :meth:`shutdown` has joined every thread: the loop waits for it on the real clock
+        self.joined = False
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        """join the threads, then mark the pool joined.
+
+        :param wait: whether to wait for the threads
+        :ptype wait: bool
+        :param cancel_futures: whether to cancel calls not yet started
+        :ptype cancel_futures: bool
+        :return: nothing
+        :rtype: None
+        """
+        super().shutdown(wait=wait, cancel_futures=cancel_futures)
+        self.joined = True
+
+    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+        """``fn`` on a thread, its result handed back through a future :meth:`answer` completes.
+
+        :param fn: the call
+        :ptype fn: Callable[..., Any]
+        :param args: its positional arguments
+        :ptype args: Any
+        :param kwargs: its keyword arguments
+        :ptype kwargs: Any
+        :return: the future the loop completes in order
+        :rtype: Future[Any]
+        """
+        handed: Future[Any] = Future()
+        self._asked.put((super().submit(fn, *args, **kwargs), handed))
+        return handed
+
+    def answer(self) -> bool:
+        """wait on the real clock for every call submitted so far, then complete each in the order submitted.
+
+        :return: whether any call was answered
+        :rtype: bool
+        :raises RuntimeError: when a call does not finish within the real-clock bound
+        """
+        asked: list[tuple[Future[Any], Future[Any]]] = []
+        while not self._asked.empty():
+            asked.append(self._asked.get_nowait())
+        if not asked:
+            return False
+        _, late = wait([work for work, _ in asked], timeout=_WORK_REAL_SECONDS)
+        if late:
+            raise RuntimeError("virtual-time loop waited for a thread that never answered: the test is stuck")
+        for work, handed in asked:
+            if not handed.set_running_or_notify_cancel():
+                continue
+            error = work.exception()
+            if error is not None:
+                handed.set_exception(error)
+            else:
+                handed.set_result(work.result())
+        return True
 
 
 # parity-exempt: a selector that delegates every registration to the platform's default selector and only changes how long select() waits
@@ -52,10 +120,13 @@ class _AdvancingSelector(selectors.BaseSelector):
     timer, so the clock moves to it at once.
     """
 
-    def __init__(self, clock: _VirtualClock, loop: VirtualTimeLoop) -> None:
+    def __init__(self, clock: _VirtualClock, pool: _OrderedPool, joining: Callable[[], bool]) -> None:
         self._inner = selectors.DefaultSelector()
         self._clock = clock
-        self._loop = loop
+        self._pool = pool
+        #: whether the loop is joining its executor's threads: asyncio waits for that on a timer, which this clock
+        #: would pass at once
+        self._joining = joining
 
     def register(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
         """register a file object with the real selector."""
@@ -74,9 +145,9 @@ class _AdvancingSelector(selectors.BaseSelector):
         ready = self._inner.select(0)
         # the thread work asked since the last pass, answered on this pass in the order asked, the clock standing: a
         # pass, not the real clock, says when a result lands, so a test spinning on ``sleep(0)`` sees it too
-        if self._loop.answer_threads() or ready or (timeout is not None and timeout <= 0):
+        if self._pool.answer() or ready or (timeout is not None and timeout <= 0):
             return ready
-        if self._loop.holding:
+        if self._clock.holding or self._joining():
             # work outside the loop answers by waking it (a worker process's future): wait for it, the clock standing
             ready = self._inner.select(_WORK_REAL_SECONDS)
             if not ready:
@@ -108,91 +179,18 @@ class VirtualTimeLoop(asyncio.SelectorEventLoop):
 
     def __init__(self) -> None:
         self.virtual_clock = _VirtualClock()
-        #: how many pieces of work outside the loop hold the clock (:meth:`held`)
-        self.holding = 0
-        self._pool = ThreadPoolExecutor(thread_name_prefix="virtual-time")
-        #: the thread work asked and not yet answered, in the order asked: this loop's own, read only on its thread
-        self._asked: list[tuple[Future[Any], asyncio.Future[Any]]] = []
-        super().__init__(selector=_AdvancingSelector(self.virtual_clock, self))
-        self.set_default_executor(self._pool)
+        pool = _OrderedPool()
+        super().__init__(selector=_AdvancingSelector(self.virtual_clock, pool, lambda: self._joining(pool)))
+        self.set_default_executor(pool)
+
+    def _joining(self, pool: _OrderedPool) -> bool:
+        # asyncio's own flag, set by shutdown_default_executor before it starts the joining thread and arms its
+        # 300 s timer (CPython since 3.9): the clock stands until the pool says its threads are joined
+        return bool(getattr(self, "_executor_shutdown_called", False)) and not pool.joined
 
     def time(self) -> float:
         """the virtual clock's time."""
         return self.virtual_clock.now
-
-    def run_in_executor(
-        self, executor: Executor | None, func: Callable[[Unpack[_Args]], _T], *args: Unpack[_Args]
-    ) -> asyncio.Future[_T]:
-        """``func`` run on a thread, answered on the loop's next pass (the default executor), or on ``executor`` with
-        the clock held while it runs.
-
-        :param executor: an executor, or None for the loop's own
-        :ptype executor: Executor | None
-        :param func: the work
-        :ptype func: Callable
-        :param args: its arguments
-        :ptype args: Any
-        :return: its answer
-        :rtype: asyncio.Future
-        """
-        if executor is None:
-            answer: asyncio.Future[_T] = self.create_future()
-            self._asked.append((self._pool.submit(func, *args), answer))
-            return answer
-        self.holding += 1
-        future = super().run_in_executor(executor, func, *args)
-        future.add_done_callback(self._released)
-        return future
-
-    def _released(self, _: asyncio.Future[Any]) -> None:
-        self.holding -= 1
-
-    async def shutdown_default_executor(self, timeout: float | None = None) -> None:
-        """join the loop's threads with no bound: ``asyncio.run``'s bound is a timer, which on this clock passes at once.
-
-        :param timeout: ignored
-        :ptype timeout: float | None
-        :return: nothing
-        :rtype: None
-        """
-        await super().shutdown_default_executor(timeout=None)
-
-    @contextmanager
-    def held(self) -> Iterator[None]:
-        """hold the clock while work outside the loop runs (a worker process's run awaited through its future), so it
-        costs no virtual time and the clock moves by the schedule alone.
-
-        :return: a context that holds the clock
-        :rtype: Iterator[None]
-        """
-        self.holding += 1
-        try:
-            yield
-        finally:
-            self.holding -= 1
-
-    def answer_threads(self) -> bool:
-        """wait on the real clock for every thread asked, then answer each in the order asked; whether any was.
-
-        :return: whether any thread work was answered
-        :rtype: bool
-        :raises RuntimeError: when a thread does not answer within the real-clock bound
-        """
-        if not self._asked:
-            return False
-        asked, self._asked = self._asked, []
-        _, late = wait([work for work, _ in asked], timeout=_WORK_REAL_SECONDS)
-        if late:
-            raise RuntimeError("virtual-time loop waited for a thread that never answered: the test is stuck")
-        for work, answer in asked:
-            if answer.cancelled():
-                continue
-            error = work.exception()
-            if error is not None:
-                answer.set_exception(error)
-            else:
-                answer.set_result(work.result())
-        return True
 
 
 def in_virtual_time(test: Callable[..., Coroutine[Any, Any, None]]) -> Callable[..., None]:

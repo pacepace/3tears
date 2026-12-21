@@ -119,16 +119,19 @@ def _rows(shape: _Shape) -> list[dict[str, Any]]:
 
 
 class _WaitedWorkers(ProcessWorkers):
-    """the rebuild's worker processes, whose runs hold the virtual clock (:meth:`VirtualTimeLoop.held`): a run is
-    handed to the process on a thread but answered through a future no executor counts, so the clock moved on while
-    the process worked, by the runner's real speed (the many-states bound read 14 against 12 on two loaded CI runners,
+    """the rebuild's worker processes, whose runs hold the virtual clock (``virtual_clock.holding``): a run is handed
+    to the process on a thread but answered through a future no executor counts, so the clock moved on while the
+    process worked, by the runner's real speed (the many-states bound read 14 against 12 on two loaded CI runners,
     2026-12-20)."""
 
     async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
         loop = asyncio.get_running_loop()
         assert isinstance(loop, VirtualTimeLoop)
-        with loop.held():
+        loop.virtual_clock.holding += 1
+        try:
             return await super().run(job, *args, inline=inline)
+        finally:
+            loop.virtual_clock.holding -= 1
 
 
 @dataclass(frozen=True)

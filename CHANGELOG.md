@@ -22,8 +22,8 @@ Nothing for a consumer to do.
 
 **Changed.** `threetears.core.testing.VirtualTimeLoop` answers `asyncio.to_thread` and default-executor work on its next
 pass, every pending result in the order asked, rather than as each thread finishes on the real clock, and the clock
-stands while that work or work on another executor runs. `VirtualTimeLoop.held()` holds the clock for work awaited
-through a future no executor counts (a worker process's run). A test on the loop now gets the same interleaving on any
+stands while that work runs. Work awaited through a future no executor counts (a worker process's run) holds the clock
+by counting itself in `virtual_clock.holding`. A test on the loop now gets the same interleaving on any
 machine; nothing to change in a test that passed before.
 
 - core: the delta fold's rebuild schedule test read 11 or 14 statements for one table on one idle machine and failed
