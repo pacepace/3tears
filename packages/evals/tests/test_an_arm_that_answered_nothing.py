@@ -14,14 +14,19 @@ both (#1214).
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from threetears.evals import Eval, Result
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
-from threetears.evals.quick import EXIT_OK
+from threetears.evals.kernel.host.bars import Bar, BarRegistry
+from threetears.evals.quick import EXIT_GATE_FAILED, EXIT_OK, as_host
+from threetears.evals.quick.files import main
 
 NOTHING_GRADED = "none (no answer was graded)"
 
@@ -126,3 +131,94 @@ async def test_beside_an_arm_that_answered_the_silent_arm_reads_none_on_the_verb
         assert ZERO_RATE.findall(printed) == [], [line for line in printed.splitlines() if ZERO_RATE.search(line)]
     assert "| not tested (no answer was graded) |" in page
     assert f"| p | b | {NOTHING_GRADED} | {NOTHING_GRADED} | {NOTHING_GRADED} |" in aspect
+
+
+# --- #1214: one arm's exit code ---------------------------------------------------------------------------------------
+
+
+def right(case: Mapping[str, Any], out: Any) -> bool:
+    return bool(out == case["want"])
+
+
+async def half(case: Mapping[str, Any]) -> str:
+    """Answer the odd cases right and the even ones wrong."""
+    return str(case["want"]) if case["n"] % 2 else "nope"
+
+
+async def every(case: Mapping[str, Any]) -> str:
+    """Answer every case right."""
+    return str(case["want"])
+
+
+TWENTY = [{"id": f"c{index}", "n": index, "want": "p"} for index in range(20)]
+
+
+async def _under_a_bar(runner: Any, threshold: float) -> Result:
+    """One arm graded on ``right``, on a host registering a bar on it at ``threshold``."""
+    ev = Eval(TWENTY, runner, [right], k=1, name="solo")
+    host = as_host([ev], store=":memory:")
+    bar = Bar(
+        behavior="score",
+        measure="right",
+        threshold=threshold,
+        higher_is_better=True,
+        rationale="the share of cases the app must get right to ship",
+    )
+    registry = BarRegistry([bar], pass_thresholds=host.profile.bars.pass_thresholds)
+    return await ev.run(host=replace(host, profile=replace(host.profile, bars=registry)))
+
+
+async def test_one_arm_that_misses_its_bar_exits_4_naming_the_bar() -> None:
+    result = await _under_a_bar(half, 0.9)
+
+    (bar,) = result.verdicts(kind="bar")
+    assert bar.outcome == "missed"
+    assert result.exit_code() == EXIT_GATE_FAILED
+    assert (why := result.why_failed()) is not None
+    assert why.startswith("half passed 10 of 20 cases. The gate failed on bar 0.9 on Right score, half: missed")
+
+
+async def test_one_arm_that_clears_its_bar_exits_0() -> None:
+    result = await _under_a_bar(every, 0.5)
+
+    assert [verdict.outcome for verdict in result.verdicts(kind="bar")] == ["cleared"]
+    assert result.exit_code() == EXIT_OK
+
+
+async def test_one_arm_with_failed_cases_and_no_bar_exits_0_and_its_first_line_counts_them() -> None:
+    result = await Eval(TWENTY, half, [right], k=1, name="solo").run(store=":memory:")
+
+    assert result.verdicts() == []
+    assert result.exit_code() == EXIT_OK
+    assert result.render().splitlines()[0].startswith("solo: half passed 10 of 20 cases. Cases that failed a trial: ")
+
+
+def raises_on_three(case, out):  # type: ignore[no-untyped-def]
+    if case["n"] < 3:
+        raise TypeError("string indices must be integers")
+    return out == case["want"]
+
+
+@pytest.mark.expect_contained(TypeError, why="the grader raises on three cases on purpose: their cases are not graded")
+async def test_one_arm_with_cases_not_graded_and_no_bar_exits_0_and_its_first_line_counts_them() -> None:
+    result = await Eval(TWENTY[:10], every, [raises_on_three], k=1, name="solo").run(store=":memory:")
+
+    assert result.exit_code() == EXIT_OK
+    assert result.render().splitlines()[0].startswith("solo: every passed 7 of 10 cases; 3 were not graded.")
+
+
+def test_help_says_what_exit_0_means_for_one_arm_with_failed_or_ungraded_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [*sys.path])
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    printed = " ".join(capsys.readouterr().out.split())
+
+    assert "exit 0: every run completed and no gate failed." in printed
+    assert (
+        "One arm is gated only on a bar registered for it, so with none it exits 0 though cases failed or were not "
+        "graded; its first line counts both." in printed
+    )
+    assert "4: a gate failed: a comparison's verdict, or a bar one arm missed." in printed

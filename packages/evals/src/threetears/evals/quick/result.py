@@ -978,21 +978,29 @@ class Result:
         return written
 
     def exit_code(self) -> int:
-        """What a command line exits with for this result: 0, 1 when a run did not complete or no arm had an answer
-        graded, 4 when a gate failed.
+        """What a command line exits with for this result: 0 when every run completed and no gate failed, 1 when a run
+        did not complete or no arm had an answer graded, 4 when a gate failed.
 
         A run in which no trial was graded on any arm (every runner raised on every case, or every trial was lost to
         the test setup) measured nothing, so it has not done its job: 1, its first line the reason. An arm with some
-        answers graded, or a comparison with one arm that answered nothing, keeps its code. A comparison is gated on
-        its verdicts (:meth:`gate`, the default outcomes); one arm has nothing to gate.
+        answers graded, or a comparison with one arm that answered nothing, keeps its code: a contrast against that arm
+        is not tested, so it fails no gate. A comparison is gated on its verdicts (:meth:`gate`, the default outcomes).
+        One arm has no control to compare with, so it is gated on the bars registered for it alone: a bar it misses
+        exits 4. With no bar, one arm is not gated: a run with failed cases, or with cases not graded, exits 0, and its
+        first line counts both (``passed 7 of 10 cases; 3 were not graded``), as the file door's ``--help`` says.
         """
         if any(summary.status != "completed" for summary in self.arms.values()):
             return 1
         if all(self._graded_nothing(arm) for arm in self.arms):
             return 1
-        if len(self.arms) > 1 and self.report.verdicts and self.gate().failed:
+        if self.report.verdicts and self._exit_gate().failed:
             return 4
         return 0
+
+    def _exit_gate(self) -> GateResult:
+        """The gate :meth:`exit_code` reads: a comparison's on its verdicts' default outcomes (:meth:`gate`); one arm's
+        on its bars alone, failing where it misses one (:data:`_ONE_ARM_FAILS_ON`)."""
+        return self.gate() if len(self.arms) > 1 else self.gate(_ONE_ARM_FAILS_ON)
 
     def why_failed(self) -> str | None:
         """Why :meth:`exit_code` is 4, in one line and the report's words: the result's sentence, as the page leads
@@ -1001,7 +1009,7 @@ class Result:
         """
         if self.exit_code() != 4:
             return None
-        lead, gate = self._verdict().lead, self.gate()
+        lead, gate = self._verdict().lead, self._exit_gate()
         # A gate failing only on what the sentence already says names it once, in the sentence.
         if all(f"{failed.heading}: {failed.words}" in lead for failed in gate.failures):
             return f"{lead} The gate failed on it."
@@ -1318,6 +1326,12 @@ def refuse_an_unusable_undo(undo: object) -> None:
     """
     if undo not in ("easy", "hard"):
         raise ValueError(f'undo= is "easy" (the default) or "hard", how hard a switch would be to undo, not {undo!r}')
+
+
+#: What one arm's exit code fails on (:meth:`Result.exit_code`): a bar registered for it that it misses. It has no
+#: control, so no contrast or guardrail to fail; a bar left undecided is printed as undecided and exits 0, as the
+#: gate's default leaves it.
+_ONE_ARM_FAILS_ON: tuple[str, ...] = ("missed",)
 
 
 def _refuse_an_unknown_arm(arms: Mapping[str, Any], arm: str) -> None:
