@@ -6,6 +6,7 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.101.0 -- 2026-12-21
 
 ### core: a BigQuery dataset as an L3
 
@@ -68,6 +69,7 @@ Postgres, YugabyteDB, SQLite and BigQuery.
 **Consumers:** nothing to change. A table that kept a list of strings as `jsonb` may declare the column as what
 it is; the stored column's type has to match (a migration on Postgres), and its readers get `[]` where they got
 `None`.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread
