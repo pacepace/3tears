@@ -11,20 +11,25 @@ The stream filter (`_written_tool_calls_stream.py`) let the prose before markup 
 `strip_written_tool_calls`, whose `.strip()` took the newline that separated the prose from what followed:
 `"A.\n<call>\n<call>\nB."` streamed as `"A.\nB."` and finished as `"A.\n\nB."`. It now cuts the held text as the tail
 of the prose already out, and holds trailing whitespace back until the text after it arrives, so stream and finished
-reply agree. `TestTheStreamCutsAsTheWholeReplyIsCut` (28 cases: between paragraphs, at the start, at the end, unclosed
-at the end, several blocks, CRLF; promoted and dropped; whole and per character) asserts streamed == finished ==
+reply agree. `TestTheStreamCutsAsTheWholeReplyIsCut` (36 cases: between paragraphs, at the start, at the end, unclosed
+at the end, several blocks, three CRLF shapes; promoted and dropped; whole and per character) asserts streamed == finished ==
 `strip_written_tool_calls(whole)`.
 
-With `drop_unpromoted_written_calls`, a reply that was only an unrunnable call came back empty, so
-`WrittenToolCallMiddleware` never reached its corrective rounds or `fallback_text`. Such a reply now carries
-`response_metadata["written_calls_dropped"]` (`WRITTEN_CALLS_DROPPED`, the names of the cut calls) and the middleware
-reads it. `TestAModelThatCutsWhatItCannotRun` drives a real `create_agent` over an OpenAI model on a scripted wire.
+With `drop_unpromoted_written_calls`, a reply that was only an unrunnable call came back empty, and one with prose
+before such a call ended on the prose alone ("Sure."), so `WrittenToolCallMiddleware` never reached its corrective
+rounds or `fallback_text`. A reply whose unrunnable calls were cut now carries `response_metadata["written_calls_dropped"]`
+(`WRITTEN_CALLS_DROPPED`, the names of the cut calls), prose left or not; an echo beside a call the model made is cut
+but not flagged. The middleware reads it, and at the cap answers with the reply's prose, a blank line and
+`fallback_text`. Owner ruling (scriob, 2026-12-22): "Sure." followed by nothing promises an action that never happens.
+`TestAModelThatCutsWhatItCannotRun` drives a real `create_agent` over an OpenAI model on a scripted wire, finished and
+streamed, with 0 and 2 corrections, plus the echo staying unflagged.
 
-`strip_written_tool_calls` also cuts an opening tag the reply ended inside, before its `>`, which it used to leave.
+`strip_written_tool_calls` also cuts an opening tag the reply ended inside, before its `>`, which it used to leave, and
+closes up a run of three or more CRLF line breaks as it does LF ones.
 
 ## Consumer note
 
 A host with `drop_unpromoted_written_calls` and `WrittenToolCallMiddleware` gets the middleware's reply instead of an
-empty one, with no change. A host reading the cut reply itself checks `WRITTEN_CALLS_DROPPED in
+empty one or a bare "Sure.", with no change. A host reading the cut reply itself checks `WRITTEN_CALLS_DROPPED in
 message.response_metadata`. Streamed chunks of a reply with markup lose the blank line before the markup, and trailing
 whitespace moves to the next chunk.

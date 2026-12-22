@@ -16,8 +16,9 @@ starts, before anyone can tell whether it will parse into calls:
   the held text only the prose around the markup. Otherwise the held text goes out as it was, so
   the summed reply is exactly what the model wrote and a caller can see the markup -- unless the
   filter drops what it cannot promote (``drop_unpromoted``, a model's
-  ``drop_unpromoted_written_calls``): then only the prose around the markup goes out, and a reply
-  left with no text at all carries :data:`WRITTEN_CALLS_DROPPED` in its ``response_metadata``.
+  ``drop_unpromoted_written_calls``): then only the prose around the markup goes out, and unless
+  the model made a call of its own the reply carries :data:`WRITTEN_CALLS_DROPPED` in its
+  ``response_metadata``, naming the cut calls.
 - Whenever markup is cut, the summed reply's text is what
   :func:`~threetears.models.written_tool_calls.strip_written_tool_calls` makes of the whole reply,
   paragraph breaks included: the cut runs over the held text as the tail of what already went out.
@@ -162,7 +163,7 @@ class WrittenToolCallStreamFilter:
         return [ChatGenerationChunk(message=message)]
 
     def _flag(self) -> dict[str, Any]:
-        """the ``response_metadata`` the deciding chunk adds: the cut calls, when the cut left no text.
+        """the ``response_metadata`` the deciding chunk adds: the cut calls that cannot run, if any.
 
         :return: ``{WRITTEN_CALLS_DROPPED: names}``, or nothing
         :rtype: dict[str, Any]
@@ -251,10 +252,9 @@ class WrittenToolCallStreamFilter:
         if calls is None:
             if not self._drop_unpromoted:
                 return self._held, []
-            tail = self._cut()
-            if not tail and not self._spoke:
+            if not self._called:
                 self._dropped = [call["name"] for call in parse_written_tool_calls(self._held)]
-            return tail, []
+            return self._cut(), []
         log_promoted(calls)
         fragments = [
             tool_call_chunk(name=call["name"], args=json.dumps(call["args"]), id=call["id"], index=self._next_index + i)

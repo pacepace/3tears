@@ -20,10 +20,11 @@ so ``create_agent`` ends the turn on it, the person reads the markup, and nothin
 - **The cap.** A reply still written after the last correction keeps only its prose, so markup is
   never the answer; with no prose left it says ``fallback_text``. Logged at WARNING.
 
-A reply whose markup the model already cut (``drop_unpromoted_written_calls``) and that was left
-with no text says so in ``response_metadata``
-(:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`, the names of the cut calls).
-It is handled as a written call that cannot run: a corrective round, then ``fallback_text``.
+A reply whose unrunnable markup the model already cut (``drop_unpromoted_written_calls``) says so
+in ``response_metadata`` (:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`, the
+names of the cut calls), with or without prose left. It is handled as a written call that cannot
+run: corrective rounds, then at the cap its prose followed by ``fallback_text`` (``fallback_text``
+alone when no prose is left), because prose such as "Sure." promises an action that never came.
 
 ``wrap_model_call`` only records which tools the step offered (and sets the last try's tool
 choice); it calls the model once, as the step would. The record and the count of corrections in a
@@ -107,7 +108,8 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
     :param last_try_tool_choice: the ``tool_choice`` for the last allowed retry, or ``None`` to
         leave it as the request has it
     :ptype last_try_tool_choice: str | dict[str, Any] | None
-    :param fallback_text: the reply when a capped reply has no prose left
+    :param fallback_text: the reply when a capped reply has no prose left; after the prose of a capped
+        reply whose cut calls never ran (``WRITTEN_CALLS_DROPPED``)
     :ptype fallback_text: str
     :raises ValueError: when ``max_corrections`` is negative
     """
@@ -237,7 +239,7 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
         settled = {_STATE_KEY: {"offered": offered, "corrections": 0}}
         if not isinstance(reply, AIMessage) or reply.tool_calls or not offered:
             return settled if corrections else None
-        # a reply the model cut to nothing names the calls it cut; it was a call that did not run
+        # a reply whose unrunnable calls the model cut names them; it was a call that did not run
         dropped = reply.response_metadata.get(WRITTEN_CALLS_DROPPED)
         if dropped is None and not has_written_tool_call(reply.text):
             return settled if corrections else None
@@ -267,9 +269,11 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
             }
 
         prose = strip_written_tool_calls(reply.text)
+        # the reply was shown as its prose; a cut call promised an action, so the fallback follows it
+        answer = f"{prose}\n\n{self.fallback_text}" if prose and dropped is not None else prose or self.fallback_text
         log.warning(
             "the model still wrote a tool call that cannot run after %d corrections; its reply keeps only its prose",
             self.max_corrections,
             extra={"extra_data": {"prose_left": bool(prose), "written": written, "not_offered": not_offered}},
         )
-        return {"messages": [reply.model_copy(update={"content": prose or self.fallback_text})], **settled}
+        return {"messages": [reply.model_copy(update={"content": answer})], **settled}

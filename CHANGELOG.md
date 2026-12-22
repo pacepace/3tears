@@ -28,20 +28,28 @@ the streamed and the finished reply agree, the promoted case included (`"Working
 
 **Fixed.** With `drop_unpromoted_written_calls`, a reply that was only a call that cannot run (to a tool that was not
 bound, or a tag cut off) came back empty, so `WrittenToolCallMiddleware` saw no markup and ended the turn on nothing,
-never reaching its corrective rounds or `fallback_text`. A reply the cut leaves with no text now carries
+never reaching its corrective rounds or `fallback_text`; a reply with prose before such a call ended on the prose
+alone ("Sure."), promising an action that never came. A reply whose unrunnable calls were cut now carries
 `response_metadata["written_calls_dropped"]` (`threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), the
-names the cut calls were written under (empty when none could be read), streamed or finished, and the middleware
-handles it as a written call that cannot run.
+names the cut calls were written under (empty when none could be read), prose left or not, streamed or finished. It
+is not set for markup echoed beside a call the model made, whose call runs. The middleware handles a flagged reply as
+a written call that cannot run: its corrective rounds, then at the cap the reply's prose followed by a blank line and
+`fallback_text` (`fallback_text` alone when no prose is left). An unflagged capped reply still keeps its prose alone.
 
 **Fixed.** `strip_written_tool_calls` left an opening tag the reply ended inside (`<invoke name="look_u`, before its
 `>`) in place, though `has_written_tool_call` detects it; it now cuts it, so `drop_unpromoted_written_calls` never
 shows one.
 
+**Fixed.** `strip_written_tool_calls` closed up three or more line breaks to one blank line only in LF; a CRLF reply
+kept `"A.\r\n\r\n\r\nB."`. Both now close up the same way, in the run's own line breaks (`"A.\r\n\r\nB."`), streamed
+or finished.
+
 **Consumer note.** A host with `drop_unpromoted_written_calls` on and `WrittenToolCallMiddleware` in its agent needs
-no change: the corrective rounds and `fallback_text` now come instead of an empty reply. A host that reads the cut
-reply itself checks `WRITTEN_CALLS_DROPPED in message.response_metadata` to tell "the model wrote a call that did not
-run" from an empty answer. A test that pinned the streamed chunks of a reply with markup sees the blank line before
-the markup gone and trailing whitespace moved to the next chunk; the summed text is unchanged where no markup is cut.
+no change: the corrective rounds and `fallback_text` now come instead of an empty reply or a bare "Sure.", and with
+`max_corrections=0` the turn ends at once on the prose and `fallback_text`. A host that reads the cut reply itself
+checks `WRITTEN_CALLS_DROPPED in message.response_metadata` to tell "the model wrote a call that did not run" from an
+answer. A test that pinned the streamed chunks of a reply with markup sees the blank line before the markup gone and
+trailing whitespace moved to the next chunk; the summed text is unchanged where no markup is cut.
 
 ### models, interfaces, evals: every chat model sends what the model takes, learned from the provider
 

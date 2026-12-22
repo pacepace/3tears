@@ -728,9 +728,9 @@ def _built_subscription_model_cls() -> type:
         # back exactly as a made one is: under the name the caller bound, with a fresh id.
         recover_written_tool_calls: bool = False
         #: With ``recover_written_tool_calls``, cut written-call markup that is not promoted rather than release
-        #: it as written. A reply the cut leaves with no text names the cut calls in
+        #: it as written. A reply that made no call of its own names the cut calls in
         #: ``response_metadata["written_calls_dropped"]``
-        #: (:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`). Off by default.
+        #: (:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), prose left or not. Off by default.
         drop_unpromoted_written_calls: bool = False
 
         def _written_call_names(self) -> list[str]:

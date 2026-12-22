@@ -8,7 +8,10 @@ and for every model call what it was shown and its ``tool_choice``.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any
+
+import httpx
 
 import pytest
 from langchain.agents import create_agent
@@ -23,8 +26,14 @@ from pydantic import Field
 
 from threetears.langgraph import ToolLoopBudgetMiddleware, recursion_limit_for
 from threetears.langgraph.middleware_written_tool_calls import WrittenToolCallMiddleware
+from threetears.models.written_tool_calls import WRITTEN_CALLS_DROPPED
 
-from packages.models.tests.unit.models.provider_wire import ChatCompletionsWire, openai_model, text_deltas
+from packages.models.tests.unit.models.provider_wire import (
+    ChatCompletionsWire,
+    openai_model,
+    text_deltas,
+    tool_call_delta,
+)
 
 #: the middleware's default texts, read through its front door
 _CORRECTIVE_TEXT = WrittenToolCallMiddleware().corrective_text
@@ -232,27 +241,83 @@ class TestTheRecursionLimit:
 
 
 class TestAModelThatCutsWhatItCannotRun:
-    """A model built with ``drop_unpromoted_written_calls`` cuts an unbound call out of its reply; a reply that was
-    nothing else still reaches the corrective rounds and then ``fallback_text``, never an empty answer."""
+    """A model built with ``drop_unpromoted_written_calls`` cuts an unbound call out of its reply and names it; the
+    turn still reaches the corrective rounds and then ``fallback_text``, after any prose the reply showed, so it never
+    ends on nothing or on a "Sure." that promised an action."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streaming", [False, True], ids=["finished", "streamed"])
-    async def test_a_reply_that_was_only_an_unbound_call_gets_the_middlewares_reply(self, streaming: bool) -> None:
-        wire = ChatCompletionsWire(deltas=text_deltas(_UNKNOWN), message={"role": "assistant", "content": _UNKNOWN})
+    @pytest.mark.parametrize("corrections", [0, 2], ids=["no corrections", "two corrections"])
+    @pytest.mark.parametrize(
+        ("prose", "final"),
+        [("", _FALLBACK_TEXT), ("Sure.", f"Sure.\n\n{_FALLBACK_TEXT}")],
+        ids=["only the call", "prose then the call"],
+    )
+    async def test_the_turn_ends_on_the_middlewares_reply(
+        self, prose: str, final: str, corrections: int, streaming: bool
+    ) -> None:
+        reply = f"{prose}\n\n{_UNKNOWN}" if prose else _UNKNOWN
+        wire = ChatCompletionsWire(deltas=text_deltas(reply), message={"role": "assistant", "content": reply})
         model = openai_model(
             wire, recover_written_tool_calls=True, drop_unpromoted_written_calls=True, streaming=streaming
         )
-        agent = create_agent(
-            model=model, tools=[read_note], middleware=[WrittenToolCallMiddleware()], checkpointer=InMemorySaver()
-        )
+        middleware = WrittenToolCallMiddleware(max_corrections=corrections)
+        agent = create_agent(model=model, tools=[read_note], middleware=[middleware], checkpointer=InMemorySaver())
 
         state = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, _CONFIG)
 
         kinds = [type(m).__name__ for m in state["messages"]]
-        assert kinds == ["HumanMessage", "AIMessage", "HumanMessage", "AIMessage", "HumanMessage", "AIMessage"]
-        assert [m.content for m in state["messages"][2::2]] == [_CORRECTIVE_TEXT, _CORRECTIVE_TEXT]
-        assert state["messages"][-1].content == _FALLBACK_TEXT
-        assert len(wire.bodies) == 3
-        # no reader was shown the markup: every model reply the turn kept was cut
+        assert kinds == ["HumanMessage", *(["AIMessage", "HumanMessage"] * corrections), "AIMessage"]
+        assert [m.content for m in state["messages"][2::2]] == [_CORRECTIVE_TEXT] * corrections
+        # each earlier reply kept the prose it showed, once; the last says the fallback after it
+        assert [m.content for m in state["messages"][1:-1:2]] == [prose] * corrections
+        assert state["messages"][-1].content == final
+        assert len(wire.bodies) == corrections + 1
         assert all("<invoke" not in m.text for m in state["messages"] if isinstance(m, AIMessage))
         assert ran == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finished", "streamed"])
+    async def test_an_echo_beside_a_call_the_model_made_runs_and_is_not_corrected(self, streaming: bool) -> None:
+        echo = '<invoke name="read_note">\n<parameter name="topic">tides</parameter>\n</invoke>'
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "read_note", "arguments": '{"topic": "tides"}'},
+        }
+        wire = _ThenAnswers(
+            deltas=[
+                *text_deltas("Looking.\n\n", echo),
+                tool_call_delta({"index": 0, "id": "call_1", "name": "read_note", "arguments": '{"topic": "tides"}'}),
+            ],
+            message={"role": "assistant", "content": "Looking.\n\n" + echo, "tool_calls": [call]},
+            later_deltas=text_deltas("Six."),
+            later_message={"role": "assistant", "content": "Six."},
+        )
+        model = openai_model(
+            wire, recover_written_tool_calls=True, drop_unpromoted_written_calls=True, streaming=streaming
+        )
+        middleware = WrittenToolCallMiddleware(max_corrections=0)
+        agent = create_agent(model=model, tools=[read_note], middleware=[middleware], checkpointer=InMemorySaver())
+
+        state = await agent.ainvoke({"messages": [HumanMessage(content="tides?")]}, _CONFIG)
+
+        assert ran == ["tides"]
+        human, asked, result, answer = state["messages"]
+        assert asked.content == "Looking."
+        assert [c["id"] for c in asked.tool_calls] == ["call_1"]
+        assert WRITTEN_CALLS_DROPPED not in asked.response_metadata
+        assert answer.content == "Six."
+
+
+@dataclass
+class _ThenAnswers(ChatCompletionsWire):
+    """The chat-completions wire, answering its first request as scripted and every later one with ``later_*``."""
+
+    later_deltas: list[dict[str, Any]] = field(default_factory=list)
+    later_message: dict[str, Any] = field(default_factory=dict)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if self.bodies:
+            self.deltas, self.message = self.later_deltas, self.later_message
+        return super().handle(request)

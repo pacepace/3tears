@@ -262,6 +262,12 @@ class TestTheDetectorTheStripperAndTheParserAgree:
         calls = parse_written_tool_calls(_ONE_OF_EACH[opener])
         assert calls and all(call["name"] for call in calls)
 
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+    def test_a_cut_closes_up_to_one_blank_line_in_the_replys_own_line_breaks(self, newline: str) -> None:
+        """Flips if a CRLF reply keeps the extra blank lines a cut block leaves, where an LF one closes them up."""
+        text = f"One second.{newline * 2}{_DSML}{newline}{_DSML}{newline * 2}Back in a moment."
+        assert strip_written_tool_calls(text) == f"One second.{newline * 2}Back in a moment."
+
     def test_strip_keeps_what_was_said_around_a_call(self) -> None:
         assert strip_written_tool_calls("One second.\n\n" + _DSML + "\n\nBack in a moment.") == (
             "One second.\n\nBack in a moment."
@@ -465,40 +471,51 @@ class TestDroppingUnpromotedMarkup:
         assert message.content == "Looking.\n\n" + _DSML
 
 
-class TestAReplyCutToNothing:
-    """``drop_unpromoted`` leaving no text names the cut calls in ``response_metadata``, so a reader still sees
-    that the model wrote a call that did not run."""
+class TestACutCallThatCannotRunIsNamed:
+    """``drop_unpromoted`` names the calls it cut in ``response_metadata``, prose left or not, so a reader still sees
+    that the model wrote a call that did not run; not for an echo beside a call the model made, whose call runs."""
 
     @pytest.mark.parametrize(
-        ("text", "names"),
+        ("text", "names", "prose"),
         [
-            ('<invoke name="delete_everything">\n<parameter name="all">yes</parameter>\n', ["delete_everything"]),
-            (_INVOKE, ["tool_search", "tool_search"]),
-            ('<invoke name="look_u', []),
+            ('<invoke name="delete_everything">\n<parameter name="all">yes</parameter>\n', ["delete_everything"], ""),
+            (_INVOKE, ["tool_search", "tool_search"], ""),
+            ('<invoke name="look_u', [], ""),
+            (_UNCLOSED_INVOKE, ["look_test"], "Running the look test now."),
+            ('Sure.\n\n<invoke name="look_u', [], "Sure."),
         ],
-        ids=["an unbound call", "two unbound calls", "a tag cut off before its name closed"],
+        ids=[
+            "an unbound call",
+            "two unbound calls",
+            "a tag cut off",
+            "prose and an unbound call",
+            "prose and a cut tag",
+        ],
     )
-    def test_the_cut_calls_are_named(self, text: str, names: list[str]) -> None:
+    def test_the_cut_calls_are_named(self, text: str, names: list[str], prose: str) -> None:
         message = AIMessage(content=text)
         assert promote_written_tool_calls(message, ["look_up"], drop_unpromoted=True) == []
-        assert message.content == ""
+        assert message.content == prose
         assert message.response_metadata[WRITTEN_CALLS_DROPPED] == names
 
-    def test_markup_echoed_beside_a_made_call_and_nothing_else_is_named_too(self) -> None:
+    @pytest.mark.parametrize("prose", ["", "Looking.\n\n"], ids=["echo alone", "prose and echo"])
+    def test_markup_echoed_beside_a_made_call_is_not_flagged(self, prose: str) -> None:
+        """Flips if a reply whose own call runs is marked as a call that did not."""
         message = AIMessage(
-            content=_DSML, tool_calls=[{"name": "conversation_recall", "args": {}, "id": "c1", "type": "tool_call"}]
+            content=prose + _DSML,
+            tool_calls=[{"name": "conversation_recall", "args": {}, "id": "c1", "type": "tool_call"}],
         )
         promote_written_tool_calls(message, ["conversation_recall"], drop_unpromoted=True)
-        assert message.response_metadata[WRITTEN_CALLS_DROPPED] == ["conversation_recall"]
+        assert WRITTEN_CALLS_DROPPED not in message.response_metadata
+        assert message.content == prose.strip()
         assert [call["id"] for call in message.tool_calls] == ["c1"]
 
-    @pytest.mark.parametrize("drop", [True, False], ids=["prose left", "drop off"])
-    def test_no_flag_when_text_is_left_or_nothing_was_cut(self, drop: bool) -> None:
-        text = _UNCLOSED_INVOKE if drop else '<invoke name="delete_everything">\n'
+    def test_drop_off_flags_nothing(self) -> None:
+        text = '<invoke name="delete_everything">\n'
         message = AIMessage(content=text)
-        promote_written_tool_calls(message, ["look_up"], drop_unpromoted=drop)
+        promote_written_tool_calls(message, ["look_up"])
         assert WRITTEN_CALLS_DROPPED not in message.response_metadata
-        assert message.content == ("Running the look test now." if drop else text)
+        assert message.content == text
 
     def test_a_promoted_reply_carries_no_flag(self) -> None:
         message = AIMessage(content=_INVOKE)
