@@ -54,7 +54,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from functools import partial
 from typing import Any, Literal
 
@@ -1328,8 +1328,7 @@ def _cost_parts(arm: ArmCostSources, control: ArmCostSources | None) -> CostSour
         gap = arm.total - control.total
         # A call nobody priced leaves the gap unknown on every source, not on its own alone: it is part of the total.
         known = not any(getattr(side, source).unpriced for side in (arm, control) for source in PRODUCTION_COST_SOURCES)
-        spent, control_spent = _by_case(spends), _by_case(theirs)
-        first, second, paired = contrast_samples(control_spent, spent)
+        first, second, paired = contrast_samples(_by_case(control, sources), _by_case(arm, sources))
         whole = not any(spend.unpriced for spend in (*spends, *theirs))
         return CostSource(
             usd=usd,
@@ -1351,9 +1350,10 @@ def _dollars(spends: Sequence[CostSourceSpend]) -> float:
     return math.fsum(spend.usd or 0.0 for spend in spends)
 
 
-def _by_case(spends: Sequence[CostSourceSpend]) -> dict[str, float]:
-    """Several sources' dollars per reply in each case, summed: every source is held over the same replies."""
-    return {case: math.fsum(spend.by_case[case] for spend in spends) for case in spends[0].by_case}
+def _by_case(arm: ArmCostSources, sources: Collection[ProductionCostSource]) -> dict[str, float]:
+    """Some sources' dollars per reply in each case, summed."""
+    places = [place for place, source in enumerate(PRODUCTION_COST_SOURCES) if source in sources]
+    return {case: math.fsum(spent[place] for place in places) for case, spent in arm.by_case.items()}
 
 
 def _test_counts(comparison: FamilyComparison) -> dict[str, Any]:

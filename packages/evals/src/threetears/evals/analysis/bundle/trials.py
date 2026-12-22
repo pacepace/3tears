@@ -79,7 +79,6 @@ from threetears.evals.kernel.result_condition import (
 )
 from threetears.evals.kernel.scoring import capability_scores, failed_checks, has_pass_criterion
 from threetears.evals.kernel.usage_capture import (
-    PRODUCTION_COST_SOURCES,
     ProductionCostSource,
     SourceCost,
     count_substituted_deliveries,
@@ -723,24 +722,28 @@ def _cost_sources(results: Sequence[ResultView]) -> ArmCostSources | None:
 
 def _made_of(replies: Sequence[tuple[str, Mapping[ProductionCostSource, SourceCost]]]) -> ArmCostSources:
     """What the cost of some replies is made of, each reply by its case and its cost by source."""
-    return ArmCostSources(
-        replies=len(replies), **{source: _source_spend(source, replies) for source in PRODUCTION_COST_SOURCES}
-    )
-
-
-def _source_spend(
-    source: ProductionCostSource, replies: Sequence[tuple[str, Mapping[ProductionCostSource, SourceCost]]]
-) -> CostSourceSpend:
-    """One source's spend per reply, overall and in each case; not known where it made calls and none was priced."""
-    spent: dict[str, list[float]] = {}
+    by_case: dict[str, list[Mapping[ProductionCostSource, SourceCost]]] = {}
     for case, split in replies:
-        spent.setdefault(case, []).append(split[source].usd)
-    total = math.fsum(usd for per_case in spent.values() for usd in per_case)
-    unpriced = sum(split[source].unpriced for _, split in replies)
-    return CostSourceSpend(
-        usd=None if unpriced and not total else total / len(replies),
-        unpriced=unpriced,
-        by_case={case: math.fsum(per_case) / len(per_case) for case, per_case in sorted(spent.items())},
+        by_case.setdefault(case, []).append(split)
+
+    def spent(source: ProductionCostSource, splits: Sequence[Mapping[ProductionCostSource, SourceCost]]) -> float:
+        return math.fsum(split[source].usd for split in splits) / len(splits)
+
+    def spend(source: ProductionCostSource) -> CostSourceSpend:
+        """The source over every reply; not known where it made calls and none of them was priced."""
+        usd = spent(source, [split for _, split in replies])
+        unpriced = sum(split[source].unpriced for _, split in replies)
+        return CostSourceSpend(usd=None if unpriced and not usd else usd, unpriced=unpriced)
+
+    return ArmCostSources(
+        replies=len(replies),
+        candidate=spend("candidate"),
+        inner_agent=spend("inner_agent"),
+        external=spend("external"),
+        by_case={
+            case: (spent("candidate", splits), spent("inner_agent", splits), spent("external", splits))
+            for case, splits in sorted(by_case.items())
+        },
     )
 
 

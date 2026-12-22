@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -667,13 +668,40 @@ def test_differences_that_moved_alike_are_one_and_the_rest_past_three_are_counte
         _apart("1017", "d", 0.4, 0.0004),
         _apart("1017", "e", 0.5, 0.0005),
         _apart("1017", "cost_usd", 0.5, 0.0001),
-        _apart("qwen3.8-flash", "f", 0.5, 0.0001),
     )
 
     assert "`calls_three_times`" in fact.fact and "never_topped_up" not in fact.fact, "one difference, seen twice"
     assert "cost_usd" not in fact.fact, "what it cost to measure an arm is no difference of the arm"
     assert "`b`" in fact.fact and "`c`" in fact.fact and "`d`" not in fact.fact
     assert fact.fact.endswith("; and 2 more.")
+
+
+def _comparing(
+    arms: list[str], measures: list[str], input_change: Callable[[dict[str, Any]], None]
+) -> list[EditorFact]:
+    """The facts on Kairo's document with page one's table comparing ``arms`` on ``measures``."""
+    doc = ReportDoc.model_validate(converted_doc(_STORED_KAIRO))
+    object.__setattr__(doc, "compare", SimpleNamespace(arms=arms, measures=measures))
+    return editor_facts(doc, _input(_STORED_KAIRO, input_change))
+
+
+def test_page_ones_table_says_which_arms_are_compared_and_what_it_draws_is_said() -> None:
+    def planted(data: dict[str, Any]) -> None:
+        data["exploratory"] = [
+            _apart("1017", "speech_unreadable", 0.09, 0.0001),
+            _apart("1017", "greeting_warmth", 0.2, 0.0001),
+            _apart("qwen3.8-flash", "speech_unreadable", 0.09, 0.0001),
+        ]
+
+    (fact,) = _of(_comparing(["1017"], ["passed", "greeting_warmth"], planted), _UNSAID)
+
+    assert fact.figures[0] == "arm:1017", "an arm the table leaves out is not compared, though the prose cites it"
+    assert "`speech_unreadable`" in fact.fact and "greeting_warmth" not in fact.fact, "the table draws it"
+
+
+def test_a_cost_page_ones_table_compares_is_a_gap_to_explain() -> None:
+    (fact,) = _of(_comparing(["1017"], ["production_replicating_cost"], _split), _UNEXPLAINED)
+    assert "compare)" in fact.fact
 
 
 def test_a_difference_said_under_its_complement_is_said_and_a_cost_is_said_by_any_key_reading_it() -> None:
