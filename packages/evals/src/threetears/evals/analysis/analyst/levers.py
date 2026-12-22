@@ -201,19 +201,19 @@ def _places(report_input: ReportInput) -> list[str]:
 
 def _value_figure(
     report_input: ReportInput,
-    settings: Mapping[str, Mapping[str, SettingValue]],
     arm: str,
     setting: str,
     forms: PageForms,
 ) -> CitedFigure | None:
-    """An arm's value of a setting, by the key that states it: its own, else the control's it takes."""
+    """An arm's value of a setting, by the key that states it: its own, else the control's it takes; None where neither
+    states it (a setting only another arm sets), since no key names a value nobody stated."""
     stated = next(held for held in report_input.arms if held.id == arm)
     if setting in stated.settings:
         return cite_if(f"settings.{arm}.{setting}", report_input, forms=forms)
-    control = next((held.id for held in report_input.arms if held.role == "control"), None)
-    if control is None or settings[control].get(setting) != settings[arm].get(setting):
+    control = next((held for held in report_input.arms if held.role == "control"), None)
+    if control is None or setting not in control.settings:
         return None
-    return cite_if(f"settings.{control}.{setting}", report_input, forms=forms)
+    return cite_if(f"settings.{control.id}.{setting}", report_input, forms=forms)
 
 
 def _varying(settings: Mapping[str, Mapping[str, SettingValue]]) -> list[str]:
@@ -305,8 +305,8 @@ def _effect_row(
         setting=setting,
         from_arm=cite(f"arm:{first}", report_input, forms=forms),
         to_arm=cite(f"arm:{second}", report_input, forms=forms),
-        from_value=_value_figure(report_input, settings, first, setting, forms),
-        to_value=_value_figure(report_input, settings, second, setting, forms),
+        from_value=_value_figure(report_input, first, setting, forms),
+        to_value=_value_figure(report_input, second, setting, forms),
         figures=_with_interval(report_input, stem, "effect", ("level", "basis"), forms),
     )
 
@@ -544,7 +544,7 @@ def _values(
         if held in seen:
             continue
         seen.add(held)
-        figure = _value_figure(report_input, settings, arm, setting, forms)
+        figure = _value_figure(report_input, arm, setting, forms)
         if figure is not None:
             figures.append(figure)
     return figures
