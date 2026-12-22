@@ -18,7 +18,7 @@ from threetears.core.cache.l1_lru import L1_EVICTION_INFO
 from threetears.core.data.migrations import MigrationRunner
 from threetears.core.testing.catalog_parity import migrated_and_emitted
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
-from threetears.langgraph.l3_tables import CHECKPOINT_TABLE_NAMES, register_checkpoint_tables
+from threetears.langgraph.l3_tables import register_checkpoint_tables
 from threetears.langgraph.migrations import register as register_langgraph
 
 pytestmark = pytest.mark.integration
@@ -29,7 +29,7 @@ async def test_the_factories_build_what_the_migrations_build(db_container: str) 
     register_langgraph(runner)
     tables = register_checkpoint_tables(sa.MetaData(), l1_eviction=TEST_L1_TABLE)
 
-    migrated, emitted = await migrated_and_emitted(db_container, runner, [tables[n] for n in CHECKPOINT_TABLE_NAMES])
+    migrated, emitted = await migrated_and_emitted(db_container, runner, list(tables.values()))
 
     assert emitted == migrated
 
@@ -38,5 +38,5 @@ def test_each_table_carries_the_policy_its_consumer_gives() -> None:
     tables = register_checkpoint_tables(sa.MetaData(), l1_eviction=TEST_L1_TABLE)
 
     assert {name: table.info.get(L1_EVICTION_INFO) for name, table in tables.items()} == {
-        name: TEST_L1_TABLE for name in CHECKPOINT_TABLE_NAMES
+        name: TEST_L1_TABLE for name in ("checkpoints", "checkpoint_writes")
     }

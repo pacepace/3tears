@@ -55,18 +55,7 @@ from threetears.agent.acl.collections import (
 from threetears.agent.acl.migrations.v006_access_tables_carry_their_epoch import STAMPED_TABLES
 from threetears.agent.acl.migrations.v007_namespaces_keyed_by_id import NAMESPACES
 
-__all__ = [
-    "ACL_TABLE_NAMES",
-    "group_members_table",
-    "groups_table",
-    "namespaces_table",
-    "register_acl_tables",
-    "role_assignments_table",
-    "roles_table",
-]
-
-#: the access tables in the order they are created: each before any table whose foreign key names it
-ACL_TABLE_NAMES: Final[tuple[str, ...]] = ("namespaces", "groups", "group_members", "roles", "role_assignments")
+__all__ = ["register_acl_tables"]
 
 #: each table as the migration that last stamped it froze it (``namespaces`` re-keyed and re-bucketed by v007)
 _STAMPED: Final[dict[str, StampingTable]] = {table.name: table for table in (*STAMPED_TABLES, NAMESPACES)}
@@ -122,11 +111,12 @@ def _stamped(name: str, index: str) -> tuple[Any, ...]:
         Column(GONE_COLUMN, Boolean(), nullable=False, server_default=text("false")),
         Column(BUCKET_COLUMN, SmallInteger(), Computed(table.bucket_expression, persisted=True), nullable=False),
         *moved,
-        Index(index, BUCKET_COLUMN, EPOCH_COLUMN),
+        # ASC as the stamping migration writes it: YugabyteDB range-shards the bucket (a tablet a bucket)
+        Index(index, text(f"{BUCKET_COLUMN} ASC"), EPOCH_COLUMN),
     )
 
 
-def namespaces_table(metadata: MetaData) -> Table:
+def _namespaces_table(metadata: MetaData) -> Table:
     """``namespaces`` as the migrations leave it: keyed by ``namespace_id`` alone (v007).
 
     :param metadata: the metadata to register it on
@@ -169,7 +159,7 @@ def namespaces_table(metadata: MetaData) -> Table:
         ),
         Index("idx_namespaces_type", "namespace_type"),
         Index("idx_namespaces_name", "name"),
-        Index("idx_namespaces_name_c", literal_column('name COLLATE "C"')),
+        Index("idx_namespaces_name_c", literal_column('name COLLATE "C" ASC')),
         Index("idx_namespaces_customer_type", "customer_id", "namespace_type"),
         Index("idx_namespaces_owner_agent_id", "owner_agent_id"),
         Index("idx_namespaces_schema_name", "schema_name"),
@@ -181,7 +171,7 @@ def namespaces_table(metadata: MetaData) -> Table:
     )
 
 
-def groups_table(metadata: MetaData) -> Table:
+def _groups_table(metadata: MetaData) -> Table:
     """``groups`` as the migrations leave it.
 
     :param metadata: the metadata to register it on
@@ -216,13 +206,13 @@ def groups_table(metadata: MetaData) -> Table:
             unique=True,
             postgresql_where=text("customer_id IS NOT NULL AND NOT gone"),
         ),
-        Index("groups_live_by_id", "group_id", postgresql_where=text("NOT gone")),
+        Index("groups_live_by_id", text("group_id ASC"), postgresql_where=text("NOT gone")),
         # the same table a process caches: a consumer's one metadata serves its L1 too
         info={L1_EVICTION_INFO: GroupCollection.schema.l1_eviction},
     )
 
 
-def group_members_table(metadata: MetaData) -> Table:
+def _group_members_table(metadata: MetaData) -> Table:
     """``group_members`` as the migrations leave it: a member may be a group (v012).
 
     :param metadata: the metadata to register it on
@@ -253,7 +243,7 @@ def group_members_table(metadata: MetaData) -> Table:
     )
 
 
-def roles_table(metadata: MetaData) -> Table:
+def _roles_table(metadata: MetaData) -> Table:
     """``roles`` as the migrations leave it.
 
     :param metadata: the metadata to register it on
@@ -289,7 +279,7 @@ def roles_table(metadata: MetaData) -> Table:
     )
 
 
-def role_assignments_table(metadata: MetaData) -> Table:
+def _role_assignments_table(metadata: MetaData) -> Table:
     """``role_assignments`` as the migrations leave it: a grant may cover a subtree (v012).
 
     :param metadata: the metadata to register it on
@@ -360,9 +350,9 @@ def role_assignments_table(metadata: MetaData) -> Table:
             unique=True,
             postgresql_where=text("scope_type = 'all'"),
         ),
-        Index("role_assignments_page_by_scope_type", "scope_type", "assignment_id"),
+        Index("role_assignments_page_by_scope_type", text("scope_type ASC"), "assignment_id"),
         Index("role_assignments_page_by_role_scope_type", "role_id", "scope_type", "assignment_id"),
-        Index("role_assignments_live_by_id", "assignment_id", postgresql_where=text("NOT gone")),
+        Index("role_assignments_live_by_id", text("assignment_id ASC"), postgresql_where=text("NOT gone")),
         # the same table a process caches: a consumer's one metadata serves its L1 too
         info={L1_EVICTION_INFO: RoleAssignmentCollection.schema.l1_eviction},
     )
@@ -377,8 +367,8 @@ def register_acl_tables(metadata: MetaData) -> dict[str, Table]:
 
     :param metadata: the metadata to register them on
     :ptype metadata: MetaData
-    :return: table name to table, in :data:`ACL_TABLE_NAMES` order
+    :return: table name to table, in the order they are created, each before any table whose foreign key names it
     :rtype: dict[str, Table]
     """
-    factories = (namespaces_table, groups_table, group_members_table, roles_table, role_assignments_table)
+    factories = (_namespaces_table, _groups_table, _group_members_table, _roles_table, _role_assignments_table)
     return {table.name: table for table in (factory(metadata) for factory in factories)}

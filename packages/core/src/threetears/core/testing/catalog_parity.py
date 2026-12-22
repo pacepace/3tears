@@ -7,7 +7,7 @@ consumer, not the package, so each package pins the two with one test built on t
 
 1. :func:`migrated_and_emitted` applies a runner's migrations to one fresh schema and emits the factories'
    ``CREATE TABLE`` / ``CREATE INDEX`` into a second, through the PostgreSQL dialect compiler;
-2. it reads each table back from the catalog of both (:func:`table_shape`): every column's type (with its length,
+2. it reads each table back from the catalog of both (:func:`_table_shape`): every column's type (with its length,
    precision and array element), nullability, default and generation expression; every constraint by name, with its definition and, for a
    foreign key, its ON DELETE action; every index that backs no constraint, by name and definition;
 3. the test asserts the two shapes are equal.
@@ -34,12 +34,7 @@ from threetears.core.data.migrations import MigrationRunner
 from threetears.core.ddl.session import ConnectionSession
 from threetears.core.data.store import DataStore
 
-__all__ = [
-    "TableShape",
-    "emit_tables",
-    "migrated_and_emitted",
-    "table_shape",
-]
+__all__ = ["migrated_and_emitted"]
 
 _COLUMNS_SQL = """
 SELECT column_name, data_type, udt_name, character_maximum_length, numeric_precision, numeric_scale,
@@ -73,7 +68,7 @@ SELECT i.indexname, i.indexdef
 
 
 @dataclass(frozen=True, slots=True)
-class TableShape:
+class _TableShape:
     """one table as the catalog holds it, with its schema's name taken out of every definition.
 
     :ivar columns: column name to ``(data_type, udt_name, max_length, precision, scale, is_nullable, default,
@@ -121,7 +116,7 @@ def _default(value: str | None) -> str | None:
     return result
 
 
-async def table_shape(conn: asyncpg.Connection, schema: str, table: str) -> TableShape:
+async def _table_shape(conn: asyncpg.Connection, schema: str, table: str) -> _TableShape:
     """read ``schema.table`` from the catalog.
 
     :param conn: any connection to the database
@@ -131,7 +126,7 @@ async def table_shape(conn: asyncpg.Connection, schema: str, table: str) -> Tabl
     :param table: the table
     :ptype table: str
     :return: its shape
-    :rtype: TableShape
+    :rtype: _TableShape
     """
     columns = {
         r["column_name"]: (
@@ -153,11 +148,11 @@ async def table_shape(conn: asyncpg.Connection, schema: str, table: str) -> Tabl
     indexes = {
         r["indexname"]: _unqualified(r["indexdef"], schema) for r in await conn.fetch(_INDEXES_SQL, schema, table)
     }
-    result = TableShape(columns=columns, constraints=constraints, indexes=indexes)
+    result = _TableShape(columns=columns, constraints=constraints, indexes=indexes)
     return result
 
 
-async def emit_tables(conn: asyncpg.Connection, tables: Iterable[sa.Table]) -> None:
+async def _emit_tables(conn: asyncpg.Connection, tables: Iterable[sa.Table]) -> None:
     """create ``tables`` and their indexes, in the order given, in ``conn``'s ``search_path`` schema.
 
     The DDL is compiled with the ``named`` paramstyle: under the default ``pyformat`` the compiler doubles every ``%``
@@ -193,7 +188,7 @@ async def emit_tables(conn: asyncpg.Connection, tables: Iterable[sa.Table]) -> N
 
 async def migrated_and_emitted(
     dsn: str, runner: MigrationRunner, tables: Sequence[sa.Table], *, compared: Iterable[str] | None = None
-) -> tuple[dict[str, TableShape], dict[str, TableShape]]:
+) -> tuple[dict[str, _TableShape], dict[str, _TableShape]]:
     """build ``runner``'s migrations in one fresh schema and ``tables`` in another, and read both.
 
     Platform and agent packages are both applied, each schema reached through ``search_path``; the two schemas are
@@ -210,7 +205,7 @@ async def migrated_and_emitted(
         key resolves is left out)
     :ptype compared: Iterable[str] | None
     :return: each compared table's shape as migrated, then as emitted
-    :rtype: tuple[dict[str, TableShape], dict[str, TableShape]]
+    :rtype: tuple[dict[str, _TableShape], dict[str, _TableShape]]
     """
     names = list(compared) if compared is not None else [table.name for table in tables]
     base = f"parity_{uuid7().hex}"
@@ -226,10 +221,10 @@ async def migrated_and_emitted(
                 await runner.apply_for_platform_schema(locked)
                 await runner.apply_for_agent_schema(locked)
             await conn.execute(f'SET search_path TO "{emitted_schema}"')
-            await emit_tables(conn, tables)
+            await _emit_tables(conn, tables)
             await conn.execute("SET search_path TO DEFAULT")
-            migrated = {name: await table_shape(conn, migrated_schema, name) for name in names}
-            emitted = {name: await table_shape(conn, emitted_schema, name) for name in names}
+            migrated = {name: await _table_shape(conn, migrated_schema, name) for name in names}
+            emitted = {name: await _table_shape(conn, emitted_schema, name) for name in names}
         finally:
             for schema in (migrated_schema, emitted_schema):
                 await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

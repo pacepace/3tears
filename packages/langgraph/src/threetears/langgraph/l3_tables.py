@@ -23,15 +23,7 @@ from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from threetears.core.cache.l1_lru import L1_EVICTION_INFO
 from threetears.core.eviction import Declared
 
-__all__ = [
-    "CHECKPOINT_TABLE_NAMES",
-    "checkpoint_writes_table",
-    "checkpoints_table",
-    "register_checkpoint_tables",
-]
-
-#: the tables :func:`register_checkpoint_tables` registers
-CHECKPOINT_TABLE_NAMES: Final[tuple[str, ...]] = ("checkpoints", "checkpoint_writes")
+__all__ = ["register_checkpoint_tables"]
 
 #: what both customer indexes serve, as v002 gives it: a customer's erasure reads its rows by index
 _PURPOSE: Final = (
@@ -43,7 +35,7 @@ _PLAN_TEST: Final = "packages/langgraph/tests/integration/test_checkpoint_custom
 _WIDTH: Final = 255
 
 
-def checkpoints_table(metadata: MetaData, *, l1_eviction: Declared) -> Table:
+def _checkpoints_table(metadata: MetaData, *, l1_eviction: Declared) -> Table:
     """``checkpoints`` (v001, and v002's ``customer_id`` with its partial index) on ``metadata``.
 
     :param metadata: the metadata to register it on
@@ -75,7 +67,7 @@ def checkpoints_table(metadata: MetaData, *, l1_eviction: Declared) -> Table:
     return table
 
 
-def checkpoint_writes_table(metadata: MetaData, *, l1_eviction: Declared) -> Table:
+def _checkpoint_writes_table(metadata: MetaData, *, l1_eviction: Declared) -> Table:
     """``checkpoint_writes`` (v001, and v002's ``customer_id`` with its partial index) on ``metadata``.
 
     :param metadata: the metadata to register it on
@@ -120,6 +112,6 @@ def register_checkpoint_tables(metadata: MetaData, *, l1_eviction: Declared) -> 
     :rtype: dict[str, Table]
     """
     return {
-        "checkpoints": checkpoints_table(metadata, l1_eviction=l1_eviction),
-        "checkpoint_writes": checkpoint_writes_table(metadata, l1_eviction=l1_eviction),
+        "checkpoints": _checkpoints_table(metadata, l1_eviction=l1_eviction),
+        "checkpoint_writes": _checkpoint_writes_table(metadata, l1_eviction=l1_eviction),
     }

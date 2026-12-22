@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 import sqlalchemy as sa
 
-from threetears.agent.acl.l3_tables import ACL_TABLE_NAMES, register_acl_tables
+from threetears.agent.acl.l3_tables import register_acl_tables
 from threetears.agent.acl.migrations import register as register_acl
 from threetears.agent.tools.namespace_columns import add_tool_columns
 from threetears.agent.tools.platform_migrations import register as register_tools_platform
@@ -28,7 +28,7 @@ async def test_namespaces_carries_both_packages_columns(db_container: str) -> No
     add_tool_columns(tables["namespaces"])
 
     migrated, emitted = await migrated_and_emitted(
-        db_container, runner, [tables[name] for name in ACL_TABLE_NAMES], compared=("namespaces",)
+        db_container, runner, list(tables.values()), compared=("namespaces",)
     )
 
     assert emitted == migrated
