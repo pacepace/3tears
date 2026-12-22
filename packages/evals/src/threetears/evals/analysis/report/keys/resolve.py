@@ -958,7 +958,7 @@ def _spell(
         text = plus_signed(text, value) if signed else text
         return _Spelled(f"{text} {figure.unit}" if figure.unit in _KEPT_UNITS else text)
     if figure.unit in _KEPT_UNITS:
-        return _Spelled(f"{forms.key_multiple(figure, value)} {figure.unit}")
+        return _Spelled(forms.key_multiple(figure, value), f" {figure.unit}")
     # A plain figure the page's tables print at a set's decimals reads at them here too (a score's ``-0.21``), and a
     # count in a sentence groups its thousands (4,000,000 a month), as ``words`` and ``int`` spell it.
     text = forms.key_number(figure, value)
