@@ -936,21 +936,21 @@ Request negotiation: a client that never fails a request because a model lacks a
 **Classes**
 
 - **`LearnedSettings`** · *host contract* · class · What providers refused, per provider and model, kept for as long as the callers that share it live.
-- **`Negotiated`** · *host contract* · dataclass · A served request: the caller's reply, and what the request that produced it carried.
+- **`Negotiated`** · *host contract* · dataclass · A served request: the caller's reply, what the request that produced it carried, and that as a completion reports it.
 - **`SettingFacts`** · *host contract* · dataclass · What is known of the request settings one model accepts: each fact `None` while nothing says.
 - **`SettingRefusal`** · *host contract* · dataclass · A provider refusing a request for one setting it carried, in the provider's own words.
-- **`WireSettings`** · *host contract* · dataclass · Request settings as a client is asked for them, or as one request carries them.
+- **`WireSettings`** · *host contract* · dataclass · Request settings as a client is asked for them, or as one request carries them, reported as a completion's.
 
 **Types**
 
 - **`ProviderFamily`** · *host contract* · literal · The request shape a client speaks, which decides how a setting goes on the wire: `anthropic` (Anthropic's Messages API: thinking budgets, adaptive thinking with effort words, no temperature beside thinking), `openai` (OpenAI's `reasoning_effort`, no budget) and `router` (a router's chat completions: `reasoning.effort` with all seven words or a `reasoning.max_tokens` budget, never both, and enforcement as `provider.require_parameters`, under which a router that finds no endpoint taking every parameter refuses the request).
   <br>`'anthropic'` | `'openai'` | `'router'`
 - **`RefusedSetting`** · *host contract* · literal · What a provider refused:
-  <br>`'temperature'` | `'effort_word'` | `'effort'` | `'budget'` | `'adaptive'` | `'disable'` | `'format'` | `'max_tokens'` | `'enforcement'`
+  <br>`'temperature'` | `'effort_word'` | `'effort'` | `'budget'` | `'adaptive'` | `'disable'` | `'format'` | `'max_tokens'` | `'tool_choice'` | `'parameter'` | `'thinking_binding'` | `'enforcement'`
 
 **Constants**
 
-- **`MAX_RESENDS`** · *host contract* · constant (int) · The most times one call is resent for a refused setting: one per setting a client can drop or move (the temperature, the reasoning parameter, the reply format, enforcement).
+- **`MAX_RESENDS`** · *host contract* · constant (int) · The most times one call is resent for a refused setting.
   <br>`= 4`
 
 <a id="api-providers"></a>
