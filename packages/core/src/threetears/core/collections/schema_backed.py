@@ -39,14 +39,14 @@ import json
 import re
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import wraps
 from typing import Annotated, Any, ClassVar, Final, Generic, Literal, TypeVar, assert_never, overload
 from uuid import UUID
 
 import sqlalchemy as sa
-from sqlalchemy import BigInteger, Boolean, DateTime, Integer, Numeric, Text
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, Integer, Numeric, Text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import BYTEA, JSONB, TSVECTOR
@@ -229,6 +229,7 @@ __all__ = [
     "rail_text",
     "sql_cast",
     "BIGINT_TYPE",
+    "DATE_TYPE",
     "MAX_INDEX_COLUMNS",
     "BOOL_TYPE",
     "BYTES_TYPE",
@@ -242,11 +243,13 @@ __all__ = [
     "Index",
     "IndexDef",
     "JSONB_TYPE",
+    "FLOAT_TYPE",
     "NUMERIC_TYPE",
     "OnConflict",
     "OnDelete",
     "PartitionEnforcementError",
     "SchemaBackedCollection",
+    "STRING_LIST_TYPE",
     "STRING_TYPE",
     "TSVECTOR_TYPE",
     "TableSchema",
@@ -464,6 +467,18 @@ INT_TYPE = "int"
 BIGINT_TYPE = "bigint"
 BOOL_TYPE = "bool"
 VECTOR_TYPE = "vector"
+# DATE_TYPE: a calendar date (``DATE``), no time and no zone: an election day, a deadline, a birthday. A row
+# holds a ``datetime.date`` and never a ``datetime``; a write of an instant is refused, because the day an
+# instant falls on depends on a zone the column does not hold. May be a key column and a filter operand.
+DATE_TYPE = "date"
+# FLOAT_TYPE: a 64-bit IEEE float (``DOUBLE PRECISION``): a coordinate, a score, a share. A value column only:
+# a float compares inexactly and prints differently on each engine, so it is never a key, a bucket hash input or
+# a set-filter operand (every such site refuses a tag it does not list). Money and counts are ``NUMERIC_TYPE``.
+FLOAT_TYPE = "float"
+# STRING_LIST_TYPE: a list of strings in the order written (``TEXT[]``): the ids a row names, its tags. A value
+# column only: never a key, a filter operand or a bucket hash input. A row that holds no list reads back the
+# empty list on every store, because one of them (BigQuery) stores no null array.
+STRING_LIST_TYPE = "string_list"
 
 #: the kind of hash (:func:`~threetears.core.ddl.row_epoch.key_hash_sql`) a stamped table's key column of each type tag
 #: feeds its restore bucket; a key column of any other type refuses the table
@@ -558,7 +573,9 @@ def _moved_values(schema: TableSchema, name: str, new: Any, stamp: int) -> dict[
 
 #: the L3 column types the rail's JSON answers as text: ``fetch`` answers them as text (a ``NUMERIC`` arrives as
 #: its digits, a timestamp outside ``date_*`` as its ISO text)
-_RAIL_TEXT_TYPES: Final = frozenset({STRING_TYPE, UUID_TYPE, ENUM_TYPE, TSVECTOR_TYPE, NUMERIC_TYPE, DATETIMETZ_TYPE})
+_RAIL_TEXT_TYPES: Final = frozenset(
+    {STRING_TYPE, UUID_TYPE, ENUM_TYPE, TSVECTOR_TYPE, NUMERIC_TYPE, DATETIMETZ_TYPE, DATE_TYPE}
+)
 
 
 def rail_text(column_type: str) -> bool:
@@ -585,8 +602,8 @@ def rail_arrow_types(columns: Sequence[Any]) -> dict[str, Any]:
     """each column's Arrow type as the L3 rail's reply carries it: what :meth:`NatsProxyL3Backend.fetch_arrow
     <threetears.core.backends.nats_proxy.NatsProxyL3Backend.fetch_arrow>` reads the rows as, so they equal ``fetch``'s.
 
-    Text, a UUID, an enum, a ``NUMERIC`` and a timestamp are text (as ``fetch`` answers them); an integer is
-    ``int64``; a boolean is ``bool``; a ``date_*`` timestamp is an instant in UTC (``fetch`` makes those aware
+    Text, a UUID, an enum, a ``NUMERIC``, a calendar date and a timestamp are text (as ``fetch`` answers them); an
+    integer is ``int64``; a float is ``float64``; a boolean is ``bool``; a ``date_*`` timestamp is an instant in UTC (``fetch`` makes those aware
     datetimes). A column ``fetch`` answers otherwise than the reply's JSON (``jsonb``, bytes, a vector), or a
     ``date_*`` column that is not a timestamp (``fetch`` parses any ISO text there), has no such type: read it
     with ``fetch``.
@@ -617,6 +634,8 @@ def rail_arrow_types(columns: Sequence[Any]) -> dict[str, Any]:
             types[name] = pa.int64()
         elif kind == BOOL_TYPE:
             types[name] = pa.bool_()
+        elif kind == FLOAT_TYPE:
+            types[name] = pa.float64()
         else:
             raise ValueError(
                 f"column {name!r} ({kind}): the rail answers it otherwise than one Arrow type; read it with fetch"
@@ -2873,6 +2892,10 @@ class TableSchema:
             BOOL_TYPE: lambda col: Boolean(),
             VECTOR_TYPE: lambda col: require_pgvector()(col.vector_dim),
             NUMERIC_TYPE: lambda col: Numeric(col.precision, col.scale),
+            DATE_TYPE: lambda col: Date(),
+            # 53 bits of mantissa: DOUBLE PRECISION, never the 24-bit REAL a bare Float may render as
+            FLOAT_TYPE: lambda col: Float(53),
+            STRING_LIST_TYPE: lambda col: postgresql.ARRAY(Text()),
             TSVECTOR_TYPE: lambda col: TSVECTOR(),
             ENUM_TYPE: lambda col: SAEnum(
                 *(col.enum_type or ()),
@@ -3229,6 +3252,9 @@ _COLUMN_PYTHON_TYPES: Mapping[str, Any] = {
     BIGINT_TYPE: int,
     BOOL_TYPE: bool,
     VECTOR_TYPE: list,
+    DATE_TYPE: date,
+    FLOAT_TYPE: float,
+    STRING_LIST_TYPE: list,
 }
 
 #: the types a hand-written field-type map may name for a column type besides

@@ -11,6 +11,7 @@ from threetears.core._extras import import_extras_module
 # module here does not load the extras-backed ones beside it. the TYPE_CHECKING block carries the
 # real imports for mypy and IDEs; ``_LAZY`` is the runtime equivalent.
 if TYPE_CHECKING:
+    from threetears.core.backends.bigquery.store import BigQueryL3Backend
     from threetears.core.backends.broker_generation import BrokerGenerationSource, GenerationReader
     from threetears.core.backends.nats_proxy import NatsProxyL3Backend, check_reply_row_count
     from threetears.core.backends.protocol import (
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from threetears.core.backends.sqlite_file import SqliteL3Backend
 
 _LAZY: dict[str, tuple[str, str]] = {
+    "BigQueryL3Backend": ("threetears.core.backends.bigquery.store", "BigQueryL3Backend"),
     "BrokerGenerationSource": ("threetears.core.backends.broker_generation", "BrokerGenerationSource"),
     "GenerationReader": ("threetears.core.backends.broker_generation", "GenerationReader"),
     "NatsProxyL3Backend": ("threetears.core.backends.nats_proxy", "NatsProxyL3Backend"),
@@ -41,6 +43,7 @@ _LAZY: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "BigQueryL3Backend",
     "BrokerGenerationSource",
     "GenerationReader",
     "DurableStore",
