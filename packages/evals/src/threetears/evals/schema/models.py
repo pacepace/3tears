@@ -1693,9 +1693,10 @@ class _RatingDocument(DurableDocumentModel):
             self.id_prefix, self.identified_by, {name: getattr(self, name) for name in type(self).model_fields}
         )
         if self.id != derived:
+            read_too = _given_on(self.rater_kind, self.source, self.served_model)
+            derives = (*self.identified_by, *(named.partition(":")[0] for named in read_too))
             raise ValueError(
-                f"id {self.id!r} is not the one ({', '.join(self.identified_by)}, and a model's blind read and served "
-                f"model) derive ({derived!r}): a rating "
+                f"id {self.id!r} is not the one ({', '.join(derives)}) derive ({derived!r}): a rating "
                 "under another id would stand beside the rater's own rating of the same thing instead of replacing it"
             )
         return self
