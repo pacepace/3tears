@@ -286,7 +286,7 @@ async def test_a_broken_floor_s_warning_is_one_line_under_the_verdict_never_abov
     lines = markdown.splitlines()
     assert lines[0] == f"# {report.title}"
     verdict = next(block.text for block in header if isinstance(block, DisclosureBlock) and block.source == "verdict")
-    assert lines.index(f"**{warning}**") == lines.index(f"**{verdict}**") + 2
+    assert lines.index(f"**{warning}**") == lines.index(HOW_TO_READ_LUCK) + 2 == lines.index(f"**{verdict}**") + 4
     # The line's words as printed: a term it first uses is linked inside it.
     page = unlinked(report_html(report))
     header_html = page[page.index("<header>") : page.index("</header>")]

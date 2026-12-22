@@ -256,7 +256,7 @@ def test_a_lead_the_caller_supplies_replaces_code_s_in_place_and_the_rest_of_the
     given = DisclosureBlock(
         section="answer",
         source="verdict",
-        text="Undecided, so production stays: 10 cases cannot tell v2 apart from it.",
+        text="Undecided, so production stays: luck alone could part v2 from it on 10 cases.",
         tone="open",
     )
     supplied = build_campaign_report(shape.campaign, shape.readings, shape.reports, lead=[given])

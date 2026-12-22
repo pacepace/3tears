@@ -1078,7 +1078,14 @@ def _contrast_table_rows(
     shown: list[dict[str, TableCell]] = []
     statistics: list[dict[str, TableCell]] = []
     under: list[int] = []
-    lucky = False
+    # Where one comparison laid out holds a luck figure, every row's line is its likely range, so one with none draws no
+    # line: two kinds of line in one table would read as one.
+    lucky = any(
+        forms.small_n(one) is None and comparison_change(bundle, one) is not None
+        for family in families
+        for one in family.comparisons
+        if not {one.contrast.variant_key, one.control.variant_key} & silent
+    )
     # What every shown interval guarantees: one guarantee, and the header says it; more, and each cell says its own.
     levels = {
         _family_guarantee(bundle, family, forms)
@@ -1117,7 +1124,7 @@ def _contrast_table_rows(
             # A row draws how big the change could be by its luck, which holds zero exactly where its luck is over 10%;
             # one whose margin is drawn draws the stricter interval, the one the margin is read on.
             likely = luck.range if luck is not None else None
-            drawn = likely if likely is not None and margin is None else comparison.interval
+            drawn = likely if lucky and margin is None else comparison.interval
             # The interval is drawn in the row only where both arms have the cases and one was computed.
             arm_ok = charts.drawable(
                 comparison.contrast.variant_key,
@@ -1213,7 +1220,6 @@ def _contrast_table_rows(
                     "strict": TableCell(value=_strict_cell(verdict, comparison)),
                 }
             )
-            lucky |= luck is not None
     if lucky:
         # A pair with no luck figure says so, and keeps what the engine's own test came to, with its range beside it,
         # since no column of this table holds that interval.
