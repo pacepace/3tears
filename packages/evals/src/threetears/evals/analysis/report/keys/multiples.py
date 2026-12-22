@@ -38,8 +38,8 @@ def cost_multiple(report_input: ReportInput, contrast: Contrast) -> float | None
     control = contrast.control or (base.id if base is not None else None)
     stats = on_aspect(report_input, measure, contrast.aspect)
     means = [stats[arm].mean if arm in stats else None for arm in (contrast.arm, control or "")]
-    spent, base = (float(mean) if mean is not None else 0.0 for mean in means)
-    return spent / base if spent > 0 and base > 0 else None
+    spent, against = (float(mean) if mean is not None else 0.0 for mean in means)
+    return spent / against if spent > 0 and against > 0 else None
 
 
 def _held(report_input: ReportInput, arm: str) -> dict[str, list[float]]:

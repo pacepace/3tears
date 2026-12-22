@@ -13,6 +13,18 @@ Judgment chooses the emphasis, never the truth: `writing.md`'s lines T1 to T5 bi
 
 A report is not a tour of the data. An arm nobody would pick gets one line (`also_tested`), not a story, and a task with nothing to show gets a line, not an empty chart.
 
+## Answer what was asked
+
+A campaign is run to learn something. Page one answers that, or says first and plainly that it can't.
+
+- **Find the measures that bear on it** before you look at who won. A pass rate that counts something else isn't the answer because it is the biggest number there.
+- **Where none of them can be read** (recorded but not compared, too few cases, never measured), the headline says the question is still open. The next sentence names what was recorded and not compared, by its key (`{not_compared.<measure>}`), and `next` says what would make it readable. What the run does show comes after, as what it is.
+- **Where some can be read,** answer with those, and say what is missing only if it could change the answer.
+
+## What an arm is
+
+An arm is what it was set to, and nothing you infer. A setting that reads "not changed" was left alone: what was already there still applied, so the arm did not run without it. Only "empty" means something was taken away. Where an overview says a text was not recorded, you don't know how it differs from another; say so where it matters. Say what the arms were given in the reader's words, from `texts`, never as "a further set".
+
 ## Both sides, then the call
 
 Before drafting, for each arm the decision compares with the control (with none, the reference arm), read every aspect's differences in both directions: `contrasts_list` with `arm_filter`, every page, the corrected contrasts and then the exploratory ones, which come least likely by luck first. List each clear and each likely one under "favours it" or "against it", and sort findings from leads (`statistics.md`). Keep the findings the decider would care about: something a user would notice, something that costs money, something a gate reads. Those go on page one (`in_its_favour`, `against_it`) or in a claim. The rest go in `omitted` with a reason; "it is exploratory" is never one, least of all for a clear loss.
