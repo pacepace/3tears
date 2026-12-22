@@ -165,9 +165,48 @@ def test_an_analysts_input_says_how_much_of_the_gap_each_source_is() -> None:
     fast, base = _sources(held, FAST), _sources(held, BASE)
     shares = [fast.candidate.gap_share, fast.inner_agent.gap_share, fast.external.gap_share, fast.tools.gap_share]
     assert shares == pytest.approx([0.0, 1 / 6, 5 / 6, 1.0])
+    changes = [fast.candidate.change, fast.inner_agent.change, fast.external.change, fast.tools.change]
+    assert changes == pytest.approx([0.0, 0.001, 0.005, 0.006])
     assert fast.candidate.luck == 1.0, "level in every case"
     assert fast.external.luck == pytest.approx(2 / 2**CASES), "apart one way in every case"
     assert base.candidate.gap_share is None and base.candidate.luck is None, "the control has no gap on itself"
+
+
+def _costing(base: tuple[float, float, float], fast: tuple[float, float, float], wobble: float = 0.0) -> CostSources:
+    """The candidate's sources, each arm's cost per case by source as given; ``wobble`` swings the candidate's searches
+    from case to case."""
+    runs = run_of(BASE), run_of(FAST)
+    trials = []
+    for run, spent in zip(runs, (base, fast), strict=True):
+        results = []
+        for index in range(CASES):
+            swing = (wobble if index % 2 else -wobble) if run is runs[1] else 0.0
+            own, inner, searched = spent
+            rows = [_row("candidate", own), _row("inner_agent", inner), _row("external", searched + swing)]
+            results.append(result_of(run, index, usage=rows))
+        trials.append((run, results))
+    return _sources(analyst_input(campaign_over(trials)), FAST)
+
+
+def test_a_small_move_the_other_way_leaves_the_tools_all_of_the_gap() -> None:
+    fast = _costing((0.0100, 0.001, 0.001), (0.0098, 0.003, 0.009))
+    assert fast.candidate.change == pytest.approx(-0.0002) and fast.candidate.gap_share == 0.0
+    assert fast.tools.gap_share == pytest.approx(1.0)
+    assert fast.external.gap_share == pytest.approx(0.8) and fast.inner_agent.gap_share == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize(
+    ("base", "fast", "wobble"),
+    [((0.010, 0.004, 0.040), (0.016, 0.001, 0.0), 0.0), ((0.01, 0.001, 0.031), (0.01, 0.001, 0.032), 0.030)],
+    ids=["its own calls dearer and its tools cheaper", "a gap luck could easily give"],
+)
+def test_a_gap_with_no_honest_shares_states_none_and_every_change(
+    base: tuple[float, float, float], fast: tuple[float, float, float], wobble: float
+) -> None:
+    held = _costing(base, fast, wobble)
+    parts = [held.candidate, held.inner_agent, held.external, held.tools]
+    assert [part.gap_share for part in parts] == [None] * 4
+    assert all(part.change is not None and part.luck is not None for part in parts)
 
 
 def test_a_call_nobody_priced_leaves_every_share_of_the_gap_unstated() -> None:
@@ -193,6 +232,7 @@ def test_the_keys_read_every_figure_and_refuse_a_gap_on_the_control() -> None:
         assert resolve(f"{stem}.{FAST}.{source}", held).value == part.usd
         assert resolve(f"{stem}.{FAST}.{source}.gap_share", held).value == part.gap_share
         assert resolve(f"{stem}.{FAST}.{source}.luck", held).value == part.luck
+        assert resolve(f"{stem}.{FAST}.{source}.change", held).value == part.change
     with pytest.raises(UnstatedFigure, match="names the control"):
         resolve(f"{stem}.{BASE}.external.gap_share", held)
     unknown = analyst_input(campaign_over(_trials([None] * CASES)))
@@ -209,6 +249,6 @@ def test_the_analyst_meets_the_split_where_they_already_look() -> None:
     ]
     rows = {row.arm.key: row for row in measure_read(held, FLOOR_COST_MEASURE).rows}
     assert {figure.key.rsplit(".", 1)[1] for figure in rows[f"arm:{BASE}"].cost_sources} == set(COST_SOURCE_NAMES)
-    assert len(rows[f"arm:{FAST}"].cost_sources) == 3 * len(COST_SOURCE_NAMES)
+    assert len(rows[f"arm:{FAST}"].cost_sources) == 4 * len(COST_SOURCE_NAMES)
     other = next(key for key in held.measures if key != FLOOR_COST_MEASURE)
     assert not any(row.cost_sources for row in measure_read(held, other).rows)

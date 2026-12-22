@@ -150,7 +150,8 @@ function kHLine(s,x1,x2,y,clear,attrs){const cuts=clear.filter(b=>b[1]-K_CLEAR/2
 const kTextBox=(x,y,t,anchor,strong)=>{const w=textW(t,12,strong?600:400),a=anchor==="end"?x-w:anchor==="middle"?x-w/2:x;return [a,y-10,a+w,y+3];};
 // where a chart's head (its level) ends: over the plot's right end, else, where it is wider than everything left of
 // that, as far right as it must go to start inside the chart, never past its edge
-const kLevelX=(w,r,head)=>head?Math.min(w,Math.max(w-r,textW(head,12))):w-r;
+// (left of the zero line z where it would lie across it and there is room, so the line is whole)
+const kLevelX=(w,r,head,z)=>{if(!head)return w-r;const tw=textW(head,12),e=Math.min(w,Math.max(w-r,tw));return z!=null&&e-tw-6<z&&z<e+6&&z-8>=tw?z-8:e;};
 // the labels in a chart's head row a vertical line keeps clear of: the interval level, ending at lx, and the
 // reference's label, on the row above the plot (mt)
 function kHeadClear(lx,mt,head,rl){const c=[];if(head)c.push(kTextBox(lx,mt-8,head,"end"));
@@ -207,7 +208,9 @@ function kFitLabel(label,sl,maxC){return kWrap2(label,maxC)||(sl&&kWrap2(sl,maxC
 function kRowLines(rows,maxC){const whole=rows.every(r=>kWrap2(r.label,maxC));return r=>whole?kWrap2(r.label,maxC):kFitLabel(r.sl||r.label,null,maxC);}
 // the row pitch: base (the chart's own where it sets one) where every label takes one line, else room for the most
 // lines a label takes, 13 px each, so a wrapped label never runs into the next row
-const kRowH=(rows,lines,base)=>{const n=Math.max(...rows.map(r=>lines(r).length));return n>1?Math.max(base,13*n+8):base;};
+// (and, given the room its notes wrap to, 38 px where a note takes two lines, so two rows' notes stay apart)
+const K_NOTE2=38,kRowH=(rows,lines,base,room)=>{const n=Math.max(...rows.map(r=>lines(r).length)),h=n>1?Math.max(base,13*n+8):base;
+  return room!=null&&rows.some(r=>r.note!=null&&kWrapNote(r.note,room).length>1)?Math.max(h,K_NOTE2):h;};
 // a row's label lines, right-aligned at x and centred on cy, 13 px apart
 function kLabelText(g,lines,x,cy,strong){const t=S("text",{x,y:cy+4-6.5*(lines.length-1),"text-anchor":"end",class:strong?"lbl-strong":"lbl"},g);
   lines.forEach((l,j)=>S("tspan",{x,dy:j?13:0,text:l},t));return t;}
@@ -235,9 +238,10 @@ function kLogTicks(a,b,f,x){const at=st=>{const t=[];for(let k=Math.floor(Math.l
 // an interval level as a chart's head prints it: "95% intervals"; a level glossed in parentheses keeps its gloss last,
 // "99.7% intervals (95% across 16 comparisons)"
 const kLevelHead=l=>{const m=/^(\S+) (\(.+\))$/.exec(l);return m?`${m[1]} intervals ${m[2]}`:`${l} intervals`;};
-// what a chart's head prints of its level: what its page decided (level_head: empty for nothing, a later chart at the
-// page's main level; or the head marking another level), else its level's own head (#1128)
-const kHead=d=>d.level_head!=null?d.level_head:d.level?kLevelHead(d.level):"";
+// what a chart's head prints: what its values are in (unit_head), then its level: what its page decided (level_head: empty for nothing, a later chart at the
+// page's main level; or the head marking another level), else its level's own head (#1128), after what the chart calls
+// its intervals where it names them (range_name: "likely range, 90%")
+const kHead=d=>[d.unit_head,d.level_head!=null?d.level_head:d.level?(d.range_name?`${d.range_name}, ${d.level}`:kLevelHead(d.level)):""].filter(Boolean).join(" · ");
 // marks: one shape per arm where color alone would carry identity; hollow marks a failure or an absent setting
 function mark(g,shape,x,y,r,color,hollow){const st=hollow?`fill:var(--surface);stroke:var(${color});stroke-width:2`:`fill:var(${color});stroke:var(--surface);stroke-width:2`;
   if(shape==="square")return S("rect",{x:x-r*.88,y:y-r*.88,width:r*1.76,height:r*1.76,rx:1.5,style:st},g);
@@ -329,7 +333,7 @@ function barsH(el,w,rows,opt){const narrow=w<480,tagW=rows.some(r=>r.tag!=null)?
   const rl=opt.ref&&opt.ref.label?kRefLabel(x(opt.ref.value),opt.ref.label,0,opt.head?w-textW(opt.head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
   // one label form for the chart, every label whole on one line or two, else every row its short label, never a tag
   // alone; rows apart by the lines a label takes, so it clears a group's heading
-  const lines=kRowLines(rows,Math.floor((m.l-14-tagW)/6.6)),rowH=kRowH(rows,lines,opt.rowH||28);
+  const lines=kRowLines(rows,Math.floor((m.l-14-tagW)/6.6)),rowH=kRowH(rows,lines,opt.rowH||28,dots?m.r-10:w*.3-10);
   const grouped=rows.some(r=>r.group!=null);let gaps=0;rows.forEach((r,i)=>{if(i&&r.group!==rows[i-1].group)gaps++;});
   const heads=kGroupHeads(rows,w,true),h=m.t+m.b+rowH*rows.length+gaps*14+(grouped?14:0)+kHeadsH(heads);const s=svgIn(el,w,h);
   // every label a vertical line would cross: the chart's head, the reference's label and each group's heading
@@ -403,7 +407,7 @@ function lineChart(el,w,cats,series,opt){const narrow=w<480;const h=opt.h||(narr
   return s;}
 
 // ---------- forest plot: change against a control, with interval and an optional margin ----------
-// rows:[{label, value, lo, hi, color, strong?, muted?, note?, group?, tip?}] opt:{domain:[a,b], fmt, ref?:{value,label} (margin band from value up), head?, zeroLabel?, better?}
+// rows:[{label, value, lo, hi, color, strong?, note?, group?, tip?}] opt:{domain:[a,b], fmt, ref?:{value,label} (margin band from value up), head?, zeroLabel?, better?}
 // every row's end label is its note where every row has one, else its value, so the labels read alike; a note too wide
 // for the margin wraps at its spaces, never cut to a coarser number than it states
 function forest(el,w,rows,opt){const narrow=w<480,need=Math.max(...rows.map(r=>r.label.length))*6.6+18,lw=opt.labelW||Math.min(need,narrow?w*.42:Math.min(230,w*.32));
@@ -416,11 +420,11 @@ function forest(el,w,rows,opt){const narrow=w<480,need=Math.max(...rows.map(r=>r
   let gaps=0;rows.forEach((r,i)=>{if(i&&r.group!==rows[i-1].group)gaps++;});const [d0,d1]=opt.domain;const x=lin(d0,d1,m.l,w-m.r);
   const zl=opt.zeroLabel&&d0<=0&&0<=d1?kZeroPlace(x(0),opt.zeroLabel,w):null;if(opt.zeroLabel&&!zl)m.t-=14;if(zl)m.t+=(zl.lines.length-1)*13;
   const bw=kBetterWords(opt.better),bh=kBetterH(bw,m.l,w-m.r);m.b+=bh;
-  const hx=kLevelX(w,m.r,opt.head);
+  const hx=kLevelX(w,m.r,opt.head,zl?x(0):null);
   const rl=opt.ref&&opt.ref.label?kRefLabel(x(Math.max(d0,opt.ref.value)),opt.ref.label,0,opt.head?hx-textW(opt.head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
   // one label form for the chart: every label whole on one line or two, else every row its short label, never cut
   // while a whole form fits
-  const lines=kRowLines(rows,Math.floor((m.l-14)/6.6)),rowH=kRowH(rows,lines,opt.rowH||30);
+  const lines=kRowLines(rows,Math.floor((m.l-14)/6.6)),rowH=kRowH(rows,lines,opt.rowH||30,noted?m.r-10:null);
   const heads=kGroupHeads(rows,w,false),h=m.t+m.b+rowH*rows.length+gaps*14+(rows.some(r=>r.group)?14:0)+kHeadsH(heads);const s=svgIn(el,w,h);
   // every label a vertical line would cross: the chart's head, the margin's label and each group's heading
   const clear=[...kHeadClear(hx,m.t,opt.head,rl),...kGroupClear(heads,rows.length,m.t,rowH)];
@@ -434,11 +438,11 @@ function forest(el,w,rows,opt){const narrow=w<480,need=Math.max(...rows.map(r=>r
   rows.forEach((r,i)=>{if(i in heads){if(i)y0+=14;y0+=(heads[i].length-1)*13;kGroupHead(s,heads[i],y0);}
     const cy=y0+rowH/2;y0+=rowH;const g=S("g",{},s);const cl=v=>x(Math.max(d0,Math.min(d1,v)));
     kLabelText(g,lines(r),m.l-10,cy,r.strong);
-    S("line",{x1:cl(r.lo),x2:cl(r.hi),y1:cy,y2:cy,style:`stroke:var(${r.color||"--s1"});stroke-width:3;stroke-linecap:round`},g);
-    S("rect",{x:cl(r.value)-5,y:cy-5,width:10,height:10,rx:2,style:`fill:var(${r.color||"--s1"});stroke:var(--surface);stroke-width:2${r.muted?";opacity:.45":""}`},g);
+    if(r.lo!=null&&r.hi!=null)S("line",{x1:cl(r.lo),x2:cl(r.hi),y1:cy,y2:cy,style:`stroke:var(${r.color||"--s1"});stroke-width:3;stroke-linecap:round`},g);
+    S("rect",{x:cl(r.value)-5,y:cy-5,width:10,height:10,rx:2,style:`fill:var(${r.color||"--s1"});stroke:var(--surface);stroke-width:2`},g);
     const nl=noted?kWrap(r.note,m.r-10):[kAs(r.value_text,opt.fmt,r.value)];const nt=S("text",{x:w-m.r+8,y:cy+4-6*(nl.length-1),class:r.strong?"lbl-strong":"tick"},g);
     nl.forEach((l,i)=>S("tspan",{x:w-m.r+8,dy:i?12:0,text:l},nt));
-    hit(g,0,cy-rowH/2,w,rowH,tipHTML(r.tip||[r.label,`${kAs(r.value_text,opt.fmt,r.value)} (${kAs(r.lo_text,opt.fmt,r.lo)} to ${kAs(r.hi_text,opt.fmt,r.hi)})`]));});
+    hit(g,0,cy-rowH/2,w,rowH,tipHTML(r.tip||[r.label,kAs(r.value_text,opt.fmt,r.value)+(r.lo!=null&&r.hi!=null?` (${kAs(r.lo_text,opt.fmt,r.lo)} to ${kAs(r.hi_text,opt.fmt,r.hi)})`:"")]));});
   return s;}
 
 // ---------- declarative renderers: each takes the chart's JSON (kit/API.md "Chart data") ----------
@@ -536,9 +540,10 @@ function kScatter(el,w,d,gate){kNeed(d,["x_domain","y_domain","x_fmt","y_fmt"]);
 // to two lines before they take their short label; notes print at the right edge, the margin widened to the widest.
 // Its column, margin, label form and rows are the dots barsH draws (kDotLabelW, kNoteMargin, kRowLines, kDotRow).
 function kDotInterval(el,w,d){kNeed(d,["domain","fmt"]);const rows=kNoted(kList(d,"rows"),w).map(r=>({...r,sl:r.short_label}));kNeedLevel(d,rows);const f=namedFmt(d.fmt),tf=kTickFmt(d.fmt);const [d0,d1]=d.domain;
-  const m={l:kLabelW(d,w)||kDotLabelW(rows,w),r:14,t:22,b:22},lines=kRowLines(rows,Math.floor((m.l-12)/6.6)),rowH=kRowH(rows,lines,d.row_height||28);
-  if(rows.some(r=>r.note!=null))m.r=kNoteMargin(rows,w);
-  const x=lin(d0,d1,m.l,w-m.r);const head=kHead(d);const hx=kLevelX(w,m.r,head);const rl=d.reference&&d.reference.label?kRefLabel(x(d.reference.value),d.reference.label,0,head?hx-textW(head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
+  const m={l:kLabelW(d,w)||kDotLabelW(rows,w),r:14,t:22,b:22},lines=kRowLines(rows,Math.floor((m.l-12)/6.6)),noted=rows.some(r=>r.note!=null);
+  if(noted)m.r=kNoteMargin(rows,w);
+  const rowH=kRowH(rows,lines,d.row_height||28,noted?m.r-10:null);
+  const x=lin(d0,d1,m.l,w-m.r);const head=kHead(d);const hx=kLevelX(w,m.r,head,d.zero_label&&d0<=0&&0<=d1?x(0):null);const rl=d.reference&&d.reference.label?kRefLabel(x(d.reference.value),d.reference.label,0,head?hx-textW(head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
   const zl=d.zero_label&&d0<=0&&0<=d1?kZeroPlace(x(0),d.zero_label,w):null;if(zl)m.t+=14+(zl.lines.length-1)*13;
   const bw=kBetterWords(d.better),bh=kBetterH(bw,m.l,w-m.r);m.b+=bh;
   const h=m.t+m.b+rowH*rows.length;const s=svgIn(el,w,h);
@@ -549,7 +554,7 @@ function kDotInterval(el,w,d){kNeed(d,["domain","fmt"]);const rows=kNoted(kList(
   for(const v of tv){kVLine(s,x(v),m.t,h-m.b,clear,{class:"grid"});S("text",{x:x(v),y:h-6-bh,"text-anchor":"middle",class:"tick",text:tl(v)},s);}
   if(zl){kVLine(s,x(0),m.t-4,h-m.b,clear,{class:"axis",style:"stroke-width:1.5"});kZeroDraw(s,x(0),zl,m.t-4,"stroke-width:1.5",clear);}
   rows.forEach((r,i)=>{const cy=m.t+rowH*i+rowH/2,c=kTok(r.color,"--s1"),g=S("g",{},s),st=r.strong||kIsEm(d,r.id);
-    kLabelText(g,lines(r),m.l-8,cy,st);const mk=kDotRow(g,x,d0,d1,r,cy,c,kShape(r.shape),r.hollow,w-m.r+8,m.r-10,st);if(r.muted)mk.style.opacity=.45;
+    kLabelText(g,lines(r),m.l-8,cy,st);kDotRow(g,x,d0,d1,r,cy,c,kShape(r.shape),r.hollow,w-m.r+8,m.r-10,st);
     hit(g,m.l,cy-rowH/2,w-m.l-m.r,rowH,tipHTML(r.tip||[r.label,kAs(r.value_text,f,r.value)+(r.lo!=null&&r.hi!=null?` (${kAs(r.lo_text,f,r.lo)} to ${kAs(r.hi_text,f,r.hi)})`:"")]));});
   if(d.reference){const rx=x(d.reference.value);kVLine(s,rx,m.t-4,h-m.b,clear,{class:"floor"});if(rl)kRefText(s,rl,m.t-8-(rl.raised||0)*K_RAISED,true);}
   if(head)S("text",{x:hx,y:m.t-8,"text-anchor":"end",class:"tick",text:head},s);

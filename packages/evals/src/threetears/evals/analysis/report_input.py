@@ -645,6 +645,13 @@ class Judged(_Part):
         "out, so it is a share over fewer cells than were graded. On a unit dimension's rate: the cells a unit's "
         "failed call lost, by arm, which its mean leaves out.",
     )
+    higher_is_better: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On a claim reading or a unit dimension's rate: which way is better, since a rate of false claims is "
+        "better down. None on a rubric's score, where a higher one is always the better, and on a claim reading built "
+        "before it was held, whose direction is then unknown.",
+    )
     # A unit dimension's rate's alone, and left out of the document while unset, as a claim reading's fields are.
     unit_dim: str | None = Field(
         default=None,
@@ -783,6 +790,19 @@ class Contrast(_Part):
         description="How often two identical arms would differ by at least the delta, either way, 0 to 1: a figure for a "
         "reader, uncorrected, never the verdict's test. None where the test did not pair the arms.",
     )
+    luck_range: tuple[Number, Number] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How big the change could be by the same reading luck takes, low then high, in the measure's units: "
+        "it holds zero exactly where luck is over 10%. A range for a reader, never one a decision is read on. None "
+        "where luck is, where every case moved alike, and under five paired cases.",
+    )
+    luck_withheld: Literal["repeats"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
+        "different numbers of repeats of a case, which would make identical arms look different too often.",
+    )
     delta_note: Literal["paired_cases", "adjusted"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -883,9 +903,15 @@ class CostSource(_Part):
     gap_share: Number | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="Its share of the arm's cost gap against the control, 1 for all of it: negative where it narrows "
-        "the gap, above 1 where another source narrows it. None on the control, where the costs are level, and where "
-        "either arm made a call nobody priced.",
+        description="Its share of the arm's cost gap against the control, 1 for all of it: a source that moved the other way "
+        "by no more than a twentieth of the gap counts 0, and the shares are of what the rest moved. None on the control, "
+        "where luck could easily give the whole gap, where a source moved the other way by more, and where either arm made "
+        "a call nobody priced.",
+    )
+    change: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Its dollars per reply less the control's. None on the control, and where either is not known.",
     )
     luck: Number | None = Field(
         default=None,
@@ -1631,6 +1657,13 @@ class ReportInput(_Part):
         description="Every other measure and judged dimension of each arm against the control, aspect by aspect, the "
         "least likely by luck first: leads for the analyst, never what the question is decided on.",
     )
+    descriptive: list[Contrast] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Each arm against the control on each measure with no better direction (how often it called a tool), "
+        "aspect by aspect, the least likely by luck first: what may explain a result, never one itself. No test ran on "
+        "any, so each reads untested, and its reason says so.",
+    )
     cost_sources: dict[str, dict[str, CostSources]] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -1694,6 +1727,12 @@ class ReportInput(_Part):
         exclude_if=lambda value: value is None,
         description="The first screen's slots, as shown when the input was frozen; never part of the input's digest.",
     )
+
+    @property
+    def every_contrast(self) -> list[Contrast]:
+        """Every contrast the input holds: the corrected ones, then the exploratory, then the descriptive. For a surface
+        that looks one up; what a question is decided on is :attr:`contrasts` alone."""
+        return [*self.contrasts, *self.exploratory, *self.descriptive]
 
 
 #: The keys of the document no digest reads: each a function of the rest of the input, of the bundle the input was

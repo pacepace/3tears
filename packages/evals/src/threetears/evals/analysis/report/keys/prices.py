@@ -37,7 +37,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     on_lead_aspect,
 )
 from threetears.evals.analysis.report_input import Contrast, Judged, Measure, ReportInput, Stat, Unanswered
-from threetears.evals.analysis.report_margins import aspect_board, surviving_arms, undecided_arms
+from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, surviving_arms, undecided_arms
 from threetears.evals.kernel.numbers import group_thousands
 
 
@@ -337,8 +337,8 @@ def _overall_interval(report_input: ReportInput, values: tuple[str, ...], path: 
 
 def _gain_axes(report_input: ReportInput, _: tuple[str, ...] = ()) -> list[str]:
     """Every measure or judged dimension a gain can be read on: a judged dimension, or a measure with a direction."""
-    measures = [key for key, measure in report_input.measures.items() if measure.higher_is_better is not None]
-    return list(dict.fromkeys([*report_input.judged, *measures]))
+    keys = dict.fromkeys([*report_input.judged, *report_input.measures])
+    return [key for key in keys if higher_is_better(report_input, key) is not None]
 
 
 def _gain_table(report_input: ReportInput, key: str) -> Measure | Judged:
@@ -370,8 +370,7 @@ def _direction(report_input: ReportInput, key: str, path: str) -> bool:
     """Whether higher is better on a gain axis; a key naming nothing, or a measure stating no direction, refused."""
     if key not in report_input.judged and key not in report_input.measures:
         raise _refuse(path, f"names {key!r}, which the input holds as no measure or judged dimension")
-    table = _gain_table(report_input, key)
-    higher = True if isinstance(table, Judged) else table.higher_is_better
+    higher = higher_is_better(report_input, key)
     if higher is None:
         raise _refuse(path, f"reads a gain on {key!r}, which states no direction (higher or lower is better)")
     return higher

@@ -56,16 +56,19 @@ import math
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from functools import partial
+from types import MappingProxyType
 from typing import Any, Literal
 
 from threetears.evals.analysis.arms import writer_arms
 from threetears.evals.analysis.bundle.caps import capped_text
+from threetears.evals.analysis.bundle.comparisons import described_measures
 from threetears.evals.analysis.bundle.schema import (
     SEPARATED_VERDICTS,
     AnalysisContextBundle,
     ArmCostSources,
     ArmPricing,
     CostSourceSpend,
+    DescriptiveContrast,
     FamilyComparison,
     JudgedArm,
     JudgedMeasure,
@@ -126,7 +129,7 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Unanswered,
 )
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_samples, luck_p
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, LUCK_EDGE, contrast_samples, luck_misled, luck_p, luck_range
 from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,
@@ -283,6 +286,7 @@ class _Builder:
                 "failed_trials": self.failed_trials(),
                 "case_overlap": self.case_overlap(),
                 "exploratory": self.exploratory(),
+                "descriptive": self.descriptive(),
                 "cost_sources": self.cost_sources(),
             }
             if counted
@@ -980,6 +984,65 @@ class _Builder:
             found.extend(sorted(rows, key=lambda row: (row.luck is None, row.luck)))
         return found
 
+    def descriptive(self) -> list[Contrast]:
+        """Every arm against the control on every measure with no better direction, aspect by aspect, the least likely by
+        luck first. A bundle assembled before they were compared holds each arm's mean and nothing case by case, so its
+        contrasts state the difference of the means, no luck, and why."""
+        found: list[Contrast] = []
+        for aspect in self.bundle.aspects:
+            held = aspect.multiple_comparisons.descriptive
+            rows = [self.described(aspect, one) for one in held] if held else self.described_by_means(aspect)
+            found.extend(sorted(rows, key=lambda row: (row.luck is None, row.luck)))
+        return found
+
+    def described(self, aspect: AnalysisContextBundle, one: DescriptiveContrast) -> Contrast:
+        """One descriptive contrast, from its per-case values."""
+        paired = one.test == "paired"
+        cases = one.contrast.n_cases
+        luck = _luck_read(one.case_values if paired and one.case_values is not None else None, one.case_observations)
+        return Contrast(
+            arm=self.arm(one.contrast.variant_key),
+            control=self.arm(one.control.variant_key),
+            kind="measure",
+            measure=one.name,
+            aspect=aspect.aspect,
+            verdict="untested",
+            delta=_apart(one.control.mean, one.contrast.mean),
+            reason=_NO_BETTER_END,
+            n_cases=cases,
+            control_n_cases=one.control.n_cases if one.control.n_cases != cases else None,
+            paired=paired,
+            **luck,
+        )
+
+    def described_by_means(self, aspect: AnalysisContextBundle) -> list[Contrast]:
+        """An aspect's descriptive contrasts where the bundle compared none: each arm's stated mean less the control's."""
+        control = next((arm.id for arm in self.arms() if arm.role == "control"), None)
+        measures, found = self.measures(), []
+        for name in described_measures(aspect.measure_catalog):
+            measure = measures.get(name)
+            if measure is None:
+                continue
+            stats = measure.per_arm if aspect is self.lead else measure.by_aspect.get(aspect.aspect, {})
+            against = stats.get(control) if control is not None else None
+            if against is None or against.mean is None:
+                continue
+            found += [
+                Contrast(
+                    arm=arm,
+                    control=control,
+                    kind="measure",
+                    measure=name,
+                    aspect=aspect.aspect,
+                    verdict="untested",
+                    delta=_apart(against.mean, stat.mean),
+                    reason=f"{_NO_BETTER_END} {_NOT_BY_CASE}",
+                )
+                for arm, stat in stats.items()
+                if arm != control and stat.mean is not None
+            ]
+        return found
+
     def cost_sources(self) -> dict[str, dict[str, CostSources]]:
         """What each arm's cost per reply is made of, by aspect and arm (:func:`_cost_parts`), against the control's.
 
@@ -1024,7 +1087,7 @@ class _Builder:
             # snapshot of unchanged evidence. A page rewords it.
             reason=comparison.untested_reason or comparison.not_separated_reason,
             **_analyst_only(ANALYST_CONTRAST_FIELDS, counted, partial(_test_counts, comparison)),
-            luck=_luck(aspect, comparison) if counted else None,
+            **(_luck(aspect, comparison) if counted else {}),
             aa=aa,
             state=_set_aside_by(aa, comparison),
         )
@@ -1291,63 +1354,133 @@ def _analyst_only(declared: frozenset[str], counted: bool, fields: Callable[[], 
     return filled
 
 
-def _luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
-    """How often luck alone would give the comparison's gap (:func:`luck_p`), from its per-case values.
+def _luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> dict[str, Any]:
+    """What a contrast holds of luck (:func:`_luck_read`), from its per-case values.
 
-    A comparison carries them where its reading declares a range. Cost declares none, and its values are the floor
-    contrast's on the same arm: the one other place the bundle holds a comparison case by case.
+    A comparison carries them, and how many observations each averages. A bundle stored before every paired comparison
+    did holds them only where the reading declares a range: cost declares none, and its values are then the floor
+    contrast's on the same arm; and how many trials each value averages is then the pass rate's own count, every trial
+    of the arm on the case.
     """
-    held, test = comparison.case_values, comparison.test
-    if held is None:
-        floor = next(
-            (
-                one
-                for one in aspect.floor_contrasts
-                if (one.reading, one.name) == (comparison.reading, comparison.name)
-                and one.contrast.variant_key == comparison.contrast.variant_key
-            ),
-            None,
-        )
-        if floor is None:
-            return None
-        held, test = floor.case_values, floor.test
-    return luck_p(*held, paired=test == "paired")
+    floors = [one for one in aspect.floor_contrasts if one.contrast.variant_key == comparison.contrast.variant_key]
+    every = next((one.case_trials for one in floors if one.case_trials is not None and one.test == "paired"), None)
+    if comparison.sample is not None:
+        return _luck_read(comparison.sample, comparison.case_observations or every)
+    same = (one for one in floors if (one.reading, one.name) == (comparison.reading, comparison.name))
+    floor = next(same, None)
+    if floor is None or floor.test != "paired":
+        return {}
+    return _luck_read(floor.case_values, floor.case_observations or every)
+
+
+def _luck_read(
+    sample: tuple[Sequence[float], Sequence[float]] | None, observations: tuple[Sequence[int], Sequence[int]] | None
+) -> dict[str, Any]:
+    """How often luck alone would give a paired gap (:func:`luck_p`), how big the gap could be (:func:`luck_range`), and
+    the control's mean over the cases both read, as a contrast holds them; or why the first two are withheld.
+
+    :param sample: The control's and the arm's per-case values, aligned; None where the arms were not paired, or the
+        values are not held.
+    :param observations: How many trials each value averages, on each side; None where not recorded, which withholds
+        nothing.
+    :return: The contrast's fields, empty for no sample.
+    """
+    if sample is None or not sample[0]:
+        return {}
+    control, arm = sample
+    base = {"baseline": math.fsum(control) / len(control), "baseline_n_cases": len(control)}
+    if observations is not None and luck_misled(*observations):
+        return {**base, "luck_withheld": "repeats"}
+    return {**base, "luck": luck_p(control, arm, paired=True), "luck_range": luck_range(control, arm, paired=True)}
+
+
+#: Why a contrast on a measure with no better direction carries no verdict.
+_NO_BETTER_END = "Neither direction is better on this measure, so it is described and never tested."
+
+#: Why one of them carries no luck either, where its bundle holds no figure case by case.
+_NOT_BY_CASE = "Its figures case by case are not held, so how often luck alone would do this is not known."
+
+
+def _apart(control: float | None, arm: float | None) -> float | None:
+    return None if control is None or arm is None else arm - control
+
+
+#: How far, as a share of the whole cost gap, sources may move against it and still leave the rest a share each: past it,
+#: "a share of the gap" is a share of what is left after they cancel, which no reader means by it.
+_AGAINST_THE_GAP = 0.05
+
+#: The sources a cost is stated by: each on its own, then the tools and the models they call together.
+_STATED_SOURCES: Mapping[str, tuple[ProductionCostSource, ...]] = MappingProxyType(
+    {
+        "candidate": ("candidate",),
+        "inner_agent": ("inner_agent",),
+        "external": ("external",),
+        "tools": ("inner_agent", "external"),
+    }
+)
 
 
 def _cost_parts(arm: ArmCostSources, control: ArmCostSources | None) -> CostSources:
-    """An arm's cost per reply by source, each with its share of the gap against ``control`` and its luck (None for the
-    control itself)."""
+    """An arm's cost per reply by source; beside each, against ``control`` (None for the control itself), its change,
+    that change's luck, and its share of the gap where the gap has shares (:func:`_gap_shares`)."""
+    shares = _gap_shares(arm, control) if control is not None else {}
 
-    def part(*sources: ProductionCostSource) -> CostSource:
-        spends = [getattr(arm, source) for source in sources]
-        unpriced = max(spend.unpriced for spend in spends)
-        usd = None if any(spend.usd is None for spend in spends) else math.fsum(spend.usd for spend in spends)
+    def part(sources: tuple[ProductionCostSource, ...]) -> CostSource:
+        usd, unpriced = _spent(arm, sources), max(_of(arm, source).unpriced for source in sources)
         if control is None:
             return CostSource(usd=usd, unpriced=unpriced)
-        theirs = [getattr(control, source) for source in sources]
-        gap = arm.total - control.total
-        # A call nobody priced leaves the gap unknown on every source, not on its own alone: it is part of the total.
-        known = not any(getattr(side, source).unpriced for side in (arm, control) for source in PRODUCTION_COST_SOURCES)
-        first, second, paired = contrast_samples(_by_case(control, sources), _by_case(arm, sources))
-        whole = not any(spend.unpriced for spend in (*spends, *theirs))
+        theirs = _spent(control, sources)
+        priced = not any(_of(side, source).unpriced for side in (arm, control) for source in sources)
         return CostSource(
             usd=usd,
             unpriced=unpriced,
-            gap_share=(_dollars(spends) - _dollars(theirs)) / gap if known and gap else None,
-            luck=luck_p(first, second, paired=paired) if whole else None,
+            gap_share=min(1.0, math.fsum(shares[source] for source in sources)) if shares else None,
+            change=None if usd is None or theirs is None else usd - theirs,
+            luck=_cost_luck(control, arm, sources) if priced else None,
         )
 
-    return CostSources(
-        replies=arm.replies,
-        candidate=part("candidate"),
-        inner_agent=part("inner_agent"),
-        external=part("external"),
-        tools=part("inner_agent", "external"),
-    )
+    return CostSources(replies=arm.replies, **{name: part(sources) for name, sources in _STATED_SOURCES.items()})
 
 
-def _dollars(spends: Sequence[CostSourceSpend]) -> float:
-    return math.fsum(spend.usd or 0.0 for spend in spends)
+def _gap_shares(arm: ArmCostSources, control: ArmCostSources) -> dict[ProductionCostSource, float]:
+    """Each source's share of the gap between two arms' costs, summing to 1; none where the gap has no such shares.
+
+    A gap luck could easily give is not made of anything. Nor is one left over after sources cancelled: with one arm's
+    own calls dearer and its tools cheaper by more, the tools would read as 135% of the gap. A small move the other way
+    (:data:`_AGAINST_THE_GAP`) is let through as no part of it, so "its tools are all of it" can still be said.
+    """
+    if any(_of(side, source).unpriced for side in (arm, control) for source in PRODUCTION_COST_SOURCES):
+        return {}
+    luck = _cost_luck(control, arm, PRODUCTION_COST_SOURCES)
+    gap = arm.total - control.total
+    if luck is None or luck > LUCK_EDGE or not gap:
+        return {}
+    moved = {
+        source: ((_of(arm, source).usd or 0.0) - (_of(control, source).usd or 0.0)) / gap
+        for source in PRODUCTION_COST_SOURCES
+    }
+    if -math.fsum(min(0.0, share) for share in moved.values()) > _AGAINST_THE_GAP:
+        return {}
+    along = math.fsum(max(0.0, share) for share in moved.values())
+    return {source: max(0.0, share) / along for source, share in moved.items()}
+
+
+def _of(arm: ArmCostSources, source: ProductionCostSource) -> CostSourceSpend:
+    spend: CostSourceSpend = getattr(arm, source)
+    return spend
+
+
+def _spent(arm: ArmCostSources, sources: Collection[ProductionCostSource]) -> float | None:
+    """Some sources' dollars per reply together; None where one is not known."""
+    dollars = [_of(arm, source).usd for source in sources]
+    known = [usd for usd in dollars if usd is not None]
+    return math.fsum(known) if len(known) == len(dollars) else None
+
+
+def _cost_luck(control: ArmCostSources, arm: ArmCostSources, sources: Collection[ProductionCostSource]) -> float | None:
+    """How often luck alone would set two arms' spend on some sources this far apart."""
+    first, second, paired = contrast_samples(_by_case(control, sources), _by_case(arm, sources))
+    return luck_p(first, second, paired=paired)
 
 
 def _by_case(arm: ArmCostSources, sources: Collection[ProductionCostSource]) -> dict[str, float]:
@@ -1404,6 +1537,7 @@ def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str
 
     return {
         "instrument": measure.instrument,
+        "higher_is_better": measure.higher_is_better,
         "lost": by_arm(lambda held: held.n_claim_lost),
         "resolved": {
             arm(held.variant_key): held.resolved_mean for held in measure.arms if held.resolved_mean is not None
@@ -1424,6 +1558,7 @@ def _unit_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str,
     each where any arm has one."""
     return {
         "unit_dim": measure.unit_dim,
+        "higher_is_better": measure.higher_is_better,
         "units": _counted_by_arm(measure, arm, lambda held: held.n_units),
         "lost": _counted_by_arm(measure, arm, lambda held: held.n_unit_lost),
     }

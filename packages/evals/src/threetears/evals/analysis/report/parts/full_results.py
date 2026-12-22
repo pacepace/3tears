@@ -69,7 +69,7 @@ from threetears.evals.analysis.report.keys.reads import (
     cost_in_measure_unit,
     cost_ruler,
 )
-from threetears.evals.analysis.report.keys.luck import contrast_luck, higher_is_better
+from threetears.evals.analysis.report.keys.luck import contrast_luck
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure, resolve
 from threetears.evals.analysis.report.keys.vocabulary import looks_of
 from threetears.evals.analysis.report.forms import PageForms
@@ -131,7 +131,13 @@ from threetears.evals.analysis.report.parts.words import (
 )
 from threetears.evals.analysis.report.gates import GateCheck, gate_check
 from threetears.evals.analysis.report_input import Aspect, Contrast, Criterion, Judged, Measure, ReportInput, Stat
-from threetears.evals.analysis.report_margins import aspect_board, criterion_figures, criterion_places, on_aspect
+from threetears.evals.analysis.report_margins import (
+    aspect_board,
+    criterion_figures,
+    criterion_places,
+    higher_is_better,
+    on_aspect,
+)
 from threetears.evals.analysis.style import humanize, lever_reader_name
 
 __all__ = ["LaidPart", "LaidTable", "every_table", "laid_out"]

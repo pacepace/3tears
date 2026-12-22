@@ -74,6 +74,7 @@ __all__ = [
     "criterion_passes",
     "criterion_places",
     "criterion_place",
+    "higher_is_better",
     "criterion_unknowns",
     "flip_margin",
     "lead_aspect",
@@ -249,6 +250,30 @@ def lead_aspect(report_input: ReportInput) -> str | None:
     """
     asked = [aspect.id for aspect in report_input.aspects if aspect.asked]
     return asked[0] if asked else next((aspect.id for aspect in report_input.aspects), None)
+
+
+def higher_is_better(report_input: ReportInput, key: str, *, kind: str | None = None) -> bool | None:
+    """Which way a measure or judged dimension is better, the one answer every surface reads: the pass rate (a contrast
+    of kind ``trial``) up; a measure as it declares; a judged dimension as its reading states (false claims down), a
+    rubric's score up; else the one direction the criteria on it give; None where nothing says.
+
+    :param report_input: The report input.
+    :param key: The measure or judged dimension, by key.
+    :param kind: A contrast's kind, where the key is a contrast's; None otherwise.
+    :return: True where higher is better, False where lower is, None where the input does not say.
+    """
+    if kind == "trial":
+        return True
+    measure, judged = report_input.measures.get(key), report_input.judged.get(key)
+    if measure is not None and kind != "judged" and measure.higher_is_better is not None:
+        return measure.higher_is_better
+    if judged is not None and (measure is None or kind == "judged"):
+        if judged.higher_is_better is not None:
+            return judged.higher_is_better
+        if judged.instrument is None:
+            return True
+    directions = {criterion.direction for criterion in report_input.criteria if criterion.measure == key}
+    return directions.pop() == "higher_is_better" if len(directions) == 1 else None
 
 
 def aspect_of(report_input: ReportInput, aspect_id: str) -> Aspect:

@@ -312,6 +312,9 @@ _CONTRAST_STATISTICS = (
     "verdict",
     "p_adjusted",
     "luck",
+    "range",
+    "range_low",
+    "range_high",
     "level",
     "materiality",
     "reason",
@@ -352,6 +355,13 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
         if statistic == "aa_delta":
             return _number(path, contrast.aa.delta, apart, scale, unit=unit, change=True)
         return replace(_number(path, contrast.aa.luck, "how often luck alone would give that", "share"), luck=True)
+    if statistic == "range":
+        return _interval(path, contrast.luck_range, "how big the delta could be", scale, unit=unit, change=True)
+    if statistic in ("range_low", "range_high"):
+        end = _end(path, contrast.luck_range, statistic.removeprefix("range_"), "the likely range")
+        return _number(
+            path, end, f"the likely range's {statistic.removeprefix('range_')} end", scale, unit=unit, change=True
+        )
     if statistic == "multiple":
         # The arm's cost over the control's, which only money spent has (keys/multiples.py).
         multiple = cost_multiple(report_input, contrast)
@@ -377,9 +387,9 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
 
 
 def _every_contrast(report_input: ReportInput) -> list[Contrast]:
-    """The corrected contrasts, then the exploratory ones: a key naming its aspect reads either, and a key naming none
+    """The corrected contrasts, then the exploratory and the descriptive ones: a key naming its aspect reads either, and a key naming none
     reads a corrected one, so what the question is decided on keeps the short form."""
-    return [*report_input.contrasts, *report_input.exploratory]
+    return report_input.every_contrast
 
 
 def _contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:

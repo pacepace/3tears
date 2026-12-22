@@ -86,7 +86,7 @@ from threetears.evals.analysis.report.cost_unit import priced_in_part, per_count
 from threetears.evals.analysis.report.keys.luck import reading_luck
 from threetears.evals.analysis.report.keys.reads import cost_basis
 from threetears.evals.analysis.report.keys.resolve import figure_unit, resolve
-from threetears.evals.analysis.report.luck_words import UNDECIDED_NO_LUCK, luck_said
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, UNDECIDED_NO_LUCK, luck_said
 from threetears.evals.analysis.report.parts.charting import (
     ChartContext,
     Drawn,
@@ -132,6 +132,7 @@ from threetears.evals.analysis.report.parts.words import (
     TASK_DETAIL_TEMPLATE,
     TASK_SHARE_TEMPLATE,
     LUCK_REASON,
+    MARGIN_READ_ON,
     change_words,
     luck_status,
     reading_words,
@@ -402,16 +403,26 @@ def _reading_cell(context: ChartContext, aspect: Aspect, reading: Reading | None
     forms, rate = context.forms, TRIAL_PASS_NAME
     points = forms.chart_quantity("points", change=True, measure=rate, kind="trial")
     said = forms.chart_note(float(reading.change), points, measure=rate, kind="trial").text
-    if reading.within_interval is not None:
-        low, high = (float(end) for end in reading.within_interval)
-        interval = forms.chart_interval(low, high, points, measure=rate, kind="trial").beside
-        said += f" ({interval})"
+
+    def ends(interval: tuple[float, float]) -> str:
+        return forms.chart_interval(float(interval[0]), float(interval[1]), points, measure=rate, kind="trial").beside
+
+    # The change with its likely range, which agrees with the luck beside it; the stricter interval only where the
+    # margin is read on it, said as that.
+    likely = luck.range if luck is not None else None
+    strict = reading.within_interval
+    if likely is not None:
+        said += f" ({LIKELY_RANGE} {ends(likely)})"
+    elif strict is not None:
+        said += f" ({ends(strict)})"
     # The reading said by its luck where the input holds one, in the band's colour; else in the interval's direction.
     status, comes_to = _READING_STATUS[direction], change_words(direction)
     reasons = [said]
     if luck is not None:
         status, comes_to = luck_status(luck.luck, luck.better), dataclasses.replace(luck, within=False).said
         reasons.append(LUCK_REASON.format(said=luck_said(luck.luck)))
+        if likely is not None and strict is not None and margin is not None:
+            reasons.append(MARGIN_READ_ON.format(interval=ends(strict)))
     elif not direction:
         comes_to = UNDECIDED_NO_LUCK
     for floor in context.report_input.floors:

@@ -87,6 +87,7 @@ __all__ = [
     "NO_FIGURE",
     "NOT_RECORDED",
     "NOT_RUN",
+    "SHARED_CASES",
     "NO_REASON",
     "OVERALL",
     "PASSES_TEMPLATE",
@@ -96,6 +97,7 @@ __all__ = [
     "RECOMMENDED_MARK",
     "UPLIFT_NOT_COMPARABLE",
     "MONEY_DRAWN_NOTE",
+    "MONEY_UNIT",
     "RUN_TEMPLATE",
     "SYNTHETIC",
     "STATISTIC_NOTE",
@@ -117,15 +119,17 @@ __all__ = [
     "TASK_DETAIL_TEMPLATE",
     "TASK_SHARE_TEMPLATE",
     "EVERY_COMPARISON",
-    "INTERVAL_MARKS",
     "LUCK_LEADS_NOTE",
     "LUCK_REASON",
+    "MARGIN_READ_ON",
     "LUCK_TAGGED",
     "LUCK_TIP",
     "NO_LUCK_FOR_ANY",
     "NO_LUCK_NOTE",
-    "STRICTER_TEST",
     "STRICT_INTERVAL_NOTE",
+    "STRICT_READ_ON",
+    "LUCK_WITHHELD_NOTE",
+    "NO_RANGE_NOTE",
     "explains_strict_intervals",
     "change_words",
     "luck_status",
@@ -154,6 +158,9 @@ __all__ = [
 
 #: What a cell says for an arm that ran no trial on its aspect: nothing of it is missing or unpriced there.
 NOT_RUN = "not run"
+
+#: Beside figures read over the cases both arms ran, in place of the arms' own.
+SHARED_CASES = "over the {cases} cases both ran"
 
 #: The mark beside an arm's role in the arms key where the document recommends it.
 RECOMMENDED_MARK = "recommended"
@@ -186,6 +193,9 @@ AT_LEAST_COUNT_TEMPLATE = "at least {count}"
 #: Code's line under a chart whose money is drawn per more of what it counts than its figures state: money per reply
 #: drawn per 1,000 replies, a price per 1,000 drawn per 1,000,000 where one is under a cent (#993).
 MONEY_DRAWN_NOTE = "{name}, in dollars."
+
+#: The same as a chart's unit, where everything it draws is in one: printed once in its head.
+MONEY_UNIT = "$ {per}"
 
 #: The uplift beside an arm's cost where the control's cost counts only part of its calls: no ratio to a smaller total.
 UPLIFT_NOT_COMPARABLE = "no uplift: the control has {share}"
@@ -388,7 +398,7 @@ UNCORRECTED_NOTE = (
     "them as leads."
 )
 
-#: The same chart where the input holds its changes' luck, which its bold and faded rows then follow.
+#: The same chart where the input holds its changes' luck, which its rows are then read by.
 LUCK_LEADS_NOTE = (
     "Changes computed from each arm's figures, uncorrected: read them as leads. Bold rows are clear by luck."
 )
@@ -544,36 +554,32 @@ def luck_status(luck: float, better: bool | None) -> Literal["good", "warn", "ba
     return "neutral" if better else "warn"
 
 
-#: The caption under a chart or table where some change's luck is under 10% while its interval reaches zero. The two are
-#: honest answers to two questions: the luck figure asks how often two identical arms would differ this much, the
-#: interval how far off this run could be, by a test that holds for results of any shape and for every comparison made
-#: at once, so at an eval's case counts it is much the wider. A reader who is told neither takes one of them for a
-#: mistake, so the caption says which is read for what. The interval is kept, never redrawn to agree with the luck: an
-#: interval read off the sign-flip is no interval on the mean where the values are skewed, and the wide one is the honest
-#: answer to "how big could it be". Filled with what holds the interval (:data:`INTERVAL_MARKS`) and why it is the wider:
-#: :data:`EVERY_COMPARISON` where its family corrects several comparisons, else :data:`STRICTER_TEST`.
+#: What a caption about a chart's strict intervals opens on.
+_STRICT_OPENING = "The lines are a stricter test's"
+
+#: The caption under a change chart that draws the interval the engine decides on beside its luck: where a margin, a
+#: floor or a budget is drawn, which that interval alone is read against (``gate``, :data:`STRICT_READ_ON`), or where its
+#: rows are read several ways. Every other change chart draws its likely ranges, which agree with the luck by
+#: construction and need no caption. The strict interval reaches zero where luck is unlikely mostly for what it does not
+#: assume, not for the comparisons it allows for (``every``, :data:`EVERY_COMPARISON`, where its family corrects some):
+#: uncorrected, it reaches zero as well.
 STRICT_INTERVAL_NOTE = (
-    "The {marks} {why}, so they can reach zero where luck is unlikely: read luck for whether there is a difference, and "
-    "the {marks} for how big it could be."
+    _STRICT_OPENING + "{gate}. It assumes nothing about how results vary{every}, so they can reach zero where luck is "
+    "unlikely."
 )
-EVERY_COMPARISON = "allow for every comparison made"
-STRICTER_TEST = "come from a stricter test"
-INTERVAL_MARKS: dict[str, str] = {"chart": "lines", "table": "intervals"}
+STRICT_READ_ON = ", which the {line} is read on"
+EVERY_COMPARISON = " and allows for all {n} comparisons"
 
 
 def explains_strict_intervals(note: str) -> bool:
-    """Whether a caption is the one saying what a strict interval beside a luck figure is read for
+    """Whether a caption is the one saying what a strict interval beside a luck figure is
     (:data:`STRICT_INTERVAL_NOTE`, however filled): it explains the page's marks, not one chart's figures, so a page
     says it once.
 
     :param note: A caption.
     :return: Whether it is that one.
     """
-    return note in {
-        STRICT_INTERVAL_NOTE.format(marks=marks, why=why)
-        for marks in INTERVAL_MARKS.values()
-        for why in (EVERY_COMPARISON, STRICTER_TEST)
-    }
+    return note.startswith(_STRICT_OPENING)
 
 
 #: A change with its luck's short tag, as a narrow chart's row ends.
@@ -585,9 +591,19 @@ LUCK_TIP = "Luck alone would do this {said}: {so}"
 #: The same figure as a line of a readings cell, under its change.
 LUCK_REASON = "Luck alone would do this {said}"
 
+#: The stricter interval a readings cell's margin is decided on, beside the likely range its change is said with.
+MARGIN_READ_ON = "The margin is read on {interval}"
+
 #: The caption under a chart or table of changes where none of its rows, or only some, hold a luck figure.
 NO_LUCK_NOTE = "No luck figure is held for {which}."
 NO_LUCK_FOR_ANY = "these changes"
+
+#: The same where the arms were compared case by case and the figure was withheld (:func:`~threetears.evals.analysis.
+#: stats.luck_misled`): the reader is told why, since it is the run's design and a rerun can mend it.
+LUCK_WITHHELD_NOTE = "No luck figure for {which}: the two ran different numbers of repeats."
+
+#: A forest of likely ranges where some row has none: every case of it moved alike, or it ran under five cases.
+NO_RANGE_NOTE = "A mark with no line has no range: its cases all moved alike, or were fewer than five."
 
 
 # --- the gate family's charts (GENERATOR §3, §5.1) ---------------------------------------------------------------

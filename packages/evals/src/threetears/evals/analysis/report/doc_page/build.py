@@ -57,7 +57,13 @@ from dataclasses import dataclass, field
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.blocks import TableBlock, TableCell, TableColumn
-from threetears.evals.analysis.report.doc_page.caveats import RankedCaveat, caveat_label, caveat_line, page_order
+from threetears.evals.analysis.report.doc_page.caveats import (
+    RankedCaveat,
+    caveat_label,
+    caveat_line,
+    code_condition,
+    page_order,
+)
 from threetears.evals.analysis.report.doc_page.compare import compare_table
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
@@ -73,8 +79,6 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocTerm,
 )
 from threetears.evals.analysis.report.doc_page.words import (
-    CAVEAT_REPEATED,
-    CAVEAT_REPEATED_ON,
     CLAIM_WORD,
     CONFIDENCE_SAID,
     DEGRADED_BLOCK,
@@ -85,10 +89,10 @@ from threetears.evals.analysis.report.doc_page.words import (
     PAGE_WORD,
     SEVERITY_WORDS,
     SLOT_TITLES,
+    SURE_SAID,
     UNRESOLVED,
 )
-from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.names import input_check_name, prose_arm_names
+from threetears.evals.analysis.report.keys.names import input_check_name
 from threetears.evals.analysis.report.keys.resolve import format_figure, is_figure_key, render, resolve
 from threetears.evals.analysis.report.md_parts import one_line
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -106,9 +110,11 @@ from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.parts.words import REFERENCE_TEMPLATE, explains_strict_intervals
 from threetears.evals.analysis.report.call import (
     Caveat,
+    CaveatTouch,
     ImpliedCaveat,
     Materiality,
     caveat_materiality,
+    caveat_touches,
     every_caveat,
 )
 from threetears.evals.analysis.report_input import ReportInput
@@ -286,6 +292,7 @@ class _Labels:
     reader: _Reader
     look: PageLook
     code: Mapping[str, Caveat | ImpliedCaveat]
+    touches: Mapping[str, CaveatTouch]
     declared: Mapping[str, str]
 
     def label(self, caveat_id: str, path: str) -> str:
@@ -304,45 +311,27 @@ class _Labels:
         return self.reader.written(own, path) if own is not None else UNRESOLVED
 
     def landed(self, caveat_ids: Sequence[str], path: str, *, printed: str = "") -> list[str]:
-        """The labels of the caveats a claim or a Method item names, in its order, each distinct label once.
+        """The labels of the caveats a claim or a Method item names, in its order, those of one cause in one label, as
+        page one says them (:func:`~threetears.evals.analysis.report.call.caveat_touches`), and each label once.
 
-        A label several of them share (two short runs, which code labels alike) is said once, with how many carry it
-        and what tells them apart where their records say it: the arms they name, as the page writes each arm. A
-        caveat whose own words the item's text prints by its key (``printed``: ``{caveats.latency}``) is read, so a
+        A caveat whose own words the item's text prints by its key (``printed``: ``{caveats.latency}``) is read, so a
         caveat neither code's nor the analyst's is still refused, and not labelled again beside the words that say it.
         """
         said = set(_CAVEAT_KEY.findall(printed))
-        shared: dict[str, list[str]] = {}
+        causes: dict[str, list[str]] = {}
+        labels: dict[str, str] = {}
         for index, caveat_id in enumerate(caveat_ids):
-            label = self.label(caveat_id, f"{path}[{index}]")
+            labels[caveat_id] = self.label(caveat_id, f"{path}[{index}]")
             if caveat_id not in said:
-                shared.setdefault(label, []).append(caveat_id)
-        return [self._said(label, held) for label, held in shared.items()]
+                touch = self.touches.get(caveat_id)
+                causes.setdefault(touch.cause if touch is not None else caveat_id, []).append(caveat_id)
+        return list(dict.fromkeys(self._of_one_cause(held, labels) for held in causes.values()))
 
-    def _said(self, label: str, caveat_ids: Sequence[str]) -> str:
-        if len(caveat_ids) == 1:
-            return label
-        named = [arm for caveat_id in caveat_ids for arm in self._arms_named(caveat_id)]
-        names = prose_arm_names(self.reader.report_input, self.reader.arm_names)
-        arms = [names[arm] for arm in dict.fromkeys(named) if arm in names]
-        count = format_figure(
-            Figure(path="count", kind="number", value=float(len(caveat_ids)), scale="count"),
-            ("words",),
-            forms=self.reader.forms,
-        )
-        if not arms:
-            return CAVEAT_REPEATED.format(label=label, count=count)
-        return CAVEAT_REPEATED_ON.format(label=label, count=count, arms=", ".join(arms))
-
-    def _arms_named(self, caveat_id: str) -> list[str]:
-        """The arms a code caveat's own record names: a short run's arm, an implied caveat's arms; none otherwise."""
-        assigned = self.code.get(caveat_id)
-        if isinstance(assigned, ImpliedCaveat):
-            return list(assigned.arms)
-        if assigned is not None and assigned.kind == "short_run":
-            runs = self.reader.report_input.caveats.short_runs
-            return [run.arm for run in runs if f"short_run:{run.run}" == caveat_id and run.arm is not None]
-        return []
+    def _of_one_cause(self, caveat_ids: Sequence[str], labels: Mapping[str, str]) -> str:
+        distinct = list(dict.fromkeys(caveat_ids))
+        if len(distinct) == 1:
+            return labels[distinct[0]]
+        return caveat_label([self.code[one] for one in distinct], self.reader.report_input, self.look)
 
 
 def _labels(doc: ReportDoc, reader: _Reader, look: PageLook) -> _Labels:
@@ -350,6 +339,7 @@ def _labels(doc: ReportDoc, reader: _Reader, look: PageLook) -> _Labels:
         reader=reader,
         look=look,
         code={caveat.id: caveat for caveat in every_caveat(reader.report_input)},
+        touches=caveat_touches(reader.report_input),
         declared={caveat.id: caveat.label for caveat in doc.confidence.caveats if caveat.label is not None},
     )
 
@@ -366,34 +356,58 @@ def _checked_line(caveat: DocCaveat, path: str, reader: _Reader, materiality: Ma
 def _caveat(
     ranked: RankedCaveat, doc: ReportDoc, reader: _Reader, labels: _Labels, materiality: Mapping[str, Materiality]
 ) -> DocCaveatLine:
-    """One line of the caveats: one caveat, or the several of one cause it says together."""
-    held = [(f"confidence.caveats[{index}]", doc.confidence.caveats[index]) for index in ranked.at]
-    said = [labels.label(caveat.id, f"{path}.id") for path, caveat in held]
-    assigned = [labels.code[caveat.id] for _, caveat in held if caveat.id in labels.code]
-    # Only code's caveats share a cause, so a line of several is one code words whole.
-    label = caveat_label(assigned, reader.report_input, labels.look) if len(assigned) > 1 else said[0]
-    if held[0][1].checked is not None:
+    """One line of the caveats: one caveat, or the several it says together. Its condition is the document's, or code's
+    for its kind where the document lands it beside a claim alone, with none."""
+    stated = {caveat.id: (f"confidence.caveats[{at}]", caveat) for at, caveat in enumerate(doc.confidence.caveats)}
+    said = [labels.label(one, f"{stated[one][0]}.id" if one in stated else "claims") for one in ranked.ids]
+    assigned = [labels.code[one] for one in ranked.ids if one in labels.code]
+    # Only code's caveats are said together, so a line of several is one code words whole.
+    whole = len(assigned) > 1 or bool(ranked.only)
+    label = caveat_label(assigned, reader.report_input, labels.look, only=ranked.only) if whole else said[0]
+    held = [stated[one] for one in ranked.ids if one in stated]
+    if held and held[0][1].checked is not None:
         lines = dict.fromkeys(_checked_line(caveat, path, reader, materiality) for path, caveat in held)
         return DocCaveatLine(label=label, text=" ".join(lines), checked=True)
-    return caveat_line(
-        label,
-        [
-            reader.written(caveat.material_if, f"{path}.material_if")
-            for path, caveat in held
-            if caveat.material_if is not None
-        ],
-    )
+    conditions = [
+        reader.written(caveat.material_if, f"{path}.material_if")
+        for path, caveat in held
+        if caveat.material_if is not None
+    ]
+    return caveat_line(label, conditions or [code_condition(caveat) for caveat in assigned])
 
 
-def _confidence(doc: ReportDoc, reader: _Reader, labels: _Labels) -> DocConfidence:
+def _confidence(
+    doc: ReportDoc,
+    reader: _Reader,
+    labels: _Labels,
+    order: tuple[Sequence[RankedCaveat], Sequence[RankedCaveat]],
+    *,
+    luck: bool,
+) -> DocConfidence:
+    """How sure the call is and its caveats in code's order. Where the page's table states a luck figure it says how sure
+    each gap is, so the form is said lightly, with the fold; where none does, the form is a line of its own."""
     materiality = caveat_materiality(reader.report_input)
-    leads, rest = page_order(doc, reader.report_input)
+    leads, rest = order
+    form = doc.confidence.form
     return DocConfidence(
-        form=doc.confidence.form,
-        words=CONFIDENCE_SAID[doc.confidence.form],
+        form=form,
+        words=CONFIDENCE_SAID[form],
+        sure="" if luck or form == "low" else SURE_SAID[form],
         leads=[_caveat(caveat, doc, reader, labels, materiality) for caveat in leads],
         rest=[_caveat(caveat, doc, reader, labels, materiality) for caveat in rest],
+        weighty=any(caveat.could_reverse for caveat in rest),
     )
+
+
+def _still_unsaid(caveats: Sequence[Sequence[str]], leads: Sequence[RankedCaveat]) -> list[list[str]]:
+    """The caveats each claim lands, less those page one says in full and those an earlier claim carries: a caveat read
+    once is read, and the same line under three claims is three lines nobody reads."""
+    said = {one for lead in leads for one in lead.ids}
+    left: list[list[str]] = []
+    for landed in caveats:
+        left.append([one for one in landed if one not in said])
+        said |= set(landed)
+    return left
 
 
 def _lead_in(entry: DecisionEntry, index: int, reader: _Reader) -> str:
@@ -666,6 +680,9 @@ def build(
         if arm not in held:
             reader.refuse(f"recommends[{index}]", f"names arm {arm!r}, which the input does not hold")
     labels = _labels(doc, reader, look)
+    order = page_order(doc, report_input)
+    unsaid = _still_unsaid([claim.caveats for claim in doc.claims], order[0])
+    compared = compare_table(report_input, doc.compare, look, forms=forms) if doc.compare is not None else None
     said = [split_sentences(reader.written(claim.text, f"claims[{i}].text")) for i, claim in enumerate(doc.claims)]
     claims = [
         DocClaim(
@@ -678,7 +695,7 @@ def build(
                 _evidence(evidence, f"claims[{place - 1}].evidence[{index}]", reader, look)
                 for index, evidence in enumerate(claim.evidence)
             ],
-            caveats=labels.landed(claim.caveats, f"claims[{place - 1}].caveats"),
+            caveats=labels.landed(unsaid[place - 1], f"claims[{place - 1}].caveats"),
         )
         for place, claim in enumerate(doc.claims, start=1)
     ]
@@ -689,9 +706,9 @@ def build(
         headline=reader.written(doc.headline, "headline"),
         lede=reader.written(doc.lede, "lede") if doc.lede is not None else "",
         flag=reader.written(doc.flag, "flag") if doc.flag is not None else "",
-        compare=compare_table(report_input, doc.compare, look, forms=forms) if doc.compare is not None else None,
+        compare=compared,
         also_tested=reader.written(doc.also_tested, "also_tested") if doc.also_tested is not None else "",
-        confidence=_confidence(doc, reader, labels),
+        confidence=_confidence(doc, reader, labels, order, luck=compared is not None and compared.luck),
         decision=[
             DocEntry(
                 key=entry.slot,

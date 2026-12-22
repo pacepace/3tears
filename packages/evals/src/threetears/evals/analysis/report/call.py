@@ -417,5 +417,6 @@ def caveat_touches(report_input: ReportInput) -> dict[str, CaveatTouch]:
             named = caveat.arms if isinstance(caveat, ImpliedCaveat) else tuple(stated[caveat.id].arms)
             arms = None if not named or control in named else named
             measures = (TRIAL_PASS_NAME,) if caveat.kind == "unsettled" else None
-            found[caveat.id] = CaveatTouch(arms, measures, caveat.kind in _QUESTIONS, caveat.id)
+            cause = caveat.kind if caveat.kind == "short_run" else caveat.id
+            found[caveat.id] = CaveatTouch(arms, measures, caveat.kind in _QUESTIONS, cause)
     return found

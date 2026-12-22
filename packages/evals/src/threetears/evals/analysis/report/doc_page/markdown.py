@@ -35,6 +35,7 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocConfidence,
     DocPage,
     caveat_parts,
+    caveats_said,
     caveats_line,
     draft_line,
     masthead_parts,
@@ -103,15 +104,17 @@ def _caveat(line: DocCaveatLine) -> str:
 
 
 def _confidence(confidence: DocConfidence) -> list[str]:
-    """The caveats: the ones page one says, how sure the call is, then the rest folded under their count."""
-    lines = [f"**{BEFORE_RELYING}:**", ""]
-    lines += [_caveat(line) for line in confidence.leads]
-    said = [] if confidence.form == "low" else [inert(confidence.words)]
-    if not confidence.rest:
-        return [*lines, *(["", *said] if confidence.leads and said else said)]
-    lines += [""] if confidence.leads else []
-    lines += [f"<details><summary>{smaller_caveats(confidence)}</summary>", "", *said, *([""] if said else [])]
-    return [*lines, *(_caveat(line) for line in confidence.rest), "", "</details>"]
+    """How sure the call is where the page's table cannot say, the caveats page one says after their bold lead-in, then
+    the rest folded under their count; nothing where there is none of it."""
+    said = caveats_said(confidence)
+    lines = [inert(confidence.sure), ""] if confidence.sure else []
+    if said:
+        lines += [f"**{BEFORE_RELYING}:** {escaped(said)}", ""]
+    if confidence.rest:
+        words = [] if confidence.sure or confidence.form == "low" else [inert(confidence.words), ""]
+        lines += [f"<details><summary>{smaller_caveats(confidence)}</summary>", "", *words]
+        lines += [*(_caveat(line) for line in confidence.rest), "", "</details>", ""]
+    return lines[:-1]
 
 
 def _claim(claim: DocClaim) -> list[str]:
@@ -171,13 +174,14 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         yield [inert(f"**{one_line(page.flag)}**")]
     if page.compare is not None:
         yield markdown_table(*compare_rows(page.compare))
-        if page.compare.reading:
-            yield [inert(f"_{page.compare.reading}_")]
+        for note in page.compare.notes:
+            yield [inert(f"_{note}_")]
     if page.also_tested:
         yield [inert(one_line(page.also_tested))]
     for entry in page.decision:
         yield [inert(f"**{one_line(entry.title)}:** {one_line(entry.text)}")]
-    yield _confidence(page.confidence)
+    if caveats := _confidence(page.confidence):
+        yield caveats
     for claim in page.claims:
         yield _claim(claim)
     if page.explore is not None:

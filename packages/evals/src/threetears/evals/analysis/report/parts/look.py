@@ -211,7 +211,8 @@ class ArmLook:
 
     @property
     def label(self) -> str:
-        """The arm as a chart row names it: its tag, then its name (``A · qwen3.8-flash``)."""
+        """The arm as a table's column names it: its tag, then its name (``A · qwen3.8-flash``). A chart names an arm by
+        its name alone, since the tag's key is folded away from the chart."""
         return f"{self.tag} · {self.name}"
 
 
@@ -623,6 +624,23 @@ def centred_domain(values: Iterable[float], drawn: Quantity, *, centre: float = 
     """
     ends = [value for value in values if math.isfinite(value)] + [centre]
     return _padded(min(ends), max(ends), drawn)
+
+
+def level_domain(values: Iterable[float], drawn: Quantity) -> tuple[float, float]:
+    """A dot strip of levels' axis: a share's, money's or a count's from zero, so a dot's place reads as its size and
+    two arms alike sit side by side; any other's (a 1-5 score, which has no zero) with a quarter of its span past each
+    end. A strip fitted to its own dots would put the least and the largest at the two edges however close they are.
+
+    :param values: Every value, interval end and line drawn, in display units.
+    :param drawn: The quantity drawn.
+    :return: ``(low, high)``.
+    """
+    ends = [value for value in values if math.isfinite(value)] or [0.0]
+    low, high = min(ends), max(ends)
+    if low >= 0 and (drawn.rate or drawn.unit):
+        return magnitude_domain(ends, rate=drawn.rate)
+    room = (high - low) / 4 or abs(high) / 4 or 1.0
+    return low - room, high + room
 
 
 def band_domain(values: Iterable[float], drawn: Quantity) -> tuple[float, float]:

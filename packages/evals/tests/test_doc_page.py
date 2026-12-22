@@ -45,14 +45,9 @@ from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text, doc_page_text
 from threetears.evals.analysis.report.doc_page.words import (
     APPENDIX_TITLE,
-    CAVEAT_LABELS,
-    CAVEAT_REPEATED,
-    CAVEAT_REPEATED_ON,
     CAVEATS_TEMPLATE,
     DEGRADED_PAGE,
     FINDINGS_TITLE,
-    LATE_ON,
-    LATE_SENTENCE,
     METHOD_TITLE,
     OMITTED_TITLE,
     SEVERITY_WORDS,
@@ -517,36 +512,24 @@ def test_a_caveat_landed_on_a_claim_or_a_method_term_is_printed_beside_it_by_its
     assert "confound:model" not in above_appendix_text(page)
 
 
-def test_a_label_two_caveats_share_is_printed_once_naming_what_tells_them_apart_in_every_form() -> None:
-    """Kairo's character claim lands two short runs, both of qwen3.8-flash, which code labels alike: the line beside it
-    says the label once, how many caveats carry it (in words) and the arm their records name, in HTML, Markdown and
-    text alike. A claim landing one of them prints its label alone."""
+def test_two_runs_that_lost_measurements_are_one_label_counting_them_in_every_form() -> None:
+    """Kairo's character claim lands two short runs of one arm: the line beside it counts them and names the arm once,
+    in HTML, Markdown and text alike, and names no arm where their records name none. A claim landing one says one."""
     name = "prototype4/kairo"
-    doc = _doc(name)
+    doc, held = _doc(name), _input(name)
     runs = doc.claims[1].caveats
-    label = CAVEAT_LABELS["short_run"]
-    said = CAVEAT_REPEATED_ON.format(label=label, count="two", arms="qwen3.8-flash")
-    page = build(doc, _input(name), strict=True)
+    said = "Two runs on qwen3.8-flash lost part of their measurements"
+    page = build(doc, held, strict=True)
 
     assert len(runs) == 2 and all(run.startswith("short_run:") for run in runs)
     assert page.claims[1].caveats == [said]
-    _printed_once(page, CAVEATS_TEMPLATE.format(labels=said), label)
+    _printed_once(page, CAVEATS_TEMPLATE.format(labels=said), "lost part of their measurements")
     one = doc.model_copy(update={"claims": [doc.claims[0], doc.claims[1].model_copy(update={"caveats": runs[:1]})]})
-    assert build(one, _input(name), strict=True).claims[1].caveats == [label]
-
-
-def test_a_shared_label_whose_records_name_no_arm_says_only_how_many() -> None:
-    """The same two short runs with no arm recorded on either: the line says the label once and how many, no arm."""
-    name = "prototype4/kairo"
-    held = _input(name)
-    runs = [run.model_copy(update={"arm": None}) for run in held.caveats.short_runs]
-    armless = held.model_copy(update={"caveats": held.caveats.model_copy(update={"short_runs": runs})})
-    label = CAVEAT_LABELS["short_run"]
-    said = CAVEAT_REPEATED.format(label=label, count="two")
-    page = build(_doc(name), armless, strict=True)
-
-    assert page.claims[1].caveats == [said]
-    _printed_once(page, CAVEATS_TEMPLATE.format(labels=said), label)
+    (alone,) = build(one, held, strict=True).claims[1].caveats
+    assert alone == "A run on qwen3.8-flash lost part of its measurements"
+    unnamed = [run.model_copy(update={"arm": None}) for run in held.caveats.short_runs]
+    armless = held.model_copy(update={"caveats": held.caveats.model_copy(update={"short_runs": unnamed})})
+    assert build(doc, armless, strict=True).claims[1].caveats == ["Two runs lost part of their measurements"]
 
 
 #: Why a measure in a host's judge-graded family is dropped, as its unreported observation names it: a reason holding a

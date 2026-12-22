@@ -2107,6 +2107,25 @@ class FamilyComparison(EvalDocumentModel):
             "is None, and in a bundle before shape 58."
         ),
     )
+    # The two below are left out of the document while unset, so a comparison assembled before them reads as it did.
+    paired_values: tuple[list[float], list[float]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The same per-case values, aligned case by case, on a paired comparison where `case_values` holds none (the "
+            "reading declares no range, so no bounded test read them): what a report's luck figure is read from. None "
+            "where `case_values` holds them, where the arms share too few cases to pair, and where not recorded."
+        ),
+    )
+    case_observations: tuple[list[int], list[int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "How many observations of this reading each case's value is the mean of, the control's and the contrast's, "
+            "aligned with the values: fewer than the case's trials where only some carried the reading. None where not "
+            "recorded."
+        ),
+    )
     hedges_g: float | None = Field(
         default=None,
         description=(
@@ -2312,6 +2331,13 @@ class FamilyComparison(EvalDocumentModel):
         ),
     )
 
+    @property
+    def sample(self) -> tuple[list[float], list[float]] | None:
+        """The paired per-case values, wherever this comparison holds them; None where unpaired or not held."""
+        if self.paired_values is not None:
+            return self.paired_values
+        return self.case_values if self.test == "paired" else None
+
 
 class ComparisonFamily(EvalDocumentModel):
     """Every comparison the aspect's question could draw a verdict from, corrected as one family.
@@ -2481,6 +2507,13 @@ class FloorContrast(EvalDocumentModel):
             "is its passed over its trials. Carried with `case_trials`, None without them."
         ),
     )
+    # Left out of the document while unset, so a contrast assembled before it reads as it did.
+    case_observations: tuple[list[int], list[int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How many observations each value in `case_values` is the mean of, aligned with it. None where not "
+        "recorded.",
+    )
 
     @model_validator(mode="after")
     def _trials_line_up(self) -> FloorContrast:
@@ -2502,6 +2535,31 @@ class FloorContrast(EvalDocumentModel):
         ):
             raise ValueError("case_passed must line up with case_trials, each case passing at most its trials")
         return self
+
+
+class DescriptiveContrast(EvalDocumentModel):
+    """One arm against the control under one rig on a measure with no better end, held case by case and never tested.
+
+    How often an arm calls a tool is neither good nor bad, so it is in no family and can win or lose nothing; it can
+    still be what explains a difference that was tested. So the figures are held here for a reader, apart from every
+    family: no verdict, correction, gate, floor or call reads them.
+    """
+
+    name: str = Field(min_length=1, description="The measure's key.")
+    control: ComparedCell = Field(description="The control arm's cell under this rig.")
+    contrast: ComparedCell = Field(description="The other arm's cell under the same rig.")
+    test: Literal["paired", "unpaired"] = Field(
+        description="How the two samples line up: `paired` over the cases both cells ran when they share at least two."
+    )
+    case_values: tuple[list[float], list[float]] = Field(
+        description="The control's and the arm's per-case values, in the measure's own units, aligned when paired."
+    )
+    case_observations: tuple[list[int], list[int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How many observations each value is the mean of, aligned with `case_values`. None where not "
+        "recorded.",
+    )
 
 
 class MultipleComparisons(EvalDocumentModel):
@@ -2533,6 +2591,16 @@ class MultipleComparisons(EvalDocumentModel):
             "reading the question's family would have held, each contrast against the control, corrected by Holm's "
             "method as a family of its own at the same alpha. Reported as exploratory, a lead and never a decision: "
             "no verdict, gate or call reads it. None where none are declared."
+        ),
+    )
+    # Left out of the document while empty, so a bundle whose measures all have a better end reads as it did.
+    descriptive: list[DescriptiveContrast] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Each arm against the control on each measure with no better end, held for a reader and read by no family, "
+            "verdict, gate or call. Empty where no measure is one, no control resolved, or the bundle was assembled "
+            "before they were compared."
         ),
     )
 
@@ -4687,6 +4755,9 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     | {"case_place"}
     # What each arm's cost per reply is made of (`scoreboard[].cost_sources`), which says where a cost comes from.
     | {"cost_sources"}
+    # What a report's luck figure is read from (`FamilyComparison.paired_values`, `case_observations`), and the measures
+    # with no better end (`multiple_comparisons.descriptive`): held for a reader, and no statistic reads them.
+    | {"paired_values", "case_observations", "descriptive"}
 )
 
 
@@ -5134,6 +5205,7 @@ __all__ = [
     "DeclaredCellCoverage",
     "DeclaredCrossing",
     "DeclaredLevelCoverage",
+    "DescriptiveContrast",
     "DesignArm",
     "FINGERPRINT_PREFIX",
     "FLOOR_COST_MEASURE",

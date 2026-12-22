@@ -71,6 +71,7 @@ from threetears.evals.analysis.analyst.cited import CitedFigure, cite, cite_if
 from threetears.evals.analysis.report.keys.levers import arm_settings, lever_of
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report_input import Judged, Measure, ReportInput, SettingValue
+from threetears.evals.analysis.report_margins import higher_is_better
 from threetears.evals.kernel.errors import RefusedInput
 
 __all__ = ["LEVERS_LIMIT", "LeverEffects", "lever_effects"]
@@ -512,7 +513,7 @@ def lever_effects(
         measure=measure_key,
         place=place_filter,
         level=table.level,
-        higher_is_better=table.higher_is_better if isinstance(table, Measure) else True,
+        higher_is_better=higher_is_better(report_input, measure_key),
         assumption=_ASSUMPTION,
         settings=[
             SettingRow(

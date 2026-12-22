@@ -103,6 +103,7 @@ from threetears.evals.analysis.report.call import (
 from threetears.evals.analysis.report.gates import GateFinding, GateStatus, gate_check, gate_findings, routing_picks
 from threetears.evals.analysis.report_input import Aspect, Criterion, ReportInput
 from threetears.evals.analysis.report_margins import (
+    higher_is_better,
     CriterionFigure,
     criterion_aspect,
     criterion_figures,
@@ -649,7 +650,7 @@ def _axis_figure(report_input: ReportInput, axis: str, arm: str) -> CitedFigure 
 def _axis(report_input: ReportInput, axis: str, survivors: Sequence[str]) -> tuple[AxisRow, dict[str, float] | None]:
     """One extra axis over the survivors, and the values it compares by (None for an axis with no direction)."""
     figures = {arm: _axis_figure(report_input, axis, arm) for arm in survivors}
-    higher: bool | None = True if axis in report_input.judged else report_input.measures[axis].higher_is_better
+    higher = higher_is_better(report_input, axis)
     values = {
         arm: float(figure.value)
         for arm, figure in figures.items()
@@ -1168,8 +1169,8 @@ def _read_call(report_input: ReportInput) -> DecisionAt:
 
 def _directed_keys(report_input: ReportInput) -> list[str]:
     """The measures and judged dimensions a hypothetical line can be swept on: those stating which way is better."""
-    measures = [key for key, measure in report_input.measures.items() if measure.higher_is_better is not None]
-    return list(dict.fromkeys([*report_input.judged, *measures]))
+    keys = dict.fromkeys([*report_input.judged, *report_input.measures])
+    return [key for key in keys if higher_is_better(report_input, key) is not None]
 
 
 def _parameters(report_input: ReportInput) -> list[str]:
@@ -1354,7 +1355,7 @@ def _line_sweep(report_input: ReportInput, spec: str, low: float | None, high: f
             parameters=("parameter",),
             valid_values=[f"{_HYPOTHETICAL}:{held}" for held in directed],
         )
-    higher = True if key in report_input.judged else bool(report_input.measures[key].higher_is_better)
+    higher = higher_is_better(report_input, key)
     taken = {criterion.id for criterion in report_input.criteria}
     line_id = next(
         f"{_HYPOTHETICAL}{index or ''}"

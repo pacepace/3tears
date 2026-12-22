@@ -18,10 +18,9 @@ __all__ = [
     "BEFORE_RELYING",
     "CAVEAT_LABELS",
     "CAVEATS_TEMPLATE",
-    "CAVEAT_REPEATED",
-    "CAVEAT_REPEATED_ON",
     "CHECKED_MARK",
     "CLAIM_WORD",
+    "CODE_CONDITIONS",
     "COMPARE_CANDIDATE",
     "COMPARE_PLACE",
     "CONDITIONS_JOIN",
@@ -30,30 +29,41 @@ __all__ = [
     "DEGRADED_BLOCK",
     "DEGRADED_TABLE",
     "DEGRADED_PAGE",
-    "DIFFERED_ON",
+    "DIFFERED",
     "DRAFT_OPEN",
     "DRAFT_UNCLEARED",
     "EXPLORE_HEADERS",
     "EXPLORE_TITLE",
     "FINDINGS_TITLE",
-    "LATE_NAMED",
-    "LATE_ON",
+    "LATE_CHOICES",
     "LATE_SENTENCE",
     "LEVEL_WORDS",
     "CHECKS_TITLE",
     "METHOD_TITLE",
     "NEXT_TITLE",
     "NOT_READ",
-    "NO_VERDICT",
+    "LUCK_WITHHELD_ON",
+    "MANY_ARMS",
+    "NOT_COMPARED",
+    "NOT_READ_ON",
+    "NO_SIGN_ON",
+    "ONE_VERSION",
+    "ENGINE_VERDICTS",
+    "PASS_SAID",
+    "SCALE_SAID",
+    "TRIALS_SAID",
     "OMITTED_TITLE",
+    "ONLY_ON",
     "PAGE_WORD",
     "PASS_RATE_NAME",
     "SEVERITY_WORDS",
     "SLOT_TITLES",
     "SMALLER_CAVEATS",
-    "SO_HEADER",
+    "SMALL_COUNTS",
+    "SURE_SAID",
     "TANGLED",
     "TANGLED_ALONE",
+    "SHORT_RUNS",
     "TANGLED_NOWHERE",
     "UNRESOLVED",
 ]
@@ -85,14 +95,36 @@ COMPARE_CANDIDATE: Final = "Candidate"
 #: The comparison table's head over its aspects, for a reader who hears the table (the measure's name heads the rows).
 COMPARE_PLACE: Final = "Aspect"
 
-#: The head of the comparison table's last column: what the gap comes to.
-SO_HEADER: Final = "So"
-
 #: What a comparison cell says for an arm that ran on the aspect and holds no figure on the measure.
 NOT_READ: Final = "not read"
 
-#: What the last column says where there is no luck figure to rest a verdict on.
-NO_VERDICT: Final = "no verdict"
+#: What the last column says where one side has no figure, so nothing was compared.
+NOT_COMPARED: Final = "not compared"
+
+#: What the engine's own test came to, where no luck figure is held: said before its range.
+ENGINE_VERDICTS: Final[dict[str, str]] = {
+    "improved": "{arm} better",
+    "regressed": "{arm} worse",
+    "equivalent": "within the margin",
+    "not_separated": "undecided",
+    "untested": "not tested",
+}
+
+#: The rows of a long table that show no sign of a difference, in one line.
+NO_SIGN_ON: Final = "No sign of a difference on {places}."
+
+#: Under the table: how many trials each rate is over and what one has to do to pass, how far one version run twice read apart,
+#: and the aspects a measure was not read on, or luck was withheld on.
+PASS_SAID: Final = "A trial passes when it meets every check."
+TRIALS_SAID: Final[dict[str, str]] = {
+    "ruled": "A trial passes when it meets every check ({count} per rate).",
+    "counted": "Each rate is over {count} trials.",
+}
+SCALE_SAID: Final = "For scale: {version} run twice differed by {amounts}{on}."
+SCALE_ON: Final = " on {measure}"
+ONE_VERSION: Final = "one version"
+LUCK_WITHHELD_ON: Final = "Luck is not measured on {places}: the two ran different numbers of repeats."
+NOT_READ_ON: Final = "{measure} was not read on {places}."
 
 #: What page one's caveats open on.
 BEFORE_RELYING: Final = "Before relying on this"
@@ -103,10 +135,18 @@ CONDITION_TEMPLATE: Final = ", which matters if {condition}"
 #: What joins the conditions of caveats of one cause that differ.
 CONDITIONS_JOIN: Final = ", or if "
 
-#: The fold's summary, over the caveats page one does not say in full: how many, one of them, and where it says none.
-SMALLER_CAVEATS: Final[dict[str, str]] = {
-    "one": "1 smaller caveat",
-    "many": "{count} smaller caveats",
+#: The fold's summary, over the caveats page one does not say in full: how many, and "more", never "smaller", where one
+#: of them could reverse the call.
+SMALLER_CAVEATS: Final[dict[bool, dict[str, str]]] = {
+    False: {"one": "1 smaller caveat", "many": "{count} smaller caveats"},
+    True: {"one": "1 more caveat", "many": "{count} more caveats"},
+}
+
+#: How sure the call is, as page one's own line, where no luck figure in its table says how sure each gap is.
+SURE_SAID: Final[dict[str, str]] = {
+    "high": "How sure: high, with no caveat open.",
+    "high_if_immaterial": "How sure: high, unless a caveat turns out to matter.",
+    "low": "Low confidence: the evidence is thin.",
 }
 
 #: How sure the call is, by the document's form, in the words of a person who will act on it. ``low`` is said on its own
@@ -119,24 +159,23 @@ CONFIDENCE_SAID: Final[dict[str, str]] = {
 
 #: The sentence of each caveat code assigns, by its kind: the fact alone, with no full stop
 #: (:func:`~threetears.evals.analysis.report.call.every_caveat`). ``{name}`` is what the id names, as a reader is
-#: shown it (an aspect's or criterion's reader name, a setting in words), never the id. A kind not listed here is
-#: labelled by its kind in words.
+#: shown it (an aspect's or criterion's reader name, a setting in words), never the id; ``{arms}`` the arms it is about,
+#: and ``{s}`` their verb's ending. A kind not listed here is labelled by its kind in words.
 CAVEAT_LABELS: Final[dict[str, str]] = {
-    "aa_check": "The A/A check does not show the test setup level",
-    "late": "The {name} was set after the results",
+    "aa_check": "One version run twice did not come out even",
     "judge_uncalibrated": "No person has checked the judge's scoring yet",
     "confound": "{name} also differed between the arms",
     "apparatus": "{name} may have differed between the arms",
-    "short_run": "A run fell short of its usable measurements",
-    "unsettled": "Left unsettled past its margin on {name}",
+    "short_run": "a run{arms} lost part of its measurements",
+    "unsettled": "On {name}, a loss bigger than the declared margin is not ruled out",
     "latency": "Latency is not compared",
     "unreported": "Recorded but not reported: {name}",
     "judge_unstated": "Nothing says which judge scored some of these figures",
     "judge_partly_uncalibrated": "No person has checked some of the judges' scoring yet",
     "no_control": "No arm is the control",
     "nothing_declared": "Nothing declares what is good enough",
-    "point_estimate": "{name} is cleared on a point estimate",
-    "borderline": "{name} is cleared on a borderline reading",
+    "point_estimate": "{arms} clear{s} the line for “{name}”, but nothing measured how firmly",
+    "borderline": "{arms} clear{s} the line for “{name}” by less than this run can measure",
     "best_of_n": "The pick is the best of several candidates",
     "claims_lost": "Some cells lost their {name} claim readings",
     "claims_pending": "Some {name} claim readings are not yet known",
@@ -149,39 +188,65 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "claims_maps_dropped": "Some {name} cells were stored without their text maps, which did not fit",
 }
 
-#: A late criterion's ``{name}`` where its page holds more than one aspect, or another late criterion of its kind:
-#: what was set, then the aspect and the measure its id names, by their reader names, so no two lines read alike.
-LATE_NAMED: Final[dict[str, str]] = {
-    "aspect": "{criterion} on {aspect}",
-    "measure": "{criterion} on {measure}",
-    "both": "{criterion} on {measure} in {aspect}",
+#: Several runs that fell short, as one sentence.
+SHORT_RUNS: Final = "{count} runs{arms} lost part of their measurements"
+
+#: The choices made after the results were in, as one sentence: how many, then each in plain words with the aspects it was
+#: late on (``what to compare against (character, arrival)``).
+LATE_SENTENCE: Final[dict[str, str]] = {
+    "one": "one choice was made after the results were in: {choices}",
+    "many": "{count} choices were made after the results were in: {choices}",
 }
 
-#: The criteria set after the results, as one sentence: each named (``the control (character and arrival)``), then the
-#: aspects they were set late on where they share them.
-LATE_SENTENCE: Final[dict[str, str]] = {
-    "one": "{names} was set after the results",
-    "many": "{names} were set after the results",
+#: What each criterion a campaign declares decides, as a reader would say it: what was chosen late, never the engine's
+#: word for it. A kind not listed here reads as its own words.
+LATE_CHOICES: Final[dict[str, str]] = {
+    "aspect": "which aspects to test",
+    "control": "what to compare against",
+    "primary_reading": "what counts as winning",
+    "margin": "how much worse is still acceptable",
+    "floor": "how low a result may go",
+    "bar": "the level to reach",
+    "gate": "the line an option must pass",
+    "guardrail": "what must not get worse",
 }
-LATE_ON: Final = " on {aspects}"
+
+#: The arms a line is about, where naming each would be a list no reader finishes.
+MANY_ARMS: Final = "{count} options"
+
+#: A small count as a sentence says it.
+SMALL_COUNTS: Final[dict[int, str]] = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
+
+#: When each caveat code assigns matters, where the document lands it on a claim and gives no condition: the clause that
+#: finishes :data:`CONDITION_TEMPLATE`.
+CODE_CONDITIONS: Final[dict[str, str]] = {
+    "judge_uncalibrated": "the judge favours one arm",
+    "judge_unstated": "the judge favours one arm",
+    "judge_partly_uncalibrated": "the judge favours one arm",
+    "confound": "that made the difference, not the change being tested",
+    "apparatus": "that made the difference, not the change being tested",
+    "short_run": "the trials it lost would have gone another way",
+    "unsettled": "the true change is past the margin",
+    "no_control": "one arm is said to beat another",
+    "nothing_declared": "there is a line none of these results was held to",
+    "point_estimate": "the true figure is on the other side of the line",
+    "borderline": "the true figure is on the other side of the line",
+    "best_of_n": "the pick leads by little",
+}
 
 #: What else differed on some arms only, which is no setting an arm declares; settings that changed together on the same arms, so no difference there belongs to one of them alone; one the report
 #: names whose fellows it does not; and one that moved on its own wherever it moved, which tangles with nothing.
-DIFFERED_ON: Final = "{name} also differed on {arms}"
-TANGLED: Final = "{settings} changed together on {arms}"
-TANGLED_ALONE: Final = "{settings} changed along with something else on {arms}"
+DIFFERED: Final = "{settings} also differed"
+TANGLED: Final = "{settings} changed together"
+TANGLED_ALONE: Final = "{settings} changed along with something else"
+
+#: The caveats that are all about arms the comparison leaves out, under those arms' name.
+ONLY_ON: Final = "{arms} only: {facts}"
 TANGLED_NOWHERE: Final = "{settings} differed between the arms, and nothing else did"
 
 #: The caveats a claim or a Method item names, by their labels, as the line beside it says them: each distinct label
 #: once.
 CAVEATS_TEMPLATE = "Caveats: {labels}."
-
-#: A label several of the caveats beside one claim or Method item share (two runs of one arm short of their usable
-#: measurements): said once, with how many caveats carry it, as a count in words, and the arms their records name.
-CAVEAT_REPEATED_ON = "{label} — {count} of them, on {arms}"
-
-#: The same, where no record among them names an arm.
-CAVEAT_REPEATED = "{label} — {count} of them"
 
 #: How a checked caveat's line is marked in Markdown and the page text: code's, not a caveat left open.
 CHECKED_MARK = "(checked)"

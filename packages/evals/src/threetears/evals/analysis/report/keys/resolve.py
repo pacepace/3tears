@@ -1058,7 +1058,9 @@ def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms
         figure, (low, high), one_end, spelling=spelling, absolute=absolute, joined="interval" in chosen
     )
     # A unit each end keeps under every filter is still said once, after the high end (``2.6 to 3.9 times``).
-    return said.replace(f" {figure.unit}", "", said.count(f" {figure.unit}") - 1) if figure.unit in _KEPT_UNITS else said
+    return (
+        said.replace(f" {figure.unit}", "", said.count(f" {figure.unit}") - 1) if figure.unit in _KEPT_UNITS else said
+    )
 
 
 def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
