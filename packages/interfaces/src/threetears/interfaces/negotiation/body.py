@@ -1,10 +1,10 @@
 """The negotiation on a whole request body: what is known of a model, applied to the JSON a client is about to send.
 
 A client that builds its own request body (an SDK under a framework, or a host's own code) sends whatever its caller
-asked, and the model may not take all of it. :class:`BodyNegotiation` rewrites that body from what is known of the model
-(:class:`~threetears.interfaces.negotiation.SettingFacts`) before it goes, and :class:`BodyNegotiation` carries one
-request through the provider's refusals: read the refusal, teach it, rewrite the body from the original, send again,
-and once a body is served, learn what the call proved. Pure: nothing here sends. The client's own seam sends (an SDK
+asked, and the model may not take all of it. :class:`BodyNegotiation` carries one such request: it rewrites the body
+from what is known of the model (:class:`~threetears.interfaces.negotiation.SettingFacts`) before it goes, and through
+the provider's refusals reads each one, teaches it, rewrites the body from the original and sends again, and once a
+body is served, learns what the call proved. Pure: nothing here sends. The client's own seam sends (an SDK
 middleware, an HTTP client's auth flow, a wrapped SDK call), which is why the same rules serve every route.
 
 What a body is sent without, or moved to, per fact:
@@ -28,7 +28,8 @@ What a body is sent without, or moved to, per fact:
   first, then enforcement, for that call alone, as :func:`~threetears.interfaces.negotiation.negotiate` answers it.
 * **A replayed thinking block bound to another conversation** (``thinking_binding``): on Anthropic, thinking carries
   ``block_binding`` with the behavior the provider asked for, under its beta header (a body with no ``thinking``
-  that replays thinking blocks gets adaptive thinking to carry it); on a router, which has no binding parameter, the
+  that replays thinking blocks gets adaptive thinking to carry it, or, on a model that takes no adaptive thinking,
+  is sent without the replayed blocks); on a router, which has no binding parameter, the
   assistant messages are sent without their ``reasoning_details``, which is what ``drop_block`` does on the
   provider's side.
 """
@@ -36,10 +37,11 @@ What a body is sent without, or moved to, per fact:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Final
 
-from threetears.interfaces.negotiation.loop import MAX_RESENDS, LearnedSettings
+from threetears.interfaces.negotiation.answers import Answering, Carried
+from threetears.interfaces.negotiation.loop import LearnedSettings
 from threetears.interfaces.negotiation.readers import read_anthropic_refusal, read_openai_refusal, read_router_refusal
 from threetears.interfaces.negotiation.refusals import SettingRefusal
 from threetears.interfaces.negotiation.settings import (
@@ -64,9 +66,6 @@ _READERS: Final[Mapping[ProviderFamily, Callable[[int, object], SettingRefusal |
     "openai": read_openai_refusal,
     "router": read_router_refusal,
 }
-
-#: The refusals of a reasoning effort: at most two are answered in one call, the second as the parameter.
-_EFFORT_REFUSALS: Final = frozenset({"effort_word", "effort"})
 
 #: The thinking types that think.
 _THINKS: Final = frozenset({"adaptive", "enabled"})
@@ -178,8 +177,7 @@ def _anthropic_thinking(body: dict[str, Any], facts: SettingFacts, notes: list[s
         for dropped in ("temperature", "top_k"):
             if body.pop(dropped, None) is not None:
                 notes.append(f"{dropped} dropped: the API takes it only with thinking off")
-    if facts.thinking_binding is not None:
-        _bind(body, facts.thinking_binding, facts.thinking_binding_beta, notes, betas)
+    _bind(body, facts, notes, betas)
 
 
 def _rethink(
@@ -202,15 +200,21 @@ def _rethink(
 
 def _bind(
     body: dict[str, Any],  # Any: a JSON body
-    behavior: str,
-    beta: str | None,
+    facts: SettingFacts,
     notes: list[str],
     betas: list[str],
 ) -> None:
-    """Put ``block_binding`` on the thinking an Anthropic body carries or replays, and its beta among the headers."""
+    """Put ``block_binding`` on the thinking an Anthropic body carries or replays, and its beta among the headers; a
+    body that replays thinking blocks to a model that takes no adaptive thinking is sent without them instead."""
+    behavior, beta = facts.thinking_binding, facts.thinking_binding_beta
+    if behavior is None:
+        return
     thinking = _mapping(body.get("thinking"))
     if thinking is None:
         if not _replays_thinking(body):
+            return
+        if facts.adaptive_reasoning is False:
+            _drop_replayed_thinking(body, notes)
             return
         thinking = {"type": "adaptive"}
         notes.append("adaptive thinking sent to carry the block binding: the body replays thinking blocks")
@@ -221,6 +225,29 @@ def _bind(
         notes.append(f"thinking sent with block_binding {behavior!r}")
     if beta is not None and beta not in betas:
         betas.append(beta)
+
+
+def _drop_replayed_thinking(body: dict[str, Any], notes: list[str]) -> None:  # Any: a JSON body
+    """Send an Anthropic body's assistant messages without their thinking blocks, which is what ``drop_block`` does on
+    the provider's side."""
+    messages = body.get("messages")
+    if not isinstance(messages, Sequence) or isinstance(messages, str):
+        return
+    kept: list[object] = []
+    for message in messages:
+        held = _mapping(message)
+        content = held.get("content") if held is not None and held.get("role") == "assistant" else None
+        if held is not None and isinstance(content, Sequence) and not isinstance(content, str):
+            blocks = [
+                block
+                for block in content
+                if (_mapping(block) or {}).get("type") not in ("thinking", "redacted_thinking")
+            ]
+            kept.append({**held, "content": blocks})
+        else:
+            kept.append(message)
+    body["messages"] = kept
+    notes.append("replayed thinking blocks sent without: the model takes no adaptive thinking to carry the binding")
 
 
 def _openai_shaped(
@@ -413,6 +440,7 @@ class BodyNegotiation:
         learned: LearnedSettings,
         provider: str | None = None,
         declared: SettingFacts | None = None,
+        override: SettingFacts | None = None,
         read_refusal: Callable[[int, object], SettingRefusal | None] | None = None,
     ) -> None:
         """Hold the request.
@@ -429,6 +457,8 @@ class BodyNegotiation:
         :ptype provider: str | None
         :param declared: What the provider publishes of the model, below what was learned; ``None`` for nothing.
         :ptype declared: SettingFacts | None
+        :param override: A deployment's override of the model, above what was learned; ``None`` for none.
+        :ptype override: SettingFacts | None
         :param read_refusal: The reading of a failed response's status and body; ``None`` for the family's reader.
         :ptype read_refusal: Callable[[int, object], SettingRefusal | None] | None
         """
@@ -438,14 +468,13 @@ class BodyNegotiation:
         self._original = body
         self._learned = learned
         self._declared = declared if declared is not None else SettingFacts()
+        self._override = override if override is not None else SettingFacts()
         self._read = read_refusal if read_refusal is not None else _READERS[provider_family]
-        self._refusals: list[SettingRefusal] = []
-        self._guess: SettingRefusal | None = None
-        self._resends = 0
+        self._answering = Answering()
         self._sent: PreparedBody | None = None
 
     def _facts(self, refusals: Sequence[SettingRefusal]) -> SettingFacts:
-        facts = self._learned.facts(self._key, self._model).over(self._declared)
+        facts = self._override.over(self._learned.facts(self._key, self._model)).over(self._declared)
         for refusal in refusals:
             facts = refusal.teach(facts)
         return facts
@@ -456,7 +485,7 @@ class BodyNegotiation:
         :return: The prepared body.
         :rtype: PreparedBody
         """
-        self._sent = _prepare_body(self._family, self._original, self._facts(self._refusals))
+        self._sent = _prepare_body(self._family, self._original, self._facts(self._answering.refusals))
         return self._sent
 
     def answer(self, status: int, error: object) -> PreparedBody | None:
@@ -470,64 +499,27 @@ class BodyNegotiation:
         :rtype: PreparedBody | None
         """
         sent = self._sent if self._sent is not None else self.first()
-        if self._resends >= MAX_RESENDS:
+        carried = Carried(
+            enforced=_enforced(sent.body),
+            temperature="temperature" in sent.body,
+            reasons=_reasons(self._family, sent.body),
+            effort_word=_carries_effort_word(self._family, sent.body),
+        )
+        step = self._answering.answer(self._read(status, error), carried)
+        if step is None:
             return None
-        read = self._read(status, error)
-        if read is None:
-            return None
-        refusals = list(self._refusals)
-        guess = self._guess
-        answer = read
-        if read.setting == "enforcement":
-            if not _enforced(sent.body):
-                return None
-            if "temperature" in sent.body and not any(done.setting == "temperature" for done in refusals):
-                answer = SettingRefusal("temperature", read.message)
-            elif guess is not None:
-                # Dropping the temperature alone did not place the request: it was not the temperature. Put it back.
-                refusals = [done for done in refusals if done is not guess]
-                guess = None
-        if answer.setting == "effort_word":
-            if any(done.setting in _EFFORT_REFUSALS for done in refusals):
-                answer = SettingRefusal("effort", answer.message)
-            elif answer.word is None:
-                answer = replace(answer, word=_carries_effort_word(self._family, sent.body))
-        if answer.setting == "temperature" and _reasons(self._family, sent.body):
-            answer = replace(answer, beside_reasoning=True)
-        if any(_same(done, answer) for done in refusals):
-            return None
-        candidate = _prepare_body(self._family, self._original, self._facts([*refusals, answer]))
+        candidate = _prepare_body(self._family, self._original, self._facts(step[1].refusals))
         if candidate.body == sent.body and candidate.betas == sent.betas:
             return None  # the body did not carry what was refused: nothing closer to send
-        if read.setting == "enforcement" and answer.setting == "temperature":
-            guess = answer
-        refusals.append(answer)
-        self._refusals = refusals
-        self._guess = guess
-        self._resends += 1
+        self._answering = step[1]
         self._sent = candidate
         return candidate
 
     def served(self) -> None:
-        """Keep what the served body proved: every refusal answered but enforcement, and a temperature dropped for a
-        router's 404 only when the body without it alone was the one served."""
-        proved = [
-            refusal
-            for refusal in self._refusals
-            if refusal.setting != "enforcement" and (refusal is not self._guess or refusal is self._refusals[-1])
-        ]
+        """Keep what the served body proved (:meth:`Answering.proved`), never enforcement."""
+        proved = self._answering.proved()
         if not proved:
             return
         sent = self._sent
         said = "; ".join(sent.notes) if sent is not None and sent.notes else "the body as asked"
         self._learned.learn(self._key, self._model, proved, declared=self._declared, sent=f"a body with {said}")
-
-
-def _same(done: SettingRefusal, refusal: SettingRefusal) -> bool:
-    """Whether ``refusal`` is of a setting the call already answered."""
-    return (done.setting, done.word, done.beside_reasoning, done.parameter) == (
-        refusal.setting,
-        refusal.word,
-        refusal.beside_reasoning,
-        refusal.parameter,
-    )

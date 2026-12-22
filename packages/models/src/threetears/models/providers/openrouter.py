@@ -1038,11 +1038,9 @@ _OPENROUTER_CAPABILITIES: dict[str, ModelCapabilities] = {
         model_tier=ModelTier.MEDIUM,
         model_status=ModelStatus.ACTIVE,
         context_window=1_048_576,
-        # OpenRouter's models endpoint reports top_provider.max_completion_tokens
-        # as null for this id (no explicit cap published) -- 8_192 mirrors the
-        # conservative default used for the other DeepSeek entries above rather
-        # than an inferred true ceiling.
-        max_output_tokens=8_192,
+        # no output cap: OpenRouter's models endpoint publishes none for this id
+        # (top_provider.max_completion_tokens is null), and every request is
+        # lowered to a recorded cap, so a guessed one would cut real answers.
         supports_streaming=True,
         # Confirmed via the live models endpoint: "tools", "tool_choice", and
         # "structured_outputs" are all in this id's supported_parameters.

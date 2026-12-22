@@ -42,7 +42,6 @@ from threetears.models.anthropic_capabilities import (
 )
 from threetears.models.request_facts import (
     load_published_request_facts,
-    published_facts,
     request_facts,
 )
 from threetears.models.capabilities import (
@@ -267,7 +266,6 @@ __all__ = [
     "load_all_anthropic_capabilities",
     "load_anthropic_capabilities",
     "load_published_request_facts",
-    "published_facts",
     "request_facts",
     "lookup_price",
     "match_price",

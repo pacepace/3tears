@@ -30,7 +30,7 @@ from threetears.evals.schema import (
     TurnMessage,
     block_from_json,
 )
-from threetears.interfaces.negotiation import SettingFacts, publish_request_facts
+from threetears.interfaces.negotiation import DeclaredFacts, SettingFacts, set_declared_facts_source
 
 #: The pinned cases, by name: each one's request body and the reply it is answered with.
 CASES: Final[dict[str, dict[str, Any]]] = {
@@ -260,17 +260,21 @@ Publish = Callable[[str, SettingFacts], None]
 
 @pytest.fixture
 def published() -> Iterator[Publish]:
-    """Publish a model's request facts for the test, and take them back after it: the client keeps no table of its
-    own, so what it knows of a model before a request is what the provider published."""
-    held: list[str] = []
+    """Declare what Anthropic published of a model for the test, over whatever the process declares, and take it back
+    after: the client keeps no table of its own, so what it knows of a model before a request is what was declared."""
+    held: dict[str, SettingFacts] = {}
+
+    def source(provider: str, model_id: str) -> DeclaredFacts:
+        mine = held.get(model_id) if provider == "anthropic" else None
+        return DeclaredFacts(published=mine) if mine is not None else before(provider, model_id)
+
+    before = set_declared_facts_source(source)
 
     def publish(model_id: str, facts: SettingFacts) -> None:
-        held.append(model_id)
-        publish_request_facts("anthropic", model_id, facts)
+        held[model_id] = facts
 
     yield publish
-    for model_id in held:
-        publish_request_facts("anthropic", model_id, SettingFacts())
+    set_declared_facts_source(before)
 
 
 def claude(model_id: str, server: Server, /, **options: Any) -> Model:

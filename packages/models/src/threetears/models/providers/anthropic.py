@@ -34,7 +34,6 @@ from typing import TYPE_CHECKING, Any
 
 import anthropic
 from anthropic import transform_schema
-from langchain_anthropic import ChatAnthropic
 from pydantic import PrivateAttr
 
 from threetears.models.capabilities import ModelCapabilities, register_capabilities_batch
@@ -42,7 +41,7 @@ from threetears.models.enums import ModelStatus, ModelTier, ModelType
 from threetears.models.providers._key_errors_unretried import BODY_READ_STATUS, UnretriedRule, mark_unretried
 from threetears.models.providers._langchain_anthropic_internals import SdkMiddlewareChatAnthropic
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
-from threetears.models.providers._request_negotiation import NegotiatingMiddleware
+from threetears.models.providers._request_negotiation import NegotiatingMiddleware, endpoint_provider
 from threetears.models.providers._structured_output_schema import StructuredOutputSchemaError
 from threetears.models.providers.claude_cli import create_subscription_chat, is_subscription_token
 from threetears.models.request_facts import request_facts
@@ -354,24 +353,26 @@ def create_anthropic_chat(
     }
     if cleaned_base_url is not None:
         kwargs["base_url"] = cleaned_base_url
-    negotiation = NegotiatingMiddleware()
+    negotiation = NegotiatingMiddleware(ANTHROPIC_PROVIDER_NAME)
     kwargs["sdk_middleware"] = [negotiation]
     if unretried_key_errors is not None:
         kwargs["sdk_middleware"].append(_KeyErrorsUnretried(unretried_key_errors))
     capped = extra_kwargs.get("max_tokens") is not None or extra_kwargs.get("max_tokens_to_sample") is not None
-    known_cap = request_facts(ANTHROPIC_PROVIDER_NAME, model_name).max_output_tokens
-    if not capped and known_cap is not None:
-        kwargs["max_tokens"] = known_cap
     # A caller's own middleware runs inside the negotiation, so it sees each body as it is sent.
     callers = list(extra_kwargs.pop("sdk_middleware", None) or [])
     kwargs["sdk_middleware"] = [*kwargs["sdk_middleware"], *callers]
     kwargs.update({key: value for key, value in extra_kwargs.items() if not (key == "max_tokens" and value is None)})
 
-    model: ChatAnthropic = _NameTranslatingChatAnthropic(**kwargs)
+    model = _NameTranslatingChatAnthropic(**kwargs)
+    # The endpoint ChatAnthropic resolved (base_url, else ANTHROPIC_API_URL / ANTHROPIC_BASE_URL, else Anthropic's):
+    # its facts are its own. The SDK clients are built at the first request, so the middleware is keyed before any.
+    provider = endpoint_provider(ANTHROPIC_PROVIDER_NAME, model.anthropic_api_url)
+    negotiation.provider = provider
     if not capped:
-        # The cap ChatAnthropic chose for a caller that named none: replaced at each request by the model's own once
-        # one is known (published after this build, or learned).
-        negotiation.default_max_tokens = model.max_tokens
+        known_cap = request_facts(provider, model_name).max_output_tokens
+        if known_cap is not None:
+            model.max_tokens = known_cap
+        model.output_cap = lambda: request_facts(provider, model_name).max_output_tokens
     return model
 
 

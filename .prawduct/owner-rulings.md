@@ -5,6 +5,23 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-22 (support models, don't track them: request settings come from the provider).** On the Claude Sonnet 5.5
+and 5.6 tool turns that failed every time (a thinking block bound to another conversation, a forced `tool_choice`,
+thinking disabled, and LangChain's 4,096 output cap), the owner: "we don't want to track every model in 3tears, we want
+to support them, so we shouldn't be putting in special sonnet stuff we should be putting in stuff that handles models
+like those properly". He then asked that temperature and `top_p`/`top_k` be covered the same way. Landed on
+`feature/model-settings-negotiation`: the negotiation moved to `threetears.interfaces.negotiation` and every chat model
+`threetears.models` builds over HTTP applies it to each request body, learning a refusal per (provider, endpoint,
+model). Temperature is the `accepts_temperature` and `temperature_beside_reasoning` facts; `top_p`, `top_k` and every
+other sampling parameter are one `parameter` refusal read by the name the provider gives, plus the router catalogue's
+unlisted parameters and Anthropic's "cannot both be specified". No static capability row states a request setting any
+more (Anthropic, OpenAI and OpenRouter rows alike), and the evals per-model regex table is gone. *Cost, as the review
+recorded it:* a fact no provider publishes (temperature on the Claude 5.5 and gpt-6 rows, verified against the live API
+on 2026-11-20 and once written into those rows) is now learned again from a 400 and one resend, once per process (each
+worker, after each restart). *Logging (this session's decision under the ruling):* a fact learned where nothing declared
+it is routine and logs at INFO; a refusal that contradicts a declared or published fact stays at WARNING, so an
+operator still sees a provider changing what it takes.
+
 **2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
 back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,
 nothing logs the fact failed once and passed the second time, because models or scripts will just retry themselves or

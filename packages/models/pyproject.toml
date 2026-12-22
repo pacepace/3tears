@@ -33,8 +33,7 @@ dependencies = [
     "langchain-anthropic>=1.4",
     "langchain-openai>=1.1",
     # imported directly, not just transitive-via-langchain-openai: the key pool's classifier reads the
-    # SDK's error types, and the unretried-key-errors rule builds its default HTTP clients
-    # (`openai.DefaultHttpxClient`). 3.26 is the release both are verified against.
+    # SDK's error types. 3.26 is the release that is verified against.
     "openai>=3.26",
     # imported directly on the base install path: the key pool's classifier reads httpx's transport errors and
     # response headers (key_pool/classify.py). Declared rather than trusted to arrive through openrouter.

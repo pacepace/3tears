@@ -19,6 +19,9 @@ from threetears.interfaces.negotiation import (
     PreparedBody,
     ProviderFamily,
     SettingFacts,
+    WireSettings,
+    negotiate,
+    read_router_refusal,
 )
 
 BINDING: Final = (
@@ -319,3 +322,94 @@ def test_a_binding_the_caller_set_is_kept() -> None:
     prepared = prepare_body("anthropic", body, SettingFacts(thinking_binding="drop_block", thinking_binding_beta=BETA))
 
     assert prepared.body["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "error"}
+
+
+def test_a_binding_on_a_model_that_takes_no_adaptive_thinking_drops_the_replayed_blocks() -> None:
+    """Adaptive thinking cannot carry the binding there, so the blocks go, which is what drop_block does."""
+    body = {key: value for key, value in TOOL_TURN.items() if key != "thinking"}
+    facts = SettingFacts(thinking_binding="drop_block", thinking_binding_beta=BETA, adaptive_reasoning=False)
+
+    prepared = prepare_body("anthropic", body, facts)
+
+    assert "thinking" not in prepared.body
+    assert prepared.body["messages"][1] == {"role": "assistant", "content": []}
+    assert prepared.body["messages"][0] == body["messages"][0]
+
+
+class Refused(Exception):
+    """A provider's refusal as a client's transport raises it: a status and a body."""
+
+    def __init__(self, status: int, body: object) -> None:
+        super().__init__(status)
+        self.status = status
+        self.body = body
+
+
+NO_ENDPOINT: Final = {"error": {"code": 404, "message": "No endpoints found that can handle the requested parameters."}}
+EFFORT_REFUSED: Final = json.dumps(
+    {
+        "error": {
+            "code": 400,
+            "message": "Provider returned error",
+            "metadata": {
+                "raw": json.dumps(
+                    {
+                        "error": {
+                            "message": "Unsupported value: 'reasoning_effort' does not support 'high' with this model. "
+                            "Supported values are: 'low' and 'medium'.",
+                            "param": "reasoning_effort",
+                            "code": "unsupported_value",
+                        }
+                    }
+                )
+            },
+        }
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "refusals",
+    [
+        [(400, EFFORT_REFUSED), (404, NO_ENDPOINT), (404, NO_ENDPOINT)],
+        [(404, NO_ENDPOINT)],
+        [(400, EFFORT_REFUSED), (404, NO_ENDPOINT)],
+    ],
+    ids=["effort-then-two-404s", "one-404", "effort-then-one-404"],
+)
+async def test_one_refusal_sequence_teaches_the_settings_loop_and_the_body_seam_the_same(
+    refusals: list[tuple[int, object]],
+) -> None:
+    """The two seams answer through one decision, so the same refusals teach the same facts."""
+    settings_store, body_store = LearnedSettings(), LearnedSettings()
+    scripted = list(refusals)
+
+    async def send(wire: WireSettings, facts: SettingFacts) -> str:
+        if scripted:
+            raise Refused(*scripted.pop(0))
+        return "served"
+
+    await negotiate(
+        WireSettings(max_tokens=1000, temperature=0.5, reasoning_effort="high", strict_output=True),
+        provider_family="router",
+        model="m",
+        send=send,
+        read_refusal=lambda exc: read_router_refusal(exc.status, exc.body) if isinstance(exc, Refused) else None,
+        learned=settings_store,
+    )
+    body = {
+        "model": "m",
+        "messages": [],
+        "max_tokens": 1000,
+        "temperature": 0.5,
+        "reasoning": {"effort": "high"},
+        "provider": {"require_parameters": True},
+    }
+    negotiation = BodyNegotiation("router", "m", body, learned=body_store)
+    negotiation.first()
+    for status, error in refusals:
+        assert negotiation.answer(status, error) is not None
+    negotiation.served()
+
+    assert settings_store.facts("router", "m") == body_store.facts("router", "m")
+    assert body_store.facts("router", "m") != SettingFacts(), "the sequence taught something"

@@ -1,7 +1,7 @@
 """The negotiation loop: send the closest settings, and on a refusal learn it and send again, never failing for a lack.
 
 :func:`negotiate` is the one implementation of "a model that lacks a request feature never fails the request" (owner
-ruling, 2026-10-13), for the shipped client and for a host's own client alike. The caller brings the sending
+ruling, 2026-10-13), for any client of a model's request settings. The caller brings the sending
 (``send``, its own HTTP or SDK call) and the reading of a failure (``read_refusal``, usually one of the shipped
 readers over the status and body it saw); the loop chooses what to send (:func:`closest_settings`), decides whether a
 refusal is one to answer, in what order, and how often, keeps what a served request proved
@@ -17,10 +17,10 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final
 
+from threetears.interfaces.negotiation.answers import MAX_RESENDS, Answering, Carried
 from threetears.interfaces.negotiation.refusals import SettingRefusal
 from threetears.interfaces.negotiation.settings import (
     ProviderFamily,
@@ -38,25 +38,13 @@ logging.getLogger(_PACKAGE_LOGGER).addHandler(logging.NullHandler())
 
 log = logging.getLogger(__name__)
 
-#: The most times one call is resent for a refused setting: one per setting a client can drop or move (the
-#: temperature, the reasoning parameter, the reply format, enforcement). A refused send is not billed, so a call's
-#: price ceiling is one request's, but it is not free in time: each refused send can take as long as the caller's own
-#: timeout for one request before it is refused, so one :func:`negotiate` can take up to ``MAX_RESENDS + 1`` request
-#: timeouts, and a wall-clock ceiling a caller holds around it allows ``MAX_RESENDS`` × that timeout past the one
-#: served request's.
-MAX_RESENDS: Final = 4
-
-#: The refusals of a reasoning effort: at most two are answered in one call (a word, then any word or the parameter),
-#: and the second always as the parameter, so a call never walks the effort ladder into a failure.
-_EFFORT_REFUSALS: Final = frozenset({"effort_word", "effort"})
-
 
 class LearnedSettings:
     """What providers refused, per provider and model, kept for as long as the callers that share it live.
 
     One store is shared by every client that should not meet a refusal another already met: the process keeps one
-    for every model the family builds (:func:`~threetears.interfaces.negotiation.shared_learned_settings`), the evals
-    client one per catalogue, and a host's own client one per process or per client factory, as it chooses. **A
+    for every model the family builds (:func:`~threetears.interfaces.negotiation.shared_learned_settings`), and a
+    client of its own keeps one per process or per client factory, as it chooses. **A
     learned fact lasts for the store's life**, which is the process, or the factory that keeps it: nothing expires
     it, except :meth:`forget`. Not persisted: a provider may start accepting
     a setting, and each completion already records what its request carried. A refusal wins over what the caller
@@ -75,15 +63,14 @@ class LearnedSettings:
     def __init__(
         self,
         *,
-        client: str = "eval.negotiation",
+        client: str = "threetears.negotiation",
         declared_by: str = "declared",
         contradiction: str = "a declared fact the provider contradicts; correct where it was declared",
         logger: logging.Logger | None = None,
     ) -> None:
         """Know nothing yet; name the client and what declared its facts, for the log.
 
-        :param client: The event name a learned fact's WARNING begins with, naming the client that learned it (the
-            shipped client's is ``eval.providers``).
+        :param client: The event name a learned fact's log line begins with, naming the client that learned it.
         :ptype client: str
         :param declared_by: What the declared facts are called in the log (``registry=unknown``, ``declared=refuses``).
         :ptype declared_by: str
@@ -137,7 +124,7 @@ class LearnedSettings:
     ) -> None:
         """Keep what each refusal of a call says, now that the request without those settings was served.
 
-        Logs each fact not already known once, at WARNING, with the provider's message (at most 500 characters; never
+        Logs each fact not already known once, with the provider's message (at most 500 characters; never
         a whole body), what the declared facts said of it, and what the served request carried in its place. An
         ``enforcement`` refusal is never kept, whoever hands it here: enforcement is dropped per call.
 
@@ -162,7 +149,11 @@ class LearnedSettings:
                 if taught == known:
                     continue
                 self._facts = MappingProxyType({**self._facts, (provider, model): taught})
-            self._log.warning(
+            said = self._said(refusal, declared)
+            # A fact nothing declared is routine to learn (every process learns it once); one a declaration said the
+            # model accepts is a declaration to correct.
+            self._log.log(
+                logging.WARNING if said.startswith("accepts") else logging.INFO,
                 "%s model refuses %s provider=%s model=%s %s=%s; the request was resent as %s and is sent so for the "
                 "rest of this store's life: %s",
                 self._client,
@@ -170,7 +161,7 @@ class LearnedSettings:
                 provider,
                 model,
                 self._declared_by,
-                self._said(refusal, declared),
+                said,
                 served,
                 refusal.message[:500],
             )
@@ -219,7 +210,7 @@ class Negotiated[R]:
     """A served request: the caller's reply, and what the request that produced it carried.
 
     A host whose completion reports the sent settings in a shape of its own subclasses this and adds the property
-    (the evals client's ``sent_settings``).
+    (a completion's ``sent_settings``).
 
     :ivar reply: What the caller's ``send`` returned for the served request.
     :ivar wire: The settings the served request was built from.
@@ -317,86 +308,29 @@ async def negotiate[R, W: WireSettings](
     """
     known = declared if declared is not None else SettingFacts()
     key = provider if provider is not None else provider_family
-    refusals: list[SettingRefusal] = []
-    resends = 0
-    guess: SettingRefusal | None = None
+    answering = Answering()
     while True:
         facts = learned.facts(key, model).over(known)
-        for refusal in refusals:
+        for refusal in answering.refusals:
             facts = refusal.teach(facts)
         wire, notes = closest_settings(asked, facts, provider_family)
         try:
             reply = await send(wire, facts)
         except Exception as exc:
-            read = read_refusal(exc)
-            answer = None if resends >= MAX_RESENDS else _answerable(read, wire, facts, provider_family, refusals)
-            if answer is None:
+            carried = Carried(
+                enforced=wire.strict_output,
+                temperature=wire.temperature is not None,
+                reasons=reasons(wire.reasoning_effort, wire.reasoning_max_tokens),
+                effort_word=wire.reasoning_effort,
+            )
+            step = answering.answer(read_refusal(exc), carried)
+            if step is None or not _carried(step[0], wire, facts, provider_family) or step[0].teach(facts) == facts:
                 raise
-            resends += 1
-            if answer.setting == "enforcement" and guess is not None:
-                # Dropping the temperature alone did not place the request: it was not the temperature. Put it back.
-                refusals = [answered for answered in refusals if answered is not guess]
-                guess = None
-            elif read is not None and read.setting == "enforcement" and answer.setting == "temperature":
-                guess = answer
-            refusals.append(answer)
+            answering = step[1]
             continue
-        proved = [refusal for refusal in refusals if refusal is not guess or refusal is refusals[-1]]
-        if proved:
+        if proved := answering.proved():
             learned.learn(key, model, proved, declared=known, sent=wire)
-        return Negotiated(reply=reply, wire=wire, notes=notes, refusals=tuple(refusals))
-
-
-def _answerable(
-    refusal: SettingRefusal | None,
-    wire: WireSettings,
-    facts: SettingFacts,
-    family: ProviderFamily,
-    answered: Sequence[SettingRefusal],
-) -> SettingRefusal | None:
-    """The refusal to answer with a resend, resolved to the setting it is of, or ``None`` to raise what was raised.
-
-    :param refusal: What the caller's reader made of the failure.
-    :ptype refusal: SettingRefusal | None
-    :param wire: What the refused request carried.
-    :ptype wire: WireSettings
-    :param facts: What was known of the model when it was chosen.
-    :ptype facts: SettingFacts
-    :param family: The request shape.
-    :ptype family: ProviderFamily
-    :param answered: The refusals this call answered that still stand, in order.
-    :ptype answered: Sequence[SettingRefusal]
-    """
-    if refusal is None:
-        return None
-    if refusal.setting == "enforcement":
-        if not wire.strict_output:
-            return None
-        if wire.temperature is not None and not any(done.setting == "temperature" for done in answered):
-            refusal = SettingRefusal("temperature", refusal.message)
-    if refusal.setting == "effort_word":
-        if any(done.setting in _EFFORT_REFUSALS for done in answered):
-            refusal = SettingRefusal("effort", refusal.message)
-        elif refusal.word is None:
-            refusal = replace(refusal, word=wire.reasoning_effort)
-    if refusal.setting == "temperature" and reasons(wire.reasoning_effort, wire.reasoning_max_tokens):
-        refusal = replace(refusal, beside_reasoning=True)
-    if not _carried(refusal, wire, facts, family):
-        return None
-    if any(_same(done, refusal) for done in answered):
-        return None
-    if refusal.teach(facts) == facts:
-        return None
-    return refusal
-
-
-def _same(done: SettingRefusal, refusal: SettingRefusal) -> bool:
-    """Whether ``refusal`` is of a setting the call already answered: the same setting, and for a word, that word.
-
-    A temperature refused beside reasoning and one refused without it are two settings: the first is put back when
-    reasoning goes, and its refusal then is a new fact.
-    """
-    return (done.setting, done.word, done.beside_reasoning) == (refusal.setting, refusal.word, refusal.beside_reasoning)
+        return Negotiated(reply=reply, wire=wire, notes=notes, refusals=answering.refusals)
 
 
 def _carried(refusal: SettingRefusal, wire: WireSettings, facts: SettingFacts, family: ProviderFamily) -> bool:

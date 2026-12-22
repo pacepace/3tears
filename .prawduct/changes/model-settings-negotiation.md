@@ -8,10 +8,11 @@ title: models, interfaces, evals: request-settings negotiation for every chat mo
 Every chat model `threetears.models` builds over HTTP (Anthropic API key, OpenAI, OpenRouter) applies what is known of
 (provider, model) to each request body and answers a refusal it recognises with one resend per setting, at the SDK's
 own seam: an `anthropic.Middleware`, an HTTP client auth flow, the wrapped OpenRouter `chat.send`. The facts come from
-the provider only: Anthropic's Models API and OpenRouter's model list (`load_published_request_facts`), and refusals
-learned per (provider, model) in one process-wide store (`request_facts`). The negotiation core moved to
+the provider (Anthropic's Models API and OpenRouter's model list, `load_published_request_facts`), refusals learned
+per (provider, endpoint, model) in one process-wide store, and a deployment's `CapabilityOverride`, read through one
+function, `threetears.models.request_facts`, which the evals client reads too. The negotiation core moved to
 `threetears.interfaces.negotiation` (stdlib only) and gained forced tool choice, any refused parameter by name, and the
-thinking-block binding. The evals per-model regex table and the static Anthropic request-setting facts are gone. A
+thinking-block binding. The evals per-model regex table and every static row's request-setting facts are gone. A
 Claude model built with no `max_tokens` takes the published or learned cap instead of LangChain's 4,096. The Claude CLI
 subscription route is not negotiated.
 

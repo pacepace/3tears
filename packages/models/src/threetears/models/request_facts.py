@@ -1,37 +1,44 @@
-"""What is known of a chat model's request settings, per (provider, model): published by the provider, or learned.
+"""What is known of a chat model's request settings, per (provider, model): declared, or learned from refusals.
 
 Every chat model this package builds sends its request bodies through the family's negotiation
 (:mod:`threetears.interfaces.negotiation`): before each request, what is known of the model is applied to the body,
-and a refusal the provider answers is learned, the body rewritten and sent again. Nothing here names a model. The
-facts come from two places only:
+and a refusal the provider answers is learned, the body rewritten and sent again. Nothing here names a model.
 
-* **What the provider publishes.** :func:`load_published_request_facts` reads a provider's own catalogue and
-  records it: Anthropic's Models API (thinking types, effort words, structured outputs, and the output cap its
-  ``max_tokens`` field states) into the capability registry's published layer, and OpenRouter's model list
-  (``supported_parameters``, ``top_provider.max_completion_tokens``) as what no endpoint takes. A host calls it at
-  startup and daily; a read that fails changes nothing and says why.
-* **What the provider refused.** The process's one learned store
-  (:func:`threetears.interfaces.negotiation.shared_learned_settings`), which every model built here teaches.
+:func:`request_facts` is the one read of it, for a host and for every client in the family (the evals client reads
+the same function through :mod:`threetears.interfaces.negotiation`). Highest first:
 
-:func:`request_facts` reads them together, so a caller can ask before it builds a request whether, say, a forced tool
-call is possible (``request_facts(provider, model).forced_tool_choice is not False``). The order, lowest first: the
-static registry entry, what the provider published, a deployment's capability override, what was learned.
+* **A deployment's override** (:func:`~threetears.models.register_capability_override`), which a host sets for a
+  reason the provider does not know.
+* **What the provider refused**, learned once per process (:func:`threetears.interfaces.negotiation.shared_learned_settings`);
+  ``shared_learned_settings().forget(provider, model)`` clears it.
+* **What the provider publishes.** :func:`load_published_request_facts` reads Anthropic's Models API (thinking
+  types, effort words, structured outputs, and the output cap its ``max_tokens`` field states) into the capability
+  registry's published layer, and OpenRouter's model list (``supported_parameters``,
+  ``top_provider.max_completion_tokens``) as what no endpoint takes. A host calls it at startup and daily.
+* **The static registry row**, which states no request setting (only an output cap, where one is recorded).
+
+This module registers itself as the interfaces store's declared source on import
+(:func:`threetears.interfaces.negotiation.set_declared_facts_source`). The registry layers answer only for the
+provider a row names, under its plain key: an endpoint of the same shape elsewhere (``anthropic@<host>``,
+``openai@<host>``) is told only what its own refusals taught.
 """
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, Final
 
 import httpx
 
 from threetears.interfaces.negotiation import (
+    DeclaredFacts,
     PreparedBody,
     SettingFacts,
     facts_from_router_catalogue,
-    publish_request_facts,
-    published_request_facts,
-    shared_learned_settings,
+    request_facts,
+    set_declared_facts_source,
 )
 from threetears.models.anthropic_capabilities import (
     DEFAULT_PUBLISHED_CAPABILITY_MAX_AGE_SECONDS,
@@ -52,7 +59,6 @@ from threetears.observe import contain, get_logger
 __all__ = [
     "load_published_request_facts",
     "log_prepared_body",
-    "published_facts",
     "request_facts",
 ]
 
@@ -64,9 +70,17 @@ _OPENROUTER_SOURCE: Final = "openrouter-models"
 #: The timeout of a read this module opens its own client for, in seconds.
 _DEFAULT_TIMEOUT_SECONDS: Final = 10.0
 
+_ROUTER_LOCK = threading.Lock()
+#: model id -> what OpenRouter's model list says of it (a read-only map replaced whole under the lock): facts no
+#: capability field carries (a parameter no endpoint takes), so they are kept here rather than in the registry.
+_ROUTER_PUBLISHED: Mapping[str, SettingFacts] = MappingProxyType({})
+
 
 def _facts_of(capabilities: ModelCapabilities | CapabilityOverride, *, set_only: bool) -> SettingFacts:
-    """The request-settings facts of a registry entry, or of the fields an override set (``set_only``)."""
+    """The request-settings facts of a registry entry, or of the fields an override or a published layer set.
+
+    The one conversion of capability fields into request facts.
+    """
     fields = capabilities.model_dump(exclude_unset=set_only)
     efforts = fields.get("reasoning_efforts")
     return SettingFacts(
@@ -80,46 +94,47 @@ def _facts_of(capabilities: ModelCapabilities | CapabilityOverride, *, set_only:
     )
 
 
-def published_facts(provider: str, model: str) -> SettingFacts:
-    """What is known of ``model`` on ``provider`` before any request: published, with a deployment's override on top.
+def _declared(provider: str, model: str) -> DeclaredFacts:
+    """What was declared of ``model`` on ``provider``: the registry's layers where they answer for it, and
+    OpenRouter's model list for ``openrouter``.
 
-    A registry entry another provider registered (its ``provider_name`` names another) says nothing of this one.
-
-    :param provider: The provider (``anthropic``, ``openai``, ``openrouter``).
+    :param provider: The provider key.
     :ptype provider: str
-    :param model: The model id, as the provider names it.
+    :param model: The model id.
     :ptype model: str
-    :return: The facts; every one unknown that nothing states.
-    :rtype: SettingFacts
+    :return: The override and the published facts.
+    :rtype: DeclaredFacts
     """
+    published = SettingFacts()
+    override = SettingFacts()
     static = get_registered_capabilities(model)
-    own = static is not None and static.provider_name in (None, provider)
-    base = _facts_of(static, set_only=False) if own and static is not None else SettingFacts()
-    registry_published = get_published_capabilities(model) if own or static is None else None
-    if registry_published is not None:
-        base = _facts_of(registry_published, set_only=True).over(base)
-    facts = published_request_facts(provider, model).over(base)
-    override = get_capability_override(model)
-    if override is not None and (own or static is None):
-        facts = _facts_of(override, set_only=True).over(facts)
-    return facts
+    # A row answers only for the provider it names, under that provider's plain key; a model no row names is answered
+    # for any plain key (an id names its provider's model), never for another endpoint (`<provider>@<host>`).
+    answers = "@" not in provider and (static is None or static.provider_name in (None, provider))
+    if answers:
+        if static is not None:
+            published = _facts_of(static, set_only=False)
+        registry_published = get_published_capabilities(model)
+        if registry_published is not None:
+            published = _facts_of(registry_published, set_only=True).over(published)
+        registered_override = get_capability_override(model)
+        if registered_override is not None:
+            override = _facts_of(registered_override, set_only=True)
+    if provider == "openrouter":
+        with _ROUTER_LOCK:
+            listed = _ROUTER_PUBLISHED.get(model)
+        if listed is not None:
+            published = listed.over(published)
+    return DeclaredFacts(override=override, published=published)
 
 
-def request_facts(provider: str, model: str) -> SettingFacts:
-    """What is known of ``model`` on ``provider``: what its refusals taught this process, over what was published.
-
-    :param provider: The provider (``anthropic``, ``openai``, ``openrouter``).
-    :ptype provider: str
-    :param model: The model id, as the provider names it.
-    :ptype model: str
-    :return: The facts. ``forced_tool_choice`` ``False`` says a forced tool call is sent as ``auto``.
-    :rtype: SettingFacts
-    """
-    return shared_learned_settings().facts(provider, model).over(published_facts(provider, model))
+set_declared_facts_source(_declared)
 
 
 def log_prepared_body(provider: str, model: str, prepared: PreparedBody, *, resent: bool) -> None:
-    """Log what a request body was sent without, or moved to: at INFO on a first send, at WARNING on a resend.
+    """Log what a request body was sent without, or moved to: at DEBUG on a first send, which repeats for every
+    request to the model, and at INFO on a resend after a refusal. What a refusal taught is logged once, where it is
+    learned.
 
     :param provider: The provider.
     :ptype provider: str
@@ -132,7 +147,7 @@ def log_prepared_body(provider: str, model: str, prepared: PreparedBody, *, rese
     """
     if not prepared.notes:
         return
-    (log.warning if resent else log.info)(
+    (log.info if resent else log.debug)(
         "%s %s provider=%s model=%s: %s",
         "resending a refused request" if resent else "sending the closest request the model takes",
         "as the provider's refusal taught" if resent else "as is known of it",
@@ -186,12 +201,15 @@ async def _load_openrouter_request_facts(
         failure = "ValueError: the model list carried no data list"
         log.warning("OpenRouter model list unread: %s", failure)
         return PublishedCapabilityLoad(source=_OPENROUTER_SOURCE, failure=failure)
-    read = 0
-    for row in rows:
-        if isinstance(row, Mapping) and isinstance(row.get("id"), str) and row["id"]:
-            publish_request_facts("openrouter", row["id"], _openrouter_facts(row))
-            read += 1
-    log.info("OpenRouter model list read: request facts recorded for %d models", read)
+    published = {
+        row["id"]: _openrouter_facts(row)
+        for row in rows
+        if isinstance(row, Mapping) and isinstance(row.get("id"), str) and row["id"]
+    }
+    global _ROUTER_PUBLISHED
+    with _ROUTER_LOCK:
+        _ROUTER_PUBLISHED = MappingProxyType({**_ROUTER_PUBLISHED, **published})
+    log.info("OpenRouter model list read: request facts recorded for %d models", len(published))
     return PublishedCapabilityLoad(source=_OPENROUTER_SOURCE)
 
 

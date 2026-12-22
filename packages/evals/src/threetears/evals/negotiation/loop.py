@@ -18,7 +18,6 @@ from threetears.evals.schema.logs import get_logger
 from threetears.interfaces.negotiation import MAX_RESENDS, SettingRefusal
 from threetears.interfaces.negotiation import LearnedSettings as SharedLearnedSettings
 from threetears.interfaces.negotiation import Negotiated as SharedNegotiated
-from threetears.interfaces.negotiation import WireSettings as SharedWireSettings
 from threetears.interfaces.negotiation import negotiate as shared_negotiate
 
 __all__ = ["MAX_RESENDS", "LearnedSettings", "Negotiated", "negotiate"]
@@ -73,20 +72,6 @@ class Negotiated[R](SharedNegotiated[R]):
         return self.wire.reported()
 
 
-def _reportable(wire: SharedWireSettings) -> WireSettings:
-    """``wire`` as these settings: itself when it already is (asked as these, it is), else a copy."""
-    if isinstance(wire, WireSettings):
-        return wire
-    return WireSettings(
-        max_tokens=wire.max_tokens,
-        temperature=wire.temperature,
-        reasoning_effort=wire.reasoning_effort,
-        reasoning_max_tokens=wire.reasoning_max_tokens,
-        strict_output=wire.strict_output,
-        unsent_reasoning_max_tokens=wire.unsent_reasoning_max_tokens,
-    )
-
-
 async def negotiate[R](
     asked: WireSettings,
     *,
@@ -135,4 +120,6 @@ async def negotiate[R](
         learned=learned,
         declared=declared,
     )
-    return Negotiated(reply=served.reply, wire=_reportable(served.wire), notes=served.notes, refusals=served.refusals)
+    # Settings asked as these come back as these (closest_settings keeps the asked class).
+    assert isinstance(served.wire, WireSettings)
+    return Negotiated(reply=served.reply, wire=served.wire, notes=served.notes, refusals=served.refusals)

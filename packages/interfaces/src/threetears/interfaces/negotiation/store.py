@@ -1,24 +1,55 @@
-"""The process's request facts: what each provider publishes of a model, and what its refusals taught, by (provider,
-model).
+"""The process's request facts, per (provider, model): what its refusals taught, between what was declared of it.
 
-Two layers, one key. The published layer holds what a provider's own catalogue says (Anthropic's Models API, a
-router's model list), written by whoever reads that catalogue (:func:`publish_request_facts`); the learned layer is
-one :class:`~threetears.interfaces.negotiation.LearnedSettings` for the whole process
-(:func:`shared_learned_settings`), which every chat model the family builds teaches and reads. :func:`request_facts`
-reads both, learned over published, so a caller can ask before it builds a request whether, say, a forced tool call
-is possible. Nothing here names a model: every fact comes from a provider.
+:func:`request_facts` is the one read of what is known of a model before a request is built. It composes three
+layers, highest first:
+
+* a deployment's own override of the model (a host that sets one has a reason the provider does not know);
+* what the provider's refusals taught this process (:func:`shared_learned_settings`, one store that every chat model
+  the family builds teaches and reads);
+* what the provider published of the model, and what the family registers of it statically.
+
+The two declared layers come from the source a package registers (:func:`set_declared_facts_source`):
+``threetears.models`` registers its capability registry and the provider catalogues it reads, on import. With no
+source registered, only the learned layer answers. Nothing here names a model.
+
+**A learned fact lasts for the process.** Nothing expires it: a host that knows a provider changed a model clears
+what was learned of it with ``shared_learned_settings().forget(provider, model)``, and the next request is sent as
+asked again.
 """
 
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping
-from types import MappingProxyType
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 from threetears.interfaces.negotiation.loop import LearnedSettings
 from threetears.interfaces.negotiation.settings import SettingFacts
 
-__all__ = ["publish_request_facts", "published_request_facts", "request_facts", "shared_learned_settings"]
+__all__ = ["DeclaredFacts", "declared_facts", "request_facts", "set_declared_facts_source", "shared_learned_settings"]
+
+
+@dataclass(frozen=True, slots=True)
+class DeclaredFacts:
+    """What was declared of one model before any request: by a deployment, and by the provider.
+
+    :ivar override: A deployment's override, which wins over what was learned.
+    :ivar published: What the provider published, and what the family registers statically, below what was learned.
+    """
+
+    override: SettingFacts = field(default_factory=SettingFacts)
+    published: SettingFacts = field(default_factory=SettingFacts)
+
+
+#: What a source answers for (provider, model).
+type DeclaredFactsSource = Callable[[str, str], DeclaredFacts]
+
+
+def _nothing_declared(provider: str, model: str) -> DeclaredFacts:
+    """The source before a package registers one: nothing declared of any model."""
+    del provider, model
+    return DeclaredFacts()
+
 
 _SHARED = LearnedSettings(
     client="threetears.negotiation",
@@ -27,8 +58,8 @@ _SHARED = LearnedSettings(
 )
 
 _LOCK = threading.Lock()
-#: (provider, model) -> the facts its provider published (a read-only map replaced whole under the lock).
-_PUBLISHED: Mapping[tuple[str, str], SettingFacts] = MappingProxyType({})
+#: The registered source, rebound whole under the lock.
+_SOURCE: DeclaredFactsSource = _nothing_declared
 
 
 def shared_learned_settings() -> LearnedSettings:
@@ -40,44 +71,48 @@ def shared_learned_settings() -> LearnedSettings:
     return _SHARED
 
 
-def publish_request_facts(provider: str, model: str, facts: SettingFacts) -> None:
-    """Record what ``provider`` publishes of ``model``, replacing what it published before (a fresh read is the whole
-    current answer).
+def set_declared_facts_source(source: DeclaredFactsSource) -> DeclaredFactsSource:
+    """Make ``source`` the answer to what was declared of a model, and hand back the one it replaces, so a host can
+    put its own declarations over the family's (answer from its own, then from the one handed back) or restore it.
 
-    :param provider: The provider, as the family names it (``anthropic``, ``openai``, ``openrouter``).
-    :ptype provider: str
-    :param model: The model id, as the provider names it.
-    :ptype model: str
-    :param facts: The published facts; an unknown one stays unknown.
-    :ptype facts: SettingFacts
+    :param source: Given a provider key and a model id, what a deployment overrides and what the provider published.
+    :ptype source: DeclaredFactsSource
+    :return: The source it replaces.
+    :rtype: DeclaredFactsSource
     """
-    global _PUBLISHED
+    global _SOURCE
     with _LOCK:
-        _PUBLISHED = MappingProxyType({**_PUBLISHED, (provider, model): facts})
+        replaced = _SOURCE
+        _SOURCE = source
+    return replaced
 
 
-def published_request_facts(provider: str, model: str) -> SettingFacts:
-    """What ``provider`` published of ``model``; every fact unknown when nothing was published.
+def declared_facts(provider: str, model: str) -> DeclaredFacts:
+    """What was declared of ``model`` on ``provider``, by the registered source.
 
-    :param provider: The provider.
+    :param provider: The provider key (``anthropic``, ``openai``, ``openrouter``, or ``<provider>@<host>`` for another
+        endpoint of that shape).
     :ptype provider: str
     :param model: The model id.
     :ptype model: str
-    :return: The published facts.
-    :rtype: SettingFacts
+    :return: The override and the published facts.
+    :rtype: DeclaredFacts
     """
     with _LOCK:
-        return _PUBLISHED.get((provider, model), SettingFacts())
+        source = _SOURCE
+    return source(provider, model)
 
 
 def request_facts(provider: str, model: str) -> SettingFacts:
-    """What is known of ``model`` on ``provider``: what its refusals taught this process, over what was published.
+    """What is known of ``model`` on ``provider``: a deployment's override, over what refusals taught this process,
+    over what was published.
 
-    :param provider: The provider.
+    :param provider: The provider key.
     :ptype provider: str
     :param model: The model id.
     :ptype model: str
     :return: The facts; a forced tool call is possible unless ``forced_tool_choice`` is ``False``.
     :rtype: SettingFacts
     """
-    return _SHARED.facts(provider, model).over(published_request_facts(provider, model))
+    declared = declared_facts(provider, model)
+    return declared.override.over(_SHARED.facts(provider, model)).over(declared.published)

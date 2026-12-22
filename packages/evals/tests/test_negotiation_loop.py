@@ -386,15 +386,17 @@ async def test_what_one_client_learned_every_client_of_the_store_sends_at_once(
 ) -> None:
     learned = LearnedSettings()
     first, second, stranger = (ScriptedRouter(refuse_enforcement=False) for _ in range(3))
-    with caplog.at_level(logging.WARNING, logger=LOOP_LOGGER):
+    with caplog.at_level(logging.INFO, logger=LOOP_LOGGER):
         await _negotiate(first, learned, provider="openrouter")
         later = await _negotiate(second, learned, provider="openrouter")
         await _negotiate(stranger, LearnedSettings(), provider="openrouter")
     assert len(first.sent) == 2 and len(second.sent) == 1 and later.refusals == ()
     assert second.sent[0].temperature is None and second.sent[0].strict_output is True
     assert len(stranger.sent) == 2, "a store of its own learned nothing from the others"
-    logged = [r.getMessage() for r in caplog.records if r.name == LOOP_LOGGER]
+    records = [r for r in caplog.records if r.name == LOOP_LOGGER]
+    logged = [r.getMessage() for r in records]
     assert len(logged) == 2, "one fact, once per store"
+    assert {r.levelno for r in records} == {logging.INFO}, "a fact nothing declared is routine to learn: INFO"
     assert logged[0].startswith("eval.negotiation model refuses a temperature beside reasoning provider=openrouter")
     assert "declared=unknown" in logged[0] and "No endpoints found" in logged[0]
     assert "for the rest of this store's life" in logged[0]
@@ -455,7 +457,7 @@ async def test_concurrent_calls_refused_together_each_resend_and_the_fact_is_log
 ) -> None:
     learned = LearnedSettings()
     router = ScriptedRouter(refuse_enforcement=False)
-    with caplog.at_level(logging.WARNING, logger=LOOP_LOGGER):
+    with caplog.at_level(logging.INFO, logger=LOOP_LOGGER):
         done = await asyncio.gather(*(_negotiate(router, learned) for _ in range(5)))
     assert all(result.temperature is None for result in done)
     assert sum(wire.temperature is not None for wire in router.sent) == 5, "each was refused once"

@@ -14,8 +14,9 @@ model or as a refusal it answered, kept per (provider, model).
 * :func:`negotiate` sends a client's settings and answers refusals with resends, at most :data:`MAX_RESENDS` per
   call; :class:`BodyNegotiation` does the same for one request body, at the client's own seam (an SDK middleware, an
   HTTP client's auth flow). Both keep what a served request proved in a :class:`LearnedSettings`.
-* :func:`shared_learned_settings`, :func:`publish_request_facts` and :func:`request_facts` are the process's own
-  store: one learned layer for every chat model the family builds, below it what providers publish, and the read a
+* :func:`request_facts` is the one read of what is known of a model: a deployment's override, over the process's
+  learned layer (:func:`shared_learned_settings`), over what the provider published, the declared layers coming from
+  the source a package registers (:func:`set_declared_facts_source`, :class:`DeclaredFacts`), and the read a
   caller makes before building a request (whether a forced tool call is possible, say).
 * :func:`facts_from_router_catalogue` reads a router's ``supported_parameters`` into what no endpoint takes.
 
@@ -43,9 +44,10 @@ from threetears.interfaces.negotiation.settings import (
     reasons,
 )
 from threetears.interfaces.negotiation.store import (
-    publish_request_facts,
-    published_request_facts,
+    DeclaredFacts,
+    declared_facts,
     request_facts,
+    set_declared_facts_source,
     shared_learned_settings,
 )
 
@@ -55,6 +57,7 @@ __all__ = [
     "EFFORT_LADDER",
     "MAX_RESENDS",
     "BodyNegotiation",
+    "DeclaredFacts",
     "LearnedSettings",
     "Negotiated",
     "PreparedBody",
@@ -66,14 +69,14 @@ __all__ = [
     "anthropic_thinking",
     "closest_effort",
     "closest_settings",
+    "declared_facts",
     "facts_from_router_catalogue",
     "negotiate",
-    "publish_request_facts",
-    "published_request_facts",
     "read_anthropic_refusal",
     "read_openai_refusal",
     "read_router_refusal",
     "reasons",
     "request_facts",
+    "set_declared_facts_source",
     "shared_learned_settings",
 ]

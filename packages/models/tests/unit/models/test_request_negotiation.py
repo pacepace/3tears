@@ -7,9 +7,12 @@ name, so the only way a test passes is the negotiation reading the provider's ow
 
 from __future__ import annotations
 
+import contextlib
+import http.server
 import json
 import socket
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from typing import Any, Final
 from uuid import uuid4
@@ -18,12 +21,24 @@ import httpx
 import openrouter
 import pytest
 from langchain_anthropic import ChatAnthropic
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+from pydantic import SecretStr
 
-from threetears.interfaces.negotiation import SettingFacts, publish_request_facts, shared_learned_settings
+from threetears.evals.providers import Model
+from threetears.interfaces.negotiation import SettingFacts, SettingRefusal, shared_learned_settings
 from threetears.interfaces.negotiation import request_facts as family_request_facts
-from threetears.models import load_published_request_facts, request_facts
+from threetears.models import (
+    CapabilityOverride,
+    load_published_request_facts,
+    register_capability_override,
+    register_published_capabilities,
+    request_facts,
+    unregister_capability_override,
+    unregister_published_capabilities,
+)
 from threetears.models.providers.anthropic import create_anthropic_chat
 from threetears.models.providers.openai import create_openai_chat
 from threetears.models.providers.openrouter import create_openrouter_chat
@@ -39,6 +54,9 @@ BINDING: Final = (
 FORCED: Final = 'tool_choice: type "tool" and "any" are not supported for this model.'
 DISABLED: Final = '"thinking.type.disabled" is not supported for this model. Use "thinking.type.adaptive" ...'
 BETA: Final = "thinking-binding-controls-2026-08-01"
+
+#: The environment variables a proxy is read from, cleared where a test needs the direct route.
+PROXY_VARIABLES: Final = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 
 def anthropic_refusal(message: str) -> httpx.Response:
@@ -63,12 +81,13 @@ def lookup(query: str) -> str:
 
 @pytest.fixture
 def model_id() -> Iterator[str]:
-    """A model id nothing has ever named, with what the process learned and published of it taken back after."""
+    """A model id nothing has ever named, with what the process learned and registered of it taken back after."""
     name = f"model-test-{uuid4().hex[:12]}"
     yield name
-    for provider in ("anthropic", "openai", "openrouter"):
+    for provider in ("anthropic", "openai", "openrouter", "router"):
         shared_learned_settings().forget(provider, name)
-        publish_request_facts(provider, name, SettingFacts())
+    unregister_published_capabilities(name)
+    unregister_capability_override(name)
 
 
 class Scripted:
@@ -112,11 +131,27 @@ REPLAYED: Final = [
     HumanMessage("again"),
 ]
 
+#: How a route test calls the model: each of a chat model's ways of sending, so the sync seams are driven too.
+CALLS: Final = ("invoke", "ainvoke", "stream", "astream")
 
-@pytest.mark.parametrize("streamed", [False, True])
+
+async def call(model: Any, how: str, messages: Any) -> None:  # noqa: ANN401 -- a bound chat model
+    """Send ``messages`` through ``model`` the way ``how`` names, and read the whole answer."""
+    if how == "invoke":
+        model.invoke(messages)
+    elif how == "ainvoke":
+        await model.ainvoke(messages)
+    elif how == "stream":
+        assert list(model.stream(messages))
+    else:
+        assert [chunk async for chunk in model.astream(messages)]
+
+
+@pytest.mark.parametrize("how", CALLS)
 async def test_the_anthropic_route_answers_the_three_sonnet_refusals_and_the_next_call_goes_right_first(
-    model_id: str, streamed: bool
+    model_id: str, how: str
 ) -> None:
+    streamed = how in ("stream", "astream")
     provider = Scripted(
         refusing(DISABLED), refusing(FORCED), refusing(BINDING), anthropic_answer(streamed), anthropic_answer(streamed)
     )
@@ -126,10 +161,7 @@ async def test_the_anthropic_route_answers_the_three_sonnet_refusals_and_the_nex
         )
         bound = model.bind_tools([lookup], tool_choice="any")
         for _ in range(2):
-            if streamed:
-                assert [chunk async for chunk in bound.astream(REPLAYED)]
-            else:
-                await bound.ainvoke(REPLAYED)
+            await call(bound, how, REPLAYED)
 
     first, _, _, served, following = provider.bodies
     assert first["thinking"] == {"type": "disabled"}
@@ -139,8 +171,26 @@ async def test_the_anthropic_route_answers_the_three_sonnet_refusals_and_the_nex
     assert BETA in provider.requests[3].headers["anthropic-beta"]
     assert following == served, "what the refusals taught is sent first on the next call"
     assert BETA in provider.requests[4].headers["anthropic-beta"]
-    known = request_facts("anthropic", model_id)
+    key = f"anthropic@{httpx.URL(base_url).host}"
+    known = request_facts(key, model_id)
     assert (known.reasoning_disable, known.forced_tool_choice, known.thinking_binding) == (False, False, "drop_block")
+    shared_learned_settings().forget(key, model_id)
+
+
+async def test_an_anthropic_endpoint_keeps_its_own_facts_apart_from_anthropic_s(model_id: str) -> None:
+    """A gateway's refusal is learned for the gateway alone, and what Anthropic publishes reaches Anthropic's key only."""
+    register_published_capabilities(model_id, CapabilityOverride(reasoning_disable=False))
+    provider = Scripted(refusing(FORCED), anthropic_answer())
+    with serve_http_handler(provider) as base_url:
+        gateway = create_anthropic_chat(model_id, "sk-ant-api03-test", base_url=base_url, max_retries=0)
+        await gateway.bind_tools([lookup], tool_choice="any").ainvoke("hi")
+    key = f"anthropic@{httpx.URL(base_url).host}"
+
+    assert request_facts(key, model_id).forced_tool_choice is False
+    assert request_facts("anthropic", model_id).forced_tool_choice is None, "Anthropic's own API learned nothing"
+    assert request_facts("anthropic", model_id).reasoning_disable is False
+    assert request_facts(key, model_id).reasoning_disable is None, "the Models API speaks for Anthropic's API alone"
+    shared_learned_settings().forget(key, model_id)
 
 
 async def test_an_anthropic_error_the_negotiation_does_not_read_reaches_the_caller_sent_once(model_id: str) -> None:
@@ -157,37 +207,49 @@ async def test_a_model_built_with_no_cap_takes_the_published_one_not_langchain_s
     unknown = chat_anthropic(model_id)
     assert unknown.max_tokens == 4096, "LangChain's fallback for a model it has no profile of"
 
-    publish_request_facts("anthropic", model_id, SettingFacts(max_output_tokens=64000))
-    built_after = chat_anthropic(model_id)
-    named = chat_anthropic(model_id, max_tokens=1000)
-
-    assert built_after.max_tokens == 64000
-    assert named.max_tokens == 1000
+    register_published_capabilities(model_id, CapabilityOverride(max_output_tokens=64000))
+    assert chat_anthropic(model_id).max_tokens == 64000
+    assert chat_anthropic(model_id, max_tokens=1000).max_tokens == 1000
 
     late = f"{model_id}-late"
-    provider = Scripted(anthropic_answer(), anthropic_answer())
+    key = ""
+    provider = Scripted(anthropic_answer(), anthropic_answer(), anthropic_answer(), anthropic_answer())
     try:
         with serve_http_handler(provider) as base_url:
             built_before = create_anthropic_chat(late, "sk-ant-api03-test", base_url=base_url, max_retries=0)
             capped = create_anthropic_chat(late, "sk-ant-api03-test", base_url=base_url, max_retries=0, max_tokens=500)
-            publish_request_facts("anthropic", late, SettingFacts(max_output_tokens=32000))
+            # A cap the endpoint taught after the build (a refusal naming the model's own), for the endpoint the
+            # models were built for.
+            key = f"anthropic@{httpx.URL(base_url).host}"
+            shared_learned_settings().learn(
+                key, late, [SettingRefusal("max_tokens", "m", limit=32000)], declared=SettingFacts(), sent="m"
+            )
             await built_before.ainvoke("hi")
             await capped.ainvoke("hi")
+            await built_before.bind(max_tokens=4096).ainvoke("hi")
+            await built_before.ainvoke("hi", max_tokens=700)
     finally:
-        publish_request_facts("anthropic", late, SettingFacts())
+        shared_learned_settings().forget(key, late)
 
-    assert provider.bodies[0]["max_tokens"] == 32000, "a cap published after the build reaches the request"
-    assert provider.bodies[1]["max_tokens"] == 500, "a cap the caller named is the caller's"
+    sent = [body["max_tokens"] for body in provider.bodies]
+    assert sent[0] == 32000, "a cap learned after the build reaches a model whose caller named none"
+    assert sent[1] == 500, "a cap the caller named at build is the caller's"
+    assert sent[2] == 4096, "a cap bound per call is the caller's, even when it equals LangChain's fallback"
+    assert sent[3] == 700, "a cap passed with the call is the caller's"
 
 
-async def test_the_openai_route_drops_a_refused_parameter_and_sends_a_forced_call_as_auto(model_id: str) -> None:
-    wire = ChatCompletionsWire()
+def openai_refusal(param: str, code: str = "unsupported_parameter") -> Callable[[httpx.Request], httpx.Response]:
+    error = {"message": f"Unsupported parameter: '{param}'.", "param": param, "code": code, "type": "x"}
+    return lambda _request: httpx.Response(400, json={"error": error})
 
-    def unsupported(param: str, code: str = "unsupported_parameter") -> Callable[[httpx.Request], httpx.Response]:
-        error = {"message": f"Unsupported parameter: '{param}'.", "param": param, "code": code, "type": "x"}
-        return lambda _request: httpx.Response(400, json={"error": error})
 
-    provider = Scripted(unsupported("top_p"), unsupported("tool_choice", "unsupported_value"), wire.handle)
+@pytest.mark.parametrize("how", ("invoke", "ainvoke"))
+async def test_the_openai_route_drops_a_refused_parameter_and_sends_a_forced_call_as_auto(
+    model_id: str, how: str
+) -> None:
+    provider = Scripted(
+        openai_refusal("top_p"), openai_refusal("tool_choice", "unsupported_value"), ChatCompletionsWire().handle
+    )
     transport = httpx.MockTransport(provider)
     model = create_openai_chat(
         model_id,
@@ -197,7 +259,7 @@ async def test_the_openai_route_drops_a_refused_parameter_and_sends_a_forced_cal
         http_client=httpx.Client(transport=transport),
         http_async_client=httpx.AsyncClient(transport=transport),
     )
-    await model.bind_tools([lookup], tool_choice="required").ainvoke("hi")
+    await call(model.bind_tools([lookup], tool_choice="required"), how, "hi")
 
     first, second, served = provider.bodies
     assert first["top_p"] == 0.5 and first["tool_choice"] == "required"
@@ -207,11 +269,11 @@ async def test_the_openai_route_drops_a_refused_parameter_and_sends_a_forced_cal
     assert known.refused_parameters == frozenset({"top_p"}) and known.forced_tool_choice is False
 
 
-async def test_the_openrouter_route_answers_an_upstream_refusal_it_relays(model_id: str) -> None:
-    wire = ChatCompletionsWire()
+@pytest.mark.parametrize("how", ("invoke", "ainvoke"))
+async def test_the_openrouter_route_answers_an_upstream_refusal_it_relays(model_id: str, how: str) -> None:
     raw = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": FORCED}})
     relayed = {"error": {"code": 400, "message": "Provider returned error", "metadata": {"raw": raw}}}
-    provider = Scripted(lambda _request: httpx.Response(400, json=relayed), wire.handle)
+    provider = Scripted(lambda _request: httpx.Response(400, json=relayed), ChatCompletionsWire().handle)
     transport = httpx.MockTransport(provider)
     sdk = openrouter.OpenRouter(
         api_key="sk-or-test",
@@ -220,12 +282,42 @@ async def test_the_openrouter_route_answers_an_upstream_refusal_it_relays(model_
     )
     model = create_openrouter_chat(model_id, "sk-or-test", max_retries=0, client=sdk)
 
-    await model.bind_tools([lookup], tool_choice="required").ainvoke("hi")
+    await call(model.bind_tools([lookup], tool_choice="required"), how, "hi")
 
     refused, served = provider.bodies
     assert refused["tool_choice"] == "required"
     assert served["tool_choice"] == "auto"
     assert request_facts("openrouter", model_id).forced_tool_choice is False
+
+
+async def test_one_caller_client_shared_by_two_endpoints_keeps_each_endpoint_s_facts(model_id: str) -> None:
+    """The flow reads the endpoint off each request, so a client two models share keys each request by its own."""
+    provider = Scripted(openai_refusal("seed"), ChatCompletionsWire().handle, ChatCompletionsWire().handle)
+    transport = httpx.MockTransport(provider)
+    sync, async_ = httpx.Client(transport=transport), httpx.AsyncClient(transport=transport)
+    first = create_openai_chat(
+        model_id, "k", base_url="https://one.example/v1", seed=1, http_client=sync, http_async_client=async_
+    )
+    second = create_openai_chat(
+        model_id, "k", base_url="https://two.example/v1", seed=1, http_client=sync, http_async_client=async_
+    )
+    await first.ainvoke("hi")
+    await second.ainvoke("hi")
+
+    assert "seed" in request_facts("openai@one.example", model_id).refused_parameters
+    assert provider.bodies[2]["seed"] == 1, "the second endpoint is sent what it was asked"
+    shared_learned_settings().forget("openai@one.example", model_id)
+
+
+def test_a_deployment_s_override_reaches_a_built_model_and_the_evals_client_alike(model_id: str) -> None:
+    """One reader of what is known: an override a host sets is what every client in the family reads."""
+    register_capability_override(model_id, CapabilityOverride(reasoning_disable=False, max_output_tokens=12345))
+
+    assert request_facts is family_request_facts, "threetears.models re-exports the one reader"
+    assert family_request_facts("anthropic", model_id).reasoning_disable is False
+    with pytest.raises(ValueError, match="cannot have thinking disabled"):
+        Model(model_id, provider="anthropic", api_key="k", effort="none", turn_recording="unused-turns.jsonl")
+    assert chat_anthropic(model_id).max_tokens == 12345, "a chat model built here reads the same override"
 
 
 # parity-with: threetears.models.price_lookup.HttpClient
@@ -269,8 +361,6 @@ async def test_a_host_loads_what_anthropic_publishes_and_every_model_reads_it(mo
     known = request_facts("anthropic", model_id)
     assert (known.max_output_tokens, known.reasoning_disable, known.reasoning_budget) == (128000, False, False)
     assert chat_anthropic(model_id).max_tokens == 128000
-    shared = family_request_facts("anthropic", model_id)
-    assert (shared.max_output_tokens, shared.reasoning_disable) == (128000, False), "what the evals client reads too"
 
 
 async def test_a_host_loads_what_openrouter_publishes(model_id: str) -> None:
@@ -299,67 +389,131 @@ async def test_a_provider_with_no_catalogue_says_so() -> None:
     assert not load.ok and load.failure is not None and "learned as they come" in load.failure
 
 
-async def test_an_openai_model_built_with_no_client_is_negotiated_too(model_id: str) -> None:
-    """The client the factory builds in LangChain's place carries the flow, as a caller's own does."""
-    error = {"message": "Unsupported parameter: 'seed'.", "param": "seed", "code": "unsupported_parameter", "type": "x"}
-    provider = Scripted(lambda _request: httpx.Response(400, json={"error": error}), ChatCompletionsWire().handle)
+@pytest.fixture
+def direct(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No proxy in the environment: the route LangChain applies its socket options on."""
+    for name in (*PROXY_VARIABLES, "OPENAI_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("urllib.request.getproxies", dict)
+    monkeypatch.delenv("LANGCHAIN_OPENAI_TCP_KEEPALIVE", raising=False)
+
+
+@pytest.mark.parametrize("how", ("invoke", "ainvoke"))
+async def test_an_openai_model_built_with_no_client_is_negotiated_too(direct: None, model_id: str, how: str) -> None:
+    """The clients LangChain's builders make for the factory carry the flow, as a caller's own does."""
+    provider = Scripted(openai_refusal("seed"), ChatCompletionsWire().handle)
     with serve_http_handler(provider) as base_url:
         model = create_openai_chat(model_id, "sk-test", base_url=f"{base_url}/v1", max_retries=0, seed=7)
-        await model.ainvoke("hi")
+        await call(model, how, "hi")
 
     refused, served = provider.bodies
     assert refused["seed"] == 7 and "seed" not in served
 
 
-#: LangChain's keepalive profile for its default OpenAI clients on Linux (langchain-openai 1.6): SO_KEEPALIVE, then
-#: TCP_KEEPIDLE 60 s, TCP_KEEPINTVL 10 s, TCP_KEEPCNT 3 and TCP_USER_TIMEOUT 120,000 ms.
-LINUX_KEEPALIVE: Final = [
-    (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
-    (socket.IPPROTO_TCP, 4, 60),
-    (socket.IPPROTO_TCP, 5, 10),
-    (socket.IPPROTO_TCP, 6, 3),
-    (socket.IPPROTO_TCP, 18, 120_000),
-]
+#: The TCP options a connection's socket is read for: SO_KEEPALIVE, and on Linux TCP_KEEPIDLE, TCP_KEEPINTVL,
+#: TCP_KEEPCNT and TCP_USER_TIMEOUT.
+SOCKET_OPTIONS: Final = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE)] + (
+    [(socket.IPPROTO_TCP, number) for number in (4, 5, 6, 18)] if sys.platform == "linux" else []
+)
 
 
-def built_transports(monkeypatch: pytest.MonkeyPatch, **settings: Any) -> list[dict[str, Any]]:
-    """The keyword arguments each transport of an OpenAI model built with no client was made with."""
-    made: list[dict[str, Any]] = []
-    for name in ("HTTPTransport", "AsyncHTTPTransport"):
-        real = getattr(httpx, name)
+class RecordingSocket(socket.socket):
+    """A connection's socket that keeps every option set on it, read after the connection is gone."""
 
-        def recording(*args: Any, _real: Any = real, **kwargs: Any) -> Any:
-            made.append(kwargs)
-            return _real(*args, **kwargs)
+    set_options: list[tuple[int, int, int]]
 
-        monkeypatch.setattr(httpx, name, recording)
-    create_openai_chat("gpt-test", "sk-test", base_url=f"https://{uuid4().hex}.example/v1", **settings)
-    return made
+    def setsockopt(self, level: int, option: int, value: Any, *rest: Any) -> None:  # noqa: ANN401 -- the stdlib's
+        self.set_options.append((level, option, value))
+        super().setsockopt(level, option, value, *rest)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="pins the Linux option numbers")
-def test_the_clients_built_in_langchain_s_place_carry_its_keepalive_socket_options(
-    monkeypatch: pytest.MonkeyPatch,
+def connection_options(monkeypatch: pytest.MonkeyPatch, model: BaseChatModel) -> list[tuple[int, int, int]]:
+    """The TCP options set on the socket ``model``'s request went out on, as the transport set them."""
+    opened: list[RecordingSocket] = []
+    real = socket.create_connection
+
+    def recording(*args: Any, **kwargs: Any) -> socket.socket:
+        plain = real(*args, **kwargs)
+        sock = RecordingSocket(plain.family, plain.type, plain.proto, fileno=plain.detach())
+        sock.set_options = []
+        opened.append(sock)
+        return sock
+
+    monkeypatch.setattr(socket, "create_connection", recording)
+    model.invoke("hi")
+    monkeypatch.setattr(socket, "create_connection", real)
+    assert opened, "the request opened a connection"
+    return [option for option in opened[-1].set_options if option[:2] in SOCKET_OPTIONS]
+
+
+def test_the_clients_built_for_langchain_carry_langchain_s_own_socket_options(
+    direct: None, monkeypatch: pytest.MonkeyPatch, model_id: str
 ) -> None:
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr("urllib.request.getproxies", dict)
-    monkeypatch.delenv("LANGCHAIN_OPENAI_TCP_KEEPALIVE", raising=False)
+    """Read off the sockets themselves: a model built here and a ChatOpenAI LangChain builds alone open the same."""
+    provider = Scripted(*(ChatCompletionsWire().handle for _ in range(4)))
+    with serve_http_handler(provider) as base_url:
+        url = f"{base_url}/v1"
+        ours = connection_options(monkeypatch, create_openai_chat(model_id, "k", base_url=url, max_retries=0))
+        langchain_s = connection_options(monkeypatch, ChatOpenAI(model=model_id, api_key=SecretStr("k"), base_url=url))
+        monkeypatch.setenv("LANGCHAIN_OPENAI_TCP_KEEPIDLE", "30")
+        tuned = connection_options(monkeypatch, create_openai_chat(model_id, "k", base_url=url, max_retries=0))
+        monkeypatch.setenv("LANGCHAIN_OPENAI_TCP_KEEPALIVE", "0")
+        off = connection_options(monkeypatch, create_openai_chat(model_id, "k", base_url=url, max_retries=0))
 
-    made = built_transports(monkeypatch)
-
-    assert [kwargs["socket_options"] for kwargs in made] == [LINUX_KEEPALIVE, LINUX_KEEPALIVE], "sync and async"
-    monkeypatch.setenv("LANGCHAIN_OPENAI_TCP_KEEPIDLE", "30")
-    assert built_transports(monkeypatch)[0]["socket_options"][1] == (socket.IPPROTO_TCP, 4, 30)
-    monkeypatch.setenv("LANGCHAIN_OPENAI_TCP_KEEPALIVE", "0")
-    assert built_transports(monkeypatch) == [], "turned off, the clients take httpx's own transport"
-    explicit = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
-    assert built_transports(monkeypatch, http_socket_options=explicit)[0]["socket_options"] == explicit
+    assert ours == langchain_s
+    assert ours[0] == (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    if sys.platform == "linux":
+        assert [value for _, _, value in ours[1:]] == [60, 10, 3, 120_000]
+        assert tuned[1][2] == 30
+    assert off == [], "turned off, no socket option is set"
 
 
-def test_a_proxy_in_the_environment_keeps_httpx_s_own_transport(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A custom transport turns httpx's proxy reading off, so with a proxy configured none is built, as LangChain."""
-    monkeypatch.delenv("LANGCHAIN_OPENAI_TCP_KEEPALIVE", raising=False)
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+@contextlib.contextmanager
+def serve_proxy(handler: Callable[[httpx.Request], httpx.Response]) -> Iterator[str]:
+    """An HTTP proxy on a loopback port: each request it relays is handed to ``handler`` with its absolute URL."""
 
-    assert built_transports(monkeypatch) == []
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 -- the stdlib's dispatch name
+            content = self.rfile.read(int(self.headers["content-length"]))
+            response = handler(httpx.Request("POST", self.path, headers=dict(self.headers.items()), content=content))
+            payload = response.read()
+            self.send_response(response.status_code)
+            self.send_header("content-type", response.headers.get("content-type", "application/json"))
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["openai_proxy", "OPENAI_PROXY"])
+@pytest.mark.parametrize("how", ("invoke", "ainvoke"))
+async def test_an_openai_model_behind_a_proxy_builds_and_is_negotiated(
+    direct: None, monkeypatch: pytest.MonkeyPatch, model_id: str, how: str, named: bool
+) -> None:
+    """A proxy (passed, or in the environment) builds a model as LangChain does, and its requests are negotiated."""
+    provider = Scripted(openai_refusal("seed"), ChatCompletionsWire().handle)
+    with serve_proxy(provider) as proxy:
+        settings: dict[str, Any] = {"openai_proxy": proxy} if named else {}
+        if not named:
+            monkeypatch.setenv("OPENAI_PROXY", proxy)
+        model = create_openai_chat(
+            model_id, "k", base_url="http://upstream.invalid/v1", max_retries=0, seed=7, **settings
+        )
+        await call(model, how, "hi")
+
+    refused, served = provider.bodies
+    assert str(provider.requests[0].url) == "http://upstream.invalid/v1/chat/completions", "it went through the proxy"
+    assert refused["seed"] == 7 and "seed" not in served
+    shared_learned_settings().forget("openai@upstream.invalid", model_id)

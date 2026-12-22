@@ -25,9 +25,7 @@ Temperature is not published, so ``accepts_temperature`` is never set here. ``ma
 "maximum value for the ``max_tokens`` parameter when using this model" (``anthropic.types.ModelInfo.max_tokens``),
 so it is the model's output cap.
 
-Each load also records the same facts in the family's request-facts store
-(:func:`threetears.interfaces.negotiation.publish_request_facts`, under ``anthropic``), which every chat model the
-family builds, and the evals client, read before a request.
+What a load records reaches every client in the family through :func:`threetears.models.request_facts`.
 
 Three failure classes, handled differently on purpose:
 
@@ -70,7 +68,6 @@ from types import MappingProxyType
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from threetears.interfaces.negotiation import SettingFacts, publish_request_facts
 from threetears.models.capabilities import (
     CapabilityOverride,
     get_published_capabilities,
@@ -295,25 +292,6 @@ def _output_cap(model: Mapping[str, Any]) -> int | None:
     return cap
 
 
-def _request_facts(facts: CapabilityOverride) -> SettingFacts:
-    """the published capability facts as the request facts the family's negotiation reads.
-
-    :param facts: the published facts
-    :ptype facts: CapabilityOverride
-    :return: the same facts, every one the provider did not publish unknown
-    :rtype: SettingFacts
-    """
-    efforts = facts.reasoning_efforts
-    return SettingFacts(
-        reasoning_efforts=tuple(efforts) if efforts is not None else None,
-        reasoning_budget=facts.reasoning_budget,
-        adaptive_reasoning=facts.adaptive_reasoning,
-        reasoning_disable=facts.reasoning_disable,
-        structured_output=facts.structured_output,
-        max_output_tokens=facts.max_output_tokens,
-    )
-
-
 async def _get_json(client: HttpClient, url: str) -> Any:
     """GET ``url`` and decode its JSON body; any transport, status or decode error propagates.
 
@@ -362,7 +340,6 @@ def _record(facts: Mapping[str, CapabilityOverride]) -> None:
     now = time.monotonic()
     for model_id, model_facts in facts.items():
         register_published_capabilities(model_id, model_facts)
-        publish_request_facts("anthropic", model_id, _request_facts(model_facts))
     global _LOADED_AT
     with _CACHE_LOCK:
         _LOADED_AT = MappingProxyType({**_LOADED_AT, **dict.fromkeys(facts, now)})

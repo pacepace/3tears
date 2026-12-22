@@ -47,8 +47,7 @@ def facts_from_router_catalogue(supported_parameters: Collection[str] | None) ->
     these as ``declared`` to
     :func:`~threetears.interfaces.negotiation.negotiate`, under its own registry's facts (:meth:`SettingFacts.over`).
 
-    Read the catalogue once, at a point the caller chooses (the shipped client reads it once per ``Catalogue``, at boot
-    or at its first call), and keep it: facts that change mid-run because another client happened to fetch the catalogue
+    Read the catalogue once, at a point the caller chooses (at boot, or at the first call), and keep it: facts that change mid-run because another client happened to fetch the catalogue
     make two calls of one run sent differently for no reason the run records.
 
     :param supported_parameters: The model's ``supported_parameters`` as the catalogue lists them, or ``None`` when the
