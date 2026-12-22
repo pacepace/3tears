@@ -1464,6 +1464,29 @@ async def test_a_cell_lost_beside_cells_regraded_over_stored_searches_does_not_s
     assert claim_definitions([lost]) == {_CRITERION: frozenset({today})}, "alone it reads the definition it records"
 
 
+async def test_a_web_step_lost_under_todays_definition_is_reported_lost_as_the_web_with_its_own_loss() -> None:
+    """The next re-grade takes a criterion again whose web step alone an earlier one lost: the report names the web
+    step and what lost it, never the criterion or its ground step, and never calls it redefined."""
+    again = _FakeWebJudge(script={"claim_web_verdict": [ConnectionError("the provider is unavailable"), _verdict()]})
+    host, earlier, _, _, today = await _checked_earlier(again)
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+    lost = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    lost_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    assert lost is not None and lost_trace is not None
+    assert lost.claim_failures == {} and lost.claim_tallies[_CRITERION].web_loss == "provider_error"
+    (claim,) = lost_trace.claim_grades[_CRITERION].claims
+    assert (claim.web, claim.web_cut) == ("lost", False), "a step that failed is no cut"
+
+    report = await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    assert report.claims_redefined == []
+    assert [(line.criterion, line.fingerprint, line.lost, line.loss) for line in report.claims_lost] == [
+        (_CRITERION, today, "web", "provider_error")
+    ]
+    graded = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert graded is not None and graded.claim_tallies[_CRITERION].web_loss is None, "graded again by the same route"
+
+
 async def test_a_claim_todays_grade_nominates_with_no_stored_check_reads_unchecked_and_is_counted_as_skipped() -> None:
     both = json.dumps(
         {
