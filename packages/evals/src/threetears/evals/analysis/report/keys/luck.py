@@ -14,11 +14,12 @@ an arm is within its margin, and, where no luck figure is held, which way it dec
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, FamilyComparison
-from threetears.evals.analysis.comparison_luck import comparison_luck
+from threetears.evals.analysis.comparison_luck import comparison_luck, luck_read
 from threetears.evals.analysis.report.keys.multiples import cost_multiple
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import (
@@ -215,25 +216,37 @@ def _cost_levels(bundle: AnalysisContextBundle, comparison: FamilyComparison) ->
 
 
 def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> ChangeLuck | None:
-    """The luck of an arm's change on the aspect's pass rate, in points as a campaign's reading states it: the pass
-    rate's comparison, whichever family of the bundle holds it (:func:`reading_luck`'s, for a page with no report input).
+    """The luck of an arm's change on the aspect's pass rate, in points as a campaign's reading states it
+    (:func:`reading_luck`'s, for a page with no report input).
+
+    It is read off the values the row's own reading is computed from (``floor_contrasts``), which the bundle carries
+    whatever its families compare: an eval graded on one check tests that check alone, so no family holds its pass rate.
 
     :param bundle: The aspect's evidence.
     :param control: The control's variant key.
     :param arm: The arm's.
-    :return: The luck; None where no comparison of the pass rate holds one, or two rigs each hold their own.
+    :return: The luck; None where the arms were not paired, the figure is withheld, or two rigs each hold their own.
     """
     held = [
-        comparison
-        for family in bundle.multiple_comparisons.stated_families()
-        for comparison in family.comparisons
-        if comparison.reading == "trial"
-        and (comparison.control.variant_key, comparison.contrast.variant_key) == (control, arm)
+        one
+        for one in bundle.floor_contrasts
+        if one.reading == "trial" and (one.control.variant_key, one.contrast.variant_key) == (control, arm)
     ]
-    luck = comparison_change(bundle, held[0]) if len(held) == 1 else None
-    if luck is None or luck.range is None:
-        return luck
-    return replace(luck, range=(luck.range[0] * 100.0, luck.range[1] * 100.0))
+    if len(held) != 1 or held[0].test != "paired":
+        return None
+    values = held[0].case_values
+    read = luck_read(values, held[0].case_observations or held[0].case_trials)
+    if read.get("luck") is None:
+        return None
+    up = math.fsum(values[1]) > math.fsum(values[0])
+    ends = read["luck_range"]
+    return ChangeLuck(
+        luck=float(read["luck"]),
+        better=up,
+        up=up,
+        range=None if ends is None else (ends[0] * 100.0, ends[1] * 100.0),
+        cases=read["baseline_n_cases"],
+    )
 
 
 def _own_figure(report_input: ReportInput, contrast: Contrast, arm: str) -> tuple[float, int | None] | None:

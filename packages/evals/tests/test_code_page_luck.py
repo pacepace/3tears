@@ -88,7 +88,7 @@ def test_no_part_of_an_aspect_page_prints_a_retired_wording(held: bool) -> None:
         build_code_only_report(aspect if held else _unpaired(aspect), assembled_at="2026-10-31T00:00:00+00:00")
     )
     assert RETIRED_UNDECIDED.search(page) is None
-    assert ("luck alone would do this" in page) is held
+    assert (HOW_TO_READ_LUCK in page) is held
 
 
 def test_the_line_that_explains_luck_stands_once_on_the_first_screen() -> None:
@@ -119,10 +119,11 @@ def test_a_row_draws_its_likely_range_and_a_margin_the_stricter_interval() -> No
         for one in family.comparisons
     }
     ranged = 0
+    # A measure stored with no value case by case draws the engine's range, which the next test holds.
     drawn = [
         cell
         for row in _table(report, "comparisons").rows
-        if (cell := row["change"]).low is not None and cell.high is not None
+        if row["luck"].value != LUCK_UNKNOWN and (cell := row["change"]).low is not None and cell.high is not None
     ]
     for cell in drawn:
         if cell.margin is None:
@@ -148,11 +149,15 @@ def test_a_comparison_with_no_figure_says_so_and_keeps_the_engine_s_range() -> N
     stripped = bare.model_copy(update={"test": "welch", "case_values": None, "paired_values": None})
     held = [stripped if at == index else one for at, one in enumerate(family.comparisons)]
     changed = comparisons.model_copy(update={"families": [family.model_copy(update={"comparisons": held}), *others]})
-    bundle = aspect.model_copy(update={"multiple_comparisons": changed, "floor_contrasts": []})
-    rows = _table(build_code_only_report(bundle, assembled_at="2026-10-31T00:00:00+00:00"), "comparisons").rows
-    (row,) = [row for row in rows if row["luck"].value == LUCK_UNKNOWN]
+    bundle = aspect.model_copy(update={"multiple_comparisons": changed})
+    whole, rows = (
+        _table(build_code_only_report(one, assembled_at="2026-10-31T00:00:00+00:00"), "comparisons").rows
+        for one in (aspect, bundle)
+    )
+    (row,) = [now for was, now in zip(whole, rows, strict=True) if was["luck"].value != now["luck"].value]
+    assert row["luck"].value == LUCK_UNKNOWN
     assert re.match(r"undecided \(\S+ to \S+", str(row["verdict"].value)), row["verdict"].value
-    assert row["range"].value is None and row["change"].low is None or bare.equivalence_margin is not None
+    assert row["range"].value is None and (row["change"].low, row["change"].high) == pytest.approx(bare.interval)
 
 
 def test_the_engine_s_decisions_are_the_bundle_s_whatever_the_words_say() -> None:

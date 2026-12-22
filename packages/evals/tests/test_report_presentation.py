@@ -363,10 +363,16 @@ async def test_a_money_interval_reads_its_ends_on_its_means_ruler() -> None:
 async def test_a_money_contrasts_interval_reads_in_its_changes_form() -> None:
     """A cost contrast's change and its interval's ends are one set, in one form: never $0.51 beside [$0.4107,
     $0.606]. The change carries its sign, as every change does (visual pass, chunk V5), and so does each end of its
-    interval, in the one form an interval prints in."""
+    interval, in the one form an interval prints in: the likely range in the change's own row, and the stricter test's
+    in its statistics."""
     pages = await _money_pages()
-    assert "| +$0.47 | +$0.35 to +$0.60 |" in pages["contrast"]
-    assert "| +$0.00047 | +$0.00035 to +$0.00060 |" in pages["contrast under a cent per 1,000"]
+    for page, change, likely, strict in (
+        ("contrast", "+$0.47", "+$0.39 to +$0.56", "+$0.35 to +$0.60"),
+        ("contrast under a cent per 1,000", "+$0.00047", "+$0.00039 to +$0.00056", "+$0.00035 to +$0.00060"),
+    ):
+        lines = pages[page].splitlines()
+        assert any(f"| {change} |" in line and f"| {likely} |" in line for line in lines)
+        assert any(f"| {strict} |" in line for line in lines)
 
 
 async def test_a_partly_priced_total_says_so_in_its_own_row() -> None:
