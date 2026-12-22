@@ -41,11 +41,13 @@ the server as inline SVG.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.chart_levels import levels_said
+from threetears.evals.analysis.report.doc_page.appendix import first_arm, pass_rules, result_tables
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
     DocCheck,
@@ -59,7 +61,6 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocNext,
     DocOmitted,
     DocPage,
-    DocTerm,
     caveat_parts,
     caveats_line,
     draft_line,
@@ -98,6 +99,8 @@ from threetears.evals.analysis.report.parts.appendix_words import (
     FINDINGS_SAID,
     METHOD_SAID,
     OMITTED_SAID,
+    PASS_RULE_HEADER,
+    PASS_RULE_TITLE,
     counted,
 )
 from threetears.evals.analysis.report.parts.full_results import LaidTable, laid_out
@@ -317,14 +320,28 @@ def _fold(part: str, title: str, said: str, body: str, *, anchor: str = "") -> s
 
 
 def _laid(part: str, laid: LaidTable, *, lead: str = "") -> str:
-    """A table laid out in its fold: how to read it, then each part's heading, lines and rows."""
+    """A table laid out in its fold: how to read it, then each part's headings, lines and rows, a part that is a fold
+    of its own closed inside it."""
     body = [f'<p class="cap">{_said(line)}</p>' for line in (*([lead] if lead else []), *laid.lead)]
+    group = ""
     for one in laid.parts:
-        body += [f"<h4>{_said(one.heading)}</h4>"] if one.heading else []
-        body += [f'<p class="cap">{_said(line)}</p>' for line in one.lead]
+        if one.group and one.group != group:
+            body.append(f"<h4>{_said(one.group)}</h4>")
+        group = one.group
+        level = "h5" if one.group else "h4"
+        lines = [f'<p class="cap">{_said(line)}</p>' for line in one.lead]
         if one.table is not None:
-            body.append(f'<div class="table-block" data-table="{escape(laid.name)}">{grid_html(one.table)}</div>')
-        body += [f'<p class="cap gathered">{_said(line)}</p>' for line in one.notes]
+            lines.append(f'<div class="table-block" data-table="{escape(laid.name)}">{grid_html(one.table)}</div>')
+        lines += [f'<p class="cap gathered">{_said(line)}</p>' for line in one.notes]
+        if one.fold:
+            body.append(
+                f'<details class="record inner"><summary><{level}>{_said(one.heading)}</{level}> '
+                f'<span class="said">{_said(one.fold)}</span></summary><div class="record-body">{"".join(lines)}</div>'
+                "</details>"
+            )
+        else:
+            body += [f"<{level}>{_said(one.heading)}</{level}>"] if one.heading else []
+            body += lines
     return _fold(part, laid.title, laid.said, "".join(body))
 
 
@@ -338,12 +355,31 @@ def _omitted(omitted: Sequence[DocOmitted]) -> str:
     return _fold("omitted", OMITTED_TITLE, said, f'<dl class="method">{terms}</dl>')
 
 
-def _method(method: Sequence[DocTerm]) -> str:
+def _method(page: DocPage) -> str:
+    """The method's terms, opened by what a pass is on each aspect, in words, each check in it linked to its rule."""
     terms = "".join(
-        f"<dt>{_prose(item.term)}</dt><dd>{_prose(item.text)}{_caveats(item.caveats)}</dd>" for item in method
+        f"<dt>{_prose(item.term)}</dt><dd>{_prose(item.text)}{_caveats(item.caveats)}</dd>" for item in page.method
     )
-    said = METHOD_SAID.format(count=counted(len(method), "note"))
-    return _fold("method", METHOD_TITLE, said, f'<dl class="method">{terms}</dl>')
+    rules = pass_rules(page)
+    if rules is not None:
+        several = len(rules.rows) > 1
+        said = "".join(
+            f"<p>{f'<b>{_said(row["aspect"].text)}.</b> ' if several else ''}"
+            f"{escape(PASS_RULE_HEADER)} {_checks_linked(row['rule'].text, page.checks)}</p>"
+            for row in rules.rows
+        )
+        terms = f'<dt>{escape(PASS_RULE_TITLE)}</dt><dd class="rules">{said}</dd>{terms}'
+    notes = METHOD_SAID.format(count=counted(len(page.method) + (rules is not None), "note"))
+    return _fold("method", METHOD_TITLE, notes, f'<dl class="method">{terms}</dl>')
+
+
+def _checks_linked(text: str, checks: Sequence[DocCheck]) -> str:
+    """A line of code's with each goal check it names linked to that check's rule."""
+    links = {escape(check.name): check_anchor(check.name) for check in checks}
+    if not links:
+        return _said(text)
+    names = re.compile("|".join(re.escape(name) for name in sorted(links, key=len, reverse=True)))
+    return held_whole(names.sub(lambda found: f'<a href="#{links[found[0]]}">{found[0]}</a>', escape(text)))
 
 
 def _checks(checks: Sequence[DocCheck]) -> str:
@@ -354,7 +390,7 @@ def _checks(checks: Sequence[DocCheck]) -> str:
         f"<dd>{check_definition([(check.expression, None)], span=lambda said: f'<code>{escape(said)}</code>')}</dd>"
         for check in checks
     )
-    said = CHECKS_SAID.format(count=counted(len(checks), "goal check"))
+    said = CHECKS_SAID.format(count=counted(len(checks), "check"))
     return _fold("checks", CHECKS_TITLE, said, f'<dl class="method">{terms}</dl>')
 
 
@@ -377,9 +413,9 @@ def _appendix(page: DocPage) -> list[str]:
     return [
         f'<div class="part" data-part="appendix"><h2>{escape(APPENDIX_TITLE)}</h2></div>',
         _arms_key(page.arms_key),
-        *(_laid(table.name, laid_out(table)) for table in page.full_results),
+        *(_laid(table.name, laid_out(table, first=first_arm(page))) for table in result_tables(page)),
         *([_omitted(page.omitted)] if page.omitted else []),
-        _method(page.method),
+        _method(page),
         *([_checks(page.checks)] if page.checks else []),
         *([_findings(page.findings)] if page.findings else []),
         *([f'<p class="cap" data-part="made">{_said(page.made)}</p>'] if page.made else []),

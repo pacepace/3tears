@@ -220,7 +220,7 @@ ARMS_TAKEAWAY = "Each arm's full configuration, once. Tables and charts name an 
 #: second part, where the input holds tasks.
 FULL_RESULTS_TITLES: dict[str, str] = {
     "arms_by_measure": "Every arm by measure",
-    "contrasts": "Every corrected comparison",
+    "contrasts": "The comparisons the question was decided on",
     "strata": "Every stratum",
     "tasks": "Every task",
     "gate_matrix_full": "Every gate, wherever it is read",

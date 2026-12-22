@@ -414,7 +414,8 @@ def test_the_findings_left_open_and_the_made_line_close_the_appendix_in_every_fo
 def _fold(written: str, part: str) -> str:
     """One closed fold of the appendix, whole."""
     start = written.index(f'<details class="record" data-part="{part}">')
-    return written[start : written.index("</div></details>", start)]
+    after = written.find('<details class="record" data-part="', start + 1)
+    return written[start : after if after > 0 else len(written)]
 
 
 def test_the_appendix_opens_as_a_list_of_closed_folds_and_a_link_s_target_sits_inside_its_own() -> None:
@@ -428,14 +429,14 @@ def test_the_appendix_opens_as_a_list_of_closed_folds_and_a_link_s_target_sits_i
     )
     assert parts == [
         "arms",
-        *(table.name for table in page.full_results),
-        "omitted",
+        *(table.name for table in page.full_results if table.name != "pass_rules"),
+        *(["omitted"] if page.omitted else []),
         "method",
         *(["checks"] if page.checks else []),
         "findings",
     ]
     assert "<details open" not in appendix and "<section" not in appendix
-    assert not re.search(r'<details class="record"[^>]* id=', appendix)
+    assert not re.search(r'<details class="record[^>]* id=', appendix)
     for check in page.checks:
         assert f'id="{check_anchor(check.name)}"' in _fold(written, "checks")
 

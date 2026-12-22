@@ -78,7 +78,7 @@ from threetears.evals.analysis.quantities import MONEY, POINTS
 from threetears.evals.analysis.report.charts import ChartReference, KitChart, LegendItem, ScatterPoint
 from threetears.evals.analysis.report.cost_unit import REPLIES, per_noun
 from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.names import input_check_name, reader_name
+from threetears.evals.analysis.report.keys.names import input_check_name, reader_name, known_capitals
 from threetears.evals.analysis.report.keys.resolve import figure_unit, held_kind, resolve
 from threetears.evals.analysis.report.parts.look import PageLook, Quantity, quantity, series_token
 from threetears.evals.analysis.report.words import label_case
@@ -356,7 +356,8 @@ def _reader_name(report_input: ReportInput, key: str, *, kind: str | None) -> st
             return check
         return measure_name(key) if label is None else label
     if key in report_input.judged:
-        return judged_name(key, report_input.judged[key].label)
+        label = report_input.judged[key].label
+        return label or known_capitals(judged_name(key), report_input)
     return measure_name(key)
 
 

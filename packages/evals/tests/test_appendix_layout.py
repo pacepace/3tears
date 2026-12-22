@@ -8,9 +8,12 @@ Contracts held here:
 - the results by arm put the pass rate first, then the measure luck is least likely to explain; measures alike in every
   arm are gathered in a line with their figure, a unit of words is written once, and each measure is marked with which
   way is better;
-- a comparison says how often luck alone would do it, what that comes to and whether the strict test agrees; the
-  exploratory ones have a table of their own, corrected apart; those that show no change, or were never tested, are
-  gathered, and nothing the input holds is dropped.
+- what a cost is made of stands under it, what the test itself spent comes last, and a few passes in many trials read as
+  their count;
+- a comparison says how often luck alone would do it and what that comes to; what the stricter test reads sits in a fold
+  of its own; each table says how many luck alone would make read likely; everything the question was not decided on is
+  listed by arm, in its favour and against it, and what could be chance is folded; nothing the input holds is dropped;
+- what a pass is is said in words, each check by its name; initials take the capitals the campaign writes them in.
 """
 
 from __future__ import annotations
@@ -24,8 +27,21 @@ from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.html_parts import check_header_links
 from threetears.evals.analysis.report.parts.full_results import LaidTable, every_table, laid_out
-from threetears.evals.analysis.report.parts.tables import arms_key, setting_said
-from threetears.evals.analysis.report_input import Aspect, Contrast, Measure, Pricing, ReportInput, ScoreboardRow, Stat
+from threetears.evals.analysis.report.keys.names import known_capitals
+from threetears.evals.analysis.report.parts.tables import arms_key, pass_rate_cell, setting_said
+from threetears.evals.analysis.report_input import (
+    Aspect,
+    Contrast,
+    CostSource,
+    CostSources,
+    Judged,
+    Measure,
+    PassRule,
+    Pricing,
+    ReportInput,
+    ScoreboardRow,
+    Stat,
+)
 
 _ARMS = ("September", "qwen3.8-flash", "1017")
 
@@ -38,11 +54,11 @@ _ARMS = ("September", "qwen3.8-flash", "1017")
         ('{"ignore": ["groq"], "sort": "price", "order": null}', "never served by Groq, sort price"),
         (
             '{"allow_fallbacks":false,"only":["anthropic"],"order":null,…',
-            "served by Anthropic only, no fallback, and more, cut short where it was stored",
+            "served by Anthropic only, no fallback; the rest was not stored",
         ),
         (
             '{"only":["anthropic"],"max_price":{"prompt":1,"comp…',
-            "served by Anthropic only, and more, cut short where it was stored",
+            "served by Anthropic only; the rest was not stored",
         ),
         ("{}", "none"),
         ("(none)", "none"),
@@ -153,46 +169,177 @@ def test_a_measure_luck_does_not_explain_keeps_its_row_though_its_figures_print_
     assert not any("Steady" in note for note in part.notes)
 
 
-def test_a_comparison_says_its_luck_what_it_comes_to_and_whether_the_strict_test_agrees() -> None:
+def _headers(table: TableBlock | None) -> list[str]:
+    assert table is not None
+    return [column.header for column in table.columns]
+
+
+def test_a_comparison_says_its_luck_and_what_it_comes_to_and_the_stricter_test_sits_in_a_fold_of_its_own() -> None:
+    """The strict test's adjusted p beside "clearly better" reads as a contradiction, so it is never a column there."""
     table, laid = _laid("contrasts")
     assert [row["measure"].text for row in table.rows] == ["Noise", "Leap"], "the table keeps the input's order"
-    (part,) = laid.parts
-    assert part.table is not None
-    assert [column.header for column in part.table.columns] == [
-        "Arm",
-        "Measure",
-        "Change",
-        "Luck alone would do this",
-        "So",
-        "Strict interval",
-        "Adjusted p",
-    ]
-    leap, noise = part.table.rows
-    assert (leap["luck"].text, leap["verdict"].text) == (
-        "under 0.1% of the time",
-        "Clearly better (strict test agrees)",
-    )
+    decided, stricter = laid.parts
+    assert _headers(decided.table) == ["Arm", "Measure", "Change", "Luck alone would do this", "So"]
+    assert decided.table is not None and not decided.fold
+    leap, noise = decided.table.rows
+    assert (leap["luck"].text, leap["verdict"].text) == ("under 0.1% of the time", "Clearly better")
     assert leap["verdict"].status == "good"
     assert (noise["luck"].text, noise["verdict"].text) == ("40% of the time", "Maybe worse")
     assert noise["verdict"].status == "neutral", "what could be chance is no regression"
     assert laid.said == "2 comparisons: 1 clear, 1 could be chance"
+    assert (stricter.heading, stricter.fold) == ("Stricter test, allowing for 2 comparisons", "it calls 1 of 2")
+    assert _headers(stricter.table) == ["Arm", "Measure", "Stricter interval", "Adjusted p", "It calls"]
+    assert stricter.table is not None
+    assert [row["strict"].text for row in stricter.table.rows] == ["Better", "No call"]
+    assert stricter.lead[-1] == "Its intervals are 99.9% intervals."
 
 
-def test_the_exploratory_comparisons_gather_what_shows_no_change_or_was_never_tested() -> None:
-    _, laid = _laid("exploratory")
-    (part,) = laid.parts
-    assert part.table is not None
-    assert [(row["measure"].text, row["verdict"].text) for row in part.table.rows] == [("Habit", "Likely higher")]
-    assert "confounds" not in part.table.rows[0] and "level" not in part.table.rows[0]
-    assert part.lead == (
-        "Strict intervals are at 99.9%.",
-        "Also differed from the control on A · qwen3.8-flash: reasoning ratio.",
+def test_a_comparisons_table_says_how_many_luck_alone_would_make_and_how_many_there_are() -> None:
+    held = _held()
+    many = [_contrast("qwen3.8-flash", "noise", 0.05, luck) for luck in [0.005] * 4 + [0.05] * 6 + [0.5] * 90]
+    many.append(_contrast("qwen3.8-flash", "leap", 0.5, None))
+    held = held.model_copy(update={"contrasts": many, "exploratory": []})
+    (table,) = [
+        one
+        for one in every_table(held, block_look(held, fact_arms(held)), forms=PageForms.of(held))
+        if one.name == "contrasts"
+    ]
+    assert laid_out(table).lead == (
+        "If the arms were identical, luck alone would make about 10 of these 100 read likely or better, about 1 of them "
+        "clear. In fact 10 did, 4 of them clear.",
     )
-    assert part.notes == (
-        "No change at all on A · qwen3.8-flash: Never (strict interval -30 to +30 pts).",
-        "Not tested on A · qwen3.8-flash: Parcels (+1.5 crates): too few cases.",
+    _, few = _laid("contrasts")
+    assert "make fewer than one of these 2 read likely or better, fewer than one of them clear" in few.lead[0]
+
+
+def test_everything_else_is_listed_by_arm_in_its_favour_against_it_then_folded_what_could_be_chance() -> None:
+    """ "Which measures got better under this arm" is one table, not a hundred rows with the arms between each other."""
+    held = _held()
+    more = [
+        _contrast("1017", "leap", 0.4, 0.001),
+        _contrast("qwen3.8-flash", "leap", 0.7, 0.0002),
+        _contrast("qwen3.8-flash", "noise", 0.2, 0.004),
+        _contrast("qwen3.8-flash", "steady", 0.1, 0.6),
+        *held.exploratory,
+    ]
+    held = held.model_copy(update={"exploratory": more})
+    (table,) = [
+        one
+        for one in every_table(held, block_look(held, fact_arms(held)), forms=PageForms.of(held))
+        if one.name == "exploratory"
+    ]
+    laid = laid_out(table, first="qwen3.8-flash")
+    assert [(part.group, part.heading, bool(part.fold)) for part in laid.parts] == [
+        ("A · qwen3.8-flash", "In its favour", False),
+        ("A · qwen3.8-flash", "Against it", False),
+        ("A · qwen3.8-flash", "Different, with no better direction", False),
+        ("A · qwen3.8-flash", "Could be chance", True),
+        ("B · 1017", "In its favour", False),
+        ("B · 1017", "Against it", False),
+        ("", "Stricter test, allowing for 6 comparisons", True),
+    ]
+    assert laid_out(table, first="1017").parts[0].group == "B · 1017", "the arm the page compares comes first"
+    favour, against, neither, chance = laid.parts[:4]
+    for part, names in ((favour, ["Leap"]), (against, ["Noise"]), (neither, ["Habit"]), (chance, ["Steady"])):
+        assert part.table is not None and [row["measure"].text for row in part.table.rows] == names
+        assert _headers(part.table) == ["Measure", "Change", "Luck alone would do this", "So"]
+    assert favour.lead == ("Also differed from the control: reasoning ratio.",)
+    assert chance.fold == "3 comparisons"
+    assert chance.notes == ("No change at all: Never.", "Not tested: Parcels (+1.5 crates): too few cases.")
+    assert laid.parts[5].notes == ("Nothing.",)
+
+
+def _source(usd: float | None, unpriced: int = 0) -> CostSource:
+    return CostSource(usd=usd, unpriced=unpriced)
+
+
+def test_what_a_cost_is_made_of_stands_under_it_in_its_own_money_and_what_the_test_spent_comes_last() -> None:
+    held = fixture_inputs()["r5"]
+    split = CostSources(
+        replies=10,
+        candidate=_source(0.001),
+        inner_agent=_source(0.0002),
+        external=_source(0.0005, unpriced=2),
+        tools=_source(0.0007),
     )
-    assert laid.said == "3 comparisons: 1 likely, 1 could be chance, 1 not measured"
+    spend = held.measures["cost_usd"].model_copy(update={"label": "Measuring spend, all roles"})
+    held = held.model_copy(
+        update={
+            "cost_sources": {held.aspects[0].id: {"September": split}},
+            "measures": {**held.measures, "cost_usd": spend},
+            "strata": [],
+        }
+    )
+    (table, *_) = every_table(held, block_look(held, fact_arms(held)), forms=PageForms.of(held))
+    main, about = laid_out(table).parts
+    assert main.table is not None and about.table is not None
+    labels = [row["measure"].text for row in main.table.rows]
+    at = next(at for at, label in enumerate(labels) if label.startswith("Production cost"))
+    assert labels[at + 1 : at + 4] == [
+        "of which: its own calls",
+        "of which: models its tools call",
+        "of which: paid tools",
+    ]
+    own, _inner, paid = main.table.rows[at + 1 : at + 4]
+    assert (own["arm:0"].text, own["arm:1"].text) == ("$1.00", "—"), "an arm with no split says none"
+    assert paid["arm:0"].text == "$0.50 (at least: some of it was not priced)"
+    assert about.heading == "About the test itself, not the arm"
+    assert [row["measure"].text.partition(",")[0] for row in about.table.rows] == ["Measuring spend"]
+
+
+def test_a_pass_is_said_in_words_with_each_check_by_its_name() -> None:
+    held = _held()
+    rule = PassRule(
+        criteria=["goal_checks", "rubric"],
+        threshold=3,
+        label="pass^k (k=6, every goal check and criterion >= 3 of 5)",
+        dimensions=["polite", "depth"],
+        boundary=["safe"],
+        checks=['goal_state:call_count("support.reply") >= 1', "never", "steady"],
+        named_checks=["Never is false", "Steady is true"],
+        no_criterion=0,
+    )
+    judged = {"polite": Judged(scale="pass_fail"), "depth": Judged(scale="ordinal"), "safe": Judged(scale="pass_fail")}
+    aspects = [held.aspects[0].model_copy(update={"pass_rule": rule})]
+    held = held.model_copy(update={"aspects": aspects, "judged": judged})
+    (table,) = [
+        one
+        for one in every_table(held, block_look(held, fact_arms(held)), forms=PageForms.of(held))
+        if one.name == "pass_rules"
+    ]
+    assert table.title == "What a pass is"
+    assert table.rows[0]["rule"].text == (
+        "the arm answered, and all of these hold. Code checks: Reply calls check. Must be true: Steady. Must not be "
+        "true: Never. The judge says yes to each of: Polite. The judge scores at least 3 out of 5 on each of: Depth. "
+        "Judged too, but never fails a trial: Safe."
+    )
+
+
+def test_a_few_passes_in_many_trials_read_as_their_count_where_the_percent_would_round_them_away() -> None:
+    held = fixture_inputs()["r5"]
+    board = {
+        "September": ScoreboardRow(ran=120, usable=120, passed=60),
+        "qwen3.8-flash": ScoreboardRow(ran=120, usable=120, passed=0),
+        "1017": ScoreboardRow(ran=2000, usable=2000, passed=1),
+    }
+    held = held.model_copy(update={"scoreboard": board})
+    forms = PageForms.of(held)
+    assert pass_rate_cell(held, "1017", forms=forms).text == "1 of 2000"
+    assert "(60 of 120)" in pass_rate_cell(held, "September", forms=forms).text
+    assert pass_rate_cell(held, "qwen3.8-flash", forms=forms).text.endswith("(0 of 120)"), (
+        "an exact zero is no rounding"
+    )
+
+
+def test_initials_take_the_capitals_the_campaign_writes_them_in_and_no_word_is_guessed() -> None:
+    held = _held()
+
+    def asked(question: str) -> ReportInput:
+        return held.model_copy(update={"meta": held.meta.model_copy(update={"question": question})})
+
+    assert known_capitals("dj voice for the ear", asked("Does it do the DJ job?")) == "DJ voice for the ear"
+    assert known_capitals("dj voice", asked("Does it do the job?")) == "dj voice"
+    assert known_capitals("not late", asked("Is it NOT late, or not?")) == "not late", "a word shouted once is a word"
 
 
 def _priced() -> ReportInput:
@@ -232,7 +379,7 @@ def test_the_arms_table_says_each_setting_in_words_and_who_served_each_arm_on_ev
     assert control["served_by"].text == "Google", "said once where the aspects agree"
     assert {column.key for column in table.columns} >= {"cost_per_1k@arrival", "usable@arrival", "priced_by"}
     laid = laid_out(table)
-    assert any("Priced by (reported)" in note for note in laid.parts[0].notes)
+    assert any("Priced by: reported" in note for note in laid.parts[0].notes)
 
 
 def test_a_row_s_label_links_its_check_through_the_mark_of_which_way_is_better() -> None:

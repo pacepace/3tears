@@ -400,5 +400,11 @@ details.record>summary:hover h3{color:var(--accent)}
 .record-body>h4{margin-top:.75rem}
 .record-body>.cap{font-size:var(--t-sm);color:var(--muted);max-width:var(--col)}
 .record-body>.cap.gathered{color:var(--ink-2)}
+details.record.inner{border-bottom:0;border-left:2px solid var(--line);padding-left:.75rem}
+details.record.inner>summary{padding-block:.35rem}
+details.record.inner>summary>:is(h4,h5){display:inline}
+details.record.inner>.record-body{padding-block:.25rem .5rem}
+.record-body>h4:not(:first-child){margin-top:1.25rem}
+.method .rules{display:grid;gap:.5rem}
 @media (max-width:700px){details.record>summary>.said{display:block;margin-left:1em}}
 @media print{details.record::details-content{content-visibility:visible;block-size:auto}}

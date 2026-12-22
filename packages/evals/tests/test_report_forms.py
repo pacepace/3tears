@@ -1019,9 +1019,9 @@ _RowMeasures = Mapping[tuple[str, int] | tuple[str, int, str], tuple[str, str]]
 _RowMeasureMap = dict[tuple[str, int] | tuple[str, int, str], tuple[str, str]]
 
 
-#: A column whose percent is no measure's figure: how often luck alone would give a comparison's gap, which
-#: ``luck_words`` alone spells.
-_LUCK_COLUMN = "luck"
+#: The columns whose percent is no measure's figure: how often luck alone would give a comparison's gap, which
+#: ``luck_words`` alone spells, and the share of an arm's output spent reasoning, a fact of the arm.
+_NO_MEASURE_COLUMNS = frozenset({"luck", "reasoning"})
 
 
 def _unheld(
@@ -1067,7 +1067,7 @@ def _unheld(
         for at, row in enumerate(table.rows):
             for key, cell in row.items():
                 printing = _printing(cell, key in bare)
-                if printing is None or key == _LUCK_COLUMN:
+                if printing is None or key in _NO_MEASURE_COLUMNS:
                     continue
                 own = (measures or {}).get((table.name, at, key)) or (measures or {}).get((table.name, at))
                 checked += 1
