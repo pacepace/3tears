@@ -369,7 +369,10 @@ cell's mean, a bar fails the unchanged incumbent half the time. The engine reads
 the threshold less the measure's materiality threshold: cleared when the whole interval is on the good side,
 missed when it is wholly on the bad side, undecided when it straddles. It seeds the threshold at the
 incumbent's mean moved √2 − 1 of the way to its interval's permissive end, which makes a miss of an
-unchanged incumbent measured on as many cases a one-sided test at the interval's 2.5%. On a handful of
+unchanged incumbent measured on as many cases a one-sided test at the interval's 2.5%. A spend or a time states a
+wider interval, read on the log scale as well, whose upper end on a few skewed cases is many times the mean; its seed
+moves toward the end of the clustered t interval instead, with the bar still read on the wider one, and the 2.5% is
+not established for it. On a handful of
 cases most verdicts are undecided, and that is the finding: the bank cannot tell.
 *Evidence:* seeded simulation (`tests/test_sim_bars_and_change.py`), σ = 1, one observation per case, no margin, 2026-10: the mean rule missed an unchanged incumbent 49–50% of the time at n = 3, 6 and 15. The three-way rule missed it 1.3%, 2.0% and 2.2% of the time and cleared it 21%, 19% and 21%; a candidate 1.6σ worse was cleared 1.6%, 0.05% and 0% of the time and missed 15%, 60% and 98%.
 

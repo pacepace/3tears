@@ -32,7 +32,7 @@ from threetears.evals.kernel import NotFoundError, ValidationFailedError
 from threetears.evals.schema import EvalResult, EvalRun, RubricScale, RubricScore
 from threetears.evals.kernel import MetricDescriptor
 from threetears.evals.kernel.host import EvalHost, MeasureRegistry
-from threetears.evals.analysis.stats import bar_seed
+from threetears.evals.analysis.stats import bar_seed, mean_interval
 from threetears.evals.kernel.analysis_measures import BarVerdict
 from threetears.evals.kernel.host.bars import Bar, BarProposal, BarRegistrationError, BarRegistry
 from packages.evals.tests.factories import memory_storage, make_campaign
@@ -99,6 +99,24 @@ def _host(
 def _measures(*extra: MetricDescriptor) -> MeasureRegistry:
     """The toy host's measures plus ``extra``."""
     return MeasureRegistry((*TOYHOST_MEASURES, *extra), families=(TOYHOST_EXTRACTION_FAMILY,))
+
+
+def _review_spend() -> MetricDescriptor:
+    """A host spend: lower is better, never below zero, so the interval on its mean is the skewed one."""
+    return MetricDescriptor.model_validate(
+        {
+            "name": "review_spend",
+            "reader_name": "Review spend",
+            "data_type": "numeric",
+            "family": TOYHOST_EXTRACTION_FAMILY.name,
+            "transferability_class": "mechanical",
+            "attribution_scope": "subsystem",
+            "description": "What the review of one extraction cost.",
+            "higher_is_better": False,
+            "unit": "usd",
+            "nonnegative": True,
+        }
+    )
 
 
 def _directionless(name: str, data_type: str | None, *, diagnostic: bool = False) -> MetricDescriptor:
@@ -218,22 +236,7 @@ class TestWhatAProposalReads:
             for result in results
             if result.test_case_id in four
         ]
-        spend = MetricDescriptor.model_validate(
-            {
-                "name": "review_spend",
-                "reader_name": "Review spend",
-                "data_type": "numeric",
-                "family": TOYHOST_EXTRACTION_FAMILY.name,
-                "transferability_class": "mechanical",
-                "attribution_scope": "subsystem",
-                "description": "What the review of one extraction cost.",
-                "higher_is_better": False,
-                "unit": "usd",
-                "nonnegative": True,
-            }
-        )
-
-        result = _proposals(_host([(run, kept)], extra_measures=[spend]))
+        result = _proposals(_host([(run, kept)], extra_measures=[_review_spend()]))
 
         assert len(kept) > 4, "several observations of each case"
         assert result.not_proposed["review_spend"] == (
@@ -241,6 +244,38 @@ class TestWhatAProposalReads:
             "nothing would account for the seed's own error"
         )
         assert "field_accuracy" in {proposal.bar.measure for proposal in result.proposals}
+
+    def test_a_spend_is_seeded_from_the_t_interval_not_the_wider_skewed_one(self) -> None:
+        """The interval a skewed spend states reaches many times its mean, so a seed moved toward that end is a bar
+        no regression breaks. The seed moves toward the clustered t interval's end and the rationale says which."""
+        run, results = _measured(256, field_accuracy=0.95)
+        five = sorted({result.test_case_id for result in results})[:5]
+        dear = {five[4]: 2.0}
+        kept = [
+            result.model_copy(
+                update={
+                    "host_measures": {**result.host_measures, "review_spend": dear.get(result.test_case_id, 0.002)}
+                }
+            )
+            for result in results
+            if result.test_case_id in five
+        ]
+        host = _host([(run, kept)], extra_measures=[_review_spend()])
+        campaign = host.storage.load_campaign("baseline", TOYHOST_SCOPE)
+        assert campaign is not None
+        (cell,) = assemble_context_bundle(campaign, storage=host.storage, profile=host.profile).cell_measures
+        (summary,) = [summary for summary in cell.measures.measures if summary.name == "review_spend"]
+        assert summary.mean is not None and summary.sem is not None and summary.ci_high is not None
+        t_interval = mean_interval(summary.mean, summary.sem, summary.n_independent, floor=0.0)
+        assert t_interval is not None
+        assert summary.ci_high > 10 * summary.mean, "the fixture reaches the widened upper end"
+
+        spend = next(p for p in _proposals(host).proposals if p.bar.measure == "review_spend")
+
+        assert spend.bar.threshold == pytest.approx(bar_seed(summary.mean, t_interval, higher_is_better=False))
+        assert summary.mean < spend.bar.threshold < 2.2 * summary.mean, "1 + (√2 − 1) · t on 4 degrees of freedom"
+        assert "high end of its 95% clustered t interval" in spend.bar.rationale
+        assert "nominal rate" not in spend.bar.rationale, "no miss rate is established on skewed values"
 
     def test_a_baseline_below_the_registered_bar_is_flagged_as_loosening_it(self) -> None:
         result = _proposals(_host([_measured(256, field_accuracy=0.8)]))
