@@ -34,7 +34,11 @@ _CONFIG = DictStateConfig(
 class TestDictStateDetection:
     def test_no_unexplained_raw_dict_state(self) -> None:
         """No raw-dict state in an ``__init__``, and no shared or long-lived container changed in place, anywhere in
-        3tears' serving code."""
+        3tears' serving code.
+
+        One walk, not one per source root: whether a class is call-scoped is decided across every root's trees (a
+        class one package defines may be kept by another), so a part per root would parse and index the whole
+        workspace again for each root with a finding, or excuse what another root keeps (#1545)."""
         run_dict_state_enforcement(_CONFIG, walker="detect")
 
     def test_no_stale_allowlist_entries(self) -> None:

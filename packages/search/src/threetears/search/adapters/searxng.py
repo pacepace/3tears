@@ -315,23 +315,29 @@ def _numbers(value: object) -> list[float]:
     return [number for number in (_as_float(item) for item in value) if number is not None]
 
 
-def _engine_name(entry: object) -> str:
-    """Read an engine name from one ``unresponsive_engines`` entry.
+def _unresponsive_engine(entry: object) -> tuple[str, str]:
+    """Read an engine name and the reason from one ``unresponsive_engines`` entry.
 
     SearXNG has reported this list as ``[engine, error]`` pairs and as
     objects across versions, so both shapes are read rather than one being
-    assumed and the other silently producing an empty notice.
+    assumed and the other silently producing an empty notice. The reason is
+    what tells a timeout, a rate limit and a payment refusal apart, so it is
+    kept beside the name.
 
     :param entry: one entry of the provider's ``unresponsive_engines``
     :ptype entry: object
-    :return: the engine name, or the empty string when there is none
-    :rtype: str
+    :return: the engine name and the reason SearXNG gave, each the empty
+        string when there is none
+    :rtype: tuple[str, str]
     """
     if isinstance(entry, Mapping):
         name = entry.get("engine") or entry.get("name")
-        return str(name) if name else ""
+        reason = entry.get("error") or entry.get("reason")
+        return (str(name) if name else "", str(reason).strip() if reason else "")
     values = _string_list(entry)
-    return values[0] if values else ""
+    if not values:
+        return "", ""
+    return values[0], values[1].strip() if len(values) > 1 else ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1162,8 +1168,8 @@ class SearxngAdapter:
     def _notices(self, payload: Mapping[str, object]) -> tuple[str, ...]:
         """Degradations SearXNG reported about its own fan-in.
 
-        An engine that did not answer means the result set is narrower than
-        the query asked for, and a caller that reads it as complete draws a
+        An engine SearXNG reports unresponsive, with the reason it gave, means
+        the result set is narrower than the query asked for, and a caller that reads it as complete draws a
         conclusion from an absence that was an outage.
 
         ``answers``, ``infoboxes``, ``suggestions`` and ``corrections`` are
@@ -1179,13 +1185,12 @@ class SearxngAdapter:
         unresponsive = payload.get("unresponsive_engines")
         if not isinstance(unresponsive, list) or not unresponsive:
             return ()
-        names = sorted({name for name in (_engine_name(entry) for entry in unresponsive) if name})
-        if not names:
+        reported = sorted({pair for pair in (_unresponsive_engine(entry) for entry in unresponsive) if pair[0]})
+        if not reported:
             return ()
-        _logger.warning(
-            "searxng instance %s reported unresponsive engines: %s", self._provider_instance, ", ".join(names)
-        )
-        return (f"searxng engines did not answer, so this result set is narrower than the query: {', '.join(names)}",)
+        named = ", ".join(f"{name} ({reason})" if reason else name for name, reason in reported)
+        _logger.warning("searxng instance %s reported unresponsive engines: %s", self._provider_instance, named)
+        return (f"searxng reported engines unresponsive, so this result set is narrower than the query: {named}",)
 
     # -- candidates ---------------------------------------------------------
 

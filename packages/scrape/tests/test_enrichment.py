@@ -11,6 +11,7 @@ reader must be able to tell the two apart from the stored row alone.
 
 from __future__ import annotations
 
+import functools
 import asyncio
 import logging
 from unittest.mock import AsyncMock, patch
@@ -25,12 +26,14 @@ from uuid_utils import uuid7
 
 from packages.scrape.tests.structured_output_fakes import fake_structured_model
 
-_test_registry = CollectionRegistry()
 _test_config = DefaultCoreConfig()
 
 
+@functools.cache
 def get_registry() -> CollectionRegistry:
-    return _test_registry
+    # built on first use, inside a test, not at import: a registry mints its origin id from the clock and
+    # randomness, which at import would count against every later test in the process
+    return CollectionRegistry()
 
 
 def get_config() -> DefaultCoreConfig:

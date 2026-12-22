@@ -263,7 +263,7 @@ def test_the_dev_install_floor_is_observes_floor() -> None:
 
 
 def test_ci_runs_the_floor_script() -> None:
-    """the check job runs the code at the declared floor; removing that step removes the guard."""
+    """CI's static job runs the code at the declared floor; removing that step removes the guard."""
     workflow = _CI_WORKFLOW.read_text(encoding="utf-8")
     assert (_REPO_ROOT / _FLOOR_SCRIPT).is_file(), f"{_FLOOR_SCRIPT} is missing"
     assert f"./{_FLOOR_SCRIPT}" in workflow, (
