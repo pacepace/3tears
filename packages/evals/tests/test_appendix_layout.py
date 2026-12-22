@@ -274,7 +274,7 @@ def test_what_a_cost_is_made_of_stands_under_it_in_its_own_money_and_what_the_te
     main, about = laid_out(table).parts
     assert main.table is not None and about.table is not None
     labels = [row["measure"].text for row in main.table.rows]
-    at = next(at for at, label in enumerate(labels) if label.startswith("Production cost"))
+    at = next(at for at, label in enumerate(labels) if label.startswith("Production"))
     assert labels[at + 1 : at + 4] == [
         "of which: its own calls",
         "of which: models its tools call",

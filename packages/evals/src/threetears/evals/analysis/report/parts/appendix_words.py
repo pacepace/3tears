@@ -122,7 +122,7 @@ COULD_BE_CHANCE: Final = "Could be chance"
 NOTHING_THERE: Final = "Nothing."
 
 #: The head of the column that gives the range of real gaps the evidence leaves likely.
-RANGE_HEADER: Final = "The real gap could be"
+RANGE_HEADER: Final = "Likely range"
 
 #: The stricter test's own fold: its title, by how many comparisons it allows for, what it is for, and its heads.
 STRICTER_TITLE: Final = "Stricter test, allowing for {comparisons}"
