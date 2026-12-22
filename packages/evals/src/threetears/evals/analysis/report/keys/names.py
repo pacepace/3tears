@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Literal
 
@@ -51,6 +52,28 @@ def input_check_name(key: str, report_input: ReportInput) -> str | None:
     return check_names([*read, check], declared)[check]
 
 
+def known_capitals(name: str, report_input: ReportInput) -> str:
+    """A name code made from a lower-case id, its initials in the capitals the campaign itself writes them in: a judged
+    dimension's ``dj announce`` reads ``DJ announce`` where the campaign's question or a declared label says ``DJ`` and
+    none says ``dj``. A word the campaign never writes in capitals is left as it is, never guessed.
+
+    :param name: The name, as made from its id.
+    :param report_input: The report input, whose question and declared names say how a word is written.
+    :return: The name.
+    """
+    known = kept_for(report_input).get(known_capitals, lambda: _capitals_written(report_input))
+    return re.sub(r"\b[a-z]{2,6}\b", lambda word: word[0].upper() if word[0].upper() in known else word[0], name)
+
+
+def _capitals_written(report_input: ReportInput) -> frozenset[str]:
+    """Every short word the campaign's question and declared names write in capitals and nowhere in lower case."""
+    declared = [measure.label for measure in report_input.measures.values()]
+    declared += [judged.label for judged in report_input.judged.values()]
+    declared += [aspect.name for aspect in report_input.aspects]
+    said = " ".join(text for text in (report_input.meta.question, *declared) if text)
+    return frozenset(re.findall(r"\b[A-Z]{2,6}\b", said)) - {word.upper() for word in re.findall(r"\b[a-z]+\b", said)}
+
+
 def _measure_reader_name(key: str, report_input: ReportInput) -> str:
     """A measure's or judged dimension's reader name, whichever the key names."""
     if key in report_input.measures:
@@ -91,7 +114,8 @@ def reader_name(kind: NamedKind, identifier: str, report_input: ReportInput, *, 
             return check
         return measure_name(identifier) if label is None else label
     if kind == "judged":
-        return judged_name(identifier, report_input.judged[identifier].label)
+        label = report_input.judged[identifier].label
+        return label or known_capitals(judged_name(identifier), report_input)
     if kind == "stratum":
         return _printed_stratum(report_input, _stratum(report_input, identifier, aspect))
     if kind == "task":
@@ -209,6 +233,7 @@ def printed_arm_name(arm: Arm) -> str:
 __all__ = [
     "NamedKind",
     "input_check_name",
+    "known_capitals",
     "page_arm_names",
     "printed_arm_name",
     "prose_arm_names",
