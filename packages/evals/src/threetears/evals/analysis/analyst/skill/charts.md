@@ -52,7 +52,7 @@ An interval marked **computed** was computed here from a rate's count, not state
 ## Fitting the block to the claim
 
 - **A claim about a gap draws the gap.** "Costs more than", "beats", "falls behind": draw the difference between the arms (`compare`, a `forest` over `contrasts`, `diverging_bars`), paired where a contrast pairs them, not each arm's level. A percent or a multiple beside the gap comes from the same basis as the gap. Where no key states it on that basis, state the gap, and log a `capability_gap`.
-- **A claim about why a cost differs draws what it is made of:** each arm's cost by source, or the rate of the thing it did more of.
+- **A claim about why a cost differs draws what it is made of:** each arm's cost by source (`bars` over `cost_sources`, one aspect or every one), or the rate of the thing it did more of.
 - **One change is never a chart.** A `forest`, `diverging_bars` or `dot_interval` that would draw a single row is refused. State that change in the prose, or in a table; to draw one gap between two arms, use `compare`.
 - **Effects with intervals are drawn with them.** A lattice or bars of point estimates hides which effects are clear.
 - **The claim's figure is in its block,** and so is the figure of every arm it compares. If it isn't, change the block or the claim.

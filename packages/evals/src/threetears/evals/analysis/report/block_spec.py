@@ -145,7 +145,18 @@ _SOURCES: tuple[str, ...] = get_args(ChartQuery.model_fields["source"].annotatio
 BLOCK_SOURCES: Mapping[str, frozenset[str]] = {
     "forest": frozenset({"readings", "contrasts"}),
     "bars": frozenset(
-        {"measures", "judged", "scoreboard", "strata", "tasks", "configs", "human_pref", "prices", "settle"}
+        {
+            "measures",
+            "judged",
+            "scoreboard",
+            "strata",
+            "tasks",
+            "configs",
+            "human_pref",
+            "prices",
+            "settle",
+            "cost_sources",
+        }
     ),
     "diverging_bars": frozenset(
         {"readings", "contrasts", "measures", "judged", "strata", "tasks", "configs", "human_pref", "compare", "levers"}
@@ -185,7 +196,7 @@ _KIND_STATISTICS: dict[str, frozenset[str]] = {"range_bars": frozenset({"p50", "
 _MEAN = frozenset({"mean"})
 
 #: Sources a query names no measure of.
-_NO_MEASURES = frozenset({"readings", "examples", "human_pref"})
+_NO_MEASURES = frozenset({"readings", "examples", "human_pref", "cost_sources"})
 #: A scoreboard's figures, which a scoreboard chart's measures name.
 _SCOREBOARD_FIGURES = frozenset(
     {"ran", "usable", "passed", "cases", "lost", "failed", "reply_cost_usd", "test_cost_usd"}
@@ -678,6 +689,8 @@ def _unit(chart: PlannedChart, report_input: ReportInput, path: str, faults: lis
         if query.transform == "arm_minus_control":
             return "points"
         return _only(_judged_unit(report_input, query.measures))
+    if source == "cost_sources":
+        return "usd_per_1k"
     if source == "prices":
         return "dollars" if report_input.meta.volume_per_month is not None else "usd_per_1k"
     if source in ("compare", "levers"):
