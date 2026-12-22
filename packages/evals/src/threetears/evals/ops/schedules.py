@@ -761,7 +761,8 @@ async def spend_by_mode(host: OpsHost, scope_id: str, *, since: str | None = Non
     """What a scope's runs recorded spending, totalled by the mode their launch stated: dollars, and metered units.
 
     The dollars are what each run's cost cap counts. The units (``SpendByMode.units``) are every unit a stored usage
-    row names, so a host holding an allowance of a provider's units reads them here rather than walking the results.
+    row names, so a host holding an allowance of a provider's units reads them here rather than walking the results. A
+    web search port's searches are the ``judge`` rows whose unit is :data:`~threetears.evals.schema.QUERY_UNIT`.
     Spend made outside every run (a claims re-check's searches, case generation) is in neither total: read it with
     :func:`~threetears.evals.ops.scope_out_of_run_spend`.
 

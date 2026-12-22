@@ -14,9 +14,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Final, Protocol
 
-__all__ = ["WebPage", "WebSearch", "WebSearchResult"]
+__all__ = ["QUERY_UNIT", "WebPage", "WebSearch", "WebSearchResult"]
+
+#: The unit a web search port's searches are billed in: the ``provider_unit`` of the ``judge`` rows of a run's spend
+#: that count them, and the unit a declared rate for them is keyed by (``ExternalRateTable``, ``(identity, unit)``). A
+#: host counting its searches selects those rows by this name, never by a copy of the word.
+QUERY_UNIT: Final = "query"
 
 
 @dataclass(frozen=True)

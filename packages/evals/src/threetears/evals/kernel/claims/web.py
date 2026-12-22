@@ -104,7 +104,7 @@ from threetears.evals.schema.models import (
     WebCheckRecord,
     WebWindow,
 )
-from threetears.evals.schema.web_search import WebPage, WebSearch, WebSearchResult
+from threetears.evals.schema.web_search import QUERY_UNIT as QUERY_UNIT, WebPage, WebSearch, WebSearchResult
 
 log = get_logger(__name__)
 
@@ -286,9 +286,6 @@ def web_order(
 
 #: A host's search, as the web step calls it: one query in, its results out, billed and bounded by the caller.
 type Search = Callable[[str], Awaitable[WebSearchResult]]
-
-#: The unit a search is billed in, as a ``judge`` row of a cell's spend names it (``provider_unit``).
-QUERY_UNIT: Final = "query"
 
 #: The price source an answer a port served without a search, reporting no cost, is billed under: nothing, because
 #: a query is priced per search sent (``<identity>:not_searched``).
