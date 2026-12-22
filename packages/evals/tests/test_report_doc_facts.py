@@ -579,7 +579,7 @@ def test_a_cost_gap_cited_with_nothing_it_is_made_of_is_told_what_the_input_hold
         "arm:qwen3.8-flash",
     ]
     assert "are 90% of the gap and its own calls 10%" in fact.fact
-    assert fact.fact.endswith("the input holds no split of it for qwen3.8-flash (A), so it is not known.")
+    assert fact.fact.endswith("the input holds no split of it for qwen3.8-flash, so it is not known.")
 
 
 def test_a_document_citing_what_the_gap_is_made_of_is_no_unexplained_cost() -> None:
