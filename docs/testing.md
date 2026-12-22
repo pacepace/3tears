@@ -527,7 +527,9 @@ are not run on every build. Instead:
   (`null_newcomers.py`: the package's own statistics functions over the same seeded answers, no `Eval.run`), which
   the `restated-as-product` claims hold read for read to several hundred newcomers through `Eval.run`. The claims
   that depend on time (which cells an interrupt finds in flight) run through the product: a drained stop draws
-  nothing afresh, so each drained engine comparison is held exactly to the uninterrupted reading of its first draws
+  nothing afresh, so each drained engine comparison is held exactly to the uninterrupted reading of its first draws (each
+  coin is drawn from a seed of its own, so its count is the same in every run; a cut row's is not, since the clock says
+  which cells a cut strikes)
   and each drained quick-path watcher to the bet over its whole committed path, whose rate the `horizon` claims
   bound; a stop that cuts is counted. Every one runs at the simulation's full size (engine 800 or 500 a cell,
   watchers 300 or 1,000). The trade against the simulations they replace: each comparison is held to equality, not
