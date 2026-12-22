@@ -1,9 +1,19 @@
 {
   "schema": "report-doc/1",
   "story": "tradeoff",
-  "headline": "Switching to {arm:f64} saves {price.f64.prod.persona.monthly_cost_gap|abs} a month but stays in character {contrast.f64.persona.delta|abs|pts} points less often, with most of the loss in long conversations.",
-  "lede": "On point estimates f64 is the one challenger inside both guardrails, and it loses character clearly ({contrast.f64.persona.interval|interval} points against {arm:prod}). Both readings are thin: f64 clears speculation narrowly, and {arm:f16} misses music facts by {criteria.facts.f16.gap|abs|pts} points and clears speculation by {criteria.specul.f16.gap|abs|pts}; if it clears both it replaces f64 as Production's rival.",
+  "headline": "Switching to {arm:f64} saves {price.f64.prod.persona.monthly_cost_gap|abs} a month but stays in character {contrast.f64.persona.delta|abs|pts} points less often",
+  "lede": "On point estimates f64 is the one challenger inside both guardrails, and it loses character clearly ({contrast.f64.persona.interval|interval} points against {arm:prod}).",
   "flag": "Nothing declared before the run says what a point of staying in character is worth against cost, so the choice is the persona owner's to make.",
+  "compare": {
+    "arms": [
+      "f64",
+      "f16"
+    ],
+    "measures": [
+      "persona"
+    ]
+  },
+  "also_tested": "One more arm was also tested; the full results below hold it.",
   "recommends": [],
   "confidence": {
     "form": "high_if_immaterial",
@@ -11,25 +21,25 @@
       {
         "id": "f64_guardrail_clearance",
         "label": null,
-        "material_if": "Material if f64's true speculation rate sits under its floor: it clears by less than its change against Production could reach. Its music-facts clearance survives that same reading. If f64 fails speculation and f16 does not clear both guardrails, Production is the only option left and the trade becomes a decision to keep it.",
+        "material_if": "Material if f64's true speculation rate sits under its floor: it clears by less than its change against Production could reach",
         "checked": null
       },
       {
         "id": "f16_facts_miss",
         "label": null,
-        "material_if": "Material if f16's true music-facts rate is at or above its floor and it holds speculation. It misses music facts by a fraction of a point, and its change against Production reaches back past that floor; its speculation clearance is thinner than f64's, and the same reading reaches under it. If it clears music facts and holds speculation, f16 replaces f64 as the cheaper side of the trade, and it brings a small loss on completing requested actions ({contrast.f16.task.delta|abs|pts} points, uncorrected, interval {contrast.f16.task.interval|interval}) as well as character.",
+        "material_if": "Material if f16's true music-facts rate is at or above its floor and it holds speculation",
         "checked": null
       },
       {
         "id": "judge_not_described",
         "label": null,
-        "material_if": "Material only if the judge reads staying in character differently for one arm than another. Cost, the other side of the trade, is measured; the blind ratings point the same way but are too few and carry no interval, so they cannot stand in for calibration.",
+        "material_if": "Material only if the judge reads staying in character differently for one arm than another",
         "checked": null
       },
       {
         "id": "contrasts_uncorrected",
         "label": null,
-        "material_if": "Material only if correcting across the {n_candidates|int} challengers moved a verdict that puts an option in or out. The losses that carry the call, f64's character and cor's speculation, sit well clear of zero; the guardrail readings for f64 and f16 are open on their own caveats already.",
+        "material_if": "Material only if correcting across the {n_candidates|int} challengers moved a verdict that puts an option in or out",
         "checked": null
       }
     ]
@@ -37,29 +47,29 @@
   "decision": [
     {
       "slot": "the_trade",
+      "title": null,
       "text": "Moving all traffic from {arm:prod} to {arm:f64} saves {price.f64.prod.persona.monthly_cost_gap|abs} a month at the declared volume and gives up {price.f64.prod.persona.gain|abs|pts} points of staying in character."
     },
     {
       "slot": "where_it_flips",
-      "text": "Production is the better buy if a point of staying in character is worth more than about {price.f64.prod.persona.monthly_per_point} a month, and f64 below that; the interval on the loss spreads that line from {price.f64.prod.persona.monthly_per_point_low} to {price.f64.prod.persona.monthly_per_point_high}. If f16 clears music facts and holds speculation, f64 drops out: moving from f16 to f64 costs {price.f16.f64.persona.monthly_per_point} a point a month, a gap with no interval of its own, and the line between f16 and Production sits near {price.f16.prod.persona.monthly_per_point}. That trade would also give up a little on completing requested actions."
+      "title": null,
+      "text": "Production is the better buy if a point of staying in character is worth more than about {price.f64.prod.persona.monthly_per_point} a month, and f64 below that."
     },
     {
       "slot": "our_lean",
-      "text": "Our lean, not a recommendation: keep Production until the guardrail re-run says which cheaper option is really on the table, and until a mix that hands long conversations to Production has been run. The judged loss sits mostly in long conversations, the part such a mix might keep; whether early turns from the cheaper model already set up that loss is untested. If the call can't wait, the price line above decides it."
+      "title": null,
+      "text": "Our lean, not a recommendation: keep Production until the guardrail re-run says which cheaper option is really on the table."
     },
     {
       "slot": "watch",
-      "text": "f64 clears the speculation floor by {criteria.specul.f64.gap|abs|pts} points and the music-facts floor by {criteria.facts.f64.gap|abs|pts}; f16 misses music facts by {criteria.facts.f16.gap|abs|pts} and clears speculation by {criteria.specul.f16.gap|abs|pts}. The snapshot holds no interval on any arm's own rate, so the far end of each change against Production stands in for one. Read that way, f64's open floor is speculation only, while f16 could clear music facts and could also fall under speculation."
-    },
-    {
-      "slot": "what_settles_it",
-      "text": "A re-run of f64's speculation cases and f16's music-facts and speculation cases, which fixes whether f64, f16 or neither faces Production; then a price per point of staying in character, declared by the persona owner."
+      "title": null,
+      "text": "f64 clears the speculation floor by {criteria.specul.f64.gap|abs|pts} points and the music-facts floor by {criteria.facts.f64.gap|abs|pts}; f16 misses music facts by {criteria.facts.f16.gap|abs|pts} and clears speculation by {criteria.specul.f16.gap|abs|pts}."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:f64} stays in character {contrast.f64.persona.delta|abs|pts} points less often than {arm:prod}, clearly worse. It costs {price.f64.prod.persona.monthly_cost_gap|abs} less a month at the declared volume.",
+      "text": "{arm:f64} stays in character {contrast.f64.persona.delta|abs|pts} points less often than {arm:prod}, clearly worse. It costs {price.f64.prod.persona.monthly_cost_gap|abs} less a month at the declared volume. Switching to {arm:f64} saves {price.f64.prod.persona.monthly_cost_gap|abs} a month but stays in character {contrast.f64.persona.delta|abs|pts} points less often, with most of the loss in long conversations. Both readings are thin: f64 clears speculation narrowly, and {arm:f16} misses music facts by {criteria.facts.f16.gap|abs|pts} points and clears speculation by {criteria.specul.f16.gap|abs|pts}; if it clears both it replaces f64 as Production's rival. Production is the better buy if a point of staying in character is worth more than about {price.f64.prod.persona.monthly_per_point} a month, and f64 below that; the interval on the loss spreads that line from {price.f64.prod.persona.monthly_per_point_low} to {price.f64.prod.persona.monthly_per_point_high}. If f16 clears music facts and holds speculation, f64 drops out: moving from f16 to f64 costs {price.f16.f64.persona.monthly_per_point} a point a month, a gap with no interval of its own, and the line between f16 and Production sits near {price.f16.prod.persona.monthly_per_point}. That trade would also give up a little on completing requested actions. Our lean, not a recommendation: keep Production until the guardrail re-run says which cheaper option is really on the table, and until a mix that hands long conversations to Production has been run. The judged loss sits mostly in long conversations, the part such a mix might keep; whether early turns from the cheaper model already set up that loss is untested. If the call can't wait, the price line above decides it. The snapshot holds no interval on any arm's own rate, so the far end of each change against Production stands in for one. Read that way, f64's open floor is speculation only, while f16 could clear music facts and could also fall under speculation. A re-run of f64's speculation cases and f16's music-facts and speculation cases, which fixes whether f64, f16 or neither faces Production; then a price per point of staying in character, declared by the persona owner.",
       "weight": "lead",
       "evidence": [
         {
@@ -139,7 +149,7 @@
     },
     {
       "id": "c3",
-      "text": "As a lead only, blind raters' preference for Production over f64 looks stronger in long conversations than in short ones; the snapshot stores no interval and no count per length band.",
+      "text": "As a lead only, blind raters' preference for Production over f64 looks stronger in long conversations than. In short ones; the snapshot stores no interval and no count per length band.",
       "weight": "detail",
       "evidence": [
         {
@@ -164,7 +174,7 @@
     },
     {
       "id": "c4",
-      "text": "{arm:f16}, the cheapest option, misses the music-facts floor by only {criteria.facts.f16.gap|abs|pts} points on its point estimate, too thin to call, while f64 clears it narrowly. f16 is clearly worse than Production on music facts ({contrast.f16.facts.interval|interval} points), but that interval does not settle which side of the floor it sits.",
+      "text": "{arm:f16}, the cheapest option, misses the music-facts floor by only {criteria.facts.f16.gap|abs|pts} points on its point estimate, too thin to call. F64 clears it narrowly. f16 is clearly worse than Production on music facts ({contrast.f16.facts.interval|interval} points), but that interval does not settle which side of the floor it sits.",
       "weight": "support",
       "evidence": [
         {
@@ -209,7 +219,7 @@
     },
     {
       "id": "c5",
-      "text": "{arm:cor}, the middle option on both cost and character, declines to speculate {contrast.cor.specul.delta|abs|pts} points less often than Production and sits under the guardrail floor even at the top of that interval, so it is not a middle path. f64 and f16 clear the same floor narrowly, f16 the more narrowly.",
+      "text": "{arm:cor}, the middle option on both cost and character. Declines to speculate {contrast.cor.specul.delta|abs|pts} points less often than Production and sits under the guardrail floor even at the top of that interval, so it is not a middle path. f64 and f16 clear the same floor narrowly, f16 the more narrowly.",
       "weight": "support",
       "evidence": [
         {
@@ -254,7 +264,7 @@
     },
     {
       "id": "c6",
-      "text": "f64 is also faster at the tail, {measure.latency_s.f64.p95} at the p95, and is not separated from Production on completing requested actions.",
+      "text": "f64 is also faster at the tail, {measure.latency_s.f64.p95} at the p95, and is not clear from Production on completing requested actions.",
       "weight": "detail",
       "evidence": [
         {

@@ -872,13 +872,13 @@ branches on what kind of eval it is. The full design is [ANALYST.md](../../../do
    a call or a reading flips, where a difference is concentrated, which options dominate, the price of a point. A
    skill the package ships guides it: principles, story forms, charts, statistics, writing, and reasoning notes on
    worked campaigns.
-3. **Write.** It submits a report document: a headline, a lede and an optional flag; the arms it recommends; its
-   confidence and caveats; decision entries; claims in reading order, each with one or two evidence blocks; what it
+3. **Write.** It submits a report document: a headline of at most 90 characters; the arms and measures page one
+   compares; the arms it recommends; its confidence and caveats; at most four short entries; claims in reading order, each with one or two evidence blocks; what it
    left out and why; next steps, each with what it would settle; and method. Every number is a figure key, which code
    renders; a digit typed outside one is refused.
-4. **Check.** Code holds the draft to six mechanical invariants: numbers through keys, every block resolves and
+4. **Check.** Code holds the draft to seven mechanical invariants: numbers through keys, every block resolves and
    draws, every caveat that bears on the call is shown, the confidence form fits the caveats left open, no internal
-   id above the appendix, and the appendix and method are present. A failing draft goes back with each fault and its
+   id above the appendix, the appendix and method are present, and page one is short and compares what was compared. A failing draft goes back with each fault and its
    remedy, and costs no review.
 5. **Review.** An editor (the same model, in a fresh context that never sees the analyst's reasoning) reads the page
    as a reader will, with facts code computed for it to weigh, and scores seven items from 0 to 2: the first screen,
@@ -909,17 +909,17 @@ Top to bottom, simplest first:
 | Masthead | code's | what kind of eval it is, the system under test, its counts and when it ran |
 | Moved line | code's | only where the campaign's evidence has moved since the report was written: what moved and to regenerate |
 | Draft line | code's | on a draft only: that its editor's review left findings open, and how many |
-| Headline, lede, flag | the analyst's | the finding, in a sentence; the flag only for what a reader must know first |
-| Confidence | both | the form in code's words, then each caveat: the analyst's clause for what would make it matter, or code's line that it was checked and cannot change the call |
-| Decision | the analyst's | the call and its whys, or for a tradeoff the trade, where it flips, the lean and what would settle it |
-| Options | code's | every arm, with its settings, served model and cost (with its price source, the provider that served it and the share of calls priced); the recommended arms marked |
+| Headline | the analyst's | the call and its one reason, in at most 90 characters; "Low confidence" under it where the evidence is thin, and a lede or a flag of one sentence where one is needed |
+| Comparison | code's | each arm the call turns on against the control, aspect by aspect: what each scored, how often luck alone would give that gap, and what it comes to. One line says how to read luck; the analyst's line under it says what became of any other arm |
+| Entries | the analyst's | at most four lines, each opened by what it says: what explains the result, what favours each side, or for a tradeoff the trade and where it flips |
+| Before relying on this | both | at most two caveats, those that could reverse the call, each with when it would matter; the rest folded under their count, most important first. Code ranks them; one it checked and proved harmless says so |
 | Claims | the analyst's words, code's blocks | the story in order, each with the evidence that shows it and the caveats that touch it |
 | Explore, next steps | the analyst's | what a reader could change and what it would do; each next step and what it would settle |
 | Appendix | code's | closed folds, each saying what is inside: the arms (settings in words, cost, who served them), every table the snapshot holds, what was left out and why, method, the editor's open findings, and the made line: the models, the served models, the cost, the skill's version and the date |
 
 **Confidence** says how sure the call is, read from the method and the variance of the evidence, never the result
-alone ([confidence](concepts.md#confidence)). `high` means nothing is open; `high, if the caveats below aren't material`
-lists each open caveat with its condition; `low` is always allowed. A lead's risk of reading the wrong way is stated
+alone ([confidence](concepts.md#confidence)). `high` means nothing is open;
+`high_if_immaterial` lists each open caveat with its condition; `low` is always allowed, and is said under the headline. A lead's risk of reading the wrong way is stated
 beside the lead, and does not lower the form by itself.
 
 **Cost is stated with where it came from.** The options table gives each arm's cost per run, or per 1,000 runs where any arm's is

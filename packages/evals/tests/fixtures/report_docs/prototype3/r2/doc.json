@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Ship {arm:brisk-s.low.r1}, the only configuration inside both gates, knowing its pass rate sits on the line: it clears {criteria.pass_rate.threshold} by {criteria.pass_rate.brisk-s.low.r1.gap|abs|pts} points.",
-  "lede": "Every configuration with room above the pass-rate line misses the latency budget, so nothing measured clears both lines with margin. Even if its true rate is today's, a fresh run of the same size would read the pick below the pass-rate line {settle.criteria.pass_rate.brisk-s.low.r1.overall.wrong_side} of the time.",
-  "flag": "No control and no interval in the declared gates: each configuration is read on its point estimate against two lines set in advance, and the pick clears the pass-rate line by less than its own noise.",
+  "headline": "Ship {arm:brisk-s.low.r1}, the only configuration inside both gates",
+  "lede": "Every configuration with room above the pass-rate line misses the latency budget, so nothing measured clears both lines with margin.",
+  "flag": "No control and no interval in the declared gates: each configuration is read on its point estimate against two lines set in advance.",
+  "compare": null,
+  "also_tested": null,
   "recommends": [
     "brisk-s.low.r1"
   ],
@@ -13,25 +15,25 @@
       {
         "id": "point_estimate:pass_rate",
         "label": null,
-        "material_if": "Only if the pick's true pass rate is below the line, which its interval allows: then no configuration measured passes both gates, and the choice becomes which gate to relax.",
+        "material_if": "the pick's true pass rate is below the line, which its interval allows: then no configuration measured passes both gates",
         "checked": null
       },
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "Only if the pick's clearance is chance: the best of {n_candidates|words} configurations near a line reads high, and this pushes the same way as the pass-rate caveat, so a fresh run is more likely to read it lower than higher.",
+        "material_if": "the pick's clearance is chance: the best of {n_candidates|words} configurations near a line reads high",
         "checked": null
       },
       {
         "id": "point_estimate:p95",
         "label": null,
-        "material_if": "Only if the pick's p95 runs past the budget on a fresh run; its clearance of {criteria.p95.brisk-s.low.r1.gap} carries no stated spread, so nothing sizes how sure it is.",
+        "material_if": "the pick's p95 runs past the budget on a fresh run; its clearance of {criteria.p95.brisk-s.low.r1.gap} carries no stated spread, so nothing sizes how sure it is",
         "checked": null
       },
       {
         "id": "no_control",
         "label": null,
-        "material_if": "Only for the comparisons between settings, which are read unpaired and so err wide; the call reads each configuration against the declared lines and rests on no comparison.",
+        "material_if": "Only for the comparisons between settings, which are read unpaired and so err wide",
         "checked": null
       }
     ]
@@ -39,25 +41,29 @@
   "decision": [
     {
       "slot": "recommendation",
-      "text": "Ship {arm:brisk-s.low.r1}. It is the only configuration that meets both declared gates, read as declared on the point estimate, at {cost_per_1k.brisk-s.low.r1|usd_per_1k}, or {cost_per_month.brisk-s.low.r1|usd_whole} a month at the declared volume."
+      "title": null,
+      "text": "Ship {arm:brisk-s.low.r1}."
     },
     {
       "slot": "why_not",
-      "text": "Of the {n_candidates|words} configurations, {count.passing.pass_rate|words} reach the pass-rate line and {count.passing.p95|words} stay inside the latency budget; only the pick does both. The Atlas-M settings and the high-reasoning Brisk-S settings miss the latency budget, and every Nano-XS setting and the remaining Brisk-S settings miss the pass-rate line."
+      "title": null,
+      "text": "Of the {n_candidates|words} configurations, {count.passing.pass_rate|words} reach the pass-rate line and {count.passing.p95|words} stay inside the latency budget; only the pick does both."
     },
     {
       "slot": "watch",
-      "text": "The pick's pass rate of {criteria.pass_rate.brisk-s.low.r1.value} has an interval of {spread.brisk-s.low.r1.pass_rate.overall.interval|interval}, crossing the line, and as the one survivor of {n_candidates|words} it likely reads high. More cases will not settle it at a practical size: for an interval printed like these to sit wholly above the line, a re-run would need {settle.criteria.pass_rate.brisk-s.low.r1.overall.cases_needed_two_sided|int} cases against {spread.brisk-s.low.r1.pass_rate.overall.n|int} today."
+      "title": null,
+      "text": "The pick's pass rate of {criteria.pass_rate.brisk-s.low.r1.value} has an interval of {spread.brisk-s.low.r1.pass_rate.overall.interval|interval}, crossing the line, and as the one survivor of {n_candidates|words} it likely reads high."
     },
     {
       "slot": "next",
-      "text": "Buy headroom on the pick rather than more cases: a second retry or a multi-hop fix on Brisk-S with low reasoning, re-run on fresh cases, could clear the line with its whole interval. Failing that, the latency budget is the one lever that opens a safer option, and a lower pass-rate line the one that opens a cheaper one."
+      "title": null,
+      "text": "Buy headroom on the pick rather than more cases: a second retry or a multi-hop fix on Brisk-S with low reasoning, re-run on fresh cases."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:brisk-s.low.r1} is the only one of {n_candidates|words} configurations inside both the pass-rate line and the latency budget.",
+      "text": "{arm:brisk-s.low.r1} is the only one of {n_candidates|words} configurations inside both the pass-rate line. The latency budget. Ship {arm:brisk-s.low.r1}, the only configuration inside both gates, knowing its pass rate sits on the line: it clears {criteria.pass_rate.threshold} by {criteria.pass_rate.brisk-s.low.r1.gap|abs|pts} points. Even if its true rate is today's, a fresh run of the same size would read the pick below the pass-rate line {settle.criteria.pass_rate.brisk-s.low.r1.overall.wrong_side} of the time. It is the only configuration that meets both declared gates, read as declared on the point estimate, at {cost_per_1k.brisk-s.low.r1|usd_per_1k}, or {cost_per_month.brisk-s.low.r1|usd_whole} a month at the declared volume. The Atlas-M settings and the high-reasoning Brisk-S settings miss the latency budget, and every Nano-XS setting and the remaining Brisk-S settings miss the pass-rate line. More cases will not settle it at a practical size: for an interval printed like these to sit wholly above the line, a re-run would need {settle.criteria.pass_rate.brisk-s.low.r1.overall.cases_needed_two_sided|int} cases against {spread.brisk-s.low.r1.pass_rate.overall.n|int} today. Buy headroom on the pick rather than more cases: a second retry or a multi-hop fix on Brisk-S with low reasoning, re-run on fresh cases, could clear the line with its whole interval. Failing that, the latency budget is the one lever that opens a safer option, and a lower pass-rate line the one that opens a cheaper one.",
       "weight": "lead",
       "evidence": [
         {
@@ -85,7 +91,7 @@
     },
     {
       "id": "c2",
-      "text": "The pick clears the pass-rate line by {criteria.pass_rate.brisk-s.low.r1.gap|abs|pts} points, inside its own noise: its computed interval reaches down to {spread.brisk-s.low.r1.pass_rate.overall.low}, and a run of today's size reads it below the line {settle.criteria.pass_rate.brisk-s.low.r1.overall.wrong_side} of the time if its true rate is today's.",
+      "text": "The pick clears the pass-rate line by {criteria.pass_rate.brisk-s.low.r1.gap|abs|pts} points, inside its own noise: its computed interval reaches down to {spread.brisk-s.low.r1.pass_rate.overall.low}. A run of today's size reads it below the line {settle.criteria.pass_rate.brisk-s.low.r1.overall.wrong_side} of the time if its true rate is today's.",
       "weight": "support",
       "evidence": [
         {
@@ -138,7 +144,7 @@
     },
     {
       "id": "c3",
-      "text": "Every configuration whose pass-rate interval clears the line misses the latency budget; the nearest, {arm:brisk-s.high.r1}, runs a p95 of {criteria.p95.brisk-s.high.r1.value}.",
+      "text": "Every configuration whose pass-rate interval clears the line misses the latency budget; the nearest. {arm:brisk-s.high.r1}, runs a p95 of {criteria.p95.brisk-s.high.r1.value}.",
       "weight": "support",
       "evidence": [
         {
@@ -170,7 +176,7 @@
     },
     {
       "id": "c4",
-      "text": "One retry is what lifts the pick over the line, adding {lever.retry.brisk-s.low.r0.brisk-s.low.r1.pass_rate.effect|pts} points ({lever.retry.brisk-s.low.r0.brisk-s.low.r1.pass_rate.interval|pts}); high reasoning on top adds {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.effect|pts} points ({lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.interval|pts}), not separated from zero.",
+      "text": "One retry is what lifts the pick over the line, adding {lever.retry.brisk-s.low.r0.brisk-s.low.r1.pass_rate.effect|pts} points ({lever.retry.brisk-s.low.r0.brisk-s.low.r1.pass_rate.interval|pts}); high reasoning on top adds {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.effect|pts} points. {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.interval|pts}, not clear.",
       "weight": "detail",
       "evidence": [
         {
@@ -201,7 +207,7 @@
     },
     {
       "id": "c5",
-      "text": "Multi-hop questions are the pick's weakest task at {task.multihop.brisk-s.low.r1.pass_rate.mean}, a descriptive lead for where headroom could come from, since the task figures carry no case counts.",
+      "text": "Multi-hop questions are the pick's weakest task at {task.multihop.brisk-s.low.r1.pass_rate.mean}, a descriptive lead for where headroom could come from. Since the task figures carry no case counts.",
       "weight": "detail",
       "evidence": [
         {
@@ -310,7 +316,7 @@
     },
     {
       "text": "The latency owner says whether the budget could rise to {criteria.p95.brisk-s.high.r1.value}.",
-      "settles": "Whether {arm:brisk-s.high.r1}, whose whole interval clears the pass-rate line, becomes the safer pick at {cost_per_month.brisk-s.high.r1|usd_whole} a month; its pass-rate gain over the pick is not separated, so the case for it is the margin, not a measured lead."
+      "settles": "Whether {arm:brisk-s.high.r1}, whose whole interval clears the pass-rate line, becomes the safer pick at {cost_per_month.brisk-s.high.r1|usd_whole} a month; its pass-rate gain over the pick is not clear, so the case for it is the margin, not a measured lead."
     }
   ],
   "method": [

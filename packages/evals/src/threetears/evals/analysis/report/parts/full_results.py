@@ -69,6 +69,7 @@ from threetears.evals.analysis.report.keys.reads import (
     cost_in_measure_unit,
     cost_ruler,
 )
+from threetears.evals.analysis.report.keys.luck import contrast_luck, higher_is_better
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure, resolve
 from threetears.evals.analysis.report.keys.vocabulary import looks_of
 from threetears.evals.analysis.report.forms import PageForms
@@ -113,7 +114,6 @@ from threetears.evals.analysis.report.parts.appendix_words import (
 from threetears.evals.analysis.report.parts.charting import money_words, stat_value
 from threetears.evals.analysis.report.parts.look import GATE_STATUS, PageLook, Quantity
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION
-from threetears.evals.analysis.report.keys.luck import higher_is_better
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
 from threetears.evals.analysis.report.words import given_name, label_case
 from threetears.evals.analysis.report.parts.words import (
@@ -603,21 +603,20 @@ def _strict_verdict(contrast: Contrast) -> TableCell:
 def _verdict(report_input: ReportInput, contrast: Contrast) -> TableCell:
     """What a comparison comes to, as its pill: as strongly as its luck supports, the strict test's own verdict beside
     it where that decides too; the strict test's alone where the comparison holds no luck, with why it was not tested."""
-    if contrast.luck is None or contrast.delta is None:
+    read = contrast_luck(report_input, contrast)
+    if read is None:
         strict = _strict_verdict(contrast)
         return strict.model_copy(update={"flag": contrast.reason}) if contrast.verdict == _UNTESTED else strict
-    luck, up = float(contrast.luck), contrast.delta > 0
-    higher = higher_is_better(report_input, contrast.measure, kind=contrast.kind)
-    better = None if higher is None else up == higher
     flag: str | None
     status: ChartStatus
     if contrast.verdict == "equivalent":
         flag, status = STRICT_WITHIN, "good"
     else:
         flag = STRICT_AGREES if contrast.verdict in ("improved", "regressed") else None
-        status = "neutral" if better is None or luck_band(luck) == "chance" else "good" if better else "bad"
+        sure = read.better is not None and luck_band(read.luck) != "chance"
+        status = ("good" if read.better else "bad") if sure else "neutral"
     # The row's own arm cell names the arm, so the pill says the rest alone.
-    said = label_case(luck_verdict(luck, "", better=better, up=up).strip())
+    said = label_case(read.verdict())
     return TableCell(value=said, status=status, flag=flag)
 
 

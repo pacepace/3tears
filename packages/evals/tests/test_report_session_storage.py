@@ -729,14 +729,14 @@ def test_a_report_document_in_the_old_record_shape_is_refused_by_its_version_wit
     """The fourth prototype's Kairo record: report version 13, its sessions whole in a format-1 generation record."""
     storage, store = memory_storage()
     old = json.loads(KAIRO_RECORD.read_text()) | {"scope_id": CALLER.scope_id}
-    assert (old["schema_version"], old["generation"]["format"]) == (REPORT_DOC_SCHEMA_VERSION - 1, 1)
+    assert old["generation"]["format"] == 1 and old["schema_version"] < REPORT_DOC_SCHEMA_VERSION
     store.upsert(old)
 
     with pytest.raises(ValidationError) as refused:
         storage.load_report_doc(old["id"], CALLER.scope_id)
 
     said = _one_refusal(refused)
-    assert f"written under report document schema v{REPORT_DOC_SCHEMA_VERSION - 1}" in said
+    assert f"written under report document schema v{old['schema_version']}" in said
     assert f"reads report document schema v{REPORT_DOC_SCHEMA_VERSION} only" in said
     assert "EvalStorage.drop_derived(scopes), then writes each report again from a fresh snapshot" in said
     assert storage.drop_derived([CALLER.scope_id]).counts["eval_report_doc"] == 1

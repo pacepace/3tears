@@ -583,7 +583,9 @@ def test_no_markdown_text_or_listing_output_of_the_toyhost_doc_capture_holds_a_r
         }
         for surface, output in outputs.items():
             assert not _RAW_KEY.findall(output), (surface, _RAW_KEY.findall(output))
-    assert "- Only 12 cases. only if more cases split them" in doc_page_text(page), "an analyst's label is written out"
+    assert "- Only 12 cases, which matters if more cases split them." in doc_page_text(page), (
+        "an analyst's label is written out"
+    )
 
 
 def test_a_strict_build_refuses_an_analyst_label_whose_key_does_not_resolve() -> None:

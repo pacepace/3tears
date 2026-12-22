@@ -66,12 +66,9 @@ __all__ = [
     "ARM_ROLE_WORDS",
     "REFERENCE_ROLE_WORD",
     "ARMS_EYEBROW",
-    "ARMS_TABLE_ORDER",
     "ARMS_TAKEAWAY",
     "ASPECT_MEASURE_TEMPLATE",
-    "CONFIDENCE_LABEL",
     "COMPUTED_NOTE",
-    "CONFIDENCE_WORDS",
     "CONTRAST_VERDICT_WORDS",
     "EXPECTED_TERM",
     "EXPLORE_HEADERS",
@@ -89,18 +86,14 @@ __all__ = [
     "MISSING_TEMPLATE",
     "NO_FIGURE",
     "NOT_RECORDED",
+    "NOT_RUN",
     "NO_REASON",
     "OVERALL",
-    "OPTIONS_TITLE",
-    "OPTION_HEADERS",
     "PASSES_TEMPLATE",
     "PRICED_HEADER",
     "REFERENCE_TEMPLATE",
     "REPEAT_TEMPLATE",
     "RECOMMENDED_MARK",
-    "SERVED_BY_IN_PART_TEMPLATE",
-    "SERVED_BY_TEMPLATE",
-    "TOOL_SPEND_TEMPLATE",
     "UPLIFT_NOT_COMPARABLE",
     "MONEY_DRAWN_NOTE",
     "RUN_TEMPLATE",
@@ -133,6 +126,7 @@ __all__ = [
     "NO_LUCK_NOTE",
     "STRICTER_TEST",
     "STRICT_INTERVAL_NOTE",
+    "explains_strict_intervals",
     "change_words",
     "luck_status",
     "reading_words",
@@ -158,35 +152,11 @@ __all__ = [
     "TABLE_ORDER",
 ]
 
-#: GENERATOR §2.5: how sure the decision is, in exactly three forms, verbatim.
-CONFIDENCE_WORDS: dict[str, str] = {
-    "high": "High",
-    "high_if_immaterial": "High, if the caveats below aren't material",
-    "low": "Low",
-}
+#: What a cell says for an arm that ran no trial on its aspect: nothing of it is missing or unpriced there.
+NOT_RUN = "not run"
 
-#: What the confidence box's first line opens with.
-CONFIDENCE_LABEL = "Confidence"
-
-#: The mark beside an arm's role in a report document's options table where the document recommends it.
+#: The mark beside an arm's role in the arms key where the document recommends it.
 RECOMMENDED_MARK = "recommended"
-
-#: How a report document's options table orders its rows: every arm, as the input lists them.
-ARMS_TABLE_ORDER = "every arm, in the campaign's arm order"
-
-#: The options table's title, which a reader of its values (a screen reader, Markdown) is given.
-OPTIONS_TITLE = "Options"
-
-#: The options table's column heads: the option and its role, then each column family's (a judged dimension's and a
-#: measure's head is its reader name).
-OPTION_HEADERS: dict[str, str] = {
-    "option": "Option",
-    "role": "Role",
-    "pass_rate": "Pass rate",
-    "reading.change": "Change (points)",
-    "reading.verdict": "Reading",
-    "gate": "Gates",
-}
 
 #: The cost column's head, wherever a table states the page's one cost: what it is per, as the input states it
 #: (:func:`~threetears.evals.analysis.report.cost_unit.per_count`, ``per 1,000 conversations``).
@@ -204,16 +174,6 @@ PASSES_TEMPLATE = "{passed} of {usable}"
 
 #: The arms table's column saying what priced each arm's cost: its price sources, and who served its calls beside them.
 PRICED_HEADER = "Priced by"
-
-#: Who served an arm's model calls, beside its price sources: the model's providers, never a tool it called.
-SERVED_BY_TEMPLATE = "served by {providers}"
-
-#: The same, where some of its replies named who served them and the rest named nobody.
-SERVED_BY_IN_PART_TEMPLATE = "served by {providers}, the rest not recorded"
-
-#: The tools an arm's cost counts spend on, beside who served its model calls: a web-search API it called is tool
-#: spend in the cost, never a provider of the model.
-TOOL_SPEND_TEMPLATE = "tool spend at {providers}"
 
 #: An arm's priced share of the calls its cost counts, beside its cost: all of them, or how many of how many. A partly
 #: priced arm says the second in place of its cost, which would be a smaller total read as whole.
@@ -599,6 +559,22 @@ STRICT_INTERVAL_NOTE = (
 EVERY_COMPARISON = "allow for every comparison made"
 STRICTER_TEST = "come from a stricter test"
 INTERVAL_MARKS: dict[str, str] = {"chart": "lines", "table": "intervals"}
+
+
+def explains_strict_intervals(note: str) -> bool:
+    """Whether a caption is the one saying what a strict interval beside a luck figure is read for
+    (:data:`STRICT_INTERVAL_NOTE`, however filled): it explains the page's marks, not one chart's figures, so a page
+    says it once.
+
+    :param note: A caption.
+    :return: Whether it is that one.
+    """
+    return note in {
+        STRICT_INTERVAL_NOTE.format(marks=marks, why=why)
+        for marks in INTERVAL_MARKS.values()
+        for why in (EVERY_COMPARISON, STRICTER_TEST)
+    }
+
 
 #: A change with its luck's short tag, as a narrow chart's row ends.
 LUCK_TAGGED = "{change} ({tag})"

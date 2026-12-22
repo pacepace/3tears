@@ -62,7 +62,7 @@ from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report.parts.look import figure_text, quantity
 from threetears.evals.analysis.report.parts.model import PageChart
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
-from threetears.evals.analysis.report.parts.tables import arms_table
+from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.rows import PriceStep, query_rows
 from threetears.evals.analysis.report_input import Criterion, Pricing, ReportInput, Unanswered
 from threetears.evals.kernel.chart_query import ChartQuery, PlanChartKind, PlannedChart
@@ -329,9 +329,9 @@ def test_every_key_of_a_money_family_reads_in_its_sets_one_form(
 
 
 @pytest.mark.parametrize("name", sorted(INPUTS))
-def test_the_options_table_cost_column_reads_in_one_form(name: str) -> None:
+def test_the_arms_key_cost_column_reads_in_one_form(name: str) -> None:
     held = INPUTS[name]
-    table = arms_table(held, block_look(held, fact_arms(held)), (), forms=PageForms.of(held))
+    table = arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table
     column = next((column for column in table.columns if column.key == "cost_per_1k"), None)
     if column is None:
         pytest.skip(f"{name} states no cost")
@@ -640,7 +640,7 @@ def test_a_cost_per_1000_times_the_volume_reaches_the_monthly_figure_within_the_
     assert checked
 
 
-# --- the options table: cost beside quality, with its pricing ------------------------------------------------------
+# --- the arms key: each cost with its pricing ----------------------------------------------------------------------
 
 
 def _priced(held: ReportInput, pricing: dict[str, Pricing], unanswered: str = "") -> ReportInput:
@@ -658,7 +658,7 @@ def _row(table: TableBlock, held: ReportInput, arm: str) -> dict[str, TableCell]
     return table.rows[[one.id for one in held.arms].index(arm)]
 
 
-def test_the_options_table_shows_the_price_source_provider_and_priced_share_beside_the_pass_rate() -> None:
+def test_the_arms_key_shows_the_price_source_provider_and_priced_share_beside_the_cost() -> None:
     held = INPUTS["r5"]
     arms = [arm.id for arm in held.arms]
     pricing = {
@@ -666,15 +666,14 @@ def test_the_options_table_shows_the_price_source_provider_and_priced_share_besi
         for arm in arms
     }
     moved = _priced(held, pricing, unanswered=arms[1])
-    table = arms_table(moved, block_look(moved, fact_arms(moved)), (), forms=PageForms.of(moved))
+    table = arms_key(moved, block_look(moved, fact_arms(moved)), forms=PageForms.of(moved)).table
     keys = [column.key for column in table.columns]
-    assert keys.index("pass_rate") < keys.index("cost_per_1k") < keys.index("priced_by")
+    assert keys.index("cost_per_1k") < keys.index("served_by") < keys.index("priced_by")
     for arm in arms:
         row = _row(table, moved, arm)
         assert row["priced_by"].value == "openrouter:reported"
-        assert row["priced_by"].flag == "served by DeepInfra"
+        assert row["served_by"].value == "DeepInfra"
         assert "all 897 calls priced" in (row["cost_per_1k"].flag or "")
-        assert row["pass_rate"].value is not None
     assert "3 calls unanswered" in (_row(table, moved, arms[1])["cost_per_1k"].flag or "")
 
 
@@ -684,7 +683,7 @@ def test_a_partly_priced_arm_says_how_many_calls_were_priced_and_shows_no_smalle
     pricing = {arm: Pricing(sources=["openrouter:reported"], calls=897, priced_calls=897) for arm in arms}
     pricing[arms[0]] = Pricing(sources=["openrouter:reported"], calls=897, priced_calls=850)
     moved = _priced(held, pricing, unanswered=arms[0])
-    table = arms_table(moved, block_look(moved, fact_arms(moved)), (), forms=PageForms.of(moved))
+    table = arms_key(moved, block_look(moved, fact_arms(moved)), forms=PageForms.of(moved)).table
     cell = _row(table, moved, arms[0])["cost_per_1k"]
     assert cell.value == "850 of 897 calls priced"
     assert "$" not in cell.text
@@ -707,7 +706,7 @@ def test_an_arm_none_of_whose_calls_were_priced_reads_unpriced() -> None:
             "scoreboard": rows,
         }
     )
-    table = arms_table(moved, block_look(moved, fact_arms(moved)), (), forms=PageForms.of(moved))
+    table = arms_key(moved, block_look(moved, fact_arms(moved)), forms=PageForms.of(moved)).table
     assert _row(table, moved, arms[0])["cost_per_1k"].value == UNPRICED
 
 
@@ -755,12 +754,12 @@ def _costing(held: ReportInput, per_1k: dict[str, float]) -> ReportInput:
     )
 
 
-def test_an_options_table_whose_costs_are_a_cent_or_more_a_run_reads_per_run() -> None:
+def test_an_arms_key_whose_costs_are_a_cent_or_more_a_run_reads_per_run() -> None:
     """r4 with each arm costing $0.05 to $0.09 a reply: the column reads per reply, in dollars, one form."""
     held = INPUTS["r4"]
     arms = [arm.id for arm in held.arms]
     planted = _costing(held, {arm: 50.0 + 10 * index for index, arm in enumerate(arms)})
-    table = arms_table(planted, block_look(planted, fact_arms(planted)), (), forms=PageForms.of(planted))
+    table = arms_key(planted, block_look(planted, fact_arms(planted)), forms=PageForms.of(planted)).table
     (column,) = [column for column in table.columns if column.key == "cost_per_1k"]
     assert column.header == "Cost per reply"
     cells = [str(row["cost_per_1k"].value) for row in table.rows]
@@ -768,9 +767,9 @@ def test_an_options_table_whose_costs_are_a_cent_or_more_a_run_reads_per_run() -
     assert cells[0] == "$0.050"
 
 
-def test_an_options_table_under_a_cent_per_1000_runs_reads_per_1000000() -> None:
+def test_an_arms_key_under_a_cent_per_1000_runs_reads_per_1000000() -> None:
     held = INPUTS["r3"]
-    table = arms_table(held, block_look(held, fact_arms(held)), (), forms=PageForms.of(held))
+    table = arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table
     (column,) = [column for column in table.columns if column.key == "cost_per_1k"]
     assert column.header == "Cost per 1,000,000 turns"
     assert all("/1000" not in str(row["cost_per_1k"].value) for row in table.rows)
@@ -801,7 +800,7 @@ def _part_priced_control() -> tuple[ReportInput, str, str]:
 def test_no_uplift_is_read_against_a_partly_priced_control() -> None:
     moved, control, candidate = _part_priced_control()
     assert moved.arms[0].role == "control"
-    table = arms_table(moved, block_look(moved, fact_arms(moved)), (), forms=PageForms.of(moved))
+    table = arms_key(moved, block_look(moved, fact_arms(moved)), forms=PageForms.of(moved)).table
     flag = _row(table, moved, candidate)["cost_per_1k"].flag or ""
     assert "no uplift: the control has 850 of 897 calls priced" in flag
     assert "%" not in flag

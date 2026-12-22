@@ -170,17 +170,21 @@ def _draft(report_input: ReportInput, words: str = "") -> ReportDoc:
     """A document recommending the first candidate, naming it by ``{arm:<id>}`` in its recommendation and its claim,
     the claim drawing every measure by arm; ``words`` appended to the recommendation."""
     first = _candidate(1)
+    contrast = next((held for held in (*report_input.contrasts, *report_input.exploratory) if held.arm == first), None)
+    compared = {"arms": [first], "measures": [contrast.measure]} if contrast is not None else None
     return ReportDoc.model_validate(
         {
             "schema": "report-doc/1",
             "story": "status",
             "headline": "The evidence supports no call yet.",
             "lede": "Each block below shows what the campaign read.",
+            "compare": compared,
+            "also_tested": "The other arms were also tested, and the tables below hold each." if compared else None,
             "recommends": [first],
             "confidence": {
                 "form": "low",
                 "caveats": [
-                    {"id": caveat.id, "material_if": "It would move the call were one made."}
+                    {"id": caveat.id, "material_if": "it moves the call, were one made"}
                     for caveat in every_caveat(report_input)
                 ],
             },
@@ -228,7 +232,7 @@ def _labels(node: Any) -> Iterator[str]:
 
 
 def _doc_page_surfaces(page: DocPage) -> dict[str, list[str]]:
-    """Where the document's page prints an arm: its prose, the options table, the arms key and the chart's labels."""
+    """Where the document's page prints an arm: its prose, the arms key and the chart's labels."""
     (claim,) = page.claims
     (evidence,) = claim.evidence
     assert evidence.chart is not None and isinstance(evidence.chart.chart, ChartBlock)
@@ -236,7 +240,6 @@ def _doc_page_surfaces(page: DocPage) -> dict[str, list[str]]:
     assert drawn is not None
     return {
         "prose": [above_appendix_text(page)],
-        "options": _cells(page.options, "option"),
         "arms key": _cells(page.arms_key.table, "arm"),
         "chart": list(_labels(drawn[1])),
     }
@@ -395,7 +398,7 @@ def test_a_name_capitalised_in_prose_rendering_instead_fails_the_surfaces_check(
     page = build(_draft(unmade), unmade, strict=True)
     surfaces = _doc_page_surfaces(page)
     assert _PRINTED[1] in surfaces["prose"][0], "the control: the mutation capitalises the prose"
-    assert _COMPUTED[1] in " | ".join(surfaces["options"]), "the control: the tables print the name as made"
+    assert _COMPUTED[1] in " | ".join(surfaces["arms key"]), "the control: the tables print the name as made"
     with pytest.raises(AssertionError):
         _assert_printed_everywhere(page)
 

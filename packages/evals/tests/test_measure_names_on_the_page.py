@@ -459,8 +459,8 @@ def test_a_written_page_and_its_record_name_a_check_in_one_form() -> None:
     # record laid out after them names it so too, through the one call over the one set of checks.
     read = subject("toyhost_doc")
     body = report_read(read.host, read.campaign_id, read.scope_id, format="markdown", static=False, trials="all").body
-    # One spelling per figure on the page: the options table and Every arm by measure read the pass rate alike (N-4).
-    assert body.count("44% (16 of 36)") >= 2 and "44.4%" not in body, "one figure, one spelling"
+    # One spelling per figure on the page (N-4).
+    assert "44% (16 of 36)" in body and "44.4%" not in body, "one figure, one spelling"
     assert "| Field accuracy check\N{NO-BREAK SPACE}↑ | 0% | 44% |" in body, (
         "the document's table names the check by what it tests"
     )
@@ -521,7 +521,7 @@ def test_a_stored_two_arm_document_s_turned_table_heads_each_row_and_links_its_c
     # (scope="row"), so the check's links its Checks entry as a column header naming it does (0.94.0 linked none: the
     # label was a <td>, and the Checks list had no link to it on the stored page).
     body, page = _written("html")
-    assert page.doc_page is not None and len(page.doc_page.options.rows) == 2, "the control: two arms"
+    assert page.doc_page is not None and len(page.doc_page.arms_key.table.rows) == 2, "the control: two arms"
     table = _laid_out_table(body, "arms_by_measure")
     assert '<th scope="col">Measure</th>' in table, "the control: the table is turned, a figure per row"
     rows = re.findall(r"<tr>(.*?)</tr>", table.split("<tbody>", 1)[1])

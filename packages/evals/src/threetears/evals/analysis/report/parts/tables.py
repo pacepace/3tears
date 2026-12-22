@@ -1,37 +1,28 @@
-"""The tables of code's own a report document's page lays out: the arms table and the arms key.
-
-**The arms table** (:func:`arms_table`), a report document's options table: every arm in the input's order, whatever
-the document says, as its chip, its role (the arms the document recommends marked ``recommended`` beside it), what
-it runs (its settings as the campaign declared them, and its served model where the settings do not name it, where
-some arm declares either), its quality and its cost side by side:
-
-- its pass rate, with its passes over its usable trials, where some arm's scoreboard holds one;
-- its cost per run (per one of what the cost counts), or per 1,000 where the column's
-  :func:`~threetears.evals.kernel.numbers.money_form` goes per 1,000 (#993): one form for the whole column, so the
-  header says which and every cell is written in it. Beside it, the uplift against the control's, the priced share of
-  the calls the cost counts (``all 897 calls priced``), and the arm's unanswered calls. A partly priced arm states
-  ``n of m calls priced`` in place of a cost, which would be a smaller total read as whole; an arm none of whose calls
-  were priced reads ``unpriced``, never ``$0``;
-- what priced it: its price sources, the providers that served its model calls, where some arm's pricing names one,
-  and the tools its cost spent on as tool spend, never as a provider of the model
-  (:class:`~threetears.evals.analysis.report_input.Pricing`).
-
-It reads no plan: which arms and columns it shows is the input's, and only the mark is the document's.
+"""The arms key: the table of code's own a report document's page lays out about its arms, first in its appendix.
 
 **The arms key** (GENERATOR §2.8, §6.1): each arm's full configuration once, and the one home of what it cost and who
-priced it: its chip, its role, its model, a column per setting that differs between the arms, its served model where
-that is not the model it names, the share of its output spent reasoning, its usable trials and its cost, then what
-priced the cost, who served its model calls and where its tools spent, each aspect named where they differ. A column is
-present where some arm holds it.
+priced it, every arm in the input's order whatever the document says: its chip, its role (the arms the document
+recommends marked ``recommended`` beside it), its model, a column per setting that differs between the arms, its served
+model where that is not the model it names, the share of its output spent reasoning, its usable trials and its cost,
+then what priced the cost, who served its model calls and where its tools spent, each aspect named where they differ. A
+column is present where some arm holds it. Which arms and columns it shows is the input's, and only the mark is the
+document's.
+
+**Its cost** is per run (per one of what the cost counts), or per 1,000 where the column's
+:func:`~threetears.evals.kernel.numbers.money_form` goes per 1,000 (#993): one form for the whole column, so the header
+says which and every cell is written in it. Beside it, the uplift against the control's, the priced share of the calls
+the cost counts (``all 897 calls priced``), and the arm's unanswered calls. A partly priced arm states ``n of m calls
+priced`` in place of a cost, which would be a smaller total read as whole; an arm none of whose calls were priced reads
+``unpriced``, never ``$0``; and an arm that ran no trial on an aspect reads ``not run`` there, since nothing of it was
+left unpriced.
 
 **A setting is said in words** (:func:`setting_said`): ``served by Anthropic only, no fallback``, never the JSON it is
 stored as, which the table's last column keeps whole for whoever has to match it. A setting an arm leaves out has the
 control's value, which its cell says; one the control does not state either is ``not stated``.
 
 **More than one aspect.** The input's scoreboard holds the lead aspect's trials alone, so where more than one aspect
-counts usable trials, each table lays out one column group per aspect, in the input's aspect order, each head naming
-its aspect (``Speed pass rate``): the arms table each aspect's pass rate, its cost and its usable trials; the arms key
-each aspect's cost and usable trials. Each aspect's figures are its keys'
+counts usable trials, the key lays out one column group per aspect, in the input's aspect order, each head naming
+its aspect (``Speed usable trials``): each aspect's usable trials and cost. Each aspect's figures are its keys'
 (``aspects.<aspect>.scoreboard.<arm>.*``, ``aspects.<aspect>.calls.unanswered.<arm>``), and its cost the one cost
 rule read on it (:func:`~threetears.evals.analysis.report.figure_keys.aspect_costs_per_thousand`), every aspect's cost
 in one form. An aspect's cost carries no uplift against the control's: that ratio's key reads the lead aspect alone.
@@ -75,17 +66,12 @@ from threetears.evals.analysis.report.parts.words import (
     REFERENCE_ROLE_WORD,
     ARMS_EYEBROW,
     ASPECT_HEADER_TEMPLATE,
-    ARMS_TABLE_ORDER,
     ARMS_TAKEAWAY,
     COST_HEADER,
-    OPTION_HEADERS,
-    OPTIONS_TITLE,
+    NOT_RUN,
     PASSES_TEMPLATE,
     PRICED_HEADER,
     RECOMMENDED_MARK,
-    SERVED_BY_IN_PART_TEMPLATE,
-    SERVED_BY_TEMPLATE,
-    TOOL_SPEND_TEMPLATE,
     UPLIFT_NOT_COMPARABLE,
 )
 from threetears.evals.analysis.report_input import Arm, Aspect, Pricing, ReportInput
@@ -93,7 +79,7 @@ from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.analysis.style import lever_reader_name
 from threetears.evals.kernel.numbers import UNPRICED
 
-__all__ = ["arms_key", "arms_table", "pass_rate_cell", "setting_said", "unanswered_calls_said"]
+__all__ = ["arms_key", "pass_rate_cell", "setting_said", "unanswered_calls_said"]
 
 
 def _said(figure: Figure | None, forms: PageForms, filters: tuple[str, ...] = ()) -> str | None:
@@ -167,97 +153,8 @@ def _chip(arm: ArmLook) -> TableCell:
     return TableCell(value=arm.name, tag=arm.tag, color=arm.token)
 
 
-def _option_cell(option: str, look: PageLook) -> TableCell:
-    """An option's cell: its arm's chip, or a modeled option's id."""
-    return _chip(look.arm(option)) if option in look.arms else TableCell(value=option)
-
-
-#: The options table's column saying what an option runs.
-_RUNS = "runs"
-
-
-def _runs(report_input: ReportInput, option: str) -> str:
-    """What an option runs, in a few words: its settings as the campaign declared them, then its served model where
-    they do not name it; empty for an option that is no arm, or declares neither."""
-    arm = next((arm for arm in report_input.arms if arm.id == option), None)
-    if arm is None:
-        return ""
-    settings = _settings(report_input, arm.id)
-    served = arm.served_model
-    if served and served not in settings:
-        return f"{settings} · {served}" if settings else served
-    return settings
-
-
-def arms_table(
-    report_input: ReportInput, look: PageLook, recommends: Collection[str], *, forms: PageForms
-) -> TableBlock:
-    """The arms table, a report document's options table (this module's account).
-
-    :param report_input: The report input the document was written from.
-    :param look: The page's look.
-    :param recommends: The arms the document recommends, by id; empty for no call.
-    :param forms: The page's forms (:meth:`~threetears.evals.analysis.report.forms.PageForms.of` over the same
-        input), which state each arm's pass rate.
-    :return: The table, a row per arm in the input's order.
-    :raises ValueError: The forms were built from another input.
-    """
-    forms = forms.checked(report_input)
-    arms = [arm.id for arm in report_input.arms]
-    described = any(_runs(report_input, arm) for arm in arms)
-    aspects = _laid_out_aspects(report_input)
-    quality = {arm: pass_rate_cell(report_input, arm, forms=forms) for arm in arms}
-    rated = not aspects and any(cell.value is not None for cell in quality.values())
-    header, cells = _arm_costs(report_input, look, forms)
-    costed = not aspects and any(cell.value is not None for cell in cells.values())
-    cells = {arm: _unknown_cost(cell) for arm, cell in cells.items()} if costed else cells
-    grouped, by_aspect = _aspect_groups(report_input, look, aspects, (_PASS_RATE, _COST, "usable"), per=1, forms=forms)
-    priced = {arm: _priced_by(_pricing(report_input, arm)) for arm in arms}
-    sourced = any(cell.value is not None or cell.flag is not None for cell in priced.values())
-    columns = [
-        TableColumn(key="option", header=OPTION_HEADERS["option"]),
-        TableColumn(key="role", header=OPTION_HEADERS["role"]),
-        *([TableColumn(key=_RUNS, header=ARM_HEADERS["settings"])] if described else []),
-        *([TableColumn(key=_PASS_RATE, header=OPTION_HEADERS[_PASS_RATE])] if rated else []),
-        *([TableColumn(key=_COST, header=header)] if costed else []),
-        *grouped,
-        *([TableColumn(key=_PRICED, header=PRICED_HEADER)] if sourced else []),
-    ]
-    rows = []
-    for arm in report_input.arms:
-        row = {
-            "option": _option_cell(arm.id, look),
-            "role": TableCell(value=_role_word(arm), flag=RECOMMENDED_MARK if arm.id in recommends else None),
-        }
-        if described:
-            row[_RUNS] = TableCell(value=_runs(report_input, arm.id) or None)
-        if rated:
-            row[_PASS_RATE] = quality[arm.id]
-        if costed:
-            row[_COST] = cells[arm.id]
-        row |= by_aspect[arm.id]
-        if sourced:
-            row[_PRICED] = priced[arm.id]
-        rows.append(row)
-    return TableBlock(
-        section=WRITER_SECTION,
-        name="options",
-        title=OPTIONS_TITLE,
-        columns=columns,
-        # Each rate prints its measure's decided text, at its measure's one precision on the whole page, recorded as
-        # it prints.
-        rows=forms.as_printed(rows),
-        order=ARMS_TABLE_ORDER,
-        total_rows=len(rows),
-    )
-
-
-#: The arms table's cost column: the options table's cost family.
+#: The key's cost column: the cost family.
 _COST = "cost_per_1k"
-
-#: The arms table's quality column, the options table's pass-rate family, and its column of what priced each cost.
-_PASS_RATE = "pass_rate"
-_PRICED = "priced_by"
 
 
 def _pricing(report_input: ReportInput, arm: str, aspect: str | None = None) -> Pricing | None:
@@ -268,7 +165,7 @@ def _pricing(report_input: ReportInput, arm: str, aspect: str | None = None) -> 
 
 
 def _arm_costs(report_input: ReportInput, look: PageLook, forms: PageForms) -> tuple[str, dict[str, TableCell]]:
-    """The arms table's cost column: its header and each arm's cell, every cost in one form (:func:`_costs`)."""
+    """The key's cost column: its header and each arm's cell, every cost in one form (:func:`_costs`)."""
     header, costs, ruler = _costs(report_input, [None], per=1)
     return header, {arm.id: _cost_cell(arm.id, report_input, look, costs, ruler, forms) for arm in report_input.arms}
 
@@ -357,26 +254,6 @@ def _priced_share(pricing: Pricing | None) -> str | None:
     return PRICED_SHARE_TEMPLATE.format(priced=pricing.priced_calls, calls=pricing.calls)
 
 
-def _priced_by(pricing: Pricing | None) -> TableCell:
-    """What priced an arm's cost: its price sources, and beside them who served its model calls (and that the rest
-    were not recorded where only some replies named one, never guessed), then the tools it spent on as tool spend
-    (never as the model's providers); empty where unsaid.
-
-    Where no reply named a provider the cell names none, as it did before any was recorded: every page built over
-    calls recorded before then reads byte for byte as it did, and a judge comparing such pages is asked what it was
-    asked when its replies were recorded."""
-    if pricing is None:
-        return TableCell(value=None)
-    served = ", ".join(pricing.providers)
-    said: list[str] = []
-    if served:
-        template = SERVED_BY_IN_PART_TEMPLATE if pricing.providers_in_part else SERVED_BY_TEMPLATE
-        said.append(template.format(providers=served))
-    if pricing.tool_providers:
-        said.append(TOOL_SPEND_TEMPLATE.format(providers=", ".join(pricing.tool_providers)))
-    return TableCell(value=", ".join(pricing.sources) or None, flag="; ".join(said) or None)
-
-
 # --- more than one aspect ----------------------------------------------------------------------------------------
 #
 # The by-arm maps hold the lead aspect's figures alone, so a table of an input with several aspects lays out each
@@ -415,7 +292,7 @@ def pass_rate_cell(report_input: ReportInput, arm: str, aspect: str | None = Non
     """An arm's pass rate on one aspect, as its scoreboard counts it, its passes over its usable trials beside it; on
     the lead aspect, an arm its scoreboard counts no passes for reads the ``pass_rate.<arm>`` figure, which falls back
     to the input's ``pass_rate`` measure where no arm's scoreboard counts passes. Every table's pass-rate cell is this
-    one, so the options, arms and full-results tables state one rate for an arm, in the pass rate's form on the page.
+    one, so page one and the full-results tables state one rate for an arm, in the pass rate's form on the page.
 
     :param report_input: The report input.
     :param arm: The arm, by id.
@@ -458,19 +335,15 @@ def _aspect_groups(
     per: int,
     forms: PageForms,
 ) -> tuple[list[TableColumn], dict[str, dict[str, TableCell]]]:
-    """Each laid-out aspect's column group, in the input's aspect order, of the families asked (``pass_rate``,
-    ``cost_per_1k``, ``usable``, in that order within a group), and each arm's cells, by arm; a column no arm fills is
-    left out, and a cost column that some arm fills says ``unpriced`` for an arm it states no cost for. A pass rate and
-    a cost's marks are stated in the page's ``forms``.
+    """Each laid-out aspect's column group, in the input's aspect order, of the families asked
+    (``cost_per_1k``, ``usable``, in that order within a group), and each arm's cells, by arm; a column no arm fills is
+    left out. In one some arm fills, an arm that ran no trial on the aspect says so, and one that ran and states no cost
+    reads ``unpriced``. A cost's marks are stated in the page's ``forms``.
     """
     if not aspects:
         return [], {arm.id: {} for arm in report_input.arms}
     cost_header, costs, ruler = _costs(report_input, [aspect.id for aspect in aspects], per=per)
     readers: dict[str, tuple[str, Callable[[Aspect, str], TableCell]]] = {
-        _PASS_RATE: (
-            OPTION_HEADERS[_PASS_RATE],
-            lambda aspect, arm: _aspect_pass_rate(report_input, arm, aspect, forms),
-        ),
         _COST: (cost_header, lambda aspect, arm: _cost_cell(arm, report_input, look, costs, ruler, forms, aspect.id)),
         "usable": (ARM_HEADERS["usable"], lambda aspect, arm: _trials(report_input, arm, aspect.id)),
     }
@@ -483,18 +356,17 @@ def _aspect_groups(
             column = {arm.id: read(aspect, arm.id) for arm in report_input.arms}
             if not any(cell.value is not None for cell in column.values()):
                 continue
-            if family == _COST:
-                column = {arm: _unknown_cost(cell) for arm, cell in column.items()}
+            board = aspect_board(report_input, aspect.id)
+            for arm, cell in column.items():
+                if arm not in board:
+                    column[arm] = TableCell(value=NOT_RUN)
+                elif family == _COST:
+                    column[arm] = _unknown_cost(cell)
             key = _aspect_key(family, aspect)
             columns.append(TableColumn(key=key, header=_aspect_header(aspect, header)))
             for arm, cell in column.items():
                 cells[arm][key] = cell
     return columns, cells
-
-
-def _aspect_pass_rate(report_input: ReportInput, arm: str, aspect: Aspect, forms: PageForms) -> TableCell:
-    """One aspect's pass-rate cell (:func:`pass_rate_cell`), in the page's forms."""
-    return pass_rate_cell(report_input, arm, aspect.id, forms=forms)
 
 
 def _setting_name(report_input: ReportInput, setting: str) -> str:
@@ -503,16 +375,6 @@ def _setting_name(report_input: ReportInput, setting: str) -> str:
     keys (``Reasoning budget``), else its id read as words where nothing declares it."""
     declared = report_input.lever_names | {factor.id: factor.name for factor in report_input.factors if factor.name}
     return lever_reader_name(setting, declared)
-
-
-def _settings(report_input: ReportInput, arm_id: str) -> str:
-    """An arm's configuration, once: its model as written, then each other setting by its reader name and its value
-    as written (``Meridian-4.1 · max output tokens 32k · reasoning medium``)."""
-    arm = next(arm for arm in report_input.arms if arm.id == arm_id)
-    return " · ".join(
-        str(value) if setting == "model" else f"{_setting_name(report_input, setting)} {value}"
-        for setting, value in arm.settings.items()
-    )
 
 
 #: What a stored value cut short ends on, and what its words then say.
@@ -654,7 +516,7 @@ def _pricing_columns(
 
     readers: dict[str, tuple[str, Callable[[Pricing], str]]] = {
         "served_by": (SERVED_BY_HEADER, served),
-        _PRICED: (PRICED_HEADER, lambda pricing: ", ".join(pricing.sources)),
+        "priced_by": (PRICED_HEADER, lambda pricing: ", ".join(pricing.sources)),
         "tools": (TOOLS_HEADER, lambda pricing: ", ".join(pricing.tool_providers)),
     }
     places: list[tuple[str, str | None]] = [(given_name(one.id, one.name), one.id) for one in aspects] or [("", None)]
@@ -672,11 +534,14 @@ def _pricing_columns(
     return columns, cells
 
 
-def arms_key(report_input: ReportInput, look: PageLook, *, forms: PageForms) -> PageArmsKey:
+def arms_key(
+    report_input: ReportInput, look: PageLook, recommends: Collection[str] = (), *, forms: PageForms
+) -> PageArmsKey:
     """The arms key (this module's account).
 
     :param report_input: The report input.
     :param look: The page's look.
+    :param recommends: The arms the document recommends, by id, each marked beside its role; empty for no call.
     :param forms: The page's forms, which state each arm's reasoning share and cost.
     :return: The key, under code's eyebrow and takeaway.
     :raises ValueError: The forms were built from another input.
@@ -709,7 +574,7 @@ def arms_key(report_input: ReportInput, look: PageLook, *, forms: PageForms) -> 
         reasoning = held_figure(f"reasoning_ratio.{arm.id}", report_input) if arm.reasoning_ratio is not None else None
         cells: dict[str, TableCell] = {
             "arm": _chip(look.arm(arm.id)),
-            "role": TableCell(value=_role_word(arm)),
+            "role": TableCell(value=_role_word(arm), flag=RECOMMENDED_MARK if arm.id in recommends else None),
             "served_model": TableCell(value=arm.served_model),
             "reasoning": TableCell(value=_said(reasoning, forms)),
             "usable": _trials(report_input, arm.id),

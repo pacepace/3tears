@@ -13410,7 +13410,7 @@
   "id": "01a1c2b3-9ac1-77cc-b91d-7031f8f4d3e2:session:analyst",
   "name": "analyst",
   "report_doc_id": "01a1c2b3-9ac1-77cc-b91d-7031f8f4d3e2",
-  "schema_version": 14,
+  "schema_version": 15,
   "scope_id": "toyhost-scope",
   "session": {
    "bounces": 0,
@@ -13459,7 +13459,7 @@
   "id": "01a1c2b3-9ac1-77cc-b91d-7031f8f4d3e2:session:editor-1",
   "name": "editor-1",
   "report_doc_id": "01a1c2b3-9ac1-77cc-b91d-7031f8f4d3e2",
-  "schema_version": 14,
+  "schema_version": 15,
   "scope_id": "toyhost-scope",
   "session": {
    "format": 3,
@@ -13497,78 +13497,81 @@
   "created_at": "2026-11-09T23:45:12.898523+00:00",
   "created_by": "agent:test",
   "doc": {
-   "claims": [
-    {
-     "caveats": [],
-     "durable": true,
-     "evidence": [
-      {
-       "block": "table",
-       "caption": "Each arm's measures.",
-       "emphasis": "",
-       "query": {
-        "arms": [],
-        "aspect": "extract_invoice_fields",
-        "limit": 0,
-        "measures": [],
-        "small_multiples_by": "none",
-        "source": "measures",
-        "strata": [],
-        "transform": "none"
-       },
-       "reference": null
-      }
-     ],
-     "id": "c1",
-     "text": "The two token budgets read alike on invoice extraction.",
-     "weight": "lead"
-    }
-   ],
+   "schema": "report-doc/1",
+   "story": "status",
+   "headline": "The two token budgets read alike on invoice extraction.",
+   "lede": "Neither arm is shown ahead on this campaign's evidence.",
+   "flag": null,
+   "compare": null,
+   "also_tested": null,
+   "recommends": [],
    "confidence": {
+    "form": "low",
     "caveats": [
      {
-      "checked": null,
       "id": "judge_uncalibrated",
       "label": null,
-      "material_if": "only if the judge grades the two arms differently"
+      "material_if": "only if the judge grades the two arms differently",
+      "checked": null
      },
      {
-      "checked": null,
       "id": "no_control",
       "label": null,
-      "material_if": "only if a baseline would read differently"
+      "material_if": "only if a baseline would read differently",
+      "checked": null
      },
      {
-      "checked": null,
       "id": "nothing_declared",
       "label": null,
-      "material_if": "only if an owner line sits between the arms"
+      "material_if": "only if an owner line sits between the arms",
+      "checked": null
      }
-    ],
-    "form": "low"
+    ]
    },
    "decision": [
     {
      "slot": "recommendation",
+     "title": null,
      "text": "No call: run more cases before choosing a budget."
     }
    ],
-   "explore": [],
-   "flag": null,
-   "headline": "The two token budgets read alike on invoice extraction.",
-   "lede": "Neither arm is shown ahead on this campaign's evidence.",
-   "method": [
+   "claims": [
     {
+     "id": "c1",
+     "text": "The two token budgets read alike on invoice extraction.",
+     "weight": "lead",
+     "evidence": [
+      {
+       "block": "table",
+       "query": {
+        "source": "measures",
+        "aspect": "extract_invoice_fields",
+        "measures": [],
+        "arms": [],
+        "strata": [],
+        "limit": 0,
+        "transform": "none",
+        "small_multiples_by": "none"
+       },
+       "reference": null,
+       "emphasis": "",
+       "caption": "Each arm's measures."
+      }
+     ],
      "caveats": [],
-     "term": "Arms",
-     "text": "Two token budgets."
+     "durable": true
     }
    ],
-   "next": [],
+   "explore": [],
    "omitted": [],
-   "recommends": [],
-   "schema": "report-doc/1",
-   "story": "status"
+   "next": [],
+   "method": [
+    {
+     "term": "Arms",
+     "text": "Two token budgets.",
+     "caveats": []
+    }
+   ]
   },
   "doc_type": "eval_report_doc",
   "ending": "stored",
@@ -13786,7 +13789,7 @@
    }
   },
   "id": "01a1c2b3-9ac1-77cc-b91d-7031f8f4d3e2",
-  "schema_version": 14,
+  "schema_version": 15,
   "scope_id": "toyhost-scope",
   "snapshot_id": "report-snapshot:8f2778043370235e1785862ca04b4a81"
  },

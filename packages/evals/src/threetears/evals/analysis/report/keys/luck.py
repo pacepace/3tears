@@ -42,18 +42,39 @@ class ChangeLuck:
     :ivar better: Whether the change is in the first arm's favour; None where the measure has no better direction.
     :ivar up: Whether the first arm reads higher.
     :ivar within: Whether the strict test showed the change within the measure's margin.
+    :ivar spend: Whether the measure is money spent, whose change is said as costing more or less.
     """
 
     luck: float
     better: bool | None
     up: bool
     within: bool = False
+    spend: bool = False
 
     @property
     def said(self) -> str:
         """What the change comes to, the arm left to the row or the sentence: ``likely worse``."""
-        words = luck_verdict(self.luck, "", better=self.better, up=self.up)
+        words = self.verdict()
         return f"{words}, {WITHIN_MARGIN}" if self.within else words
+
+    def verdict(self, arm: str = "") -> str:
+        """What the change comes to by its luck alone, naming the arm where one is given: ``1214 clearly costs more``.
+        Every cell and sentence that says a change by its luck reads it here, so one gap has one wording.
+
+        :param arm: The arm, as the reader knows it; empty where the row or the sentence names it.
+        :return: The words.
+        """
+        return luck_verdict(self.luck, arm, better=self.better, up=self.up, spend=self.spend)
+
+
+#: The units a measure of money states its figures in.
+_DOLLARS = frozenset({"usd", "usd_per_1k", "usd_per_1m", "dollars"})
+
+
+def _is_spend(report_input: ReportInput, key: str, higher: bool | None) -> bool:
+    """Whether a measure is money spent: its unit is dollars, and nothing says more of it is better (a saving)."""
+    measure = report_input.measures.get(key)
+    return measure is not None and measure.unit in _DOLLARS and higher is not True
 
 
 def higher_is_better(report_input: ReportInput, key: str, *, kind: str | None = None) -> bool | None:
@@ -96,6 +117,7 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
         better=None if higher is None else (change > 0) == higher,
         up=change > 0,
         within=contrast.verdict == "equivalent",
+        spend=_is_spend(report_input, contrast.measure, higher),
     )
 
 

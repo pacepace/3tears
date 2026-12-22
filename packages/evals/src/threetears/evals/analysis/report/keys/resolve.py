@@ -1054,14 +1054,19 @@ def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms
         return one.number, one.suffix
 
     # How the two ends read together, and are joined, is the page's forms' (:meth:`PageForms.key_interval`).
-    return forms.key_interval(
+    said = forms.key_interval(
         figure, (low, high), one_end, spelling=spelling, absolute=absolute, joined="interval" in chosen
     )
+    # A unit each end keeps under every filter is still said once, after the high end (``2.6 to 3.9 times``).
+    return said.replace(f" {figure.unit}", "", said.count(f" {figure.unit}") - 1) if figure.unit in _KEPT_UNITS else said
 
 
 def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
     """Replace every figure key in report prose with its value, and every ``{arm:<id>}`` with the arm's name
     (:func:`~threetears.evals.analysis.report.keys.names.prose_arm_names`), its letter tag left to tables and charts.
+
+    **A sentence says a cost's unit once**: the first cost in it prints what it is per (``$16 per 1,000 replies``), and
+    each later one in the sentence that is per the same prints its amount alone (``against $4.82``).
 
     :param text: Report prose.
     :param arm_names: Each arm's computed short name, by id (GENERATOR §6.1). An arm declaring a short name
@@ -1076,11 +1081,14 @@ def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
     report_input = forms.report_input
     named: dict[str, str] | None = None
     pieces: list[str] = []
+    units: set[str] = set()
     at = 0
     for key in keys_in(text):
         if key.span is None:
             raise TypeError(f"{key.path} was found in the text with no span")
         start, end = key.span
+        if _SENTENCE_ENDS.search(text[at:start]):
+            units.clear()
         figure = resolve(key.path, report_input)
         if figure.kind == "arm":
             if named is None:
@@ -1093,10 +1101,21 @@ def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
                 # cannot capitalise a word code spells for it ("Ten conversations", never "ten conversations"). A key
                 # alone is a figure, not a sentence, and reads as its filter spells it.
                 written = written[:1].upper() + written[1:]
+            if (per := _PER_COUNT.search(written)) is not None and "$" in written:
+                if per.group(0) in units:
+                    written = written[: per.start()] + written[per.end() :]
+                units.add(per.group(0))
         pieces.extend((text[at:start], written))
         at = end
     pieces.append(text[at:])
     return "".join(pieces)
+
+
+#: What a cost is per, as code writes it after an amount: `` per 1,000 replies``, up to what it says beside the amount.
+_PER_COUNT = re.compile(r" per [\d,]+ [^(]+?(?= \(|$)")
+
+#: A sentence's end in the writer's words between two keys.
+_SENTENCE_ENDS = re.compile(r"[.!?…][\"'”’)\]]*\s|\n")
 
 
 def _opens_sentence(before: str) -> bool:

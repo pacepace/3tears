@@ -15,16 +15,16 @@ the page has or their order.
   and date as figure keys where the input holds the figure), its keys written out. *Draft*: a page its editor's review did not clear says so first, under the masthead, in code's
   one line (:func:`~threetears.evals.analysis.report.doc_page.model.draft_line`), its open findings listed in the
   appendix; the caller says which a page is (``draft``), from the stored document's
-  :attr:`~threetears.evals.kernel.report_doc.EvalReportDoc.draft`. *Headline*, *lede*, *flag*: the document's prose, every figure key written out with each arm's name
-  and tag (:func:`~threetears.evals.analysis.report.figure_keys.render`).
-- *Confidence*: the form in code's words, then each caveat in the document's order: its label (code's for a caveat
-  code assigns, from :data:`~threetears.evals.analysis.report.doc_page.words.CAVEAT_LABELS`; the analyst's for an
-  ``analyst:`` one), then the analyst's clause, or code's checked line where code proved it immaterial
-  (:func:`~threetears.evals.analysis.report.call.caveat_materiality`).
-- *Decision*: each entry in the document's order, titled by its slot word alone.
-- *Options*: every arm, with its settings, served model and cost, the arms ``recommends`` names marked
-  (:func:`~threetears.evals.analysis.report.parts.tables.arms_table`).
-- *Claims*: in the document's order, each with the labels of the caveats the document lands beside it (as the
+  :attr:`~threetears.evals.kernel.report_doc.EvalReportDoc.draft`. *Headline*, *lede*, *flag*, *also tested*: the document's prose, every figure key written out
+  (:func:`~threetears.evals.analysis.report.figure_keys.render`).
+- *Comparison*: page one's table of what the document's ``compare`` names, every value code's
+  (:mod:`~threetears.evals.analysis.report.doc_page.compare`).
+- *Decision*: each entry in the document's order, opened by its own lead-in, else its slot word's title.
+- *Confidence*: the form in code's words, then the caveats in code's order, those of one cause in one line
+  (:mod:`~threetears.evals.analysis.report.doc_page.caveats`): each its sentence (code's for a caveat code assigns, the
+  analyst's for an ``analyst:`` one), then the analyst's condition, or code's checked line where code proved it
+  immaterial (:func:`~threetears.evals.analysis.report.call.caveat_materiality`).
+- *Claims*: in the document's order, each its first sentence as its heading and the rest as text under it, with the labels of the caveats the document lands beside it (as the
   confidence labels them), each distinct label once, so a caveat landed on a claim is one its reader and the editor
   see; a label several share says how many and the arms their records name. Each evidence block is
   completed and drawn by the code ``block_render`` uses:
@@ -33,7 +33,7 @@ the page has or their order.
   :func:`~threetears.evals.analysis.report.block_spec.block_look` (the arms in the input's order, nothing
   recommended), so a block on the page is the block the analyst saw drawn, value for value.
 - *Explore*: a table of the document's prose rows. *Next steps*: after the claims.
-- *Appendix*: the arms key, every table the input holds
+- *Appendix*: the arms key, the arms ``recommends`` names marked; every table the input holds
   (:func:`~threetears.evals.analysis.report.parts.full_results.every_table`), what was left out and why, Method
   (each term with the labels of the caveats landed on it), the editor's findings left open, and the made line.
 
@@ -57,11 +57,14 @@ from dataclasses import dataclass, field
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.blocks import TableBlock, TableCell, TableColumn
+from threetears.evals.analysis.report.doc_page.caveats import RankedCaveat, caveat_label, caveat_line, page_order
+from threetears.evals.analysis.report.doc_page.compare import compare_table
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
     DocCheck,
     DocClaim,
     DocConfidence,
+    DocEntry,
     DocEvidence,
     DocFinding,
     DocNext,
@@ -70,24 +73,22 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocTerm,
 )
 from threetears.evals.analysis.report.doc_page.words import (
-    CAVEAT_LABELS,
     CAVEAT_REPEATED,
     CAVEAT_REPEATED_ON,
     CLAIM_WORD,
+    CONFIDENCE_SAID,
     DEGRADED_BLOCK,
     DEGRADED_PAGE,
     DEGRADED_TABLE,
     EXPLORE_HEADERS,
     EXPLORE_TITLE,
-    LATE_NAMED,
     PAGE_WORD,
-    SET_APART,
     SEVERITY_WORDS,
     SLOT_TITLES,
     UNRESOLVED,
 )
 from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.names import NamedKind, input_check_name, prose_arm_names
+from threetears.evals.analysis.report.keys.names import input_check_name, prose_arm_names
 from threetears.evals.analysis.report.keys.resolve import format_figure, is_figure_key, render, resolve
 from threetears.evals.analysis.report.md_parts import one_line
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -99,25 +100,30 @@ from threetears.evals.analysis.report.parts.model import (
     WRITER_SECTION,
     PageChart,
     PageMasthead,
-    PageSlot,
 )
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
-from threetears.evals.analysis.report.parts.tables import arms_key, arms_table
-from threetears.evals.analysis.report.parts.words import CONFIDENCE_WORDS, REFERENCE_TEMPLATE
+from threetears.evals.analysis.report.parts.tables import arms_key
+from threetears.evals.analysis.report.parts.words import REFERENCE_TEMPLATE, explains_strict_intervals
 from threetears.evals.analysis.report.call import (
     Caveat,
     ImpliedCaveat,
     Materiality,
     caveat_materiality,
     every_caveat,
-    late_subject,
 )
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.report.doc_page.prose import reads_as_a_tag
+from threetears.evals.analysis.report.doc_page.prose import reads_as_a_tag, split_sentences
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.style import humanize, measure_name
-from threetears.evals.kernel.report_doc import DocCaveat, Evidence, ReportDoc, ReportFinding, is_analyst_caveat
+from threetears.evals.kernel.report_doc import (
+    DecisionEntry,
+    DocCaveat,
+    Evidence,
+    ReportDoc,
+    ReportFinding,
+    is_analyst_caveat,
+)
 from threetears.evals.kernel.chart_query import ChartSpec, PlannedChart
 
 #: The entry points, with their callers: :func:`build`, for the writing loop's editor (the page text); the store gate
@@ -135,13 +141,6 @@ _CAVEAT_KEY = re.compile(r"\{caveats\.([^{}|]+)(?:\|[^{}]*)?\}")
 
 #: The kind of block a block that no longer draws as its own falls back to: a table of its values.
 _TABLE = "table"
-
-#: The caveat kinds whose id names something by a reader name, and which kind of name it is.
-_READER_NAMED: Mapping[str, NamedKind] = {
-    "unsettled": "aspect",
-    "point_estimate": "criterion",
-    "borderline": "criterion",
-}
 
 #: How the explore table orders its rows.
 _EXPLORE_ORDER = "as the report lists them"
@@ -238,13 +237,14 @@ def _keyed_noun(key: str, noun: str, report_input: ReportInput) -> str:
 
 
 def _masthead_counts(report_input: ReportInput, kind: str) -> str:
-    """The masthead's counts, as figure keys where they resolve: the arms, then the tasks or aspects, then the cases;
+    """The masthead's counts, as figure keys where they resolve: the arms, the control by the name the page prints for
+    it (never its label, which the page's own check refuses where the two differ, #1632), then the tasks or aspects, then the cases;
     each noun singular where its count is one (``vs 1 candidate``, ``× 1 repeat``)."""
     counts: list[str] = []
     if kind == "change":
-        name = _first_resolving(("control.name", "control.id"), report_input)
+        name = next((arm.name for arm in fact_arms(report_input) if arm.role == "control"), None)
         candidates = _keyed_noun("n_candidates", "candidate", report_input)
-        counts.append(f"{{{name}}} vs {{n_candidates}} {candidates}" if name else f"{{n_candidates}} {candidates}")
+        counts.append(f"{name} vs {{n_candidates}} {candidates}" if name else f"{{n_candidates}} {candidates}")
     elif kind == "choice":
         counts.append(f"{len(report_input.arms)} arms")
     if report_input.tasks:
@@ -278,59 +278,6 @@ def _masthead(reader: _Reader) -> PageMasthead:
     )
 
 
-def _late_name(rest: str, look: PageLook, report_input: ReportInput) -> str:
-    """A late criterion as its label names it: what was set, and, where the page holds more than one aspect or another
-    late criterion of its kind, the aspect and the measure its id names, so each line says which one it is."""
-    criterion, _, name = rest.partition(":")
-    word = humanize("dimension", criterion)
-    kin = sum(late.criterion == criterion for late in report_input.caveats.late_criteria)
-    if not name or (len(report_input.aspects) < 2 and kin < 2):
-        return word
-    late = next(
-        (late for late in report_input.caveats.late_criteria if (late.criterion, late.name or "") == (criterion, name)),
-        None,
-    )
-    aspect, measure = late_subject(report_input, late) if late is not None else (None, None)
-    measure_kind: NamedKind = "judged" if measure in report_input.judged else "measure"
-    if aspect is not None and measure is not None:
-        return LATE_NAMED["both"].format(
-            criterion=word, aspect=look.reader("aspect", aspect), measure=look.reader(measure_kind, measure)
-        )
-    if aspect is not None:
-        return LATE_NAMED["aspect"].format(criterion=word, aspect=look.reader("aspect", aspect))
-    return LATE_NAMED["measure"].format(
-        criterion=word,
-        measure=look.reader(measure_kind, measure) if measure is not None else look.reader("criterion", name),
-    )
-
-
-def _unreported_name(observation: str) -> str:
-    """An unreported observation as its label names it, whole: the measure's name in words, then its reason in
-    parentheses as written, where it has one (``grounded share (a judge-graded host measure: ...; dropped, not
-    pooled)``). The reason is free text that may hold a colon, so nothing after the name is cut or reworded, and two
-    measures dropped for one reason keep two labels."""
-    name, opened, reason = observation.partition(" (")
-    return f"{humanize('dimension', name)}{opened}{reason}"
-
-
-def _code_label(caveat: Caveat | ImpliedCaveat, look: PageLook, report_input: ReportInput) -> str:
-    """A caveat code assigns, labelled by its kind, naming what its id names as a reader is shown it."""
-    rest = caveat.id.partition(":")[2]
-    named = _READER_NAMED.get(caveat.kind)
-    if named is not None:
-        name = look.reader(named, rest)
-    elif caveat.kind == "late":
-        name = _late_name(rest, look, report_input)
-    elif caveat.kind == "unreported":
-        name = _unreported_name(rest)
-    else:
-        # The other kinds' ids name an identifier, a confound's or an apparatus dimension's namespaced
-        # (``world:scan_quality``, ``observed:reasoning_ratio``): the namespace is no part of what a reader is shown.
-        name = humanize("dimension", rest.rsplit(":", 1)[-1])
-    label = CAVEAT_LABELS.get(caveat.kind, humanize("dimension", caveat.kind)).format(name=name)
-    return label_case(label)
-
-
 @dataclass(frozen=True)
 class _Labels:
     """Each caveat's label wherever the document names it: code's for a caveat code assigns, else the analyst's from
@@ -348,7 +295,7 @@ class _Labels:
         """
         assigned = self.code.get(caveat_id)
         if assigned is not None:
-            return _code_label(assigned, self.look, self.reader.report_input)
+            return caveat_label([assigned], self.reader.report_input, self.look)
         own = self.declared.get(caveat_id)
         if is_analyst_caveat(caveat_id) and own is not None:
             # The analyst's label is the document's prose, so its figure keys are written out as every other field's.
@@ -407,29 +354,53 @@ def _labels(doc: ReportDoc, reader: _Reader, look: PageLook) -> _Labels:
     )
 
 
-def _caveat(
-    caveat: DocCaveat, path: str, reader: _Reader, labels: _Labels, materiality: Mapping[str, Materiality]
-) -> DocCaveatLine:
-    label = labels.label(caveat.id, f"{path}.id")
-    if caveat.material_if is not None:
-        return DocCaveatLine(label=label, text=reader.written(caveat.material_if, f"{path}.material_if"), checked=False)
+def _checked_line(caveat: DocCaveat, path: str, reader: _Reader, materiality: Mapping[str, Materiality]) -> str:
+    """Code's line for a caveat it proved immaterial; strict refuses one it does not prove so."""
     held = materiality.get(caveat.id)
     if held is None or held.checked is None:
         reader.refuse(f"{path}.checked", "is checked immaterial, which code does not prove on this input")
-        return DocCaveatLine(label=label, text=UNRESOLVED, checked=True)
-    return DocCaveatLine(label=label, text=held.checked, checked=True)
+        return UNRESOLVED
+    return held.checked
+
+
+def _caveat(
+    ranked: RankedCaveat, doc: ReportDoc, reader: _Reader, labels: _Labels, materiality: Mapping[str, Materiality]
+) -> DocCaveatLine:
+    """One line of the caveats: one caveat, or the several of one cause it says together."""
+    held = [(f"confidence.caveats[{index}]", doc.confidence.caveats[index]) for index in ranked.at]
+    said = [labels.label(caveat.id, f"{path}.id") for path, caveat in held]
+    assigned = [labels.code[caveat.id] for _, caveat in held if caveat.id in labels.code]
+    # Only code's caveats share a cause, so a line of several is one code words whole.
+    label = caveat_label(assigned, reader.report_input, labels.look) if len(assigned) > 1 else said[0]
+    if held[0][1].checked is not None:
+        lines = dict.fromkeys(_checked_line(caveat, path, reader, materiality) for path, caveat in held)
+        return DocCaveatLine(label=label, text=" ".join(lines), checked=True)
+    return caveat_line(
+        label,
+        [
+            reader.written(caveat.material_if, f"{path}.material_if")
+            for path, caveat in held
+            if caveat.material_if is not None
+        ],
+    )
 
 
 def _confidence(doc: ReportDoc, reader: _Reader, labels: _Labels) -> DocConfidence:
     materiality = caveat_materiality(reader.report_input)
+    leads, rest = page_order(doc, reader.report_input)
     return DocConfidence(
         form=doc.confidence.form,
-        words=CONFIDENCE_WORDS[doc.confidence.form],
-        caveats=[
-            _caveat(caveat, f"confidence.caveats[{index}]", reader, labels, materiality)
-            for index, caveat in enumerate(doc.confidence.caveats)
-        ],
+        words=CONFIDENCE_SAID[doc.confidence.form],
+        leads=[_caveat(caveat, doc, reader, labels, materiality) for caveat in leads],
+        rest=[_caveat(caveat, doc, reader, labels, materiality) for caveat in rest],
     )
+
+
+def _lead_in(entry: DecisionEntry, index: int, reader: _Reader) -> str:
+    """An entry's bold lead-in: the analyst's own, less a colon it wrote (the page writes it), else its slot word's."""
+    if entry.title is None:
+        return SLOT_TITLES[entry.slot]
+    return reader.written(entry.title, f"decision[{index}].title").rstrip(" :.")
 
 
 def _planned(kind: str, evidence: Evidence, *, reference: bool) -> PlannedChart:
@@ -644,6 +615,24 @@ def _checks(report_input: ReportInput) -> list[DocCheck]:
     return sorted(named, key=lambda held: held.expression)
 
 
+def _explained_once(claims: Sequence[DocClaim]) -> list[DocClaim]:
+    """The claims with the caption that explains a strict interval beside a luck figure kept under the first block that
+    needs it and taken off every later one: it teaches a reader to read the page's marks, which one telling does."""
+    told = False
+    said: list[DocClaim] = []
+    for claim in claims:
+        evidence = []
+        for block in claim.evidence:
+            chart = block.chart
+            if chart is not None:
+                notes = [note for note in chart.notes if not (told and explains_strict_intervals(note))]
+                told = told or any(explains_strict_intervals(note) for note in notes)
+                block = block.model_copy(update={"chart": chart.model_copy(update={"notes": notes})})
+            evidence.append(block)
+        said.append(claim.model_copy(update={"evidence": evidence}))
+    return said
+
+
 def build(
     doc: ReportDoc,
     report_input: ReportInput,
@@ -677,11 +666,13 @@ def build(
         if arm not in held:
             reader.refuse(f"recommends[{index}]", f"names arm {arm!r}, which the input does not hold")
     labels = _labels(doc, reader, look)
+    said = [split_sentences(reader.written(claim.text, f"claims[{i}].text")) for i, claim in enumerate(doc.claims)]
     claims = [
         DocClaim(
             id=claim.id,
             place=place,
-            text=reader.written(claim.text, f"claims[{place - 1}].text"),
+            text=said[place - 1][0].removesuffix("."),
+            body=said[place - 1][1],
             weight=claim.weight,
             evidence=[
                 _evidence(evidence, f"claims[{place - 1}].evidence[{index}]", reader, look)
@@ -696,21 +687,20 @@ def build(
         title=report_input.meta.campaign,
         masthead=_masthead(reader),
         headline=reader.written(doc.headline, "headline"),
-        lede=reader.written(doc.lede, "lede"),
+        lede=reader.written(doc.lede, "lede") if doc.lede is not None else "",
         flag=reader.written(doc.flag, "flag") if doc.flag is not None else "",
+        compare=compare_table(report_input, doc.compare, look, forms=forms) if doc.compare is not None else None,
+        also_tested=reader.written(doc.also_tested, "also_tested") if doc.also_tested is not None else "",
         confidence=_confidence(doc, reader, labels),
         decision=[
-            PageSlot(
+            DocEntry(
                 key=entry.slot,
-                title=SLOT_TITLES[entry.slot],
+                title=_lead_in(entry, index, reader),
                 text=reader.written(entry.text, f"decision[{index}].text"),
-                highlighted=entry.slot in SET_APART,
             )
             for index, entry in enumerate(doc.decision)
         ],
-        options=arms_table(report_input, look, doc.recommends, forms=forms),
-        recommended_rows=[index for index, arm in enumerate(report_input.arms) if arm.id in doc.recommends],
-        claims=claims,
+        claims=_explained_once(claims),
         explore=_explore(doc, reader),
         next=[
             DocNext(
@@ -719,7 +709,7 @@ def build(
             )
             for index, step in enumerate(doc.next)
         ],
-        arms_key=arms_key(report_input, look, forms=forms),
+        arms_key=arms_key(report_input, look, doc.recommends, forms=forms),
         full_results=every_table(report_input, look, forms=forms),
         omitted=[
             DocOmitted(

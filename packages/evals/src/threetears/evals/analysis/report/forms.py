@@ -80,7 +80,7 @@ from threetears.evals.analysis.report.charts import KitChart
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
 from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, report_rulers
 from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.prices import MULTIPLE_UNIT
+from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT
 from threetears.evals.analysis.report.keys.reads import criterion_ruler, held_means
 from threetears.evals.analysis.report.keys.resolve import (
     figure_unit,

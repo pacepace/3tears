@@ -733,7 +733,7 @@ def _served_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[EditorF
 
 def _compared(doc: ReportDoc) -> tuple[list[str], list[str]]:
     """The arms and the measures page one's table compares with the control; none of either where it compares none."""
-    compare = getattr(doc, "compare", None)
+    compare = doc.compare
     return ([], []) if compare is None else (list(compare.arms), list(compare.measures))
 
 

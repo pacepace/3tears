@@ -11,8 +11,8 @@ document itself, the input's arms, the figure keys and code's caveats.
 - **Every block is the block the analyst saw**: each evidence block's values table on the page is ``block_render``'s
   for the same kind, query, reference line and emphasis, row for row; a claim of two blocks draws both, in order; a
   reference line is code's, at the figure its key reads; emphasis is drawn.
-- **The options table** holds every arm of the input in its order, the ones ``recommends`` names marked and set apart,
-  no other; the four tradeoff documents recommend nothing, so none is.
+- **The arms key** opens the appendix: every arm of the input in its order, the ones ``recommends`` names marked, no
+  other; the four tradeoff documents recommend nothing, so none is. No table of configurations stands above it.
 - **The appendix and Method** are always on the page, in every form, after every claim.
 - **No internal id above the appendix**: no caveat id, measure key, claim id or arm id (where its name differs) is in
   the text above the appendix, which holds each block's values and every string its drawn chart shows a reader.
@@ -51,9 +51,12 @@ from threetears.evals.analysis.report.doc_page.words import (
     CAVEATS_TEMPLATE,
     DEGRADED_PAGE,
     FINDINGS_TITLE,
+    LATE_ON,
+    LATE_SENTENCE,
     METHOD_TITLE,
     OMITTED_TITLE,
     SEVERITY_WORDS,
+    TANGLED_NOWHERE,
 )
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import format_figure, render, resolve
@@ -274,24 +277,21 @@ def test_emphasis_is_drawn() -> None:
     assert kit(_page(name)) != kit(build(plain, _input(name), strict=True))
 
 
-# --- the options table -----------------------------------------------------------------------------------------------
+# --- the arms key -----------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", _ALL)
-def test_every_arm_is_in_the_options_table_and_only_the_recommended_are_marked(name: str) -> None:
-    """A row per arm of the input, in its order, each named by its arm; the recommended rows are set apart and say so."""
+def test_every_arm_is_in_the_arms_key_and_only_the_recommended_are_marked(name: str) -> None:
+    """A row per arm of the input, in its order, each named by its arm; the recommended rows say so. What an
+    arm ran and who priced it are nowhere above the appendix."""
     doc, page, held = _doc(name), _page(name), _input(name)
-    options = page.options
-    marked = [index for index, row in enumerate(options.rows) if (row["role"].flag or "") == "recommended"]
+    rows = page.arms_key.table.rows
+    marked = [index for index, row in enumerate(rows) if (row["role"].flag or "") == "recommended"]
 
-    assert [row["option"].tag for row in options.rows] == [row["arm"].tag for row in page.arms_key.table.rows]
-    assert len(options.rows) == len(held.arms)
-    assert page.recommended_rows == marked == [i for i, arm in enumerate(held.arms) if arm.id in doc.recommends]
-    highlighted = re.findall(
-        r"<tr( class=\"hl\")?>",
-        doc_page_html(page).split('data-table="options"')[1].split("<tbody>")[1].split("</tbody>")[0],
-    )
-    assert [index for index, css in enumerate(highlighted) if css] == marked
+    assert [row["arm"].tag for row in rows] == [arm.tag for arm in fact_arms(held)]
+    assert marked == [i for i, arm in enumerate(held.arms) if arm.id in doc.recommends]
+    above = doc_page_html(page).split('data-part="appendix"')[0]
+    assert "Priced by" not in above and "Configuration" not in above, "page one and the claims hold no settings"
 
 
 def test_the_four_tradeoff_documents_recommend_nothing_and_mark_no_arm() -> None:
@@ -299,7 +299,7 @@ def test_the_four_tradeoff_documents_recommend_nothing_and_mark_no_arm() -> None
     tradeoffs = [name for name in _ALL if _doc(name).story == "tradeoff"]
 
     assert len(tradeoffs) == 4
-    assert all(_page(name).recommended_rows == [] for name in tradeoffs)
+    assert all(row["role"].flag is None for name in tradeoffs for row in _page(name).arms_key.table.rows)
 
 
 # --- the appendix and Method ---------------------------------------------------------------------------------------
@@ -500,11 +500,12 @@ def test_a_caveat_landed_on_a_claim_or_a_method_term_is_printed_beside_it_by_its
     """Code's label for a code caveat, the analyst's for its own, beside the claim and the term in every form."""
     name = "prototype3/kairo"
     page = build(_landed(_doc(name)), _input(name), strict=True)
-    on_claim = CAVEATS_TEMPLATE.format(labels=CAVEAT_LABELS["confound"].format(name="model"))
+    alone = TANGLED_NOWHERE.format(settings="Model")
+    on_claim = CAVEATS_TEMPLATE.format(labels=alone)
     on_term = CAVEATS_TEMPLATE.format(labels="Case mix differs from traffic")
     written, markdown, text = html.unescape(doc_page_html(page)), doc_page_markdown(page), doc_page_text(page)
 
-    assert page.claims[1].caveats == [CAVEAT_LABELS["confound"].format(name="model")]
+    assert page.claims[1].caveats == [alone]
     assert page.method[0].caveats == ["Case mix differs from traffic"]
     claim = written[written.index('id="claim-2"') : written.index('id="claim-3"')]
     assert on_claim in claim and on_claim not in written.replace(claim, "")
@@ -651,25 +652,26 @@ def _two_late_floors(name: str) -> tuple[ReportDoc, ReportInput]:
     return ReportDoc.model_validate(data), second
 
 
-def test_two_aspects_late_floors_each_print_one_line_naming_its_aspect() -> None:
-    """Two aspects whose floors were both set late print two lines, each naming its aspect, never the same line twice."""
+def test_two_aspects_late_floors_are_one_checked_line_naming_each_aspect_once() -> None:
+    """Two aspects whose floors were both set late, each proved immaterial, read in the one line the late criteria
+    share, each named by its aspect; the open late criteria are a line of their own."""
     name = "prototype3/kairo"
     doc, held = _two_late_floors(name)
     page = build(doc, held, strict=True)
-    floors = [line.label for line in page.confidence.caveats if line.label.startswith("The floor")]
-    assert floors == [
-        CAVEAT_LABELS["late"].format(name="floor on character adherence (v2)"),
-        CAVEAT_LABELS["late"].format(name="floor on arrival"),
-    ]
-    assert all(line.checked for line in page.confidence.caveats if line.label in floors)
-    markdown = doc_page_markdown(page)
-    assert all(markdown.count(f"**{label}.**") == 1 for label in floors)
+    lates = {line.label: line.checked for line in page.confidence.rest if "set after the results" in line.label}
+    lead = "character adherence (v2)"
+    said = LATE_SENTENCE["many"].format(names=f"The margin ({lead}), the floor on {lead} and the floor on arrival")
+    opened = LATE_SENTENCE["many"].format(names="The aspect and the control") + LATE_ON.format(aspects=lead)
+    assert lates == {opened: False, said: True}
+    assert doc_page_markdown(page).count(f"**{said}.**") == 1
 
 
 def test_a_single_aspects_one_late_floor_keeps_its_bare_label() -> None:
-    """One aspect and one late floor: nothing to tell apart, so the line names the floor alone, as before."""
+    """One aspect and one late floor: nothing to tell apart, so the line names the floor alone."""
     page = _page("prototype3/kairo")
-    assert CAVEAT_LABELS["late"].format(name="floor") in [line.label for line in page.confidence.caveats]
+    assert LATE_SENTENCE["many"].format(names="The margin and the floor") in [
+        line.label for line in page.confidence.rest
+    ]
 
 
 #: A goal check whose text holds a slash, as a floor's reading names it: its key is ``arrival/rate_drop/<check>``.
@@ -712,5 +714,5 @@ def test_a_late_floor_on_a_check_holding_a_slash_names_its_own_aspect_and_check(
     assert late_subject(held, late) == ("arrival", _SLASHED_CHECK)
 
     page = build(doc, held, strict=True)
-    (label,) = [line.label for line in page.confidence.caveats if "arrival" in line.label]
+    (label,) = [line.label for line in page.confidence.rest if "arrival" in line.label]
     assert "arrival/" not in label and "total >= 0.5" in label and "ratio" in label

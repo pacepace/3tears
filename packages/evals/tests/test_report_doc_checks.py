@@ -30,7 +30,7 @@ from threetears.evals.analysis.report.figure_keys import render
 from threetears.evals.analysis.report.doc_page.checks import DocVerdict, check_report_doc
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report.fact_arms import fact_arms
-from threetears.evals.kernel.report_doc import ReportDoc, Story
+from threetears.evals.kernel.report_doc import CONDITION_CHARS, HEADLINE_CHARS, ReportDoc, Story
 
 #: The Kairo document of the third prototype, which most negatives are planted in.
 _KAIRO = "prototype3/kairo"
@@ -160,6 +160,8 @@ def _no_method(doc: ReportDoc) -> ReportDoc:
     return doc.model_copy(update={"method": []})
 
 
+#: Where a document's lead claim reads, whose text takes any number of sentences after its heading.
+_BODY = ("claims", 0, "text")
 #: Where Kairo's recommendation reads.
 _RECOMMENDATION = ("decision", 0, "text")
 #: The key in it that prints a cost per 1,000 replies.
@@ -180,8 +182,8 @@ def test_each_later_converted_document_passes_every_invariant(name: str) -> None
 @pytest.mark.parametrize(
     ("what", "changes"),
     [
-        ("a percentile label", (_append(_RECOMMENDATION, " Its p95 reply is no slower."),)),
-        ("a cost's unit", (_append(_RECOMMENDATION, " Costs are read per 1k replies, or $/1,000."),)),
+        ("a percentile label", (_append(_BODY, " Its p95 reply is no slower."),)),
+        ("a cost's unit", (_append(_BODY, " Costs are read per 1k replies, or $/1,000."),)),
         ("a claim id in Method", (_append(("method", 0, "text"), " The cost claim is c1."),)),
         ("a low confidence with open caveats", (_set(("confidence", "form"), "low"),)),
         ("a report-wide caveat named again beside a claim", (_set(("claims", 0, "caveats"), ["judge_uncalibrated"]),)),
@@ -250,7 +252,7 @@ def _fake_above_appendix_text(doc: ReportDoc, report_input: ReportInput, extra: 
     would print: the document's prose above the appendix with every key written out as the page prints it, example
     cards left out, and ``extra``."""
     names = {arm.id: arm.name for arm in fact_arms(report_input)}
-    texts = [doc.headline, doc.lede, doc.flag or ""]
+    texts = [doc.headline, doc.lede or "", doc.flag or "", doc.also_tested or ""]
     texts += [entry.text for entry in doc.decision]
     texts += [part for claim in doc.claims for part in (claim.text, *(block.caption for block in claim.evidence))]
     texts += [step.text for step in doc.next]
@@ -293,15 +295,15 @@ class _Negative:
 
 
 _NEGATIVES = [
-    _Negative("a typed digit", 1, (_append(_RECOMMENDATION, " It is 12 percent cheaper."),)),
+    _Negative("a typed digit", 1, (_append(_BODY, " It is 12 percent cheaper."),)),
     _Negative(
         "typed digits beside claims numbered by digits alone",
         1,
-        (_append(_RECOMMENDATION, " It wins 2 of 3 aspects."),),
+        (_append(_BODY, " It wins 2 of 3 aspects."),),
         base=(_number_claims,),
     ),
     _Negative("a doubled unit", 1, (_replace(_RECOMMENDATION, _COST_KEY, f"{_COST_KEY} per 1,000 replies"),)),
-    _Negative("a key that does not render", 1, (_append(_RECOMMENDATION, " {scoreboard.September.no_such_figure}"),)),
+    _Negative("a key that does not render", 1, (_append(_BODY, " {scoreboard.September.no_such_figure}"),)),
     _Negative("a query naming no measure", 2, (_set(("claims", 0, "evidence", 0, "query", "measures"), ["nope"]),)),
     _Negative("a report-wide caveat left out", 3, (_drop_caveat("judge_uncalibrated"),)),
     _Negative("a report-wide caveat only beside a claim", 3, (_only_at("judge_uncalibrated", ("claims", 0)),)),
@@ -319,18 +321,50 @@ _NEGATIVES = [
         (_set(("confidence", "form"), "high_if_immaterial"),),
         base=(_only_checked_caveats,),
     ),
-    _Negative("a raw arm id", 5, (_append(_RECOMMENDATION, " So atlas-m.off.r0 stays out."),), doc=_R2),
-    _Negative("a measure key", 5, (_append(_RECOMMENDATION, " production_replicating_cost reads it."),)),
-    _Negative("a slot word", 5, (_append(_RECOMMENDATION, " See why_not."),)),
-    _Negative("a caveat id", 5, (_append(_RECOMMENDATION, " The late:margin holds."),)),
-    _Negative("a card's id in prose", 5, (_append(_RECOMMENDATION, " Trial T15 shows it."),)),
-    _Negative("a case id in prose, in its own case", 5, (_append(("decision", 0, "text"), " See tc-06."),), doc=_S1),
-    _Negative("a claim id above the appendix", 5, (_append(_RECOMMENDATION, " (see c2)"),)),
-    _Negative("a claim id in another case above the appendix", 1, (_append(_RECOMMENDATION, " (see C2)"),)),
+    _Negative("a raw arm id", 5, (_append(_BODY, " So atlas-m.off.r0 stays out."),), doc=_R2),
+    _Negative("a measure key", 5, (_append(_BODY, " production_replicating_cost reads it."),)),
+    _Negative("a slot word", 5, (_append(_BODY, " See why_not."),)),
+    _Negative("a caveat id", 5, (_append(_BODY, " The late:margin holds."),)),
+    _Negative("a card's id in prose", 5, (_append(_BODY, " Trial T15 shows it."),)),
+    _Negative("a case id in prose, in its own case", 5, (_append(_BODY, " See tc-06."),), doc=_S1),
+    _Negative("a claim id above the appendix", 5, (_append(_BODY, " (see c2)"),)),
+    _Negative("a claim id in another case above the appendix", 1, (_append(_BODY, " (see C2)"),)),
     _Negative("a measure key on the page", 5, page=_page_with("Cost | production_replicating_cost")),
     _Negative("a caveat id on the page", 5, page=_page_with("Open caveats: judge_uncalibrated")),
     _Negative("a measure key in a chart's title on the page", 5, page=_chart_titled(" by production_replicating_cost")),
     _Negative("no Method item", 6, after=_no_method),
+    _Negative("a headline past its cap", 8, (_append(("headline",), ", and " + "neither gains anything " * 3),)),
+    _Negative("a lede of two sentences", 8, (_set(("lede",), "It costs more. It gains nothing."),)),
+    _Negative("a flag of two sentences", 8, (_set(("flag",), "It ran late. It ran short."),)),
+    _Negative(
+        "an entry past its cap", 8, (_set(_RECOMMENDATION, "Keep it, " + "since nothing gains, " * 9 + "today."),)
+    ),
+    _Negative("an entry of three sentences", 8, (_set(_RECOMMENDATION, "Keep it. It is cheap. It holds."),)),
+    _Negative(
+        "a caveat's condition past its cap",
+        8,
+        (_caveat("judge_uncalibrated", material_if="the judge misreads " + "one arm and then another " * 6),),
+    ),
+    _Negative(
+        "a caveat's condition with an argument after it",
+        8,
+        (_caveat("judge_uncalibrated", material_if="the judge favours one arm. It does not here."),),
+    ),
+    _Negative(
+        "a claim whose first sentence is a paragraph",
+        8,
+        (_set(_BODY, "It costs more, " + "whatever is asked of it, " * 5 + "today. It gains nothing."),),
+    ),
+    _Negative("a retired undecided phrase", 8, (_append(_BODY, " The two cannot be told apart."),)),
+    _Negative(
+        "a retired undecided phrase around keys",
+        8,
+        (_append(_BODY, " The evidence cannot tell {arm:September} and {arm:qwen3.8-flash} apart."),),
+    ),
+    _Negative("nothing compared where an arm is", 8, (_set(("compare",), None),)),
+    _Negative("the control compared with itself", 8, (_set(("compare", "arms"), ["September", "1017"]),)),
+    _Negative("a measure nothing compares", 8, (_set(("compare", "measures"), ["passed", "nope"]),)),
+    _Negative("an arm left out and unsaid", 8, (_set(("compare", "arms"), ["1017"]),)),
 ]
 
 _PLANTED = pytest.mark.parametrize("negative", _NEGATIVES, ids=[negative.name for negative in _NEGATIVES])
@@ -366,19 +400,17 @@ def test_each_planted_negative_passes_once_its_check_is_removed(negative: _Negat
 
 def test_validity_comes_first_and_the_invariants_still_run() -> None:
     """A recommended arm the snapshot does not hold is validity's verdict, first; a fault beside it is found too."""
-    verdicts = _verdicts(
-        _KAIRO, _set(("recommends",), ["nobody"]), _append(_RECOMMENDATION, " It is 12 percent cheaper.")
-    )
+    verdicts = _verdicts(_KAIRO, _set(("recommends",), ["nobody"]), _append(_BODY, " It is 12 percent cheaper."))
 
     assert [(verdict.invariant, verdict.path) for verdict in verdicts] == [
         (0, "recommends[0]"),
-        (1, "decision[0].text"),
+        (1, "claims[0].text"),
     ]
 
 
 def test_an_example_id_in_another_case_is_a_word() -> None:
     """A case id is matched in its own case: "TC-06" is not the case ``tc-06``."""
-    verdicts = _verdicts(_S1, _append(("decision", 0, "text"), " See TC-06."))
+    verdicts = _verdicts(_S1, _append(_BODY, " See TC-06."))
 
     assert verdicts == [], _said(verdicts)
 
@@ -387,7 +419,7 @@ def test_an_id_with_no_reader_name_is_sent_to_words() -> None:
     """A trial, a case or a claim has no name the page shows, so its remedy is to say it in words, not to name it."""
     remedies = [
         verdict.remedy
-        for verdict in _verdicts(_KAIRO, _append(_RECOMMENDATION, " Trial T15 shows it (see c2)."))
+        for verdict in _verdicts(_KAIRO, _append(_BODY, " Trial T15 shows it (see c2)."))
         if verdict.invariant == 5
     ]
 
@@ -398,15 +430,17 @@ def test_an_id_with_no_reader_name_is_sent_to_words() -> None:
 def _r1_with_arm(old: str, new: str, words: str = "", **fields: str) -> list[DocVerdict]:
     """The third prototype's r1 document on its snapshot, the arm ``old`` renamed ``new`` throughout and named by its id
     as an input built from a run names it (its alias is its id), with ``fields`` set on it and ``words`` appended to
-    the recommendation; checked with the page it builds."""
+    the lead claim; checked with the page it builds. How long a part prints moves with an arm's name, so page one's
+    caps are left out."""
     held = json.loads(_input("prototype3/r1").model_dump_json(by_alias=True).replace(old, new))
     arm = next(arm for arm in held["arms"] if arm["id"] == new)
     arm.update({"name": new, **fields})
     report_input = ReportInput.model_validate(held)
     raw = json.loads(json.dumps(converted_doc("prototype3/r1")).replace(old, new))
-    _append(_RECOMMENDATION, words)(raw)
+    _append(_BODY, words)(raw)
     doc = ReportDoc.model_validate(raw)
-    return check_report_doc(doc, report_input, above_appendix_text=_rendered_above_appendix_text(doc, report_input))
+    verdicts = check_report_doc(doc, report_input, above_appendix_text=_rendered_above_appendix_text(doc, report_input))
+    return [verdict for verdict in verdicts if verdict.invariant != 8]
 
 
 #: Lever arms' ids beside the names the page prints for them: Discodon's (a hyphen and a digit), one a hyphen alone
@@ -426,10 +460,10 @@ def test_a_lever_arms_id_the_page_prints_by_another_name_is_refused_though_a_hyp
     verdicts = _r1_with_arm("brisk-s", arm_id, f" Most {arm_id} answers still read well.", short_name=printed)
 
     said = f"types the arm id {arm_id!r}, which the page prints as {printed!r}"
-    assert [(verdict.invariant, verdict.path, verdict.fault) for verdict in verdicts] == [
-        (5, "decision[0].text", f"{said} above the appendix"),
-        (5, "page", f"{said} on the page above the appendix"),
-    ]
+    typed, page = verdicts
+    assert (typed.invariant, typed.path, typed.fault) == (5, "claims[0].text", f"{said} above the appendix")
+    assert (page.invariant, page.path) == (5, "page") and "code printed it" not in page.remedy, "prose typed it"
+    assert page.fault.startswith(f"{said} on the page above the appendix, in the part that opens '## ")
 
 
 def test_a_model_arms_id_that_is_its_served_model_is_the_readers_word() -> None:
@@ -468,7 +502,7 @@ def test_a_verdict_names_where_it_sits_and_how_to_mend_it() -> None:
 #: A document drawing a verdict of every invariant the prose and the confidence can show, so a story that moved one
 #: would show.
 _EVERY_FAULT = (
-    _append(_RECOMMENDATION, " It is 12 percent cheaper; see why_not."),
+    _append(_BODY, " It is 12 percent cheaper; see why_not."),
     _set(("claims", 0, "evidence", 0, "query", "measures"), ["nope"]),
     _drop_caveat("judge_uncalibrated"),
     _set(("confidence", "form"), "high"),
@@ -487,3 +521,55 @@ def test_the_verdicts_are_byte_identical_whatever_the_story(name: str) -> None:
     assert len(set(map(tuple, said.values()))) == 1
     if name == "planted":
         assert {int(verdict.invariant) for verdict in _verdicts(doc, *faults)} == {1, 2, 3, 4, 5}
+
+
+# --- page one ------------------------------------------------------------------------------------------------------
+
+
+def _page_one(*changes: _Change) -> list[DocVerdict]:
+    return [verdict for verdict in _verdicts(_KAIRO, *changes) if verdict.invariant == 8]
+
+
+def test_a_length_is_read_as_printed_at_its_edge_never_as_written() -> None:
+    """A headline of exactly the cap stands and one character more is refused with its length, a key counted at what it
+    prints: a key's own spelling is longer than the cap allows here."""
+    key = "{scoreboard.September.reply_cost_usd|usd_per_1k}"
+    printed = render(key, {}, forms=PageForms.of(_input(_KAIRO)))
+    fits = key + "x" * (HEADLINE_CHARS - len(printed))
+    assert len(fits) > HEADLINE_CHARS, "the control: as written it is past the cap"
+
+    assert _page_one(_set(("headline",), fits)) == []
+    (refused,) = _page_one(_set(("headline",), fits + "x"))
+
+    assert refused.path == "headline"
+    assert (
+        f"is {HEADLINE_CHARS + 1} characters as the page prints it, and holds at most {HEADLINE_CHARS}" in refused.fault
+    )
+
+
+def test_a_condition_may_open_on_if_and_is_counted_without_it() -> None:
+    """``only if`` is the page's to write: a condition carrying it is read past it, and refused for nothing."""
+    clause = "x" * CONDITION_CHARS
+    assert _page_one(_caveat("judge_uncalibrated", material_if=f"Only if {clause}.")) == []
+
+
+def test_a_retired_phrase_in_the_appendix_and_one_a_key_prints_are_not_the_writer_s_fault() -> None:
+    """What was left out and Method keep the statistics' words; a key's words are code's, not the prose's."""
+    assert _page_one(_append(("method", 0, "text"), " The two cannot be told apart.")) == []
+    assert _page_one(_append(_BODY, " It reads {contrast.1017.passed.verdict}.")) == []
+
+
+def test_a_snapshot_with_no_control_asks_for_no_comparison() -> None:
+    """A choice compares nothing with a control, so a null ``compare`` is its only right answer."""
+    raw = converted_doc("prototype3/r1")
+    assert raw["compare"] is None and not any(arm.role == "control" for arm in _input("prototype3/r1").arms)
+    assert _verdicts("prototype3/r1") == []
+
+
+def test_a_page_fault_code_printed_names_its_part_and_says_no_rewording_mends_it() -> None:
+    """#1632: an analyst was sent to reword text it had not written. A page fault no field shares names the part that
+    printed the id and says code did."""
+    (verdict,) = _verdicts(_KAIRO, page=lambda *_: "# A headline\n\nCost | production_replicating_cost")
+
+    assert verdict.path == "page" and "in the part that opens 'Cost | production_replicating_cost'" in verdict.fault
+    assert "code printed it" in verdict.remedy

@@ -24,7 +24,7 @@ from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.figure_keys import reader_name, reader_names, resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.full_results import every_table
-from threetears.evals.analysis.report.parts.tables import arms_table
+from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.parts.charting import measure_words
 from threetears.evals.analysis.report.words import given_name, label_case
 from threetears.evals.analysis.style import judged_name
@@ -214,7 +214,7 @@ class TestAnAspectsColumnIsNamedByTheOneRule:
             pytest.param({"reply_tone": "Tone", "billing.v2": "Billing"}, ("Tone", "Billing"), id="declared"),
         ],
     )
-    def test_the_arms_table_heads_each_aspects_columns_by_its_name(
+    def test_the_arms_key_heads_each_aspects_columns_by_its_name(
         self, names: dict[str, str], heads: tuple[str, str]
     ) -> None:
         board = {"base": {"ran": 10, "usable": 10, "passed": 8}, "a": {"ran": 10, "usable": 10, "passed": 7}}
@@ -225,7 +225,7 @@ class TestAnAspectsColumnIsNamedByTheOneRule:
                 for aspect in ("reply_tone", "billing.v2")
             ]
         )
-        table = arms_table(held, block_look(held, fact_arms(held)), (), forms=PageForms.of(held))
+        table = arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table
         headers = [column.header for column in table.columns]
         for head in heads:
             assert any(header.startswith(f"{head} ") for header in headers), (head, headers)

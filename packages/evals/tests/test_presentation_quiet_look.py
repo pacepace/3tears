@@ -322,16 +322,13 @@ def test_a_code_page_s_title_is_a_label_at_twenty_px() -> None:
     assert _top_rules(_style(_pages()["doc"]))["h1"]["font-size"] == "var(--t-hero)"
 
 
-def test_a_headline_over_ninety_characters_sets_in_at_twenty_px() -> None:
-    """Production, 0.94: a 40-word writer headline was set at the hero size and ran six lines at 1104 px, the size a
-    one-word campaign id got too. A headline over 90 characters is classed ``long``, which sets at the scale's 20 px
-    step; one of 90 keeps the hero size."""
-    assert '<h1 class="long">' in _pages()["doc"], "the control: Kairo's 148-character headline"
-    for length, opened in ((90, "<h1>"), (91, '<h1 class="long">')):
-        page = doc_page_html(_doc().model_copy(update={"headline": "a" * length}))
-        assert f"{opened}{'a' * length}</h1>" in page, (length, page.split("<h1", 1)[1][:120])
-    long = _top_rules(_style(_pages()["doc"]))["h1.long"]
-    assert long["font-size"] == "var(--t-lg)", long
+def test_a_written_page_s_headline_sets_at_the_hero_size_whatever_it_says() -> None:
+    """Production, 0.94: a 40-word writer headline ran six lines at the hero size, so a long one was set smaller. A
+    headline past 90 characters is refused where it is written, so a page has one headline size and none for a
+    paragraph."""
+    rules = _top_rules(_style(_pages()["doc"]))
+    assert "<h1>" in _pages()["doc"] and "h1.long" not in rules
+    assert rules["h1"]["font-size"] == "var(--t-hero)"
 
 
 def _diff_heatmap() -> ChartBlock:
@@ -615,7 +612,7 @@ _HYPHENATED_MODEL = "qwen3.8-flash"
 @cache
 def _doc5() -> DocPage:
     """Kairo round 2's written report (prototype 5): Method terms carrying caveats, a made line, and a hyphenated
-    model's name in its headline, lede and decision cards."""
+    model's name in its entries, its table and its claims."""
     name = "prototype5/kairo"
     with frozen_clock():
         return build(
@@ -625,12 +622,13 @@ def _doc5() -> DocPage:
         )
 
 
-def test_a_model_s_name_in_the_headline_lede_and_cards_is_held_whole() -> None:
+def test_a_model_s_name_in_the_headline_table_entries_and_claims_is_held_whole() -> None:
     """Discodon's acceptance page broke ``qwen3.8-`` / ``flash`` across its headline's lines: a table's cell held a
     hyphenated word whole, running text did not. Every place the written page's body prints the name above its
-    appendix (headline, lede, cards, claims, captions, code's lines, chart values) holds it as one word
+    appendix (headline, comparison table, entries, claims, captions, code's lines, chart values) holds it as one word
     (``span.id``); the masthead, a row of labelled parts, is left flat."""
-    page = doc_page_html(_doc5())
+    headed = _doc5().model_copy(update={"headline": f"Keep September: {_HYPHENATED_MODEL} costs more"})
+    page = doc_page_html(headed)
     first = page[page.index("<body") : page.index('data-part="appendix"')]
     # The masthead is a flat row of labelled spans a host reads part by part, not running text.
     first = re.sub(r'<div class="mast">.*?</div>', "", first, count=1, flags=re.S)

@@ -60,6 +60,6 @@ The form does not write the headline; the takeaway does (`principles.md`). The h
 
 ## Mixing forms, and no story
 
-Reports often mix: a decision on cost can carry a diagnosis on a judged aspect. The headline carries the takeaway the reader acts on. The secondary form gets one entry and its own claim, and never contradicts the headline unaddressed.
+Reports often mix: a decision on cost can carry a diagnosis on a judged aspect. The headline carries what the reader acts on; the secondary form gets one entry and its own claim.
 
-Sometimes the campaign supports no reading at all: nothing is better than "could be chance", or the runs are too short. That is a valid report: "This run shows no sign the new prompt differs from the old, so no reason to switch." Listing every measure that tied is detail, not news. Write it as a diagnosis or an exploratory story whose next steps name what to declare or run. A confident story the evidence doesn't hold is the one real failure.
+Sometimes the campaign supports no reading at all: nothing is better than "could be chance", or the runs are too short. That is a valid report: "This run shows no sign the new prompt differs from the old, so no reason to switch." Write it as a diagnosis or an exploratory story whose next steps name what to declare or run. A confident story the evidence doesn't hold is the one real failure.
